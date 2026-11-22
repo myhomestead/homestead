@@ -44,8 +44,29 @@ pub fn app_from_host(host: &str) -> Option<&str> {
     rest.starts_with("apps.").then_some(app)
 }
 
+/// The page SDK, served on every app origin at `/_homestead/sdk.js`.
+pub const SDK_JS: &str = include_str!("../../../sdk/js/homestead.js");
+pub const SDK_TYPES: &str = include_str!("../../../sdk/js/homestead.d.ts");
+
+fn sdk_response(body: &'static str, content_type: &'static str) -> Response {
+    let mut res = (StatusCode::OK, body).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
+}
+
 /// Serves `path` from an app's installed version.
 pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
+    match path {
+        "/_homestead/sdk.js" => return Ok(sdk_response(SDK_JS, "text/javascript; charset=utf-8")),
+        "/_homestead/sdk.d.ts" => return Ok(sdk_response(SDK_TYPES, "text/plain; charset=utf-8")),
+        _ => {}
+    }
     let manifest = hub
         .store
         .manifest(app_id)?
