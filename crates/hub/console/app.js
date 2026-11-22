@@ -290,6 +290,7 @@ const routes = [
   [/^\/proposals\/([a-z0-9-]+)$/, proposalView],
   [/^\/outbox$/, outboxView],
   [/^\/settings$/, settingsView],
+  [/^\/front-door$/, frontDoorView],
 ];
 
 async function route() {
@@ -987,11 +988,15 @@ async function settingsView() {
   const fd = state.homestead.front_door || {};
   const relayIn = h("input", { value: fd.relay || "", placeholder: "front.example:7835" });
   const fdName = h("input", { value: fd.name || "", placeholder: idFromName(state.homestead.display_name || "home").replace(/-homestead$/, "") });
-  const fdBox = h("div", { class: "card", hidden: state.homestead.remote_access !== "relay" },
-    h("p", {}, "Your Homestead will be at ", h("strong", {}, fd.origin || "https://<name>.<front door>"), "."),
-    fd.status ? h("p", { class: "muted" }, `Front door: ${fd.status.state}${fd.status.error ? ` (${fd.status.error})` : ""}${fd.status.certificate_error ? `. Certificate: ${fd.status.certificate_error}` : ""}`) : null,
-    label("Front door address", relayIn, "Given by whoever runs your front door."),
+  const manual = h("details", {},
+    h("summary", {}, "Use a front door address someone gave you"),
+    label("Front door address", relayIn, "Given by whoever runs the front door."),
     label("Your name there", fdName, "Lowercase letters, digits and hyphens."));
+  const fdBox = h("div", { class: "card", hidden: state.homestead.remote_access !== "relay" },
+    fd.origin
+      ? h("p", {}, "Your Homestead is at ", h("strong", {}, fd.origin), ". ", h("a", { href: "#/front-door" }, "Manage the front door"))
+      : h("p", {}, h("a", { class: "button primary", href: "#/front-door" }, "Set up a front door")),
+    fd.origin ? null : manual);
   const onAccess = () => {
     const a = document.querySelector('input[name="access"]:checked');
     fdBox.hidden = !a || a.value !== "relay";
@@ -1011,7 +1016,10 @@ async function settingsView() {
           const access = document.querySelector('input[name="access"]:checked');
           const before = JSON.stringify([state.homestead.remote_access, state.homestead.front_door && state.homestead.front_door.origin]);
           const body = { display_name: nameIn.value.trim(), remote_access: access ? access.value : "local" };
-          if (body.remote_access === "relay") body.front_door = { relay: relayIn.value.trim(), name: fdName.value.trim() };
+          if (body.remote_access === "relay" && !fd.origin) {
+            if (!relayIn.value.trim()) throw new Error("Set up a front door first.");
+            body.front_door = { relay: relayIn.value.trim(), name: fdName.value.trim() };
+          }
           state.homestead = await api("PATCH", "homestead", body);
           $("#brand-name").textContent = state.homestead.display_name;
           const after = JSON.stringify([state.homestead.remote_access, state.homestead.front_door && state.homestead.front_door.origin]);
@@ -1087,3 +1095,126 @@ async function settingsView() {
 }
 
 boot();
+
+// ---------- front door ----------
+
+const REGIONS = [["sfo3", "San Francisco"], ["nyc1", "New York"], ["ams3", "Amsterdam"], ["fra1", "Frankfurt"], ["sgp1", "Singapore"]];
+
+async function frontDoorView() {
+  const fd = await api("GET", "homestead/front-door");
+  const job = fd.job || {};
+  const parts = [h("p", {}, h("a", { href: "#/settings" }, "← Settings")), h("h1", {}, "Front door")];
+  parts.push(h("p", { class: "muted" }, "A front door lets family and guests open your Homestead from anywhere, not just at home."));
+
+  if (job.state === "running") {
+    parts.push(h("div", { class: "card" },
+      h("h2", {}, job.action === "remove" ? "Taking it down…" : "Setting it up…"),
+      h("ol", {}, ...(job.steps || []).map((st, i, all) => h("li", {}, st, i === all.length - 1 ? " …" : " ✓"))),
+      h("p", { class: "muted" }, "This can take a few minutes. You can leave this page.")));
+    show(...parts);
+    setTimeout(() => { if (location.hash === "#/front-door") route(); }, 1500);
+    return;
+  }
+  if (job.state === "failed") {
+    parts.push(h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "Setup didn't finish. "), job.error || "")));
+  }
+  if (job.state === "done" && job.restart_needed) {
+    parts.push(h("div", { class: "banner" }, job.action === "remove" ? "The front door is gone. Quit and reopen Homestead to finish." : "Your front door is ready. Quit and reopen Homestead to start using it."));
+  }
+
+  if (fd.kind) {
+    const st = fd.status || {};
+    const words = { connected: "Open", connecting: "Connecting…", error: "Not working" };
+    const tokenIn = h("input", { type: "password", autocomplete: "off", placeholder: "Only if the saved one stopped working" });
+    parts.push(h("div", { class: "card" },
+      h("p", {}, "Your Homestead is at ", h("strong", {}, fd.origin), "."),
+      h("p", {}, fd.provider === "cloudflare" ? "Through Cloudflare Tunnel." : fd.provider === "digitalocean" ? `On your DigitalOcean server${fd.server ? ` (${fd.server.ip}, ${fd.server.region})` : ""}.` : "Through a front door someone gave you."),
+      fd.active_origin !== fd.origin ? h("p", { class: "muted" }, "Not in use yet: quit and reopen Homestead.") : h("p", {}, "Status: ", h("strong", {}, words[st.state] || st.state || "Off"), st.error ? ` (${st.error})` : "", st.certificate_error ? `. Certificate: ${st.certificate_error}` : ""),
+      fd.provider === "digitalocean" ? label("DigitalOcean token", tokenIn) : null,
+      h("div", { class: "row" }, h("button", {
+        class: "danger",
+        onclick: action(async () => {
+          const what = fd.provider === "digitalocean" ? "This deletes the server and its DNS records." : fd.provider === "cloudflare" ? "This deletes the tunnel and its DNS records." : "";
+          if (!confirm(`Remove the front door? ${what} Family and guests outside your home won't be able to reach your Homestead.`)) return;
+          const body = tokenIn.value ? { api_token: tokenIn.value.trim() } : {};
+          await api("POST", "homestead/front-door:remove", body);
+          route();
+        }),
+      }, "Remove the front door"))));
+    show(...parts);
+    return;
+  }
+
+  // The choice.
+  const pick = (provider) => { state.fdProvider = provider; route(); };
+  if (!state.fdProvider) {
+    parts.push(
+      h("div", { class: "grid" },
+        h("button", { class: "tile choice-card", onclick: () => pick("digitalocean") },
+          h("strong", {}, "Your own server"), h("span", {}, "On DigitalOcean. About $4 a month, including 500 GB of traffic."),
+          h("span", { class: "good" }, "Nobody along the way can see your family's photos, messages or files.")),
+        h("button", { class: "tile choice-card", onclick: () => pick("cloudflare") },
+          h("strong", {}, "Cloudflare Tunnel"), h("span", {}, "Free, with no server to look after."),
+          h("span", { class: "warn-text" }, "Cloudflare can see everything that passes through, including photos. Cloudflare may also limit sharing lots of large files or video."))),
+      h("p", { class: "muted" }, "Both need a domain name you own, such as example.com."));
+    show(...parts);
+    return;
+  }
+
+  const provider = state.fdProvider;
+  const domain = h("input", { placeholder: "example.com", autocomplete: "off", required: true });
+  const name = h("input", { value: idFromName(state.homestead.display_name || "home").replace(/^the-/, "").replace(/-homestead$/, "").slice(0, 30), required: true });
+  const preview = h("strong", {});
+  const showPreview = () => { preview.textContent = `https://${name.value.trim() || "name"}.${domain.value.trim() || "example.com"}`; };
+  domain.addEventListener("input", showPreview);
+  name.addEventListener("input", showPreview);
+  showPreview();
+  const token = h("input", { type: "password", autocomplete: "off", required: true });
+  const dns = h("select", {}, h("option", { value: "digitalocean" }, "DigitalOcean"), h("option", { value: "cloudflare" }, "Cloudflare (DNS only; it won't see your traffic)"));
+  const cfToken = h("input", { type: "password", autocomplete: "off" });
+  const cfBox = h("div", { hidden: true }, label("Cloudflare token", cfToken, "Needs Zone, DNS, Edit for this domain."));
+  dns.addEventListener("change", () => { cfBox.hidden = dns.value !== "cloudflare"; });
+  const region = h("select", {}, ...REGIONS.map(([v, t]) => h("option", { value: v }, t)));
+  const agree = h("input", { type: "checkbox", required: true });
+  const out = h("div");
+  const fields = provider === "digitalocean"
+    ? [
+        label("DigitalOcean token", token, "Make one under API, Tokens. It needs to create and delete Droplets and DNS records."),
+        label("Where your domain's DNS is", dns),
+        cfBox,
+        label("Server location", region, "Pick the one nearest most of your family."),
+        h("label", { class: "choice" }, agree, h("span", {}, "I understand this adds about $4 a month to my DigitalOcean bill.")),
+      ]
+    : [
+        label("Cloudflare token", token, "Make one under My Profile, API Tokens. It needs Zone, DNS, Edit for this domain and Account, Cloudflare Tunnel, Edit."),
+        h("label", { class: "choice" }, agree, h("span", {}, "I understand Cloudflare can see everything that passes through the front door.")),
+      ];
+  parts.push(h("form", {
+    class: "card",
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      out.replaceChildren();
+      const body = { provider, api_token: token.value.trim(), domain: domain.value.trim(), name: name.value.trim() };
+      if (provider === "digitalocean") {
+        body.dns = dns.value;
+        body.region = region.value;
+        if (dns.value === "cloudflare") body.cloudflare_api_token = cfToken.value.trim();
+      }
+      try {
+        await api("POST", "homestead/front-door:setUp", body);
+        state.fdProvider = null;
+        route();
+      } catch (e) {
+        out.append(errorBox(e));
+      }
+    },
+  },
+    h("h2", {}, provider === "digitalocean" ? "Your own server on DigitalOcean" : "Cloudflare Tunnel"),
+    label("Your domain", domain, provider === "cloudflare" ? "It has to be in your Cloudflare account." : null),
+    label("Your Homestead's name", name),
+    h("p", {}, "Your Homestead will be at ", preview),
+    ...fields,
+    h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Set it up"), h("button", { type: "button", onclick: () => pick(null) }, "Back")),
+    out));
+  show(...parts);
+}

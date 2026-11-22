@@ -54,3 +54,6 @@ details summary { cursor: pointer; }
 ul { padding-left: 20px; }
 [hidden] { display: none !important; }
 pre.key { font-size: 18px; letter-spacing: 1px; text-align: center; }
+.choice-card { display: flex; flex-direction: column; gap: 8px; text-align: left; cursor: pointer; font: inherit; }
+.choice-card .good { color: #1f6f5c; }
+.choice-card .warn-text { color: #9a5b00; }
