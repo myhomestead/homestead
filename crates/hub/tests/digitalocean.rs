@@ -153,6 +153,12 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
             .unwrap();
         store.put_setting("provision_poll_ms", "20").unwrap();
         store
+            .put_setting(
+                "acme_account_uri",
+                "https://acme-v02.api.letsencrypt.org/acme/acct/123456",
+            )
+            .unwrap();
+        store
             .start_session("people/alex", Some("test"))
             .unwrap()
             .token
@@ -197,6 +203,7 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
     )));
     assert!(script.contains("--domain example.com"));
     assert!(script.contains("passwd -l root"));
+    assert!(script.contains("ufw default deny incoming"));
     assert!(
         !script.contains("do-token"),
         "no secrets in the startup script"
@@ -206,8 +213,11 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
         domain: "example.com".into(),
         registry: dir.join("names.json"),
         owner_key: Some(owner),
+        tls_cert: None,
+        limits: homestead_relay::Limits::default(),
     })
     .unwrap();
+    let expected_fp = relay.fingerprint().to_string();
     tokio::spawn(relay.clone().serve_hubs(hub_port_listener));
 
     let mut job = Value::Null;
@@ -222,14 +232,27 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
     assert_eq!(job["job"]["state"], "done", "{job}");
     assert_eq!(job["job"]["result"]["origin"], "https://ellis.example.com");
     assert_eq!(job["server"]["ip"], "127.0.0.1");
-    let names: Vec<String> = fake
-        .lock()
-        .unwrap()
-        .records
+    let (_, hs) = http(local, "GET", "/v1/homestead", &admin, None).await;
+    assert_eq!(hs["front_door"]["fingerprint"], expected_fp);
+    assert_eq!(
+        hs["front_door"]["caa_record"],
+        "0 issue \"letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/123456; validationmethods=http-01\""
+    );
+    let recs = fake.lock().unwrap().records.clone();
+    let a_names: Vec<&str> = recs
         .iter()
-        .map(|r| r["name"].as_str().unwrap().to_string())
+        .filter(|r| r["type"] == "A")
+        .map(|r| r["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["ellis", "*.ellis"]);
+    assert_eq!(a_names, ["ellis", "*.ellis"]);
+    let caa = recs.iter().find(|r| r["type"] == "CAA").expect("CAA record");
+    assert_eq!(caa["name"], "ellis");
+    assert_eq!(caa["flags"], 0);
+    assert_eq!(caa["tag"], "issue");
+    assert_eq!(
+        caa["data"],
+        "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/123456; validationmethods=http-01"
+    );
 
     // After a restart, the hub connects to its own relay.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

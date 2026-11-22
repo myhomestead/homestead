@@ -262,26 +262,60 @@ pub fn local_key_for(db: &str) -> std::io::Result<String> {
     Ok(key)
 }
 
-/// Replaces any `X-Homestead-Peer` header a client sent with the truth:
-/// `loopback` when the connection comes from this computer. Serving with
-/// connect info (as `main` does) is what makes this known.
+/// Normalizes an IP string (or `ip:port`) to a rate-limit bucket (IPv6 grouped by `/64`).
+fn client_ip_bucket(raw: &str) -> Option<String> {
+    let ip: std::net::IpAddr = raw
+        .parse::<std::net::SocketAddr>()
+        .map(|s| s.ip())
+        .or_else(|_| raw.parse::<std::net::IpAddr>())
+        .ok()?;
+    Some(match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    })
+}
+
+/// Replaces any `X-Homestead-Peer` and `X-Homestead-Client-Ip` headers a client
+/// sent with the truth: `loopback` when the connection comes from this computer,
+/// and the trusted remote IP bucket for rate limiting.
 async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     req.headers_mut().remove("x-homestead-peer");
+    req.headers_mut().remove("x-homestead-client-ip");
     // Through the front door is never "this computer", whatever the relay says.
-    let via_front_door = req
+    let front_door_ip = req
         .extensions()
         .get::<frontdoor::FrontDoorClient>()
-        .is_some();
-    let loopback = !via_front_door
-        && req
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .is_some_and(|c| c.0.ip().is_loopback());
+        .map(|c| c.0.clone());
+    let via_front_door = front_door_ip.is_some();
+    let connect_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0);
+    let loopback = !via_front_door && connect_ip.is_some_and(|c| c.ip().is_loopback());
     if loopback {
         req.headers_mut()
             .insert("x-homestead-peer", HeaderValue::from_static("loopback"));
     }
-    next.run(req).await
+    let ip_bucket = front_door_ip
+        .as_deref()
+        .and_then(client_ip_bucket)
+        .or_else(|| connect_ip.and_then(|c| client_ip_bucket(&c.to_string())));
+    if let Some(bucket) = ip_bucket {
+        if let Ok(val) = HeaderValue::from_str(&bucket) {
+            req.headers_mut().insert("x-homestead-client-ip", val);
+        }
+    }
+    let mut res = next.run(req).await;
+    if via_front_door {
+        res.headers_mut().insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    res
 }
 
 /// Errors as RFC 9457 problem details.

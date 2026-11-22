@@ -1017,10 +1017,12 @@ async function settingsView() {
   const fd = state.homestead.front_door || {};
   const relayIn = h("input", { value: fd.relay || "", placeholder: "front.example:7835" });
   const fdName = h("input", { value: fd.name || "", placeholder: idFromName(state.homestead.display_name || "home").replace(/-homestead$/, "") });
+  const fdFp = h("input", { value: fd.fingerprint || "", placeholder: "64-character SHA-256 fingerprint", autocomplete: "off" });
   const manual = h("details", {},
     h("summary", {}, "Use a front door address someone gave you"),
     label("Front door address", relayIn, "Given by whoever runs the front door."),
-    label("Your name there", fdName, "Lowercase letters, digits and hyphens."));
+    label("Your name there", fdName, "Lowercase letters, digits and hyphens."),
+    label("Certificate fingerprint", fdFp, "Printed by the front door when it starts, so your Homestead verifies who it's talking to."));
   const fdBox = h("div", { class: "card", hidden: state.homestead.remote_access !== "relay" },
     fd.origin
       ? h("p", {}, "Your Homestead is at ", h("strong", {}, fd.origin), ". ", h("a", { href: "#/front-door" }, "Manage the front door"))
@@ -1047,7 +1049,7 @@ async function settingsView() {
           const body = { display_name: nameIn.value.trim(), remote_access: access ? access.value : "local" };
           if (body.remote_access === "relay" && !fd.origin) {
             if (!relayIn.value.trim()) throw new Error("Set up a front door first.");
-            body.front_door = { relay: relayIn.value.trim(), name: fdName.value.trim() };
+            body.front_door = { relay: relayIn.value.trim(), name: fdName.value.trim(), fingerprint: fdFp.value.trim() };
           }
           state.homestead = await api("PATCH", "homestead", body);
           $("#brand-name").textContent = state.homestead.display_name;

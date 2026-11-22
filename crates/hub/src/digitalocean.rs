@@ -204,7 +204,7 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now homestead-relay
 if command -v ufw >/dev/null; then
-  ufw allow 80/tcp; ufw allow 443/tcp; ufw allow {hub_port}/tcp; ufw --force enable
+  ufw default deny incoming; ufw allow 80/tcp; ufw allow 443/tcp; ufw allow {hub_port}/tcp; ufw --force enable
 fi
 "#
     ))
@@ -375,6 +375,62 @@ pub fn set_up(
         records.push(id);
     }
 
+    // Pin certificate issuance for {name}.{domain} (and its subdomains) to this
+    // hub's own Let's Encrypt account via a DNS CAA record, so even a
+    // compromised relay cannot obtain a certificate for your Homestead.
+    let acme_uri = match crate::frontdoor::saved_acme_account_uri(hub) {
+        Some(uri) => Some(uri),
+        None if certificates != "self-signed" => {
+            progress("Locking certificates to this Homestead");
+            let handle = tokio::runtime::Handle::try_current()
+                .map_err(|e| undo(Error::Internal(e.to_string())))?;
+            let (_, uri) = handle
+                .block_on(crate::frontdoor::ensure_acme_account(hub, &certificates))
+                .map_err(|e| undo(Error::FailedPrecondition(format!("ACME account: {e}"))))?;
+            Some(uri)
+        }
+        None => None,
+    };
+    if let Some(uri) = acme_uri {
+        let value = crate::frontdoor::caa_value(&uri);
+        let id = if dns == "cloudflare" {
+            let r = cf
+                .call(
+                    "POST",
+                    &format!("/zones/{cf_zone}/dns_records"),
+                    Some(json!({
+                        "type": "CAA",
+                        "name": host,
+                        "data": {"flags": 0, "tag": "issue", "value": value},
+                        "ttl": 300,
+                        "comment": "Homestead front door certificate lock",
+                    })),
+                )
+                .map_err(undo)?;
+            r["result"]["id"].as_str().unwrap_or_default().to_string()
+        } else {
+            let r = api
+                .call(
+                    "POST",
+                    &format!("/domains/{domain}/records"),
+                    Some(json!({
+                        "type": "CAA",
+                        "name": name,
+                        "flags": 0,
+                        "tag": "issue",
+                        "data": value,
+                        "ttl": 300,
+                    })),
+                )
+                .map_err(undo)?;
+            r["domain_record"]["id"]
+                .as_u64()
+                .map(|i| i.to_string())
+                .unwrap_or_default()
+        };
+        records.push(id);
+    }
+
     let state = State {
         droplet_id,
         ip: ip.clone(),
@@ -396,14 +452,17 @@ pub fn set_up(
     progress("Waiting for the front door to answer");
     let relay = format!("{ip}:{hub_port}");
     let started = Instant::now();
-    while !relay_answers(&relay) {
+    let fingerprint = loop {
+        if let Some(fp) = probe_relay(&relay) {
+            break fp;
+        }
         if started.elapsed() > Duration::from_secs(600) {
             return Err(Error::FailedPrecondition(format!(
                 "the server is up but its front door hasn't answered at {relay} in 10 minutes. Remove it and try again, or check the relay download address."
             )));
         }
         std::thread::sleep(poll);
-    }
+    };
 
     let settings = crate::frontdoor::Settings {
         kind: "relay".into(),
@@ -411,27 +470,35 @@ pub fn set_up(
         name: name.to_string(),
         domain: domain.to_string(),
         certificates,
+        fingerprint,
     }
     .validate()?;
     crate::frontdoor_api::save(hub, &settings, "digitalocean")?;
     Ok(json!({"origin": settings.origin(), "ip": ip, "droplet_id": droplet_id}))
 }
 
-/// Whether a relay is answering at `addr`: it greets a hub with a challenge.
-fn relay_answers(addr: &str) -> bool {
+/// Connects to a newly provisioned relay over TLS, checks that it greets a hub
+/// with a challenge, and returns its leaf certificate's SHA-256 fingerprint.
+fn probe_relay(addr: &str) -> Option<String> {
     use std::io::{BufRead, Write};
-    let Ok(sock) = addr.parse::<std::net::SocketAddr>() else {
-        return false;
-    };
-    let Ok(mut s) = std::net::TcpStream::connect_timeout(&sock, Duration::from_secs(5)) else {
-        return false;
-    };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    if s.write_all(b"{\"hello\":1}\n").is_err() {
-        return false;
-    }
+    use std::sync::{Arc, Mutex};
+    let sock = addr.parse::<std::net::SocketAddr>().ok()?;
+    let tcp = std::net::TcpStream::connect_timeout(&sock, Duration::from_secs(5)).ok()?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+    let seen = Arc::new(Mutex::new(None));
+    let cfg = Arc::new(homestead_relay::probe_tls_config(seen.clone()));
+    let conn = rustls::ClientConnection::new(cfg, homestead_relay::relay_server_name()).ok()?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(b"{\"hello\":1}\n").ok()?;
+    tls.flush().ok()?;
     let mut line = String::new();
-    std::io::BufReader::new(s).read_line(&mut line).is_ok() && line.contains("challenge")
+    std::io::BufReader::new(tls).read_line(&mut line).ok()?;
+    if !line.contains("challenge") {
+        return None;
+    }
+    let fp = seen.lock().ok()?.clone();
+    fp
 }
 
 /// Deletes the server and its DNS records.

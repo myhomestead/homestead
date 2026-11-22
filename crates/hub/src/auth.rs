@@ -171,6 +171,15 @@ impl Hub {
         let id = ids::random(24);
         let mut map = self.ceremonies.lock().expect("ceremonies lock");
         map.retain(|_, (t, _)| t.elapsed() < CEREMONY_TTL);
+        if map.len() >= 1024 {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
         map.insert(id.clone(), (Instant::now(), ceremony));
         id
     }
@@ -184,6 +193,15 @@ impl Hub {
             ))),
         }
     }
+}
+
+/// Returns the trusted client IP bucket stamped by `mark_peer`, or `"local"`.
+pub(crate) fn client_ip(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-homestead-client-ip")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -415,7 +433,10 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
         "local_sign_in": hub.local_key.is_some(),
         "front_door": match crate::frontdoor::Settings::load(hub)? {
             Some(s) => {
-                let mut v = json!({"relay": s.relay, "name": s.name, "domain": s.domain, "certificates": s.certificates, "origin": s.origin()});
+                let mut v = json!({"relay": s.relay, "name": s.name, "domain": s.domain, "certificates": s.certificates, "fingerprint": s.fingerprint, "origin": s.origin()});
+                if let Some(caa) = crate::frontdoor::caa_record_for(hub) {
+                    v["caa_record"] = caa.into();
+                }
                 let status = hub.front_door.status();
                 v["status"] = if status.is_null() { json!({"state": "off"}) } else { status };
                 v
@@ -608,12 +629,15 @@ pub(crate) fn collection_method(
     method: &str,
     body: Value,
 ) -> ApiResult {
+    let ip = client_ip(headers);
     match (collection, method) {
-        ("homestead", "setup") => setup(hub, &body),
+        ("homestead", "setup") => setup(hub, ip, &body),
         ("sessions", "startPasskeySignIn") => {
             let person = field(&body, "person")?.to_string();
             hub.limiter
-                .check(&format!("signin:{person}"), 10, TEN_MINUTES)?;
+                .check(&format!("signin:{ip}:{person}"), 10, TEN_MINUTES)?;
+            hub.limiter
+                .check(&format!("signin-global:{person}"), 200, TEN_MINUTES)?;
             let passkeys: Vec<_> = stored_passkeys(hub, &person)?
                 .into_iter()
                 .map(|(_, pk)| pk)
@@ -665,7 +689,7 @@ pub(crate) fn collection_method(
             }
             ok_json(session)
         }
-        ("sessions", "recover") => crate::backups::recover(hub, &body),
+        ("sessions", "recover") => crate::backups::recover(hub, ip, &body),
         ("sessions", "localSignIn") => {
             let loopback = headers
                 .get("x-homestead-peer")
@@ -692,8 +716,10 @@ pub(crate) fn collection_method(
     }
 }
 
-fn setup(hub: &Hub, body: &Value) -> ApiResult {
-    hub.limiter.check("setup", 10, TEN_MINUTES)?;
+fn setup(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
+    hub.limiter
+        .check(&format!("setup:{client_ip}"), 10, TEN_MINUTES)?;
+    hub.limiter.check("setup-global", 100, TEN_MINUTES)?;
     let code = field(body, "setup_code")?;
     {
         let guard = hub.setup_code.lock().expect("setup lock");
@@ -1043,12 +1069,17 @@ pub async fn revoke_invite(
 pub async fn invite_method(
     State(hub): State<AppState>,
     Path(id_method): Path<String>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
     let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
         Some((id, "claim")) => {
-            hub.limiter.check(&format!("claim:{id}"), 10, TEN_MINUTES)?;
+            let ip = client_ip(&headers);
+            hub.limiter
+                .check(&format!("claim:{ip}:{id}"), 10, TEN_MINUTES)?;
+            hub.limiter
+                .check(&format!("claim-global:{id}"), 100, TEN_MINUTES)?;
             let token = hub.store.claim_invite(
                 id,
                 field(&body, "secret")?,
