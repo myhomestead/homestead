@@ -1,0 +1,235 @@
+//! Sandboxes: throwaway Homesteads with sample data, for building and
+//! previewing apps without touching the family's real data.
+//!
+//! | What | Route | Who |
+//! | --- | --- | --- |
+//! | Create | `POST /v1/sandboxes` `{"copy_apps": true, "sample_data": true}` | admins, apps with `sandboxes:write` |
+//! | List | `GET /v1/sandboxes` | same |
+//! | Delete | `DELETE /v1/sandboxes/{id}` | same |
+//! | Its API | `{hub}/sandboxes/{id}/v1/...` with the sandbox's own admin token | anyone holding it |
+//! | Preview a page | `{scheme}://{app}--{id}.apps.{host}/...` | anyone holding the link |
+//!
+//! A sandbox is a full hub of its own, in memory: its own store, apps,
+//! runtime and tokens. Nothing in it can reach the real Homestead. It lasts
+//! two hours after its last use, and there are at most five at a time.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderValue, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use homestead_core::{ids, seed, Error, Principal, Store};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::auth::Auth;
+use crate::{ok_json, ApiError, ApiResult, AppState, Config, Hub};
+
+const MAX_SANDBOXES: usize = 5;
+const IDLE_LIMIT: Duration = Duration::from_secs(2 * 3600);
+
+struct Sandbox {
+    router: Router,
+    creator: String,
+    create_time: String,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+pub struct Sandboxes {
+    map: Mutex<HashMap<String, Sandbox>>,
+}
+
+impl Sandboxes {
+    fn prune(map: &mut HashMap<String, Sandbox>) {
+        map.retain(|_, s| s.last_used.elapsed() < IDLE_LIMIT);
+    }
+
+    fn router(&self, id: &str) -> Option<Router> {
+        let mut map = self.map.lock().expect("sandboxes lock");
+        Self::prune(&mut map);
+        let s = map.get_mut(id)?;
+        s.last_used = Instant::now();
+        Some(s.router.clone())
+    }
+}
+
+fn allowed(who: &Principal) -> Result<(), ApiError> {
+    let ok = who.is_admin()
+        || matches!(who, Principal::App { scopes, person: None, .. }
+            if scopes.iter().any(|s| s == "sandboxes:write"));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError(Error::PermissionDenied(
+            "only admins and builder agents with sandboxes:write make sandboxes".into(),
+        )))
+    }
+}
+
+pub async fn create(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    allowed(&who)?;
+    let body = crate::parse_json(&body)?;
+    let copy_apps = body
+        .get("copy_apps")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let sample = body
+        .get("sample_data")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    {
+        let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
+        Sandboxes::prune(&mut map);
+        if map.len() >= MAX_SANDBOXES {
+            return Err(ApiError(Error::ResourceExhausted(format!(
+                "there are already {MAX_SANDBOXES} sandboxes; delete one first"
+            ))));
+        }
+    }
+
+    let id = ids::generate("sb");
+    let store = Store::open_in_memory()?;
+    let token = store.complete_setup("Sandbox", "sandbox-admin", "Sandbox admin")?;
+    let session = store.start_session("people/sandbox-admin", Some("sandbox"))?;
+    store.revoke_token(&token.token)?;
+    let summary = if sample {
+        Some(seed::seed_sample_data(&store, "people/sandbox-admin")?)
+    } else {
+        None
+    };
+    let mut copied = Vec::new();
+    if copy_apps {
+        for app in hub
+            .store
+            .apps()?
+            .into_iter()
+            .filter(|a| a.version.is_some())
+        {
+            let files = hub.store.app_bundle(&app.id)?;
+            store.install_app(&files, "people/sandbox-admin")?;
+            copied.push(app.path);
+        }
+    }
+    let child = Hub::new(
+        store,
+        Config {
+            origin: format!("{}/sandboxes/{id}", hub.origin()),
+            setup_code: None,
+            sandbox: Some(id.clone()),
+        },
+    )
+    .map_err(|e| ApiError(Error::Internal(e)))?;
+    let router = crate::router(child);
+    let create_time = homestead_core::timefmt::now();
+    hub.sandboxes.map.lock().expect("sandboxes lock").insert(
+        id.clone(),
+        Sandbox {
+            router,
+            creator: who.path(),
+            create_time: create_time.clone(),
+            last_used: Instant::now(),
+        },
+    );
+    hub.store
+        .log_auth(&who.path(), "sandbox.create", &format!("sandboxes/{id}"))?;
+    let (scheme, host) = hub
+        .origin()
+        .split_once("://")
+        .unwrap_or(("http", hub.origin()));
+    ok_json(json!({
+        "path": format!("sandboxes/{id}"),
+        "id": id,
+        "api_base": format!("{}/sandboxes/{id}/v1", hub.origin()),
+        "token": session.token,
+        "preview_origin": format!("{scheme}://<app>--{id}.apps.{host}"),
+        "sample_data": summary,
+        "copied_apps": copied,
+        "create_time": create_time,
+    }))
+}
+
+pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    allowed(&who)?;
+    let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
+    Sandboxes::prune(&mut map);
+    let results: Vec<Value> = map
+        .iter()
+        .filter(|(_, s)| who.is_admin() || s.creator == who.path())
+        .map(|(id, s)| json!({"path": format!("sandboxes/{id}"), "id": id, "creator": s.creator, "create_time": s.create_time}))
+        .collect();
+    ok_json(json!({"results": results}))
+}
+
+pub async fn delete(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    allowed(&who)?;
+    let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
+    match map.get(&id) {
+        Some(s) if who.is_admin() || s.creator == who.path() => {
+            map.remove(&id);
+            Ok(ok_json(json!({}))?)
+        }
+        _ => Err(ApiError(Error::NotFound(format!(
+            "sandboxes/{id} not found"
+        )))),
+    }
+}
+
+async fn forward(router: Router, mut req: Request, path: &str, host: Option<String>) -> Response {
+    // Drop the outer router's matched path, so the sandbox routes afresh.
+    req.extensions_mut().clear();
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    match format!("{path}{query}").parse::<Uri>() {
+        Ok(uri) => *req.uri_mut() = uri,
+        Err(_) => return ApiError(Error::invalid("bad path")).into_response(),
+    }
+    if let Some(h) = host {
+        if let Ok(v) = HeaderValue::from_str(&h) {
+            req.headers_mut().insert(header::HOST, v);
+        }
+    }
+    match router.oneshot(req).await {
+        Ok(res) => res,
+        Err(never) => match never {},
+    }
+}
+
+/// `ANY /sandboxes/{id}/{*rest}`: the sandbox's own API.
+pub async fn proxy(
+    State(hub): State<AppState>,
+    Path((id, rest)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    match hub.sandboxes.router(&id) {
+        Some(router) => forward(router, req, &format!("/{rest}"), None).await,
+        None => ApiError(Error::NotFound(format!("sandboxes/{id} not found"))).into_response(),
+    }
+}
+
+/// Pages on `{app}--{sandbox}.apps.{host}`: the sandbox's app pages.
+pub async fn preview(hub: &Hub, host: &str, req: Request<Body>) -> Option<Response> {
+    let (label, rest) = host.split_once('.')?;
+    let (app, sid) = label.split_once("--")?;
+    if !rest.starts_with("apps.") {
+        return None;
+    }
+    let router = hub.sandboxes.router(sid)?;
+    let path = req.uri().path().to_string();
+    Some(forward(router, req, &path, Some(format!("{app}.{rest}"))).await)
+}

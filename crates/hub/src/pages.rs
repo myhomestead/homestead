@@ -127,7 +127,18 @@ pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    match app_from_host(host) {
+    let host = host.to_string();
+    if host
+        .split('.')
+        .next()
+        .is_some_and(|label| label.contains("--"))
+    {
+        return match crate::sandboxes::preview(&hub, &host, req).await {
+            Some(res) => res,
+            None => ApiError(Error::NotFound("no such sandbox".into())).into_response(),
+        };
+    }
+    match app_from_host(&host) {
         Some(app) => serve(&hub, app, req.uri().path()).unwrap_or_else(IntoResponse::into_response),
         None => {
             ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()

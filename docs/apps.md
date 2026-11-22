@@ -236,3 +236,25 @@ links must point at this Homestead or the app's own pages, so an app can't
 use the family's trust to send someone elsewhere. Admins see every
 notification. Members see their own, which makes the outbox their in-app
 feed too. The SMTP password is write-only.
+
+## Sandboxes
+
+A sandbox is a throwaway Homestead with a made-up family (4 people, a few
+weeks of events, receipts, bank transactions, 10 photos and 3 documents),
+for building and previewing apps without touching real data.
+
+```
+POST /v1/sandboxes {"copy_apps": true, "sample_data": true}
+→ {"id": "sb…", "api_base": "{hub}/sandboxes/sb…/v1", "token": "hss_…",
+   "preview_origin": "http://<app>--sb….apps.localhost:8787"}
+```
+
+- It's a full hub of its own, in memory: its own data, apps, runtime and
+  tokens. Its token doesn't work on the real Homestead, and real tokens
+  don't work in it.
+- `copy_apps` installs the real Homestead's apps (code only, never data), so
+  an upgrade can be tried against them.
+- Pages preview on `<app>--<sandbox>.apps.<host>`, a separate origin from
+  both the real apps and the hub.
+- Admins and apps with the `sandboxes:write` scope can make them. There are
+  at most five, and each lasts two hours after its last use.

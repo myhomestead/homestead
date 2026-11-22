@@ -525,6 +525,7 @@ mod tests {
                 Config {
                     origin: "http://localhost:8787".into(),
                     setup_code: None,
+                    sandbox: None,
                 },
             )
             .unwrap(),
