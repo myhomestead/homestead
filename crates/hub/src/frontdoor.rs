@@ -365,7 +365,7 @@ async fn serve_plain(hub: Arc<Hub>, conn: BufReader<TcpStream>) -> std::io::Resu
 }
 
 /// The key that proves this hub owns its front-door name.
-fn identity(hub: &Hub) -> Result<SigningKey> {
+pub(crate) fn identity(hub: &Hub) -> Result<SigningKey> {
     let engine = base64::engine::general_purpose::STANDARD;
     if let Some(stored) = hub.store.setting("front_door_key")? {
         let bytes: [u8; 32] = engine
