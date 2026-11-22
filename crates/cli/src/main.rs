@@ -1,0 +1,183 @@
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use homestead_cli::*;
+use serde_json::Value;
+
+const HELP: &str = "homestead: make, try and ship Homestead apps
+
+  homestead login --hub <url> --token <token>
+  homestead new <id>
+  homestead validate [dir]
+  homestead dev [dir] [--once]
+  homestead run <handler> [dir] [--input <json>]
+  homestead deploy [dir] [--yes]
+";
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("homestead: {msg}");
+    std::process::exit(1)
+}
+
+fn client() -> Client {
+    let c = load_config().unwrap_or_else(|e| fail(e));
+    Client::new(&c.hub, &c.token)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let has = |name: &str| args.iter().any(|a| a == name);
+    let positional: Vec<&String> = {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for a in &args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if matches!(a.as_str(), "--hub" | "--token" | "--input") {
+                skip = true;
+                continue;
+            }
+            if !a.starts_with("--") {
+                out.push(a);
+            }
+        }
+        out
+    };
+    let dir = |i: usize| {
+        positional
+            .get(i)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    match positional.first().map(|s| s.as_str()) {
+        Some("login") => {
+            let (Some(hub), Some(token)) = (flag("--hub"), flag("--token")) else {
+                fail("login needs --hub and --token");
+            };
+            let c = Client::new(&hub, &token);
+            let me = c
+                .call("GET", "v1/sessions/current", None)
+                .unwrap_or_else(|e| fail(e));
+            let path = save_config(&Config { hub, token }).unwrap_or_else(|e| fail(e));
+            println!(
+                "Signed in as {} (saved to {})",
+                me["principal"].as_str().unwrap_or("?"),
+                path.display()
+            );
+        }
+        Some("new") => {
+            let id = positional
+                .get(1)
+                .unwrap_or_else(|| fail("new needs an app id, like chores"));
+            let root = new_app(&PathBuf::from("."), id).unwrap_or_else(|e| fail(e));
+            println!("Made {}. Next: cd {id} && homestead dev", root.display());
+        }
+        Some("validate") => {
+            let files = read_bundle(&dir(1)).unwrap_or_else(|e| fail(e));
+            let summary = validate(&files).unwrap_or_else(|e| fail(e));
+            println!("Looks good. It will ask to:");
+            for line in summary {
+                println!("  • {line}");
+            }
+        }
+        Some("dev") => {
+            let d = dir(1);
+            let c = client();
+            let mut last = newest_change(&d);
+            loop {
+                match dev_install(&c, &d) {
+                    Ok((state, app)) => {
+                        let host = c.base.split("://").nth(1).unwrap_or(&c.base);
+                        let scheme = c.base.split("://").next().unwrap_or("http");
+                        println!(
+                            "Installed {} {} in sandbox {}. Preview: {scheme}://{}--{}.apps.{host}/",
+                            app["id"].as_str().unwrap_or("?"),
+                            app["version"].as_str().unwrap_or("?"),
+                            state.sandbox,
+                            state.app,
+                            state.sandbox
+                        );
+                    }
+                    Err(e) => eprintln!("homestead: {e}"),
+                }
+                if has("--once") {
+                    break;
+                }
+                println!("Watching for changes (Ctrl-C to stop)…");
+                loop {
+                    std::thread::sleep(Duration::from_millis(700));
+                    let now = newest_change(&d);
+                    if now > last {
+                        last = now;
+                        break;
+                    }
+                }
+            }
+        }
+        Some("run") => {
+            let handler = positional
+                .get(1)
+                .unwrap_or_else(|| fail("run needs a handler id"));
+            let input: Value = flag("--input")
+                .map(|s| {
+                    serde_json::from_str(&s)
+                        .unwrap_or_else(|e| fail(format!("--input isn't JSON: {e}")))
+                })
+                .unwrap_or(Value::Null);
+            let run = dev_run(&client(), &dir(2), handler, input).unwrap_or_else(|e| fail(e));
+            for line in run["logs"].as_array().into_iter().flatten() {
+                println!("log: {}", line.as_str().unwrap_or(""));
+            }
+            match run["status"].as_str() {
+                Some("succeeded") => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&run["result"]).unwrap_or_default()
+                ),
+                _ => fail(run["error"].as_str().unwrap_or("the run failed")),
+            }
+        }
+        Some("deploy") => {
+            let d = dir(1);
+            let c = client();
+            let preview = deploy_preview(&c, &d).unwrap_or_else(|e| fail(e));
+            println!(
+                "{} {} (installed: {}). It will be allowed to:",
+                preview["display_name"].as_str().unwrap_or("?"),
+                preview["version"].as_str().unwrap_or("?"),
+                preview["current_version"].as_str().unwrap_or("none")
+            );
+            for line in preview["permissions"].as_array().into_iter().flatten() {
+                println!("  • {}", line.as_str().unwrap_or(""));
+            }
+            if !has("--yes") {
+                print!("Go ahead? [y/N] ");
+                let _ = std::io::stdout().flush();
+                let mut answer = String::new();
+                let _ = std::io::stdin().read_line(&mut answer);
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    fail("stopped");
+                }
+            }
+            let out = deploy(&c, &d).unwrap_or_else(|e| fail(e));
+            if let Some(p) = out.get("proposed") {
+                println!(
+                    "Proposed as {}. An admin needs to approve it.",
+                    p["path"].as_str().unwrap_or("?")
+                );
+            } else {
+                println!("Installed.");
+            }
+        }
+        _ => print!("{HELP}"),
+    }
+}

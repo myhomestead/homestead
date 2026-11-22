@@ -1,0 +1,21 @@
+[package]
+name = "homestead-cli"
+description = "homestead: make, try and ship Homestead apps"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "homestead"
+path = "src/main.rs"
+
+[dependencies]
+homestead-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+homestead-hub = { path = "../hub" }
+tokio.workspace = true
+axum.workspace = true
