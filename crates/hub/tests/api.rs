@@ -711,3 +711,81 @@ async fn access_changes_are_logged_and_attempts_are_limited() {
         "the last admin stays"
     );
 }
+
+#[tokio::test]
+async fn files_upload_download_and_respect_owners() {
+    let (hub, admin) = TestHub::set_up().await;
+    let photos = hub
+        .app(&admin, "photos", &["blobs:write", "photos:write"])
+        .await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs")
+        .header("authorization", format!("Bearer {photos}"))
+        .header("content-type", "image/png")
+        .body(Body::from(&b"\x89PNG fake"[..]))
+        .unwrap();
+    let res = hub.0.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let blob: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let path = blob["path"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/photos",
+            Some(&photos),
+            &[],
+            Some(json!({"blob": path, "caption": "Beach"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let req = Request::builder()
+        .uri(format!("/v1/{path}:download"))
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = hub.0.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "image/png");
+    assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"\x89PNG fake");
+
+    // HTML never renders on the hub's origin.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs?owner=people/alex")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "text/html")
+        .body(Body::from("<script>alert(1)</script>"))
+        .unwrap();
+    let res = hub.0.clone().oneshot(req).await.unwrap();
+    let html: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let req = Request::builder()
+        .uri(format!("/v1/{}:download", html["path"].as_str().unwrap()))
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = hub.0.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.headers()["content-disposition"], "attachment");
+    assert_eq!(res.headers()["content-type"], "application/octet-stream");
+
+    // The app can't see Alex's personal file.
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/{}", html["path"].as_str().unwrap()),
+            Some(&photos),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = hub.call("GET", "/v1/blobs", Some(&photos), &[], None).await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+}

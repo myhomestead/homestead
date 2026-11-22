@@ -106,6 +106,15 @@ Sign-in and access (see `crates/hub/src/auth.rs`):
 | Devices and passkeys | `/v1/people/{id}/devices`, `/v1/people/{id}/passkeys` |
 | Revoke all access | `POST /v1/people/{id}:revokeAllAccess` |
 
+Files:
+
+| What | Route |
+| --- | --- |
+| Upload | `POST /v1/blobs?owner=` with the raw file and its `Content-Type` |
+| List, metadata | `GET /v1/blobs`, `GET /v1/blobs/{id}` |
+| Download | `GET /v1/blobs/{id}:download` |
+| Delete | `DELETE /v1/blobs/{id}` |
+
 Send tokens as `Authorization: Bearer <token>`.
 
 Collections: `people`, `photos`, `events`, `receipts`, `transactions`,

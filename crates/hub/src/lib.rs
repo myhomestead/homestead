@@ -16,9 +16,11 @@
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
 pub mod auth;
+pub mod blobs;
 
 use std::sync::Arc;
 
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -38,6 +40,13 @@ pub fn router(hub: Hub) -> Router {
         .route("/v1/homestead", get(auth::get_homestead))
         .route("/v1/types", get(list_types))
         .route("/v1/auth-events", get(auth::list_auth_events))
+        .route(
+            "/v1/blobs",
+            get(blobs::list)
+                .post(blobs::upload)
+                .layer(DefaultBodyLimit::max(homestead_core::blob::MAX_BLOB_BYTES)),
+        )
+        .route("/v1/blobs/{id}", get(blobs::get).delete(blobs::delete))
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
         .route(

@@ -80,6 +80,22 @@ Known gaps:
 - Browsers will need a cookie mode, since a page can't attach a bearer token
   to image requests. The invite landing page (`/i/{id}`) isn't built yet.
 
+## Files (built)
+
+- Uploads go to `POST /v1/blobs?owner=` as the raw body. They're stored
+  beside the database (`<db>.files/`) under their SHA-256 hash, so the same
+  bytes are stored once. Re-uploading the same file for the same owner
+  returns the existing blob.
+- Records point at files by path (`"blob": "blobs/b3f9…"`). Photos,
+  documents and receipt attachments use this.
+- Blobs have owners and follow the same visibility rules as records. Apps
+  need a `blobs:read` or `blobs:write` scope.
+- Downloads (`GET /v1/blobs/{id}:download`) send `nosniff` and a sandboxing
+  CSP. Anything other than common images, PDFs, plain text and media comes
+  back as an attachment, so an uploaded web page can't run on the hub's
+  origin.
+- Limit: 200 MB per file. Thumbnails aren't built yet.
+
 ## API conventions (built)
 
 Follows AEP (<https://aep.dev>):
@@ -112,8 +128,8 @@ Follows AEP (<https://aep.dev>):
 
 ## Next
 
-1. Blob storage for photos and documents (stored by content hash)
-2. The menu-bar app (Tauri) and the setup flow, including passkeys in the browser
+ for photos and documents (stored by content hash)
+1. The menu-bar app (Tauri) and the setup flow, including passkeys in the browser
 3. Surfaces, the invite landing page and cookie sessions, then the relay
 4. App manifests and the WASM handler runtime
 5. An MCP server for builder agents, possibly generated from the AEP surface

@@ -234,7 +234,8 @@ fn validate_scopes(scopes: &[String]) -> Result<()> {
     }
     for scope in scopes {
         let ok = scope.split_once(':').is_some_and(|(coll, level)| {
-            (coll == "*" || schema::collection(coll).is_ok()) && matches!(level, "read" | "write")
+            (coll == "*" || coll == "blobs" || schema::collection(coll).is_ok())
+                && matches!(level, "read" | "write")
         });
         if !ok {
             return Err(Error::invalid(format!(
