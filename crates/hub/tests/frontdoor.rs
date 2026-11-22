@@ -1,5 +1,7 @@
-//! The front door end to end: a relay, a hub that dials out to it, and a
-//! visitor who reaches the hub over TLS through the relay.
+//! The front door end to end: a relay, a hub that dials out to it over pinned
+//! TLS, and visitors who reach the hub through the relay — plus security tests
+//! for fingerprint verification, data-channel auth, open-redirect blocking,
+//! relay rate limiting, and IP-aware hub auth rate limiting.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,13 +9,17 @@ use std::time::Duration;
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use homestead_core::Store;
-use homestead_relay::{read_line, signed_message, Config as RelayConfig, Relay};
+use homestead_relay::{
+    hub_tls_config, read_line, relay_server_name, signed_message, Config as RelayConfig, Limits,
+    Relay,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt;
 
 /// Development certificates are self-signed, so the test client accepts
 /// any certificate. Real visitors check the Let's Encrypt one.
@@ -85,16 +91,20 @@ async fn https(
     Ok(out)
 }
 
-async fn plain(addr: std::net::SocketAddr, host: &str, path: &str) -> String {
+async fn plain_raw(addr: std::net::SocketAddr, raw: &str) -> String {
     let mut tcp = TcpStream::connect(addr).await.unwrap();
-    tcp.write_all(
-        format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
-    )
-    .await
-    .unwrap();
+    let _ = tcp.write_all(raw.as_bytes()).await;
     let mut out = String::new();
     let _ = tcp.read_to_string(&mut out).await;
     out
+}
+
+async fn plain(addr: std::net::SocketAddr, host: &str, path: &str) -> String {
+    plain_raw(
+        addr,
+        &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -103,12 +113,7 @@ async fn visitors_reach_the_hub_through_the_front_door() {
     std::fs::create_dir_all(&dir).unwrap();
 
     // The relay.
-    let relay = Relay::new(RelayConfig {
-        domain: "front.test".into(),
-        registry: dir.join("names.json"),
-        owner_key: None,
-    })
-    .unwrap();
+    let relay = Relay::new(RelayConfig::simple("front.test", dir.join("names.json"))).unwrap();
     let hubs = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -121,7 +126,7 @@ async fn visitors_reach_the_hub_through_the_front_door() {
     tokio::spawn(relay.clone().serve_tls(tls));
     tokio::spawn(relay.clone().serve_http(http));
 
-    // A Homestead with the front door on.
+    // A Homestead with the front door on, pinning the relay's TLS fingerprint.
     let db = dir.join("home.db").to_string_lossy().into_owned();
     {
         let store = Store::open(&db).unwrap();
@@ -132,8 +137,14 @@ async fn visitors_reach_the_hub_through_the_front_door() {
         store
             .put_setting(
                 "front_door",
-                &json!({"relay": hubs_addr.to_string(), "name": "ellis", "domain": "front.test", "certificates": "self-signed"})
-                    .to_string(),
+                &json!({
+                    "relay": hubs_addr.to_string(),
+                    "name": "ellis",
+                    "domain": "front.test",
+                    "certificates": "self-signed",
+                    "fingerprint": relay.fingerprint(),
+                })
+                .to_string(),
             )
             .unwrap();
     }
@@ -156,10 +167,30 @@ async fn visitors_reach_the_hub_through_the_front_door() {
         .await
         .unwrap();
     assert!(res.starts_with("HTTP/1.1 200"), "{res}");
+    assert!(
+        res.to_lowercase()
+            .contains("strict-transport-security: max-age=31536000; includesubdomains"),
+        "expected HSTS header on HTTPS front-door response: {res}"
+    );
     let body: Value = serde_json::from_str(res.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(body["display_name"], "Ellis Homestead");
     assert_eq!(body["front_door"]["status"]["state"], "connected");
     assert_eq!(body["front_door"]["origin"], "https://ellis.front.test");
+
+    // Localhost HTTP does NOT receive HSTS so desktop access stays plain HTTP.
+    {
+        let mut s = TcpStream::connect(running.addr).await.unwrap();
+        s.write_all(b"GET /v1/homestead HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(
+            !out.to_lowercase().contains("strict-transport-security"),
+            "localhost must not get HSTS: {out}"
+        );
+    }
 
     // The relay says the visitor is local here, but the front door is never
     // "this computer": local sign-in stays shut.
@@ -193,6 +224,21 @@ async fn visitors_reach_the_hub_through_the_front_door() {
     let res = plain(http_addr, "nobody.front.test", "/").await;
     assert!(res.starts_with("HTTP/1.1 503"), "{res}");
 
+    // Open-redirect and malformed Host attacks on port 80 are refused.
+    for attack in [
+        "GET / HTTP/1.1\r\nHost: evil.com/?x=.ellis.front.test\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: evil.com@.ellis.front.test\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: ellis.front.test\r\nHost: evil.com\r\nConnection: close\r\n\r\n",
+        "GET //evil.com HTTP/1.1\r\nHost: ellis.front.test\r\nConnection: close\r\n\r\n",
+    ] {
+        let res = plain_raw(http_addr, attack).await;
+        assert!(
+            !res.to_lowercase().contains("location: https://evil.com")
+                && !res.starts_with("HTTP/1.1 301"),
+            "port 80 redirect attack was not blocked: {res}"
+        );
+    }
+
     // No certificate for names that aren't this Homestead's.
     assert!(
         https(tls_addr, "chores.apps.ellis.front.test", "GET", "/", None)
@@ -200,10 +246,26 @@ async fn visitors_reach_the_hub_through_the_front_door() {
             .is_err()
     );
 
-    // Someone else can't take the name.
+    // Plain TCP (non-TLS) on the hub port is rejected.
+    {
+        let mut raw = TcpStream::connect(hubs_addr).await.unwrap();
+        let _ = raw.write_all(b"{\"hello\":1}\n").await;
+        let mut buf = [0u8; 64];
+        let n = raw.read(&mut buf).await.unwrap_or(0);
+        assert!(
+            !String::from_utf8_lossy(&buf[..n]).contains("challenge"),
+            "hub port must require TLS"
+        );
+    }
+
+    // Someone else can't take the name even over TLS.
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        hub_tls_config(relay.fingerprint()).unwrap(),
+    ));
     let other = SigningKey::from_bytes(&[7u8; 32]);
     let tcp = TcpStream::connect(hubs_addr).await.unwrap();
-    let (r, mut w) = tcp.into_split();
+    let tls_conn = connector.connect(relay_server_name(), tcp).await.unwrap();
+    let (r, mut w) = tokio::io::split(tls_conn);
     let mut r = BufReader::new(r);
     w.write_all(b"{\"hello\":1}\n").await.unwrap();
     let challenge = read_line(&mut r).await.unwrap()["challenge"]
@@ -228,4 +290,231 @@ async fn visitors_reach_the_hub_through_the_front_door() {
     assert_eq!(relay.connected(), ["ellis"]);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn hub_refuses_relay_with_wrong_fingerprint() {
+    let dir = std::env::temp_dir().join(format!("hs-fd-fp-{}", homestead_core::ids::random(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let relay = Relay::new(RelayConfig::simple("front.test", dir.join("names.json"))).unwrap();
+    let hubs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hubs_addr = hubs.local_addr().unwrap();
+    tokio::spawn(relay.clone().serve_hubs(hubs));
+
+    let wrong_fp = "0".repeat(64);
+    assert_ne!(wrong_fp, relay.fingerprint());
+    let db = dir.join("home.db").to_string_lossy().into_owned();
+    {
+        let store = Store::open(&db).unwrap();
+        store
+            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .unwrap();
+        store.put_setting("remote_access", "relay").unwrap();
+        store
+            .put_setting(
+                "front_door",
+                &json!({
+                    "relay": hubs_addr.to_string(),
+                    "name": "ellis",
+                    "domain": "front.test",
+                    "certificates": "self-signed",
+                    "fingerprint": wrong_fp,
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+        .await
+        .unwrap();
+
+    // Wait for the hub's first connection attempt to fail TLS verification.
+    let mut status = Value::Null;
+    for _ in 0..100 {
+        let mut s = TcpStream::connect(running.addr).await.unwrap();
+        s.write_all(b"GET /v1/homestead HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        if let Some(body) = out.split("\r\n\r\n").nth(1) {
+            if let Ok(v) = serde_json::from_str::<Value>(body) {
+                if v["front_door"]["status"]["state"] == "error" {
+                    status = v["front_door"]["status"].clone();
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("TLS verification failed"),
+        "{status}"
+    );
+    assert!(relay.connected().is_empty());
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn data_connection_requires_session_auth_and_preserves_pending_visitor() {
+    let dir = std::env::temp_dir().join(format!("hs-fd-auth-{}", homestead_core::ids::random(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let relay = Relay::new(RelayConfig::simple("front.test", dir.join("names.json"))).unwrap();
+    let hubs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (hubs_addr, http_addr) = (hubs.local_addr().unwrap(), http.local_addr().unwrap());
+    tokio::spawn(relay.clone().serve_hubs(hubs));
+    tokio::spawn(relay.clone().serve_http(http));
+
+    // Register a hub manually so we can control data dial-back timing.
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        hub_tls_config(relay.fingerprint()).unwrap(),
+    ));
+    let tcp = TcpStream::connect(hubs_addr).await.unwrap();
+    let tls_conn = connector.connect(relay_server_name(), tcp).await.unwrap();
+    let (r, mut w) = tokio::io::split(tls_conn);
+    let mut r = BufReader::new(r);
+    w.write_all(b"{\"hello\":1}\n").await.unwrap();
+    let challenge = read_line(&mut r).await.unwrap()["challenge"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let key = SigningKey::from_bytes(&[5u8; 32]);
+    let sig = key.sign(signed_message(&challenge, "ellis").as_bytes());
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let claim = json!({
+        "name": "ellis",
+        "public_key": b64(key.verifying_key().as_bytes()),
+        "signature": b64(&sig.to_bytes()),
+    });
+    w.write_all(format!("{claim}\n").as_bytes()).await.unwrap();
+    let ok = read_line(&mut r).await.unwrap();
+    let session_key = ok["session_key"].as_str().unwrap().to_string();
+
+    // Visitor connects on port 80; hub receives {"open": id}.
+    let visitor = tokio::spawn(async move { plain(http_addr, "ellis.front.test", "/hi").await });
+    let open = read_line(&mut r).await.unwrap();
+    let id = open["open"].as_str().unwrap().to_string();
+
+    // Attacker tries to claim the pending visitor without valid auth.
+    let bad_tcp = TcpStream::connect(hubs_addr).await.unwrap();
+    let mut bad_tls = connector
+        .connect(relay_server_name(), bad_tcp)
+        .await
+        .unwrap();
+    bad_tls
+        .write_all(format!("{}\n", json!({"data": id, "auth": "wrong"})).as_bytes())
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let n = bad_tls.read(&mut buf).await.unwrap_or(0);
+    assert_eq!(n, 0, "unauthenticated data claim must be closed");
+
+    // Legitimate hub can STILL claim the pending visitor with the right auth tag.
+    let good_tcp = TcpStream::connect(hubs_addr).await.unwrap();
+    let mut good_tls = connector
+        .connect(relay_server_name(), good_tcp)
+        .await
+        .unwrap();
+    let auth = homestead_relay::data_auth(&session_key, &id);
+    good_tls
+        .write_all(format!("{}\n", json!({"data": id, "auth": auth})).as_bytes())
+        .await
+        .unwrap();
+    let mut conn = BufReader::new(good_tls);
+    let header = read_line(&mut conn).await.unwrap();
+    assert_eq!(header["port"], 80);
+    conn.get_mut()
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        .await
+        .unwrap();
+    conn.get_mut().shutdown().await.unwrap();
+    let response = visitor.await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn relay_enforces_per_ip_rate_limit() {
+    let dir = std::env::temp_dir().join(format!("hs-fd-rl-{}", homestead_core::ids::random(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = RelayConfig::simple("front.test", dir.join("names.json"));
+    cfg.limits = Limits {
+        max_conns_per_ip_per_minute: 3,
+        ..Limits::default()
+    };
+    let relay = Relay::new(cfg).unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http.local_addr().unwrap();
+    tokio::spawn(relay.clone().serve_http(http));
+
+    // First 3 connections get a normal HTTP 503 response.
+    for i in 0..3 {
+        let res = plain(http_addr, "nobody.front.test", "/").await;
+        assert!(res.starts_with("HTTP/1.1 503"), "attempt {i}: {res}");
+    }
+    // 4th connection within the minute is dropped immediately.
+    let res = plain(http_addr, "nobody.front.test", "/").await;
+    assert!(res.is_empty(), "expected rate-limited drop, got: {res}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn hub_auth_rate_limit_is_isolated_per_client_ip() {
+    let store = Store::open_in_memory().unwrap();
+    store
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap();
+    let hub = homestead_hub::Hub::new(
+        store,
+        homestead_hub::Config {
+            origin: "https://ellis.front.test".into(),
+            setup_code: None,
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let router = homestead_hub::router(hub);
+
+    async fn send(router: axum::Router, ip: &str) -> axum::http::StatusCode {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/sessions:startPasskeySignIn")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(r#"{"person":"people/alex"}"#))
+            .unwrap();
+        req.extensions_mut()
+            .insert(homestead_hub::frontdoor::FrontDoorClient(format!(
+                "{ip}:50000"
+            )));
+        router.oneshot(req).await.unwrap().status()
+    }
+
+    // Attacker IP exhausts its 10 tries.
+    for _ in 0..10 {
+        let s = send(router.clone(), "203.0.113.10").await;
+        assert_eq!(s, axum::http::StatusCode::PRECONDITION_FAILED);
+    }
+    assert_eq!(
+        send(router.clone(), "203.0.113.10").await,
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Family member from a different IP is NOT locked out!
+    assert_eq!(
+        send(router.clone(), "198.51.100.22").await,
+        axum::http::StatusCode::PRECONDITION_FAILED
+    );
 }

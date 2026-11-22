@@ -237,11 +237,16 @@ pub async fn authorize(
 }
 
 /// `POST /oauth/token`, form-encoded.
-pub async fn token(State(hub): State<AppState>, body: axum::body::Bytes) -> Response {
+pub async fn token(
+    State(hub): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     let form: HashMap<String, String> = form_urlencoded(&body);
     let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+    let ip = crate::auth::client_ip(&headers);
     if let Err(e) = hub.limiter_check(
-        &format!("oauth-token:{}", get("client_id")),
+        &format!("oauth-token:{ip}:{}", get("client_id")),
         120,
         Duration::from_secs(60),
     ) {

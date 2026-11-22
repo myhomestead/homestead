@@ -1,18 +1,20 @@
 //! `homestead-relay`: the front door.
 //!
 //! Usage: `homestead-relay --domain front.example [--registry names.json]
-//! [--hubs 0.0.0.0:7835] [--tls 0.0.0.0:443] [--http 0.0.0.0:80]`
+//! [--tls-cert names.json.tls.pem] [--hubs 0.0.0.0:7835] [--tls 0.0.0.0:443]
+//! [--http 0.0.0.0:80]`
 //!
 //! Point a wildcard DNS record, `*.front.example`, at this machine.
 //! `--owner-key <base64>` makes it one Homestead's own: only that key can
 //! claim names.
 
-use homestead_relay::{Config, Relay};
+use homestead_relay::{Config, Limits, Relay};
 
 #[tokio::main]
 async fn main() {
     let mut domain = None;
     let mut registry = String::from("names.json");
+    let mut tls_cert = None;
     let mut hubs = String::from("0.0.0.0:7835");
     let mut tls = String::from("0.0.0.0:443");
     let mut http = String::from("0.0.0.0:80");
@@ -28,12 +30,13 @@ async fn main() {
         match arg.as_str() {
             "--domain" => domain = Some(value()),
             "--registry" => registry = value(),
+            "--tls-cert" => tls_cert = Some(value().into()),
             "--hubs" => hubs = value(),
             "--tls" => tls = value(),
             "--http" => http = value(),
             "--owner-key" => owner_key = Some(value()),
             _ => {
-                eprintln!("usage: homestead-relay --domain <domain> [--registry <file>] [--hubs <addr>] [--tls <addr>] [--http <addr>]");
+                eprintln!("usage: homestead-relay --domain <domain> [--registry <file>] [--tls-cert <file>] [--hubs <addr>] [--tls <addr>] [--http <addr>]");
                 std::process::exit(2);
             }
         }
@@ -46,9 +49,11 @@ async fn main() {
         domain: domain.clone(),
         registry: registry.into(),
         owner_key,
+        tls_cert,
+        limits: Limits::default(),
     })
     .unwrap_or_else(|e| {
-        eprintln!("could not read the name registry: {e}");
+        eprintln!("could not start the relay: {e}");
         std::process::exit(1);
     });
     let bind = |addr: String| async move {
@@ -65,8 +70,9 @@ async fn main() {
         bind(http.clone()).await,
     );
     println!(
-        "Front door for *.{domain}: hubs on {hubs}, visitors on {tls} (TLS) and {http} (HTTP)"
+        "Front door for *.{domain}: hubs on {hubs} (TLS), visitors on {tls} (TLS) and {http} (HTTP)"
     );
+    println!("Fingerprint: {}", relay.fingerprint());
     tokio::join!(
         relay.clone().serve_hubs(h),
         relay.clone().serve_tls(t),

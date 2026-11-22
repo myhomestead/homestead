@@ -50,10 +50,15 @@ describe both, and the manual way with a relay address someone gave you:
 ```http
 PATCH /v1/homestead
 {"remote_access": "relay",
- "front_door": {"relay": "front.example:7835", "name": "ellis"}}
+ "front_door": {"relay": "front.example:7835", "name": "ellis",
+                "fingerprint": "<64-char SHA-256 printed by homestead-relay>"}}
 ```
 
 - `domain` defaults to the relay's host name.
+- `fingerprint` pins the relay's hub-port TLS certificate (SHA-256). The
+  DigitalOcean wizard pins it automatically; manual relays print it at
+  startup. Both control and data connections to port 7835 run over TLS, and
+  data dial-backs authenticate with a per-session secret.
 - `certificates` is `acme` (Let's Encrypt, the default), `acme-staging`
   for trying things out, or `self-signed` for development.
 - It takes effect the next time the hub starts. The Homestead's address
@@ -64,9 +69,13 @@ PATCH /v1/homestead
 - On the computer itself, the desktop app still opens the console at
   `http://localhost:8787` and signs in with the local key.
 
-Certificates are kept in `<db>.certs/` with mode 0600 and renewed 60 days
-after they're issued. The Let's Encrypt account is kept in the hub's
-settings.
+Certificates are kept in `<db>.certs/` with mode 0600, checked every 12 hours
+(and whenever an app is installed), and renewed automatically 60 days after
+they're issued. Front-door HTTPS responses send
+`Strict-Transport-Security: max-age=31536000; includeSubDomains` (HSTS). The
+Let's Encrypt account is kept in the hub's settings, and `GET /v1/homestead`
+exposes the recommended `front_door.caa_record` so DNS can pin issuance to
+only this hub's ACME account.
 
 ## Through Cloudflare instead
 
@@ -135,10 +144,14 @@ Setup:
    locks the root password, turns off SSH, and opens only ports 80, 443
    and 7835.
 3. It waits for the server's address, then adds `ellis.example.com` and
-   `*.ellis.example.com` as A records. At Cloudflare they're "DNS only," so
-   traffic doesn't pass through Cloudflare.
-4. It waits until the relay answers, then turns the front door on for the
-   next start, with Let's Encrypt certificates.
+   `*.ellis.example.com` as A records (at Cloudflare they're "DNS only," so
+   traffic doesn't pass through Cloudflare), plus a DNS **CAA** record
+   pinning issuance for `ellis.example.com` and its subdomains to this hub's
+   own Let's Encrypt `accounturi` so even a compromised relay cannot mint a
+   certificate.
+4. It waits until the relay answers over TLS, pins its certificate
+   fingerprint, and turns the front door on for the next start, with Let's
+   Encrypt certificates.
 
 If something fails after the server exists, the server is deleted again.
 
@@ -160,26 +173,26 @@ homestead-relay --domain front.example --registry /var/lib/homestead/names.json 
   --hubs 0.0.0.0:7835 --tls 0.0.0.0:443 --http 0.0.0.0:80
 ```
 
-Point `front.example` and `*.front.example` at the machine. The relay keeps
-no data except the names file, which maps each name to its owner's public
-key.
+Point `front.example` and `*.front.example` at the machine. On first run it
+creates a persistent TLS key/cert (`<registry>.tls.pem`, or `--tls-cert`)
+for the hub port and prints its SHA-256 fingerprint. The relay keeps no data
+except the names file, which maps each name to its owner's public key.
 
-Limits: 256 visitors can wait on one hub at a time, and visitors get 10
-seconds to send their first bytes. Hubs that don't dial back within 10
-seconds lose the visitor.
+Limits: 1,024 active visitor connections globally, 64 concurrent and
+300/min per IP (IPv6 grouped by `/64`), 256 waiting per hub (32 per IP),
+64 concurrent hub handshakes, 10-second handshake/first-byte/dial-back
+timeouts, and 90-second control-link pong liveness timeout. The hub caps
+concurrent front-door visitors at 256 and enforces HTTP header and port-80
+timeouts.
 
 ## Not done yet
 
 - None of this has run against the real Cloudflare or DigitalOcean APIs;
   the tests use fakes of both.
 - Warnings when a server nears its included transfer.
-
 - **Not yet tried against Let's Encrypt itself.** The ACME code compiles
   and follows instant-acme's documented flow, but issuing a real
   certificate needs a public relay. Try `acme-staging` first.
-- The control connection to the relay is plain TCP. Traffic over it is
-  still end-to-end TLS, and names are protected by signatures. But someone
-  on the path could see which names are connected, or cut the connection.
-  Wrapping it in TLS to the relay's own certificate is next.
-- No per-visitor rate limits on the relay beyond the waiting cap.
+- Optional DNS-01 ACME for wildcard certificates (so sandbox previews can
+  also work over the relay without port 80).
 - Push notifications and SMS through the front door aren't built.

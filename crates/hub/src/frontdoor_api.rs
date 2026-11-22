@@ -105,6 +105,7 @@ pub async fn set_up(
                         name: name.clone(),
                         domain: domain.clone(),
                         certificates: "cloudflare".into(),
+                        fingerprint: String::new(),
                     };
                     save(&h, &s, "cloudflare")?;
                     Ok(out)

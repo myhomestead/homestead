@@ -1,9 +1,13 @@
 //! The front door: a relay that lets people reach a Homestead from anywhere
 //! without being able to read what passes through it.
 //!
+//! - The hub-facing port (default 7835) always speaks TLS with a persistent
+//!   certificate whose SHA-256 fingerprint the hub pins, so nothing on the path
+//!   can impersonate the relay or observe control traffic.
 //! - A hub keeps one **control connection** open to the relay. It proves it
 //!   holds the key for its name by signing a challenge, so a name can't be
-//!   taken over.
+//!   taken over, and receives a per-session secret for authenticating data
+//!   connections.
 //! - Browsers connect to the relay's **public TLS port** with a name like
 //!   `ellis.front.example` (or `chores.apps.ellis.front.example`). The relay
 //!   reads only the server name from the TLS ClientHello, asks the hub over
@@ -14,43 +18,48 @@
 //!   answer ACME HTTP-01 challenges for its own certificates and redirect
 //!   everything else to HTTPS.
 //!
-//! The hub-facing protocol is newline-delimited JSON:
+//! The hub-facing protocol is newline-delimited JSON over TLS:
 //!
 //! ```text
 //! hub → relay  {"hello": 1}
 //! relay → hub  {"challenge": "…", "domain": "front.example"}
 //! hub → relay  {"name": "ellis", "public_key": "<b64>", "signature": "<b64>"}
-//! relay → hub  {"ok": true, "host": "ellis.front.example"}   or {"error": "…"}
+//! relay → hub  {"ok": true, "host": "ellis.front.example", "session_key": "<hex>"}   or {"error": "…"}
 //! relay → hub  {"open": "<id>"}            per visitor; {"ping": 1} every 30 s
 //! hub → relay  {"pong": 1}
 //!
-//! data connection, hub → relay: {"data": "<id>"}
+//! data connection, hub → relay: {"data": "<id>", "auth": "<hex>"}
 //! relay → hub: {"client": "203.0.113.9:51000", "port": 443}, then raw bytes
 //! ```
 //!
-//! The signature covers `homestead-relay-v1:{challenge}:{name}`.
+//! The claim signature covers `homestead-relay-v1:{challenge}:{name}`.
+//! The data `auth` tag is `sha256("homestead-relay-data-v1:{session_key}:{id}")`.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio_rustls::TlsAcceptor;
 
-/// How long a visitor waits for the hub to dial back.
-const DIAL_BACK: Duration = Duration::from_secs(10);
-/// How long a visitor has to send its ClientHello or request head.
-const FIRST_BYTES: Duration = Duration::from_secs(10);
-const PING_EVERY: Duration = Duration::from_secs(30);
-/// Visitors waiting on one hub at once.
-const MAX_PENDING_PER_HUB: usize = 256;
+/// Maximum length of a JSON control/data line on the hub port.
 const MAX_LINE: usize = 4096;
+/// Maximum bytes buffered while peeking ClientHello SNI or HTTP Host.
+/// A single TLS record can be 5 + 16384 = 16389 bytes.
+const MAX_FIRST_BYTES: usize = 20 * 1024;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Names nobody can claim.
 const RESERVED: &[&str] = &[
@@ -68,13 +77,224 @@ const RESERVED: &[&str] = &[
     "support",
 ];
 
+/// Timeouts and DoS limits for the relay.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// How long a visitor waits for the hub to dial back.
+    pub dial_back: Duration,
+    /// How long a visitor has to send its ClientHello or HTTP request head.
+    pub first_bytes: Duration,
+    /// Timeout for TLS handshake and JSON setup messages on the hub port.
+    pub hub_handshake: Duration,
+    /// Interval between control-channel pings.
+    pub ping_every: Duration,
+    /// Close a hub control link if no pong arrives within this window.
+    pub pong_timeout: Duration,
+    /// Visitors waiting on one hub at once.
+    pub max_pending_per_hub: usize,
+    /// Visitors from one source IP waiting on a hub at once.
+    pub max_pending_per_ip: usize,
+    /// Global cap on concurrent active visitor connections.
+    pub max_active_connections: usize,
+    /// Global cap on concurrent in-flight handshakes on the hub port.
+    pub max_hub_handshakes: usize,
+    /// Concurrent active visitor connections allowed from one source IP.
+    pub max_conns_per_ip: usize,
+    /// New public connections allowed from one source IP per minute.
+    pub max_conns_per_ip_per_minute: usize,
+    /// Failed handshakes on the hub port allowed from one IP per minute.
+    pub max_hub_failures_per_ip_per_minute: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            dial_back: Duration::from_secs(10),
+            first_bytes: Duration::from_secs(10),
+            hub_handshake: Duration::from_secs(10),
+            ping_every: Duration::from_secs(30),
+            pong_timeout: Duration::from_secs(90),
+            max_pending_per_hub: 256,
+            max_pending_per_ip: 32,
+            max_active_connections: 1024,
+            max_hub_handshakes: 64,
+            max_conns_per_ip: 64,
+            max_conns_per_ip_per_minute: 300,
+            max_hub_failures_per_ip_per_minute: 20,
+        }
+    }
+}
+
 pub fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time byte slice equality.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// SHA-256 fingerprint (64 lowercase hex characters) of a DER-encoded certificate.
+pub fn cert_fingerprint(der: &[u8]) -> String {
+    hex_lower(&Sha256::digest(der))
+}
+
+/// Normalizes a SHA-256 certificate fingerprint (accepting optional `sha256:`
+/// prefix and `:` separators) into 64 lowercase hex characters.
+pub fn normalize_fingerprint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed);
+    let cleaned: String = rest
+        .chars()
+        .filter(|c| !matches!(c, ':' | ' ' | '\t' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() == 64 && cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Authentication tag for a hub data connection claiming visitor `id`.
+pub fn data_auth(session_key: &str, id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"homestead-relay-data-v1:");
+    hasher.update(session_key.as_bytes());
+    hasher.update(b":");
+    hasher.update(id.as_bytes());
+    hex_lower(&hasher.finalize())
 }
 
 /// What the hub signs to prove it holds the key for `name`.
 pub fn signed_message(challenge: &str, name: &str) -> String {
     format!("homestead-relay-v1:{challenge}:{name}")
+}
+
+/// TLS client configuration for hubs connecting to a relay whose certificate
+/// matches `expected_fingerprint` (SHA-256 hex of its DER leaf certificate).
+pub fn hub_tls_config(expected_fingerprint: &str) -> Result<rustls::ClientConfig, String> {
+    let expected = normalize_fingerprint(expected_fingerprint)
+        .ok_or_else(|| "fingerprint must be a 64-character hex SHA-256 digest".to_string())?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedCertVerifier {
+        expected: Some(expected),
+        seen: None,
+        provider: provider.clone(),
+    });
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
+/// TLS client configuration used once during automated provisioning to inspect
+/// a newly created relay's certificate fingerprint while still verifying TLS
+/// handshake signatures.
+pub fn probe_tls_config(seen_fingerprint: Arc<Mutex<Option<String>>>) -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(PinnedCertVerifier {
+        expected: None,
+        seen: Some(seen_fingerprint),
+        provider: provider.clone(),
+    });
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth()
+}
+
+/// ServerName used by hubs when connecting to a relay over TLS.
+pub fn relay_server_name() -> ServerName<'static> {
+    ServerName::try_from("homestead-relay".to_string()).expect("valid server name")
+}
+
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    expected: Option<String>,
+    seen: Option<Arc<Mutex<Option<String>>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let actual = cert_fingerprint(end_entity.as_ref());
+        if let Some(seen) = &self.seen {
+            *seen.lock().expect("fingerprint lock") = Some(actual.clone());
+        }
+        if let Some(expected) = &self.expected {
+            if !ct_eq(actual.as_bytes(), expected.as_bytes()) {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Other(rustls::OtherError(Arc::new(
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "relay TLS certificate fingerprint mismatch",
+                        ),
+                    ))),
+                ));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -88,6 +308,16 @@ pub fn valid_name(name: &str) -> bool {
         && !RESERVED.contains(&name)
 }
 
+/// Validates a single DNS label (e.g. an app or sandbox-preview label).
+pub fn valid_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The domain hubs get names under, such as `front.example`.
@@ -97,6 +327,130 @@ pub struct Config {
     /// If set, only this public key (base64) may claim names: a relay made
     /// for one Homestead.
     pub owner_key: Option<String>,
+    /// PEM file holding the relay's TLS key and certificate for the hub port.
+    /// Defaults to `<registry>.tls.pem`.
+    pub tls_cert: Option<PathBuf>,
+    /// Timeouts and DoS protection limits.
+    pub limits: Limits,
+}
+
+impl Config {
+    pub fn simple(domain: impl Into<String>, registry: impl Into<PathBuf>) -> Self {
+        Config {
+            domain: domain.into(),
+            registry: registry.into(),
+            owner_key: None,
+            tls_cert: None,
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// Normalizes an IP address for rate-limiting (IPv6 is grouped by `/64` prefix).
+fn rate_bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let mut segs = v6.segments();
+            segs[4] = 0;
+            segs[5] = 0;
+            segs[6] = 0;
+            segs[7] = 0;
+            IpAddr::V6(std::net::Ipv6Addr::from(segs))
+        }
+    }
+}
+
+#[derive(Default)]
+struct RateLimiter {
+    hits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    fn allow(&self, ip: IpAddr, max: usize, window: Duration) -> bool {
+        if max == 0 {
+            return false;
+        }
+        let key = rate_bucket_ip(ip);
+        let mut map = self.hits.lock().expect("rate lock");
+        if map.len() > 10_000 {
+            map.retain(|_, q| q.back().is_some_and(|t| t.elapsed() < window));
+        }
+        let q = map.entry(key).or_default();
+        while q.front().is_some_and(|t| t.elapsed() >= window) {
+            q.pop_front();
+        }
+        if q.len() >= max {
+            return false;
+        }
+        q.push_back(Instant::now());
+        true
+    }
+
+    fn is_limited(&self, ip: IpAddr, max: usize, window: Duration) -> bool {
+        if max == 0 {
+            return true;
+        }
+        let key = rate_bucket_ip(ip);
+        let mut map = self.hits.lock().expect("rate lock");
+        let Some(q) = map.get_mut(&key) else {
+            return false;
+        };
+        while q.front().is_some_and(|t| t.elapsed() >= window) {
+            q.pop_front();
+        }
+        if q.is_empty() {
+            map.remove(&key);
+            return false;
+        }
+        q.len() >= max
+    }
+
+    fn record(&self, ip: IpAddr, window: Duration) {
+        let key = rate_bucket_ip(ip);
+        let mut map = self.hits.lock().expect("rate lock");
+        if map.len() > 10_000 {
+            map.retain(|_, q| q.back().is_some_and(|t| t.elapsed() < window));
+        }
+        let q = map.entry(key).or_default();
+        while q.front().is_some_and(|t| t.elapsed() >= window) {
+            q.pop_front();
+        }
+        q.push_back(Instant::now());
+    }
+}
+
+struct IpGuard {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    key: IpAddr,
+}
+
+impl IpGuard {
+    fn try_acquire(counts: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr, max: usize) -> Option<Self> {
+        let key = rate_bucket_ip(ip);
+        let mut map = counts.lock().expect("ip count lock");
+        let count = map.entry(key).or_insert(0);
+        if *count >= max {
+            return None;
+        }
+        *count += 1;
+        Some(IpGuard {
+            counts: counts.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for IpGuard {
+    fn drop(&mut self) {
+        let mut map = self.counts.lock().expect("ip count lock");
+        if let Some(c) = map.get_mut(&self.key) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 struct Pending {
@@ -104,10 +458,15 @@ struct Pending {
     first: Vec<u8>,
     client: SocketAddr,
     port: u16,
+    session_key: String,
+    _active_permit: OwnedSemaphorePermit,
+    _ip_guard: IpGuard,
 }
 
 struct HubLink {
     opens: mpsc::Sender<String>,
+    session_key: String,
+    replaced: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -124,20 +483,55 @@ pub struct Relay {
     config: Arc<Config>,
     inner: Arc<Mutex<Inner>>,
     registry: Arc<Mutex<HashMap<String, String>>>,
+    hub_tls: TlsAcceptor,
+    fingerprint: Arc<String>,
+    active_sem: Arc<Semaphore>,
+    hub_handshake_sem: Arc<Semaphore>,
+    ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    visitor_rates: Arc<RateLimiter>,
+    hub_fail_rates: Arc<RateLimiter>,
 }
 
 impl Relay {
     pub fn new(config: Config) -> std::io::Result<Relay> {
         let registry = match std::fs::read_to_string(&config.registry) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+            Ok(s) => serde_json::from_str(&s).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt name registry {}: {e}", config.registry.display()),
+                )
+            })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(e),
         };
+        let (chain, key, fingerprint) = load_or_create_tls_cert(&config)?;
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let active_sem = Arc::new(Semaphore::new(config.limits.max_active_connections.max(1)));
+        let hub_handshake_sem = Arc::new(Semaphore::new(config.limits.max_hub_handshakes.max(1)));
         Ok(Relay {
             config: Arc::new(config),
             inner: Arc::default(),
             registry: Arc::new(Mutex::new(registry)),
+            hub_tls: TlsAcceptor::from(Arc::new(tls_cfg)),
+            fingerprint: Arc::new(fingerprint),
+            active_sem,
+            hub_handshake_sem,
+            ip_counts: Arc::default(),
+            visitor_rates: Arc::default(),
+            hub_fail_rates: Arc::default(),
         })
+    }
+
+    /// SHA-256 fingerprint (64 lowercase hex chars) of the relay's hub-port TLS certificate.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
     }
 
     /// Names of hubs connected now.
@@ -154,15 +548,25 @@ impl Relay {
         v
     }
 
-    /// Serves hubs (control and data connections) on `listener`.
+    /// Serves hubs (TLS control and data connections) on `listener`.
     pub async fn serve_hubs(self, listener: TcpListener) {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
+                continue;
+            };
+            if self.hub_fail_rates.is_limited(
+                peer.ip(),
+                self.config.limits.max_hub_failures_per_ip_per_minute,
+                RATE_WINDOW,
+            ) {
+                continue;
+            }
+            let Ok(permit) = self.hub_handshake_sem.clone().try_acquire_owned() else {
                 continue;
             };
             let relay = self.clone();
             tokio::spawn(async move {
-                let _ = relay.hub_connection(stream).await;
+                let _ = relay.hub_connection(stream, peer, permit).await;
             });
         }
     }
@@ -183,9 +587,28 @@ impl Relay {
             let Ok((stream, client)) = listener.accept().await else {
                 continue;
             };
+            if !self.visitor_rates.allow(
+                client.ip(),
+                self.config.limits.max_conns_per_ip_per_minute,
+                RATE_WINDOW,
+            ) {
+                continue;
+            }
+            let Ok(active_permit) = self.active_sem.clone().try_acquire_owned() else {
+                continue;
+            };
+            let Some(ip_guard) = IpGuard::try_acquire(
+                &self.ip_counts,
+                client.ip(),
+                self.config.limits.max_conns_per_ip,
+            ) else {
+                continue;
+            };
             let relay = self.clone();
             tokio::spawn(async move {
-                let _ = relay.visitor(stream, client, port).await;
+                let _ = relay
+                    .visitor(stream, client, port, active_permit, ip_guard)
+                    .await;
             });
         }
     }
@@ -195,9 +618,11 @@ impl Relay {
         mut stream: TcpStream,
         client: SocketAddr,
         port: u16,
+        active_permit: OwnedSemaphorePermit,
+        ip_guard: IpGuard,
     ) -> std::io::Result<()> {
         let mut first = Vec::with_capacity(2048);
-        let host = tokio::time::timeout(FIRST_BYTES, async {
+        let host = tokio::time::timeout(self.config.limits.first_bytes, async {
             let mut buf = [0u8; 4096];
             loop {
                 let n = stream.read(&mut buf).await?;
@@ -213,7 +638,7 @@ impl Relay {
                 match found {
                     Parsed::Host(h) => return Ok(Some(h)),
                     Parsed::Invalid => return Ok(None),
-                    Parsed::NeedMore if first.len() > 16 * 1024 => return Ok(None),
+                    Parsed::NeedMore if first.len() > MAX_FIRST_BYTES => return Ok(None),
                     Parsed::NeedMore => {}
                 }
             }
@@ -223,20 +648,35 @@ impl Relay {
         let Some(host) = host else { return Ok(()) };
         let Some(name) = self.name_for(&host) else {
             if port == 80 {
-                let _ = stream
-                    .write_all(
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    stream.write_all(
                         b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                    )
-                    .await;
+                    ),
+                )
+                .await;
             }
             return Ok(());
         };
         let id = random_id();
+        let client_bucket = rate_bucket_ip(client.ip());
         let opens = {
             let mut inner = self.inner.lock().expect("relay lock");
-            let waiting = inner.pending.values().filter(|(n, _)| n == &name).count();
-            match inner.hubs.get(&name).map(|l| l.opens.clone()) {
-                Some(opens) if waiting < MAX_PENDING_PER_HUB => {
+            let waiting_hub = inner.pending.values().filter(|(n, _)| n == &name).count();
+            let waiting_ip = inner
+                .pending
+                .values()
+                .filter(|(_, p)| rate_bucket_ip(p.client.ip()) == client_bucket)
+                .count();
+            match inner
+                .hubs
+                .get(&name)
+                .map(|l| (l.opens.clone(), l.session_key.clone()))
+            {
+                Some((opens, session_key))
+                    if waiting_hub < self.config.limits.max_pending_per_hub
+                        && waiting_ip < self.config.limits.max_pending_per_ip =>
+                {
                     inner.pending.insert(
                         id.clone(),
                         (
@@ -246,6 +686,9 @@ impl Relay {
                                 first,
                                 client,
                                 port,
+                                session_key,
+                                _active_permit: active_permit,
+                                _ip_guard: ip_guard,
                             },
                         ),
                     );
@@ -259,108 +702,229 @@ impl Relay {
             Ok(o) => o,
             Err(mut stream) => {
                 if port == 80 {
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nThis Homestead isn't connected right now.\n")
-                        .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nThis Homestead isn't connected right now.\n"),
+                    )
+                    .await;
                 }
                 return Ok(());
             }
         };
-        if opens.send(id.clone()).await.is_err() {
+        if opens.try_send(id.clone()).is_err() {
             self.inner.lock().expect("relay lock").pending.remove(&id);
             return Ok(());
         }
         // Drop the visitor if the hub doesn't dial back in time.
         let inner = self.inner.clone();
+        let dial_back = self.config.limits.dial_back;
         tokio::spawn(async move {
-            tokio::time::sleep(DIAL_BACK).await;
+            tokio::time::sleep(dial_back).await;
             inner.lock().expect("relay lock").pending.remove(&id);
         });
         Ok(())
     }
 
-    /// `ellis.front.example` and `x.apps.ellis.front.example` both belong
-    /// to `ellis`.
-    fn name_for(&self, host: &str) -> Option<String> {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let host = host.split(':').next().unwrap_or("");
-        let rest = host.strip_suffix(&format!(".{}", self.config.domain))?;
-        let name = rest.rsplit('.').next()?;
-        valid_name(name).then(|| name.to_string())
+    /// Maps a validated host name to its Homestead name.
+    /// Accepts `{name}.{domain}` and `{label}.apps.{name}.{domain}` only.
+    pub fn name_for(&self, host: &str) -> Option<String> {
+        if host.is_empty() || host.len() > 253 {
+            return None;
+        }
+        // Strip an optional valid :port suffix.
+        let bare = match host.split_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                    return None;
+                }
+                h
+            }
+            None => host,
+        };
+        let bare = bare.strip_suffix('.').unwrap_or(bare);
+        if bare.is_empty()
+            || !bare
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+        let lower = bare.to_ascii_lowercase();
+        let domain = self.config.domain.to_ascii_lowercase();
+        let rest = lower.strip_suffix(&format!(".{domain}"))?;
+        let labels: Vec<&str> = rest.split('.').collect();
+        match labels.as_slice() {
+            [name] if valid_name(name) => Some((*name).to_string()),
+            [app, "apps", name] if valid_dns_label(app) && valid_name(name) => {
+                Some((*name).to_string())
+            }
+            _ => None,
+        }
     }
 
-    async fn hub_connection(&self, stream: TcpStream) -> std::io::Result<()> {
-        let (read, mut write) = stream.into_split();
+    async fn hub_connection(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        handshake_permit: OwnedSemaphorePermit,
+    ) -> std::io::Result<()> {
+        let _ = stream.set_nodelay(true);
+        let hs = self.config.limits.hub_handshake;
+        let tls = match tokio::time::timeout(hs, self.hub_tls.accept(stream)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                self.hub_fail_rates.record(peer.ip(), RATE_WINDOW);
+                return Ok(());
+            }
+        };
+        let (read, mut write) = tokio::io::split(tls);
         let mut lines = BufReader::new(read);
-        let first = read_line(&mut lines).await?;
+        let first = match tokio::time::timeout(hs, read_line(&mut lines)).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                self.hub_fail_rates.record(peer.ip(), RATE_WINDOW);
+                return Ok(());
+            }
+        };
         if let Some(id) = first.get("data").and_then(Value::as_str) {
-            let pending = self.inner.lock().expect("relay lock").pending.remove(id);
+            let auth = first.get("auth").and_then(Value::as_str).unwrap_or("");
+            let pending = {
+                let mut inner = self.inner.lock().expect("relay lock");
+                let valid = inner
+                    .pending
+                    .get(id)
+                    .is_some_and(|(_, p)| ct_eq(auth.as_bytes(), data_auth(&p.session_key, id).as_bytes()));
+                if valid {
+                    inner.pending.remove(id)
+                } else {
+                    None
+                }
+            };
             let Some((_, mut p)) = pending else {
+                self.hub_fail_rates.record(peer.ip(), RATE_WINDOW);
                 return Ok(());
             };
+            drop(handshake_permit);
             let header = json!({"client": p.client.to_string(), "port": p.port});
-            write.write_all(format!("{header}\n").as_bytes()).await?;
-            write.write_all(&p.first).await?;
-            // Anything the hub sent after its first line was already buffered.
-            let buffered = lines.buffer().to_vec();
-            if !buffered.is_empty() {
-                p.visitor.write_all(&buffered).await?;
-            }
-            let mut hub = lines
-                .into_inner()
-                .reunite(write)
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            tokio::time::timeout(hs, async {
+                write.write_all(format!("{header}\n").as_bytes()).await?;
+                write.write_all(&p.first).await?;
+                let buffered = lines.buffer().to_vec();
+                if !buffered.is_empty() {
+                    p.visitor.write_all(&buffered).await?;
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "data write timeout"))??;
+            let mut hub = lines.into_inner().unsplit(write);
             let _ = tokio::io::copy_bidirectional(&mut p.visitor, &mut hub).await;
             return Ok(());
         }
         if first.get("hello").is_none() {
+            self.hub_fail_rates.record(peer.ip(), RATE_WINDOW);
             return Ok(());
         }
         let challenge = random_id();
-        send(
-            &mut write,
-            &json!({"challenge": challenge, "domain": self.config.domain}),
+        tokio::time::timeout(
+            hs,
+            send(
+                &mut write,
+                &json!({"challenge": challenge, "domain": self.config.domain}),
+            ),
         )
-        .await?;
-        let claim = read_line(&mut lines).await?;
-        let name = match self.check_claim(&challenge, &claim) {
-            Ok(name) => name,
-            Err(why) => {
-                send(&mut write, &json!({"error": why})).await?;
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "challenge timeout"))??;
+        let claim = match tokio::time::timeout(hs, read_line(&mut lines)).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                self.hub_fail_rates.record(peer.ip(), RATE_WINDOW);
                 return Ok(());
             }
         };
-        let (tx, mut rx) = mpsc::channel::<String>(MAX_PENDING_PER_HUB);
+        let name = match self.check_claim(&challenge, &claim) {
+            Ok(name) => name,
+            Err(why) => {
+                self.hub_fail_rates.record(peer.ip(), RATE_WINDOW);
+                let _ = tokio::time::timeout(hs, send(&mut write, &json!({"error": why}))).await;
+                return Ok(());
+            }
+        };
+        let session_key = random_secret();
+        let (tx, mut rx) = mpsc::channel::<String>(self.config.limits.max_pending_per_hub.max(1));
+        let replaced = Arc::new(Notify::new());
         let (gone_tx, mut gone_rx) = oneshot::channel::<()>();
         {
             let mut inner = self.inner.lock().expect("relay lock");
-            // A newer connection for the same name replaces the old one.
-            inner
-                .hubs
-                .insert(name.clone(), HubLink { opens: tx.clone() });
+            // A newer connection for the same name replaces the old one cleanly.
+            if let Some(old) = inner.hubs.insert(
+                name.clone(),
+                HubLink {
+                    opens: tx.clone(),
+                    session_key: session_key.clone(),
+                    replaced: replaced.clone(),
+                },
+            ) {
+                old.replaced.notify_one();
+            }
         }
-        send(
-            &mut write,
-            &json!({"ok": true, "host": format!("{name}.{}", self.config.domain)}),
+        tokio::time::timeout(
+            hs,
+            send(
+                &mut write,
+                &json!({
+                    "ok": true,
+                    "host": format!("{name}.{}", self.config.domain),
+                    "session_key": session_key,
+                }),
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ok timeout"))??;
+        drop(handshake_permit);
 
-        // Read pongs; notice when the hub goes away.
-        tokio::spawn(async move {
-            while read_line(&mut lines).await.is_ok() {}
+        // Read pongs and track liveness; notice when the hub goes away.
+        let last_pong = Arc::new(Mutex::new(Instant::now()));
+        let pong_seen = last_pong.clone();
+        let reader = tokio::spawn(async move {
+            while let Ok(msg) = read_line(&mut lines).await {
+                if msg.get("pong").is_some() {
+                    *pong_seen.lock().expect("pong lock") = Instant::now();
+                }
+            }
             let _ = gone_tx.send(());
         });
-        let mut ping = tokio::time::interval(PING_EVERY);
+        let mut ping = tokio::time::interval(self.config.limits.ping_every);
+        // Consume the immediate first tick so we start pinging after `ping_every`.
+        ping.tick().await;
+        let pong_timeout = self.config.limits.pong_timeout;
         let result = loop {
             tokio::select! {
                 id = rx.recv() => match id {
-                    Some(id) => if let Err(e) = send(&mut write, &json!({"open": id})).await { break Err(e) },
+                    Some(id) => {
+                        match tokio::time::timeout(hs, send(&mut write, &json!({"open": id}))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => break Err(e),
+                            Err(_) => break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "open write timeout")),
+                        }
+                    }
                     None => break Ok(()),
                 },
-                _ = ping.tick() => if let Err(e) = send(&mut write, &json!({"ping": 1})).await { break Err(e) },
+                _ = ping.tick() => {
+                    if last_pong.lock().expect("pong lock").elapsed() > pong_timeout {
+                        break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "hub ping timeout"));
+                    }
+                    match tokio::time::timeout(hs, send(&mut write, &json!({"ping": 1}))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => break Err(e),
+                        Err(_) => break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ping write timeout")),
+                    }
+                },
+                _ = replaced.notified() => break Ok(()),
                 _ = &mut gone_rx => break Ok(()),
             }
         };
+        reader.abort();
         let mut inner = self.inner.lock().expect("relay lock");
         if inner
             .hubs
@@ -418,7 +982,7 @@ impl Relay {
             None => {
                 registry.insert(name.clone(), public);
                 let text = serde_json::to_string_pretty(&*registry).expect("json");
-                std::fs::write(&self.config.registry, text)
+                atomic_write(&self.config.registry, text.as_bytes(), false)
                     .map_err(|e| format!("couldn't save the name: {e}"))?;
             }
         }
@@ -426,8 +990,74 @@ impl Relay {
     }
 }
 
+fn atomic_write(path: &Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), random_id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    let mut file = opts.open(&tmp)?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn load_or_create_tls_cert(
+    config: &Config,
+) -> std::io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String)> {
+    let explicit = config.tls_cert.is_some();
+    let path = config
+        .tls_cert
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("{}.tls.pem", config.registry.display())));
+    let pem = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let ck = rcgen::generate_simple_self_signed(vec!["homestead-relay".to_string()])
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let pem = format!("{}{}", ck.signing_key.serialize_pem(), ck.cert.pem()).into_bytes();
+            let can_save = explicit
+                || path
+                    .parent()
+                    .is_some_and(|p| p.as_os_str().is_empty() || p.exists());
+            if can_save {
+                atomic_write(&path, &pem, true)?;
+            }
+            pem
+        }
+        Err(e) => return Err(e),
+    };
+    let key = PrivateKeyDer::from_pem_slice(&pem)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<_, _>>()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    if chain.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "relay TLS file contains no certificate",
+        ));
+    }
+    let fingerprint = cert_fingerprint(chain[0].as_ref());
+    Ok((chain, key, fingerprint))
+}
+
 async fn send(w: &mut (impl AsyncWrite + Unpin), v: &Value) -> std::io::Result<()> {
-    w.write_all(format!("{v}\n").as_bytes()).await
+    w.write_all(format!("{v}\n").as_bytes()).await?;
+    w.flush().await
 }
 
 /// Reads one JSON line, refusing long ones.
@@ -464,7 +1094,13 @@ pub async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>) -> std::io::R
 fn random_id() -> String {
     use rand::Rng;
     let bytes: [u8; 16] = rand::thread_rng().gen();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex_lower(&bytes)
+}
+
+fn random_secret() -> String {
+    use rand::Rng;
+    let bytes: [u8; 32] = rand::thread_rng().gen();
+    hex_lower(&bytes)
 }
 
 #[derive(Debug, PartialEq)]
@@ -545,6 +1181,7 @@ pub fn sni(data: &[u8]) -> Parsed {
 }
 
 /// The `Host` header from an HTTP/1 request head.
+/// Rejects malformed request lines, duplicate `Host` headers, or invalid host characters.
 pub fn http_host(data: &[u8]) -> Parsed {
     let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
         return if data.len() > 8192 {
@@ -556,15 +1193,43 @@ pub fn http_host(data: &[u8]) -> Parsed {
     let Ok(head) = std::str::from_utf8(&data[..end]) else {
         return Parsed::Invalid;
     };
-    head.lines()
-        .skip(1)
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("host")
-                .then(|| v.trim().to_string())
-        })
-        .map_or(Parsed::Invalid, Parsed::Host)
+    let mut lines = head.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return Parsed::Invalid;
+    };
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Parsed::Invalid;
+    };
+    if method.is_empty()
+        || target.is_empty()
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
+        return Parsed::Invalid;
+    }
+    let mut found: Option<String> = None;
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else {
+            return Parsed::Invalid;
+        };
+        if k.trim().eq_ignore_ascii_case("host") {
+            if found.is_some() {
+                return Parsed::Invalid;
+            }
+            let val = v.trim();
+            if val.is_empty()
+                || !val
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+            {
+                return Parsed::Invalid;
+            }
+            found = Some(val.to_string());
+        }
+    }
+    found.map_or(Parsed::Invalid, Parsed::Host)
 }
 
 struct Reader<'a> {
@@ -618,6 +1283,21 @@ mod tests {
             http_host(b"GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n"),
             Parsed::Invalid
         );
+        // Reject duplicate Host headers and unsafe characters.
+        assert_eq!(
+            http_host(
+                b"GET / HTTP/1.1\r\nHost: ellis.front.example\r\nHost: evil.example\r\n\r\n"
+            ),
+            Parsed::Invalid
+        );
+        assert_eq!(
+            http_host(b"GET / HTTP/1.1\r\nHost: evil.com/?x=.ellis.front.example\r\n\r\n"),
+            Parsed::Invalid
+        );
+        assert_eq!(
+            http_host(b"GET / HTTP/1.1\r\nHost: evil.com@.ellis.front.example\r\n\r\n"),
+            Parsed::Invalid
+        );
     }
 
     #[test]
@@ -650,19 +1330,115 @@ mod tests {
 
     #[test]
     fn hosts_map_to_names() {
-        let r = Relay::new(Config {
-            domain: "front.example".into(),
-            registry: "/nonexistent/x.json".into(),
-            owner_key: None,
-        })
-        .unwrap();
+        let r = Relay::new(Config::simple("front.example", "/nonexistent/x.json")).unwrap();
         assert_eq!(r.name_for("ellis.front.example"), Some("ellis".into()));
         assert_eq!(
             r.name_for("chores.apps.ellis.front.example"),
             Some("ellis".into())
         );
+        assert_eq!(
+            r.name_for("chores--sb1.apps.ellis.front.example"),
+            Some("ellis".into())
+        );
         assert_eq!(r.name_for("Ellis.Front.Example:443"), Some("ellis".into()));
         assert_eq!(r.name_for("front.example"), None);
         assert_eq!(r.name_for("ellis.elsewhere.example"), None);
+        // Arbitrary subdomains or malformed hosts are rejected.
+        assert_eq!(r.name_for("foo.ellis.front.example"), None);
+        assert_eq!(r.name_for("a.b.apps.ellis.front.example"), None);
+        assert_eq!(r.name_for("evil.com/.ellis.front.example"), None);
+        assert_eq!(r.name_for("ellis.front.example:notaport"), None);
+        assert_eq!(r.name_for("-bad.apps.ellis.front.example"), None);
+    }
+
+    #[test]
+    fn fingerprint_normalization() {
+        let fp = "a".repeat(64);
+        assert_eq!(normalize_fingerprint(&fp), Some(fp.clone()));
+        assert_eq!(
+            normalize_fingerprint(&format!("SHA256:{}", "AA:".repeat(32))),
+            Some(fp)
+        );
+        assert_eq!(normalize_fingerprint("short"), None);
+        assert_eq!(normalize_fingerprint(&"g".repeat(64)), None);
+    }
+
+    #[test]
+    fn corrupt_registry_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("hs-relay-bad-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("names.json");
+        std::fs::write(&reg, b"{not valid json").unwrap();
+        assert!(Relay::new(Config::simple("front.example", &reg)).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_handshake_times_out_for_silent_peer() {
+        let dir = std::env::temp_dir().join(format!("hs-relay-to-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::simple("front.test", dir.join("names.json"));
+        cfg.limits.hub_handshake = Duration::from_millis(120);
+        let relay = Relay::new(cfg).unwrap();
+        let hubs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = hubs.local_addr().unwrap();
+        tokio::spawn(relay.clone().serve_hubs(hubs));
+
+        // Silent TCP client on the hub port should be dropped after hub_handshake.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+            .await
+            .expect("relay should close idle handshake");
+        assert!(matches!(res, Ok(0) | Err(_)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn pong_timeout_drops_dead_hub() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let dir = std::env::temp_dir().join(format!("hs-relay-pong-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::simple("front.test", dir.join("names.json"));
+        cfg.limits.ping_every = Duration::from_millis(50);
+        cfg.limits.pong_timeout = Duration::from_millis(120);
+        let relay = Relay::new(cfg).unwrap();
+        let hubs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = hubs.local_addr().unwrap();
+        tokio::spawn(relay.clone().serve_hubs(hubs));
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(
+            hub_tls_config(relay.fingerprint()).unwrap(),
+        ));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = connector.connect(relay_server_name(), tcp).await.unwrap();
+        let (r, mut w) = tokio::io::split(tls);
+        let mut r = BufReader::new(r);
+        w.write_all(b"{\"hello\":1}\n").await.unwrap();
+        let challenge = read_line(&mut r).await.unwrap()["challenge"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let sig = key.sign(signed_message(&challenge, "ellis").as_bytes());
+        let claim = json!({
+            "name": "ellis",
+            "public_key": b64(key.verifying_key().as_bytes()),
+            "signature": b64(&sig.to_bytes()),
+        });
+        w.write_all(format!("{claim}\n").as_bytes()).await.unwrap();
+        let ok = read_line(&mut r).await.unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(relay.connected(), ["ellis"]);
+
+        // Never answer pings; relay should evict the dead hub.
+        for _ in 0..40 {
+            if relay.connected().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(relay.connected().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

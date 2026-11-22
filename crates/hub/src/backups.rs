@@ -160,8 +160,9 @@ pub async fn create_recovery_key(State(hub): State<AppState>, Auth(who): Auth) -
 }
 
 /// `POST /v1/sessions:recover`: the recovery key signs in the first admin.
-pub(crate) fn recover(hub: &Hub, body: &Value) -> ApiResult {
-    hub.limiter_check("recover", 5, Duration::from_secs(60 * 60))?;
+pub(crate) fn recover(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
+    hub.limiter_check(&format!("recover:{client_ip}"), 5, Duration::from_secs(60 * 60))?;
+    hub.limiter_check("recover-global", 100, Duration::from_secs(60 * 60))?;
     let key = body
         .get("recovery_key")
         .and_then(Value::as_str)

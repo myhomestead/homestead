@@ -18,19 +18,34 @@ use axum::Router;
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use homestead_core::{Error, Result};
-use homestead_relay::{read_line, signed_message, valid_name};
+use homestead_relay::{
+    data_auth, hub_tls_config, normalize_fingerprint, read_line, relay_server_name, signed_message,
+    valid_dns_label, valid_name,
+};
+use hyper_util::rt::TokioTimer;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::Hub;
 
 /// Renew certificates this long after they were issued (Let's Encrypt's
 /// last 90 days).
 const RENEW_AFTER: Duration = Duration::from_secs(60 * 24 * 60 * 60);
+/// Timeout for connecting to the relay and exchanging handshake messages.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Reconnect if the relay hasn't sent a ping or visitor open in this long.
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Maximum lifetime for a plain HTTP (port 80) connection (ACME or redirect).
+const PLAIN_CONN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time allowed for a visitor to send HTTP request headers.
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum concurrent visitor connections accepted through the front door.
+const MAX_FRONTDOOR_VISITORS: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -48,6 +63,9 @@ pub struct Settings {
     /// `acme` (Let's Encrypt), `acme-staging`, or `self-signed`.
     #[serde(default = "default_certificates")]
     pub certificates: String,
+    /// SHA-256 fingerprint (64 hex chars) of the relay's hub-port TLS certificate.
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 fn default_certificates() -> String {
@@ -94,6 +112,11 @@ impl Settings {
                 "certificates must be acme, acme-staging or self-signed",
             ));
         }
+        self.fingerprint = normalize_fingerprint(&self.fingerprint).ok_or_else(|| {
+            Error::invalid(
+                "front_door.fingerprint must be the relay's 64-character SHA-256 certificate fingerprint",
+            )
+        })?;
         Ok(self)
     }
 
@@ -104,6 +127,19 @@ impl Settings {
 
     pub fn host(&self) -> String {
         format!("{}.{}", self.name, self.domain)
+    }
+
+    /// Whether `host` (already normalized lowercase without port) belongs to
+    /// this Homestead for plain HTTP redirects / ACME.
+    pub fn allows_plain_host(&self, host: &str) -> bool {
+        let base = self.host().to_ascii_lowercase();
+        if host == base {
+            return true;
+        }
+        match host.strip_suffix(&format!(".apps.{base}")) {
+            Some(label) => valid_dns_label(label),
+            None => false,
+        }
     }
 
     pub fn load(hub: &Hub) -> Result<Option<Settings>> {
@@ -167,6 +203,17 @@ impl FrontDoor {
 /// Starts the front door in the background. `router` is the hub's API, the
 /// same one served locally.
 pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBuf) {
+    let relay_tls_cfg = match hub_tls_config(&settings.fingerprint) {
+        Ok(cfg) => cfg,
+        Err(why) => {
+            hub.front_door.set(json!({
+                "state": "error",
+                "host": settings.host(),
+                "error": format!("front door needs the relay's certificate fingerprint: {why}"),
+            }));
+            return;
+        }
+    };
     let certs = Arc::new(Certs {
         dir: cert_dir,
         mode: settings.certificates.clone(),
@@ -187,16 +234,39 @@ pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBu
         hub: Arc::downgrade(&hub),
         router,
         tls: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+        relay_tls: tokio_rustls::TlsConnector::from(Arc::new(relay_tls_cfg)),
+        visitor_sem: Arc::new(Semaphore::new(MAX_FRONTDOOR_VISITORS)),
         settings,
     };
     hub.front_door
         .set(json!({"state": "connecting", "host": link.settings.host()}));
     *hub.front_door.certs.lock().expect("front door lock") = Some(certs.clone());
-    // Have the main certificate ready before the first visitor.
+    // Keep certificates current for the Homestead and its installed apps:
+    // check on start, every 12 hours, and whenever apps are installed.
     if certs.mode != "self-signed" {
         let c = certs.clone();
-        let host = link.settings.host();
-        tokio::spawn(async move { c.ensure(&host).await });
+        let stop = hub.front_door.stop_signal();
+        tokio::spawn(async move {
+            c.renew_all().await;
+            let mut tick = tokio::time::interval(Duration::from_secs(12 * 60 * 60));
+            tick.tick().await;
+            loop {
+                let Some(hub) = c.hub.upgrade() else {
+                    return;
+                };
+                if hub.front_door.stopping() {
+                    return;
+                }
+                let changed = hub.front_door.names_changed.notified();
+                tokio::select! {
+                    _ = stop.notified() => return,
+                    _ = tick.tick() => {}
+                    _ = changed => {}
+                }
+                drop(hub);
+                c.renew_all().await;
+            }
+        });
     }
     tokio::spawn(async move { link.run().await });
 }
@@ -211,6 +281,8 @@ struct Link {
     hub: Weak<Hub>,
     router: Router,
     tls: tokio_rustls::TlsAcceptor,
+    relay_tls: tokio_rustls::TlsConnector,
+    visitor_sem: Arc<Semaphore>,
     settings: Settings,
 }
 
@@ -221,7 +293,18 @@ impl Link {
             let Some(hub) = self.hub.upgrade() else {
                 return;
             };
-            let result = self.connect_once(&hub).await;
+            if hub.front_door.stopping() {
+                return;
+            }
+            let stop = hub.front_door.stop_signal();
+            let mut connected = false;
+            let result = self.connect_once(&hub, &mut connected).await;
+            if hub.front_door.stopping() {
+                return;
+            }
+            if connected {
+                wait = Duration::from_secs(1);
+            }
             let error = match result {
                 Ok(()) => "the front door closed the connection".to_string(),
                 Err(e) => e,
@@ -229,21 +312,46 @@ impl Link {
             hub.front_door
                 .set(json!({"state": "error", "host": self.settings.host(), "error": error}));
             drop(hub);
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = stop.notified() => return,
+            }
             wait = (wait * 2).min(Duration::from_secs(60));
         }
     }
 
-    async fn connect_once(&self, hub: &Arc<Hub>) -> std::result::Result<(), String> {
-        let stream = TcpStream::connect(&self.settings.relay)
+    async fn connect_once(
+        &self,
+        hub: &Arc<Hub>,
+        connected: &mut bool,
+    ) -> std::result::Result<(), String> {
+        let tcp = tokio::time::timeout(CONTROL_TIMEOUT, TcpStream::connect(&self.settings.relay))
             .await
+            .map_err(|_| format!("timed out reaching {}", self.settings.relay))?
             .map_err(|e| format!("couldn't reach {}: {e}", self.settings.relay))?;
-        let _ = stream.set_nodelay(true);
-        let (read, mut write) = stream.into_split();
+        let _ = tcp.set_nodelay(true);
+        let tls = tokio::time::timeout(
+            CONTROL_TIMEOUT,
+            self.relay_tls.connect(relay_server_name(), tcp),
+        )
+        .await
+        .map_err(|_| "timed out establishing TLS to the front door".to_string())?
+        .map_err(|e| format!("front door TLS verification failed: {e}"))?;
+        let (read, mut write) = tokio::io::split(tls);
         let mut lines = BufReader::new(read);
         let io = |e: std::io::Error| e.to_string();
-        write.write_all(b"{\"hello\":1}\n").await.map_err(io)?;
-        let hello = read_line(&mut lines).await.map_err(io)?;
+        let to = |_| "front door timed out".to_string();
+        tokio::time::timeout(CONTROL_TIMEOUT, async {
+            write.write_all(b"{\"hello\":1}\n").await?;
+            write.flush().await
+        })
+        .await
+        .map_err(to)?
+        .map_err(io)?;
+        let hello = tokio::time::timeout(CONTROL_TIMEOUT, read_line(&mut lines))
+            .await
+            .map_err(to)?
+            .map_err(io)?;
         let challenge = hello["challenge"]
             .as_str()
             .ok_or("the relay sent no challenge")?;
@@ -255,45 +363,99 @@ impl Link {
             "public_key": b64(key.verifying_key().as_bytes()),
             "signature": b64(&sig.to_bytes()),
         });
-        write
-            .write_all(format!("{claim}\n").as_bytes())
+        tokio::time::timeout(CONTROL_TIMEOUT, async {
+            write.write_all(format!("{claim}\n").as_bytes()).await?;
+            write.flush().await
+        })
+        .await
+        .map_err(to)?
+        .map_err(io)?;
+        let answer = tokio::time::timeout(CONTROL_TIMEOUT, read_line(&mut lines))
             .await
+            .map_err(to)?
             .map_err(io)?;
-        let answer = read_line(&mut lines).await.map_err(io)?;
         if let Some(e) = answer["error"].as_str() {
             return Err(e.to_string());
         }
+        let session_key = answer["session_key"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("the relay sent no session key")?
+            .to_string();
+        *connected = true;
         hub.front_door
             .set(json!({"state": "connected", "host": answer["host"]}));
+        let stop = hub.front_door.stop_signal();
         loop {
-            let msg = read_line(&mut lines).await.map_err(io)?;
+            let msg = tokio::select! {
+                _ = stop.notified() => return Ok(()),
+                res = tokio::time::timeout(CONTROL_IDLE_TIMEOUT, read_line(&mut lines)) => {
+                    res.map_err(|_| "front door connection went quiet".to_string())?
+                        .map_err(io)?
+                }
+            };
             if let Some(id) = msg["open"].as_str() {
-                let link = self.clone();
-                let id = id.to_string();
-                tokio::spawn(async move {
-                    let _ = link.visitor(id).await;
-                });
+                if let Ok(permit) = self.visitor_sem.clone().try_acquire_owned() {
+                    let link = self.clone();
+                    let id = id.to_string();
+                    let sk = session_key.clone();
+                    tokio::spawn(async move {
+                        let _ = link.visitor(id, sk, permit).await;
+                    });
+                }
             } else if msg.get("ping").is_some() {
-                write.write_all(b"{\"pong\":1}\n").await.map_err(io)?;
+                tokio::time::timeout(CONTROL_TIMEOUT, async {
+                    write.write_all(b"{\"pong\":1}\n").await?;
+                    write.flush().await
+                })
+                .await
+                .map_err(to)?
+                .map_err(io)?;
             }
         }
     }
 
-    /// Dials back for one visitor and serves them.
-    async fn visitor(self, id: String) -> std::io::Result<()> {
-        let mut stream = TcpStream::connect(&self.settings.relay).await?;
-        let _ = stream.set_nodelay(true);
-        stream
-            .write_all(format!("{}\n", json!({"data": id})).as_bytes())
-            .await?;
-        let mut conn = BufReader::new(stream);
-        let header = read_line(&mut conn).await?;
+    /// Dials back for one visitor over TLS and serves them.
+    async fn visitor(
+        self,
+        id: String,
+        session_key: String,
+        _permit: OwnedSemaphorePermit,
+    ) -> std::io::Result<()> {
+        let tcp = tokio::time::timeout(CONTROL_TIMEOUT, TcpStream::connect(&self.settings.relay))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        let _ = tcp.set_nodelay(true);
+        let mut tls_link = tokio::time::timeout(
+            CONTROL_TIMEOUT,
+            self.relay_tls.connect(relay_server_name(), tcp),
+        )
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        let auth = data_auth(&session_key, &id);
+        tokio::time::timeout(CONTROL_TIMEOUT, async {
+            tls_link
+                .write_all(format!("{}\n", json!({"data": id, "auth": auth})).as_bytes())
+                .await?;
+            tls_link.flush().await
+        })
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        let mut conn = BufReader::new(tls_link);
+        let header = tokio::time::timeout(CONTROL_TIMEOUT, read_line(&mut conn))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
         let client = FrontDoorClient(header["client"].as_str().unwrap_or("").to_string());
         if header["port"] == 80 {
             let Some(hub) = self.hub.upgrade() else {
                 return Ok(());
             };
-            return serve_plain(hub, conn).await;
+            let _ = tokio::time::timeout(
+                PLAIN_CONN_TIMEOUT,
+                serve_plain(hub, self.settings.clone(), conn),
+            )
+            .await;
+            return Ok(());
         }
         let tls = tokio::time::timeout(Duration::from_secs(15), self.tls.accept(conn))
             .await
@@ -305,7 +467,18 @@ impl Link {
                 req
             })
             .service(router);
-        let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+        let mut builder =
+            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+        builder
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HTTP_HEADER_TIMEOUT);
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(20));
+        let _ = builder
             .serve_connection_with_upgrades(
                 hyper_util::rt::TokioIo::new(tls),
                 hyper_util::service::TowerToHyperService::new(svc),
@@ -315,36 +488,70 @@ impl Link {
     }
 }
 
+fn plain_host(req: &axum::http::Request<hyper::body::Incoming>, settings: &Settings) -> Option<String> {
+    let raw = req.headers().get("host")?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 253 {
+        return None;
+    }
+    let bare = match raw.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return None;
+            }
+            h
+        }
+        None => raw,
+    };
+    let lower = bare.strip_suffix('.').unwrap_or(bare).to_ascii_lowercase();
+    settings.allows_plain_host(&lower).then_some(lower)
+}
+
+fn bad_request() -> axum::http::Response<String> {
+    axum::http::Response::builder()
+        .status(400)
+        .body(String::new())
+        .unwrap_or_else(|_| axum::http::Response::new(String::new()))
+}
+
 /// Port 80: ACME challenge answers; everything else goes to HTTPS.
-async fn serve_plain(hub: Arc<Hub>, conn: BufReader<TcpStream>) -> std::io::Result<()> {
+async fn serve_plain<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    hub: Arc<Hub>,
+    settings: Settings,
+    conn: BufReader<S>,
+) -> std::io::Result<()> {
     let svc = hyper::service::service_fn(move |req: axum::http::Request<hyper::body::Incoming>| {
         let hub = hub.clone();
+        let settings = settings.clone();
         async move {
+            let Some(host) = plain_host(&req, &settings) else {
+                return Ok::<_, std::convert::Infallible>(bad_request());
+            };
             let path = req.uri().path().to_string();
             let res = if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
-                let answer = hub
-                    .front_door
-                    .challenges
-                    .lock()
-                    .expect("front door lock")
-                    .get(token)
-                    .cloned();
+                let valid_token = !token.is_empty()
+                    && token.len() <= 128
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                let answer = if valid_token {
+                    hub.front_door
+                        .challenges
+                        .lock()
+                        .expect("front door lock")
+                        .get(token)
+                        .cloned()
+                } else {
+                    None
+                };
                 match answer {
                     Some(a) => axum::http::Response::builder().status(200).body(a),
                     None => axum::http::Response::builder()
                         .status(404)
                         .body(String::new()),
                 }
+            } else if !path.starts_with('/') || path.starts_with("//") || path.starts_with("/\\") {
+                return Ok(bad_request());
             } else {
-                let host = req
-                    .headers()
-                    .get("host")
-                    .and_then(|h| h.to_str().ok())
-                    .unwrap_or("")
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
                 let query = req
                     .uri()
                     .query()
@@ -355,10 +562,12 @@ async fn serve_plain(hub: Arc<Hub>, conn: BufReader<TcpStream>) -> std::io::Resu
                     .header("location", format!("https://{host}{path}{query}"))
                     .body(String::new())
             };
-            Ok::<_, std::convert::Infallible>(res.expect("response"))
+            Ok(res.unwrap_or_else(|_| bad_request()))
         }
     });
     let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
         .serve_connection(hyper_util::rt::TokioIo::new(conn), svc)
         .await;
     Ok(())
@@ -397,6 +606,110 @@ impl std::fmt::Debug for Certs {
     }
 }
 
+/// RFC 8657 CAA `issue` value pinning certificate issuance to this hub's ACME
+/// account URI, so even a compromised relay cannot mint a certificate via
+/// HTTP-01 on port 80.
+pub fn caa_value(account_uri: &str) -> String {
+    format!("letsencrypt.org; accounturi={account_uri}; validationmethods=http-01")
+}
+
+/// Returns the hub's saved Let's Encrypt ACME account URI, if registered.
+pub fn saved_acme_account_uri(hub: &Hub) -> Option<String> {
+    if let Ok(Some(uri)) = hub.store.setting("acme_account_uri") {
+        if !uri.is_empty() {
+            return Some(uri);
+        }
+    }
+    let saved = hub.store.setting("acme_account").ok().flatten()?;
+    let v: Value = serde_json::from_str(&saved).ok()?;
+    v.get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Recommended DNS CAA record text for this hub's ACME account, if available.
+pub fn caa_record_for(hub: &Hub) -> Option<String> {
+    let uri = saved_acme_account_uri(hub)?;
+    Some(format!("0 issue \"{}\"", caa_value(&uri)))
+}
+
+/// Loads or creates the hub's Let's Encrypt ACME account, saving both its
+/// credentials and its account URI (used for DNS CAA `accounturi` pinning).
+pub(crate) async fn ensure_acme_account(
+    hub: &Hub,
+    mode: &str,
+) -> std::result::Result<(instant_acme::Account, String), String> {
+    use instant_acme::{Account, AccountCredentials, LetsEncrypt, NewAccount};
+    let e = |e: instant_acme::Error| e.to_string();
+    let account = match hub.store.setting("acme_account").ok().flatten() {
+        Some(saved) => {
+            let creds: AccountCredentials =
+                serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+            Account::builder()
+                .map_err(e)?
+                .from_credentials(creds)
+                .await
+                .map_err(e)?
+        }
+        None => {
+            let url = if mode == "acme-staging" {
+                LetsEncrypt::Staging
+            } else {
+                LetsEncrypt::Production
+            };
+            let (account, creds) = Account::builder()
+                .map_err(e)?
+                .create(
+                    &NewAccount {
+                        contact: &[],
+                        terms_of_service_agreed: true,
+                        only_return_existing: false,
+                    },
+                    url.url().to_owned(),
+                    None,
+                )
+                .await
+                .map_err(e)?;
+            let saved = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
+            hub.store
+                .put_setting("acme_account", &saved)
+                .map_err(|e| e.to_string())?;
+            account
+        }
+    };
+    let uri = account.id().to_string();
+    let _ = hub.store.put_setting("acme_account_uri", &uri);
+    Ok((account, uri))
+}
+
+fn write_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = PathBuf::from(format!(
+        "{}.tmp.{}",
+        path.display(),
+        homestead_core::ids::random(8)
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl Certs {
     /// Only the Homestead's own name and its installed apps' names, so a
     /// visitor can't make it ask Let's Encrypt for arbitrary certificates.
@@ -431,6 +744,23 @@ impl Certs {
             .is_none_or(|age| age > RENEW_AFTER)
     }
 
+    /// Checks and renews certificates for the Homestead and all installed apps.
+    async fn renew_all(self: &Arc<Self>) {
+        let mut hosts = vec![self.settings.host()];
+        if let Some(hub) = self.hub.upgrade() {
+            if let Ok(apps) = hub.store.apps() {
+                for app in apps {
+                    if app.version.is_some() {
+                        hosts.push(format!("{}.apps.{}", app.id, self.settings.host()));
+                    }
+                }
+            }
+        }
+        for host in hosts {
+            self.ensure(&host).await;
+        }
+    }
+
     /// Makes sure there's a current certificate for `host`, issuing one if
     /// needed.
     async fn ensure(self: &Arc<Self>, host: &str) {
@@ -453,16 +783,7 @@ impl Certs {
         match result {
             Ok(pem) => {
                 let _ = std::fs::create_dir_all(&self.dir);
-                if std::fs::write(self.path(host), &pem).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            self.path(host),
-                            std::fs::Permissions::from_mode(0o600),
-                        );
-                    }
-                }
+                let _ = write_secret_file(&self.path(host), pem.as_bytes());
                 if let Ok(ck) = certified_key(pem.as_bytes()) {
                     self.cache
                         .lock()
@@ -481,51 +802,23 @@ impl Certs {
         self.issuing.lock().expect("certs lock").remove(host);
     }
 
+    fn trigger_background_renew(&self, host: String) {
+        if let Some(me) = self
+            .hub
+            .upgrade()
+            .and_then(|h| h.front_door.certs.lock().expect("lock").clone())
+        {
+            tokio::spawn(async move { me.ensure(&host).await });
+        }
+    }
+
     /// Let's Encrypt over HTTP-01. The relay routes the challenge request
     /// on port 80 to this hub, which answers it in `serve_plain`.
     async fn acme(&self, host: &str) -> std::result::Result<String, String> {
-        use instant_acme::{
-            Account, AccountCredentials, ChallengeType, Identifier, LetsEncrypt, NewAccount,
-            NewOrder, OrderStatus, RetryPolicy,
-        };
+        use instant_acme::{ChallengeType, Identifier, NewOrder, OrderStatus, RetryPolicy};
         let hub = self.hub.upgrade().ok_or("the hub stopped")?;
         let e = |e: instant_acme::Error| e.to_string();
-        let account = match hub.store.setting("acme_account").ok().flatten() {
-            Some(saved) => {
-                let creds: AccountCredentials =
-                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                Account::builder()
-                    .map_err(e)?
-                    .from_credentials(creds)
-                    .await
-                    .map_err(e)?
-            }
-            None => {
-                let url = if self.mode == "acme-staging" {
-                    LetsEncrypt::Staging
-                } else {
-                    LetsEncrypt::Production
-                };
-                let (account, creds) = Account::builder()
-                    .map_err(e)?
-                    .create(
-                        &NewAccount {
-                            contact: &[],
-                            terms_of_service_agreed: true,
-                            only_return_existing: false,
-                        },
-                        url.url().to_owned(),
-                        None,
-                    )
-                    .await
-                    .map_err(e)?;
-                let saved = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-                hub.store
-                    .put_setting("acme_account", &saved)
-                    .map_err(|e| e.to_string())?;
-                account
-            }
-        };
+        let (account, _) = ensure_acme_account(&hub, &self.mode).await?;
         let ids = [Identifier::Dns(host.to_string())];
         let mut order = account.new_order(&NewOrder::new(&ids)).await.map_err(e)?;
         let mut tokens = Vec::new();
@@ -580,14 +873,20 @@ impl ResolvesServerCert for Certs {
         if !self.allowed(&host) {
             return None;
         }
-        if let Some(ck) = self.cache.lock().expect("certs lock").get(&host) {
-            return Some(ck.clone());
+        if let Some(ck) = self.cache.lock().expect("certs lock").get(&host).cloned() {
+            if self.mode != "self-signed" && self.stale(&host) {
+                self.trigger_background_renew(host);
+            }
+            return Some(ck);
         }
         if let Some(ck) = self.load(&host) {
             self.cache
                 .lock()
                 .expect("certs lock")
                 .insert(host.clone(), ck.clone());
+            if self.mode != "self-signed" && self.stale(&host) {
+                self.trigger_background_renew(host);
+            }
             return Some(ck);
         }
         if self.mode == "self-signed" {
@@ -600,13 +899,7 @@ impl ResolvesServerCert for Certs {
             return Some(ck);
         }
         // Ask for one; this visitor sees an error, the next one won't.
-        if let Some(me) = self
-            .hub
-            .upgrade()
-            .and_then(|h| h.front_door.certs.lock().expect("lock").clone())
-        {
-            tokio::spawn(async move { me.ensure(&host).await });
-        }
+        self.trigger_background_renew(host);
         None
     }
 }
