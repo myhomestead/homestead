@@ -318,6 +318,69 @@ pub fn valid_dns_label(label: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Parsed one-paste connection string for a relay:
+/// `homestead-relay://<host>:<port>?fp=<64-hex>[&domain=<domain>][&invite=<code>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayUri {
+    pub relay: String,
+    pub domain: String,
+    pub fingerprint: String,
+    pub invite_code: Option<String>,
+}
+
+/// Parses a one-paste relay connection string (`homestead-relay://...`).
+pub fn parse_relay_uri(raw: &str) -> Option<RelayUri> {
+    let rest = raw.trim().strip_prefix("homestead-relay://")?;
+    let (addr_part, params_part) = rest
+        .split_once('?')
+        .or_else(|| rest.split_once('#'))?;
+    let addr = addr_part.trim_end_matches('/');
+    let (host, port_str) = addr.rsplit_once(':')?;
+    if host.is_empty() || port_str.parse::<u16>().is_err() {
+        return None;
+    }
+    let mut fp = None;
+    let mut domain = None;
+    let mut invite_code = None;
+    for pair in params_part.split(['&', '#']) {
+        if let Some((k, v)) = pair.split_once('=') {
+            let val = percent_decode(v.trim());
+            match k.trim() {
+                "fp" | "fingerprint" => fp = normalize_fingerprint(&val),
+                "domain" if !val.is_empty() => domain = Some(val.to_ascii_lowercase()),
+                "invite" | "invite_code" if !val.is_empty() => invite_code = Some(val),
+                _ => {}
+            }
+        }
+    }
+    Some(RelayUri {
+        relay: addr.to_string(),
+        domain: domain.unwrap_or_else(|| host.to_ascii_lowercase()),
+        fingerprint: fp?,
+        invite_code,
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The domain hubs get names under, such as `front.example`.
@@ -327,6 +390,9 @@ pub struct Config {
     /// If set, only this public key (base64) may claim names: a relay made
     /// for one Homestead.
     pub owner_key: Option<String>,
+    /// If set on a shared relay, claiming a brand-new name requires this code
+    /// (already-registered names keep reconnecting with their Ed25519 key).
+    pub invite_code: Option<String>,
     /// PEM file holding the relay's TLS key and certificate for the hub port.
     /// Defaults to `<registry>.tls.pem`.
     pub tls_cert: Option<PathBuf>,
@@ -340,6 +406,7 @@ impl Config {
             domain: domain.into(),
             registry: registry.into(),
             owner_key: None,
+            invite_code: None,
             tls_cert: None,
             limits: Limits::default(),
         }
@@ -532,6 +599,19 @@ impl Relay {
     /// SHA-256 fingerprint (64 lowercase hex chars) of the relay's hub-port TLS certificate.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// One-paste connection string (`homestead-relay://...`) for hubs joining this relay.
+    pub fn connect_uri(&self, public_addr: &str) -> String {
+        let mut uri = format!("homestead-relay://{public_addr}?fp={}", self.fingerprint);
+        let host = public_addr.rsplit_once(':').map_or(public_addr, |(h, _)| h);
+        if !host.eq_ignore_ascii_case(&self.config.domain) {
+            uri.push_str(&format!("&domain={}", self.config.domain));
+        }
+        if let Some(code) = &self.config.invite_code {
+            uri.push_str(&format!("&invite={code}"));
+        }
+        uri
     }
 
     /// Names of hubs connected now.
@@ -980,6 +1060,15 @@ impl Relay {
             }
             Some(_) => {}
             None => {
+                if let Some(expected) = &self.config.invite_code {
+                    let provided = claim.get("invite_code").and_then(Value::as_str).unwrap_or("");
+                    if !ct_eq(provided.as_bytes(), expected.as_bytes()) {
+                        return Err(
+                            "an invite code is required to claim a new name on this front door"
+                                .into(),
+                        );
+                    }
+                }
                 registry.insert(name.clone(), public);
                 let text = serde_json::to_string_pretty(&*registry).expect("json");
                 atomic_write(&self.config.registry, text.as_bytes(), false)
@@ -1439,6 +1528,68 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(relay.connected().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn relay_uri_round_trip() {
+        let mut cfg = Config::simple("front.example", "/nonexistent/x.json");
+        cfg.invite_code = Some("family-2026".into());
+        let r = Relay::new(cfg).unwrap();
+        let uri = r.connect_uri("front.example:7835");
+        let parsed = parse_relay_uri(&uri).expect("valid uri");
+        assert_eq!(parsed.relay, "front.example:7835");
+        assert_eq!(parsed.domain, "front.example");
+        assert_eq!(parsed.fingerprint, r.fingerprint());
+        assert_eq!(parsed.invite_code.as_deref(), Some("family-2026"));
+
+        let alt = r.connect_uri("127.0.0.1:9999");
+        let parsed2 = parse_relay_uri(&alt).expect("valid alt uri");
+        assert_eq!(parsed2.relay, "127.0.0.1:9999");
+        assert_eq!(parsed2.domain, "front.example");
+        assert_eq!(parsed2.fingerprint, r.fingerprint());
+        assert!(parse_relay_uri("https://example.com").is_none());
+        assert!(parse_relay_uri("homestead-relay://front.example:7835?fp=bad").is_none());
+    }
+
+    #[test]
+    fn invite_code_gates_new_names_but_not_reconnects() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let dir = std::env::temp_dir().join(format!("hs-relay-inv-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::simple("front.test", dir.join("names.json"));
+        cfg.invite_code = Some("secret-invite".into());
+        let r = Relay::new(cfg).unwrap();
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let ch = "abc";
+        let sig = b64(&key.sign(signed_message(ch, "ellis").as_bytes()).to_bytes());
+        let pk = b64(key.verifying_key().as_bytes());
+
+        // Missing or wrong invite code rejected for a new name.
+        assert!(r
+            .check_claim(ch, &json!({"name": "ellis", "public_key": pk, "signature": sig}))
+            .is_err());
+        assert!(r
+            .check_claim(
+                ch,
+                &json!({"name": "ellis", "public_key": pk, "signature": sig, "invite_code": "nope"})
+            )
+            .is_err());
+        // Correct invite code registers the name.
+        assert_eq!(
+            r.check_claim(
+                ch,
+                &json!({"name": "ellis", "public_key": pk, "signature": sig, "invite_code": "secret-invite"})
+            )
+            .unwrap(),
+            "ellis"
+        );
+        // Once registered, reconnecting with the same Ed25519 key no longer needs the invite code.
+        assert_eq!(
+            r.check_claim(ch, &json!({"name": "ellis", "public_key": pk, "signature": sig}))
+                .unwrap(),
+            "ellis"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

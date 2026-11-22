@@ -48,7 +48,7 @@ async fn fake_cloudflare(State(fake): State<Shared>, req: Request) -> axum::resp
         axum::Json(json!({"success": true, "errors": [], "result": result})).into_response()
     };
     match (method.as_str(), path.as_str()) {
-        ("GET", "/zones?name=example.com") => {
+        ("GET", "/zones?name=example.com") | ("GET", "/zones?per_page=50") => {
             ok(json!([{"id": "z1", "name": "example.com", "account": {"id": "a1"}}]))
         }
         ("GET", p) if p.starts_with("/zones?") => ok(json!([])),
@@ -209,6 +209,20 @@ async fn the_hub_sets_up_runs_and_removes_a_cloudflare_tunnel() {
         panic!("setup never finished");
     };
 
+    // Token preflight discovers the zones in the Cloudflare account.
+    let (status, v) = http(
+        local,
+        "POST",
+        "/v1/homestead/front-door:checkToken",
+        "localhost",
+        Some(&admin),
+        Some(json!({"provider": "cloudflare", "api_token": "cf-token"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["domains"], json!(["example.com"]));
+
     // A bad token fails with a useful message.
     let (status, _) = http(
         local,
@@ -242,15 +256,10 @@ async fn the_hub_sets_up_runs_and_removes_a_cloudflare_tunnel() {
     let v = wait_job().await;
     assert_eq!(v["job"]["state"], "done", "{v}");
     assert_eq!(v["job"]["result"]["origin"], "https://ellis.example.com");
-    assert_eq!(v["job"]["restart_needed"], true);
+    assert_eq!(v["job"]["restart_needed"], false);
+    assert_eq!(v["active_origin"], "https://ellis.example.com");
 
-    // Restart: now it runs through Cloudflare.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
-        .await
-        .unwrap();
-    assert_eq!(running.origin, "https://ellis.example.com");
-    let local = running.addr;
+    // Live hot-swap: runs through Cloudflare immediately with no restart!
     let mut connected = Value::Null;
     for _ in 0..100 {
         let (_, v) = http(
@@ -298,7 +307,7 @@ async fn the_hub_sets_up_runs_and_removes_a_cloudflare_tunnel() {
         "/v1/sessions:localSignIn",
         "ellis.example.com",
         None,
-        Some(json!({"key": running.local_key})),
+        Some(json!({"key": first.local_key})),
         &cf,
     )
     .await;

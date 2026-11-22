@@ -19,6 +19,7 @@ async fn main() {
     let mut tls = String::from("0.0.0.0:443");
     let mut http = String::from("0.0.0.0:80");
     let mut owner_key = None;
+    let mut invite_code = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -35,8 +36,9 @@ async fn main() {
             "--tls" => tls = value(),
             "--http" => http = value(),
             "--owner-key" => owner_key = Some(value()),
+            "--invite-code" => invite_code = Some(value()),
             _ => {
-                eprintln!("usage: homestead-relay --domain <domain> [--registry <file>] [--tls-cert <file>] [--hubs <addr>] [--tls <addr>] [--http <addr>]");
+                eprintln!("usage: homestead-relay --domain <domain> [--registry <file>] [--tls-cert <file>] [--hubs <addr>] [--tls <addr>] [--http <addr>] [--owner-key <b64>] [--invite-code <code>]");
                 std::process::exit(2);
             }
         }
@@ -45,10 +47,12 @@ async fn main() {
         eprintln!("--domain is required");
         std::process::exit(2);
     };
+    let hub_port = hubs.rsplit_once(':').map_or("7835", |(_, p)| p);
     let relay = Relay::new(Config {
         domain: domain.clone(),
         registry: registry.into(),
         owner_key,
+        invite_code,
         tls_cert,
         limits: Limits::default(),
     })
@@ -73,6 +77,10 @@ async fn main() {
         "Front door for *.{domain}: hubs on {hubs} (TLS), visitors on {tls} (TLS) and {http} (HTTP)"
     );
     println!("Fingerprint: {}", relay.fingerprint());
+    println!(
+        "Connect string: {}",
+        relay.connect_uri(&format!("{domain}:{hub_port}"))
+    );
     tokio::join!(
         relay.clone().serve_hubs(h),
         relay.clone().serve_tls(t),

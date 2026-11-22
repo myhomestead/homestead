@@ -85,6 +85,14 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             post(frontdoor_api::set_up),
         )
         .route(
+            "/v1/homestead/front-door:checkToken",
+            post(frontdoor_api::check_token),
+        )
+        .route(
+            "/v1/homestead/front-door:test",
+            post(frontdoor_api::test_connection),
+        )
+        .route(
             "/v1/homestead/front-door:remove",
             post(frontdoor_api::remove),
         )
@@ -110,6 +118,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(steward::get_settings).patch(steward::set_settings),
         )
         .route("/v1/types", get(list_types))
+        .route("/v1/examples", get(auth::list_examples))
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(
             "/v1/blobs",
@@ -191,6 +200,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/apps:install",
             post(auth::install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
         )
+        .route("/v1/apps:installExample", post(auth::install_example))
         .route(
             "/v1/apps:previewInstall",
             post(auth::preview_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),

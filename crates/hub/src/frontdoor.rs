@@ -19,8 +19,8 @@ use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use homestead_core::{Error, Result};
 use homestead_relay::{
-    data_auth, hub_tls_config, normalize_fingerprint, read_line, relay_server_name, signed_message,
-    valid_dns_label, valid_name,
+    data_auth, hub_tls_config, normalize_fingerprint, parse_relay_uri, read_line,
+    relay_server_name, signed_message, valid_dns_label, valid_name,
 };
 use hyper_util::rt::TokioTimer;
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -66,6 +66,12 @@ pub struct Settings {
     /// SHA-256 fingerprint (64 hex chars) of the relay's hub-port TLS certificate.
     #[serde(default)]
     pub fingerprint: String,
+    /// Optional invite code for claiming a new name on a shared relay.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub invite_code: String,
+    /// Optional one-paste `homestead-relay://...` string expanded during `validate`.
+    #[serde(default, skip_serializing)]
+    pub connect_uri: String,
 }
 
 fn default_certificates() -> String {
@@ -93,6 +99,33 @@ impl Settings {
             return Err(Error::invalid(
                 "the front door's kind is relay or cloudflare",
             ));
+        }
+        let uri_input = if !self.connect_uri.trim().is_empty() {
+            Some(self.connect_uri.trim().to_string())
+        } else if self.relay.trim().starts_with("homestead-relay://") {
+            Some(self.relay.trim().to_string())
+        } else {
+            None
+        };
+        if let Some(raw) = uri_input {
+            let parsed = parse_relay_uri(&raw).ok_or_else(|| {
+                Error::invalid(
+                    "connect string must look like homestead-relay://front.example:7835?fp=<fingerprint>",
+                )
+            })?;
+            self.relay = parsed.relay;
+            if self.domain.is_empty() {
+                self.domain = parsed.domain;
+            }
+            if self.fingerprint.is_empty() {
+                self.fingerprint = parsed.fingerprint;
+            }
+            if self.invite_code.is_empty() {
+                if let Some(code) = parsed.invite_code {
+                    self.invite_code = code;
+                }
+            }
+            self.connect_uri.clear();
         }
         let host = self
             .relay
@@ -150,6 +183,20 @@ impl Settings {
     }
 }
 
+/// Per-run cancellation handle so hot-swapping the front door cleanly stops
+/// previous tasks without cancelling the new ones.
+#[derive(Clone, Default)]
+pub(crate) struct RunControl {
+    pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) stop: Arc<tokio::sync::Notify>,
+}
+
+impl RunControl {
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// The front door's state, kept on the hub.
 #[derive(Default)]
 pub struct FrontDoor {
@@ -161,8 +208,7 @@ pub struct FrontDoor {
     pub(crate) job: Mutex<Value>,
     /// Poked when apps are installed or removed, so their names follow.
     pub names_changed: tokio::sync::Notify,
-    stop: Arc<tokio::sync::Notify>,
-    stopping: std::sync::atomic::AtomicBool,
+    run: Mutex<RunControl>,
 }
 
 impl FrontDoor {
@@ -184,25 +230,30 @@ impl FrontDoor {
         s[key] = value.into();
     }
 
-    /// Stops what's running for the front door, before it's removed.
+    /// Stops any currently running front door tasks.
     pub(crate) fn stop(&self) {
-        self.stopping
+        let run = self.run.lock().expect("front door lock");
+        run.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.stop.notify_waiters();
+        run.stop.notify_waiters();
     }
 
-    pub(crate) fn stopping(&self) -> bool {
-        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    pub(crate) fn stop_signal(&self) -> Arc<tokio::sync::Notify> {
-        self.stop.clone()
+    /// Stops any previous run and returns a fresh cancellation handle for a new one.
+    pub(crate) fn begin(&self) -> RunControl {
+        let mut run = self.run.lock().expect("front door lock");
+        run.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run.stop.notify_waiters();
+        let next = RunControl::default();
+        *run = next.clone();
+        next
     }
 }
 
 /// Starts the front door in the background. `router` is the hub's API, the
 /// same one served locally.
 pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBuf) {
+    let run = hub.front_door.begin();
     let relay_tls_cfg = match hub_tls_config(&settings.fingerprint) {
         Ok(cfg) => cfg,
         Err(why) => {
@@ -236,6 +287,7 @@ pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBu
         tls: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
         relay_tls: tokio_rustls::TlsConnector::from(Arc::new(relay_tls_cfg)),
         visitor_sem: Arc::new(Semaphore::new(MAX_FRONTDOOR_VISITORS)),
+        run: run.clone(),
         settings,
     };
     hub.front_door
@@ -245,7 +297,7 @@ pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBu
     // check on start, every 12 hours, and whenever apps are installed.
     if certs.mode != "self-signed" {
         let c = certs.clone();
-        let stop = hub.front_door.stop_signal();
+        let r = run.clone();
         tokio::spawn(async move {
             c.renew_all().await;
             let mut tick = tokio::time::interval(Duration::from_secs(12 * 60 * 60));
@@ -254,16 +306,19 @@ pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBu
                 let Some(hub) = c.hub.upgrade() else {
                     return;
                 };
-                if hub.front_door.stopping() {
+                if r.is_stopping() {
                     return;
                 }
                 let changed = hub.front_door.names_changed.notified();
                 tokio::select! {
-                    _ = stop.notified() => return,
+                    _ = r.stop.notified() => return,
                     _ = tick.tick() => {}
                     _ = changed => {}
                 }
                 drop(hub);
+                if r.is_stopping() {
+                    return;
+                }
                 c.renew_all().await;
             }
         });
@@ -283,6 +338,7 @@ struct Link {
     tls: tokio_rustls::TlsAcceptor,
     relay_tls: tokio_rustls::TlsConnector,
     visitor_sem: Arc<Semaphore>,
+    run: RunControl,
     settings: Settings,
 }
 
@@ -293,13 +349,12 @@ impl Link {
             let Some(hub) = self.hub.upgrade() else {
                 return;
             };
-            if hub.front_door.stopping() {
+            if self.run.is_stopping() {
                 return;
             }
-            let stop = hub.front_door.stop_signal();
             let mut connected = false;
             let result = self.connect_once(&hub, &mut connected).await;
-            if hub.front_door.stopping() {
+            if self.run.is_stopping() {
                 return;
             }
             if connected {
@@ -314,7 +369,7 @@ impl Link {
             drop(hub);
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
-                _ = stop.notified() => return,
+                _ = self.run.stop.notified() => return,
             }
             wait = (wait * 2).min(Duration::from_secs(60));
         }
@@ -358,11 +413,14 @@ impl Link {
         let key = identity(hub).map_err(|e| e.to_string())?;
         let sig = key.sign(signed_message(challenge, &self.settings.name).as_bytes());
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-        let claim = json!({
+        let mut claim = json!({
             "name": self.settings.name,
             "public_key": b64(key.verifying_key().as_bytes()),
             "signature": b64(&sig.to_bytes()),
         });
+        if !self.settings.invite_code.is_empty() {
+            claim["invite_code"] = self.settings.invite_code.clone().into();
+        }
         tokio::time::timeout(CONTROL_TIMEOUT, async {
             write.write_all(format!("{claim}\n").as_bytes()).await?;
             write.flush().await
@@ -385,10 +443,9 @@ impl Link {
         *connected = true;
         hub.front_door
             .set(json!({"state": "connected", "host": answer["host"]}));
-        let stop = hub.front_door.stop_signal();
         loop {
             let msg = tokio::select! {
-                _ = stop.notified() => return Ok(()),
+                _ = self.run.stop.notified() => return Ok(()),
                 res = tokio::time::timeout(CONTROL_IDLE_TIMEOUT, read_line(&mut lines)) => {
                     res.map_err(|_| "front door connection went quiet".to_string())?
                         .map_err(io)?

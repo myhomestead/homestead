@@ -91,17 +91,40 @@ impl Limiter {
 
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 
+struct OriginState {
+    origin: String,
+    webauthn: Webauthn,
+}
+
+fn build_origin_state(raw: &str) -> Result<OriginState, String> {
+    let trimmed = raw.trim_end_matches('/');
+    let origin = Url::parse(trimmed).map_err(|e| format!("bad origin {raw}: {e}"))?;
+    let rp_id = origin
+        .host_str()
+        .ok_or_else(|| format!("origin {raw} has no host"))?
+        .to_string();
+    let webauthn = WebauthnBuilder::new(&rp_id, &origin)
+        .and_then(|b| b.rp_name("Homestead").build())
+        .map_err(|e| format!("passkeys can't use origin {raw}: {e}"))?;
+    Ok(OriginState {
+        origin: trimmed.to_string(),
+        webauthn,
+    })
+}
+
 pub struct Hub {
     sandbox: Option<String>,
     local_key: Option<String>,
     pub sandboxes: crate::sandboxes::Sandboxes,
     /// Set once the hub is shared, for background work that outlives a request.
     me: std::sync::OnceLock<std::sync::Weak<Hub>>,
+    /// Set by `serve::start` so front-door setup/removal can start and stop live.
+    runtime_handle: std::sync::OnceLock<(axum::Router, std::path::PathBuf)>,
     pub store: Store,
     pub runtime: crate::runtime::Runtime,
     limiter: Limiter,
-    origin: String,
-    webauthn: Webauthn,
+    local_origin: Mutex<String>,
+    origin_state: std::sync::RwLock<OriginState>,
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
@@ -113,25 +136,19 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(store: Store, config: Config) -> Result<Hub, String> {
-        let origin =
-            Url::parse(&config.origin).map_err(|e| format!("bad origin {}: {e}", config.origin))?;
-        let rp_id = origin
-            .host_str()
-            .ok_or_else(|| format!("origin {} has no host", config.origin))?
-            .to_string();
-        let webauthn = WebauthnBuilder::new(&rp_id, &origin)
-            .and_then(|b| b.rp_name("Homestead").build())
-            .map_err(|e| format!("passkeys can't use origin {}: {e}", config.origin))?;
+        let origin_state = build_origin_state(&config.origin)?;
+        let local_origin = origin_state.origin.clone();
         Ok(Hub {
             store,
-            origin: config.origin.trim_end_matches('/').to_string(),
-            webauthn,
+            local_origin: Mutex::new(local_origin),
+            origin_state: std::sync::RwLock::new(origin_state),
             setup_code: Mutex::new(config.setup_code),
             limiter: Limiter::default(),
             sandbox: config.sandbox,
             local_key: config.local_key,
             sandboxes: Default::default(),
             me: std::sync::OnceLock::new(),
+            runtime_handle: std::sync::OnceLock::new(),
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
@@ -266,15 +283,89 @@ impl Hub {
         self.me.get().and_then(std::sync::Weak::upgrade)
     }
 
-    pub fn origin(&self) -> &str {
-        &self.origin
+    pub fn origin(&self) -> String {
+        self.origin_state
+            .read()
+            .expect("origin lock")
+            .origin
+            .clone()
+    }
+
+    pub(crate) fn webauthn(&self) -> Webauthn {
+        self.origin_state
+            .read()
+            .expect("origin lock")
+            .webauthn
+            .clone()
+    }
+
+    /// Updates the hub's active origin and WebAuthn Relying Party configuration live.
+    pub fn set_origin(&self, new_origin: &str) -> Result<(), String> {
+        let state = build_origin_state(new_origin)?;
+        *self.origin_state.write().expect("origin lock") = state;
+        Ok(())
+    }
+
+    pub(crate) fn configure_front_door_runtime(
+        &self,
+        router: axum::Router,
+        cert_dir: std::path::PathBuf,
+        local_origin: String,
+    ) {
+        *self.local_origin.lock().expect("local origin lock") =
+            local_origin.trim_end_matches('/').to_string();
+        let _ = self.runtime_handle.set((router, cert_dir));
+    }
+
+    pub(crate) fn has_front_door_runtime(&self) -> bool {
+        self.runtime_handle.get().is_some()
+    }
+
+    /// Applies the currently saved `remote_access` and `front_door` settings live,
+    /// updating the hub's origin/WebAuthn and starting or stopping the front door
+    /// without needing a restart.
+    pub(crate) fn apply_front_door(self: &std::sync::Arc<Self>) -> Result<(), String> {
+        let remote_access = self
+            .store
+            .setting("remote_access")
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| "local".into());
+        let front_door = if remote_access == "relay" {
+            crate::frontdoor::Settings::load(self).map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        if let Some(settings) = front_door {
+            self.set_origin(&settings.origin())?;
+            self.set_flat_app_hosts(settings.kind == "cloudflare");
+            if let Some((router, cert_dir)) = self.runtime_handle.get() {
+                if settings.kind == "cloudflare" {
+                    crate::cloudflare::start(self.clone(), router.clone());
+                } else {
+                    crate::frontdoor::start(
+                        self.clone(),
+                        router.clone(),
+                        settings,
+                        cert_dir.clone(),
+                    );
+                }
+            }
+        } else {
+            self.front_door.stop();
+            self.front_door.set(json!({"state": "off"}));
+            self.set_flat_app_hosts(false);
+            let local = self.local_origin.lock().expect("local origin lock").clone();
+            self.set_origin(&local)?;
+        }
+        Ok(())
     }
 
     /// The origin an app's pages are served from. In a sandbox, the app
     /// label carries the sandbox ID: `chores--sb1.apps.localhost:8787`.
     pub fn app_origin(&self, app_id: &str) -> String {
+        let origin = self.origin();
         crate::hosts::app_origin(
-            &self.origin,
+            &origin,
             app_id,
             self.sandbox.as_deref(),
             self.flat_app_hosts(),
@@ -305,7 +396,7 @@ impl Hub {
 
     /// `Set-Cookie` for a session token, or to clear it.
     pub fn session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
-        let secure = if self.origin.starts_with("https://") {
+        let secure = if self.origin().starts_with("https://") {
             "; Secure"
         } else {
             ""
@@ -496,6 +587,12 @@ pub async fn update_homestead(
         hub.store
             .log_auth(&who.path(), "remote_access.update", access)?;
     }
+    if (body.get("front_door").is_some() || body.get("remote_access").is_some())
+        && hub.has_front_door_runtime()
+    {
+        hub.apply_front_door()
+            .map_err(|e| ApiError(Error::Internal(e)))?;
+    }
     ok_json(homestead_json(&hub)?)
 }
 
@@ -648,7 +745,7 @@ pub(crate) fn collection_method(
                 ))));
             }
             let (options, state) = hub
-                .webauthn
+                .webauthn()
                 .start_passkey_authentication(&passkeys)
                 .map_err(passkey_failed)?;
             let ceremony_id = hub.start_ceremony(Ceremony::SignIn { person, state });
@@ -661,7 +758,7 @@ pub(crate) fn collection_method(
                 return Err(ApiError(Error::invalid("that request wasn't a sign-in")));
             };
             let cred: PublicKeyCredential = credential(&body)?;
-            let result = match hub.webauthn.finish_passkey_authentication(&cred, &state) {
+            let result = match hub.webauthn().finish_passkey_authentication(&cred, &state) {
                 Ok(r) => r,
                 Err(e) => {
                     hub.store.log_auth(&person, "session.fail", &person)?;
@@ -771,7 +868,7 @@ pub(crate) fn person_method(
                 .map(|(_, pk)| pk.cred_id().clone())
                 .collect();
             let (options, state) = hub
-                .webauthn
+                .webauthn()
                 .start_passkey_registration(
                     user_uuid(hub, &person)?,
                     id,
@@ -810,7 +907,7 @@ pub(crate) fn person_method(
             }
             let cred: RegisterPublicKeyCredential = credential(&body)?;
             let passkey = hub
-                .webauthn
+                .webauthn()
                 .finish_passkey_registration(&cred, &state)
                 .map_err(passkey_failed)?;
             let data = serde_json::to_string(&passkey)
@@ -1048,9 +1145,85 @@ pub async fn create_invite(
         .log_auth(&who.path(), "invite.create", &invite.person)?;
     let mut out =
         serde_json::to_value(&invite).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-    out["invite_link"] = format!("{}/i/{}#{}", hub.origin, invite.id, secret).into();
+    let origin = hub.origin();
+    let link = format!("{origin}/i/{}#{}", invite.id, secret);
+    if let Ok(code) = qrcode::QrCode::new(link.as_bytes()) {
+        let svg = code
+            .render::<qrcode::render::svg::Color>()
+            .min_dimensions(200, 200)
+            .quiet_zone(true)
+            .build();
+        out["qr_svg"] = svg.into();
+    }
+    out["phones_can_reach"] = origin.starts_with("https://").into();
+    out["invite_link"] = link.into();
     out["secret"] = secret.into();
     ok_json(out)
+}
+
+/// `GET /v1/examples`: lists the built-in starter apps embedded in the hub.
+pub async fn list_examples(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    if !matches!(who, Principal::Person { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "sign in to your Homestead first".into(),
+        )));
+    }
+    let installed: std::collections::HashSet<String> = hub
+        .store
+        .apps()?
+        .into_iter()
+        .filter(|a| a.version.is_some())
+        .map(|a| a.id)
+        .collect();
+    let mut results = Vec::new();
+    for &(app_id, file, content) in crate::examples::EXAMPLES {
+        if file != "manifest.json" {
+            continue;
+        }
+        let Ok(m) = serde_json::from_str::<Value>(content) else {
+            continue;
+        };
+        results.push(json!({
+            "id": app_id,
+            "display_name": m["display_name"],
+            "description": m["description"],
+            "version": m["version"],
+            "permissions": m["permissions"],
+            "installed": installed.contains(app_id),
+        }));
+    }
+    ok_json(json!({"results": results}))
+}
+
+/// `POST /v1/apps:installExample` `{"id": "grocery-list"}`: one-click install
+/// of a built-in starter app (admins only).
+pub async fn install_example(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    let id = field(&body, "id")?;
+    let mut files = std::collections::BTreeMap::new();
+    for &(app_id, file, content) in crate::examples::EXAMPLES {
+        if app_id == id {
+            files.insert(file.to_string(), content.as_bytes().to_vec());
+        }
+    }
+    if files.is_empty() {
+        return Err(ApiError(Error::NotFound(format!(
+            "no starter app named {id}"
+        ))));
+    }
+    let app = hub.store.install_app(&files, &who.path())?;
+    hub.front_door.names_changed.notify_one();
+    hub.store.log_auth(
+        &who.path(),
+        "app.install",
+        &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
+    )?;
+    ok_json(app)
 }
 
 pub async fn revoke_invite(

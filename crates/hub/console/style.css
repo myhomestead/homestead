@@ -60,3 +60,15 @@ pre.key { font-size: 18px; letter-spacing: 1px; text-align: center; }
 .picks { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 4px 0 14px; }
 .pick { display: flex; gap: 6px; align-items: center; font-weight: 400; flex-direction: row; }
 .pick input { min-height: auto; }
+.qr-wrap { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+.qr-box { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: inline-flex; }
+.qr-box svg { display: block; width: 180px; height: 180px; }
+.check-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid #EEF0EB; flex-wrap: wrap; }
+.check-row:last-child { border-bottom: 0; }
+.check-done { color: var(--accent); font-weight: 600; }
+@media print {
+  .side, button, .button, .no-print { display: none !important; }
+  main { padding: 0; max-width: none; }
+  body { background: #fff; }
+  .card { border: 2px solid #000; }
+}

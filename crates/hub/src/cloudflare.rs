@@ -299,25 +299,56 @@ pub fn remove(hub: &Hub) -> Result<()> {
     Ok(())
 }
 
+/// Checks a Cloudflare API token and returns the active domain zones it can see.
+pub fn check_token(hub: &Hub, token: &str) -> Result<Vec<String>> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(Error::invalid("api_token is required"));
+    }
+    let api = Api::new(hub, token)?;
+    let zones = api.call("GET", "/zones?per_page=50", None)?;
+    let mut domains: Vec<String> = zones
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|z| z["name"].as_str().map(str::to_string))
+        .collect();
+    domains.sort();
+    domains.dedup();
+    Ok(domains)
+}
+
 /// Starts the front-door port and `cloudflared`, and keeps app names in step.
 pub fn start(hub: Arc<Hub>, router: axum::Router) {
     let Ok(Some(state)) = state(&hub) else { return };
+    let run = hub.front_door.begin();
     hub.set_flat_app_hosts(true);
     hub.front_door
         .set(json!({"state": "connecting", "provider": "cloudflare"}));
-    tokio::spawn(serve_port(hub.clone(), router, state.port));
-    tokio::spawn(run_cloudflared(Arc::downgrade(&hub)));
+    tokio::spawn(serve_port_with_stop(
+        hub.clone(),
+        router,
+        state.port,
+        run.clone(),
+    ));
+    tokio::spawn(run_cloudflared(Arc::downgrade(&hub), run.clone()));
     let weak = Arc::downgrade(&hub);
     tokio::spawn(async move {
         loop {
             let Some(hub) = weak.upgrade() else { break };
+            if run.is_stopping() {
+                break;
+            }
             let notified = hub.front_door.names_changed.notified();
             let h = hub.clone();
             if let Ok(Err(e)) = tokio::task::spawn_blocking(move || sync_names(&h)).await {
                 hub.front_door.note("names_error", &e.to_string());
             }
-            let _ = tokio::time::timeout(Duration::from_secs(600), notified).await;
-            if hub.front_door.stopping() {
+            tokio::select! {
+                _ = run.stop.notified() => break,
+                _ = tokio::time::timeout(Duration::from_secs(600), notified) => {}
+            }
+            if run.is_stopping() {
                 break;
             }
         }
@@ -327,6 +358,16 @@ pub fn start(hub: Arc<Hub>, router: axum::Router) {
 /// The port `cloudflared` delivers to. Everything here came through the
 /// front door, whatever address it claims.
 pub async fn serve_port(hub: Arc<Hub>, router: axum::Router, port: u16) {
+    let run = crate::frontdoor::RunControl::default();
+    serve_port_with_stop(hub, router, port, run).await;
+}
+
+async fn serve_port_with_stop(
+    hub: Arc<Hub>,
+    router: axum::Router,
+    port: u16,
+    run: crate::frontdoor::RunControl,
+) {
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) => {
@@ -347,7 +388,13 @@ pub async fn serve_port(hub: Arc<Hub>, router: axum::Router, port: u16) {
             req
         },
     ));
-    let _ = axum::serve(listener, app).await;
+    let _ = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            if !run.is_stopping() {
+                run.stop.notified().await;
+            }
+        })
+        .await;
 }
 
 /// Where `cloudflared` is: the `cloudflared_path` setting, beside the hub
@@ -380,12 +427,12 @@ fn cloudflared_path(hub: &Hub) -> Option<std::path::PathBuf> {
 }
 
 /// Keeps `cloudflared` running, restarting it with backoff.
-async fn run_cloudflared(weak: std::sync::Weak<Hub>) {
+async fn run_cloudflared(weak: std::sync::Weak<Hub>, run: crate::frontdoor::RunControl) {
     use tokio::io::AsyncBufReadExt;
     let mut wait = Duration::from_secs(1);
     loop {
         let Some(hub) = weak.upgrade() else { return };
-        if hub.front_door.stopping() {
+        if run.is_stopping() {
             return;
         }
         let token = hub
@@ -398,8 +445,10 @@ async fn run_cloudflared(weak: std::sync::Weak<Hub>) {
             hub.front_door.set(json!({"state": "error", "provider": "cloudflare",
                 "error": "cloudflared isn't installed. The desktop app includes it; otherwise install it from Cloudflare."}));
             drop(hub);
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            continue;
+            tokio::select! {
+                _ = run.stop.notified() => return,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
+            }
         };
         // The token goes in the environment, not the command line, so other
         // programs on this computer can't read it from the process list.
@@ -415,14 +464,16 @@ async fn run_cloudflared(weak: std::sync::Weak<Hub>) {
             Err(e) => {
                 hub.front_door.set(json!({"state": "error", "provider": "cloudflare", "error": format!("couldn't start cloudflared: {e}")}));
                 drop(hub);
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    _ = run.stop.notified() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
                 wait = (wait * 2).min(Duration::from_secs(60));
                 continue;
             }
         };
         hub.front_door
             .set(json!({"state": "connecting", "provider": "cloudflare"}));
-        let stop = hub.front_door.stop_signal();
         drop(hub);
         let mut lines = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
         let mut last = String::new();
@@ -442,13 +493,16 @@ async fn run_cloudflared(weak: std::sync::Weak<Hub>) {
                     }
                     _ => break,
                 },
-                _ = stop.notified() => {
+                _ = run.stop.notified() => {
                     let _ = child.kill().await;
                     return;
                 }
             }
         }
         let _ = child.wait().await;
+        if run.is_stopping() {
+            return;
+        }
         if let Some(hub) = weak.upgrade() {
             let error = if last.is_empty() {
                 "cloudflared stopped".to_string()
@@ -458,7 +512,10 @@ async fn run_cloudflared(weak: std::sync::Weak<Hub>) {
             hub.front_door
                 .set(json!({"state": "error", "provider": "cloudflare", "error": error}));
         }
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            _ = run.stop.notified() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
         wait = (wait * 2).min(Duration::from_secs(60));
     }
 }
