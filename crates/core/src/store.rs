@@ -344,6 +344,10 @@ impl Store {
             .insert("owner".into(), current.owner.clone().into());
         merge::apply(&mut merged, &patch);
         let (owner, data) = split_body(&coll, merged, &current.owner)?;
+        let stays_admin = data.get("role").and_then(Value::as_str) == Some("admin");
+        if collection == "people" && is_admin(&current) && !stays_admin {
+            keep_an_admin(&tx, id)?;
+        }
 
         let updated = Resource {
             owner,
@@ -413,6 +417,9 @@ impl Store {
                     "not deleted"
                 }
             )));
+        }
+        if deleted && collection == "people" && is_admin(&current) {
+            keep_an_admin(&tx, id)?;
         }
         let now = timefmt::now();
         let updated = Resource {
@@ -493,6 +500,26 @@ impl Store {
         let rows = stmt.query_map(params![path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
+}
+
+fn is_admin(person: &Resource) -> bool {
+    person.delete_time.is_none() && person.data.get("role").and_then(Value::as_str) == Some("admin")
+}
+
+/// Refuses a change that would leave the Homestead with no admin.
+fn keep_an_admin(conn: &Connection, changing: &str) -> Result<()> {
+    let others: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM records WHERE collection = 'people' AND id <> ?1
+           AND delete_time IS NULL AND json_extract(data, '$.role') = 'admin'",
+        params![changing],
+        |r| r.get(0),
+    )?;
+    if others == 0 {
+        return Err(Error::FailedPrecondition(
+            "your Homestead needs at least one admin; make someone else an admin first".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn split_path(path: &str) -> Result<(&str, &str)> {
@@ -761,6 +788,24 @@ mod tests {
             .unwrap();
         assert_eq!(page2.results[0].id, "r1");
         assert!(page2.next_page_token.is_none());
+    }
+
+    #[test]
+    fn the_last_admin_stays() {
+        let store = Store::open_in_memory().unwrap();
+        let admin = json!({"display_name": "Alex", "role": "admin"});
+        store
+            .create("people", Some("alex"), admin.clone(), "a")
+            .unwrap();
+        assert!(store
+            .update("people", "alex", json!({"role": "member"}), None, "a")
+            .is_err());
+        assert!(store.delete("people", "alex", None, "a").is_err());
+        store.create("people", Some("sam"), admin, "a").unwrap();
+        store
+            .update("people", "alex", json!({"role": "member"}), None, "a")
+            .unwrap();
+        assert!(store.delete("people", "sam", None, "a").is_err());
     }
 
     #[test]

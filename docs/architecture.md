@@ -68,15 +68,17 @@ of tokens are stored.
   origin handled, probably with a passkey per origin or a related-origins
   setup.
 
+- Setup, sign-in and invite claims are rate limited (10 tries per 10
+  minutes per key, in memory).
+- The last admin can't be demoted or deleted.
+- Every sign-in and access change is logged in `auth_events`
+  (`GET /v1/auth-events`, admins only).
+
 Known gaps:
-- No rate limiting on setup, sign-in or invite claims yet.
-- Nothing stops removing or demoting the last admin, which would lock the
-  family out until recovery exists.
 - Admins can add a passkey for any person. That fits "admins hold the
   keys," but it means an admin can sign in as anyone.
 - Browsers will need a cookie mode, since a page can't attach a bearer token
   to image requests. The invite landing page (`/i/{id}`) isn't built yet.
-- Auth changes (new apps, revoked devices) aren't in the change log yet.
 
 ## API conventions (built)
 

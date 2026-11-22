@@ -18,7 +18,7 @@ pub mod schema;
 pub mod store;
 pub mod timefmt;
 
-pub use auth::{Access, App, Device, Invite, Passkey, Principal, Role};
+pub use auth::{Access, App, AuthEvent, Device, Invite, Passkey, Principal, Role};
 pub use error::{Error, Result};
 pub use schema::{collection, collections, Collection};
 pub use store::{ListParams, ListResult, Resource, Revision, Store};

@@ -14,8 +14,11 @@
 //! | Devices | `GET /v1/people/{id}/devices`, `DELETE .../devices/{id}` | that person or an admin |
 //! | Passkeys | `GET /v1/people/{id}/passkeys`, `DELETE .../passkeys/{id}` | that person or an admin |
 //! | Revoke all access | `POST /v1/people/{id}:revokeAllAccess` | admins |
+//! | Access change log | `GET /v1/auth-events?target=` | admins |
+//!
+//! Setup, sign-in and invite claims are rate limited.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -55,8 +58,37 @@ enum Ceremony {
     },
 }
 
+/// Counts attempts per key in a sliding window.
+#[derive(Default)]
+struct Limiter {
+    hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl Limiter {
+    fn check(&self, key: &str, max: usize, window: Duration) -> Result<(), ApiError> {
+        let mut hits = self.hits.lock().expect("limiter lock");
+        if hits.len() > 10_000 {
+            hits.retain(|_, q| q.back().is_some_and(|t| t.elapsed() < window));
+        }
+        let q = hits.entry(key.to_string()).or_default();
+        while q.front().is_some_and(|t| t.elapsed() >= window) {
+            q.pop_front();
+        }
+        if q.len() >= max {
+            return Err(ApiError(Error::ResourceExhausted(
+                "too many tries; wait a few minutes and try again".into(),
+            )));
+        }
+        q.push_back(Instant::now());
+        Ok(())
+    }
+}
+
+const TEN_MINUTES: Duration = Duration::from_secs(600);
+
 pub struct Hub {
     pub store: Store,
+    limiter: Limiter,
     origin: String,
     webauthn: Webauthn,
     setup_code: Mutex<Option<String>>,
@@ -79,6 +111,7 @@ impl Hub {
             origin: config.origin.trim_end_matches('/').to_string(),
             webauthn,
             setup_code: Mutex::new(config.setup_code),
+            limiter: Limiter::default(),
             ceremonies: Mutex::new(HashMap::new()),
         })
     }
@@ -223,6 +256,8 @@ pub(crate) fn collection_method(
         ("homestead", "setup") => setup(hub, &body),
         ("sessions", "startPasskeySignIn") => {
             let person = field(&body, "person")?.to_string();
+            hub.limiter
+                .check(&format!("signin:{person}"), 10, TEN_MINUTES)?;
             let passkeys: Vec<_> = stored_passkeys(hub, &person)?
                 .into_iter()
                 .map(|(_, pk)| pk)
@@ -246,10 +281,13 @@ pub(crate) fn collection_method(
                 return Err(ApiError(Error::invalid("that request wasn't a sign-in")));
             };
             let cred: PublicKeyCredential = credential(&body)?;
-            let result = hub
-                .webauthn
-                .finish_passkey_authentication(&cred, &state)
-                .map_err(passkey_failed)?;
+            let result = match hub.webauthn.finish_passkey_authentication(&cred, &state) {
+                Ok(r) => r,
+                Err(e) => {
+                    hub.store.log_auth(&person, "session.fail", &person)?;
+                    return Err(passkey_failed(e));
+                }
+            };
             for (id, mut pk) in stored_passkeys(hub, &person)? {
                 if pk.update_credential(&result).is_some() {
                     let data = serde_json::to_string(&pk)
@@ -258,13 +296,17 @@ pub(crate) fn collection_method(
                 }
             }
             let device = body.get("device_name").and_then(Value::as_str);
-            ok_json(hub.store.start_session(&person, device)?)
+            let session = hub.store.start_session(&person, device)?;
+            hub.store.log_auth(&person, "session.start", &person)?;
+            ok_json(session)
         }
         ("sessions", "signOut") => {
             let token = bearer(headers)
                 .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
-            hub.store.authenticate(token)?;
+            let who = hub.store.authenticate(token)?;
             hub.store.revoke_token(token)?;
+            hub.store
+                .log_auth(&who.path(), "session.end", &who.path())?;
             ok_json(json!({}))
         }
         (c, m) => Err(ApiError(Error::NotFound(format!(
@@ -274,6 +316,7 @@ pub(crate) fn collection_method(
 }
 
 fn setup(hub: &Hub, body: &Value) -> ApiResult {
+    hub.limiter.check("setup", 10, TEN_MINUTES)?;
     let code = field(body, "setup_code")?;
     {
         let guard = hub.setup_code.lock().expect("setup lock");
@@ -292,6 +335,8 @@ fn setup(hub: &Hub, body: &Value) -> ApiResult {
         field(body, "display_name")?,
     )?;
     *hub.setup_code.lock().expect("setup lock") = None;
+    hub.store
+        .log_auth("setup", "homestead.setup", &token.principal)?;
     ok_json(token)
 }
 
@@ -363,12 +408,17 @@ pub(crate) fn person_method(
                 .map_err(passkey_failed)?;
             let data = serde_json::to_string(&passkey)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            ok_json(hub.store.add_passkey(&person, &display_name, &data)?)
+            let added = hub.store.add_passkey(&person, &display_name, &data)?;
+            hub.store
+                .log_auth(&who.path(), "passkey.add", &added.path)?;
+            ok_json(added)
         }
         "revokeAllAccess" => {
             who.require_admin()?;
             hub.store.get("people", id)?;
             hub.store.revoke_all_access(&person)?;
+            hub.store
+                .log_auth(&who.path(), "access.revoke_all", &person)?;
             ok_json(json!({}))
         }
         other => Err(ApiError(Error::NotFound(format!(
@@ -400,10 +450,11 @@ pub async fn create_app(
     let scopes: Vec<String> =
         serde_json::from_value(body.get("scopes").cloned().unwrap_or_default())
             .map_err(|_| ApiError(Error::invalid("scopes must be a list of strings")))?;
-    ok_json(
-        hub.store
-            .create_app(q.id.as_deref(), field(&body, "display_name")?, scopes)?,
-    )
+    let app = hub
+        .store
+        .create_app(q.id.as_deref(), field(&body, "display_name")?, scopes)?;
+    hub.store.log_auth(&who.path(), "app.create", &app.path)?;
+    ok_json(app)
 }
 
 pub async fn get_app(
@@ -422,6 +473,8 @@ pub async fn delete_app(
 ) -> ApiResult {
     who.require_admin()?;
     hub.store.delete_app(&id)?;
+    hub.store
+        .log_auth(&who.path(), "app.delete", &format!("apps/{id}"))?;
     ok_json(json!({}))
 }
 
@@ -432,7 +485,12 @@ pub async fn app_method(
 ) -> ApiResult {
     who.require_admin()?;
     match id_method.split_once(':') {
-        Some((id, "issueToken")) => ok_json(hub.store.issue_app_token(id)?),
+        Some((id, "issueToken")) => {
+            let token = hub.store.issue_app_token(id)?;
+            hub.store
+                .log_auth(&who.path(), "app.token_issue", &format!("apps/{id}"))?;
+            ok_json(token)
+        }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at apps/{id_method}"
         )))),
@@ -459,6 +517,8 @@ pub async fn create_invite(
     let (invite, secret) = hub
         .store
         .create_invite(field(&body, "person")?, max_devices)?;
+    hub.store
+        .log_auth(&who.path(), "invite.create", &invite.person)?;
     let mut out =
         serde_json::to_value(&invite).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
     out["invite_link"] = format!("{}/i/{}#{}", hub.origin, invite.id, secret).into();
@@ -473,6 +533,8 @@ pub async fn revoke_invite(
 ) -> ApiResult {
     who.require_admin()?;
     hub.store.revoke_invite(&id)?;
+    hub.store
+        .log_auth(&who.path(), "invite.revoke", &format!("invites/{id}"))?;
     ok_json(json!({}))
 }
 
@@ -484,11 +546,17 @@ pub async fn invite_method(
 ) -> ApiResult {
     let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
-        Some((id, "claim")) => ok_json(hub.store.claim_invite(
-            id,
-            field(&body, "secret")?,
-            body.get("device_name").and_then(Value::as_str),
-        )?),
+        Some((id, "claim")) => {
+            hub.limiter.check(&format!("claim:{id}"), 10, TEN_MINUTES)?;
+            let token = hub.store.claim_invite(
+                id,
+                field(&body, "secret")?,
+                body.get("device_name").and_then(Value::as_str),
+            )?;
+            hub.store
+                .log_auth(&token.principal, "invite.claim", &format!("invites/{id}"))?;
+            ok_json(token)
+        }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at invites/{id_method}"
         )))),
@@ -513,6 +581,11 @@ pub async fn remove_device(
 ) -> ApiResult {
     self_or_admin(&who, &person)?;
     hub.store.remove_device(&format!("people/{person}"), &id)?;
+    hub.store.log_auth(
+        &who.path(),
+        "device.remove",
+        &format!("people/{person}/devices/{id}"),
+    )?;
     ok_json(json!({}))
 }
 
@@ -532,5 +605,29 @@ pub async fn delete_passkey(
 ) -> ApiResult {
     self_or_admin(&who, &person)?;
     hub.store.delete_passkey(&format!("people/{person}"), &id)?;
+    hub.store.log_auth(
+        &who.path(),
+        "passkey.remove",
+        &format!("people/{person}/passkeys/{id}"),
+    )?;
     ok_json(json!({}))
+}
+
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    target: Option<String>,
+    max_page_size: Option<i64>,
+}
+
+/// The log of sign-in and access changes, newest first.
+pub async fn list_auth_events(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<EventsQuery>,
+) -> ApiResult {
+    who.require_admin()?;
+    let events = hub
+        .store
+        .auth_events(q.target.as_deref(), q.max_page_size.unwrap_or(100))?;
+    ok_json(json!({"results": events}))
 }

@@ -18,6 +18,9 @@ pub enum Error {
     /// The caller's ETag no longer matches: someone changed the record first.
     #[error("{0}")]
     FailedPrecondition(String),
+    /// Too many attempts; try again later.
+    #[error("{0}")]
+    ResourceExhausted(String),
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("internal error: {0}")]

@@ -656,3 +656,58 @@ async fn errors_are_problem_details() {
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn access_changes_are_logged_and_attempts_are_limited() {
+    let (hub, admin) = TestHub::set_up().await;
+    hub.app(&admin, "finance", &["receipts:read"]).await;
+    let r = hub
+        .call("GET", "/v1/auth-events", Some(&admin), &[], None)
+        .await;
+    let actions: Vec<_> = r.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        ["app.token_issue", "app.create", "homestead.setup"]
+    );
+
+    for _ in 0..10 {
+        hub.call(
+            "POST",
+            "/v1/invites/nope:claim",
+            None,
+            &[],
+            Some(json!({"secret": "x"})),
+        )
+        .await;
+    }
+    let r = hub
+        .call(
+            "POST",
+            "/v1/invites/nope:claim",
+            None,
+            &[],
+            Some(json!({"secret": "x"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/people/alex",
+            Some(&admin),
+            &[],
+            Some(json!({"role": "member"})),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::PRECONDITION_FAILED,
+        "the last admin stays"
+    );
+}
