@@ -167,6 +167,7 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
         },
     )
     .map_err(|e| ApiError(Error::Internal(e)))?;
+    child.set_flat_app_hosts(hub.flat_app_hosts());
     let child = std::sync::Arc::new(child);
     let router = crate::router_shared(child.clone());
     let create_time = homestead_core::timefmt::now();
@@ -183,16 +184,12 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
     );
     hub.store
         .log_auth(&who.path(), "sandbox.create", &format!("sandboxes/{id}"))?;
-    let (scheme, host) = hub
-        .origin()
-        .split_once("://")
-        .unwrap_or(("http", hub.origin()));
     Ok(json!({
         "path": format!("sandboxes/{id}"),
         "id": id,
         "api_base": format!("{}/sandboxes/{id}/v1", hub.origin()),
         "token": session.token,
-        "preview_origin": format!("{scheme}://<app>--{id}.apps.{host}"),
+        "preview_origin": crate::hosts::app_origin(hub.origin(), "<app>", Some(&id), hub.flat_app_hosts()),
         "sample_data": summary,
         "copied_apps": copied,
         "create_time": create_time,
@@ -266,14 +263,13 @@ pub async fn proxy(
 
 /// Pages on `{app}--{sandbox}.apps.{host}`: the sandbox's app pages.
 pub async fn preview(hub: &Hub, host: &str, req: Request<Body>) -> Option<Response> {
-    let (label, rest) = host.split_once('.')?;
-    let (app, sid) = label.split_once("--")?;
-    if !rest.starts_with("apps.") {
+    let crate::hosts::Host::Preview { app, sandbox } = crate::hosts::classify(host) else {
         return None;
-    }
-    let router = hub.sandboxes.router(sid)?;
+    };
+    let router = hub.sandboxes.router(sandbox)?;
     let path = req.uri().path().to_string();
-    Some(forward(router, req, &path, Some(format!("{app}.{rest}"))).await)
+    // Inside, the sandbox serves the app on its usual host.
+    Some(forward(router, req, &path, Some(format!("{app}.apps.sandbox"))).await)
 }
 
 /// Sends every request for a preview host (`{app}--{sandbox}.apps.{host}`),
@@ -290,9 +286,10 @@ pub async fn route_preview_hosts(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let is_preview = host
-        .split_once('.')
-        .is_some_and(|(label, rest)| label.contains("--") && rest.starts_with("apps."));
+    let is_preview = matches!(
+        crate::hosts::classify(&host),
+        crate::hosts::Host::Preview { .. }
+    );
     if !is_preview {
         return next.run(req).await;
     }

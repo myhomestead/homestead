@@ -19,6 +19,7 @@ pub mod auth;
 pub mod backups;
 pub mod blobs;
 pub mod frontdoor;
+pub mod hosts;
 pub mod mcp;
 pub mod notify;
 pub mod ops;
