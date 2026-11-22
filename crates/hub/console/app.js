@@ -201,7 +201,7 @@ function deviceName() {
 
 // ---------- state ----------
 
-const state = { homestead: null, me: null, types: [] };
+const state = { homestead: null, me: null, types: [], localKey: null };
 
 function takeFragment() {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -218,6 +218,7 @@ async function boot() {
     show(h("div", { class: "center" }, h("h1", {}, "Your Homestead isn't answering"), errorBox(e)));
     return;
   }
+  state.localKey = frag.local;
   if (!state.homestead.setup_complete) return setupView(frag.setup);
   if (frag.local) {
     try {
@@ -349,17 +350,70 @@ function setupView(code) {
     h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Set up")),
     out,
   );
-  show(h("div", { class: "center" }, h("h1", {}, "Welcome"), h("p", { class: "muted" }, "Your family's data stays here, on this computer."), form));
+  show(h("div", { class: "center" },
+    h("h1", {}, "Welcome"),
+    h("p", { class: "muted" }, "Your family's data stays here, on this computer."),
+    form,
+    h("p", {}, "Moving from another computer? ", h("button", { class: "link", onclick: () => restoreView(code) }, "Restore a backup"))));
 }
 
-function welcomeView() {
+function restoreView(code) {
+  const codeIn = h("input", { value: code || "", autocomplete: "off" });
+  const fileIn = h("input", { type: "file", accept: ".hsbackup" });
+  const keyIn = h("input", { autocomplete: "off", placeholder: "XXXX-XXXX-XXXX-…" });
+  const out = h("div");
+  show(h("div", { class: "center" },
+    h("h1", {}, "Restore a backup"),
+    h("p", { class: "muted" }, "Everything comes back: your data, files, apps, people and their sign-ins."),
+    h("form", {
+      class: "card",
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        out.replaceChildren(h("p", { class: "muted" }, "Restoring…"));
+        try {
+          const file = fileIn.files[0];
+          if (!file) throw new Error("Choose the backup file.");
+          const res = await fetch("/v1/homestead:restore", {
+            method: "POST",
+            headers: { "X-Setup-Code": codeIn.value.trim(), "X-Recovery-Key": keyIn.value.trim(), "X-Homestead-Request": "1" },
+            body: file,
+          });
+          const body = await res.json();
+          if (!res.ok) throw new ApiError(res.status, body);
+          if (state.localKey) await api("POST", "sessions:localSignIn", { key: state.localKey }).catch(() => {});
+          location.hash = "#/";
+          location.reload();
+        } catch (e) {
+          out.replaceChildren(errorBox(e));
+        }
+      },
+    },
+    code ? null : label("Setup code", codeIn),
+    label("Backup file", fileIn),
+    label("Recovery key", keyIn, "The key you wrote down when you set up your Homestead."),
+    h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Restore"), h("button", { type: "button", onclick: () => setupView(code) }, "Back")),
+    out)));
+}
+
+async function welcomeView() {
   const person = state.me.principal.replace("people/", "");
   const out = h("div");
+  let recovery = null;
+  try {
+    recovery = (await api("POST", "homestead:createRecoveryKey", {})).recovery_key;
+  } catch {
+    // Shown later in Settings.
+  }
   show(
     h(
       "div",
       { class: "center" },
       h("h1", {}, "You're set up"),
+      recovery ? h("div", { class: "card" },
+        h("h2", {}, "Your recovery key"),
+        h("p", {}, "Write this down and keep it somewhere safe, like with your passports. It's shown only now. It gets you back in if you lose every device, and it's the only way to open your backups."),
+        h("pre", { class: "key" }, recovery),
+        h("button", { onclick: (e) => copy(recovery, e.currentTarget) }, "Copy")) : null,
       h("p", {}, "Add a passkey so you can sign in from this browser later, and from your phone."),
       h(
         "div",
@@ -411,6 +465,25 @@ function signInView() {
       h("h1", {}, `Sign in to ${state.homestead.display_name || "your Homestead"}`),
       form,
       state.homestead.local_sign_in ? h("p", { class: "muted" }, "On the computer that runs your Homestead, open it from the Homestead app to sign in without a passkey.") : null,
+      h("details", {},
+        h("summary", {}, "Lost every device? Use your recovery key"),
+        (() => {
+          const keyIn = h("input", { autocomplete: "off", placeholder: "XXXX-XXXX-XXXX-…" });
+          const res = h("div");
+          return h("form", {
+            class: "card",
+            onsubmit: async (ev) => {
+              ev.preventDefault();
+              res.replaceChildren();
+              try {
+                await api("POST", "sessions:recover", { recovery_key: keyIn.value.trim(), set_cookie: true });
+                location.reload();
+              } catch (e) {
+                res.append(errorBox(e));
+              }
+            },
+          }, label("Recovery key", keyIn), h("div", { class: "row" }, h("button", { type: "submit" }, "Sign in")), res);
+        })()),
     ),
   );
 }
@@ -882,11 +955,16 @@ async function outboxView() {
 // ---------- settings ----------
 
 async function settingsView() {
-  const [email, events, steward] = await Promise.all([
+  const [email, events, steward, backupSettings, backups, access] = await Promise.all([
     api("GET", "homestead/email-settings").catch(() => ({})),
     api("GET", "auth-events").catch(() => ({ results: [] })),
     api("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
+    api("GET", "homestead/backup-settings").catch(() => ({})),
+    api("GET", "backups").catch(() => ({ results: [] })),
+    api("GET", "access-log?days=7").catch(() => ({ results: [] })),
   ]);
+  const folderIn = h("input", { value: backupSettings.folder || "" });
+  const backupOut = h("div");
   const stewardOn = h("input", { type: "checkbox", checked: steward.enabled });
   const modelWhere = h("select", {},
     h("option", { value: "off", selected: steward.model.where === "off" }, "No model (rules only)"),
@@ -953,6 +1031,31 @@ async function settingsView() {
           ev.currentTarget.textContent = "Saved";
         }),
       }, "Save email settings"))),
+    h("h2", {}, "Backups"),
+    h("div", { class: "card" },
+      backupSettings.recovery_key_set
+        ? h("p", {}, backupSettings.last_backup_time ? `Last backup: ${when(backupSettings.last_backup_time)}. ` : "No backups yet. ", "Your Homestead backs itself up every day, encrypted with your recovery key.")
+        : h("p", { class: "banner warn" }, "Make a recovery key to turn on backups."),
+      label("Backup folder", folderIn, "Any folder, such as an external drive or a synced folder. Backups are encrypted."),
+      h("div", { class: "row" },
+        h("button", { onclick: action(async (ev) => { await api("PATCH", "homestead/backup-settings", { folder: folderIn.value.trim() }); ev.currentTarget.textContent = "Saved"; }) }, "Save folder"),
+        backupSettings.recovery_key_set ? h("button", { class: "primary", onclick: action(async () => { await api("POST", "homestead:backup", {}); route(); }) }, "Back up now") : null,
+        h("button", {
+          onclick: action(async () => {
+            if (backupSettings.recovery_key_set && !confirm("Make a new recovery key? Backups made before this need the old key.")) return;
+            const r = await api("POST", "homestead:createRecoveryKey", {});
+            backupOut.replaceChildren(h("div", { class: "card" }, h("p", {}, "Your new recovery key. Write it down; it's shown only now."), h("pre", { class: "key" }, r.recovery_key), h("button", { onclick: (e) => copy(r.recovery_key, e.currentTarget) }, "Copy")));
+          }),
+        }, backupSettings.recovery_key_set ? "Make a new recovery key" : "Make a recovery key")),
+      backupOut,
+      backups.results.length
+        ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...backups.results.slice(0, 10).map((b) => h("tr", {}, h("td", {}, when(b.create_time)), h("td", { class: "muted" }, `${(b.size_bytes / 1048576).toFixed(1)} MB`), h("td", {}, h("a", { href: `/v1/backups/${encodeURIComponent(b.name)}:download` }, "Download")))))))
+        : null),
+    h("h2", {}, "What apps and guests used this week"),
+    access.results.length
+      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", {}, "What"), h("th", {}, "Read"), h("th", {}, "Changed"))),
+          h("tbody", {}, ...access.results.slice(0, 50).map((a) => h("tr", {}, h("td", {}, a.day), h("td", {}, a.principal), h("td", {}, title(a.collection)), h("td", {}, a.reads), h("td", {}, a.writes))))))
+      : h("p", { class: "muted" }, "Nothing yet."),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },
       h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),

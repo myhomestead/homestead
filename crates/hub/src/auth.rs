@@ -134,6 +134,33 @@ impl Hub {
         })
     }
 
+    pub(crate) fn limiter_check(
+        &self,
+        key: &str,
+        max: usize,
+        window: Duration,
+    ) -> Result<(), ApiError> {
+        self.limiter.check(key, max, window)
+    }
+
+    /// Fails unless the Homestead isn't set up yet and `code` is its setup code.
+    pub(crate) fn check_setup_code(&self, code: &str) -> Result<(), ApiError> {
+        let guard = self.setup_code.lock().expect("setup lock");
+        match guard.as_deref() {
+            Some(expected) if hash_secret(expected) == hash_secret(code) => Ok(()),
+            Some(_) => Err(ApiError(Error::PermissionDenied(
+                "that setup code isn't right".into(),
+            ))),
+            None => Err(ApiError(Error::FailedPrecondition(
+                "this Homestead is already set up".into(),
+            ))),
+        }
+    }
+
+    pub(crate) fn finish_setup(&self) {
+        *self.setup_code.lock().expect("setup lock") = None;
+    }
+
     fn start_ceremony(&self, ceremony: Ceremony) -> String {
         let id = ids::random(24);
         let mut map = self.ceremonies.lock().expect("ceremonies lock");
@@ -608,6 +635,7 @@ pub(crate) fn collection_method(
             }
             ok_json(session)
         }
+        ("sessions", "recover") => crate::backups::recover(hub, &body),
         ("sessions", "localSignIn") => {
             let loopback = headers
                 .get("x-homestead-peer")

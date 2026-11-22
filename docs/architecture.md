@@ -134,7 +134,7 @@ server for builder agents. `docs/apps.md` is the guide.
 
 ## Next
 
-1. Backups, recovery and sync
-
-The console, the desktop app (`desktop/`), the front door
-(`docs/frontdoor.md`) and the steward (`docs/steward.md`) are built.
+Everything on the first task list is built: the console, the desktop app
+(`desktop/`), the front door (`docs/frontdoor.md`), the steward
+(`docs/steward.md`), and backups, recovery and sync (`docs/backups.md`).
+Each doc ends with what isn't done yet.

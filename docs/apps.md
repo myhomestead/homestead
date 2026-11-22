@@ -354,6 +354,28 @@ POST /v1/proposals
 - Members can propose app installs only. A proposer can only touch records
   it can read.
 
+## Sync for native apps
+
+A native app (or any client that keeps its own copy) lists what it needs
+once, then follows the change feed:
+
+```
+GET /v1/changes                       → {"results": [], "next_cursor": "812"}
+GET /v1/changes?since=812&wait=30     → {"results": [
+    {"op": "upsert", "path": "receipts/r1", "record": {...}, "cursor": "813"},
+    {"op": "remove", "path": "receipts/r9", "cursor": "815"}],
+  "next_cursor": "815"}
+```
+
+- `upsert` carries the record as it is now. `remove` means it was deleted,
+  or the caller can no longer see it (for example, it was made personal).
+- Only changes the caller may read appear. The cursor still moves past the
+  others.
+- `wait` (up to 30 seconds) holds the request until something changes, so
+  a phone doesn't have to poll.
+- Pages up to `max_page_size` (default 100, at most 500). Keep calling
+  while results come back full.
+
 ## API reference
 
 Every route is under the hub's address, and inside a sandbox under
@@ -401,6 +423,9 @@ and `POST /v1/apps/{id}:runHandler` from pages for `from_pages` handlers.
 issue tokens), `/v1/invites`, `/v1/people/{p}/devices` and `/passkeys`,
 `GET /v1/auth-events`, `/v1/homestead/email-settings`,
 `POST /v1/proposals/{id}:approve|reject|revert`, and `GET /v1/shares`.
+
+**Sync:** `GET /v1/changes?since=&wait=`, for anyone signed in, filtered
+to what they may read.
 
 **Agents** connect over MCP at `POST /mcp` with an app token; see
 `docs/agents.md`.

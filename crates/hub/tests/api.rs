@@ -2826,3 +2826,237 @@ async fn the_steward_reviews_installs_and_proposes_merges() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn recovery_keys_backups_and_moving_to_a_new_computer() {
+    let (hub, admin) = TestHub::set_up().await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r1",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    let member = hub.person(&admin, "maya", "member").await;
+
+    let r = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], None)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::PRECONDITION_FAILED,
+        "a backup needs a recovery key: {}",
+        r.body
+    );
+    let r = hub
+        .call(
+            "POST",
+            "/v1/homestead:createRecoveryKey",
+            Some(&member),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/homestead:createRecoveryKey",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let key = r.body["recovery_key"].as_str().unwrap().to_string();
+
+    // Lost every device: the recovery key signs the admin back in.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:recover",
+            None,
+            &[],
+            Some(json!({"recovery_key": "WRONG-WRONG"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:recover",
+            None,
+            &[],
+            Some(json!({"recovery_key": key.to_lowercase()})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let recovered = r.body["token"].as_str().unwrap().to_string();
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&recovered), &[], None)
+        .await;
+    assert_eq!(r.body["principal"], "people/alex");
+
+    let r = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let name = r.body["name"].as_str().unwrap().to_string();
+    let r = hub
+        .call("GET", "/v1/backups", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"][0]["name"], name.as_str());
+    let req = Request::builder()
+        .uri(format!("/v1/backups/{name}:download"))
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let backup = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(backup.starts_with(b"HSBK1\n"));
+    let req = Request::builder()
+        .uri("/v1/backups/..%2Fhome.db:download")
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::NOT_FOUND);
+
+    // A new computer, not set up yet.
+    let fresh = TestHub::new();
+    let restore = |code: &str, key: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/homestead:restore")
+            .header("x-setup-code", code)
+            .header("x-recovery-key", key)
+            .body(Body::from(backup.clone()))
+            .unwrap()
+    };
+    assert_eq!(
+        raw(&fresh, restore("nope", &key)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        raw(&fresh, restore(SETUP_CODE, "AAAA-BBBB")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let res = raw(&fresh, restore(SETUP_CODE, &key)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // Everything came along, sign-ins included.
+    let r = fresh
+        .call("GET", "/v1/receipts/r1", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = fresh.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(r.body["setup_complete"], true);
+    assert_eq!(
+        raw(&fresh, restore(SETUP_CODE, &key)).await.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "only once"
+    );
+}
+
+#[tokio::test]
+async fn native_apps_sync_from_the_change_feed() {
+    let (hub, admin) = TestHub::set_up().await;
+    let app = hub.app(&admin, "phone", &["receipts:read"]).await;
+    let start = hub.call("GET", "/v1/changes", Some(&app), &[], None).await;
+    let cursor = start.body["next_cursor"].as_str().unwrap().to_string();
+
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r1",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    let mut mine = costco();
+    mine["owner"] = "people/alex".into();
+    hub.call("POST", "/v1/receipts?id=r2", Some(&admin), &[], Some(mine))
+        .await;
+    hub.call(
+        "POST",
+        "/v1/places?id=p1",
+        Some(&admin),
+        &[],
+        Some(json!({"display_name": "Home"})),
+    )
+    .await;
+
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/changes?since={cursor}"),
+            Some(&app),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let results = r.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "household receipts only: {}", r.body);
+    assert_eq!(results[0]["op"], "upsert");
+    assert_eq!(results[0]["path"], "receipts/r1");
+    let cursor = r.body["next_cursor"].as_str().unwrap().to_string();
+
+    // Made personal: the app should drop it. Deleted: likewise.
+    hub.call(
+        "PATCH",
+        "/v1/receipts/r1",
+        Some(&admin),
+        &[],
+        Some(json!({"owner": "people/alex"})),
+    )
+    .await;
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/changes?since={cursor}"),
+            Some(&app),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["results"][0]["op"], "remove", "{}", r.body);
+    let cursor = r.body["next_cursor"].as_str().unwrap().to_string();
+
+    // Waiting picks up a change made meanwhile.
+    let h2 = TestHub(hub.0.clone());
+    let a2 = admin.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        h2.call("POST", "/v1/receipts?id=r3", Some(&a2), &[], Some(costco()))
+            .await;
+    });
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/changes?since={cursor}&wait=5"),
+            Some(&app),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["results"][0]["path"], "receipts/r3", "{}", r.body);
+
+    // The access log shows what the app read.
+    let r = hub
+        .call("GET", "/v1/access-log", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    hub.call("GET", "/v1/receipts", Some(&app), &[], None).await;
+    let r = hub
+        .call(
+            "GET",
+            "/v1/access-log?principal=apps/phone",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["results"][0]["collection"], "receipts", "{}", r.body);
+    assert_eq!(r.body["results"][0]["reads"], 1);
+}

@@ -6,12 +6,17 @@
 //!
 //! On first run it prints a one-time setup code. The desktop app passes it
 //! to `POST /v1/homestead:setup`.
+//!
+//! `homestead-hub [--db <path>] --restore <backup file>` brings a Homestead
+//! back from a backup into a new database, then exits. It reads the
+//! recovery key from `HOMESTEAD_RECOVERY_KEY` or asks for it.
 
 #[tokio::main]
 async fn main() {
     let mut db = String::from("homestead.db");
     let mut listen = String::from("127.0.0.1:8787");
     let mut origin = String::from("http://localhost:8787");
+    let mut restore_from: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -24,8 +29,10 @@ async fn main() {
             "--db" => db = value("--db"),
             "--listen" => listen = value("--listen"),
             "--origin" => origin = value("--origin"),
+            "--restore" => restore_from = Some(value("--restore")),
             "-h" | "--help" => {
                 println!("homestead-hub [--db <path>] [--listen <addr>] [--origin <url>]");
+                println!("homestead-hub [--db <path>] --restore <backup file>");
                 return;
             }
             other => {
@@ -33,6 +40,10 @@ async fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if let Some(from) = restore_from {
+        std::process::exit(restore(&db, &from));
     }
 
     let listener = tokio::net::TcpListener::bind(&listen)
@@ -59,4 +70,51 @@ async fn main() {
         None => println!("Console: {origin}/"),
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+fn restore(db: &str, from: &str) -> i32 {
+    if std::path::Path::new(db).exists() {
+        eprintln!("{db} already exists; restore into a new database");
+        return 1;
+    }
+    let key = match std::env::var("HOMESTEAD_RECOVERY_KEY") {
+        Ok(k) => k,
+        Err(_) => {
+            eprint!("Recovery key: ");
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_err() {
+                return 1;
+            }
+            line
+        }
+    };
+    let mut file = match std::fs::File::open(from) {
+        Ok(f) => std::io::BufReader::new(f),
+        Err(e) => {
+            eprintln!("can't open {from}: {e}");
+            return 1;
+        }
+    };
+    let result =
+        homestead_core::Store::open(db).and_then(|s| s.restore_backup(&mut file, key.trim()));
+    match result {
+        Ok(info) => {
+            println!(
+                "Restored {} from {} ({} files). Start the hub with --db {db}.",
+                info.homestead.as_deref().unwrap_or("your Homestead"),
+                info.create_time,
+                info.files
+            );
+            0
+        }
+        Err(e) => {
+            // It didn't exist before, so clean up everything it started.
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{db}{suffix}"));
+            }
+            let _ = std::fs::remove_dir_all(format!("{db}.files"));
+            eprintln!("restore failed: {e}");
+            1
+        }
+    }
 }
