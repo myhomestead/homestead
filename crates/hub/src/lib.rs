@@ -47,6 +47,7 @@ const BUNDLE_BODY_LIMIT: usize = homestead_core::app::MAX_BUNDLE_BYTES * 3 / 2;
 /// run queue and scheduler.
 pub fn router(hub: Hub) -> Router {
     let hub = Arc::new(hub);
+    hub.set_shared();
     if tokio::runtime::Handle::try_current().is_ok() {
         runtime::start(hub.clone());
     }
@@ -62,6 +63,14 @@ pub fn router(hub: Hub) -> Router {
         )
         .route("/v1/blobs/{id}", get(blobs::get).delete(blobs::delete))
         .route("/v1/shares", get(surfaces::list))
+        .route("/v1/notifications", get(notify::list))
+        .route("/v1/notifications/{id}", post(notify::method))
+        .route(
+            "/v1/homestead/email-settings",
+            get(notify::get_email_settings)
+                .patch(notify::set_email_settings)
+                .delete(notify::clear_email_settings),
+        )
         .route(
             "/v1/shares/{id}",
             get(surfaces::get)

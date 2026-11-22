@@ -87,6 +87,8 @@ impl Limiter {
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 
 pub struct Hub {
+    /// Set once the hub is shared, for background work that outlives a request.
+    me: std::sync::OnceLock<std::sync::Weak<Hub>>,
     pub store: Store,
     pub runtime: crate::runtime::Runtime,
     limiter: Limiter,
@@ -113,6 +115,7 @@ impl Hub {
             webauthn,
             setup_code: Mutex::new(config.setup_code),
             limiter: Limiter::default(),
+            me: std::sync::OnceLock::new(),
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
         })
@@ -189,6 +192,16 @@ pub(crate) fn require_read(hub: &Hub, headers: &HeaderMap) -> Result<Principal, 
 }
 
 impl Hub {
+    /// Records the shared handle; called once by the router.
+    pub(crate) fn set_shared(self: &std::sync::Arc<Self>) {
+        let _ = self.me.set(std::sync::Arc::downgrade(self));
+    }
+
+    /// The shared handle, for spawning background work.
+    pub fn shared(&self) -> Option<std::sync::Arc<Hub>> {
+        self.me.get().and_then(std::sync::Weak::upgrade)
+    }
+
     pub fn origin(&self) -> &str {
         &self.origin
     }

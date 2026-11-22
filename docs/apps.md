@@ -212,3 +212,27 @@ The hub's own pages sign in with an `HttpOnly`, `SameSite=Lax` cookie
 to read, but anything that changes data also needs the
 `X-Homestead-Request` header, which other sites can't send. The cookie is
 host-only, so app origins (`*.apps.<host>`) never receive it.
+
+## Notifications
+
+```js
+homestead.notify(["people/june", "people/lou"], "New photos of the kids", { share: "shares/sh…" });
+homestead.notify("people/sam", "Chores are due", { link: "<app origin>/index.html" });
+```
+
+Each message lands in the outbox, `GET /v1/notifications`:
+
+- **`link` (the default):** the message waits as `pending`, and a family
+  member copies it into whatever they already use with that person, then
+  marks it sent (`POST /v1/notifications/{id}:markSent`).
+- **`email`:** used automatically when the Homestead has SMTP settings
+  (`PATCH /v1/homestead/email-settings`) and the person has an `email`. It's
+  sent in the background and marked `sent` or `failed`.
+- Push and SMS come with the front door. Until then, those people get
+  `link`.
+
+Rules: messages are 1–500 characters; an app may send one person 20 a day;
+links must point at this Homestead or the app's own pages, so an app can't
+use the family's trust to send someone elsewhere. Admins see every
+notification. Members see their own, which makes the outbox their in-app
+feed too. The SMTP password is write-only.
