@@ -83,9 +83,6 @@ pub fn collections() -> Vec<Collection> {
                 ),
                 f("email", String, false),
                 f("phone", String, false),
-                // Who looks after this person (for children): they may see
-                // this person's personal records. Only admins set it.
-                f("guardians", reference_array("people"), false),
             ],
         },
         Collection {
@@ -212,17 +209,16 @@ pub fn collection(name: &str) -> Result<Collection> {
         .ok_or_else(|| Error::NotFound(format!("no collection named \"{name}\"")))
 }
 
-/// Owners are the whole household or one person.
+/// For now there's one set of data: every record belongs to the whole
+/// household. The `owner` field stays, so records that belong to one person
+/// can come later without a migration.
 pub fn validate_owner(owner: &str) -> Result<()> {
     if owner == "household" {
         return Ok(());
     }
-    match owner.strip_prefix("people/") {
-        Some(id) if ids::validate(id).is_ok() => Ok(()),
-        _ => Err(Error::invalid(format!(
-            "owner \"{owner}\" must be \"household\" or a person path like \"people/june\""
-        ))),
-    }
+    Err(Error::invalid(format!(
+        "owner \"{owner}\" isn't possible yet: every record belongs to the \"household\""
+    )))
 }
 
 fn is_namespace(s: &str) -> bool {
@@ -390,7 +386,7 @@ mod tests {
     #[test]
     fn owners() {
         validate_owner("household").unwrap();
-        validate_owner("people/june").unwrap();
+        assert!(validate_owner("people/june").is_err());
         assert!(validate_owner("june").is_err());
     }
 }

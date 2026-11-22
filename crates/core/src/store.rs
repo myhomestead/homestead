@@ -151,19 +151,6 @@ impl FieldMap for Columns {
     }
 }
 
-/// Adds a column to an existing table, once, for databases made before it.
-pub(crate) fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let exists: bool = conn
-        .prepare(&format!(
-            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
-        ))?
-        .exists([column])?;
-    if !exists {
-        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
-    }
-    Ok(())
-}
-
 impl Store {
     /// Opens the database at `path`. Uploaded files go in a `<path>.files`
     /// folder beside it.
@@ -194,9 +181,6 @@ impl Store {
         conn.execute_batch(crate::proposal::SCHEMA)?;
         conn.execute_batch(crate::feed::SCHEMA)?;
         conn.execute_batch(crate::oauth::SCHEMA)?;
-        // Personal apps belong to one person (`people/<id>`); household
-        // apps have no owner.
-        add_column(&conn, "apps", "owner", "TEXT")?;
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,

@@ -521,19 +521,9 @@ async fn guests_claim_invites_on_a_few_devices() {
 }
 
 #[tokio::test]
-async fn members_see_household_and_their_own_records() {
+async fn members_share_one_set_of_records() {
     let (hub, admin) = TestHub::set_up().await;
     let maya = hub.person(&admin, "maya", "member").await;
-    let mut alexs = costco();
-    alexs["owner"] = "people/alex".into();
-    hub.call(
-        "POST",
-        "/v1/receipts?id=alexs",
-        Some(&admin),
-        &[],
-        Some(alexs),
-    )
-    .await;
     hub.call(
         "POST",
         "/v1/receipts?id=shared",
@@ -542,22 +532,18 @@ async fn members_see_household_and_their_own_records() {
         Some(costco()),
     )
     .await;
-
     let r = hub
         .call("GET", "/v1/receipts", Some(&maya), &[], None)
         .await;
     assert_eq!(ids(&r), [json!("shared")]);
-    let r = hub
-        .call("GET", "/v1/receipts/alexs", Some(&maya), &[], None)
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
 
+    // One set of data for now: nothing belongs to just one person.
     let mut hers = costco();
     hers["owner"] = "people/maya".into();
     let r = hub
         .call("POST", "/v1/receipts", Some(&maya), &[], Some(hers))
         .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     let r = hub
         .call(
             "PATCH",
@@ -567,7 +553,7 @@ async fn members_see_household_and_their_own_records() {
             Some(json!({"owner": "people/alex"})),
         )
         .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_ne!(r.status, StatusCode::OK);
     let r = hub
         .call(
             "POST",
@@ -720,7 +706,7 @@ async fn access_changes_are_logged_and_attempts_are_limited() {
 }
 
 #[tokio::test]
-async fn files_upload_download_and_respect_owners() {
+async fn files_upload_and_download() {
     let (hub, admin) = TestHub::set_up().await;
     let photos = hub
         .app(&admin, "photos", &["blobs:write", "photos:write"])
@@ -765,7 +751,7 @@ async fn files_upload_download_and_respect_owners() {
     // HTML never renders on the hub's origin.
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/blobs?owner=people/alex")
+        .uri("/v1/blobs")
         .header("authorization", format!("Bearer {admin}"))
         .header("content-type", "text/html")
         .body(Body::from("<script>alert(1)</script>"))
@@ -782,19 +768,18 @@ async fn files_upload_download_and_respect_owners() {
     assert_eq!(res.headers()["content-disposition"], "attachment");
     assert_eq!(res.headers()["content-type"], "application/octet-stream");
 
-    // The app can't see Alex's personal file.
-    let r = hub
-        .call(
-            "GET",
-            &format!("/v1/{}", html["path"].as_str().unwrap()),
-            Some(&photos),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // Files belong to the household too, for now.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs?owner=people/alex")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "image/png")
+        .body(Body::from("x"))
+        .unwrap();
+    let res = hub.0.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let r = hub.call("GET", "/v1/blobs", Some(&photos), &[], None).await;
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1405,16 +1390,6 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
         ),
     )
     .await;
-    let mut mine = costco();
-    mine["owner"] = "people/alex".into();
-    hub.call(
-        "POST",
-        "/v1/receipts?id=alexs",
-        Some(&admin),
-        &[],
-        Some(mine),
-    )
-    .await;
     hub.call(
         "POST",
         "/v1/receipts?id=shared",
@@ -1424,16 +1399,6 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
     )
     .await;
     let maya = hub.person(&admin, "maya", "member").await;
-    let mut hers = costco();
-    hers["owner"] = "people/maya".into();
-    hub.call(
-        "POST",
-        "/v1/receipts?id=mayas",
-        Some(&maya),
-        &[],
-        Some(hers),
-    )
-    .await;
 
     let req = Request::builder()
         .uri("/v1/apps/chores:authorizePage?return_to=/index.html%3Fv%3D1")
@@ -1465,11 +1430,7 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
         .map(|r| r["id"].as_str().unwrap().into())
         .collect();
     seen.sort();
-    assert_eq!(
-        seen,
-        ["mayas", "shared"],
-        "the app sees household and Maya's records, not Alex's"
-    );
+    assert_eq!(seen, ["shared"], "the app sees the household's records");
     let r = hub
         .call("POST", "/v1/receipts", Some(&page), &[], Some(costco()))
         .await;
@@ -1627,8 +1588,7 @@ async fn sandboxes_are_separate_homesteads_with_sample_data() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    // Sam's two personal receipts are his, even from the sandbox's admin.
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 6);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 8);
     let r = hub
         .call("GET", "/v1/receipts", Some(&admin), &[], None)
         .await;
@@ -2058,14 +2018,14 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     assert_eq!(run["status"], "succeeded", "{run}");
     let total = run["result"].as_f64().unwrap();
     assert!(
-        (total - 861.2).abs() < 0.01,
-        "household receipts only, not Sam's: {run}"
+        (total - 932.7).abs() < 0.01,
+        "all eight sample receipts: {run}"
     );
 
     let (_, call) = tool(&hub, &agent, "sandbox_call", json!({"sandbox": sandbox, "method": "GET", "path": "receipts?filter=merchant%20%3D%3D%20%22Costco%22"})).await;
     assert_eq!(call["body"]["results"].as_array().unwrap().len(), 2);
 
-    // Members see household receipts plus their own; a guest sees none.
+    // Members see every receipt; a guest sees none.
     let (_, maya) = tool(
         &hub,
         &agent,
@@ -2076,7 +2036,7 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     assert_eq!(maya["status"], 200, "{maya}");
     assert_eq!(
         maya["body"]["results"].as_array().unwrap().len(),
-        6,
+        8,
         "{maya}"
     );
     let (_, sam) = tool(
@@ -2315,7 +2275,7 @@ async fn page_token(hub: &TestHub, app: &str, session: &str) -> String {
 }
 
 #[tokio::test]
-async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
+async fn apps_get_tasks_state_and_page_runs() {
     let (hub, admin) = TestHub::set_up().await;
     let handler = r#"
         function run(event) {
@@ -2370,24 +2330,21 @@ async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
     )
     .await;
 
-    // Tasks are a core type. Maya's personal one is hers: even an admin
-    // can't make it for her.
-    let maya = hub.person(&admin, "maya", "member").await;
-    for (id, title, owner, who) in [
-        ("milk", "Milk", "household", &admin),
-        ("call", "Call the bank", "people/maya", &maya),
+    // Tasks are a core type.
+    for (id, title, owner) in [
+        ("milk", "Milk", "household"),
+        ("call", "Call the bank", "household"),
     ] {
-        let r = hub
-            .call(
-                "POST",
-                &format!("/v1/tasks?id={id}"),
-                Some(who),
-                &[],
-                Some(json!({"title": title, "list": "Groceries", "done": false, "owner": owner})),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        hub.call(
+            "POST",
+            &format!("/v1/tasks?id={id}"),
+            Some(&admin),
+            &[],
+            Some(json!({"title": title, "list": "Groceries", "done": false, "owner": owner})),
+        )
+        .await;
     }
+    let maya = hub.person(&admin, "maya", "member").await;
 
     // `extend` lets an app add its own fields, nothing more.
     let app = hub
@@ -2482,28 +2439,7 @@ async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Without a page, the app sees household tasks only, until Maya says yes.
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/chores:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "open"})),
-        )
-        .await;
-    assert_eq!(r.body["result"]["open"], json!(["Milk"]));
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/maya/app-grants?id=chores",
-            Some(&maya),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["path"], "people/maya/app-grants/chores");
+    // Without a page, the app sees the same household tasks.
     let r = hub
         .call(
             "POST",
@@ -2514,33 +2450,6 @@ async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
         )
         .await;
     assert_eq!(r.body["result"]["open"], json!(["Call the bank", "Milk"]));
-    let r = hub
-        .call("GET", "/v1/tasks/call", Some(&app), &[], None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
-    let sam = hub.person(&admin, "sam", "member").await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/maya/app-grants?id=chores",
-            Some(&sam),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "only Maya or an admin");
-    hub.call(
-        "DELETE",
-        "/v1/people/maya/app-grants/chores",
-        Some(&maya),
-        &[],
-        None,
-    )
-    .await;
-    let r = hub
-        .call("GET", "/v1/tasks/call", Some(&app), &[], None)
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3011,15 +2920,9 @@ async fn native_apps_sync_from_the_change_feed() {
     assert_eq!(results[0]["path"], "receipts/r1");
     let cursor = r.body["next_cursor"].as_str().unwrap().to_string();
 
-    // Made personal: the app should drop it. Deleted: likewise.
-    hub.call(
-        "PATCH",
-        "/v1/receipts/r1",
-        Some(&admin),
-        &[],
-        Some(json!({"owner": "people/alex"})),
-    )
-    .await;
+    // Deleted: the app should drop it.
+    hub.call("DELETE", "/v1/receipts/r1", Some(&admin), &[], None)
+        .await;
     let r = hub
         .call(
             "GET",
@@ -3746,422 +3649,4 @@ async fn agents_connect_by_signing_in_with_oauth() {
     let asm: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(asm["issuer"], ORIGIN);
-}
-
-#[tokio::test]
-async fn personal_records_stay_private_except_to_people_who_look_after_them() {
-    let (hub, admin) = TestHub::set_up().await;
-    let origin = Url::parse(ORIGIN).unwrap();
-    let sam = hub.person(&admin, "sam", "member").await;
-    let kid = hub.person(&admin, "kid", "member").await;
-    let r = hub
-        .call(
-            "PATCH",
-            "/v1/people/kid",
-            Some(&admin),
-            &[],
-            Some(json!({"guardians": ["people/alex", "people/sam"]})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let r = hub
-        .call(
-            "PATCH",
-            "/v1/people/kid",
-            Some(&sam),
-            &[],
-            Some(json!({"guardians": ["people/sam"]})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "only admins set guardians");
-
-    for (who, id, title, owner) in [
-        (&sam, "sams", "Sam's journal", "people/sam"),
-        (&kid, "kids", "Kid's homework", "people/kid"),
-    ] {
-        let r = hub
-            .call(
-                "POST",
-                &format!("/v1/tasks?id={id}"),
-                Some(who),
-                &[],
-                Some(json!({"title": title, "owner": owner})),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    }
-    // The admin sees the child's, not another adult's; Sam sees both.
-    let titles = |r: &Reply| {
-        let mut t: Vec<String> = r.body["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x["title"].as_str().unwrap().to_string())
-            .collect();
-        t.sort();
-        t
-    };
-    let r = hub.call("GET", "/v1/tasks", Some(&admin), &[], None).await;
-    assert_eq!(titles(&r), ["Kid's homework"]);
-    let r = hub
-        .call("GET", "/v1/tasks/sams", Some(&admin), &[], None)
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::NOT_FOUND,
-        "its existence doesn't leak"
-    );
-    let r = hub
-        .call(
-            "POST",
-            "/v1/tasks?id=forsam",
-            Some(&admin),
-            &[],
-            Some(json!({"title": "x", "owner": "people/sam"})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = hub.call("GET", "/v1/tasks", Some(&sam), &[], None).await;
-    assert_eq!(titles(&r), ["Kid's homework", "Sam's journal"]);
-    let r = hub.call("GET", "/v1/tasks", Some(&kid), &[], None).await;
-    assert_eq!(titles(&r), ["Kid's homework"]);
-    let r = hub
-        .call("GET", "/v1/changes", Some(&admin), &[], None)
-        .await;
-    assert!(
-        !r.body.to_string().contains("Sam's journal"),
-        "nor through the change feed"
-    );
-
-    // An admin can't let an app into another adult's records.
-    hub.call(
-        "POST",
-        "/v1/apps:install",
-        Some(&admin),
-        &[],
-        Some(example("grocery-list")),
-    )
-    .await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/sam/app-grants?id=grocery-list",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/kid/app-grants?id=grocery-list",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-
-    // Adding a passkey for an adult who has one is allowed, to help them
-    // back in, but they're told.
-    let add_passkey = |name: &'static str, as_who: String, person: &'static str| {
-        let hub = &hub;
-        let origin = origin.clone();
-        async move {
-            let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
-            let r = hub
-                .call(
-                    "POST",
-                    &format!("/v1/people/{person}:startPasskeyRegistration"),
-                    Some(&as_who),
-                    &[],
-                    Some(json!({"display_name": name})),
-                )
-                .await;
-            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-            let options: CreationChallengeResponse =
-                serde_json::from_value(r.body["options"].clone()).unwrap();
-            let credential = authenticator.do_registration(origin, options).unwrap();
-            let r = hub
-                .call(
-                    "POST",
-                    &format!("/v1/people/{person}:finishPasskeyRegistration"),
-                    Some(&as_who),
-                    &[],
-                    Some(json!({"ceremony_id": r.body["ceremony_id"], "credential": credential})),
-                )
-                .await;
-            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        }
-    };
-    add_passkey("Sam's phone", sam.clone(), "sam").await;
-    add_passkey("Spare", admin.clone(), "sam").await;
-    add_passkey("Kid's tablet", admin.clone(), "kid").await;
-    let r = hub
-        .call(
-            "GET",
-            "/v1/notifications?person=people/sam",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    let text = r.body.to_string();
-    assert!(
-        text.contains("alex added a sign-in to your account (\\\"Spare\\\")"),
-        "{text}"
-    );
-    let r = hub
-        .call(
-            "GET",
-            "/v1/notifications?person=people/kid",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert!(
-        !r.body.to_string().contains("added a sign-in"),
-        "{}",
-        r.body
-    );
-}
-
-#[tokio::test]
-async fn people_add_personal_apps_that_only_touch_their_own_records() {
-    let (hub, admin) = TestHub::set_up().await;
-    let maya = hub.person(&admin, "maya", "member").await;
-    let sam = hub.person(&admin, "sam", "member").await;
-    let june = hub.person(&admin, "june", "guest").await;
-    let handler = r#"
-        function run(event) {
-          const made = homestead.records.create("tasks", { title: "Stretch", ext: { journal: { mood: "good" } } });
-          const { results } = homestead.records.list("tasks", {});
-          return { made_owner: made.owner, seen: results.map((t) => t.title).sort() };
-        }"#;
-    let journal = |owner: &str| {
-        let mut b = bundle(
-            "journal",
-            "1.0.0",
-            json!({"permissions": ["tasks:write", "notifications:write"], "extensions": ["journal"], "pages": {"entry": "index.html"},
-                   "handlers": [{"id": "today", "file": "today.js", "from_pages": true}]}),
-            &[("today.js", handler), ("index.html", "<h1>Journal</h1>")],
-        );
-        b["owner"] = owner.into();
-        b
-    };
-    hub.call(
-        "POST",
-        "/v1/tasks?id=milk",
-        Some(&admin),
-        &[],
-        Some(json!({"title": "Milk"})),
-    )
-    .await;
-
-    // No admin needed for your own; nobody installs one for someone else.
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps:previewInstall",
-            Some(&maya),
-            &[],
-            Some(journal("people/maya")),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["app"], "apps/journal-maya");
-    assert!(r.body["permissions"][0]
-        .as_str()
-        .unwrap()
-        .starts_with("Only your own records"));
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps:install",
-            Some(&admin),
-            &[],
-            Some(journal("people/maya")),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps:install",
-            Some(&june),
-            &[],
-            Some(journal("people/june")),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "guests don't");
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps:install",
-            Some(&maya),
-            &[],
-            Some(json!({"owner": "people/maya", "files": {}})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps:install",
-            Some(&maya),
-            &[],
-            Some(journal("household")),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::FORBIDDEN,
-        "household apps stay with admins"
-    );
-    for who in [&maya, &sam] {
-        let me = if who == &maya { "maya" } else { "sam" };
-        let r = hub
-            .call(
-                "POST",
-                "/v1/apps:install",
-                Some(who),
-                &[],
-                Some(journal(&format!("people/{me}"))),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        assert_eq!(r.body["owner"], format!("people/{me}"));
-    }
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps:install",
-            Some(&maya),
-            &[],
-            Some({
-                let mut b = bundle("peek", "1.0.0", json!({"permissions": ["*:read"]}), &[]);
-                b["owner"] = "people/maya".into();
-                b
-            }),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
-
-    // Its page runs as Maya, sees only her records, and makes them hers.
-    let page = page_token(&hub, "journal-maya", &maya).await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/journal-maya:runHandler",
-            Some(&page),
-            &[],
-            Some(json!({"handler": "today"})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(
-        r.body["result"],
-        json!({"made_owner": "people/maya", "seen": ["Stretch"]}),
-        "{}",
-        r.body
-    );
-    let r = hub
-        .call(
-            "GET",
-            "/v1/apps/journal-sam:authorizePage?return_to=/index.html",
-            Some(&maya),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "not someone else's");
-
-    // The admin knows it exists, but can't run it, read it or give it more.
-    let r = hub.call("GET", "/v1/apps", Some(&admin), &[], None).await;
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
-    let r = hub.call("GET", "/v1/apps", Some(&maya), &[], None).await;
-    assert_eq!(
-        r.body["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a["id"].clone())
-            .collect::<Vec<_>>(),
-        [json!("journal-maya")]
-    );
-    for (method, path, body) in [
-        (
-            "POST",
-            "/v1/apps/journal-maya:runHandler",
-            Some(json!({"handler": "today"})),
-        ),
-        ("POST", "/v1/apps/journal-maya:issueToken", None),
-        ("GET", "/v1/apps/journal-maya/state", None),
-        ("GET", "/v1/apps/journal-maya:exportData", None),
-        (
-            "POST",
-            "/v1/apps/journal-maya:uninstall",
-            Some(json!({"data": "delete"})),
-        ),
-    ] {
-        let r = hub.call(method, path, Some(&admin), &[], body).await;
-        assert_eq!(
-            r.status,
-            StatusCode::FORBIDDEN,
-            "{method} {path}: {}",
-            r.body
-        );
-    }
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/maya/app-grants?id=journal-sam",
-            Some(&maya),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST);
-
-    // Maya's export and cleanup touch only her records, not Sam's.
-    let sams = hub.call("POST", "/v1/tasks?id=samday", Some(&sam), &[], Some(json!({"title": "Sam's", "owner": "people/sam", "ext": {"journal": {"mood": "ok"}}}))).await;
-    assert_eq!(sams.status, StatusCode::OK, "{}", sams.body);
-    let r = hub
-        .call(
-            "GET",
-            "/v1/apps/journal-maya:exportData",
-            Some(&maya),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.body["records"].as_array().unwrap().len(), 1, "{}", r.body);
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/journal-maya:uninstall",
-            Some(&maya),
-            &[],
-            Some(json!({"data": "delete"})),
-        )
-        .await;
-    assert_eq!(r.body["records_cleaned"], 1, "{}", r.body);
-    let r = hub
-        .call("GET", "/v1/tasks/samday", Some(&sam), &[], None)
-        .await;
-    assert_eq!(r.body["ext"]["journal"]["mood"], "ok");
-
-    // An admin may remove someone's personal app, leaving its data.
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/journal-sam:uninstall",
-            Some(&admin),
-            &[],
-            Some(json!({"data": "keep"})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }

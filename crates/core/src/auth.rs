@@ -131,9 +131,6 @@ pub enum Principal {
     Person {
         id: String,
         role: Role,
-        /// People this person looks after (children), whose personal
-        /// records they may also see. Set with the `guardians` field.
-        looks_after: Vec<String>,
     },
     App {
         id: String,
@@ -145,12 +142,12 @@ pub enum Principal {
         person: Option<(String, Role)>,
         /// People who let this app see their personal records too.
         granted: Vec<String>,
-        /// A personal app's person (an ID, like `maya`): it sees and makes
-        /// only their records, never the household's.
-        owner: Option<String>,
     },
     /// A guest viewing one shared page. Can only use that share.
-    Share { share: String, person: String },
+    Share {
+        share: String,
+        person: String,
+    },
 }
 
 impl Principal {
@@ -200,23 +197,16 @@ impl Principal {
     /// Owners whose records this caller can see; `None` means all.
     pub fn visible_owners(&self) -> Option<Vec<String>> {
         match self {
-            // Admins run the Homestead, but other adults' personal records
-            // stay theirs: everyone sees the household's, their own, and
-            // those of the people they look after.
             Principal::Person {
-                role: Role::Admin | Role::Member,
+                role: Role::Admin, ..
+            } => None,
+            Principal::Person {
+                role: Role::Member,
                 id,
-                looks_after,
-            } => Some(
-                ["household".to_string(), format!("people/{id}")]
-                    .into_iter()
-                    .chain(looks_after.iter().map(|p| format!("people/{p}")))
-                    .collect(),
-            ),
+            } => Some(vec!["household".into(), format!("people/{id}")]),
             Principal::Person {
                 role: Role::Guest, ..
             } => Some(Vec::new()),
-            Principal::App { owner: Some(o), .. } => Some(vec![format!("people/{o}")]),
             Principal::App {
                 person: None,
                 granted,
@@ -231,14 +221,6 @@ impl Principal {
                 ..
             } => Some(vec!["household".into(), format!("people/{p}")]),
             Principal::Share { .. } => Some(Vec::new()),
-        }
-    }
-
-    /// The owner a new record gets when the caller doesn't name one.
-    pub fn default_owner(&self) -> String {
-        match self {
-            Principal::App { owner: Some(o), .. } => format!("people/{o}"),
-            _ => "household".into(),
         }
     }
 
@@ -369,10 +351,6 @@ pub struct App {
     /// The installed bundle's version; `None` for apps that only hold a token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// For a personal app, whose it is (`people/<id>`). It sees and makes
-    /// only that person's records. `None` for household apps.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
     pub create_time: String,
 }
 
@@ -499,17 +477,6 @@ fn grants_for(conn: &Connection, app: &str) -> Result<Vec<String>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// IDs of the people whose `guardians` include `people/{id}`.
-pub(crate) fn looked_after_by(conn: &Connection, id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT r.id FROM records r, json_each(r.data, '$.guardians') g
-         WHERE r.collection = 'people' AND r.delete_time IS NULL AND g.value = ?1 AND r.id != ?2
-         ORDER BY r.id",
-    )?;
-    let rows = stmt.query_map(params![format!("people/{id}"), id], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 fn person_role(conn: &Connection, id: &str) -> Result<Option<Role>> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -609,26 +576,20 @@ impl Store {
             Principal::Person {
                 id: person.to_string(),
                 role,
-                looks_after: looked_after_by(&conn, person)?,
             }
         } else if let Some(app) = principal.strip_prefix("apps/") {
             let (app, person) = match app.split_once('@') {
                 Some((a, p)) => (a, Some(p.to_string())),
                 None => (app, None),
             };
-            let row: Option<(String, String, Option<String>)> = conn
+            let row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT scopes, extensions, owner FROM apps WHERE id = ?1 AND delete_time IS NULL",
+                    "SELECT scopes, extensions FROM apps WHERE id = ?1 AND delete_time IS NULL",
                     params![app],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let (scopes, extensions, owner) = row.ok_or_else(unauthenticated)?;
-            let owner = owner.map(|o| o.trim_start_matches("people/").to_string());
-            // A personal app's page only ever acts for its own person.
-            if owner.is_some() && person.is_some() && owner != person {
-                return Err(unauthenticated());
-            }
+            let (scopes, extensions) = row.ok_or_else(unauthenticated)?;
             let person = match person {
                 Some(p) => {
                     let role = person_role(&conn, &p)?.ok_or_else(unauthenticated)?;
@@ -647,7 +608,6 @@ impl Store {
                     .map_err(|e| Error::Internal(e.to_string()))?,
                 person,
                 granted: grants_for(&conn, app)?,
-                owner,
             }
         } else if let Some(rest) = principal.strip_prefix("shares/") {
             let (share, person) = rest.split_once('@').ok_or_else(unauthenticated)?;
@@ -821,7 +781,6 @@ impl Store {
             scopes,
             extensions,
             version: None,
-            owner: None,
             create_time: now,
         })
     }
@@ -829,7 +788,7 @@ impl Store {
     pub fn apps(&self) -> Result<Vec<App>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, display_name, scopes, extensions, version, create_time, owner FROM apps
+            "SELECT id, display_name, scopes, extensions, version, create_time FROM apps
              WHERE delete_time IS NULL ORDER BY create_time, id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -843,7 +802,6 @@ impl Store {
                 scopes: serde_json::from_str(&scopes).unwrap_or_default(),
                 extensions: serde_json::from_str(&extensions).unwrap_or_default(),
                 version: r.get(4)?,
-                owner: r.get(6)?,
                 create_time: r.get(5)?,
             })
         })?;
@@ -1252,8 +1210,7 @@ mod tests {
             store.authenticate(&token.token).unwrap(),
             Principal::Person {
                 id: "alex".into(),
-                role: Role::Admin,
-                looks_after: vec![],
+                role: Role::Admin
             }
         );
         assert_eq!(
@@ -1336,7 +1293,6 @@ mod tests {
         let member = Principal::Person {
             id: "maya".into(),
             role: Role::Member,
-            looks_after: vec![],
         };
         assert!(member
             .check(Access::Write, "receipts", Some("household"))

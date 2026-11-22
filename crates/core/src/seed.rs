@@ -51,15 +51,6 @@ pub fn seed_sample_data(store: &Store, actor: &str) -> Result<SeedSummary> {
         if let Some(e) = email {
             p["email"] = e.into();
         }
-        // Maya is a child: the sandbox's admin and Sam look after her, so
-        // they see her personal records. Sam's stay his own.
-        if id == "maya" {
-            let mut guardians = vec!["people/sam".to_string()];
-            if actor.starts_with("people/") {
-                guardians.push(actor.to_string());
-            }
-            p["guardians"] = json!(guardians);
-        }
         add("people", id, p)?;
         s.people += 1;
     }
@@ -118,8 +109,8 @@ pub fn seed_sample_data(store: &Store, actor: &str) -> Result<SeedSummary> {
         ("target-1", "Target", -5, 86.19, "household"),
         ("tj-1", "Trader Joe's", -3, 64.02, "household"),
         ("tj-2", "Trader Joe's", -10, 51.75, "household"),
-        ("shell-1", "Shell", -4, 48.10, "people/sam"),
-        ("pharmacy-1", "Corner Pharmacy", -6, 23.40, "people/sam"),
+        ("shell-1", "Shell", -4, 48.10, "household"),
+        ("pharmacy-1", "Corner Pharmacy", -6, 23.40, "household"),
         ("bookstore-1", "Riverside Books", -12, 31.99, "household"),
     ];
     for (id, merchant, day, amount, owner) in receipts {

@@ -216,14 +216,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/people/{person}/devices/{id}",
             delete(auth::remove_device),
         )
-        .route(
-            "/v1/people/{person}/app-grants",
-            get(auth::list_app_grants).post(auth::create_app_grant),
-        )
-        .route(
-            "/v1/people/{person}/app-grants/{id}",
-            delete(auth::delete_app_grant),
-        )
         .route("/v1/people/{person}/passkeys", get(auth::list_passkeys))
         .route(
             "/v1/people/{person}/passkeys/{id}",

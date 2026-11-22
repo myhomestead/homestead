@@ -231,20 +231,9 @@ mod tests {
             .put_blob(b"hello", "text/plain", "household", "apps/x")
             .unwrap();
         assert_eq!(a.id, again.id);
-        let theirs = store
-            .put_blob(b"hello", "text/plain", "people/alex", "apps/x")
-            .unwrap();
-        assert_ne!(a.id, theirs.id);
-
         assert_eq!(store.read_blob(&a.id).unwrap().1, b"hello");
         store.delete_blob(&a.id).unwrap();
-        assert_eq!(
-            store.read_blob(&theirs.id).unwrap().1,
-            b"hello",
-            "shared file stays"
-        );
-        store.delete_blob(&theirs.id).unwrap();
-        assert!(store.blob(&theirs.id).is_err());
+        assert!(store.blob(&a.id).is_err());
     }
 
     #[test]
@@ -255,14 +244,13 @@ mod tests {
     }
 
     #[test]
-    fn filters_by_owner() {
+    fn files_belong_to_the_household_for_now() {
         let store = Store::open_in_memory().unwrap();
         store.put_blob(b"1", "image/png", "household", "a").unwrap();
-        store
+        assert!(store
             .put_blob(b"2", "image/png", "people/alex", "a")
-            .unwrap();
+            .is_err());
         let only = vec!["household".to_string()];
         assert_eq!(store.blobs(Some(&only), 10).unwrap().len(), 1);
-        assert_eq!(store.blobs(None, 10).unwrap().len(), 2);
     }
 }

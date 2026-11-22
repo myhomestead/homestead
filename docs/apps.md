@@ -64,11 +64,9 @@ Core types: `people`, `photos`, `events`, `receipts`, `transactions`,
   goes under `ext.<namespace>`.
 - **Apps can't touch each other's fields.** An app may only write its own
   `ext` namespaces. Trying to change or remove another's is refused.
-- **Apps see household data only**, in the collections their permissions
-  name. Personal records stay with their owners, unless the owner says yes
-  (`POST /v1/people/{p}/app-grants?id={app}`, by that person or someone who
-  looks after them; `DELETE` takes it back, which admins may do too). A
-  page acting for someone already sees their records.
+- **Apps see the collections their permissions name.** For now there's
+  one set of data: every record belongs to the household (`owner` is always
+  `"household"`). Records that belong to one person may come later.
 - **A trigger needs a permission** for the collection it watches.
 - **File paths** in a bundle are relative and limited to letters, digits,
   `-`, `_` and `.`, so a bundle can't write outside itself.
@@ -114,22 +112,6 @@ Bundles are sent as JSON, with every file base64-encoded:
   every record, through the normal change log. `"keep"` leaves them.
 - Agents don't install apps directly. They propose installs, and an admin
   approves them.
-
-### Personal apps
-
-Anyone who isn't a guest can add an app for themselves, without an admin:
-send `"owner": "people/<you>"` with the bundle to `apps:previewInstall`
-and `apps:install`.
-
-- It's installed as `{id}-{person}` (`journal-maya`), so everyone can have
-  their own copy. Its `ext` names don't change, so its code doesn't either.
-- It sees and makes only its person's records. What it creates belongs to
-  them, and it never sees household records or anyone else's.
-- It can't ask for `*`, `people`, `proposals`, `sandboxes` or `schema`
-  scopes, or share pages with guests. Its messages go only to its person.
-- Only its person can open its pages, run it, read its state or data, or
-  upgrade it. Admins see that it exists and may remove it (keeping its
-  data), but can't read it or let it see more.
 
 ## Handlers
 
@@ -384,7 +366,7 @@ GET /v1/changes?since=812&wait=30     → {"results": [
 ```
 
 - `upsert` carries the record as it is now. `remove` means it was deleted,
-  or the caller can no longer see it (for example, it was made personal).
+  or the caller can no longer see it.
 - Only changes the caller may read appear. The cursor still moves past the
   others.
 - `wait` (up to 30 seconds) holds the request until something changes, so
@@ -415,9 +397,6 @@ PATCH bodies that only touch `ext` need `extend`; anything else needs `write`.
 
 **The app itself** (its token or its pages): `GET/PATCH /v1/apps/{id}/state`,
 and `POST /v1/apps/{id}:runHandler` from pages for `from_pages` handlers.
-
-**Each person** (or an admin): `GET/POST /v1/people/{p}/app-grants`,
-`DELETE /v1/people/{p}/app-grants/{app}`.
 
 **Files:** `POST /v1/blobs` (raw body; `blobs:write`), `GET /v1/blobs`,
 `GET /v1/blobs/{id}`, `GET /v1/blobs/{id}:download` (`blobs:read`),

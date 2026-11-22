@@ -35,8 +35,11 @@ API say "hub" and "relay."
 - **Core types** are defined in `crates/core/src/schema.rs`: person, photo,
   event, receipt, transaction, place, document, task. A record's top level holds
   only its type's fields. App-specific fields go under `ext.<app namespace>`.
-- **Owner** on every record: `household` or `people/<id>`. That leaves room
-  for personal apps later without a migration.
+- **One set of data for now.** Every record has an `owner`, and for now it
+  is always `household`: everyone in the family (and every app, within its
+  permissions) works on the same records. Records that belong to one person
+  can come later without a migration; the visibility rules for them are
+  already in place.
 - **`changes`** is an append-only log with a snapshot after every write. It
   provides revisions, history, undo, sync cursors and the audit trail.
 - **`links`** stores typed relationships, such as
@@ -52,22 +55,11 @@ of tokens are stored.
 | Caller | How they get a token | Lifetime | What they can do |
 | --- | --- | --- | --- |
 | First admin | `homestead:setup` with the one-time setup code the hub prints | 1 hour, enough to add a passkey | Everything |
-| Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | Household records, their own, and those of people they look after. Admins also run the Homestead (people, apps, settings); members can't change `people` |
+| Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | All records. Admins also run the Homestead; members can't change `people` |
 | Guest | Their device claims an invite link | 90 days past last use | No records yet. Shared pages come later |
 | App | An admin creates the app with scopes and issues a token | Until revoked | Household records in the collections its scopes name, such as `receipts:read` |
 | Agent (or the CLI) | An admin or member approves an OAuth sign-in (`docs/agents.md`) | 1-hour access tokens, renewed with rotating refresh tokens; the connection lapses after 30 days unused | Build in sandboxes and propose; read collections only during a time-limited grant the approver chose |
 
-- **Personal records are private, even from admins.** A person's records
-  (`owner: people/<id>`) are seen only by them and by the people listed in
-  their `guardians` field, which only admins set (for children). The rule
-  covers lists, single records, the change feed, files, app exports and the
-  steward, which only looks at household records. An admin can't let an app
-  into another adult's records either; only the person or a guardian can.
-- **Personal apps** belong to one person and see only their records; they
-  don't need an admin (`docs/apps.md`). Apps that use household records
-  still do.
-- This is enforced by the hub, not by encryption. Whoever holds the recovery
-  key, or the computer the hub runs on, can still read everything.
 - Records owned by someone a caller can't see answer "not found," so their
   existence doesn't leak.
 - Invites work on up to 3 devices (configurable, 1 to 10) for 24 hours after
@@ -86,18 +78,13 @@ of tokens are stored.
 - Every sign-in and access change is logged in `auth_events`
   (`GET /v1/auth-events`, admins only).
 
-- Admins can add a passkey for someone who has none yet, or for people they
-  look after. They can still add one for another adult, to help them back
-  in after losing theirs, but that person gets a message saying who did it.
-
 Known gaps:
-- An admin could still add a passkey for another adult and sign in as them
-  before that person sees the message. Closing this needs recovery that
-  doesn't go through an admin.
+- Admins can add a passkey for any person. That fits "admins hold the
+  keys," but it means an admin can sign in as anyone.
 
 ## Files (built)
 
-- Uploads go to `POST /v1/blobs?owner=` as the raw body. They're stored
+- Uploads go to `POST /v1/blobs` as the raw body. They're stored
   beside the database (`<db>.files/`) under their SHA-256 hash, so the same
   bytes are stored once. Re-uploading the same file for the same owner
   returns the existing blob.
