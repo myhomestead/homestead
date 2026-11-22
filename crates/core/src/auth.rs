@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS apps (
     id           TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     scopes       TEXT NOT NULL,
+    extensions   TEXT NOT NULL DEFAULT '[]',
+    version      TEXT,
     create_time  TEXT NOT NULL,
     delete_time  TEXT
 );
@@ -117,8 +119,18 @@ pub enum Access {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
-    Person { id: String, role: Role },
-    App { id: String, scopes: Vec<String> },
+    Person {
+        id: String,
+        role: Role,
+    },
+    App {
+        id: String,
+        scopes: Vec<String>,
+        /// The `ext` namespaces it may write.
+        extensions: Vec<String>,
+        /// Set when an app's page acts for a signed-in person.
+        person: Option<String>,
+    },
 }
 
 impl Principal {
@@ -171,7 +183,10 @@ impl Principal {
             Principal::Person {
                 role: Role::Guest, ..
             } => Some(Vec::new()),
-            Principal::App { .. } => Some(vec!["household".into()]),
+            Principal::App { person: None, .. } => Some(vec!["household".into()]),
+            Principal::App {
+                person: Some(p), ..
+            } => Some(vec!["household".into(), format!("people/{p}")]),
         }
     }
 
@@ -204,6 +219,25 @@ impl Principal {
         Ok(())
     }
 
+    /// Apps may only write their own `ext.<namespace>` fields. People may
+    /// write any.
+    pub fn check_ext(&self, body: &Value) -> Result<()> {
+        let Principal::App { id, extensions, .. } = self else {
+            return Ok(());
+        };
+        if let Some(ext) = body.get("ext").and_then(Value::as_object) {
+            for ns in ext.keys() {
+                if !extensions.iter().any(|e| e == ns) {
+                    return Err(Error::PermissionDenied(format!(
+                        "apps/{id} can't change ext.{ns}; it may only write ext.{}",
+                        extensions.join(", ext.")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn require_admin(&self) -> Result<()> {
         if self.is_admin() {
             Ok(())
@@ -226,7 +260,7 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
     coll_ok && level_ok
 }
 
-fn validate_scopes(scopes: &[String]) -> Result<()> {
+pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     if scopes.is_empty() {
         return Err(Error::invalid(
             "an app needs at least one scope, such as receipts:read",
@@ -271,6 +305,10 @@ pub struct App {
     pub id: String,
     pub display_name: String,
     pub scopes: Vec<String>,
+    pub extensions: Vec<String>,
+    /// The installed bundle's version; `None` for apps that only hold a token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub create_time: String,
 }
 
@@ -478,18 +516,28 @@ impl Store {
                 role,
             }
         } else if let Some(app) = principal.strip_prefix("apps/") {
-            let scopes: Option<String> = conn
+            let (app, person) = match app.split_once('@') {
+                Some((a, p)) => (a, Some(p.to_string())),
+                None => (app, None),
+            };
+            let row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT scopes FROM apps WHERE id = ?1 AND delete_time IS NULL",
+                    "SELECT scopes, extensions FROM apps WHERE id = ?1 AND delete_time IS NULL",
                     params![app],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let scopes = serde_json::from_str(&scopes.ok_or_else(unauthenticated)?)
-                .map_err(|e| Error::Internal(e.to_string()))?;
+            let (scopes, extensions) = row.ok_or_else(unauthenticated)?;
+            if let Some(p) = &person {
+                person_role(&conn, p)?.ok_or_else(unauthenticated)?;
+            }
             Principal::App {
                 id: app.to_string(),
-                scopes,
+                scopes: serde_json::from_str(&scopes)
+                    .map_err(|e| Error::Internal(e.to_string()))?,
+                extensions: serde_json::from_str(&extensions)
+                    .map_err(|e| Error::Internal(e.to_string()))?,
+                person,
             }
         } else {
             return Err(unauthenticated());
@@ -597,12 +645,15 @@ impl Store {
             return Err(Error::AlreadyExists(format!("apps/{id} already exists")));
         }
         let now = timefmt::now();
+        let extensions = vec![crate::app::default_namespace(&id)];
         conn.execute(
-            "INSERT INTO apps (id, display_name, scopes, create_time) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO apps (id, display_name, scopes, extensions, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 id,
                 display_name.trim(),
                 serde_json::to_string(&scopes).expect("json"),
+                serde_json::to_string(&extensions).expect("json"),
                 now
             ],
         )?;
@@ -611,6 +662,8 @@ impl Store {
             id,
             display_name: display_name.trim().into(),
             scopes,
+            extensions,
+            version: None,
             create_time: now,
         })
     }
@@ -618,17 +671,21 @@ impl Store {
     pub fn apps(&self) -> Result<Vec<App>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, display_name, scopes, create_time FROM apps WHERE delete_time IS NULL ORDER BY create_time, id",
+            "SELECT id, display_name, scopes, extensions, version, create_time FROM apps
+             WHERE delete_time IS NULL ORDER BY create_time, id",
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
             let scopes: String = r.get(2)?;
+            let extensions: String = r.get(3)?;
             Ok(App {
                 path: format!("apps/{id}"),
                 id,
                 display_name: r.get(1)?,
                 scopes: serde_json::from_str(&scopes).unwrap_or_default(),
-                create_time: r.get(3)?,
+                extensions: serde_json::from_str(&extensions).unwrap_or_default(),
+                version: r.get(4)?,
+                create_time: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

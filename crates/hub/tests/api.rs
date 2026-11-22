@@ -789,3 +789,50 @@ async fn files_upload_download_and_respect_owners() {
     let r = hub.call("GET", "/v1/blobs", Some(&photos), &[], None).await;
     assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn apps_only_write_their_own_extension_fields() {
+    let (hub, admin) = TestHub::set_up().await;
+    let shopping = hub.app(&admin, "shopping", &["receipts:write"]).await;
+    let finance = hub.app(&admin, "finance", &["receipts:write"]).await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/receipts?id=r1",
+            Some(&shopping),
+            &[],
+            Some(costco()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/receipts/r1",
+            Some(&finance),
+            &[],
+            Some(json!({"ext": {"shopping": null}})),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "finance can't erase shopping's fields"
+    );
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/receipts/r1",
+            Some(&finance),
+            &[],
+            Some(json!({"ext": {"finance": {"category": "Groceries"}}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let mut bad = costco();
+    bad["ext"] = json!({"finance": {"x": 1}});
+    let r = hub
+        .call("POST", "/v1/receipts", Some(&shopping), &[], Some(bad))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
