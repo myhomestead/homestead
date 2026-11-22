@@ -8,6 +8,9 @@ edition.workspace = true
 homestead-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
+rquickjs.workspace = true
+croner.workspace = true
+chrono.workspace = true
 axum.workspace = true
 tokio.workspace = true
 webauthn-rs.workspace = true

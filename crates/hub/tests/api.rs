@@ -962,3 +962,184 @@ async fn admins_install_upgrade_roll_back_and_uninstall_apps() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
+
+async fn install(hub: &TestHub, admin: &str, bundle: Value) {
+    let r = hub
+        .call("POST", "/v1/apps:install", Some(admin), &[], Some(bundle))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn handlers_run_on_demand_with_the_apps_permissions() {
+    let (hub, admin) = TestHub::set_up().await;
+    let handler = r#"
+        function run(event) {
+          const { results } = homestead.records.list("receipts", { filter: "total.amount > 100" });
+          homestead.log("big receipts:", results.length);
+          const ev = homestead.records.create("events", {
+            title: "Review " + results.length + " receipts",
+            start_time: "2026-12-01T17:00:00Z",
+            ext: { tally: { source: event.input.source } },
+          });
+          return { count: results.length, created: ev.path };
+        }
+    "#;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "tally",
+            "1.0.0",
+            json!({"permissions": ["receipts:read", "events:write"], "handlers": [{"id": "count", "file": "count.js"}]}),
+            &[("count.js", handler)],
+        ),
+    )
+    .await;
+    hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(costco()))
+        .await;
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/tally:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "count", "input": {"source": "test"}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
+    assert_eq!(r.body["result"]["count"], 1);
+    assert_eq!(r.body["logs"][0], "big receipts: 1");
+
+    let path = r.body["result"]["created"].as_str().unwrap().to_string();
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/{path}/revisions"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["results"][0]["actor"], "apps/tally");
+
+    let r = hub
+        .call("GET", "/v1/apps/tally/runs", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn triggers_fire_when_records_change() {
+    let (hub, admin) = TestHub::set_up().await;
+    let handler = r#"
+        function run(event) {
+          homestead.records.update(event.path, { ext: { tagger: { big: event.record.total.amount > 100 } } });
+        }
+    "#;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "tagger",
+            "1.0.0",
+            json!({"permissions": ["receipts:write"], "handlers": [{"id": "tag", "file": "tag.js", "triggers": [{"collection": "receipts", "on": ["create"]}]}]}),
+            &[("tag.js", handler)],
+        ),
+    )
+    .await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/receipts?id=r1",
+            Some(&admin),
+            &[],
+            Some(costco()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let mut tagged = Value::Null;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let r = hub
+            .call("GET", "/v1/receipts/r1", Some(&admin), &[], None)
+            .await;
+        if !r.body["ext"]["tagger"].is_null() {
+            tagged = r.body["ext"]["tagger"].clone();
+            break;
+        }
+    }
+    assert_eq!(tagged, json!({"big": true}));
+    // The app's own update didn't trigger it again.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let r = hub
+        .call("GET", "/v1/apps/tagger/runs", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["results"][0]["event_type"], "record.create");
+}
+
+#[tokio::test]
+async fn app_pages_are_served_on_their_own_origin() {
+    let (hub, admin) = TestHub::set_up().await;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({"permissions": ["events:read"], "pages": {"entry": "index.html"}, "handlers": [{"id": "h", "file": "secret.js"}]}),
+            &[("index.html", "<h1>Chores</h1>"), ("app.js", "console.log(1)"), ("secret.js", "function run(){}")],
+        ),
+    )
+    .await;
+    let get = |host: &'static str, path: &'static str| {
+        let router = hub.0.clone();
+        async move {
+            let req = Request::builder()
+                .uri(path)
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            router.oneshot(req).await.unwrap()
+        }
+    };
+    let res = get("chores.apps.localhost:8787", "/").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "text/html; charset=utf-8");
+    assert!(res.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("default-src 'self'"));
+    assert!(res.headers().contains_key("x-homestead-bundle-signature"));
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"<h1>Chores</h1>");
+
+    assert_eq!(
+        get("chores.apps.localhost:8787", "/app.js").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        get("chores.apps.localhost:8787", "/secret.js")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("chores.apps.localhost:8787", "/manifest.json")
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("localhost:8787", "/").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("nope.apps.localhost:8787", "/").await.status(),
+        StatusCode::NOT_FOUND
+    );
+}

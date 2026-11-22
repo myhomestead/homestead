@@ -90,3 +90,63 @@ Bundles are sent as JSON, with every file base64-encoded:
   every record, through the normal change log. `"keep"` leaves them.
 - Agents don't install apps directly. They propose installs, and an admin
   approves them.
+
+## Handlers
+
+A handler file defines `run(event)`, which may be `async`. The return value
+is saved with the run.
+
+```js
+async function run(event) {
+  const { results } = homestead.records.list("photos", {
+    filter: 'capture_time >= timestamp("2026-11-15T00:00:00Z")',
+    order_by: "-capture_time",
+  });
+  homestead.log(`found ${results.length} photos`);
+  return { count: results.length };
+}
+```
+
+| Event `type` | When |
+| --- | --- |
+| `schedule` | The handler's cron `schedule` came due. A schedule missed while the hub was off runs once |
+| `record.create`, `record.update`, `record.delete` | A trigger matched. `event.path` and `event.record` hold the record. An app never sees its own writes |
+| `call` | An admin or agent called `POST /v1/apps/{id}:runHandler` `{"handler": "...", "input": {...}}`. `event.input` holds the input |
+
+The `homestead` object:
+
+| Call | Does |
+| --- | --- |
+| `records.list(collection, {filter, order_by, max_page_size, page_token})` | Lists records, as `GET /v1/{collection}` |
+| `records.get(path)` | One record |
+| `records.create(collection, body, {id})` | Creates a record |
+| `records.update(path, patch, {etag})` | JSON Merge Patch |
+| `records.delete(path)` | Soft delete |
+| `blobs.get(path)`, `blobs.readText(path)` | File metadata, or a text file's content (up to 5 MB) |
+| `log(...)` | Adds a line to the run's log (`console.log` works too) |
+
+Every call runs as the app, with the same checks as the HTTP API.
+
+**Sandbox:** each run gets a fresh QuickJS engine with no file system or
+network, 64 MB of memory and 10 seconds. A run is capped at 5,000
+`homestead` calls and 500 log lines. Runs are listed at
+`GET /v1/apps/{id}/runs` (the latest 200 per app).
+
+The original plan said WASM. QuickJS came first because agents write
+JavaScript well and it needs no build step. A WASM path can use the same
+`homestead` API later.
+
+**Known gap:** QuickJS can't cleanly free an engine whose async code was cut
+off after an `await`, so those runs leak their engine (up to 64 MB) instead
+of crashing the hub. Running handlers in a separate process would fix this
+and add a second wall around app code.
+
+## Pages
+
+Each app gets its own browser origin: `<app>.apps.<hub host>`, such as
+`chores.apps.localhost:8787` (`*.localhost` points at this computer in
+current browsers). Separate origins keep one app's page from reading
+another's storage or using the hub's sign-in. Handler files and
+`manifest.json` are never served. Pages get a strict Content-Security-Policy,
+and every file carries the bundle's digest and signature in
+`X-Homestead-Bundle-Digest` and `X-Homestead-Bundle-Signature`.

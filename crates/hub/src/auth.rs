@@ -88,6 +88,7 @@ const TEN_MINUTES: Duration = Duration::from_secs(600);
 
 pub struct Hub {
     pub store: Store,
+    pub runtime: crate::runtime::Runtime,
     limiter: Limiter,
     origin: String,
     webauthn: Webauthn,
@@ -112,6 +113,7 @@ impl Hub {
             webauthn,
             setup_code: Mutex::new(config.setup_code),
             limiter: Limiter::default(),
+            runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
         })
     }
@@ -542,6 +544,22 @@ pub async fn app_method(
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
+        Some((id, "runHandler")) => {
+            let handler = field(&body, "handler")?.to_string();
+            let input = body.get("input").cloned().unwrap_or(Value::Null);
+            let (hub2, id2) = (hub.clone(), id.to_string());
+            let run = tokio::task::spawn_blocking(move || {
+                crate::runtime::run_handler(
+                    &hub2,
+                    &id2,
+                    &handler,
+                    json!({"type": "call", "input": input}),
+                )
+            })
+            .await
+            .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
+            ok_json(run)
+        }
         Some((id, "rollback")) => {
             let app = hub.store.rollback_app(id, field(&body, "version")?)?;
             hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
@@ -707,4 +725,14 @@ pub async fn list_auth_events(
         .store
         .auth_events(q.target.as_deref(), q.max_page_size.unwrap_or(100))?;
     ok_json(json!({"results": events}))
+}
+
+pub async fn list_app_runs(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    hub.store.app(&id)?;
+    ok_json(json!({"results": hub.store.runs(&id, 100)?}))
 }

@@ -17,6 +17,11 @@
 
 pub mod auth;
 pub mod blobs;
+pub mod notify;
+pub mod ops;
+pub mod pages;
+pub mod runtime;
+pub mod surfaces;
 
 use std::sync::Arc;
 
@@ -26,7 +31,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use homestead_core::{collections, Access, Error, ListParams, Principal, Resource};
+use homestead_core::{collections, Access, Error, ListParams, Resource};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -38,7 +43,13 @@ pub type AppState = Arc<Hub>;
 /// Bundles arrive as base64 JSON, about a third bigger than their files.
 const BUNDLE_BODY_LIMIT: usize = homestead_core::app::MAX_BUNDLE_BYTES * 3 / 2;
 
+/// Builds the API. Inside a Tokio runtime it also starts the app runtime's
+/// run queue and scheduler.
 pub fn router(hub: Hub) -> Router {
+    let hub = Arc::new(hub);
+    if tokio::runtime::Handle::try_current().is_ok() {
+        runtime::start(hub.clone());
+    }
     Router::new()
         .route("/v1/homestead", get(auth::get_homestead))
         .route("/v1/types", get(list_types))
@@ -61,6 +72,7 @@ pub fn router(hub: Hub) -> Router {
             post(auth::preview_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
         )
         .route("/v1/apps/{id}/versions", get(auth::list_app_versions))
+        .route("/v1/apps/{id}/runs", get(auth::list_app_runs))
         .route(
             "/v1/apps/{id}",
             get(auth::get_app)
@@ -94,7 +106,8 @@ pub fn router(hub: Hub) -> Router {
                 .post(custom_method),
         )
         .route("/v1/{collection}/{id}/revisions", get(list_revisions))
-        .with_state(Arc::new(hub))
+        .fallback(pages::fallback)
+        .with_state(hub)
 }
 
 /// Errors as RFC 9457 problem details.
@@ -205,16 +218,17 @@ async fn list(
     Path(collection): Path<String>,
     Query(q): Query<ListQuery>,
 ) -> ApiResult {
-    who.check(Access::Read, &collection, None)?;
-    let result = hub.store.list(
+    let result = ops::list(
+        &hub,
+        &who,
         &collection,
-        &ListParams {
+        ListParams {
             max_page_size: q.max_page_size,
             page_token: q.page_token,
             filter: q.filter,
             order_by: q.order_by,
             show_deleted: q.show_deleted,
-            owners: who.visible_owners(),
+            owners: None,
         },
     )?;
     let mut body = json!({
@@ -245,35 +259,8 @@ async fn create(
         return auth::collection_method(&hub, &headers, coll, method, body);
     }
     let who = auth::require(&hub, &headers)?;
-    let owner = body
-        .get("owner")
-        .and_then(Value::as_str)
-        .unwrap_or("household");
-    who.check(Access::Write, &collection, Some(owner))?;
-    who.check_ext(&body)?;
-    let res = hub
-        .store
-        .create(&collection, q.id.as_deref(), body, &who.path())?;
+    let res = ops::create(&hub, &who, &collection, q.id.as_deref(), body)?;
     Ok(resource_response(&res))
-}
-
-/// Reads a record the caller is allowed to use. Records owned by someone the
-/// caller can't see answer "not found", so their existence doesn't leak.
-fn visible(
-    hub: &Hub,
-    who: &Principal,
-    collection: &str,
-    id: &str,
-    access: Access,
-) -> Result<Resource, ApiError> {
-    who.check(access, collection, None)?;
-    let res = hub.store.get(collection, id)?;
-    if !who.can_see_owner(&res.owner) {
-        return Err(ApiError(Error::NotFound(format!(
-            "{collection}/{id} not found"
-        ))));
-    }
-    Ok(res)
 }
 
 async fn get_one(
@@ -281,7 +268,7 @@ async fn get_one(
     Auth(who): Auth,
     Path((collection, id)): Path<(String, String)>,
 ) -> ApiResult {
-    Ok(resource_response(&visible(
+    Ok(resource_response(&ops::visible(
         &hub,
         &who,
         &collection,
@@ -297,18 +284,14 @@ async fn update(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    visible(&hub, &who, &collection, &id, Access::Write)?;
     let patch = parse_json(&body)?;
-    who.check_ext(&patch)?;
-    if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
-        who.check(Access::Write, &collection, Some(owner))?;
-    }
-    let res = hub.store.update(
+    let res = ops::update(
+        &hub,
+        &who,
         &collection,
         &id,
         patch,
         if_match(&headers).as_deref(),
-        &who.path(),
     )?;
     Ok(resource_response(&res))
 }
@@ -319,10 +302,7 @@ async fn delete_one(
     Path((collection, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    visible(&hub, &who, &collection, &id, Access::Write)?;
-    let res = hub
-        .store
-        .delete(&collection, &id, if_match(&headers).as_deref(), &who.path())?;
+    let res = ops::delete(&hub, &who, &collection, &id, if_match(&headers).as_deref())?;
     Ok(resource_response(&res))
 }
 
@@ -342,10 +322,7 @@ async fn custom_method(
     let body = parse_json(&body)?;
     match (collection.as_str(), method) {
         (_, "undelete") => {
-            visible(&hub, &who, &collection, id, Access::Write)?;
-            let res =
-                hub.store
-                    .undelete(&collection, id, if_match(&headers).as_deref(), &who.path())?;
+            let res = ops::undelete(&hub, &who, &collection, id, if_match(&headers).as_deref())?;
             Ok(resource_response(&res))
         }
         ("people", m) => auth::person_method(&hub, &who, id, m, body),
@@ -360,7 +337,7 @@ async fn list_revisions(
     Auth(who): Auth,
     Path((collection, id)): Path<(String, String)>,
 ) -> ApiResult {
-    visible(&hub, &who, &collection, &id, Access::Read)?;
+    ops::visible(&hub, &who, &collection, &id, Access::Read)?;
     let revisions = hub.store.revisions(&collection, &id)?;
     Ok(Json(json!({ "results": revisions })).into_response())
 }
