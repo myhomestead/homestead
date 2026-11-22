@@ -502,6 +502,8 @@ pub struct InstallPreview {
     /// Scopes this version asks for that the installed one didn't.
     pub new_scopes: Vec<String>,
     pub digest: String,
+    /// The steward's notes on what the app asks for.
+    pub review: Vec<crate::steward::Note>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -600,6 +602,22 @@ impl Store {
                 )));
             }
         }
+        // One app's fields are its own: no two apps share a namespace.
+        for other in self.apps()? {
+            if other.id == manifest.id {
+                continue;
+            }
+            if let Some(ns) = manifest
+                .namespaces()
+                .iter()
+                .find(|ns| other.extensions.contains(ns))
+            {
+                return Err(Error::AlreadyExists(format!(
+                    "ext.{ns} belongs to {}; pick another extension name",
+                    other.path
+                )));
+            }
+        }
         let new_scopes = manifest
             .permissions
             .iter()
@@ -614,6 +632,7 @@ impl Store {
             permissions: manifest.permission_summary(),
             new_scopes,
             digest: bundle_digest(files),
+            review: crate::steward::review(&manifest, files),
         })
     }
 

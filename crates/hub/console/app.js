@@ -24,7 +24,7 @@ function h(tag, attrs = {}, ...kids) {
 }
 
 function show(...nodes) {
-  main.replaceChildren(...nodes);
+  main.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
   main.focus();
 }
 
@@ -748,6 +748,9 @@ function installCard(preview, files) {
     h("h2", {}, preview.current_version ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
     h("p", {}, "It will be able to:"),
     h("ul", {}, ...preview.permissions.map((p) => h("li", {}, p))),
+    (preview.review || []).length
+      ? h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...preview.review.map((n) => h("li", {}, n.message)))))
+      : null,
     preview.new_scopes.length && preview.current_version ? h("p", { class: "banner warn" }, `New in this version: ${preview.new_scopes.join(", ")}`) : null,
     h("div", { class: "row" }, h("button", {
       class: "primary",
@@ -817,8 +820,9 @@ async function proposalView(id) {
   const p = await api("GET", `proposals/${id}`);
   const reason = h("input", { placeholder: "Optional" });
   let preview;
-  if (Array.isArray(p.preview)) {
-    preview = p.preview.map((c) =>
+  const changes = Array.isArray(p.preview) ? p.preview : p.preview && Array.isArray(p.preview.changes) ? p.preview.changes : null;
+  if (changes) {
+    preview = changes.map((c) =>
       h("div", { class: "card" }, h("p", {}, h("strong", {}, title(c.op)), " ", h("code", {}, c.path)),
         h("div", { class: "grid" },
           c.before ? h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(c.before, null, 2))) : null,
@@ -878,10 +882,20 @@ async function outboxView() {
 // ---------- settings ----------
 
 async function settingsView() {
-  const [email, events] = await Promise.all([
+  const [email, events, steward] = await Promise.all([
     api("GET", "homestead/email-settings").catch(() => ({})),
     api("GET", "auth-events").catch(() => ({ results: [] })),
+    api("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
   ]);
+  const stewardOn = h("input", { type: "checkbox", checked: steward.enabled });
+  const modelWhere = h("select", {},
+    h("option", { value: "off", selected: steward.model.where === "off" }, "No model (rules only)"),
+    h("option", { value: "this-computer", selected: steward.model.where === "this-computer" }, "A model on this computer (such as Ollama)"),
+    h("option", { value: "anthropic", selected: steward.model.where === "anthropic" }, "Claude, through Anthropic's API"));
+  const modelUrl = h("input", { value: steward.model.url || "", placeholder: "http://localhost:11434" });
+  const modelName = h("input", { value: steward.model.name || "", placeholder: "Leave empty for the default" });
+  const modelKey = h("input", { type: "password", placeholder: steward.model.api_key_set ? "Saved" : "", autocomplete: "off" });
+  const stewardOut = h("div");
   const nameIn = h("input", { value: state.homestead.display_name || "" });
   const choice = (value, head, text) =>
     h("label", { class: "choice" }, h("input", { type: "radio", name: "access", value, checked: state.homestead.remote_access === value, onchange: () => onAccess() }), h("span", {}, h("strong", {}, head), h("br"), h("span", { class: "muted" }, text)));
@@ -939,6 +953,31 @@ async function settingsView() {
           ev.currentTarget.textContent = "Saved";
         }),
       }, "Save email settings"))),
+    h("h2", {}, "The steward"),
+    h("div", { class: "card" },
+      h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
+      h("label", { class: "choice" }, stewardOn, h("span", {}, "Look for duplicates")),
+      label("Where its model runs", modelWhere),
+      label("Model address (this computer only)", modelUrl),
+      label("Model name", modelName),
+      label("API key (for Anthropic)", modelKey),
+      h("div", { class: "row" },
+        h("button", {
+          onclick: action(async (ev) => {
+            const model = { where: modelWhere.value, url: modelUrl.value.trim(), name: modelName.value.trim() };
+            if (modelKey.value) model.api_key = modelKey.value;
+            await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+            ev.currentTarget.textContent = "Saved";
+          }),
+        }, "Save"),
+        h("button", {
+          onclick: action(async () => {
+            const r = await api("POST", "homestead:runSteward", {});
+            stewardOut.replaceChildren(h("p", {}, r.proposed.length ? `Suggested ${r.proposed.length} merge${r.proposed.length === 1 ? "" : "s"}. ` : "Nothing new to suggest. ", r.proposed.length ? h("a", { href: "#/proposals" }, "Review") : null));
+            refreshBadges();
+          }),
+        }, "Look now")),
+      stewardOut),
     h("h2", {}, "Sign-ins and access changes"),
     h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...events.results.slice(0, 50).map((e) => h("tr", {}, h("td", { class: "muted" }, when(e.create_time)), h("td", {}, e.actor), h("td", {}, words(e.action.replace(".", " "))), h("td", {}, e.target)))))),
   );

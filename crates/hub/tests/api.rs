@@ -2620,3 +2620,209 @@ async fn the_console_is_served_at_the_root_but_not_on_app_origins() {
         .unwrap();
     assert_eq!(raw(&hub, req).await.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_steward_reviews_installs_and_proposes_merges() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Install reviews.
+    let tagger = bundle(
+        "tagger",
+        "1.0.0",
+        json!({"permissions": ["receipts:write"], "handlers": [{"id": "tag", "file": "tag.js"}]}),
+        &[("tag.js", "function run(e) { homestead.records.update(e.path, { ext: { tagger: { big: true } } }); }")],
+    );
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(tagger.clone()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["review"][0]["level"], "warning");
+    assert!(
+        r.body["review"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("receipts:extend"),
+        "{}",
+        r.body
+    );
+    install(&hub, &admin, tagger).await;
+    // Another app can't claim the same fields.
+    let copycat = bundle(
+        "copycat",
+        "1.0.0",
+        json!({"permissions": ["receipts:read"], "extensions": ["tagger"]}),
+        &[],
+    );
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(copycat),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+
+    // Duplicates.
+    let mut second = costco();
+    second["tax"] = json!({"amount": 12.5, "currency_code": "USD"});
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r1",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r2",
+        Some(&admin),
+        &[],
+        Some(second),
+    )
+    .await;
+    for id in ["p1", "p2"] {
+        hub.call(
+            "POST",
+            &format!("/v1/places?id={id}"),
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "Riverside field"})),
+        )
+        .await;
+    }
+    hub.call(
+        "POST",
+        "/v1/events?id=e1",
+        Some(&admin),
+        &[],
+        Some(
+            json!({"title": "Soccer", "start_time": "2026-11-20T17:00:00Z", "place": "places/p2"}),
+        ),
+    )
+    .await;
+
+    let member = hub.person(&admin, "maya", "member").await;
+    let r = hub
+        .call("POST", "/v1/homestead:runSteward", Some(&member), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call("POST", "/v1/homestead:runSteward", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["proposed"].as_array().unwrap().len(),
+        2,
+        "{}",
+        r.body
+    );
+    let r = hub
+        .call("POST", "/v1/homestead:runSteward", Some(&admin), &[], None)
+        .await;
+    assert_eq!(
+        r.body["proposed"].as_array().unwrap().len(),
+        0,
+        "never the same pair twice"
+    );
+
+    let r = hub
+        .call("GET", "/v1/proposals?state=open", Some(&admin), &[], None)
+        .await;
+    let proposals = r.body["results"].as_array().unwrap().clone();
+    assert!(proposals.iter().all(|p| p["proposer"] == "steward"));
+    let place = proposals
+        .iter()
+        .find(|p| p["title"].as_str().unwrap().contains("place"))
+        .unwrap();
+    let id = place["id"].as_str().unwrap();
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:approve"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "applied", "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/events/e1", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["place"], "places/p1");
+    let r = hub
+        .call("GET", "/v1/places/p2", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.body["delete_time"].is_string(),
+        "soft-deleted, so it can come back"
+    );
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:revert"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "reverted", "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/events/e1", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["place"], "places/p2");
+
+    // Where its model runs.
+    let r = hub
+        .call(
+            "GET",
+            "/v1/homestead/steward-settings",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["enabled"], true);
+    assert_eq!(r.body["model"]["where"], "off");
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/steward-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"model": {"where": "anthropic", "api_key": "sk-test"}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["model"]["api_key_set"], true);
+    assert!(r.body["model"].get("api_key").is_none(), "write-only");
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/steward-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"model": {"where": "this-computer", "url": "https://elsewhere.example"}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/steward-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"model": {"where": "the-cloud"}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}

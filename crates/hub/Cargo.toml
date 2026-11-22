@@ -19,6 +19,7 @@ tower.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 rand.workspace = true
+ureq.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
