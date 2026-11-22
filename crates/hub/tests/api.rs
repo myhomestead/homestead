@@ -22,16 +22,21 @@ struct Reply {
 
 impl TestHub {
     fn new() -> Self {
+        Self::with(ORIGIN, false)
+    }
+
+    fn with(origin: &str, flat: bool) -> Self {
         let hub = Hub::new(
             Store::open_in_memory().unwrap(),
             Config {
-                origin: ORIGIN.into(),
+                origin: origin.into(),
                 setup_code: Some(SETUP_CODE.into()),
                 sandbox: None,
                 local_key: None,
             },
         )
         .unwrap();
+        hub.set_flat_app_hosts(flat);
         TestHub(homestead_hub::router(hub))
     }
 
@@ -3059,4 +3064,76 @@ async fn native_apps_sync_from_the_change_feed() {
         .await;
     assert_eq!(r.body["results"][0]["collection"], "receipts", "{}", r.body);
     assert_eq!(r.body["results"][0]["reads"], 1);
+}
+
+#[tokio::test]
+async fn behind_cloudflare_apps_use_flat_names() {
+    let hub = TestHub::with("https://ellis.example.com", true);
+    let r = hub
+        .call("POST", "/v1/homestead:setup", None, &[],
+            Some(json!({"setup_code": SETUP_CODE, "homestead_name": "Ellis Homestead", "admin_id": "alex", "display_name": "Alex"})))
+        .await;
+    let admin = r.body["token"].as_str().unwrap().to_string();
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({"permissions": ["tasks:read"], "pages": {"entry": "index.html"}}),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+
+    let get = |host: &str, path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = raw(&hub, get("chores--ellis.example.com", "/index.html")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("Chores"));
+
+    // Sign-in sends the page back to its flat origin.
+    let session = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:issueToken",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(session.status, StatusCode::OK);
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=/index.html")
+        .header("host", "ellis.example.com")
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    let location = res
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    assert!(
+        location.starts_with("https://chores--ellis.example.com/index.html#"),
+        "{location}"
+    );
+
+    // Sandboxes hand out flat preview names too.
+    let r = hub
+        .call("POST", "/v1/sandboxes", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let sid = r.body["id"].as_str().unwrap();
+    assert_eq!(
+        r.body["preview_origin"],
+        format!("https://<app>--{sid}--ellis.example.com")
+    );
 }

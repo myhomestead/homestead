@@ -24,14 +24,22 @@ export class HomesteadError extends Error {
   }
 }
 
+// Nested: chores.apps.localhost:8787, chores--sb1.apps.localhost:8787.
+// Flat (behind Cloudflare): chores--ellis.example.com, chores--sb1--ellis.example.com.
 function parseHost(loc) {
   const host = loc.host;
   const i = host.indexOf(".apps.");
-  if (i < 0) return null;
-  const label = host.slice(0, i);
-  const hub = host.slice(i + ".apps.".length);
-  const [app, sandbox] = label.split("--");
-  return { app, sandbox: sandbox || null, hub };
+  if (i >= 0) {
+    const [app, sandbox] = host.slice(0, i).split("--");
+    return { app, sandbox: sandbox || null, hub: host.slice(i + ".apps.".length) };
+  }
+  const dot = host.indexOf(".");
+  if (dot < 0) return null;
+  const parts = host.slice(0, dot).split("--");
+  const rest = host.slice(dot);
+  if (parts.length === 2) return { app: parts[0], sandbox: null, hub: parts[1] + rest };
+  if (parts.length === 3) return { app: parts[0], sandbox: parts[1], hub: parts[2] + rest };
+  return null;
 }
 
 /**

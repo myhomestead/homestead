@@ -40,8 +40,10 @@ fn content_type(path: &str) -> &'static str {
 
 /// The app an app-origin host names: `chores.apps.localhost:8787` → `chores`.
 pub fn app_from_host(host: &str) -> Option<&str> {
-    let (app, rest) = host.split_once('.')?;
-    rest.starts_with("apps.").then_some(app)
+    match crate::hosts::classify(host) {
+        crate::hosts::Host::App(app) => Some(app),
+        _ => None,
+    }
 }
 
 /// The page SDK, served on every app origin at `/_homestead/sdk.js`.
@@ -128,11 +130,10 @@ pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
     let host = host.to_string();
-    if host
-        .split('.')
-        .next()
-        .is_some_and(|label| label.contains("--"))
-    {
+    if matches!(
+        crate::hosts::classify(&host),
+        crate::hosts::Host::Preview { .. }
+    ) {
         return match crate::sandboxes::preview(&hub, &host, req).await {
             Some(res) => res,
             None => ApiError(Error::NotFound("no such sandbox".into())).into_response(),

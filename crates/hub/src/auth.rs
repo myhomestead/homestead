@@ -105,6 +105,7 @@ pub struct Hub {
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
+    flat_hosts: std::sync::atomic::AtomicBool,
 }
 
 impl Hub {
@@ -131,6 +132,7 @@ impl Hub {
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
+            flat_hosts: Default::default(),
         })
     }
 
@@ -249,16 +251,23 @@ impl Hub {
     /// The origin an app's pages are served from. In a sandbox, the app
     /// label carries the sandbox ID: `chores--sb1.apps.localhost:8787`.
     pub fn app_origin(&self, app_id: &str) -> String {
-        let label = match &self.sandbox {
-            Some(sid) => format!("{app_id}--{sid}"),
-            None => app_id.to_string(),
-        };
-        let (scheme, rest) = self
-            .origin
-            .split_once("://")
-            .unwrap_or(("http", &self.origin));
-        let host = rest.split('/').next().unwrap_or(rest);
-        format!("{scheme}://{label}.apps.{host}")
+        crate::hosts::app_origin(
+            &self.origin,
+            app_id,
+            self.sandbox.as_deref(),
+            self.flat_app_hosts(),
+        )
+    }
+
+    /// Whether app pages use flat names (`chores--ellis.example.com`), as
+    /// they do behind Cloudflare.
+    pub fn flat_app_hosts(&self) -> bool {
+        self.flat_hosts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_flat_app_hosts(&self, flat: bool) {
+        self.flat_hosts
+            .store(flat, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `Set-Cookie` for a session token, or to clear it.

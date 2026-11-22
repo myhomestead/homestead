@@ -40,6 +40,11 @@ test("finds the hub from an app origin", () => {
     hubOrigin(fakeLocation("http://chores--sb1.apps.localhost:8787/")),
     "http://localhost:8787/sandboxes/sb1",
   );
+  assert.equal(hubOrigin(fakeLocation("https://chores--ellis.example.com/")), "https://ellis.example.com");
+  assert.equal(
+    hubOrigin(fakeLocation("https://chores--sb1--ellis.example.com/")),
+    "https://ellis.example.com/sandboxes/sb1",
+  );
 });
 
 test("without a token, an app page goes to the hub to authorize", async () => {
