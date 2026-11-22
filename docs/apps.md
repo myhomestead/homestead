@@ -66,9 +66,9 @@ Core types: `people`, `photos`, `events`, `receipts`, `transactions`,
   `ext` namespaces. Trying to change or remove another's is refused.
 - **Apps see household data only**, in the collections their permissions
   name. Personal records stay with their owners, unless the owner says yes
-  (`POST /v1/people/{p}/app-grants?id={app}`, by that person or an admin;
-  `DELETE` to take it back). A page acting for someone already sees their
-  records.
+  (`POST /v1/people/{p}/app-grants?id={app}`, by that person or someone who
+  looks after them; `DELETE` takes it back, which admins may do too). A
+  page acting for someone already sees their records.
 - **A trigger needs a permission** for the collection it watches.
 - **File paths** in a bundle are relative and limited to letters, digits,
   `-`, `_` and `.`, so a bundle can't write outside itself.

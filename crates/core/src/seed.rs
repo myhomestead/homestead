@@ -51,6 +51,15 @@ pub fn seed_sample_data(store: &Store, actor: &str) -> Result<SeedSummary> {
         if let Some(e) = email {
             p["email"] = e.into();
         }
+        // Maya is a child: the sandbox's admin and Sam look after her, so
+        // they see her personal records. Sam's stay his own.
+        if id == "maya" {
+            let mut guardians = vec!["people/sam".to_string()];
+            if actor.starts_with("people/") {
+                guardians.push(actor.to_string());
+            }
+            p["guardians"] = json!(guardians);
+        }
         add("people", id, p)?;
         s.people += 1;
     }

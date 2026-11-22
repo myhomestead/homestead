@@ -296,7 +296,7 @@ fn form_urlencoded(body: &[u8]) -> HashMap<String, String> {
 
 fn signed_in_person(who: &Principal) -> Result<(String, homestead_core::Role), ApiError> {
     match who {
-        Principal::Person { id, role } => Ok((format!("people/{id}"), *role)),
+        Principal::Person { id, role, .. } => Ok((format!("people/{id}"), *role)),
         _ => Err(ApiError(Error::PermissionDenied(
             "sign in as yourself to connect an agent".into(),
         ))),
