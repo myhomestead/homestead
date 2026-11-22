@@ -70,17 +70,22 @@ pub async fn create(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let body = crate::parse_json(&body)?;
+    ok_json(propose(&hub, &who, &body)?)
+}
+
+/// Makes a proposal. Shared by the API and the MCP tools.
+pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<Value, ApiError> {
     let kind = body
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    may_propose(&who, &kind)?;
+    may_propose(who, &kind)?;
     let title = body.get("title").and_then(Value::as_str).unwrap_or("");
     let summary = body.get("summary").and_then(Value::as_str).unwrap_or("");
     let (payload, preview) = match kind.as_str() {
         "app_install" => {
-            let files = decode_files(&body)?;
+            let files = decode_files(body)?;
             let preview = hub.store.preview_install(&files)?;
             (
                 json!({"files": body["files"]}),
@@ -89,12 +94,12 @@ pub async fn create(
             )
         }
         "record_changes" => {
-            let changes = changes_of(&body)?;
+            let changes = changes_of(body)?;
             for c in &changes {
                 match c {
                     Change::Update { path, .. } | Change::Delete { path } => {
                         let (coll, id) = ops::split_path(path)?;
-                        ops::visible(&hub, &who, coll, id, Access::Read)?;
+                        ops::visible(hub, who, coll, id, Access::Read)?;
                     }
                     Change::Create { collection, .. } => {
                         who.check(Access::Read, collection, None)?;
@@ -117,10 +122,10 @@ pub async fn create(
         hub.store
             .create_proposal(&kind, title, summary, &who.path(), &payload, &preview)?;
     tell_admins(
-        &hub,
+        hub,
         &format!("New proposal from {}: {}", who.path(), proposal.title),
     );
-    ok_json(proposal)
+    serde_json::to_value(proposal).map_err(|e| ApiError(Error::Internal(e.to_string())))
 }
 
 /// Puts a note in each admin's feed. Best effort.

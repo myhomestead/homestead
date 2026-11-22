@@ -1901,3 +1901,186 @@ async fn members_propose_app_installs() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "members only propose apps");
 }
+
+async fn mcp(hub: &TestHub, token: &str, method: &str, params: Value) -> Value {
+    let r = hub
+        .call(
+            "POST",
+            "/mcp",
+            Some(token),
+            &[],
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.body
+}
+
+async fn tool(hub: &TestHub, token: &str, name: &str, args: Value) -> (bool, Value) {
+    let r = mcp(
+        hub,
+        token,
+        "tools/call",
+        json!({"name": name, "arguments": args}),
+    )
+    .await;
+    let text = r["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let is_error = r["result"]["isError"].as_bool().unwrap();
+    (
+        is_error,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+#[tokio::test]
+async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
+    let (hub, admin) = TestHub::set_up().await;
+    let agent = hub
+        .app(
+            &admin,
+            "claude",
+            &["schema:read", "sandboxes:write", "proposals:write"],
+        )
+        .await;
+
+    let r = hub
+        .call(
+            "POST",
+            "/mcp",
+            None,
+            &[],
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let init = mcp(&hub, &agent, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+    let r = hub
+        .call(
+            "POST",
+            "/mcp",
+            Some(&agent),
+            &[],
+            Some(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let list = mcp(&hub, &agent, "tools/list", json!({})).await;
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+
+    let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
+    assert!(!err && docs.as_str().unwrap().contains("# Building Homestead apps"));
+    let (err, shape) = tool(&hub, &agent, "describe_homestead", json!({})).await;
+    assert!(!err, "{shape}");
+    assert!(shape["core_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "receipts"));
+
+    let (err, sb) = tool(&hub, &agent, "create_sandbox", json!({})).await;
+    assert!(!err, "{sb}");
+    assert!(
+        sb.get("token").is_none(),
+        "the sandbox token stays on the hub"
+    );
+    let sandbox = sb["id"].as_str().unwrap().to_string();
+
+    let manifest = json!({
+        "manifest_version": 1, "id": "spend", "display_name": "Spending", "version": "0.1.0",
+        "permissions": ["receipts:read"], "pages": {"entry": "index.html"},
+        "handlers": [{"id": "total", "file": "total.js"}]
+    })
+    .to_string();
+    let handler = "function run() { const { results } = homestead.records.list('receipts', { max_page_size: 100 }); \
+                   return results.reduce((s, r) => s + r.total.amount, 0); }";
+    let files =
+        json!({"manifest.json": manifest, "total.js": handler, "index.html": "<h1>Spending</h1>"});
+    let (err, installed) = tool(
+        &hub,
+        &agent,
+        "sandbox_install",
+        json!({"sandbox": sandbox, "files": files}),
+    )
+    .await;
+    assert!(!err, "{installed}");
+    assert!(installed["preview_url"]
+        .as_str()
+        .unwrap()
+        .starts_with(&format!("http://spend--{sandbox}.apps.")));
+
+    let (err, run) = tool(
+        &hub,
+        &agent,
+        "sandbox_run_handler",
+        json!({"sandbox": sandbox, "app": "spend", "handler": "total"}),
+    )
+    .await;
+    assert!(!err, "{run}");
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let total = run["result"].as_f64().unwrap();
+    assert!(
+        (total - 861.2).abs() < 0.01,
+        "household receipts only, not Sam's: {run}"
+    );
+
+    let (_, call) = tool(&hub, &agent, "sandbox_call", json!({"sandbox": sandbox, "method": "GET", "path": "receipts?filter=merchant%20%3D%3D%20%22Costco%22"})).await;
+    assert_eq!(call["body"]["results"].as_array().unwrap().len(), 2);
+
+    let (err, page) = tool(
+        &hub,
+        &agent,
+        "sandbox_preview",
+        json!({"sandbox": sandbox, "app": "spend"}),
+    )
+    .await;
+    assert!(!err, "{page}");
+    assert_eq!(page["content"], "<h1>Spending</h1>");
+
+    let (err, check) = tool(&hub, &agent, "validate_app", json!({"files": files})).await;
+    assert!(!err, "{check}");
+    assert_eq!(check["permissions"][0], "Read receipts");
+
+    let (err, proposal) = tool(
+        &hub,
+        &agent,
+        "propose_app",
+        json!({"title": "Install Spending", "summary": "Totals receipts.", "files": files}),
+    )
+    .await;
+    assert!(!err, "{proposal}");
+    assert_eq!(proposal["state"], "open");
+    let id = proposal["id"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call("GET", "/v1/apps/spend", Some(&admin), &[], None)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::NOT_FOUND,
+        "nothing is installed until an admin approves"
+    );
+    hub.call(
+        "POST",
+        &format!("/v1/proposals/{id}:approve"),
+        Some(&admin),
+        &[],
+        None,
+    )
+    .await;
+    let (_, p) = tool(&hub, &agent, "get_proposal", json!({"id": id})).await;
+    assert_eq!(p["state"], "applied");
+    let r = hub
+        .call("GET", "/v1/apps/spend", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["version"], "0.1.0");
+
+    let reader = hub.app(&admin, "reader", &["receipts:read"]).await;
+    let (err, msg) = tool(&hub, &reader, "create_sandbox", json!({})).await;
+    assert!(err, "{msg}");
+}

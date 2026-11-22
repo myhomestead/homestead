@@ -16,6 +16,7 @@ tokio.workspace = true
 webauthn-rs.workspace = true
 lettre.workspace = true
 tower.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

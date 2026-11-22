@@ -34,6 +34,8 @@ const IDLE_LIMIT: Duration = Duration::from_secs(2 * 3600);
 
 struct Sandbox {
     router: Router,
+    /// The sandbox admin's token, for tools that act inside it.
+    token: String,
     creator: String,
     create_time: String,
     last_used: Instant,
@@ -47,6 +49,21 @@ pub struct Sandboxes {
 impl Sandboxes {
     fn prune(map: &mut HashMap<String, Sandbox>) {
         map.retain(|_, s| s.last_used.elapsed() < IDLE_LIMIT);
+    }
+
+    /// The router and admin token of a sandbox `who` made (or any, for admins).
+    pub fn open_for(&self, id: &str, who: &Principal) -> Result<(Router, String), ApiError> {
+        let mut map = self.map.lock().expect("sandboxes lock");
+        Self::prune(&mut map);
+        match map.get_mut(id) {
+            Some(s) if who.is_admin() || s.creator == who.path() => {
+                s.last_used = Instant::now();
+                Ok((s.router.clone(), s.token.clone()))
+            }
+            _ => Err(ApiError(Error::NotFound(format!(
+                "sandboxes/{id} not found"
+            )))),
+        }
     }
 
     fn router(&self, id: &str) -> Option<Router> {
@@ -76,7 +93,6 @@ pub async fn create(
     Auth(who): Auth,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    allowed(&who)?;
     let body = crate::parse_json(&body)?;
     let copy_apps = body
         .get("copy_apps")
@@ -86,6 +102,12 @@ pub async fn create(
         .get("sample_data")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    ok_json(make(&hub, &who, copy_apps, sample)?)
+}
+
+/// Makes a sandbox for `who`. Shared by the API and the MCP tools.
+pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result<Value, ApiError> {
+    allowed(who)?;
     {
         let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
         Sandboxes::prune(&mut map);
@@ -134,6 +156,7 @@ pub async fn create(
         id.clone(),
         Sandbox {
             router,
+            token: session.token.clone(),
             creator: who.path(),
             create_time: create_time.clone(),
             last_used: Instant::now(),
@@ -145,7 +168,7 @@ pub async fn create(
         .origin()
         .split_once("://")
         .unwrap_or(("http", hub.origin()));
-    ok_json(json!({
+    Ok(json!({
         "path": format!("sandboxes/{id}"),
         "id": id,
         "api_base": format!("{}/sandboxes/{id}/v1", hub.origin()),
