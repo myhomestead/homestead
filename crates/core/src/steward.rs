@@ -268,10 +268,6 @@ pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
                 },
             )?;
             for r in page.results {
-                // Admins review merges, so personal records stay out.
-                if r.owner != "household" {
-                    continue;
-                }
                 let Some((key, reason)) = identity(&r) else {
                     continue;
                 };

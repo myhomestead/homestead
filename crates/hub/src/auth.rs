@@ -336,32 +336,6 @@ fn self_or_admin(who: &Principal, person_id: &str) -> Result<(), ApiError> {
     }
 }
 
-/// The person themself, or someone who looks after them. Admins aren't
-/// enough: this is for things that would reach the person's own records.
-fn self_or_guardian(who: &Principal, person_id: &str) -> Result<(), ApiError> {
-    match who {
-        Principal::Person { id, .. } if id == person_id => Ok(()),
-        Principal::Person { looks_after, .. } if looks_after.iter().any(|p| p == person_id) => {
-            Ok(())
-        }
-        _ => Err(ApiError(Error::PermissionDenied(
-            "only that person, or someone who looks after them, can do this".into(),
-        ))),
-    }
-}
-
-/// Adding a passkey for someone lets you sign in as them. That's fine for
-/// yourself, people you look after, and people with no passkey yet (an admin
-/// setting them up). Otherwise an admin may still do it, to help someone
-/// who lost theirs, but the person is told.
-fn check_passkey_for(hub: &Hub, who: &Principal, id: &str) -> Result<bool, ApiError> {
-    if self_or_guardian(who, id).is_ok() {
-        return Ok(false);
-    }
-    self_or_admin(who, id)?;
-    Ok(!stored_passkeys(hub, &format!("people/{id}"))?.is_empty())
-}
-
 fn field<'a>(body: &'a Value, name: &str) -> Result<&'a str, ApiError> {
     body.get(name)
         .and_then(Value::as_str)
@@ -737,7 +711,7 @@ pub(crate) fn person_method(
     let person = format!("people/{id}");
     match method {
         "startPasskeyRegistration" => {
-            check_passkey_for(hub, who, id)?;
+            self_or_admin(who, id)?;
             let record = hub.store.get("people", id)?;
             let shown = record
                 .data
@@ -771,7 +745,7 @@ pub(crate) fn person_method(
             ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
         }
         "finishPasskeyRegistration" => {
-            let tell = check_passkey_for(hub, who, id)?;
+            self_or_admin(who, id)?;
             let Ceremony::Register {
                 person: started_for,
                 display_name,
@@ -797,19 +771,6 @@ pub(crate) fn person_method(
             let added = hub.store.add_passkey(&person, &display_name, &data)?;
             hub.store
                 .log_auth(&who.path(), "passkey.add", &added.path)?;
-            if tell {
-                let by = who.path();
-                let by = by.trim_start_matches("people/");
-                let _ = hub.store.queue_notification(
-                    "homestead",
-                    &person,
-                    &format!(
-                        "{by} added a sign-in to your account (\"{}\"). If you didn't ask for this, remove it under Settings and tell someone you trust.",
-                        added.display_name
-                    ),
-                    Some(&format!("{}/", hub.origin())),
-                );
-            }
             ok_json(added)
         }
         "revokeAllAccess" => {
@@ -873,7 +834,7 @@ pub async fn get_app(
     who.require_admin()?;
     match id.split_once(':') {
         None => ok_json(hub.store.app(&id)?),
-        Some((id, "exportData")) => ok_json(hub.store.export_app_data(id, who.visible_owners())?),
+        Some((id, "exportData")) => ok_json(hub.store.export_app_data(id)?),
         Some((_, other)) => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
         )))),
@@ -1287,7 +1248,7 @@ pub async fn create_app_grant(
     Query(q): Query<GrantQuery>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    self_or_guardian(&who, &person)?;
+    self_or_admin(&who, &person)?;
     let body = if body.is_empty() {
         json!({})
     } else {

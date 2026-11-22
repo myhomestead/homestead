@@ -1627,8 +1627,7 @@ async fn sandboxes_are_separate_homesteads_with_sample_data() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    // Sam's two personal receipts are his, even from the sandbox's admin.
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 6);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 8);
     let r = hub
         .call("GET", "/v1/receipts", Some(&admin), &[], None)
         .await;
@@ -2370,24 +2369,21 @@ async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
     )
     .await;
 
-    // Tasks are a core type. Maya's personal one is hers: even an admin
-    // can't make it for her.
-    let maya = hub.person(&admin, "maya", "member").await;
-    for (id, title, owner, who) in [
-        ("milk", "Milk", "household", &admin),
-        ("call", "Call the bank", "people/maya", &maya),
+    // Tasks are a core type.
+    for (id, title, owner) in [
+        ("milk", "Milk", "household"),
+        ("call", "Call the bank", "people/maya"),
     ] {
-        let r = hub
-            .call(
-                "POST",
-                &format!("/v1/tasks?id={id}"),
-                Some(who),
-                &[],
-                Some(json!({"title": title, "list": "Groceries", "done": false, "owner": owner})),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        hub.call(
+            "POST",
+            &format!("/v1/tasks?id={id}"),
+            Some(&admin),
+            &[],
+            Some(json!({"title": title, "list": "Groceries", "done": false, "owner": owner})),
+        )
+        .await;
     }
+    let maya = hub.person(&admin, "maya", "member").await;
 
     // `extend` lets an app add its own fields, nothing more.
     let app = hub
@@ -3746,184 +3742,4 @@ async fn agents_connect_by_signing_in_with_oauth() {
     let asm: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(asm["issuer"], ORIGIN);
-}
-
-#[tokio::test]
-async fn personal_records_stay_private_except_to_people_who_look_after_them() {
-    let (hub, admin) = TestHub::set_up().await;
-    let origin = Url::parse(ORIGIN).unwrap();
-    let sam = hub.person(&admin, "sam", "member").await;
-    let kid = hub.person(&admin, "kid", "member").await;
-    let r = hub
-        .call(
-            "PATCH",
-            "/v1/people/kid",
-            Some(&admin),
-            &[],
-            Some(json!({"guardians": ["people/alex", "people/sam"]})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let r = hub
-        .call(
-            "PATCH",
-            "/v1/people/kid",
-            Some(&sam),
-            &[],
-            Some(json!({"guardians": ["people/sam"]})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "only admins set guardians");
-
-    for (who, id, title, owner) in [
-        (&sam, "sams", "Sam's journal", "people/sam"),
-        (&kid, "kids", "Kid's homework", "people/kid"),
-    ] {
-        let r = hub
-            .call(
-                "POST",
-                &format!("/v1/tasks?id={id}"),
-                Some(who),
-                &[],
-                Some(json!({"title": title, "owner": owner})),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    }
-    // The admin sees the child's, not another adult's; Sam sees both.
-    let titles = |r: &Reply| {
-        let mut t: Vec<String> = r.body["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x["title"].as_str().unwrap().to_string())
-            .collect();
-        t.sort();
-        t
-    };
-    let r = hub.call("GET", "/v1/tasks", Some(&admin), &[], None).await;
-    assert_eq!(titles(&r), ["Kid's homework"]);
-    let r = hub
-        .call("GET", "/v1/tasks/sams", Some(&admin), &[], None)
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::NOT_FOUND,
-        "its existence doesn't leak"
-    );
-    let r = hub
-        .call(
-            "POST",
-            "/v1/tasks?id=forsam",
-            Some(&admin),
-            &[],
-            Some(json!({"title": "x", "owner": "people/sam"})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = hub.call("GET", "/v1/tasks", Some(&sam), &[], None).await;
-    assert_eq!(titles(&r), ["Kid's homework", "Sam's journal"]);
-    let r = hub.call("GET", "/v1/tasks", Some(&kid), &[], None).await;
-    assert_eq!(titles(&r), ["Kid's homework"]);
-    let r = hub
-        .call("GET", "/v1/changes", Some(&admin), &[], None)
-        .await;
-    assert!(
-        !r.body.to_string().contains("Sam's journal"),
-        "nor through the change feed"
-    );
-
-    // An admin can't let an app into another adult's records.
-    hub.call(
-        "POST",
-        "/v1/apps:install",
-        Some(&admin),
-        &[],
-        Some(example("grocery-list")),
-    )
-    .await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/sam/app-grants?id=grocery-list",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/kid/app-grants?id=grocery-list",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-
-    // Adding a passkey for an adult who has one is allowed, to help them
-    // back in, but they're told.
-    let add_passkey = |name: &'static str, as_who: String, person: &'static str| {
-        let hub = &hub;
-        let origin = origin.clone();
-        async move {
-            let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
-            let r = hub
-                .call(
-                    "POST",
-                    &format!("/v1/people/{person}:startPasskeyRegistration"),
-                    Some(&as_who),
-                    &[],
-                    Some(json!({"display_name": name})),
-                )
-                .await;
-            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-            let options: CreationChallengeResponse =
-                serde_json::from_value(r.body["options"].clone()).unwrap();
-            let credential = authenticator.do_registration(origin, options).unwrap();
-            let r = hub
-                .call(
-                    "POST",
-                    &format!("/v1/people/{person}:finishPasskeyRegistration"),
-                    Some(&as_who),
-                    &[],
-                    Some(json!({"ceremony_id": r.body["ceremony_id"], "credential": credential})),
-                )
-                .await;
-            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-        }
-    };
-    add_passkey("Sam's phone", sam.clone(), "sam").await;
-    add_passkey("Spare", admin.clone(), "sam").await;
-    add_passkey("Kid's tablet", admin.clone(), "kid").await;
-    let r = hub
-        .call(
-            "GET",
-            "/v1/notifications?person=people/sam",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    let text = r.body.to_string();
-    assert!(
-        text.contains("alex added a sign-in to your account (\\\"Spare\\\")"),
-        "{text}"
-    );
-    let r = hub
-        .call(
-            "GET",
-            "/v1/notifications?person=people/kid",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert!(
-        !r.body.to_string().contains("added a sign-in"),
-        "{}",
-        r.body
-    );
 }

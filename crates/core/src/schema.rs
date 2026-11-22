@@ -83,9 +83,6 @@ pub fn collections() -> Vec<Collection> {
                 ),
                 f("email", String, false),
                 f("phone", String, false),
-                // Who looks after this person (for children): they may see
-                // this person's personal records. Only admins set it.
-                f("guardians", reference_array("people"), false),
             ],
         },
         Collection {

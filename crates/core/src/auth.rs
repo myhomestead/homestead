@@ -131,9 +131,6 @@ pub enum Principal {
     Person {
         id: String,
         role: Role,
-        /// People this person looks after (children), whose personal
-        /// records they may also see. Set with the `guardians` field.
-        looks_after: Vec<String>,
     },
     App {
         id: String,
@@ -147,7 +144,10 @@ pub enum Principal {
         granted: Vec<String>,
     },
     /// A guest viewing one shared page. Can only use that share.
-    Share { share: String, person: String },
+    Share {
+        share: String,
+        person: String,
+    },
 }
 
 impl Principal {
@@ -197,19 +197,13 @@ impl Principal {
     /// Owners whose records this caller can see; `None` means all.
     pub fn visible_owners(&self) -> Option<Vec<String>> {
         match self {
-            // Admins run the Homestead, but other adults' personal records
-            // stay theirs: everyone sees the household's, their own, and
-            // those of the people they look after.
             Principal::Person {
-                role: Role::Admin | Role::Member,
+                role: Role::Admin, ..
+            } => None,
+            Principal::Person {
+                role: Role::Member,
                 id,
-                looks_after,
-            } => Some(
-                ["household".to_string(), format!("people/{id}")]
-                    .into_iter()
-                    .chain(looks_after.iter().map(|p| format!("people/{p}")))
-                    .collect(),
-            ),
+            } => Some(vec!["household".into(), format!("people/{id}")]),
             Principal::Person {
                 role: Role::Guest, ..
             } => Some(Vec::new()),
@@ -483,17 +477,6 @@ fn grants_for(conn: &Connection, app: &str) -> Result<Vec<String>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// IDs of the people whose `guardians` include `people/{id}`.
-pub(crate) fn looked_after_by(conn: &Connection, id: &str) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT r.id FROM records r, json_each(r.data, '$.guardians') g
-         WHERE r.collection = 'people' AND r.delete_time IS NULL AND g.value = ?1 AND r.id != ?2
-         ORDER BY r.id",
-    )?;
-    let rows = stmt.query_map(params![format!("people/{id}"), id], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 fn person_role(conn: &Connection, id: &str) -> Result<Option<Role>> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -593,7 +576,6 @@ impl Store {
             Principal::Person {
                 id: person.to_string(),
                 role,
-                looks_after: looked_after_by(&conn, person)?,
             }
         } else if let Some(app) = principal.strip_prefix("apps/") {
             let (app, person) = match app.split_once('@') {
@@ -1228,8 +1210,7 @@ mod tests {
             store.authenticate(&token.token).unwrap(),
             Principal::Person {
                 id: "alex".into(),
-                role: Role::Admin,
-                looks_after: vec![],
+                role: Role::Admin
             }
         );
         assert_eq!(
@@ -1312,7 +1293,6 @@ mod tests {
         let member = Principal::Person {
             id: "maya".into(),
             role: Role::Member,
-            looks_after: vec![],
         };
         assert!(member
             .check(Access::Write, "receipts", Some("household"))

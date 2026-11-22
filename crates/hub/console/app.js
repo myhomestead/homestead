@@ -759,20 +759,7 @@ async function personView(id) {
     parts.push(h("h2", {}, "Shared with them"), h("ul", {}, ...shares.results.map((s) => h("li", {}, `${s.display_name || s.surface} from ${s.app.replace("apps/", "")}`))));
   }
   if (p.role !== "guest") {
-    const everyone = (await api("GET", "people")).results.filter((q) => q.id !== id && q.role !== "guest");
-    const current = new Set(p.guardians || []);
-    const boxes = everyone.map((q) => {
-      const box = h("input", { type: "checkbox", checked: current.has(q.path) });
-      box.addEventListener("change", action(async () => {
-        const next = boxes.filter((b) => b.box.checked).map((b) => b.path);
-        await api("PATCH", `people/${id}`, { guardians: next });
-      }));
-      return { box, path: q.path, el: h("label", { class: "pick" }, box, q.display_name) };
-    });
     parts.push(
-      h("h2", {}, "Who looks after them"),
-      h("p", { class: "muted" }, `For children. People checked here can see ${p.display_name}'s own records. Otherwise, their own records are private, even from admins.`),
-      everyone.length ? h("div", { class: "picks" }, ...boxes.map((b) => b.el)) : h("p", { class: "muted" }, "No one else yet."),
       h("h2", {}, "Apps that can see their own records"),
       grants.results.length
         ? h("ul", {}, ...grants.results.map((g) => h("li", {}, g.app.replace("apps/", ""), " ", h("button", { class: "link", onclick: action(async () => { await api("DELETE", g.path); route(); }) }, "Stop"))))
