@@ -8,7 +8,7 @@ use serde_json::Value;
 const HELP: &str = "homestead: make, try and ship Homestead apps
 
   homestead login --hub <url> --token <token>
-  homestead new <id>
+  homestead new <id> [--from grocery-list | weekly-digest | receipt-tagger]
   homestead validate [dir]
   homestead dev [dir] [--once]
   homestead run <handler> [dir] [--input <json>]
@@ -42,7 +42,7 @@ fn main() {
                 skip = false;
                 continue;
             }
-            if matches!(a.as_str(), "--hub" | "--token" | "--input") {
+            if matches!(a.as_str(), "--hub" | "--token" | "--input" | "--from") {
                 skip = true;
                 continue;
             }
@@ -79,7 +79,11 @@ fn main() {
             let id = positional
                 .get(1)
                 .unwrap_or_else(|| fail("new needs an app id, like chores"));
-            let root = new_app(&PathBuf::from("."), id).unwrap_or_else(|e| fail(e));
+            let root = match flag("--from") {
+                Some(example) => new_from_example(&PathBuf::from("."), id, &example),
+                None => new_app(&PathBuf::from("."), id),
+            }
+            .unwrap_or_else(|e| fail(e));
             println!("Made {}. Next: cd {id} && homestead dev", root.display());
         }
         Some("validate") => {

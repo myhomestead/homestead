@@ -1,0 +1,16 @@
+{
+  "manifest_version": 1,
+  "id": "weekly-digest",
+  "display_name": "Weekly Digest",
+  "version": "1.0.0",
+  "description": "Every Sunday, shares what's coming up and what got done with family you choose.",
+  "permissions": ["events:read", "tasks:read", "people:read", "notifications:write"],
+  "extensions": [],
+  "pages": {"entry": "index.html"},
+  "handlers": [
+    {"id": "send", "file": "handlers/send.js", "schedule": "0 17 * * SUN", "from_pages": true}
+  ],
+  "surfaces": [
+    {"id": "week", "display_name": "This week at home", "page": "week.html"}
+  ]
+}

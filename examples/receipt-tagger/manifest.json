@@ -1,0 +1,13 @@
+{
+  "manifest_version": 1,
+  "id": "receipt-tagger",
+  "display_name": "Receipt Tagger",
+  "version": "1.0.0",
+  "description": "Sorts new receipts into categories and shows this month's spending by category.",
+  "permissions": ["receipts:extend"],
+  "pages": {"entry": "index.html"},
+  "handlers": [
+    {"id": "tag", "file": "handlers/tag.js", "triggers": [{"collection": "receipts", "on": ["create"]}]},
+    {"id": "retag", "file": "handlers/retag.js", "from_pages": true}
+  ]
+}

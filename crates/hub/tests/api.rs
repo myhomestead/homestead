@@ -1984,10 +1984,10 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
-    assert!(!err && docs.as_str().unwrap().contains("# Building Homestead apps"));
+    assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));
     let (err, shape) = tool(&hub, &agent, "describe_homestead", json!({})).await;
     assert!(!err, "{shape}");
     assert!(shape["core_types"]
@@ -3135,5 +3135,308 @@ async fn behind_cloudflare_apps_use_flat_names() {
     assert_eq!(
         r.body["preview_origin"],
         format!("https://<app>--{sid}--ellis.example.com")
+    );
+}
+
+/// A bundle from one of the example apps in `examples/`.
+fn example(name: &str) -> Value {
+    use base64::Engine;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .join(name);
+    let mut files = serde_json::Map::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.insert(
+                    rel,
+                    base64::engine::general_purpose::STANDARD
+                        .encode(std::fs::read(&p).unwrap())
+                        .into(),
+                );
+            }
+        }
+    }
+    json!({"files": files})
+}
+
+#[tokio::test]
+async fn the_example_apps_install_and_work_on_sample_data() {
+    let (hub, admin) = TestHub::set_up().await;
+    let r = hub
+        .call("POST", "/v1/sandboxes", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let sid = r.body["id"].as_str().unwrap().to_string();
+    let sb = r.body["token"].as_str().unwrap().to_string();
+    let base = format!("/sandboxes/{sid}/v1");
+
+    for name in ["grocery-list", "weekly-digest", "receipt-tagger"] {
+        let r = hub
+            .call(
+                "POST",
+                &format!("{base}/apps:previewInstall"),
+                Some(&sb),
+                &[],
+                Some(example(name)),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.body);
+        let warnings: Vec<&Value> = r.body["review"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["level"] == "warning")
+            .collect();
+        assert!(
+            warnings.is_empty(),
+            "{name} should pass the steward's review: {warnings:?}"
+        );
+        let r = hub
+            .call(
+                "POST",
+                &format!("{base}/apps:install"),
+                Some(&sb),
+                &[],
+                Some(example(name)),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.body);
+    }
+
+    // Receipt Tagger tags new receipts, and can tag them all again.
+    let r = hub
+        .call(
+            "POST",
+            &format!("{base}/receipts?id=rnew"),
+            Some(&sb),
+            &[],
+            Some(costco()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut category = Value::Null;
+    for _ in 0..60 {
+        let r = hub
+            .call(
+                "GET",
+                &format!("{base}/receipts/rnew"),
+                Some(&sb),
+                &[],
+                None,
+            )
+            .await;
+        category = r.body["ext"]["receipt_tagger"]["category"].clone();
+        if !category.is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(category, "groceries");
+    let r = hub
+        .call(
+            "POST",
+            &format!("{base}/apps/receipt-tagger:runHandler"),
+            Some(&sb),
+            &[],
+            Some(json!({"handler": "retag"})),
+        )
+        .await;
+    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
+    assert!(r.body["result"]["changed"].as_u64().unwrap() > 0);
+
+    // Weekly Digest shares the week with the people chosen on its page.
+    let r = hub
+        .call(
+            "POST",
+            &format!("{base}/apps/weekly-digest:runHandler"),
+            Some(&sb),
+            &[],
+            Some(json!({"handler": "send"})),
+        )
+        .await;
+    assert_eq!(
+        r.body["result"]["sent"], false,
+        "no one chosen yet: {}",
+        r.body
+    );
+    hub.call(
+        "PATCH",
+        &format!("{base}/apps/weekly-digest/state"),
+        Some(&sb),
+        &[],
+        Some(json!({"values": {"recipients": ["people/june"]}})),
+    )
+    .await;
+    let r = hub
+        .call(
+            "POST",
+            &format!("{base}/apps/weekly-digest:runHandler"),
+            Some(&sb),
+            &[],
+            Some(json!({"handler": "send"})),
+        )
+        .await;
+    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
+    assert_eq!(r.body["result"]["sent"], true, "{}", r.body);
+    let r = hub
+        .call(
+            "GET",
+            &format!("{base}/notifications?state=pending"),
+            Some(&sb),
+            &[],
+            None,
+        )
+        .await;
+    assert!(
+        r.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["person"] == "people/june"),
+        "{}",
+        r.body
+    );
+
+    // Grocery List's page is served.
+    let req = Request::builder()
+        .uri("/index.html")
+        .header("host", format!("grocery-list--{sid}.apps.localhost:8787"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn agents_get_the_guide_examples_resources_and_prompts() {
+    let (hub, admin) = TestHub::set_up().await;
+    let agent = hub
+        .app(
+            &admin,
+            "claude",
+            &["schema:read", "sandboxes:write", "proposals:write"],
+        )
+        .await;
+
+    let init = mcp(
+        &hub,
+        &agent,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    )
+    .await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("read_docs") && instructions.contains("get_example"),
+        "{instructions}"
+    );
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
+
+    let (err, guide) = tool(&hub, &agent, "read_docs", json!({})).await;
+    assert!(!err);
+    assert!(guide.as_str().unwrap().contains("Before you propose"));
+    let (_, reference) = tool(&hub, &agent, "read_docs", json!({"topic": "reference"})).await;
+    assert!(reference.as_str().unwrap().contains("## Manifest"));
+
+    let (_, list) = tool(&hub, &agent, "get_example", json!({})).await;
+    assert_eq!(
+        list["examples"],
+        json!(["grocery-list", "receipt-tagger", "weekly-digest"])
+    );
+    let (_, ex) = tool(
+        &hub,
+        &agent,
+        "get_example",
+        json!({"name": "weekly-digest"}),
+    )
+    .await;
+    assert!(ex["files"]["manifest.json"]
+        .as_str()
+        .unwrap()
+        .contains("\"weekly-digest\""));
+    assert!(ex["files"]["handlers/send.js"].is_string());
+
+    let res = mcp(&hub, &agent, "resources/list", json!({})).await;
+    let uris: Vec<&str> = res["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert!(uris.contains(&"homestead://docs/guide"));
+    assert!(uris.contains(&"homestead://examples/receipt-tagger/handlers/tag.js"));
+    let read = mcp(
+        &hub,
+        &agent,
+        "resources/read",
+        json!({"uri": "homestead://examples/receipt-tagger/handlers/tag.js"}),
+    )
+    .await;
+    assert!(read["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("receipt_tagger"));
+    let missing = mcp(
+        &hub,
+        &agent,
+        "resources/read",
+        json!({"uri": "homestead://examples/../../etc/passwd"}),
+    )
+    .await;
+    assert!(missing["error"].is_object());
+
+    let prompts = mcp(&hub, &agent, "prompts/list", json!({})).await;
+    assert_eq!(prompts["result"]["prompts"][0]["name"], "build_app");
+    let p = mcp(
+        &hub,
+        &agent,
+        "prompts/get",
+        json!({"name": "build_app", "arguments": {"idea": "a chore chart"}}),
+    )
+    .await;
+    assert!(p["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("a chore chart"));
+}
+
+#[test]
+fn the_built_in_examples_match_the_examples_folder() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let mut on_disk = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                on_disk.push(
+                    p.strip_prefix(&root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    on_disk.sort();
+    let mut built_in: Vec<String> = homestead_hub::examples::EXAMPLES
+        .iter()
+        .map(|(a, p, _)| format!("{a}/{p}"))
+        .collect();
+    built_in.sort();
+    assert_eq!(
+        built_in, on_disk,
+        "regenerate crates/hub/src/examples.rs after changing examples/"
     );
 }

@@ -21,6 +21,7 @@ pub mod blobs;
 pub mod cloudflare;
 pub mod digitalocean;
 pub mod frontdoor;
+pub use homestead_core::examples;
 pub mod frontdoor_api;
 pub mod hosts;
 pub mod mcp;
