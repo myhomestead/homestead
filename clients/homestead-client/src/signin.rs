@@ -1,0 +1,241 @@
+//! Connecting: OAuth with PKCE through the system browser.
+
+use base64::Engine;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::Digest;
+
+use crate::http::{encode, Session};
+use crate::{homestead_address, invalid, Homestead, HomesteadError, Result, Status};
+
+const PENDING_KEY: &str = "homestead.pending";
+
+/// A sign-in in progress. Kept in secure storage: the app may be stopped
+/// while the person is in the browser.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    hub: String,
+    client_id: String,
+    verifier: String,
+    state: String,
+}
+
+fn random() -> String {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn query_params(url: &str) -> Vec<(String, String)> {
+    let query = url.split('#').next().unwrap_or("");
+    let Some((_, query)) = query.split_once('?') else {
+        return vec![];
+    };
+    query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (decode(k), decode(v)))
+        .collect()
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 2;
+                }
+                Err(_) => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn start(h: &Homestead, address: &str) -> Result<String> {
+    let hub = homestead_address(address.to_string())?;
+    let meta = h
+        .http
+        .get_public(&format!("{hub}/.well-known/oauth-authorization-server"))
+        .map_err(|e| match e {
+            HomesteadError::Refused { .. } => invalid(format!("{hub} isn't a Homestead")),
+            other => other,
+        })?;
+    if meta["issuer"].as_str() != Some(hub.as_str()) {
+        return Err(invalid(format!("{hub} isn't a Homestead")));
+    }
+    let authorize = meta["authorization_endpoint"]
+        .as_str()
+        .ok_or_else(|| invalid(format!("{hub} isn't a Homestead")))?;
+    let client_id = if h.config.client_id.is_empty() {
+        register(h, &hub, meta["registration_endpoint"].as_str())?
+    } else {
+        h.config.client_id.clone()
+    };
+    let verifier = random();
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let state = random();
+    let url = format!(
+        "{authorize}?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+        encode(&client_id),
+        encode(&h.config.redirect_uri),
+        encode(&h.config.scopes.join(" ")),
+    );
+    let pending = Pending {
+        hub,
+        client_id,
+        verifier,
+        state,
+    };
+    h.http.secrets().set(
+        PENDING_KEY.into(),
+        serde_json::to_string(&pending).expect("json"),
+    );
+    Ok(url)
+}
+
+/// Apps in development register themselves, once per Homestead.
+fn register(h: &Homestead, hub: &str, endpoint: Option<&str>) -> Result<String> {
+    let key = format!("homestead.client.{hub}");
+    if let Some(id) = h.http.secrets().get(key.clone()) {
+        return Ok(id);
+    }
+    let endpoint = endpoint.ok_or_else(|| invalid("this Homestead doesn't let apps register"))?;
+    let v = h.http.post_public(
+        endpoint,
+        &json!({
+            "client_name": h.config.client_name,
+            "redirect_uris": [h.config.redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "none",
+        }),
+    )?;
+    let id = v["client_id"]
+        .as_str()
+        .ok_or_else(|| invalid("registering came back without a client id"))?
+        .to_string();
+    h.http.secrets().set(key, id.clone());
+    Ok(id)
+}
+
+pub(crate) fn finish(h: &Homestead, callback: &str) -> Result<()> {
+    if !callback.starts_with(&h.config.redirect_uri) {
+        return Err(invalid("that isn't this app's sign-in address"));
+    }
+    let pending: Pending = h
+        .http
+        .secrets()
+        .get(PENDING_KEY.into())
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .ok_or_else(|| invalid("no sign-in was started; start again"))?;
+    let params = query_params(callback);
+    let get = |k: &str| {
+        params
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.as_str())
+    };
+    if get("state") != Some(pending.state.as_str()) {
+        return Err(invalid(
+            "that sign-in was for a different request; start again",
+        ));
+    }
+    h.http.secrets().remove(PENDING_KEY.into());
+    if let Some(err) = get("error") {
+        return Err(HomesteadError::Refused {
+            status: 403,
+            detail: match err {
+                "access_denied" => "you chose not to connect".into(),
+                other => format!(
+                    "sign-in failed: {}",
+                    get("error_description").unwrap_or(other)
+                ),
+            },
+        });
+    }
+    if get("iss").is_some_and(|iss| iss != pending.hub) {
+        return Err(invalid("sign-in came back from a different Homestead"));
+    }
+    let code = get("code").ok_or_else(|| invalid("sign-in came back without a code"))?;
+    let v = h.http.post_form(
+        &format!("{}/oauth/token", pending.hub),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", &pending.client_id),
+            ("redirect_uri", &h.config.redirect_uri),
+            ("code_verifier", &pending.verifier),
+        ],
+    )?;
+    let session = Session {
+        hub: pending.hub.clone(),
+        client_id: pending.client_id,
+        access: v["access_token"].as_str().unwrap_or_default().to_string(),
+        refresh: v["refresh_token"].as_str().unwrap_or_default().to_string(),
+    };
+    if session.access.is_empty() || session.refresh.is_empty() {
+        return Err(invalid("sign-in came back without tokens"));
+    }
+    // A different Homestead's copy doesn't belong here.
+    h.cache.reset_for(&pending.hub)?;
+    h.http.save(&session);
+    Ok(())
+}
+
+pub(crate) fn status(h: &Homestead) -> Status {
+    let Some(s) = h.http.session() else {
+        return Status::SignedOut;
+    };
+    let v = match h.http.call("GET", "v1/sessions/current", None, &[]) {
+        Ok(v) => v,
+        Err(HomesteadError::SignedOut { .. }) => return Status::SignedOut,
+        Err(_) => return Status::Unreachable { homestead: s.hub },
+    };
+    let person = v["acting_for"].as_str().unwrap_or_default().to_string();
+    let scopes: Vec<String> = v["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    let has_all = h.config.scopes.iter().all(|w| scopes.contains(w));
+    if has_all {
+        return Status::Connected {
+            homestead: s.hub,
+            person,
+            scopes,
+        };
+    }
+    if v["household_approval"]["state"] == "declined" {
+        Status::Declined {
+            homestead: s.hub,
+            person,
+        }
+    } else {
+        Status::WaitingForAdmin {
+            homestead: s.hub,
+            person,
+        }
+    }
+}
+
+pub(crate) fn sign_out(h: &Homestead) {
+    if let Some(s) = h.http.session() {
+        let _ = h.http.post_form(
+            &format!("{}/oauth/revoke", s.hub),
+            &[("token", &s.refresh), ("client_id", &s.client_id)],
+        );
+    }
+    h.http.clear();
+    h.http.secrets().remove(PENDING_KEY.into());
+    let _ = h.cache.reset_for("");
+}

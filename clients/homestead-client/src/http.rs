@@ -1,0 +1,248 @@
+//! Calls to the Homestead, with the sign-in kept fresh.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{HomesteadError, Result, SecureStore};
+
+const SESSION_KEY: &str = "homestead.session";
+
+/// What's kept in secure storage while signed in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Session {
+    pub hub: String,
+    pub client_id: String,
+    pub access: String,
+    pub refresh: String,
+}
+
+pub(crate) struct Http {
+    agent: ureq::Agent,
+    long: ureq::Agent,
+    secrets: Arc<dyn SecureStore>,
+    /// Held while refreshing: two refreshes at once would look like a
+    /// stolen token, and end the connection.
+    refreshing: Mutex<()>,
+}
+
+pub(crate) fn unreachable(hub: &str, e: impl std::fmt::Display) -> HomesteadError {
+    HomesteadError::Unreachable {
+        detail: format!("can't reach {hub}: {e}"),
+    }
+}
+
+pub(crate) fn signed_out(detail: impl Into<String>) -> HomesteadError {
+    HomesteadError::SignedOut {
+        detail: detail.into(),
+    }
+}
+
+/// The problem details' text, or the OAuth error's.
+fn detail_of(v: &Value) -> String {
+    v["detail"]
+        .as_str()
+        .or(v["error_description"].as_str())
+        .or(v["title"].as_str())
+        .or(v["error"].as_str())
+        .unwrap_or("the Homestead said no")
+        .to_string()
+}
+
+pub(crate) fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+pub(crate) fn form(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={}", encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+impl Http {
+    pub fn new(secrets: Arc<dyn SecureStore>) -> Http {
+        Http {
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(30))
+                .redirects(0)
+                .build(),
+            long: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(70))
+                .redirects(0)
+                .build(),
+            secrets,
+            refreshing: Mutex::new(()),
+        }
+    }
+
+    pub fn session(&self) -> Option<Session> {
+        self.secrets
+            .get(SESSION_KEY.into())
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save(&self, s: &Session) {
+        self.secrets
+            .set(SESSION_KEY.into(), serde_json::to_string(s).expect("json"));
+    }
+
+    pub fn clear(&self) {
+        self.secrets.remove(SESSION_KEY.into());
+    }
+
+    pub fn secrets(&self) -> &Arc<dyn SecureStore> {
+        &self.secrets
+    }
+
+    /// An unauthenticated GET, for discovery.
+    pub fn get_public(&self, url: &str) -> Result<Value> {
+        match self.agent.get(url).call() {
+            Ok(r) => r.into_json().map_err(|e| unreachable(url, e)),
+            Err(ureq::Error::Status(code, r)) => {
+                let v: Value = r.into_json().unwrap_or(Value::Null);
+                Err(HomesteadError::Refused {
+                    status: code,
+                    detail: detail_of(&v),
+                })
+            }
+            Err(e) => Err(unreachable(url, e)),
+        }
+    }
+
+    /// An unauthenticated JSON POST (client registration).
+    pub fn post_public(&self, url: &str, body: &Value) -> Result<Value> {
+        match self.agent.post(url).send_json(body.clone()) {
+            Ok(r) => r.into_json().map_err(|e| unreachable(url, e)),
+            Err(ureq::Error::Status(code, r)) => {
+                let v: Value = r.into_json().unwrap_or(Value::Null);
+                Err(HomesteadError::Refused {
+                    status: code,
+                    detail: detail_of(&v),
+                })
+            }
+            Err(e) => Err(unreachable(url, e)),
+        }
+    }
+
+    /// A form POST to the token or revocation endpoint.
+    pub fn post_form(&self, url: &str, pairs: &[(&str, &str)]) -> Result<Value> {
+        match self
+            .agent
+            .post(url)
+            .set("content-type", "application/x-www-form-urlencoded")
+            .send_string(&form(pairs))
+        {
+            Ok(r) => Ok(r.into_json().unwrap_or(Value::Null)),
+            Err(ureq::Error::Status(code, r)) => {
+                let v: Value = r.into_json().unwrap_or(Value::Null);
+                Err(HomesteadError::Refused {
+                    status: code,
+                    detail: detail_of(&v),
+                })
+            }
+            Err(e) => Err(unreachable(url, e)),
+        }
+    }
+
+    /// Trades the refresh token for new tokens. If it's gone, signs out.
+    fn refresh(&self, stale_access: &str) -> Result<Session> {
+        let _g = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.session().ok_or_else(|| signed_out("not signed in"))?;
+        if s.access != stale_access {
+            return Ok(s); // another call already refreshed
+        }
+        match self.post_form(
+            &format!("{}/oauth/token", s.hub),
+            &[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &s.refresh),
+                ("client_id", &s.client_id),
+            ],
+        ) {
+            Ok(v) => {
+                let next = Session {
+                    access: v["access_token"].as_str().unwrap_or_default().to_string(),
+                    refresh: v["refresh_token"].as_str().unwrap_or_default().to_string(),
+                    ..s
+                };
+                if next.access.is_empty() || next.refresh.is_empty() {
+                    return Err(unreachable(&next.hub, "the sign-in came back empty"));
+                }
+                self.save(&next);
+                Ok(next)
+            }
+            Err(HomesteadError::Refused { detail, .. }) => {
+                self.clear();
+                Err(signed_out(format!("signed out: {detail}")))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Calls `{hub}/{path}` and returns the JSON body. Renews the access
+    /// token once on a 401. `long` allows a held (`wait=`) request.
+    pub fn call_with(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+        long: bool,
+    ) -> Result<Value> {
+        let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
+        for attempt in 0..2 {
+            let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
+            let agent = if long { &self.long } else { &self.agent };
+            let mut req = agent
+                .request(method, &url)
+                .set("authorization", &format!("Bearer {}", s.access));
+            for (k, v) in headers {
+                req = req.set(k, v);
+            }
+            let res = match body {
+                Some(b) => req.send_json(b.clone()),
+                None => req.call(),
+            };
+            match res {
+                Ok(r) => return Ok(r.into_json().unwrap_or(Value::Null)),
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    s = self.refresh(&s.access)?;
+                }
+                Err(ureq::Error::Status(401, _)) => {
+                    self.clear();
+                    return Err(signed_out("signed out: the Homestead ended this sign-in"));
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let v: Value = r.into_json().unwrap_or(Value::Null);
+                    return Err(HomesteadError::Refused {
+                        status: code,
+                        detail: detail_of(&v),
+                    });
+                }
+                Err(e) => return Err(unreachable(&s.hub, e)),
+            }
+        }
+        unreachable!("returns within two attempts")
+    }
+
+    pub fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        self.call_with(method, path, body, headers, false)
+    }
+}
