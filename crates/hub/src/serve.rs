@@ -70,13 +70,12 @@ pub async fn start(
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let hub = std::sync::Arc::new(hub);
     let router = crate::router_shared(hub.clone());
-    if let Some(settings) = front_door {
-        crate::frontdoor::start(
-            hub.clone(),
-            router.clone(),
-            settings,
-            format!("{db}.certs").into(),
-        );
+    match front_door {
+        Some(s) if s.kind == "cloudflare" => crate::cloudflare::start(hub.clone(), router.clone()),
+        Some(s) => {
+            crate::frontdoor::start(hub.clone(), router.clone(), s, format!("{db}.certs").into())
+        }
+        None => {}
     }
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {

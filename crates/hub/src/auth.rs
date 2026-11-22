@@ -871,6 +871,7 @@ pub async fn install(
     who.require_admin()?;
     let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
     let app = hub.store.install_app(&files, &who.path())?;
+    hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
         "app.install",
@@ -946,6 +947,7 @@ pub async fn app_method(
                 }
             };
             let stripped = hub.store.uninstall_app(id, delete_data, &who.path())?;
+            hub.front_door.names_changed.notify_one();
             hub.store
                 .log_auth(&who.path(), "app.uninstall", &format!("apps/{id}"))?;
             ok_json(json!({"records_cleaned": stripped}))

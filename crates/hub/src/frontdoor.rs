@@ -34,7 +34,11 @@ const RENEW_AFTER: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
-    /// The relay's hub port, such as `front.example:7835`.
+    /// `relay` (ours) or `cloudflare` (Cloudflare Tunnel).
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// The relay's hub port, such as `front.example:7835`. Empty for Cloudflare.
+    #[serde(default)]
     pub relay: String,
     /// This Homestead's name there: `ellis` → `ellis.front.example`.
     pub name: String,
@@ -50,11 +54,26 @@ fn default_certificates() -> String {
     "acme".into()
 }
 
+fn default_kind() -> String {
+    "relay".into()
+}
+
 impl Settings {
     pub fn validate(mut self) -> Result<Settings> {
         if !valid_name(&self.name) {
             return Err(Error::invalid(
                 "the front door name must be 3-30 lowercase letters, digits and single hyphens",
+            ));
+        }
+        if self.kind == "cloudflare" {
+            if self.domain.is_empty() {
+                return Err(Error::invalid("the front door needs a domain"));
+            }
+            return Ok(self);
+        }
+        if self.kind != "relay" {
+            return Err(Error::invalid(
+                "the front door's kind is relay or cloudflare",
             ));
         }
         let host = self
@@ -102,6 +121,12 @@ pub struct FrontDoor {
     certs: Mutex<Option<Arc<Certs>>>,
     /// ACME HTTP-01 answers, by token.
     challenges: Mutex<HashMap<String, String>>,
+    /// A setup or removal running in the background, with its steps.
+    pub(crate) job: Mutex<Value>,
+    /// Poked when apps are installed or removed, so their names follow.
+    pub names_changed: tokio::sync::Notify,
+    stop: Arc<tokio::sync::Notify>,
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 impl FrontDoor {
@@ -110,8 +135,32 @@ impl FrontDoor {
         self.status.lock().expect("front door lock").clone()
     }
 
-    fn set(&self, v: Value) {
+    pub(crate) fn set(&self, v: Value) {
         *self.status.lock().expect("front door lock") = v;
+    }
+
+    /// Adds one field to the status.
+    pub(crate) fn note(&self, key: &str, value: &str) {
+        let mut s = self.status.lock().expect("front door lock");
+        if !s.is_object() {
+            *s = json!({});
+        }
+        s[key] = value.into();
+    }
+
+    /// Stops what's running for the front door, before it's removed.
+    pub(crate) fn stop(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop.notify_waiters();
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn stop_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.stop.clone()
     }
 }
 

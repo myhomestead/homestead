@@ -281,6 +281,7 @@ fn apply_install(hub: &Hub, who: &Principal, payload: &Value) -> Result<Value> {
     let files = decode_files(payload)?;
     let preview = hub.store.preview_install(&files)?;
     let app = hub.store.install_app(&files, &who.path())?;
+    hub.front_door.names_changed.notify_one();
     Ok(
         json!({"app": app.path, "version": app.version, "previous_version": preview.current_version}),
     )
