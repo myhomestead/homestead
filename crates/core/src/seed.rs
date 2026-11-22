@@ -22,6 +22,7 @@ pub struct SeedSummary {
     pub transactions: usize,
     pub photos: usize,
     pub documents: usize,
+    pub tasks: usize,
 }
 
 fn days(n: i64) -> String {
@@ -171,6 +172,40 @@ pub fn seed_sample_data(store: &Store, actor: &str) -> Result<SeedSummary> {
             json!({"title": title, "kind": kind, "blob": pixel.path}),
         )?;
         s.documents += 1;
+    }
+
+    for (id, title, list, done, assignee) in [
+        ("milk", "Milk", "Groceries", false, None),
+        ("eggs", "Eggs", "Groceries", true, None),
+        ("apples", "Apples", "Groceries", false, None),
+        (
+            "trash",
+            "Take out the trash",
+            "Chores",
+            false,
+            Some("people/maya"),
+        ),
+        (
+            "dishes",
+            "Unload the dishwasher",
+            "Chores",
+            true,
+            Some("people/maya"),
+        ),
+        (
+            "gutters",
+            "Clean the gutters",
+            "Chores",
+            false,
+            Some("people/sam"),
+        ),
+    ] {
+        let mut t = json!({"title": title, "list": list, "done": done});
+        if let Some(a) = assignee {
+            t["assignees"] = json!([a]);
+        }
+        add("tasks", id, t)?;
+        s.tasks += 1;
     }
     Ok(s)
 }

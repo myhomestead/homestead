@@ -169,6 +169,21 @@ pub fn collections() -> Vec<Collection> {
             ],
         },
         Collection {
+            name: "tasks",
+            type_name: "task",
+            id_prefix: "tk",
+            fields: vec![
+                f("title", String, true),
+                // Which list it's on, such as "Groceries" or "Chores".
+                f("list", String, false),
+                f("done", Bool, false),
+                f("due_time", Timestamp, false),
+                f("complete_time", Timestamp, false),
+                f("assignees", reference_array("people"), false),
+                f("notes", String, false),
+            ],
+        },
+        Collection {
             name: "documents",
             type_name: "document",
             id_prefix: "dc",

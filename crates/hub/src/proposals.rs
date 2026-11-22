@@ -129,7 +129,7 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
 }
 
 /// Puts a note in each admin's feed. Best effort.
-fn tell_admins(hub: &Hub, message: &str) {
+pub(crate) fn tell_admins(hub: &Hub, message: &str) {
     let Ok(page) = hub.store.list(
         "people",
         &homestead_core::ListParams {

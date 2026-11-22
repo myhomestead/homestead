@@ -68,6 +68,10 @@ const PRELUDE: &str = r#"
       get: (share) => call("surfaces.get", share),
     }),
     notify: (people, message, options = {}) => call("notify", people, message, options),
+    state: Object.freeze({
+      get: () => call("state.get").values,
+      update: (patch) => call("state.update", patch).values,
+    }),
     log,
   };
   globalThis.homestead = Object.freeze(homestead);
@@ -104,7 +108,13 @@ struct Job {
 #[derive(Default)]
 pub struct Runtime {
     tx: Mutex<Option<UnboundedSender<Job>>>,
+    /// When admins were last told a handler keeps failing, so a broken
+    /// trigger doesn't flood their feed.
+    told: Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
+
+/// How often admins hear about the same failing handler.
+const TELL_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl Runtime {
     fn enqueue(&self, job: Job) {
@@ -129,7 +139,7 @@ impl Runtime {
             let Ok(app) = hub.store.app(&m.id) else {
                 continue;
             };
-            let who = app_principal(&app);
+            let who = app_principal(hub, &app);
             if !who.can(Access::Read, &res.collection) || !who.can_see_owner(&res.owner) {
                 continue;
             }
@@ -154,12 +164,13 @@ impl Runtime {
     }
 }
 
-pub fn app_principal(app: &homestead_core::App) -> Principal {
+pub fn app_principal(hub: &Hub, app: &homestead_core::App) -> Principal {
     Principal::App {
         id: app.id.clone(),
         scopes: app.scopes.clone(),
         extensions: app.extensions.clone(),
         person: None,
+        granted: hub.store.app_grants(&app.id).unwrap_or_default(),
     }
 }
 
@@ -172,12 +183,7 @@ pub fn start(hub: Arc<Hub>) {
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
             let h = worker_hub.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = run_handler(&h, &job.app_id, &job.handler, job.event) {
-                    eprintln!("apps/{} {}: {e}", job.app_id, job.handler);
-                }
-            })
-            .await;
+            let _ = tokio::task::spawn_blocking(move || run_job(&h, job)).await;
         }
     });
 
@@ -192,6 +198,54 @@ pub fn start(hub: Arc<Hub>) {
             }
         }
     });
+}
+
+/// Runs a queued trigger or schedule. A failed run is tried once more, then
+/// admins get a note.
+fn run_job(hub: &Arc<Hub>, job: Job) {
+    let mut last_error = String::new();
+    for attempt in 1..=2 {
+        let mut event = job.event.clone();
+        if attempt > 1 {
+            event["attempt"] = attempt.into();
+        }
+        match run_handler(hub, &job.app_id, &job.handler, event) {
+            Ok(run) if run.status == "succeeded" => return,
+            Ok(run) => last_error = run.error.unwrap_or_default(),
+            Err(e) => {
+                // The app or handler is gone; nothing to retry.
+                eprintln!("apps/{} {}: {e}", job.app_id, job.handler);
+                return;
+            }
+        }
+    }
+    let key = format!("{}/{}", job.app_id, job.handler);
+    {
+        let mut told = hub.runtime.told.lock().expect("runtime lock");
+        if told.get(&key).is_some_and(|t| t.elapsed() < TELL_EVERY) {
+            return;
+        }
+        told.insert(key, std::time::Instant::now());
+    }
+    let first_line: String = last_error
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+    let name = hub
+        .store
+        .app(&job.app_id)
+        .map(|a| a.display_name)
+        .unwrap_or_else(|_| job.app_id.clone());
+    crate::proposals::tell_admins(
+        hub,
+        &format!(
+            "{name} failed twice running \"{}\": {first_line}",
+            job.handler
+        ),
+    );
 }
 
 /// Queues every scheduled handler whose time has come since it was last
@@ -228,6 +282,18 @@ pub fn check_schedules(hub: &Hub) -> Result<usize> {
 
 /// Runs one handler now and records the run.
 pub fn run_handler(hub: &Arc<Hub>, app_id: &str, handler: &str, event: Value) -> Result<Run> {
+    run_handler_as(hub, app_id, handler, event, None)
+}
+
+/// Runs a handler, acting for a person when one of the app's pages asked:
+/// then it sees what both the app and that person may, and no more.
+pub fn run_handler_as(
+    hub: &Arc<Hub>,
+    app_id: &str,
+    handler: &str,
+    event: Value,
+    person: Option<(String, homestead_core::Role)>,
+) -> Result<Run> {
     let app = hub.store.app(app_id)?;
     let manifest = hub.store.manifest(app_id)?.ok_or_else(|| {
         Error::FailedPrecondition(format!("apps/{app_id} isn't an installed app"))
@@ -245,13 +311,16 @@ pub fn run_handler(hub: &Arc<Hub>, app_id: &str, handler: &str, event: Value) ->
         .unwrap_or("call")
         .to_string();
     let start = timefmt::now();
-    let (logs, outcome) = execute(
-        hub.clone(),
-        app_principal(&app),
-        &source,
-        &event,
-        TIME_LIMIT,
-    );
+    if person.is_some() && !def.from_pages {
+        return Err(Error::PermissionDenied(format!(
+            "\"{handler}\" can't be run from pages; its manifest needs \"from_pages\": true"
+        )));
+    }
+    let mut principal = app_principal(hub, &app);
+    if let Principal::App { person: p, .. } = &mut principal {
+        *p = person;
+    }
+    let (logs, outcome) = execute(hub.clone(), principal, &source, &event, TIME_LIMIT);
     hub.store
         .record_run(app_id, handler, &event_type, &start, &logs, outcome)
 }
@@ -506,6 +575,16 @@ pub fn host_call(hub: &Hub, who: &Principal, method: &str, args: &str) -> Result
         "notify" => {
             crate::notify::send_from_app(hub, who, &arg(0), &text(1, "a message")?, &arg(2))
         }
+        "state.get" | "state.update" => {
+            let Principal::App { id, .. } = who else {
+                return Err(Error::PermissionDenied("only apps have state".into()));
+            };
+            if method == "state.get" {
+                hub.store.app_state(id)
+            } else {
+                hub.store.patch_app_state(id, &arg(0))
+            }
+        }
         other => Err(Error::NotFound(format!(
             "homestead has no method \"{other}\""
         ))),
@@ -539,6 +618,7 @@ mod tests {
             scopes: vec!["events:write".into()],
             extensions: vec!["t".into()],
             person: None,
+            granted: vec![],
         }
     }
 

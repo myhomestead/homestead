@@ -1502,7 +1502,7 @@ async fn apps_notify_people_through_the_outbox() {
         bundle(
             "digest",
             "1.0.0",
-            json!({"handlers": [{"id": "send", "file": "send.js"}], "surfaces": [{"id": "weekly", "display_name": "Weekly", "page": "w.html"}]}),
+            json!({"permissions": ["notifications:write"], "handlers": [{"id": "send", "file": "send.js"}], "surfaces": [{"id": "weekly", "display_name": "Weekly", "page": "w.html"}]}),
             &[("send.js", handler), ("w.html", "<p>hi</p>")],
         ),
     )
@@ -1543,7 +1543,13 @@ async fn apps_notify_people_through_the_outbox() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["channel"], "link");
     assert_eq!(pending[0]["person"], "people/june");
-    assert!(pending[0]["link"].as_str().unwrap().ends_with(":open"));
+    // June has never signed in, so she gets an invite that leads to the share.
+    let link = pending[0]["link"].as_str().unwrap();
+    assert!(link.contains("/i/") && link.contains('#'), "{link}");
+    let r = hub
+        .call("GET", "/v1/invites", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"][0]["person"], "people/june", "{}", r.body);
     let id = pending[0]["id"].as_str().unwrap().to_string();
 
     let r = hub
@@ -2256,4 +2262,283 @@ async fn the_desktop_app_signs_in_locally_and_manages_the_homestead() {
         )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+async fn page_token(hub: &TestHub, app: &str, session: &str) -> String {
+    let req = Request::builder()
+        .uri(format!(
+            "/v1/apps/{app}:authorizePage?return_to=/index.html"
+        ))
+        .header("cookie", format!("hs_session={session}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(hub, req).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    fragment_token(res.headers()["location"].to_str().unwrap())
+}
+
+#[tokio::test]
+async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
+    let (hub, admin) = TestHub::set_up().await;
+    let handler = r#"
+        function run(event) {
+          const n = (homestead.state.get().runs || 0) + 1;
+          homestead.state.update({ runs: n });
+          const { results } = homestead.records.list("tasks", { filter: 'done == false', order_by: "title" });
+          return { runs: n, open: results.map((t) => t.title), person: event.person || null };
+        }
+    "#;
+    let preview = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(bundle(
+                "chores",
+                "1.0.0",
+                json!({"permissions": ["tasks:extend", "notifications:write", "blobs:read"], "pages": {"entry": "index.html"},
+                       "handlers": [{"id": "open", "file": "open.js", "from_pages": true}]}),
+                &[("open.js", handler), ("index.html", "<h1>Chores</h1>")],
+            )),
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    let summary: Vec<&str> = preview.body["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            "Read tasks and add notes of its own to them",
+            "Send messages to people in your Homestead",
+            "Read files",
+            "Keep its own fields on records (chores)",
+            "Let people run \"open\" from its pages",
+        ]
+    );
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({"permissions": ["tasks:extend", "notifications:write", "blobs:read"], "pages": {"entry": "index.html"},
+                   "handlers": [{"id": "open", "file": "open.js", "from_pages": true}]}),
+            &[("open.js", handler), ("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+
+    // Tasks are a core type.
+    for (id, title, owner) in [
+        ("milk", "Milk", "household"),
+        ("call", "Call the bank", "people/maya"),
+    ] {
+        hub.call(
+            "POST",
+            &format!("/v1/tasks?id={id}"),
+            Some(&admin),
+            &[],
+            Some(json!({"title": title, "list": "Groceries", "done": false, "owner": owner})),
+        )
+        .await;
+    }
+    let maya = hub.person(&admin, "maya", "member").await;
+
+    // `extend` lets an app add its own fields, nothing more.
+    let app = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:issueToken",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    let app = app.body["token"].as_str().unwrap().to_string();
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/tasks/milk",
+            Some(&app),
+            &[],
+            Some(json!({"ext": {"chores": {"points": 2}}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/tasks/milk",
+            Some(&app),
+            &[],
+            Some(json!({"done": true})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(&app),
+            &[],
+            Some(json!({"title": "x"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // A page runs a from_pages handler for the person signed in.
+    let page = page_token(&hub, "chores", &maya).await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:runHandler",
+            Some(&page),
+            &[],
+            Some(json!({"handler": "open"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["result"],
+        json!({"runs": 1, "open": ["Call the bank", "Milk"], "person": "people/maya"})
+    );
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:runHandler",
+            Some(&maya),
+            &[],
+            Some(json!({"handler": "open"})),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "members can't call it directly"
+    );
+
+    // State is shared between pages and handlers.
+    let r = hub
+        .call("GET", "/v1/apps/chores/state", Some(&page), &[], None)
+        .await;
+    assert_eq!(r.body["values"], json!({"runs": 1}));
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/apps/chores/state",
+            Some(&page),
+            &[],
+            Some(json!({"values": {"theme": "green"}})),
+        )
+        .await;
+    assert_eq!(r.body["values"], json!({"runs": 1, "theme": "green"}));
+    let r = hub
+        .call("GET", "/v1/apps/chores/state", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Without a page, the app sees household tasks only, until Maya says yes.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "open"})),
+        )
+        .await;
+    assert_eq!(r.body["result"]["open"], json!(["Milk"]));
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people/maya/app-grants?id=chores",
+            Some(&maya),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["path"], "people/maya/app-grants/chores");
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "open"})),
+        )
+        .await;
+    assert_eq!(r.body["result"]["open"], json!(["Call the bank", "Milk"]));
+    let r = hub
+        .call("GET", "/v1/tasks/call", Some(&app), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let sam = hub.person(&admin, "sam", "member").await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people/maya/app-grants?id=chores",
+            Some(&sam),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "only Maya or an admin");
+    hub.call(
+        "DELETE",
+        "/v1/people/maya/app-grants/chores",
+        Some(&maya),
+        &[],
+        None,
+    )
+    .await;
+    let r = hub
+        .call("GET", "/v1/tasks/call", Some(&app), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn failing_triggers_retry_once_then_tell_admins() {
+    let (hub, admin) = TestHub::set_up().await;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "flaky",
+            "1.0.0",
+            json!({"permissions": ["receipts:read"], "extensions": [],
+                   "handlers": [{"id": "boom", "file": "boom.js", "triggers": [{"collection": "receipts", "on": ["create"]}]}]}),
+            &[("boom.js", "function run(event) { throw new Error('the tax API is down'); }")],
+        ),
+    )
+    .await;
+    hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(costco()))
+        .await;
+    let mut notes = Vec::new();
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let r = hub
+            .call("GET", "/v1/notifications", Some(&admin), &[], None)
+            .await;
+        notes = r.body["results"].as_array().cloned().unwrap_or_default();
+        if !notes.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let msg = notes[0]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("failed twice") && msg.contains("the tax API is down"),
+        "{msg}"
+    );
+    let r = hub
+        .call("GET", "/v1/apps/flaky/runs", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
 }

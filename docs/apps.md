@@ -12,7 +12,7 @@ checks the bundle, shows an admin what it asks for, and runs it.
   "display_name": "Photo Digest",
   "version": "1.0.0",
   "description": "A weekly pick of the kids' photos for the grandparents.",
-  "permissions": ["photos:read", "blobs:read", "people:read"],
+  "permissions": ["photos:read", "blobs:read", "people:read", "notifications:write"],
   "extensions": ["photo_digest"],
   "pages": {"entry": "index.html"},
   "handlers": [
@@ -30,13 +30,32 @@ checks the bundle, shows an admin what it asks for, and runs it.
 | `manifest_version` | Always `1` for now |
 | `id` | Lowercase letters, digits and hyphens, starting with a letter (AEP-122) |
 | `version` | `major.minor.patch` |
-| `permissions` | Scopes: `<collection>:read`, `<collection>:write`, or `*:read`. `blobs` covers files |
-| `extensions` | The `ext.<namespace>` keys the app may write. Defaults to the ID with `_` for `-` |
+| `permissions` | Scopes, below |
+| `extensions` | The `ext.<namespace>` keys the app may write. Left out, it's the ID with `_` for `-`; `[]` means none |
 | `pages.entry` | The app's main page, for household members |
-| `handlers` | JavaScript files run in the hub's sandbox: on a five-field cron `schedule`, on `triggers` when records are created, updated or deleted, or when called |
+| `handlers` | JavaScript files run in the hub's sandbox: on a five-field cron `schedule`, on `triggers` when records are created, updated or deleted, or when called. `"from_pages": true` lets the app's pages run it |
 | `surfaces` | Pages the app can share with people by invite |
 
 Unknown fields are rejected, so typos fail loudly.
+
+Scopes:
+
+| Scope | Allows |
+| --- | --- |
+| `<collection>:read` | Reading that collection, such as `tasks:read` |
+| `<collection>:extend` | Reading it, and changing only the app's own `ext` fields on existing records |
+| `<collection>:write` | Reading, creating, changing and deleting |
+| `*:read` | Reading every collection |
+| `blobs:read`, `blobs:write` | Files |
+| `notifications:write` | `homestead.notify` |
+| `proposals:read/write`, `sandboxes:write`, `schema:read` | For builder agents; see the API reference |
+
+Ask for the least that works: an app that tags receipts wants
+`receipts:extend`, not `receipts:write`.
+
+Core types: `people`, `photos`, `events`, `receipts`, `transactions`,
+`places`, `documents` and `tasks` (lists like groceries and chores: `title`,
+`list`, `done`, `due_time`, `complete_time`, `assignees`, `notes`).
 
 ## Rules the hub enforces
 
@@ -46,7 +65,10 @@ Unknown fields are rejected, so typos fail loudly.
 - **Apps can't touch each other's fields.** An app may only write its own
   `ext` namespaces. Trying to change or remove another's is refused.
 - **Apps see household data only**, in the collections their permissions
-  name. Personal records stay with their owners.
+  name. Personal records stay with their owners, unless the owner says yes
+  (`POST /v1/people/{p}/app-grants?id={app}`, by that person or an admin;
+  `DELETE` to take it back). A page acting for someone already sees their
+  records.
 - **A trigger needs a permission** for the collection it watches.
 - **File paths** in a bundle are relative and limited to letters, digits,
   `-`, `_` and `.`, so a bundle can't write outside itself.
@@ -54,10 +76,12 @@ Unknown fields are rejected, so typos fail loudly.
 ## The install screen
 
 The hub turns a manifest into the plain-language list an admin approves
-(`POST /v1/apps:previewInstall` returns it as `summary`), for example:
+(`POST /v1/apps:previewInstall` returns it as `permissions`), for example:
 
 - Read photos
-- Add its own fields to records (photo_digest)
+- Read files
+- Read people
+- Send messages to people in your Homestead
 - Run "send" on a schedule (0 9 * * SUN)
 - Run "tag" when photos are created
 - Share a page with people you invite: "This week's photos"
@@ -111,7 +135,7 @@ async function run(event) {
 | --- | --- |
 | `schedule` | The handler's cron `schedule` came due. A schedule missed while the hub was off runs once |
 | `record.create`, `record.update`, `record.delete` | A trigger matched. `event.path` and `event.record` hold the record. An app never sees its own writes |
-| `call` | An admin or agent called `POST /v1/apps/{id}:runHandler` `{"handler": "...", "input": {...}}`. `event.input` holds the input |
+| `call` | An admin or agent called `POST /v1/apps/{id}:runHandler` `{"handler": "...", "input": {...}}`, or a page did for a `from_pages` handler. `event.input` holds the input; `event.person` is set when a page asked, and the run then sees only what that person may |
 
 The `homestead` object:
 
@@ -123,6 +147,7 @@ The `homestead` object:
 | `records.update(path, patch, {etag})` | JSON Merge Patch |
 | `records.delete(path)` | Soft delete |
 | `blobs.get(path)`, `blobs.readText(path)` | File metadata, or a text file's content (up to 5 MB) |
+| `state.get()`, `state.update(patch)` | The app's own JSON object (up to 256 KB) for settings and bookkeeping. JSON Merge Patch; also at `GET/PATCH /v1/apps/{id}/state` |
 | `log(...)` | Adds a line to the run's log (`console.log` works too) |
 
 Every call runs as the app, with the same checks as the HTTP API.
@@ -130,7 +155,9 @@ Every call runs as the app, with the same checks as the HTTP API.
 **Sandbox:** each run gets a fresh QuickJS engine with no file system or
 network, 64 MB of memory and 10 seconds. A run is capped at 5,000
 `homestead` calls and 500 log lines. Runs are listed at
-`GET /v1/apps/{id}/runs` (the latest 200 per app).
+`GET /v1/apps/{id}/runs` (the latest 200 per app). A trigger or schedule
+run that fails is tried once more (`event.attempt` is 2); if that fails too,
+admins get a note in their feed, at most once a day per handler.
 
 The original plan said WASM. QuickJS came first because agents write
 JavaScript well and it needs no build step. A WASM path can use the same
@@ -162,6 +189,8 @@ img.src = homestead.blobs.url(blob.path);   // signed, so it works in <img>
 | --- | --- |
 | `connect()` | Returns a client. With no token yet, it sends the person through sign-in and back |
 | `me()` | Who the page is acting as |
+| `runHandler(id, input)` | Runs a `from_pages` handler for this person |
+| `state.get()`, `state.update(patch)` | The app's state, shared with its handlers |
 | `records.list/get/create/update/delete` | Same as the handler calls below, but they return promises |
 | `records.revisions(path)` | A record's history |
 | `blobs.get(path)`, `blobs.url(path)`, `blobs.upload(file)` | File metadata, a signed URL, and uploads |
@@ -257,13 +286,16 @@ Each message lands in the outbox, `GET /v1/notifications`:
 - **`link` (the default):** the message waits as `pending`, and a family
   member copies it into whatever they already use with that person, then
   marks it sent (`POST /v1/notifications/{id}:markSent`).
+- **First time:** someone who has never signed in can't open a share link
+  yet, so a `share` notification carries a fresh invite that leads to the
+  share instead.
 - **`email`:** used automatically when the Homestead has SMTP settings
   (`PATCH /v1/homestead/email-settings`) and the person has an `email`. It's
   sent in the background and marked `sent` or `failed`.
 - Push and SMS come with the front door. Until then, those people get
   `link`.
 
-Rules: messages are 1–500 characters; an app may send one person 20 a day;
+Rules: apps need `notifications:write`; messages are 1–500 characters; an app may send one person 20 a day;
 links must point at this Homestead or the app's own pages, so an app can't
 use the family's trust to send someone elsewhere. Admins see every
 notification. Members see their own, which makes the outbox their in-app
@@ -340,6 +372,14 @@ subset of CEL) and `order_by`. Errors are RFC 9457 problem details.
 | `DELETE /v1/{collection}/{id}` | write | Soft delete |
 | `POST /v1/{collection}/{id}:undelete` | write | |
 | `GET /v1/types` | any | Types and their fields |
+
+PATCH bodies that only touch `ext` need `extend`; anything else needs `write`.
+
+**The app itself** (its token or its pages): `GET/PATCH /v1/apps/{id}/state`,
+and `POST /v1/apps/{id}:runHandler` from pages for `from_pages` handlers.
+
+**Each person** (or an admin): `GET/POST /v1/people/{p}/app-grants`,
+`DELETE /v1/people/{p}/app-grants/{app}`.
 
 **Files:** `POST /v1/blobs` (raw body; `blobs:write`), `GET /v1/blobs`,
 `GET /v1/blobs/{id}`, `GET /v1/blobs/{id}:download` (`blobs:read`),

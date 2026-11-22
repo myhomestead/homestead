@@ -41,8 +41,10 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<String>,
-    #[serde(default)]
-    pub extensions: Vec<String>,
+    /// The `ext` namespaces it may write. Left out, the app gets one named
+    /// after itself; `[]` means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<Pages>,
     #[serde(default)]
@@ -67,6 +69,9 @@ pub struct Handler {
     pub schedule: Option<String>,
     #[serde(default)]
     pub triggers: Vec<Trigger>,
+    /// Whether the app's pages may run it for the signed-in person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_pages: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -155,10 +160,9 @@ impl Manifest {
 
     /// The `ext` namespaces this app may write.
     pub fn namespaces(&self) -> Vec<String> {
-        if self.extensions.is_empty() {
-            vec![default_namespace(&self.id)]
-        } else {
-            self.extensions.clone()
+        match &self.extensions {
+            None => vec![default_namespace(&self.id)],
+            Some(e) => e.clone(),
         }
     }
 
@@ -175,7 +179,7 @@ impl Manifest {
         if !self.permissions.is_empty() {
             validate_scopes(&self.permissions)?;
         }
-        for ns in &self.extensions {
+        for ns in self.extensions.iter().flatten() {
             let ok = ns.len() <= 40
                 && ns.starts_with(|c: char| c.is_ascii_lowercase())
                 && ns
@@ -262,24 +266,51 @@ impl Manifest {
     /// What the app asks for, in plain words, for the install screen.
     pub fn permission_summary(&self) -> Vec<String> {
         let mut out = Vec::new();
+        let mut changes_records = false;
         for p in &self.permissions {
-            if let Some((coll, level)) = p.split_once(':') {
-                let what = if coll == "*" {
-                    "all your data".to_string()
-                } else {
-                    coll.replace('_', " ")
-                };
-                out.push(match level {
-                    "write" => format!("Read and change {what}"),
-                    _ => format!("Read {what}"),
-                });
-            }
+            let Some((coll, level)) = p.split_once(':') else {
+                continue;
+            };
+            let line = match (coll, level) {
+                ("notifications", _) => "Send messages to people in your Homestead".to_string(),
+                ("sandboxes", _) => {
+                    "Make practice copies of your Homestead with made-up data".to_string()
+                }
+                ("proposals", "write") => "Suggest changes for an admin to approve".to_string(),
+                ("proposals", _) => "See suggested changes".to_string(),
+                ("schema", _) => "See what kinds of records your Homestead keeps".to_string(),
+                _ => {
+                    let what = match coll {
+                        "*" => "all your household's records".to_string(),
+                        "blobs" => "files".to_string(),
+                        c => c.replace(['_', '-'], " "),
+                    };
+                    match level {
+                        "write" => {
+                            changes_records = true;
+                            format!("Read and change {what}")
+                        }
+                        "extend" => {
+                            changes_records = true;
+                            format!("Read {what} and add notes of its own to them")
+                        }
+                        _ => format!("Read {what}"),
+                    }
+                }
+            };
+            out.push(line);
         }
-        out.push(format!(
-            "Add its own fields to records ({})",
-            self.namespaces().join(", ")
-        ));
+        let ns = self.namespaces();
+        if changes_records && !ns.is_empty() {
+            out.push(format!(
+                "Keep its own fields on records ({})",
+                ns.join(", ")
+            ));
+        }
         for h in &self.handlers {
+            if h.from_pages {
+                out.push(format!("Let people run \"{}\" from its pages", h.id));
+            }
             if let Some(s) = &h.schedule {
                 out.push(format!("Run \"{}\" on a schedule ({s})", h.id));
             }
@@ -763,7 +794,10 @@ impl Store {
                 }
             }
         }
-        Ok(json!({"app": app.path, "version": app.version, "records": records}))
+        let state = self.app_state(app_id)?;
+        Ok(
+            json!({"app": app.path, "version": app.version, "records": records, "state": state["values"]}),
+        )
     }
 
     /// Uninstalls an app: removes it and its tokens, and with `delete_data`
@@ -793,6 +827,10 @@ impl Store {
                     }
                 }
             }
+        }
+        if delete_data {
+            self.conn()
+                .execute("DELETE FROM app_state WHERE app_id = ?1", [app_id])?;
         }
         self.delete_app(app_id)?;
         Ok(stripped)
@@ -915,6 +953,11 @@ CREATE TABLE IF NOT EXISTS app_runs (
     error       TEXT
 );
 CREATE INDEX IF NOT EXISTS app_runs_by_app ON app_runs (app_id, start_time);
+CREATE TABLE IF NOT EXISTS app_state (
+    app_id      TEXT PRIMARY KEY,
+    data        TEXT NOT NULL,
+    update_time TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS app_schedules (
     app_id          TEXT NOT NULL,
     handler         TEXT NOT NULL,
@@ -1071,5 +1114,58 @@ impl Store {
             return Err(Error::NotFound(format!("apps/{app_id} isn't installed")));
         }
         Ok(files)
+    }
+}
+
+/// The most an app's state may hold.
+pub const MAX_STATE_BYTES: usize = 256 * 1024;
+
+impl Store {
+    /// An app's own state, `apps/{id}/state`: a small JSON object for
+    /// settings and bookkeeping that isn't a household record.
+    pub fn app_state(&self, app_id: &str) -> Result<Value> {
+        self.app(app_id)?;
+        let row: Option<(String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT data, update_time FROM app_state WHERE app_id = ?1",
+                [app_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (values, update_time) = match row {
+            Some((d, t)) => (
+                serde_json::from_str(&d).unwrap_or_else(|_| json!({})),
+                Some(t),
+            ),
+            None => (json!({}), None),
+        };
+        let mut out = json!({"path": format!("apps/{app_id}/state"), "values": values});
+        if let Some(t) = update_time {
+            out["update_time"] = t.into();
+        }
+        Ok(out)
+    }
+
+    /// Applies a JSON Merge Patch to an app's state values.
+    pub fn patch_app_state(&self, app_id: &str, patch: &Value) -> Result<Value> {
+        if !patch.is_object() {
+            return Err(Error::invalid("state changes must be a JSON object"));
+        }
+        let mut values = self.app_state(app_id)?["values"].take();
+        crate::merge::apply(&mut values, patch);
+        let data = values.to_string();
+        if data.len() > MAX_STATE_BYTES {
+            return Err(Error::ResourceExhausted(format!(
+                "an app's state can hold up to {} KB",
+                MAX_STATE_BYTES / 1024
+            )));
+        }
+        self.conn().execute(
+            "INSERT INTO app_state (app_id, data, update_time) VALUES (?1, ?2, ?3)
+             ON CONFLICT (app_id) DO UPDATE SET data = excluded.data, update_time = excluded.update_time",
+            rusqlite::params![app_id, data, timefmt::now()],
+        )?;
+        self.app_state(app_id)
     }
 }

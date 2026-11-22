@@ -125,6 +125,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/apps/{id}/versions", get(auth::list_app_versions))
         .route("/v1/apps/{id}/runs", get(auth::list_app_runs))
         .route(
+            "/v1/apps/{id}/state",
+            get(auth::get_app_state).patch(auth::patch_app_state),
+        )
+        .route(
             "/v1/apps/{id}",
             get(auth::get_app)
                 .delete(auth::delete_app)
@@ -142,6 +146,14 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/people/{person}/devices/{id}",
             delete(auth::remove_device),
+        )
+        .route(
+            "/v1/people/{person}/app-grants",
+            get(auth::list_app_grants).post(auth::create_app_grant),
+        )
+        .route(
+            "/v1/people/{person}/app-grants/{id}",
+            delete(auth::delete_app_grant),
         )
         .route("/v1/people/{person}/passkeys", get(auth::list_passkeys))
         .route(

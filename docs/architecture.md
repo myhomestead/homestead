@@ -33,7 +33,7 @@ API say "hub" and "relay."
 - One SQLite database. `records` holds each resource, with its core fields
   and app extensions as JSON.
 - **Core types** are defined in `crates/core/src/schema.rs`: person, photo,
-  event, receipt, transaction, place, document. A record's top level holds
+  event, receipt, transaction, place, document, task. A record's top level holds
   only its type's fields. App-specific fields go under `ext.<app namespace>`.
 - **Owner** on every record: `household` or `people/<id>`. That leaves room
   for personal apps later without a migration.
@@ -77,8 +77,6 @@ of tokens are stored.
 Known gaps:
 - Admins can add a passkey for any person. That fits "admins hold the
   keys," but it means an admin can sign in as anyone.
-- Browsers will need a cookie mode, since a page can't attach a bearer token
-  to image requests. The invite landing page (`/i/{id}`) isn't built yet.
 
 ## Files (built)
 
@@ -126,11 +124,18 @@ Follows AEP (<https://aep.dev>):
 | Recovery | The admin holds the recovery key |
 | App code | The hub signs app bundles, and a service worker checks them in the browser |
 
+## Built since
+
+App bundles with signing, versions and rollback; the QuickJS handler
+runtime with triggers, schedules, retries and app state; app pages on their
+own origins with page tokens and the page SDK; shares, the invite page and
+cookie sessions; the notification outbox; sandboxes; proposals; and the MCP
+server for builder agents. `docs/apps.md` is the guide.
+
 ## Next
 
- for photos and documents (stored by content hash)
-1. The menu-bar app (Tauri) and the setup flow, including passkeys in the browser
-3. Surfaces, the invite landing page and cookie sessions, then the relay
-4. App manifests and the WASM handler runtime
-5. An MCP server for builder agents, possibly generated from the AEP surface
-6. The steward and proposals (`proposals/{id}:approve`)
+1. The desktop app: a console the hub serves at `/`, in a Tauri shell with
+   a tray icon
+2. The front door (relay)
+3. The steward agent
+4. Backups, recovery and sync

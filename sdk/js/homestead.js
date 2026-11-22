@@ -126,6 +126,12 @@ export async function connect(options = {}) {
     hub,
     token: () => token,
     me: () => request("GET", "sessions/current"),
+    /** Runs one of the app's handlers marked "from_pages", for this person. */
+    runHandler: (handler, input) => request("POST", `apps/${app}:runHandler`, { handler, input }),
+    state: {
+      get: async () => (await request("GET", `apps/${app}/state`)).values,
+      update: async (patch) => (await request("PATCH", `apps/${app}/state`, { values: patch })).values,
+    },
     records: {
       list: (collection, opts) => request("GET", `${collection}${query(opts)}`),
       get: (path) => request("GET", path),
