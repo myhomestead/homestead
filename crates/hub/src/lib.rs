@@ -18,7 +18,10 @@
 pub mod auth;
 pub mod backups;
 pub mod blobs;
+pub mod cloudflare;
+pub mod digitalocean;
 pub mod frontdoor;
+pub mod frontdoor_api;
 pub mod hosts;
 pub mod mcp;
 pub mod notify;
@@ -73,6 +76,15 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/homestead:runSteward", post(steward::run_now))
+        .route("/v1/homestead/front-door", get(frontdoor_api::get))
+        .route(
+            "/v1/homestead/front-door:setUp",
+            post(frontdoor_api::set_up),
+        )
+        .route(
+            "/v1/homestead/front-door:remove",
+            post(frontdoor_api::remove),
+        )
         .route(
             "/v1/homestead:createRecoveryKey",
             post(backups::create_recovery_key),

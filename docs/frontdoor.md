@@ -61,6 +61,50 @@ Certificates are kept in `<db>.certs/` with mode 0600 and renewed 60 days
 after they're issued. The Let's Encrypt account is kept in the hub's
 settings.
 
+## Through Cloudflare instead
+
+The console can set up a Cloudflare Tunnel instead of a relay. It's free
+and needs no server, but **Cloudflare ends TLS at its edge, so Cloudflare
+can read the traffic**. The console says so before anyone picks it.
+
+`POST /v1/homestead/front-door:setUp`:
+
+```json
+{"provider": "cloudflare", "api_token": "...", "domain": "example.com", "name": "ellis"}
+```
+
+The setup runs in the background, and `GET /v1/homestead/front-door` shows
+each step:
+
+1. It looks up the domain's zone, which also names the account.
+2. It creates a tunnel that Cloudflare manages, sending every name to the
+   hub's front-door port on this computer (127.0.0.1:8789).
+3. It points `ellis.example.com`, and `{app}--ellis.example.com` for each
+   installed app, at the tunnel.
+
+Apps use these flat names because Cloudflare's free certificate covers only
+one level below the domain. Sandbox previews are `{app}--{sandbox}--ellis.example.com`.
+
+**The token** needs Zone **DNS Edit** for the domain and Account
+**Cloudflare Tunnel Edit**. The hub keeps it, to add and remove app names as
+apps are installed (right away, and checked every 10 minutes).
+
+**cloudflared:**
+- The hub runs `cloudflared tunnel --no-autoupdate run` with the tunnel
+  token in `TUNNEL_TOKEN`, not on the command line, and restarts it if it
+  stops.
+- It looks for `cloudflared` beside the hub, on `PATH`, or at the
+  `cloudflared_path` setting. The desktop app should bundle it as a Tauri
+  sidecar (`bundle.externalBin`), which isn't done yet.
+
+**This computer:** everything that arrives on the front-door port is marked
+as coming through the front door, so it never counts as this computer,
+whatever `Cf-Connecting-IP` says.
+
+`POST /v1/homestead/front-door:remove` stops `cloudflared`, deletes the
+names and the tunnel, and forgets both tokens. Like setup, it takes effect
+when the hub restarts.
+
 ## Running a relay
 
 ```sh
