@@ -1,0 +1,115 @@
+//! Serving app pages.
+//!
+//! Each app gets its own browser origin, `<app>.apps.<hub host>`, such as
+//! `chores.apps.localhost:8787`. Browsers keep origins apart, so one app's
+//! page can't read another's storage or ride on the hub's own sign-in
+//! cookies. (`*.localhost` resolves to this computer in current browsers.)
+//!
+//! Pages load data through the API with a page token, which acts as the app
+//! for the signed-in person and never with more than the app was granted.
+//!
+//! Every file is served with the bundle's digest and the hub's signature,
+//! so a browser-side check can refuse code that was swapped in transit.
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use homestead_core::Error;
+
+use crate::{ApiError, AppState};
+
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The app an app-origin host names: `chores.apps.localhost:8787` → `chores`.
+pub fn app_from_host(host: &str) -> Option<&str> {
+    let (app, rest) = host.split_once('.')?;
+    rest.starts_with("apps.").then_some(app)
+}
+
+/// Serves `path` from an app's installed version.
+pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
+    let manifest = hub
+        .store
+        .manifest(app_id)?
+        .ok_or_else(|| ApiError(Error::NotFound(format!("no app named {app_id}"))))?;
+    let path = path.trim_start_matches('/');
+    let path = if path.is_empty() {
+        manifest
+            .pages
+            .as_ref()
+            .map(|p| p.entry.clone())
+            .ok_or_else(|| ApiError(Error::NotFound(format!("{app_id} has no pages"))))?
+    } else {
+        path.to_string()
+    };
+    // Handler code stays on the hub.
+    if manifest.handlers.iter().any(|h| h.file == path) || path == "manifest.json" {
+        return Err(ApiError(Error::NotFound(format!("{path} isn't a page"))));
+    }
+    let bytes = hub.store.app_file(app_id, &path)?;
+    let version = hub
+        .store
+        .app_versions(app_id)?
+        .into_iter()
+        .find(|v| v.current);
+    let mut res = (StatusCode::OK, Body::from(bytes)).into_response();
+    let h = res.headers_mut();
+    let mut set = |name, value: &str| {
+        if let Ok(v) = HeaderValue::from_str(value) {
+            h.insert(name, v);
+        }
+    };
+    set(header::CONTENT_TYPE, content_type(&path));
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    );
+    set(header::REFERRER_POLICY, "no-referrer");
+    set(header::CACHE_CONTROL, "no-cache");
+    if let Some(v) = version {
+        set(
+            header::HeaderName::from_static("x-homestead-bundle-digest"),
+            &v.digest,
+        );
+        set(
+            header::HeaderName::from_static("x-homestead-bundle-signature"),
+            &v.signature,
+        );
+    }
+    Ok(res)
+}
+
+/// Requests to an app origin are app pages; anything else isn't found.
+pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    match app_from_host(host) {
+        Some(app) => serve(&hub, app, req.uri().path()).unwrap_or_else(IntoResponse::into_response),
+        None => {
+            ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()
+        }
+    }
+}

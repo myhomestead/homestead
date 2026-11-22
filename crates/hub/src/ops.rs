@@ -1,0 +1,107 @@
+//! Record operations with permission checks, shared by the HTTP API and the
+//! app runtime so both enforce the same rules. Writes also fire triggers.
+
+use homestead_core::{Access, Error, ListParams, ListResult, Principal, Resource, Result};
+use serde_json::Value;
+
+use crate::Hub;
+
+/// Reads a record the caller may use. Records owned by someone the caller
+/// can't see answer "not found", so their existence doesn't leak.
+pub fn visible(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: &str,
+    access: Access,
+) -> Result<Resource> {
+    who.check(access, collection, None)?;
+    let res = hub.store.get(collection, id)?;
+    if !who.can_see_owner(&res.owner) {
+        return Err(Error::NotFound(format!("{collection}/{id} not found")));
+    }
+    Ok(res)
+}
+
+pub fn list(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    mut params: ListParams,
+) -> Result<ListResult> {
+    who.check(Access::Read, collection, None)?;
+    params.owners = who.visible_owners();
+    hub.store.list(collection, &params)
+}
+
+pub fn create(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: Option<&str>,
+    body: Value,
+) -> Result<Resource> {
+    let owner = body
+        .get("owner")
+        .and_then(Value::as_str)
+        .unwrap_or("household")
+        .to_string();
+    who.check(Access::Write, collection, Some(&owner))?;
+    who.check_ext(&body)?;
+    let res = hub.store.create(collection, id, body, &who.path())?;
+    hub.runtime.record_changed(hub, "create", &res, who);
+    Ok(res)
+}
+
+pub fn update(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: &str,
+    patch: Value,
+    if_match: Option<&str>,
+) -> Result<Resource> {
+    visible(hub, who, collection, id, Access::Write)?;
+    who.check_ext(&patch)?;
+    if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
+        who.check(Access::Write, collection, Some(owner))?;
+    }
+    let res = hub
+        .store
+        .update(collection, id, patch, if_match, &who.path())?;
+    hub.runtime.record_changed(hub, "update", &res, who);
+    Ok(res)
+}
+
+pub fn delete(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> Result<Resource> {
+    visible(hub, who, collection, id, Access::Write)?;
+    let res = hub.store.delete(collection, id, if_match, &who.path())?;
+    hub.runtime.record_changed(hub, "delete", &res, who);
+    Ok(res)
+}
+
+pub fn undelete(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> Result<Resource> {
+    visible(hub, who, collection, id, Access::Write)?;
+    let res = hub.store.undelete(collection, id, if_match, &who.path())?;
+    hub.runtime.record_changed(hub, "create", &res, who);
+    Ok(res)
+}
+
+/// Splits `receipts/rc1` into its collection and ID.
+pub fn split_path(path: &str) -> Result<(&str, &str)> {
+    path.split_once('/')
+        .filter(|(c, id)| !c.is_empty() && !id.is_empty() && !id.contains('/'))
+        .ok_or_else(|| Error::invalid(format!("\"{path}\" is not a record path like receipts/rc1")))
+}

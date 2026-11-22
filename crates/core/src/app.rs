@@ -898,3 +898,158 @@ mod install_tests {
         assert_ne!(bundle_digest(&a), bundle_digest(&b));
     }
 }
+
+// Runs
+
+pub(crate) const RUNS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS app_runs (
+    id          TEXT PRIMARY KEY,
+    app_id      TEXT NOT NULL,
+    handler     TEXT NOT NULL,
+    event_type  TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    start_time  TEXT NOT NULL,
+    end_time    TEXT NOT NULL,
+    logs        TEXT NOT NULL,
+    result      TEXT,
+    error       TEXT
+);
+CREATE INDEX IF NOT EXISTS app_runs_by_app ON app_runs (app_id, start_time);
+CREATE TABLE IF NOT EXISTS app_schedules (
+    app_id          TEXT NOT NULL,
+    handler         TEXT NOT NULL,
+    last_check_time TEXT NOT NULL,
+    PRIMARY KEY (app_id, handler)
+);
+"#;
+
+/// One run of a handler, kept for the app's run history.
+#[derive(Debug, Clone, Serialize)]
+pub struct Run {
+    pub path: String,
+    pub id: String,
+    pub handler: String,
+    pub event_type: String,
+    /// `succeeded` or `failed`.
+    pub status: String,
+    pub start_time: String,
+    pub end_time: String,
+    pub logs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Store {
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_run(
+        &self,
+        app_id: &str,
+        handler: &str,
+        event_type: &str,
+        start_time: &str,
+        logs: &[String],
+        result: std::result::Result<Option<Value>, String>,
+    ) -> Result<Run> {
+        let id = ids::generate("rn");
+        let end_time = timefmt::now();
+        let (status, result, error) = match result {
+            Ok(v) => ("succeeded", v, None),
+            Err(e) => ("failed", None, Some(e)),
+        };
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO app_runs (id, app_id, handler, event_type, status, start_time, end_time, logs, result, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                app_id,
+                handler,
+                event_type,
+                status,
+                start_time,
+                end_time,
+                serde_json::to_string(logs).expect("json"),
+                result.as_ref().map(Value::to_string),
+                error
+            ],
+        )?;
+        // Keep the latest 200 runs per app.
+        conn.execute(
+            "DELETE FROM app_runs WHERE app_id = ?1 AND id NOT IN
+               (SELECT id FROM app_runs WHERE app_id = ?1 ORDER BY start_time DESC, rowid DESC LIMIT 200)",
+            params![app_id],
+        )?;
+        Ok(Run {
+            path: format!("apps/{app_id}/runs/{id}"),
+            id,
+            handler: handler.into(),
+            event_type: event_type.into(),
+            status: status.into(),
+            start_time: start_time.into(),
+            end_time,
+            logs: logs.to_vec(),
+            result,
+            error,
+        })
+    }
+
+    pub fn runs(&self, app_id: &str, limit: i64) -> Result<Vec<Run>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, handler, event_type, status, start_time, end_time, logs, result, error
+             FROM app_runs WHERE app_id = ?1 ORDER BY start_time DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![app_id, limit.clamp(1, 200)], |r| {
+            let id: String = r.get(0)?;
+            let logs: String = r.get(6)?;
+            let result: Option<String> = r.get(7)?;
+            Ok(Run {
+                path: format!("apps/{app_id}/runs/{id}"),
+                id,
+                handler: r.get(1)?,
+                event_type: r.get(2)?,
+                status: r.get(3)?,
+                start_time: r.get(4)?,
+                end_time: r.get(5)?,
+                logs: serde_json::from_str(&logs).unwrap_or_default(),
+                result: result.and_then(|s| serde_json::from_str(&s).ok()),
+                error: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// When the scheduler last looked at a handler. Starts at now.
+    pub fn schedule_checked(&self, app_id: &str, handler: &str) -> Result<String> {
+        let conn = self.conn();
+        let t: Option<String> = conn
+            .query_row(
+                "SELECT last_check_time FROM app_schedules WHERE app_id = ?1 AND handler = ?2",
+                params![app_id, handler],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match t {
+            Some(t) => Ok(t),
+            None => {
+                let now = timefmt::now();
+                conn.execute(
+                    "INSERT INTO app_schedules (app_id, handler, last_check_time) VALUES (?1, ?2, ?3)",
+                    params![app_id, handler, now],
+                )?;
+                Ok(now)
+            }
+        }
+    }
+
+    pub fn set_schedule_checked(&self, app_id: &str, handler: &str, time: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO app_schedules (app_id, handler, last_check_time) VALUES (?1, ?2, ?3)
+             ON CONFLICT (app_id, handler) DO UPDATE SET last_check_time = excluded.last_check_time",
+            params![app_id, handler, time],
+        )?;
+        Ok(())
+    }
+}
