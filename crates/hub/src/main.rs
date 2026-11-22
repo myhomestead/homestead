@@ -71,6 +71,9 @@ async fn main() {
     println!("Homestead hub serving {db} at http://{listen}/v1 (origin {origin})");
     if let Some(code) = setup_code {
         println!("Not set up yet. Setup code: {code}");
+        println!("To set it up, open {origin}/#setup={code}");
+    } else {
+        println!("Console: {origin}/");
     }
     axum::serve(
         listener,

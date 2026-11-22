@@ -1,0 +1,930 @@
+// The console: the hub's own pages for running your Homestead.
+// Plain JavaScript, no build step. It signs in with the hub's HttpOnly
+// cookie and sends X-Homestead-Request on every call.
+
+const $ = (sel) => document.querySelector(sel);
+const main = $("#main");
+
+// ---------- small helpers ----------
+
+/** Builds an element. Text is always set as text, never as HTML. */
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.append(kid instanceof Node ? kid : String(kid));
+  }
+  return el;
+}
+
+function show(...nodes) {
+  main.replaceChildren(...nodes);
+  main.focus();
+}
+
+class ApiError extends Error {
+  constructor(status, body) {
+    super((body && (body.detail || body.title)) || `Request failed (${status})`);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function api(method, path, body, headers = {}) {
+  const opts = {
+    method,
+    credentials: "same-origin",
+    headers: { "X-Homestead-Request": "1", ...headers },
+  };
+  if (body !== undefined) {
+    opts.headers["content-type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(`/v1/${path}`, opts);
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) throw new ApiError(res.status, data);
+  if (res.headers.get("etag") && data && typeof data === "object") data.__etag = res.headers.get("etag");
+  return data;
+}
+
+function errorBox(e) {
+  return h("p", { class: "error", role: "alert" }, e.message || String(e));
+}
+
+/** Runs an async action from a button, showing errors next to it. */
+function action(fn) {
+  return async (ev) => {
+    const btn = ev && ev.currentTarget;
+    const old = btn && btn.textContent;
+    if (btn) btn.disabled = true;
+    try {
+      await fn(ev);
+    } catch (e) {
+      const box = errorBox(e);
+      if (btn && btn.parentNode) btn.parentNode.append(box);
+      else alertMain(e);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        if (old !== null) btn.textContent = old;
+      }
+    }
+  };
+}
+
+function alertMain(e) {
+  main.prepend(errorBox(e));
+}
+
+function when(t) {
+  if (!t) return "";
+  const d = new Date(t);
+  return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function idFromName(name) {
+  const id = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return /^[a-z]/.test(id) ? id.slice(0, 40) : `p-${id}`.slice(0, 40);
+}
+
+async function copy(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+    if (btn) btn.textContent = "Copied";
+  } catch {
+    window.prompt("Copy this:", text);
+  }
+}
+
+function label(text, input, hint) {
+  return h("label", {}, text, input, hint ? h("span", { class: "muted" }, hint) : null);
+}
+
+function prettyValue(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object" && "amount" in v && "currency_code" in v) {
+    try {
+      return new Intl.NumberFormat(undefined, { style: "currency", currency: v.currency_code }).format(v.amount);
+    } catch {
+      return `${v.amount} ${v.currency_code}`;
+    }
+  }
+  if (Array.isArray(v)) return v.map(prettyValue).join(", ");
+  if (typeof v === "object") return JSON.stringify(v);
+  if (typeof v === "boolean") return v ? "Yes" : "No";
+  if (typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v)) return when(v);
+  return String(v);
+}
+
+const words = (s) => s.replace(/[_-]+/g, " ");
+const title = (s) => words(s).replace(/^./, (c) => c.toUpperCase());
+
+// ---------- WebAuthn ----------
+
+const b64 = {
+  decode(s) {
+    s = s.replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(s + "===".slice((s.length + 3) % 4));
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
+  },
+  encode(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  },
+};
+
+async function registerPasskey(person) {
+  if (!window.PublicKeyCredential) throw new Error("This browser can't make passkeys.");
+  const start = await api("POST", `people/${person}:startPasskeyRegistration`, {});
+  const pk = start.options.publicKey;
+  pk.challenge = b64.decode(pk.challenge);
+  pk.user.id = b64.decode(pk.user.id);
+  for (const c of pk.excludeCredentials || []) c.id = b64.decode(c.id);
+  const cred = await navigator.credentials.create({ publicKey: pk });
+  return api("POST", `people/${person}:finishPasskeyRegistration`, {
+    ceremony_id: start.ceremony_id,
+    display_name: deviceName(),
+    credential: {
+      id: cred.id,
+      rawId: b64.encode(cred.rawId),
+      type: cred.type,
+      extensions: {},
+      response: {
+        attestationObject: b64.encode(cred.response.attestationObject),
+        clientDataJSON: b64.encode(cred.response.clientDataJSON),
+      },
+    },
+  });
+}
+
+async function passkeySignIn(person) {
+  if (!window.PublicKeyCredential) throw new Error("This browser can't use passkeys.");
+  const start = await api("POST", "sessions:startPasskeySignIn", { person: `people/${person}` });
+  const pk = start.options.publicKey;
+  pk.challenge = b64.decode(pk.challenge);
+  for (const c of pk.allowCredentials || []) c.id = b64.decode(c.id);
+  const cred = await navigator.credentials.get({ publicKey: pk });
+  return api("POST", "sessions:finishPasskeySignIn", {
+    ceremony_id: start.ceremony_id,
+    device_name: deviceName(),
+    set_cookie: true,
+    credential: {
+      id: cred.id,
+      rawId: b64.encode(cred.rawId),
+      type: cred.type,
+      extensions: {},
+      response: {
+        authenticatorData: b64.encode(cred.response.authenticatorData),
+        clientDataJSON: b64.encode(cred.response.clientDataJSON),
+        signature: b64.encode(cred.response.signature),
+        userHandle: cred.response.userHandle ? b64.encode(cred.response.userHandle) : null,
+      },
+    },
+  });
+}
+
+function deviceName() {
+  const ua = navigator.userAgent;
+  const os = /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /iPhone|iPad/.test(ua) ? "iPhone or iPad" : /Android/.test(ua) ? "Android" : "Linux";
+  const browser = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "Browser";
+  return `${browser} on ${os}`;
+}
+
+// ---------- state ----------
+
+const state = { homestead: null, me: null, types: [] };
+
+function takeFragment() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const out = { setup: params.get("setup"), local: params.get("local") };
+  if (out.setup || out.local) history.replaceState(null, "", location.pathname + "#/");
+  return out;
+}
+
+async function boot() {
+  const frag = takeFragment();
+  try {
+    state.homestead = await api("GET", "homestead");
+  } catch (e) {
+    show(h("div", { class: "center" }, h("h1", {}, "Your Homestead isn't answering"), errorBox(e)));
+    return;
+  }
+  if (!state.homestead.setup_complete) return setupView(frag.setup);
+  if (frag.local) {
+    try {
+      await api("POST", "sessions:localSignIn", { key: frag.local });
+    } catch {
+      // Fall through to the sign-in screen.
+    }
+  }
+  try {
+    state.me = await api("GET", "sessions/current");
+  } catch {
+    return signInView();
+  }
+  await start();
+}
+
+async function start() {
+  if (state.me.role !== "admin") {
+    show(
+      h("div", { class: "center" },
+        h("h1", {}, "This is for admins"),
+        h("p", {}, "The admins of your Homestead run it from here. Your apps work as usual."),
+        h("button", { onclick: action(async () => { await api("POST", "sessions:signOut", {}); location.reload(); }) }, "Sign out")),
+    );
+    return;
+  }
+  state.types = (await api("GET", "types")).results;
+  $("#brand-name").textContent = state.homestead.display_name || "Homestead";
+  document.title = state.homestead.display_name || "Your Homestead";
+  const nav = $("#nav-collections");
+  nav.replaceChildren(...state.types.filter((t) => t.name !== "people").map((t) => h("a", { href: `#/c/${t.name}` }, title(t.name))));
+  $("#nav").hidden = false;
+  $("#sign-out").onclick = action(async () => {
+    await api("POST", "sessions:signOut", {});
+    location.reload();
+  });
+  window.addEventListener("hashchange", route);
+  refreshBadges();
+  setInterval(refreshBadges, 30000);
+  route();
+}
+
+async function refreshBadges() {
+  try {
+    const s = await api("GET", "homestead/stats");
+    badge("#nav-proposals", s.open_proposals);
+    badge("#nav-outbox", s.pending_notifications);
+    $("#status-text").textContent = "Online";
+  } catch {
+    $("#status-text").textContent = "Can't reach your Homestead";
+  }
+}
+
+function badge(sel, n) {
+  const el = $(sel);
+  el.hidden = !n;
+  el.textContent = n || "";
+}
+
+const routes = [
+  [/^\/$/, homeView],
+  [/^\/c\/([a-z_-]+)$/, collectionView],
+  [/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/, recordView],
+  [/^\/people$/, peopleView],
+  [/^\/people\/([a-z0-9-]+)$/, personView],
+  [/^\/apps$/, appsView],
+  [/^\/apps\/([a-z0-9-]+)$/, appView],
+  [/^\/proposals$/, proposalsView],
+  [/^\/proposals\/([a-z0-9-]+)$/, proposalView],
+  [/^\/outbox$/, outboxView],
+  [/^\/settings$/, settingsView],
+];
+
+async function route() {
+  const path = location.hash.slice(1) || "/";
+  for (const a of document.querySelectorAll(".side a")) {
+    const href = a.getAttribute("href").slice(1);
+    a.classList.toggle("active", href === path || (href !== "/" && path.startsWith(href + "/")));
+  }
+  for (const [re, view] of routes) {
+    const m = path.match(re);
+    if (m) {
+      show(h("p", { class: "muted" }, "Loading…"));
+      try {
+        await view(...m.slice(1));
+      } catch (e) {
+        if (e.status === 401) return signInView();
+        show(h("h1", {}, "Something went wrong"), errorBox(e));
+      }
+      return;
+    }
+  }
+  show(h("h1", {}, "Not found"), h("p", {}, h("a", { href: "#/" }, "Go home")));
+}
+
+// ---------- setup and sign-in ----------
+
+function setupView(code) {
+  const codeIn = h("input", { value: code || "", autocomplete: "off", required: true });
+  const homeIn = h("input", { value: "", placeholder: "The Ellis Homestead", required: true });
+  const nameIn = h("input", { value: "", placeholder: "Alex", required: true });
+  const out = h("div");
+  const form = h(
+    "form",
+    {
+      class: "card",
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        out.replaceChildren();
+        try {
+          await api("POST", "homestead:setup", {
+            setup_code: codeIn.value.trim(),
+            homestead_name: homeIn.value.trim(),
+            admin_id: idFromName(nameIn.value),
+            display_name: nameIn.value.trim(),
+            set_cookie: true,
+          });
+          state.homestead = await api("GET", "homestead");
+          state.me = await api("GET", "sessions/current");
+          welcomeView();
+        } catch (e) {
+          out.append(errorBox(e));
+        }
+      },
+    },
+    code ? null : label("Setup code", codeIn, "It was shown when your Homestead first started."),
+    label("Name your Homestead", homeIn),
+    label("Your name", nameIn, "You'll be its first admin."),
+    h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Set up")),
+    out,
+  );
+  show(h("div", { class: "center" }, h("h1", {}, "Welcome"), h("p", { class: "muted" }, "Your family's data stays here, on this computer."), form));
+}
+
+function welcomeView() {
+  const person = state.me.principal.replace("people/", "");
+  const out = h("div");
+  show(
+    h(
+      "div",
+      { class: "center" },
+      h("h1", {}, "You're set up"),
+      h("p", {}, "Add a passkey so you can sign in from this browser later, and from your phone."),
+      h(
+        "div",
+        { class: "row" },
+        h("button", {
+          class: "primary",
+          onclick: action(async () => {
+            await registerPasskey(person);
+            out.replaceChildren(h("p", {}, "Passkey saved."));
+          }),
+        }, "Add a passkey"),
+        h("button", { onclick: () => { location.hash = "#/"; start(); } }, "Continue"),
+      ),
+      out,
+    ),
+  );
+}
+
+function signInView() {
+  $("#nav").hidden = true;
+  const saved = (() => { try { return localStorage.getItem("homestead.person") || ""; } catch { return ""; } })();
+  const who = h("input", { value: saved, placeholder: "alex", autocomplete: "username", required: true });
+  const out = h("div");
+  const form = h(
+    "form",
+    {
+      class: "card",
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        out.replaceChildren();
+        const person = idFromName(who.value);
+        try {
+          await passkeySignIn(person);
+          try { localStorage.setItem("homestead.person", person); } catch { /* fine */ }
+          location.reload();
+        } catch (e) {
+          out.append(errorBox(e));
+        }
+      },
+    },
+    label("Your name in this Homestead", who),
+    h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Sign in with a passkey")),
+    out,
+  );
+  show(
+    h(
+      "div",
+      { class: "center" },
+      h("h1", {}, `Sign in to ${state.homestead.display_name || "your Homestead"}`),
+      form,
+      state.homestead.local_sign_in ? h("p", { class: "muted" }, "On the computer that runs your Homestead, open it from the Homestead app to sign in without a passkey.") : null,
+    ),
+  );
+}
+
+// ---------- home ----------
+
+async function homeView() {
+  const [stats, proposals, outbox] = await Promise.all([
+    api("GET", "homestead/stats"),
+    api("GET", "proposals?state=open"),
+    api("GET", "notifications?state=pending"),
+  ]);
+  const banners = [];
+  if (proposals.results.length) {
+    banners.push(h("div", { class: "banner" }, `${proposals.results.length} suggested ${proposals.results.length === 1 ? "change is" : "changes are"} waiting for you.`, h("a", { class: "button", href: "#/proposals" }, "Review")));
+  }
+  if (outbox.results.length) {
+    banners.push(h("div", { class: "banner warn" }, `${outbox.results.length} ${outbox.results.length === 1 ? "message is" : "messages are"} ready to send.`, h("a", { class: "button", href: "#/outbox" }, "Send")));
+  }
+  show(
+    h("h1", {}, state.homestead.display_name || "Your Homestead"),
+    h("p", { class: "muted" }, `Reachable ${({ local: "on this network only", tailscale: "on this network and through Tailscale", relay: "anywhere, through the front door" })[state.homestead.remote_access] || ""}.`),
+    ...banners,
+    h("h2", {}, "Your data"),
+    h("div", { class: "grid" }, ...state.types.map((t) => h("a", { class: "tile", href: `#/c/${t.name}` }, h("span", { class: "n" }, stats.collections[t.name] ?? 0), title(t.name)))),
+    h("h2", {}, "Also here"),
+    h(
+      "div",
+      { class: "grid" },
+      h("a", { class: "tile", href: "#/apps" }, h("span", { class: "n" }, stats.apps), "Apps"),
+      h("div", { class: "tile" }, h("span", { class: "n" }, stats.files), "Files"),
+    ),
+  );
+}
+
+// ---------- explorer ----------
+
+function typeOf(name) {
+  return state.types.find((t) => t.name === name);
+}
+
+async function collectionView(name, pageToken) {
+  const type = typeOf(name);
+  if (!type) throw new Error(`There's no ${name} here.`);
+  const filterIn = h("input", { placeholder: 'merchant == "Costco"', value: sessionStorage.getItem(`filter.${name}`) || "" });
+  const table = h("div");
+  const cols = type.fields.slice(0, 4).map((f) => f.name);
+  let token = pageToken || null;
+  let rows = [];
+
+  async function load(reset) {
+    if (reset) { token = null; rows = []; }
+    const q = new URLSearchParams({ max_page_size: "50" });
+    if (filterIn.value.trim()) q.set("filter", filterIn.value.trim());
+    if (token) q.set("page_token", token);
+    sessionStorage.setItem(`filter.${name}`, filterIn.value.trim());
+    try {
+      const page = await api("GET", `${name}?${q}`);
+      rows = rows.concat(page.results);
+      token = page.next_page_token || null;
+      render();
+    } catch (e) {
+      table.replaceChildren(errorBox(e));
+    }
+  }
+
+  function render() {
+    if (!rows.length) {
+      table.replaceChildren(h("p", { class: "muted" }, filterIn.value ? "Nothing matches." : `No ${words(name)} yet.`));
+      return;
+    }
+    table.replaceChildren(
+      h(
+        "div",
+        { class: "table" },
+        h(
+          "table",
+          {},
+          h("thead", {}, h("tr", {}, ...cols.map((c) => h("th", {}, title(c))), h("th", {}, "Owner"), h("th", {}, "Changed"))),
+          h(
+            "tbody",
+            {},
+            ...rows.map((r) =>
+              h(
+                "tr",
+                {},
+                ...cols.map((c, i) => h("td", {}, i === 0 ? h("a", { href: `#/r/${name}/${r.id}` }, prettyValue(r[c]) || r.id) : prettyValue(r[c]))),
+                h("td", {}, r.owner === "household" ? "Household" : r.owner.replace("people/", "")),
+                h("td", { class: "muted" }, when(r.update_time)),
+              ),
+            ),
+          ),
+        ),
+      ),
+      token ? h("div", { class: "row" }, h("button", { onclick: action(() => load(false)) }, "Show more")) : null,
+    );
+  }
+
+  show(
+    h("h1", {}, title(name)),
+    h(
+      "form",
+      { class: "row", onsubmit: (ev) => { ev.preventDefault(); load(true); } },
+      h("label", {}, "Filter", filterIn),
+      h("button", { type: "submit" }, "Apply"),
+      h("a", { class: "button", href: `#/r/${name}/new` }, `Add ${words(type.type_name)}`),
+    ),
+    table,
+  );
+  await load(true);
+}
+
+function fieldHint(type) {
+  return type.fields.map((f) => `${f.name}${f.required ? " (required)" : ""}: ${f.kind}${f.values ? ` ${f.values.join("|")}` : ""}${f.collection ? ` → ${f.collection}` : ""}`).join("\n");
+}
+
+async function recordView(name, id) {
+  const type = typeOf(name);
+  if (!type) throw new Error(`There's no ${name} here.`);
+  const isNew = id === "new";
+  const record = isNew ? null : await api("GET", `${name}/${id}`);
+  const editable = {};
+  if (record) {
+    for (const f of type.fields) if (record[f.name] !== undefined) editable[f.name] = record[f.name];
+    editable.owner = record.owner;
+    if (record.ext) editable.ext = record.ext;
+  } else {
+    for (const f of type.fields.filter((f) => f.required)) editable[f.name] = null;
+  }
+  const text = h("textarea", { rows: 14, spellcheck: "false" });
+  text.value = JSON.stringify(editable, null, 2);
+  const out = h("div");
+
+  const save = action(async () => {
+    out.replaceChildren();
+    let body;
+    try {
+      body = JSON.parse(text.value);
+    } catch (e) {
+      throw new Error(`That isn't valid JSON: ${e.message}`);
+    }
+    if (isNew) {
+      const made = await api("POST", name, body);
+      location.hash = `#/r/${name}/${made.id}`;
+      return;
+    }
+    // A merge patch: fields left out are cleared.
+    for (const k of Object.keys(editable)) if (!(k in body)) body[k] = null;
+    await api("PATCH", `${name}/${id}`, body, { "If-Match": record.__etag || record.etag });
+    route();
+  });
+
+  const parts = [
+    h("p", {}, h("a", { href: `#/c/${name}` }, `← ${title(name)}`)),
+    h("h1", {}, isNew ? `New ${words(type.type_name)}` : prettyValue(record[type.fields[0].name]) || record.id),
+  ];
+  if (record) {
+    parts.push(
+      h(
+        "div",
+        { class: "card" },
+        h("table", {}, h("tbody", {}, ...type.fields.filter((f) => record[f.name] !== undefined).map((f) => h("tr", {}, h("th", {}, title(f.name)), h("td", {}, prettyValue(record[f.name])))),
+          h("tr", {}, h("th", {}, "Path"), h("td", {}, h("code", {}, record.path))),
+          record.delete_time ? h("tr", {}, h("th", {}, "Deleted"), h("td", {}, when(record.delete_time))) : null)),
+      ),
+    );
+  }
+  parts.push(
+    h("h2", {}, isNew ? "Fields" : "Edit"),
+    text,
+    h("details", {}, h("summary", { class: "muted" }, "Fields this type has"), h("pre", {}, fieldHint(type))),
+    h(
+      "div",
+      { class: "row" },
+      h("button", { class: "primary", onclick: save }, isNew ? "Add" : "Save"),
+      record && !record.delete_time ? h("button", { class: "danger", onclick: action(async () => { await api("DELETE", `${name}/${id}`); route(); }) }, "Delete") : null,
+      record && record.delete_time ? h("button", { onclick: action(async () => { await api("POST", `${name}/${id}:undelete`, {}); route(); }) }, "Restore") : null,
+    ),
+    out,
+  );
+  if (record) {
+    const revs = await api("GET", `${name}/${id}/revisions`);
+    parts.push(
+      h("h2", {}, "History"),
+      h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...revs.results.map((r) => h("tr", {}, h("td", {}, title(r.op)), h("td", {}, r.actor), h("td", { class: "muted" }, when(r.create_time)), h("td", {}, h("details", {}, h("summary", {}, "Show"), h("pre", {}, JSON.stringify(r.snapshot, null, 2))))))))),
+    );
+  }
+  show(...parts);
+}
+
+// ---------- people ----------
+
+async function peopleView() {
+  const people = (await api("GET", "people?max_page_size=200")).results;
+  const nameIn = h("input", { placeholder: "June", required: true });
+  const roleIn = h("select", {}, h("option", { value: "member" }, "Family member (lives here)"), h("option", { value: "guest" }, "Guest (sees only what's shared)"), h("option", { value: "admin" }, "Admin (runs the Homestead)"));
+  const out = h("div");
+  show(
+    h("h1", {}, "People and sharing"),
+    h(
+      "div",
+      { class: "table" },
+      h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Name"), h("th", {}, "Role"), h("th", {}, "Email"))), h("tbody", {}, ...people.map((p) => h("tr", {}, h("td", {}, h("a", { href: `#/people/${p.id}` }, p.display_name)), h("td", {}, title(p.role)), h("td", {}, p.email || "")))))),
+    h("h2", {}, "Add someone"),
+    h(
+      "form",
+      {
+        class: "card",
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          out.replaceChildren();
+          try {
+            const p = await api("POST", `people?id=${idFromName(nameIn.value)}`, { display_name: nameIn.value.trim(), role: roleIn.value });
+            location.hash = `#/people/${p.id}`;
+          } catch (e) {
+            out.append(errorBox(e));
+          }
+        },
+      },
+      label("Name", nameIn),
+      label("They are a", roleIn),
+      h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Add")),
+      out,
+    ),
+  );
+}
+
+async function personView(id) {
+  const p = await api("GET", `people/${id}`);
+  const [devices, passkeys, grants, shares] = await Promise.all([
+    api("GET", `people/${id}/devices`),
+    api("GET", `people/${id}/passkeys`),
+    api("GET", `people/${id}/app-grants`).catch(() => ({ results: [] })),
+    api("GET", `shares?person=people/${id}`).catch(() => ({ results: [] })),
+  ]);
+  const inviteOut = h("div");
+  const parts = [
+    h("p", {}, h("a", { href: "#/people" }, "← People")),
+    h("h1", {}, p.display_name),
+    h("p", { class: "muted" }, `${title(p.role)}${p.email ? ` · ${p.email}` : ""}`),
+    h("h2", {}, "Invite"),
+    h("p", {}, `Send ${p.display_name} a link. Opening it signs them in on that phone or computer.`),
+    h("div", { class: "row" }, h("button", {
+      class: "primary",
+      onclick: action(async () => {
+        const inv = await api("POST", "invites", { person: `people/${id}` });
+        inviteOut.replaceChildren(h("div", { class: "card" }, h("p", {}, "Copy this into a text or email. It works on up to ", inv.max_devices, " devices."), h("pre", {}, inv.invite_link), h("button", { onclick: (e) => copy(inv.invite_link, e.currentTarget) }, "Copy link")));
+      }),
+    }, "Make an invite link")),
+    inviteOut,
+    h("h2", {}, "Signed in on"),
+    devices.results.length
+      ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...devices.results.map((d) => h("tr", {}, h("td", {}, d.device_name || title(d.kind)), h("td", { class: "muted" }, d.last_used_time ? `Last used ${when(d.last_used_time)}` : ""), h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", `people/${id}/devices/${d.id}`); route(); }) }, "Sign out")))))))
+      : h("p", { class: "muted" }, "No devices yet."),
+    h("h2", {}, "Passkeys"),
+    passkeys.results.length
+      ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...passkeys.results.map((k) => h("tr", {}, h("td", {}, k.display_name || "Passkey"), h("td", { class: "muted" }, when(k.create_time)), h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", `people/${id}/passkeys/${k.id}`); route(); }) }, "Remove")))))))
+      : h("p", { class: "muted" }, "None."),
+    state.me.principal === `people/${id}` ? h("div", { class: "row" }, h("button", { onclick: action(async () => { await registerPasskey(id); route(); }) }, "Add a passkey on this device")) : null,
+  ];
+  if (shares.results.length) {
+    parts.push(h("h2", {}, "Shared with them"), h("ul", {}, ...shares.results.map((s) => h("li", {}, `${s.display_name || s.surface} from ${s.app.replace("apps/", "")}`))));
+  }
+  if (p.role !== "guest") {
+    parts.push(
+      h("h2", {}, "Apps that can see their own records"),
+      grants.results.length
+        ? h("ul", {}, ...grants.results.map((g) => h("li", {}, g.app.replace("apps/", ""), " ", h("button", { class: "link", onclick: action(async () => { await api("DELETE", g.path); route(); }) }, "Stop"))))
+        : h("p", { class: "muted" }, "None. Apps see household records only."),
+    );
+  }
+  parts.push(
+    h("h2", {}, "Take away access"),
+    h("p", {}, "Signs them out everywhere and cancels their invites and passkeys."),
+    h("div", { class: "row" }, h("button", {
+      class: "danger",
+      onclick: action(async () => {
+        if (!confirm(`Sign ${p.display_name} out everywhere?`)) return;
+        await api("POST", `people/${id}:revokeAllAccess`, {});
+        route();
+      }),
+    }, "Take away all access")),
+  );
+  show(...parts);
+}
+
+// ---------- apps ----------
+
+async function appsView() {
+  const apps = (await api("GET", "apps")).results;
+  const picker = h("input", { type: "file", webkitdirectory: true, multiple: true });
+  const out = h("div");
+  picker.addEventListener("change", async () => {
+    out.replaceChildren(h("p", { class: "muted" }, "Checking…"));
+    try {
+      const files = await readBundle(picker.files);
+      const preview = await api("POST", "apps:previewInstall", { files });
+      out.replaceChildren(installCard(preview, files));
+    } catch (e) {
+      out.replaceChildren(errorBox(e));
+    }
+  });
+  show(
+    h("h1", {}, "Apps"),
+    apps.length
+      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"))), h("tbody", {}, ...apps.map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/apps/${a.id}` }, a.display_name)), h("td", {}, a.version || "Token only"), h("td", { class: "muted" }, when(a.create_time)))))))
+      : h("p", { class: "muted" }, "No apps yet."),
+    h("h2", {}, "Install an app"),
+    h("div", { class: "card" }, h("p", {}, "Choose the app's folder (the one with manifest.json). You'll see what it asks for before anything is installed."), picker, out),
+  );
+}
+
+async function readBundle(fileList) {
+  const files = {};
+  const list = Array.from(fileList);
+  if (!list.length) throw new Error("Choose a folder.");
+  const root = (list[0].webkitRelativePath || list[0].name).split("/")[0];
+  for (const f of list) {
+    let path = f.webkitRelativePath || f.name;
+    if (path.startsWith(root + "/")) path = path.slice(root.length + 1);
+    if (path.split("/").some((seg) => seg.startsWith("."))) continue;
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    files[path] = btoa(bin);
+  }
+  if (!files["manifest.json"]) throw new Error("That folder has no manifest.json.");
+  return files;
+}
+
+function installCard(preview, files) {
+  return h(
+    "div",
+    { class: "card" },
+    h("h2", {}, preview.current_version ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
+    h("p", {}, "It will be able to:"),
+    h("ul", {}, ...preview.permissions.map((p) => h("li", {}, p))),
+    preview.new_scopes.length && preview.current_version ? h("p", { class: "banner warn" }, `New in this version: ${preview.new_scopes.join(", ")}`) : null,
+    h("div", { class: "row" }, h("button", {
+      class: "primary",
+      onclick: action(async () => {
+        const app = await api("POST", "apps:install", { files });
+        location.hash = `#/apps/${app.id}`;
+      }),
+    }, preview.current_version ? "Upgrade" : "Install")),
+  );
+}
+
+async function appView(id) {
+  const [app, versions, runs] = await Promise.all([
+    api("GET", `apps/${id}`),
+    api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
+    api("GET", `apps/${id}/runs`).catch(() => ({ results: [] })),
+  ]);
+  const origin = location.origin.replace("://", `://${id}.apps.`);
+  show(
+    h("p", {}, h("a", { href: "#/apps" }, "← Apps")),
+    h("h1", {}, app.display_name),
+    h("p", { class: "muted" }, app.version ? `Version ${app.version}` : "An app with a token, not an installed bundle"),
+    app.version ? h("div", { class: "row" }, h("a", { class: "button primary", href: `${origin}/`, target: "_blank", rel: "noopener" }, "Open")) : null,
+    h("h2", {}, "It can"),
+    h("ul", {}, ...app.scopes.map((s) => h("li", {}, h("code", {}, s)))),
+    versions.results.length > 1
+      ? [h("h2", {}, "Versions"), h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...versions.results.map((v) => h("tr", {}, h("td", {}, v.version), h("td", { class: "muted" }, when(v.install_time || v.create_time)), h("td", {}, v.version === app.version ? "Installed" : h("button", { onclick: action(async () => { await api("POST", `apps/${id}:rollback`, { version: v.version }); route(); }) }, "Switch to this")))))))]
+      : null,
+    h("h2", {}, "Recent runs"),
+    runs.results.length
+      ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...runs.results.slice(0, 20).map((r) => h("tr", {}, h("td", {}, r.handler), h("td", {}, h("span", { class: `pill ${r.status === "failed" ? "failed" : ""}` }, r.status)), h("td", { class: "muted" }, `${words(r.event_type)} · ${when(r.start_time)}`), h("td", {}, h("details", {}, h("summary", {}, "Details"), h("pre", {}, [r.error, ...(r.logs || []), r.result !== undefined ? JSON.stringify(r.result, null, 2) : ""].filter(Boolean).join("\n")))))))))
+      : h("p", { class: "muted" }, "No runs yet."),
+    h("h2", {}, "Remove"),
+    h(
+      "div",
+      { class: "row" },
+      h("button", { onclick: action(async () => { const data = await api("GET", `apps/${id}:exportData`); download(`${id}-data.json`, JSON.stringify(data, null, 2)); }) }, "Download its data"),
+      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name}? Its notes on your records stay.`)) return; await api("POST", `apps/${id}:uninstall`, { data: "keep" }); location.hash = "#/apps"; }) }, "Uninstall"),
+      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name} and remove everything it added?`)) return; await api("POST", `apps/${id}:uninstall`, { data: "delete" }); location.hash = "#/apps"; }) }, "Uninstall and remove its data"),
+    ),
+  );
+}
+
+function download(name, text) {
+  const a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "application/json" })), download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+// ---------- proposals ----------
+
+async function proposalsView() {
+  const all = (await api("GET", "proposals")).results;
+  const open = all.filter((p) => p.state === "open");
+  const rest = all.filter((p) => p.state !== "open");
+  const list = (items) => h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...items.map((p) => h("tr", {}, h("td", {}, h("a", { href: `#/proposals/${p.id}` }, p.title)), h("td", {}, h("span", { class: `pill ${p.state}` }, p.state)), h("td", { class: "muted" }, `${p.proposer} · ${when(p.create_time)}`))))));
+  show(
+    h("h1", {}, "Proposals"),
+    h("p", { class: "muted" }, "Agents and family members suggest changes here. Nothing happens until you approve."),
+    open.length ? list(open) : h("p", {}, "Nothing waiting."),
+    rest.length ? [h("h2", {}, "Earlier"), list(rest)] : null,
+  );
+}
+
+async function proposalView(id) {
+  const p = await api("GET", `proposals/${id}`);
+  const reason = h("input", { placeholder: "Optional" });
+  let preview;
+  if (Array.isArray(p.preview)) {
+    preview = p.preview.map((c) =>
+      h("div", { class: "card" }, h("p", {}, h("strong", {}, title(c.op)), " ", h("code", {}, c.path)),
+        h("div", { class: "grid" },
+          c.before ? h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(c.before, null, 2))) : null,
+          c.after ? h("div", {}, h("p", { class: "muted" }, "After"), h("pre", {}, JSON.stringify(c.after, null, 2))) : null)));
+  } else if (p.preview && p.preview.permissions) {
+    preview = h("div", { class: "card" }, h("p", {}, `${p.preview.display_name} ${p.preview.version}${p.preview.current_version ? ` (now ${p.preview.current_version})` : ""} will be able to:`), h("ul", {}, ...p.preview.permissions.map((x) => h("li", {}, x))));
+  } else {
+    preview = h("pre", {}, JSON.stringify(p.preview, null, 2));
+  }
+  show(
+    h("p", {}, h("a", { href: "#/proposals" }, "← Proposals")),
+    h("h1", {}, p.title),
+    h("p", {}, h("span", { class: `pill ${p.state}` }, p.state), " ", h("span", { class: "muted" }, `from ${p.proposer} · ${when(p.create_time)}`)),
+    p.summary ? h("p", {}, p.summary) : null,
+    h("h2", {}, "What would change"),
+    preview,
+    p.reason ? h("p", {}, `Reason: ${p.reason}`) : null,
+    p.state === "open"
+      ? h("div", { class: "card" },
+          h("div", { class: "row" },
+            h("button", { class: "primary", onclick: action(async () => { await api("POST", `proposals/${id}:approve`, {}); route(); }) }, "Approve"),
+            h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:reject`, { reason: reason.value }); route(); }) }, "Turn down")),
+          label("Why turn it down?", reason))
+      : null,
+    p.state === "applied" ? h("div", { class: "row" }, h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:revert`, {}); route(); }) }, "Undo")) : null,
+  );
+}
+
+// ---------- outbox ----------
+
+async function outboxView() {
+  const [pending, recent, people] = await Promise.all([
+    api("GET", "notifications?state=pending"),
+    api("GET", "notifications"),
+    api("GET", "people?max_page_size=200"),
+  ]);
+  const names = Object.fromEntries(people.results.map((p) => [p.path, p.display_name]));
+  const sent = recent.results.filter((n) => n.state !== "pending").slice(0, 20);
+  show(
+    h("h1", {}, "Messages to send"),
+    h("p", { class: "muted" }, "Apps leave messages here. Copy each one into the text or chat you already use with that person, then mark it sent."),
+    pending.results.length
+      ? pending.results.map((n) => {
+          const text = n.link ? `${n.message}\n${n.link}` : n.message;
+          return h("div", { class: "card" },
+            h("p", {}, h("strong", {}, `To ${names[n.person] || n.person}`), h("span", { class: "muted" }, ` · from ${n.app.replace("apps/", "")} · ${when(n.create_time)}`)),
+            h("pre", {}, text),
+            h("div", { class: "row" },
+              h("button", { class: "primary", onclick: (e) => copy(text, e.currentTarget) }, "Copy"),
+              h("button", { onclick: action(async () => { await api("POST", `notifications/${n.id}:markSent`, {}); refreshBadges(); route(); }) }, "Mark sent")));
+        })
+      : h("p", {}, "Nothing to send."),
+    sent.length ? [h("h2", {}, "Sent"), h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...sent.map((n) => h("tr", {}, h("td", {}, names[n.person] || n.person), h("td", {}, n.message), h("td", {}, h("span", { class: `pill ${n.state === "failed" ? "failed" : ""}` }, n.state === "sent" ? (n.channel === "email" ? "emailed" : "sent") : n.state)))))))] : null,
+  );
+}
+
+// ---------- settings ----------
+
+async function settingsView() {
+  const [email, events] = await Promise.all([
+    api("GET", "homestead/email-settings").catch(() => ({})),
+    api("GET", "auth-events").catch(() => ({ results: [] })),
+  ]);
+  const nameIn = h("input", { value: state.homestead.display_name || "" });
+  const choice = (value, head, text) =>
+    h("label", { class: "choice" }, h("input", { type: "radio", name: "access", value, checked: state.homestead.remote_access === value }), h("span", {}, h("strong", {}, head), h("br"), h("span", { class: "muted" }, text)));
+  const s = email.settings || {};
+  const host = h("input", { value: s.smtp_host || "", placeholder: "smtp.example.com" });
+  const port = h("input", { value: s.smtp_port || 587, inputmode: "numeric" });
+  const user = h("input", { value: s.username || "", autocomplete: "off" });
+  const pass = h("input", { type: "password", placeholder: s.smtp_host ? "Unchanged" : "", autocomplete: "new-password" });
+  const from = h("input", { value: s.from_address || "", placeholder: "home@example.com" });
+  const saved = h("div");
+  show(
+    h("h1", {}, "Settings"),
+    h("div", { class: "card" },
+      label("Name", nameIn),
+      h("p", { class: "muted" }, "Who can reach your Homestead"),
+      choice("local", "Just this network", "Phones and computers at home. Nothing leaves the house."),
+      choice("tailscale", "This network and Tailscale", "For family members who have Tailscale set up."),
+      choice("relay", "Anywhere, through the front door", "Guests open links from anywhere. The front door passes traffic along and can't read it."),
+      h("div", { class: "row" }, h("button", {
+        class: "primary",
+        onclick: action(async () => {
+          const access = document.querySelector('input[name="access"]:checked');
+          state.homestead = await api("PATCH", "homestead", { display_name: nameIn.value.trim(), remote_access: access ? access.value : "local" });
+          $("#brand-name").textContent = state.homestead.display_name;
+          saved.replaceChildren(h("p", {}, "Saved."));
+        }),
+      }, "Save")),
+      saved),
+    h("h2", {}, "Email"),
+    h("div", { class: "card" },
+      h("p", { class: "muted" }, "Optional. With email set up, messages to people with an email address are sent for you."),
+      label("Mail server", host), label("Port", port), label("Username", user), label("Password", pass), label("Send from", from),
+      h("div", { class: "row" }, h("button", {
+        onclick: action(async (ev) => {
+          const body = { smtp_host: host.value.trim(), smtp_port: Number(port.value) || 587, username: user.value.trim(), from_address: from.value.trim() };
+          if (pass.value) body.password = pass.value;
+          await api("PATCH", "homestead/email-settings", body);
+          ev.currentTarget.textContent = "Saved";
+        }),
+      }, "Save email settings"))),
+    h("h2", {}, "Sign-ins and access changes"),
+    h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...events.results.slice(0, 50).map((e) => h("tr", {}, h("td", { class: "muted" }, when(e.create_time)), h("td", {}, e.actor), h("td", {}, words(e.action.replace(".", " "))), h("td", {}, e.target)))))),
+  );
+}
+
+boot();

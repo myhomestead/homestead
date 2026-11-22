@@ -140,8 +140,38 @@ pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
     }
     match app_from_host(&host) {
         Some(app) => serve(&hub, app, req.uri().path()).unwrap_or_else(IntoResponse::into_response),
-        None => {
+        None => console(req.uri().path()).unwrap_or_else(|| {
             ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()
-        }
+        }),
     }
+}
+
+const CONSOLE_HTML: &str = include_str!("../console/index.html");
+const CONSOLE_JS: &str = include_str!("../console/app.js");
+const CONSOLE_CSS: &str = include_str!("../console/style.css");
+
+/// The console: the hub's own pages for running your Homestead, at `/`.
+fn console(path: &str) -> Option<Response> {
+    let (body, kind) = match path {
+        "/" | "/index.html" => (CONSOLE_HTML, "text/html; charset=utf-8"),
+        "/console/app.js" => (CONSOLE_JS, "text/javascript; charset=utf-8"),
+        "/console/style.css" => (CONSOLE_CSS, "text/css; charset=utf-8"),
+        _ => return None,
+    };
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    let set = |h: &mut axum::http::HeaderMap, k: header::HeaderName, v: &'static str| {
+        h.insert(k, axum::http::HeaderValue::from_static(v));
+    };
+    set(h, header::CONTENT_TYPE, kind);
+    set(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(
+        h,
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; \
+         connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    );
+    set(h, header::REFERRER_POLICY, "no-referrer");
+    set(h, header::CACHE_CONTROL, "no-cache");
+    Some(res)
 }
