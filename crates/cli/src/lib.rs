@@ -1,0 +1,407 @@
+//! `homestead`: make, try and ship Homestead apps from a folder.
+//!
+//! ```text
+//! homestead login --hub http://localhost:8787 --token hsa_…   save where and who
+//! homestead new chores                                         start an app folder
+//! homestead validate [dir]                                     check it, offline
+//! homestead dev [dir]                                          run it in a sandbox, reinstalling on save
+//! homestead run <handler> [dir] [--input JSON]                 run a handler in the dev sandbox
+//! homestead deploy [dir] [--yes]                               install it (admins) or propose it
+//! ```
+//!
+//! These are the same steps the MCP tools give agents, for people who'd
+//! rather type.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use base64::Engine;
+use homestead_core::app::{Files, Manifest};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Config {
+    pub hub: String,
+    pub token: String,
+}
+
+pub fn config_path() -> PathBuf {
+    let base = std::env::var_os("HOMESTEAD_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("homestead"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".homestead"));
+    base.join("config.json")
+}
+
+pub fn load_config() -> Result<Config> {
+    let path = config_path();
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        "not logged in; run `homestead login --hub <url> --token <token>`".to_string()
+    })?;
+    serde_json::from_str(&text).map_err(|e| format!("{} is broken: {e}", path.display()))
+}
+
+pub fn save_config(c: &Config) -> Result<PathBuf> {
+    let path = config_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(c).expect("json"))
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+/// A small client for the hub's API.
+pub struct Client {
+    pub base: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn new(hub: &str, token: &str) -> Client {
+        Client {
+            base: hub.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(60))
+                .build(),
+        }
+    }
+
+    pub fn with_base(&self, base: String, token: String) -> Client {
+        Client {
+            base,
+            token,
+            agent: self.agent.clone(),
+        }
+    }
+
+    /// Calls `{base}/{path}` and returns the JSON body, or the problem's detail.
+    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+        let req = self
+            .agent
+            .request(method, &url)
+            .set("authorization", &format!("Bearer {}", self.token));
+        let res = match body {
+            Some(b) => req.send_json(b.clone()),
+            None => req.call(),
+        };
+        match res {
+            Ok(r) => r.into_json().map_err(|e| e.to_string()),
+            Err(ureq::Error::Status(code, r)) => {
+                let v: Value = r.into_json().unwrap_or(Value::Null);
+                Err(format!(
+                    "{code}: {}",
+                    v["detail"]
+                        .as_str()
+                        .or(v["title"].as_str())
+                        .unwrap_or("request failed")
+                ))
+            }
+            Err(e) => Err(format!("can't reach {}: {e}", self.base)),
+        }
+    }
+}
+
+const SKIP: &[&str] = &[".git", "node_modules", ".homestead-dev.json", ".DS_Store"];
+
+/// Reads an app folder into bundle files.
+pub fn read_bundle(dir: &Path) -> Result<Files> {
+    fn walk(root: &Path, dir: &Path, out: &mut Files) -> Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| format!("can't read {}: {e}", dir.display()))?
+            .filter_map(|e| e.ok())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if SKIP.contains(&name.as_str()) || name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out)?;
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, std::fs::read(&path).map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Files::new();
+    walk(dir, dir, &mut files)?;
+    if !files.contains_key("manifest.json") {
+        return Err(format!(
+            "{} has no manifest.json; start one with `homestead new <id>`",
+            dir.display()
+        ));
+    }
+    Ok(files)
+}
+
+/// Checks a bundle without a hub. Returns the permission list.
+pub fn validate(files: &Files) -> Result<Vec<String>> {
+    let manifest = Manifest::parse(&files["manifest.json"]).map_err(|e| e.to_string())?;
+    manifest.validate(files).map_err(|e| e.to_string())?;
+    Ok(manifest.permission_summary())
+}
+
+pub fn encode(files: &Files) -> Value {
+    let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let map: serde_json::Map<String, Value> = files
+        .iter()
+        .map(|(k, v)| (k.clone(), enc(v).into()))
+        .collect();
+    json!({"files": map})
+}
+
+/// The bundle with its version replaced, for repeated dev installs.
+pub fn with_version(files: &Files, version: &str) -> Result<Files> {
+    let mut manifest: Value =
+        serde_json::from_slice(&files["manifest.json"]).map_err(|e| e.to_string())?;
+    manifest["version"] = version.into();
+    let mut out = files.clone();
+    out.insert(
+        "manifest.json".into(),
+        serde_json::to_vec_pretty(&manifest).expect("json"),
+    );
+    Ok(out)
+}
+
+/// Writes a starter app into `dir/<id>`.
+pub fn new_app(dir: &Path, id: &str) -> Result<PathBuf> {
+    homestead_core::ids::validate(id).map_err(|e| e.to_string())?;
+    let root = dir.join(id);
+    if root.exists() {
+        return Err(format!("{} already exists", root.display()));
+    }
+    let name: String = id
+        .split('-')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let manifest = json!({
+        "manifest_version": 1,
+        "id": id,
+        "display_name": name,
+        "version": "0.1.0",
+        "description": "What this app does, in a sentence.",
+        "permissions": ["events:read"],
+        "pages": {"entry": "index.html"},
+        "handlers": [{"id": "hello", "file": "handlers/hello.js"}]
+    });
+    let files: BTreeMap<&str, String> = BTreeMap::from([
+        ("manifest.json", serde_json::to_string_pretty(&manifest).expect("json") + "\n"),
+        (
+            "index.html",
+            format!(
+                r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{name}</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <h1>{name}</h1>
+    <ul id="events"></ul>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
+"#
+            ),
+        ),
+        (
+            "app.js",
+            r#"import { connect } from "/_homestead/sdk.js";
+
+const homestead = await connect();
+const { results } = await homestead.records.list("events", { order_by: "start_time", max_page_size: 20 });
+const list = document.getElementById("events");
+for (const event of results) {
+  const item = document.createElement("li");
+  item.textContent = `${event.title} · ${new Date(event.start_time).toLocaleString()}`;
+  list.append(item);
+}
+"#
+            .to_string(),
+        ),
+        (
+            "style.css",
+            "body { font: 17px/1.5 system-ui, sans-serif; margin: 0; }\nmain { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }\n".to_string(),
+        ),
+        (
+            "handlers/hello.js",
+            r#"// Runs in the hub's sandbox. Try: homestead run hello
+function run(event) {
+  const { results } = homestead.records.list("events", { max_page_size: 5 });
+  homestead.log(`there are at least ${results.length} events`);
+  return { event: event.type, events: results.map((e) => e.title) };
+}
+"#
+            .to_string(),
+        ),
+    ]);
+    for (path, content) in files {
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().expect("parent")).map_err(|e| e.to_string())?;
+        std::fs::write(&p, content).map_err(|e| e.to_string())?;
+    }
+    Ok(root)
+}
+
+/// The dev sandbox remembered for a folder.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DevState {
+    pub sandbox: String,
+    pub api_base: String,
+    pub token: String,
+    pub app: String,
+    pub installs: u32,
+}
+
+fn dev_state_path(dir: &Path) -> PathBuf {
+    dir.join(".homestead-dev.json")
+}
+
+pub fn load_dev(dir: &Path) -> Option<DevState> {
+    serde_json::from_str(&std::fs::read_to_string(dev_state_path(dir)).ok()?).ok()
+}
+
+fn save_dev(dir: &Path, s: &DevState) -> Result<()> {
+    std::fs::write(
+        dev_state_path(dir),
+        serde_json::to_string_pretty(s).expect("json"),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Makes (or reuses) a sandbox for the folder and installs the app there.
+/// Each install gets the next dev version, so the manifest needn't change.
+pub fn dev_install(client: &Client, dir: &Path) -> Result<(DevState, Value)> {
+    let files = read_bundle(dir)?;
+    validate(&files)?;
+    let manifest = Manifest::parse(&files["manifest.json"]).map_err(|e| e.to_string())?;
+    let mut state = match load_dev(dir) {
+        Some(s)
+            if s.app == manifest.id
+                && client
+                    .with_base(s.api_base.clone(), s.token.clone())
+                    .call("GET", "sessions/current", None)
+                    .is_ok() =>
+        {
+            s
+        }
+        _ => {
+            let sb = client.call("POST", "v1/sandboxes", Some(&json!({"copy_apps": true})))?;
+            DevState {
+                sandbox: sb["id"].as_str().unwrap_or_default().into(),
+                api_base: sb["api_base"].as_str().unwrap_or_default().into(),
+                token: sb["token"].as_str().unwrap_or_default().into(),
+                app: manifest.id.clone(),
+                installs: 0,
+            }
+        }
+    };
+    state.installs += 1;
+    let (major, minor, _) = homestead_core::app::version_key(&manifest.version);
+    let version = format!("{major}.{minor}.{}", 1000 + state.installs);
+    let sandbox = client.with_base(state.api_base.clone(), state.token.clone());
+    let installed = sandbox.call(
+        "POST",
+        "apps:install",
+        Some(&encode(&with_version(&files, &version)?)),
+    )?;
+    save_dev(dir, &state)?;
+    Ok((state, installed))
+}
+
+/// Runs a handler in the folder's dev sandbox.
+pub fn dev_run(client: &Client, dir: &Path, handler: &str, input: Value) -> Result<Value> {
+    let state = load_dev(dir).ok_or("no dev sandbox yet; run `homestead dev` first")?;
+    client
+        .with_base(state.api_base.clone(), state.token.clone())
+        .call(
+            "POST",
+            &format!("apps/{}:runHandler", state.app),
+            Some(&json!({"handler": handler, "input": input})),
+        )
+}
+
+/// The newest modification time under a folder, to notice saves.
+pub fn newest_change(dir: &Path) -> SystemTime {
+    fn walk(dir: &Path, newest: &mut SystemTime) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, newest);
+            } else if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                if t > *newest {
+                    *newest = t;
+                }
+            }
+        }
+    }
+    let mut newest = SystemTime::UNIX_EPOCH;
+    walk(dir, &mut newest);
+    newest
+}
+
+/// Previews a deploy: what the admin will approve.
+pub fn deploy_preview(client: &Client, dir: &Path) -> Result<Value> {
+    let files = read_bundle(dir)?;
+    validate(&files)?;
+    client.call("POST", "v1/apps:previewInstall", Some(&encode(&files)))
+}
+
+/// Installs directly as an admin, or proposes when the token can't install.
+pub fn deploy(client: &Client, dir: &Path) -> Result<Value> {
+    let files = read_bundle(dir)?;
+    validate(&files)?;
+    let bundle = encode(&files);
+    match client.call("POST", "v1/apps:install", Some(&bundle)) {
+        Ok(app) => Ok(json!({"installed": app})),
+        Err(e) if e.starts_with("403") => {
+            let manifest = Manifest::parse(&files["manifest.json"]).map_err(|e| e.to_string())?;
+            let mut body = bundle;
+            body["kind"] = "app_install".into();
+            body["title"] =
+                format!("Install {} {}", manifest.display_name, manifest.version).into();
+            body["summary"] = manifest.description.clone().into();
+            Ok(json!({"proposed": client.call("POST", "v1/proposals", Some(&body))?}))
+        }
+        Err(e) => Err(e),
+    }
+}

@@ -11,12 +11,28 @@ This repo is early. Today it has the core data store, its API and sign-in.
 The desktop app, the relay ("front door"), sharing and agents come next. See
 [docs/architecture.md](docs/architecture.md) for the design.
 
+## Make an app
+
+```sh
+cargo install --path crates/cli        # puts `homestead` on your PATH
+homestead login --hub http://localhost:8787 --token <admin or builder token>
+homestead new chores && cd chores      # a starter page, handler and manifest
+homestead dev                          # runs it in a sandbox with sample data, reinstalling on save
+homestead run hello                    # runs a handler there
+homestead deploy                       # installs it (admins), or proposes it (agents)
+```
+
+Agents do the same over MCP; see [docs/agents.md](docs/agents.md). The full
+app guide is [docs/apps.md](docs/apps.md).
+
 ## Layout
 
 | Path | What it is |
 | --- | --- |
 | `crates/core` | The data store: SQLite, v1 core types, revisions, soft delete, CEL filters |
-| `crates/hub` | `homestead-hub`, which serves the API over the store |
+| `crates/hub` | `homestead-hub`: the API, sign-in, app runtime, sharing, sandboxes, proposals, MCP |
+| `crates/cli` | `homestead`, the developer CLI |
+| `sdk/js` | The JavaScript SDK for app pages, and types for handlers |
 | `docs/` | Architecture and decisions |
 
 ## Run it
