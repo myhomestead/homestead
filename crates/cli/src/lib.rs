@@ -1,7 +1,8 @@
 //! `homestead`: make, try and ship Homestead apps from a folder.
 //!
 //! ```text
-//! homestead login --hub http://localhost:8787 --token hsa_…   save where and who
+//! homestead login --hub http://localhost:8787               sign in through your Homestead
+//! homestead login --hub … --token hsa_…                      or save a token
 //! homestead new chores                                         start an app folder
 //! homestead validate [dir]                                     check it, offline
 //! homestead dev [dir]                                          run it in a sandbox, reinstalling on save
@@ -21,12 +22,20 @@ use homestead_core::app::{Files, Manifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub mod oauth;
+
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
     pub hub: String,
     pub token: String,
+    /// Set when signed in through the browser: lets the CLI renew the
+    /// hour-long access token without asking again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
 }
 
 pub fn config_path() -> PathBuf {
@@ -41,9 +50,8 @@ pub fn config_path() -> PathBuf {
 
 pub fn load_config() -> Result<Config> {
     let path = config_path();
-    let text = std::fs::read_to_string(&path).map_err(|_| {
-        "not logged in; run `homestead login --hub <url> --token <token>`".to_string()
-    })?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| "not logged in; run `homestead login --hub <url>`".to_string())?;
     serde_json::from_str(&text).map_err(|e| format!("{} is broken: {e}", path.display()))
 }
 
@@ -65,40 +73,80 @@ pub fn save_config(c: &Config) -> Result<PathBuf> {
 /// A small client for the hub's API.
 pub struct Client {
     pub base: String,
-    token: String,
+    token: std::sync::Mutex<String>,
     agent: ureq::Agent,
+    /// When signed in through the browser, how to renew the token.
+    renew: Option<std::sync::Mutex<Config>>,
 }
 
 impl Client {
     pub fn new(hub: &str, token: &str) -> Client {
         Client {
             base: hub.trim_end_matches('/').to_string(),
-            token: token.to_string(),
+            token: std::sync::Mutex::new(token.to_string()),
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(60))
                 .build(),
+            renew: None,
         }
+    }
+
+    /// A client for saved settings. If they came from signing in, an
+    /// expired access token is renewed (and saved) on the first 401.
+    pub fn from_config(c: Config) -> Client {
+        let mut client = Client::new(&c.hub, &c.token);
+        if c.refresh_token.is_some() {
+            client.renew = Some(std::sync::Mutex::new(c));
+        }
+        client
     }
 
     pub fn with_base(&self, base: String, token: String) -> Client {
         Client {
             base,
-            token,
+            token: std::sync::Mutex::new(token),
             agent: self.agent.clone(),
+            renew: None,
         }
     }
 
     /// Calls `{base}/{path}` and returns the JSON body, or the problem's detail.
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        match self.send(method, path, body) {
+            Err(ureq::Error::Status(401, _)) if self.renew.is_some() => {
+                let renew = self.renew.as_ref().expect("checked");
+                let mut c = renew.lock().unwrap_or_else(|e| e.into_inner());
+                oauth::refresh(&mut c)?;
+                save_config(&c)?;
+                *self.token.lock().unwrap_or_else(|e| e.into_inner()) = c.token.clone();
+                drop(c);
+                self.finish(self.send(method, path, body))
+            }
+            res => self.finish(res),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> std::result::Result<ureq::Response, ureq::Error> {
         let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+        let token = self.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let req = self
             .agent
             .request(method, &url)
-            .set("authorization", &format!("Bearer {}", self.token));
-        let res = match body {
+            .set("authorization", &format!("Bearer {token}"));
+        match body {
             Some(b) => req.send_json(b.clone()),
             None => req.call(),
-        };
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(&self, res: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
         match res {
             Ok(r) => r.into_json().map_err(|e| e.to_string()),
             Err(ureq::Error::Status(code, r)) => {

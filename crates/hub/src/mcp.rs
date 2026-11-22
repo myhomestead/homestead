@@ -129,6 +129,8 @@ pub async fn handle(
 ) -> Response {
     let who = match require(&hub, &headers) {
         Ok(w) => w,
+        // Points MCP clients at how to sign in.
+        Err(e) if e.0.is_unauthenticated() => return crate::oauth::challenge(&hub, &headers, e),
         Err(e) => return e.into_response(),
     };
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {

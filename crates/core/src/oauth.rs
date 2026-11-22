@@ -1,0 +1,871 @@
+//! OAuth 2.1 for agents: how Claude Code and other MCP clients, and the
+//! `homestead` CLI, connect to a Homestead without anyone copying tokens.
+//!
+//! The hub is both the authorization server and the resource server. A
+//! client registers itself (RFC 7591), sends a person to the hub's approval
+//! page with PKCE (S256 only), and trades the code for an access token that
+//! lasts an hour and a refresh token that rotates on every use and lapses
+//! after 30 days unused. Reusing an old refresh token ends the connection,
+//! since it means a copy leaked.
+//!
+//! Each approval makes one **agent connection**, backed by an app with the
+//! builder scopes (schema, sandboxes, proposals): it works on sample data
+//! and can only suggest installs. A person may also let it read some real
+//! collections for a limited time.
+
+use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::auth::{hash_secret, Role};
+use crate::store::Store;
+use crate::{ids, schema, timefmt, Error, Result};
+
+pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    redirect_uris TEXT NOT NULL,
+    create_time   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_requests (
+    id             TEXT PRIMARY KEY,
+    client_id      TEXT NOT NULL,
+    redirect_uri   TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    state          TEXT,
+    scope          TEXT NOT NULL,
+    create_time    TEXT NOT NULL,
+    expire_time    TEXT NOT NULL,
+    code_hash      TEXT,
+    code_expire    TEXT,
+    connection_id  TEXT,
+    used           INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS agent_connections (
+    id             TEXT PRIMARY KEY,
+    client_id      TEXT NOT NULL,
+    app_id         TEXT NOT NULL,
+    person         TEXT NOT NULL,
+    scope          TEXT NOT NULL,
+    read_scopes    TEXT NOT NULL DEFAULT '[]',
+    read_until     TEXT,
+    refresh_hash   TEXT,
+    previous_hash  TEXT,
+    refresh_expire TEXT,
+    create_time    TEXT NOT NULL,
+    last_used_time TEXT,
+    revoke_time    TEXT
+);
+CREATE INDEX IF NOT EXISTS agent_connections_by_app ON agent_connections (app_id);
+"#;
+
+/// An access token lasts an hour.
+pub const ACCESS_SECONDS: i64 = 3600;
+/// A connection lapses after 30 days without a refresh.
+pub const REFRESH_SECONDS: i64 = 30 * 24 * 3600;
+/// A person has 10 minutes on the approval page, and the client 2 minutes
+/// to trade the code.
+const REQUEST_SECONDS: i64 = 600;
+const CODE_SECONDS: i64 = 120;
+/// The longest a person can let an agent read real data in one approval.
+pub const MAX_READ_SECONDS: i64 = 24 * 3600;
+
+/// What an approved agent may do: build in sandboxes and propose.
+pub const BUILD_SCOPES: &[&str] = &["schema:read", "sandboxes:write", "proposals:write"];
+/// The one OAuth scope clients ask for.
+pub const SCOPE: &str = "build";
+
+/// An OAuth error, as the token and authorization endpoints report it.
+#[derive(Debug)]
+pub struct OAuthError {
+    pub error: &'static str,
+    pub description: String,
+}
+
+fn oauth(error: &'static str, description: impl Into<String>) -> OAuthError {
+    OAuthError {
+        error,
+        description: description.into(),
+    }
+}
+
+impl From<Error> for OAuthError {
+    fn from(e: Error) -> Self {
+        oauth("server_error", e.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for OAuthError {
+    fn from(e: rusqlite::Error) -> Self {
+        oauth("server_error", e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Client {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Tokens {
+    pub access_token: String,
+    pub token_type: &'static str,
+    pub expires_in: i64,
+    pub refresh_token: String,
+    pub scope: String,
+}
+
+/// What the approval page shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct Request {
+    pub id: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uri: String,
+    /// Where the browser goes after approval: a host, or "this computer".
+    pub redirect_host: String,
+    pub loopback: bool,
+    pub scope: String,
+    pub expire_time: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Connection {
+    pub path: String,
+    pub id: String,
+    pub client_name: String,
+    pub app: String,
+    pub person: String,
+    pub read_scopes: Vec<String>,
+    pub read_until: Option<String>,
+    pub create_time: String,
+    pub last_used_time: Option<String>,
+}
+
+type CodeRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+type RefreshRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Loopback redirect URIs (RFC 8252) or HTTPS ones, with no fragment.
+fn redirect_ok(uri: &str) -> bool {
+    if uri.contains('#') || uri.len() > 500 {
+        return false;
+    }
+    if uri.starts_with("https://") {
+        return uri.len() > "https://".len();
+    }
+    let Some(rest) = uri.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.rsplit_once(':').map_or(
+        host,
+        |(h, p)| if p.parse::<u16>().is_ok() { h } else { host },
+    );
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn is_loopback(uri: &str) -> bool {
+    uri.starts_with("http://")
+}
+
+fn host_of(uri: &str) -> String {
+    uri.split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn pkce_ok(challenge: &str) -> bool {
+    (43..=128).contains(&challenge.len())
+        && challenge
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+}
+
+fn s256(verifier: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn secret(letter: char) -> String {
+    format!("hs{letter}_{}", ids::random(32))
+}
+
+/// Builds `redirect_uri` plus query parameters.
+pub fn redirect_with(uri: &str, params: &[(&str, &str)]) -> String {
+    let enc = |s: &str| {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    let query: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", enc(v)))
+        .collect();
+    let sep = if uri.contains('?') { '&' } else { '?' };
+    format!("{uri}{sep}{}", query.join("&"))
+}
+
+impl Store {
+    /// Dynamic client registration (RFC 7591). Clients are inert until a
+    /// person approves one.
+    pub fn register_client(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+    ) -> std::result::Result<Client, OAuthError> {
+        let name = name.trim();
+        let name = if name.is_empty() { "An agent" } else { name };
+        if name.chars().count() > 80 {
+            return Err(oauth("invalid_client_metadata", "client_name is too long"));
+        }
+        if redirect_uris.is_empty()
+            || redirect_uris.len() > 5
+            || !redirect_uris.iter().all(|u| redirect_ok(u))
+        {
+            return Err(oauth(
+                "invalid_redirect_uri",
+                "redirect_uris must be 1-5 https or loopback (http://localhost, http://127.0.0.1) addresses",
+            ));
+        }
+        let id = format!("hoc_{}", ids::random(24));
+        self.conn().execute(
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, serde_json::to_string(redirect_uris).expect("json"), timefmt::now()],
+        )?;
+        Ok(Client {
+            client_id: id,
+            client_name: name.to_string(),
+            redirect_uris: redirect_uris.to_vec(),
+        })
+    }
+
+    pub fn oauth_client(&self, id: &str) -> Result<Option<Client>> {
+        let row: Option<(String, String)> = self
+            .conn()
+            .query_row(
+                "SELECT name, redirect_uris FROM oauth_clients WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(name, uris)| Client {
+            client_id: id.to_string(),
+            client_name: name,
+            redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
+        }))
+    }
+
+    /// Checks a client and its redirect URI. Until both check out, errors go
+    /// to the person, never to the redirect URI.
+    pub fn check_redirect(&self, client_id: &str, redirect_uri: &str) -> Result<Client> {
+        let client = self.oauth_client(client_id)?.ok_or_else(|| {
+            Error::invalid("this agent isn't registered with your Homestead; try connecting again")
+        })?;
+        if !client.redirect_uris.iter().any(|u| u == redirect_uri) {
+            return Err(Error::invalid(
+                "this sign-in link doesn't match what the agent registered",
+            ));
+        }
+        Ok(client)
+    }
+
+    /// Starts an authorization request; the person approves it in the
+    /// console. The client and redirect URI must already be checked.
+    pub fn start_authorization(
+        &self,
+        client: &Client,
+        redirect_uri: &str,
+        code_challenge: &str,
+        method: &str,
+        state: Option<&str>,
+        scope: Option<&str>,
+    ) -> std::result::Result<String, OAuthError> {
+        if method != "S256" {
+            return Err(oauth(
+                "invalid_request",
+                "code_challenge_method must be S256",
+            ));
+        }
+        if !pkce_ok(code_challenge) {
+            return Err(oauth(
+                "invalid_request",
+                "code_challenge is missing or malformed",
+            ));
+        }
+        let scope = scope.unwrap_or(SCOPE).trim();
+        if !scope.split_whitespace().all(|s| s == SCOPE) {
+            return Err(oauth("invalid_scope", "the only scope is \"build\""));
+        }
+        let id = format!("ar{}", ids::random(20));
+        self.conn().execute(
+            "INSERT INTO oauth_requests (id, client_id, redirect_uri, code_challenge, state, scope, create_time, expire_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, client.client_id, redirect_uri, code_challenge, state, SCOPE, timefmt::now(), timefmt::after(REQUEST_SECONDS)],
+        )?;
+        Ok(id)
+    }
+
+    pub fn authorization_request(&self, id: &str) -> Result<Request> {
+        let row: Option<(String, String, String, String, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT client_id, redirect_uri, scope, expire_time, code_hash FROM oauth_requests WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let (client_id, redirect_uri, scope, expire_time, code) = row.ok_or_else(|| {
+            Error::NotFound("this sign-in request is gone; start again from the agent".into())
+        })?;
+        if code.is_some() || expire_time.as_str() <= timefmt::now().as_str() {
+            return Err(Error::FailedPrecondition(
+                "this sign-in request is used up or too old; start again from the agent".into(),
+            ));
+        }
+        let client = self
+            .oauth_client(&client_id)?
+            .ok_or_else(|| Error::NotFound("that agent is gone".into()))?;
+        Ok(Request {
+            id: id.to_string(),
+            client_id,
+            client_name: client.client_name,
+            redirect_host: if is_loopback(&redirect_uri) {
+                "this computer".into()
+            } else {
+                host_of(&redirect_uri)
+            },
+            loopback: is_loopback(&redirect_uri),
+            redirect_uri,
+            scope,
+            expire_time,
+        })
+    }
+
+    /// A person approves: makes the agent connection and returns where to
+    /// send the browser, with the code.
+    pub fn approve_authorization(
+        &self,
+        id: &str,
+        person: &str,
+        role: Role,
+        read: &[String],
+        read_seconds: i64,
+        issuer: &str,
+    ) -> Result<String> {
+        if role == Role::Guest {
+            return Err(Error::PermissionDenied(
+                "guests can't connect agents".into(),
+            ));
+        }
+        let req = self.authorization_request(id)?;
+        for c in read {
+            let coll = schema::collection(c)?;
+            if coll.name == "people" && role != Role::Admin {
+                return Err(Error::PermissionDenied(
+                    "only admins can let an agent read people".into(),
+                ));
+            }
+        }
+        if !read.is_empty() && !(60..=MAX_READ_SECONDS).contains(&read_seconds) {
+            return Err(Error::invalid(
+                "read access lasts between a minute and a day",
+            ));
+        }
+        let app = self.create_app(
+            Some(&ids::generate("ag")),
+            &req.client_name,
+            BUILD_SCOPES.iter().map(|s| s.to_string()).collect(),
+        )?;
+        let conn_id = ids::generate("ac");
+        let read_scopes: Vec<String> = read.iter().map(|c| format!("{c}:read")).collect();
+        let code = secret('c');
+        {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO agent_connections (id, client_id, app_id, person, scope, read_scopes, read_until, create_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    conn_id,
+                    req.client_id,
+                    app.id,
+                    person,
+                    req.scope,
+                    serde_json::to_string(&read_scopes).expect("json"),
+                    (!read.is_empty()).then(|| timefmt::after(read_seconds)),
+                    timefmt::now()
+                ],
+            )?;
+            conn.execute(
+                "UPDATE oauth_requests SET code_hash = ?2, code_expire = ?3, connection_id = ?4 WHERE id = ?1",
+                params![id, hash_secret(&code), timefmt::after(CODE_SECONDS), conn_id],
+            )?;
+        }
+        self.log_auth(
+            person,
+            "agent.connect",
+            &format!("agent-connections/{conn_id}"),
+        )?;
+        let state: Option<String> = self.conn().query_row(
+            "SELECT state FROM oauth_requests WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        let mut params = vec![("code", code.as_str()), ("iss", issuer)];
+        if let Some(s) = state.as_deref() {
+            params.push(("state", s));
+        }
+        Ok(redirect_with(&req.redirect_uri, &params))
+    }
+
+    /// A person says no: where to send the browser.
+    pub fn deny_authorization(&self, id: &str, issuer: &str) -> Result<String> {
+        let req = self.authorization_request(id)?;
+        let state: Option<String> = self.conn().query_row(
+            "SELECT state FROM oauth_requests WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        self.conn().execute(
+            "UPDATE oauth_requests SET expire_time = ?2 WHERE id = ?1",
+            params![id, timefmt::now()],
+        )?;
+        let mut params = vec![("error", "access_denied"), ("iss", issuer)];
+        if let Some(s) = state.as_deref() {
+            params.push(("state", s));
+        }
+        Ok(redirect_with(&req.redirect_uri, &params))
+    }
+
+    /// `grant_type=authorization_code`.
+    pub fn exchange_code(
+        &self,
+        code: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        verifier: &str,
+    ) -> std::result::Result<Tokens, OAuthError> {
+        let row: Option<CodeRow> = self
+            .conn()
+            .query_row(
+                "SELECT id, client_id, redirect_uri, code_challenge, code_expire, connection_id, used
+                 FROM oauth_requests WHERE code_hash = ?1",
+                params![hash_secret(code)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        let bad = || oauth("invalid_grant", "the code is wrong, used or too old");
+        let (id, cid, ruri, challenge, expire, connection, used) = row.ok_or_else(bad)?;
+        let connection = connection.ok_or_else(bad)?;
+        if used != 0 {
+            // A code used twice may have been stolen: end what it made.
+            self.revoke_connection(&connection)?;
+            return Err(bad());
+        }
+        self.conn().execute(
+            "UPDATE oauth_requests SET used = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        if expire
+            .as_deref()
+            .is_none_or(|t| t <= timefmt::now().as_str())
+            || cid != client_id
+            || ruri != redirect_uri
+        {
+            return Err(bad());
+        }
+        if s256(verifier) != challenge {
+            return Err(oauth("invalid_grant", "code_verifier doesn't match"));
+        }
+        self.issue_agent_tokens(&connection)
+    }
+
+    /// `grant_type=refresh_token`, rotating the refresh token.
+    pub fn refresh_agent(
+        &self,
+        refresh: &str,
+        client_id: &str,
+    ) -> std::result::Result<Tokens, OAuthError> {
+        let hash = hash_secret(refresh);
+        let row: Option<RefreshRow> = self
+            .conn()
+            .query_row(
+                "SELECT id, client_id, refresh_hash, previous_hash, refresh_expire, revoke_time FROM agent_connections
+                 WHERE refresh_hash = ?1 OR previous_hash = ?1",
+                params![hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let bad = || {
+            oauth(
+                "invalid_grant",
+                "this connection has ended; connect the agent again",
+            )
+        };
+        let (id, cid, current, _previous, expire, revoked) = row.ok_or_else(bad)?;
+        if revoked.is_some()
+            || cid != client_id
+            || expire
+                .as_deref()
+                .is_none_or(|t| t <= timefmt::now().as_str())
+        {
+            return Err(bad());
+        }
+        if current.as_deref() != Some(hash.as_str()) {
+            // An old refresh token came back: a copy leaked. End it.
+            self.revoke_connection(&id)?;
+            return Err(bad());
+        }
+        self.issue_agent_tokens(&id)
+    }
+
+    fn issue_agent_tokens(&self, connection: &str) -> std::result::Result<Tokens, OAuthError> {
+        let (app_id, scope): (String, String) = self
+            .conn()
+            .query_row(
+                "SELECT app_id, scope FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                params![connection],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| oauth("invalid_grant", "this connection has ended"))?;
+        let access = crate::auth::issue_kind(
+            &self.conn(),
+            "agent",
+            &format!("apps/{app_id}"),
+            Some(ACCESS_SECONDS),
+        )?;
+        let refresh = secret('r');
+        self.conn().execute(
+            "UPDATE agent_connections SET previous_hash = refresh_hash, refresh_hash = ?2, refresh_expire = ?3, last_used_time = ?4
+             WHERE id = ?1",
+            params![connection, hash_secret(&refresh), timefmt::after(REFRESH_SECONDS), timefmt::now()],
+        )?;
+        Ok(Tokens {
+            access_token: access.token,
+            token_type: "Bearer",
+            expires_in: ACCESS_SECONDS,
+            refresh_token: refresh,
+            scope,
+        })
+    }
+
+    /// Ends a connection: its tokens stop working and its agent app goes.
+    pub fn revoke_connection(&self, id: &str) -> Result<()> {
+        let app: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT app_id FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(app) = app else {
+            return Err(Error::NotFound(format!("agent-connections/{id} not found")));
+        };
+        self.conn().execute(
+            "UPDATE agent_connections SET revoke_time = ?2, refresh_hash = NULL, previous_hash = NULL WHERE id = ?1",
+            params![id, timefmt::now()],
+        )?;
+        let _ = self.delete_app(&app);
+        Ok(())
+    }
+
+    /// RFC 7009: revoke by access or refresh token. Unknown tokens are fine.
+    pub fn revoke_agent_token(&self, token: &str) -> Result<()> {
+        let hash = hash_secret(token);
+        let by_refresh: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT id FROM agent_connections WHERE (refresh_hash = ?1 OR previous_hash = ?1) AND revoke_time IS NULL",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = by_refresh {
+            return self.revoke_connection(&id);
+        }
+        let principal: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT principal FROM tokens WHERE hash = ?1 AND kind = 'agent'",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(app) = principal.as_deref().and_then(|p| p.strip_prefix("apps/")) {
+            let id: Option<String> = self
+                .conn()
+                .query_row(
+                    "SELECT id FROM agent_connections WHERE app_id = ?1 AND revoke_time IS NULL",
+                    params![app],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                return self.revoke_connection(&id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Connections still in force: everyone's, or one person's.
+    pub fn agent_connections(&self, person: Option<&str>) -> Result<Vec<Connection>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.app_id, c.person, c.read_scopes, c.read_until, c.create_time, c.last_used_time, a.display_name
+             FROM agent_connections c JOIN apps a ON a.id = c.app_id
+             WHERE c.revoke_time IS NULL AND (?1 IS NULL OR c.person = ?1)
+               AND c.refresh_expire > ?2
+             ORDER BY c.create_time DESC",
+        )?;
+        let rows = stmt.query_map(params![person, timefmt::now()], |r| {
+            let id: String = r.get(0)?;
+            let scopes: String = r.get(3)?;
+            Ok(Connection {
+                path: format!("agent-connections/{id}"),
+                id,
+                app: format!("apps/{}", r.get::<_, String>(1)?),
+                person: r.get(2)?,
+                read_scopes: serde_json::from_str(&scopes).unwrap_or_default(),
+                read_until: r.get(4)?,
+                create_time: r.get(5)?,
+                last_used_time: r.get(6)?,
+                client_name: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn agent_connection_owner(&self, id: &str) -> Result<String> {
+        self.conn()
+            .query_row(
+                "SELECT person FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("agent-connections/{id} not found")))
+    }
+}
+
+/// Read scopes an agent has right now, from an unexpired approval.
+pub(crate) fn temporary_scopes(conn: &rusqlite::Connection, app: &str) -> Result<Vec<String>> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT read_scopes, read_until FROM agent_connections WHERE app_id = ?1 AND revoke_time IS NULL",
+            params![app],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((scopes, Some(until))) if until.as_str() > timefmt::now().as_str() => {
+            serde_json::from_str(&scopes).unwrap_or_default()
+        }
+        _ => vec![],
+    })
+}
+
+/// The authorization server metadata (RFC 8414) for an issuer.
+pub fn server_metadata(issuer: &str) -> Value {
+    json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
+        "registration_endpoint": format!("{issuer}/oauth/register"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "revocation_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": [SCOPE],
+        "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirects() {
+        assert!(redirect_ok("http://localhost:33418/callback"));
+        assert!(redirect_ok("http://127.0.0.1/cb"));
+        assert!(redirect_ok("https://app.example.com/cb"));
+        assert!(!redirect_ok("http://evil.example.com/cb"));
+        assert!(!redirect_ok("http://localhost.evil.com/cb"));
+        assert!(!redirect_ok("https://app.example.com/cb#x"));
+        assert!(!redirect_ok("javascript:alert(1)"));
+        assert_eq!(
+            redirect_with(
+                "http://localhost:1/cb?a=1",
+                &[("code", "x y"), ("state", "s&t")]
+            ),
+            "http://localhost:1/cb?a=1&code=x%20y&state=s%26t"
+        );
+    }
+
+    #[test]
+    fn the_whole_flow_with_rotation_and_reuse_detection() {
+        let store = Store::open_in_memory().unwrap();
+        store.complete_setup("Ellis", "alex", "Alex").unwrap();
+        let client = store
+            .register_client("Claude Code", &["http://localhost:5555/callback".into()])
+            .unwrap();
+        let verifier = "a".repeat(50);
+        let challenge = s256(&verifier);
+        assert!(store
+            .start_authorization(
+                &client,
+                "http://localhost:5555/callback",
+                &challenge,
+                "plain",
+                None,
+                None
+            )
+            .is_err());
+        let req = store
+            .start_authorization(
+                &client,
+                "http://localhost:5555/callback",
+                &challenge,
+                "S256",
+                Some("st"),
+                Some("build"),
+            )
+            .unwrap();
+        let shown = store.authorization_request(&req).unwrap();
+        assert_eq!(shown.client_name, "Claude Code");
+        assert_eq!(shown.redirect_host, "this computer");
+
+        let to = store
+            .approve_authorization(
+                &req,
+                "people/alex",
+                Role::Admin,
+                &["receipts".into()],
+                3600,
+                "http://localhost:8787",
+            )
+            .unwrap();
+        assert!(
+            to.starts_with("http://localhost:5555/callback?code=hsc_") && to.contains("&state=st"),
+            "{to}"
+        );
+        let code = to
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(
+            store.authorization_request(&req).is_err(),
+            "used up once approved"
+        );
+
+        assert!(store
+            .exchange_code(
+                &code,
+                &client.client_id,
+                "http://localhost:5555/callback",
+                "wrong-verifier-wrong-verifier-wrong-verifier"
+            )
+            .is_err());
+        // The code was spent by that try, so even the right verifier fails now,
+        // and the connection it made is ended.
+        assert!(store
+            .exchange_code(
+                &code,
+                &client.client_id,
+                "http://localhost:5555/callback",
+                &verifier
+            )
+            .is_err());
+        assert!(store.agent_connections(None).unwrap().is_empty());
+
+        // Again, properly.
+        let req = store
+            .start_authorization(
+                &client,
+                "http://localhost:5555/callback",
+                &challenge,
+                "S256",
+                None,
+                None,
+            )
+            .unwrap();
+        let to = store
+            .approve_authorization(&req, "people/alex", Role::Admin, &[], 0, "x")
+            .unwrap();
+        let code = to
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        let t1 = store
+            .exchange_code(
+                &code,
+                &client.client_id,
+                "http://localhost:5555/callback",
+                &verifier,
+            )
+            .unwrap();
+        assert_eq!(t1.expires_in, 3600);
+        let who = store.authenticate(&t1.access_token).unwrap();
+        assert!(
+            !who.can(crate::auth::Access::Read, "receipts"),
+            "no real data without a read approval"
+        );
+
+        let t2 = store
+            .refresh_agent(&t1.refresh_token, &client.client_id)
+            .unwrap();
+        assert_ne!(t2.refresh_token, t1.refresh_token);
+        assert!(store.authenticate(&t2.access_token).is_ok());
+        // The old refresh token coming back ends the connection.
+        assert!(store
+            .refresh_agent(&t1.refresh_token, &client.client_id)
+            .is_err());
+        assert!(store
+            .refresh_agent(&t2.refresh_token, &client.client_id)
+            .is_err());
+        assert!(
+            store.authenticate(&t2.access_token).is_err(),
+            "its agent app is gone too"
+        );
+    }
+}

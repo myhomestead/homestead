@@ -868,8 +868,10 @@ dependencies = [
  "base64 0.22.1",
  "homestead-core",
  "homestead-hub",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "ureq",
 ]
@@ -916,6 +918,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-rustls",
  "tokio-util",

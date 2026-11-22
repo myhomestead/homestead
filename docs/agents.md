@@ -9,30 +9,63 @@ connects over MCP, builds in a sandbox, and proposes. A person approves.
 building skill:
 
 ```
-/plugin install homestead --marketplace rambleraptor/homestead2
+/plugin marketplace add rambleraptor/homestead2
+/plugin install homestead@homestead
 ```
 
-It asks for your Homestead's address and an agent token.
+It asks for your Homestead's address. Then `/mcp`, choose `homestead`, and
+sign in.
 
-**Any MCP client:** the server is `{homestead}/mcp` (Streamable HTTP) with
-`Authorization: Bearer <agent token>`. For example:
+**Any MCP client:** the server is `{homestead}/mcp` (Streamable HTTP). Clients
+that support MCP authorization sign in by themselves:
 
 ```sh
-claude mcp add --transport http homestead http://localhost:8787/mcp \
-  --header "Authorization: Bearer hsa_…"
+claude mcp add --transport http homestead http://localhost:8787/mcp
 ```
 
-**Agent tokens** come from an app with the builder scopes, made by an admin:
+**From a terminal:** `homestead login --hub http://localhost:8787` signs the
+CLI in the same way.
+
+## Signing in (OAuth)
+
+The hub is its own OAuth 2.1 authorization server, following the MCP
+authorization spec:
+
+- An unauthenticated `/mcp` call gets `401` with
+  `WWW-Authenticate: Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp", scope="build"`.
+- `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728) names the hub as
+  its authorization server; `/.well-known/oauth-authorization-server`
+  (RFC 8414) lists the endpoints and `S256`.
+- Clients register at `/oauth/register` (RFC 7591, public clients only).
+  Redirects must be HTTPS or this computer (`127.0.0.1`, `localhost`,
+  `[::1]`, any port), and must match exactly when used.
+- `/oauth/authorize` needs PKCE S256, `scope=build`, and a `resource` of
+  `{base}/mcp`. It sends the person to the console's approval page
+  (`#/authorize/{id}`), which says who is asking and where sign-in finishes.
+- Admins and members can approve; guests can't. Approving can also let the
+  agent read chosen collections for up to a day. Without that, an agent
+  only builds: `schema:read`, `sandboxes:write`, `proposals:write`.
+- `/oauth/token` swaps the code (good for two minutes, once) for an access
+  token (`hso_…`, one hour) and a refresh token (`hsr_…`). Refresh tokens
+  rotate on every use. A reused code or refresh token ends the connection.
+- A connection lapses after 30 days unused. People see theirs, and admins
+  everyone's, under Settings → Agents, and Disconnect ends one at once
+  (`DELETE /v1/agent-connections/{id}`). `/oauth/revoke` (RFC 7009) works too.
+
+`{base}` is the address the client used: `http://localhost:…` on the
+computer the hub runs on, otherwise the Homestead's own address.
+
+**Tokens instead:** for agents that can't sign in, an admin makes one in
+Settings → Agents, or by hand. These don't expire, so prefer signing in.
 
 ```sh
 curl -X POST 'localhost:8787/v1/apps?id=claude' -H "authorization: Bearer $ADMIN" \
   -H 'content-type: application/json' \
   -d '{"display_name": "Claude", "scopes": ["schema:read", "sandboxes:write", "proposals:write"]}'
 curl -X POST localhost:8787/v1/apps/claude:issueToken -H "authorization: Bearer $ADMIN"
+claude mcp add --transport http homestead http://localhost:8787/mcp \
+  --header "Authorization: Bearer hsa_…"
 ```
-
-Give an agent read scopes for real collections only if it needs real data;
-building needs none, since sandboxes have sample data.
 
 ## How agents learn the workflow
 
@@ -60,7 +93,7 @@ building needs none, since sandboxes have sample data.
 | `read_docs` | The building guide (`docs/building.md`), or the reference (`docs/apps.md`) with `topic: "reference"` |
 | `get_example` | A complete example app's files, or the list of examples |
 | `describe_homestead` | Core types and fields, installed apps and their permissions |
-| `list_records` | Real records the token may read |
+| `list_records` | Real records the agent may read |
 | `validate_app` | Checks a bundle and returns the admin's permission list, changing nothing |
 | `create_sandbox` | A throwaway Homestead with sample data |
 | `sandbox_install` | Installs a bundle (text files, plus optional base64 binaries) in a sandbox |

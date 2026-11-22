@@ -20,6 +20,7 @@ pub mod filter;
 pub mod ids;
 pub mod merge;
 pub mod notify;
+pub mod oauth;
 pub mod proposal;
 pub mod schema;
 pub mod seed;

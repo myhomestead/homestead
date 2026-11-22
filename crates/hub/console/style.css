@@ -57,3 +57,6 @@ pre.key { font-size: 18px; letter-spacing: 1px; text-align: center; }
 .choice-card { display: flex; flex-direction: column; gap: 8px; text-align: left; cursor: pointer; font: inherit; }
 .choice-card .good { color: #1f6f5c; }
 .choice-card .warn-text { color: #9a5b00; }
+.picks { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 4px 0 14px; }
+.pick { display: flex; gap: 6px; align-items: center; font-weight: 400; flex-direction: row; }
+.pick input { min-height: auto; }

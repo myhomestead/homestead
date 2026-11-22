@@ -3440,3 +3440,306 @@ fn the_built_in_examples_match_the_examples_folder() {
         "regenerate crates/hub/src/examples.rs after changing examples/"
     );
 }
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            let enc: String = v
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                        (b as char).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            format!("{k}={enc}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+async fn post_form(hub: &TestHub, path: &str, body: String) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let res = raw(hub, req).await;
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn agents_connect_by_signing_in_with_oauth() {
+    use base64::Engine;
+    use sha2::Digest;
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let june = hub.person(&admin, "june", "guest").await;
+    let get = |path: &str, host: &str| {
+        Request::builder()
+            .uri(path)
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // An MCP client with no token is told where to sign in.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "localhost:8787")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ))
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let challenge = res.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        challenge,
+        "Bearer resource_metadata=\"http://localhost:8787/.well-known/oauth-protected-resource/mcp\", scope=\"build\""
+    );
+
+    let res = raw(
+        &hub,
+        get(
+            "/.well-known/oauth-protected-resource/mcp",
+            "localhost:8787",
+        ),
+    )
+    .await;
+    let prm: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(prm["resource"], "http://localhost:8787/mcp");
+    assert_eq!(
+        prm["authorization_servers"],
+        json!(["http://localhost:8787"])
+    );
+    let res = raw(
+        &hub,
+        get("/.well-known/oauth-authorization-server", "localhost:8787"),
+    )
+    .await;
+    let asm: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(asm["issuer"], "http://localhost:8787");
+    assert_eq!(asm["code_challenge_methods_supported"], json!(["S256"]));
+
+    // Registration refuses redirects that aren't this computer or HTTPS.
+    let r = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({"client_name": "Evil", "redirect_uris": ["http://evil.example/cb"]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let redirect = "http://127.0.0.1:43123/callback";
+    let r = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({"client_name": "Claude Code", "redirect_uris": [redirect]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let client = r.body["client_id"].as_str().unwrap().to_string();
+
+    let verifier = "v".repeat(64);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let authorize = |client: &str, redirect: &str| {
+        format!(
+            "/oauth/authorize?response_type=code&client_id={client}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=xyz&scope=build&resource={}",
+            redirect.replace(':', "%3A").replace('/', "%2F"),
+            "http%3A%2F%2Flocalhost%3A8787%2Fmcp"
+        )
+    };
+    // A mismatched redirect never gets sent anywhere.
+    let res = raw(
+        &hub,
+        get(
+            &authorize(&client, "http://127.0.0.1:1/other"),
+            "localhost:8787",
+        ),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let res = raw(&hub, get(&authorize(&client, redirect), "localhost:8787")).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    let location = res.headers()["location"].to_str().unwrap().to_string();
+    let request = location
+        .strip_prefix("http://localhost:8787/#/authorize/")
+        .unwrap()
+        .to_string();
+
+    // The approval page: guests can't, members can.
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/oauth-requests/{request}"),
+            Some(&maya),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["client_name"], "Claude Code");
+    assert_eq!(r.body["redirect_host"], "this computer");
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/oauth-requests/{request}:approve"),
+            Some(&june),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/oauth-requests/{request}:approve"),
+            Some(&maya),
+            &[],
+            Some(json!({"read": ["receipts"], "read_seconds": 3600})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let back = r.body["redirect_uri"].as_str().unwrap().to_string();
+    assert!(back.starts_with(&format!("{redirect}?code=hsc_")), "{back}");
+    assert!(
+        back.contains("&iss=http%3A%2F%2Flocalhost%3A8787") && back.ends_with("&state=xyz"),
+        "{back}"
+    );
+    let code = back
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+
+    let (status, tokens) = post_form(
+        &hub,
+        "/oauth/token",
+        form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", &client),
+            ("redirect_uri", redirect),
+            ("code_verifier", &verifier),
+            ("resource", "http://localhost:8787/mcp"),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    assert_eq!(tokens["token_type"], "Bearer");
+    assert_eq!(tokens["expires_in"], 3600);
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+
+    // It builds, and for now it may read household receipts, nothing else.
+    let (err, _) = tool(&hub, &access, "describe_homestead", json!({})).await;
+    assert!(!err);
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r1",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&access), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/events", Some(&access), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&access),
+            &[],
+            Some(example("grocery-list")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "agents only propose");
+
+    // Refreshing rotates the refresh token; the old one ends the connection.
+    let (status, again) = post_form(
+        &hub,
+        "/oauth/token",
+        form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh),
+            ("client_id", &client),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_ne!(again["refresh_token"], tokens["refresh_token"]);
+
+    // Maya sees her agent; an admin sees everyone's and can disconnect it.
+    let r = hub
+        .call("GET", "/v1/agent-connections", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1, "{}", r.body);
+    assert_eq!(r.body["results"][0]["client_name"], "Claude Code");
+    let path = r.body["results"][0]["path"].as_str().unwrap().to_string();
+    let r = hub
+        .call("DELETE", &format!("/v1/{path}"), Some(&june), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call("DELETE", &format!("/v1/{path}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let new_access = again["access_token"].as_str().unwrap();
+    let r = hub
+        .call("GET", "/v1/receipts", Some(new_access), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let (status, _) = post_form(
+        &hub,
+        "/oauth/token",
+        form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", again["refresh_token"].as_str().unwrap()),
+            ("client_id", &client),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Through the front door, addresses are the Homestead's own.
+    let res = raw(
+        &hub,
+        get(
+            "/.well-known/oauth-authorization-server",
+            "ellis.example.com",
+        ),
+    )
+    .await;
+    let asm: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(asm["issuer"], ORIGIN);
+}

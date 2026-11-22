@@ -103,3 +103,59 @@ async fn new_dev_run_and_deploy() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_signs_in_through_the_browser_and_renews() {
+    let (hub, admin) = start_hub().await;
+    let dir = std::env::temp_dir().join(format!("hs-login-{}", std::process::id()));
+    tokio::task::spawn_blocking(move || {
+        std::env::set_var("HOMESTEAD_CONFIG_DIR", &dir);
+        let approver = Client::new(&hub, &admin);
+        let base = hub.clone();
+        // A stand-in browser: follows the authorize link, approves as the
+        // admin would on the console page, then lands on the redirect.
+        let config = oauth::login(&hub, move |url| {
+            let url = url.to_string();
+            std::thread::spawn(move || {
+                let agent = ureq::AgentBuilder::new().redirects(0).build();
+                let res = agent.get(&url).call().unwrap();
+                let location = res.header("location").unwrap().to_string();
+                let id = location.rsplit('/').next().unwrap();
+                assert!(
+                    location.starts_with(&format!("{base}/#/authorize/")),
+                    "{location}"
+                );
+                let r = approver
+                    .call(
+                        "POST",
+                        &format!("v1/oauth-requests/{id}:approve"),
+                        Some(&json!({})),
+                    )
+                    .unwrap();
+                ureq::get(r["redirect_uri"].as_str().unwrap())
+                    .call()
+                    .unwrap();
+            });
+        })
+        .unwrap();
+        assert!(config.token.starts_with("hso_"), "{}", config.token);
+        assert!(config.refresh_token.is_some());
+        save_config(&config).unwrap();
+
+        let client = Client::from_config(load_config().unwrap());
+        client.call("GET", "v1/types", None).unwrap();
+
+        // Once its access token is no longer good, the CLI renews and saves.
+        let mut stale = load_config().unwrap();
+        stale.token = "hso_expired".into();
+        save_config(&stale).unwrap();
+        let client = Client::from_config(load_config().unwrap());
+        client.call("GET", "v1/types", None).unwrap();
+        let saved = load_config().unwrap();
+        assert_ne!(saved.token, "hso_expired");
+        assert_ne!(saved.refresh_token, config.refresh_token, "rotated");
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await
+    .unwrap();
+}
