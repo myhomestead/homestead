@@ -235,7 +235,19 @@ async function boot() {
   await start();
 }
 
+function safeSignInNext(hash) {
+  const m = hash.match(/^#\/signin\?next=(.+)$/);
+  if (!m) return null;
+  let next;
+  try { next = decodeURIComponent(m[1]); } catch { return null; }
+  if (/^(?:\/sandboxes\/[a-z0-9-]+)?\/v1\/(?:apps\/[a-z0-9-]+:authorizePage(?:\?[^#\s]*)?|shares\/[a-z0-9-]+:open)$/.test(next)) {
+    return next;
+  }
+  return null;
+}
+
 async function start() {
+  document.title = state.homestead.display_name || "Your Homestead";
   const authorizing = location.hash.match(/^#\/authorize\/([a-z0-9]+)$/);
   if (authorizing) {
     // Members may connect agents too; this page is all they need here.
@@ -246,7 +258,13 @@ async function start() {
     }
     return;
   }
+  const next = safeSignInNext(location.hash);
+  if (next) {
+    location.replace(next);
+    return;
+  }
   if (state.me.role === "member") return memberView();
+  if (state.me.role === "guest") return guestView();
   if (state.me.role !== "admin") {
     show(
       h("div", { class: "center" },
@@ -258,7 +276,6 @@ async function start() {
   }
   state.types = (await api("GET", "types")).results;
   $("#brand-name").textContent = state.homestead.display_name || "Homestead";
-  document.title = state.homestead.display_name || "Your Homestead";
   const nav = $("#nav-collections");
   nav.replaceChildren(...state.types.filter((t) => t.name !== "people").map((t) => h("a", { href: `#/c/${t.name}` }, title(t.name))));
   $("#nav").hidden = false;
@@ -483,11 +500,18 @@ function signInView() {
     h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Sign in with a passkey")),
     out,
   );
+  const next = safeSignInNext(location.hash);
+  const hint = next
+    ? h("p", { class: "muted" }, next.includes("/v1/shares/")
+      ? "Sign in to open what was shared with you. If you don't have a passkey, ask your family for a fresh invite link."
+      : "Sign in to continue to your app.")
+    : null;
   show(
     h(
       "div",
       { class: "center" },
       h("h1", {}, `Sign in to ${state.homestead.display_name || "your Homestead"}`),
+      hint,
       form,
       state.homestead.local_sign_in ? h("p", { class: "muted" }, "On the computer that runs your Homestead, open it from the Homestead app to sign in without a passkey.") : null,
       h("details", {},
@@ -543,13 +567,60 @@ function inviteCard(inv) {
   );
 }
 
+function appLauncherGrid(apps, { manage = false } = {}) {
+  const openable = (apps || []).filter((a) => a.has_pages && a.url);
+  return h(
+    "div",
+    { class: "app-grid" },
+    ...openable.map((a) => h(
+      "div",
+      { class: "app-card" },
+      h(
+        "div",
+        {},
+        h("span", { class: "app-title" }, a.display_name),
+        a.description ? h("p", { class: "muted" }, a.description) : null,
+      ),
+      h(
+        "div",
+        { class: "row", style: "margin-top: 0" },
+        h("a", { class: "button primary", href: a.url, target: "_blank", rel: "noopener" }, "Open"),
+        manage ? h("a", { class: "button", href: `#/apps/${a.id}` }, "Manage") : null,
+      ),
+    )),
+  );
+}
+
+function sharesGrid(shares) {
+  return h(
+    "div",
+    { class: "app-grid" },
+    ...(shares || []).map((s) => h(
+      "div",
+      { class: "app-card" },
+      h(
+        "div",
+        {},
+        h("span", { class: "app-title" }, s.display_name || s.surface),
+        h("p", { class: "muted" }, `From ${s.app_display_name || s.app.replace("apps/", "")}${s.update_time ? ` · Updated ${when(s.update_time)}` : ""}`),
+      ),
+      h(
+        "div",
+        { class: "row", style: "margin-top: 0" },
+        h("a", { class: "button primary", href: `v1/${s.path}:open`, target: "_blank", rel: "noopener" }, "Open"),
+      ),
+    )),
+  );
+}
+
 async function homeView() {
-  const [stats, proposals, outbox, backupSettings, examples] = await Promise.all([
+  const [stats, proposals, outbox, backupSettings, examples, appsRes] = await Promise.all([
     api("GET", "homestead/stats"),
     api("GET", "proposals?state=open"),
     api("GET", "notifications?state=pending"),
     api("GET", "homestead/backup-settings").catch(() => null),
     api("GET", "examples").catch(() => ({ results: [] })),
+    api("GET", "apps").catch(() => ({ results: [] })),
   ]);
   const banners = [];
   if (proposals.results.length) {
@@ -590,11 +661,13 @@ async function homeView() {
       }, `Install ${ex.display_name}`))) : h("a", { class: "button", href: "#/apps" }, "Apps")),
     );
   }
+  const launchable = (appsRes.results || []).filter((a) => a.has_pages && a.url);
   show(
     h("h1", {}, state.homestead.display_name || "Your Homestead"),
     h("p", { class: "muted" }, `Reachable ${({ local: "on this network only", tailscale: "on this network and through Tailscale", relay: "anywhere, through the front door" })[state.homestead.remote_access] || ""}.`),
     ...banners,
     checklist,
+    launchable.length ? [h("h2", {}, "Your apps"), appLauncherGrid(launchable, { manage: true })] : null,
     h("h2", {}, "Your data"),
     h("div", { class: "grid" }, ...state.types.map((t) => h("a", { class: "tile", href: `#/c/${t.name}` }, h("span", { class: "n" }, stats.collections[t.name] ?? 0), title(t.name)))),
     h("h2", {}, "Also here"),
@@ -912,7 +985,7 @@ async function appsView() {
         }) }, "Remove")))))))) : null,
     h("h2", {}, "Installed apps"),
     apps.filter((a) => !connectedIds.has(a.id)).length
-      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"))), h("tbody", {}, ...apps.filter((a) => !connectedIds.has(a.id)).map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/apps/${a.id}` }, a.display_name)), h("td", {}, a.version || "Token only"), h("td", { class: "muted" }, when(a.create_time)))))))
+      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"), h("th", {}))), h("tbody", {}, ...apps.filter((a) => !connectedIds.has(a.id)).map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/apps/${a.id}` }, a.display_name), a.description ? h("div", { class: "muted" }, a.description) : null), h("td", {}, a.version || "Token only"), h("td", { class: "muted" }, when(a.create_time)), h("td", {}, a.has_pages && a.url ? h("a", { class: "button primary", href: a.url, target: "_blank", rel: "noopener" }, "Open") : null))))))
       : h("p", { class: "muted" }, "No apps yet."),
     uninstalledExamples.length ? h("div", {},
       h("h2", {}, "Starter apps"),
@@ -976,12 +1049,12 @@ async function appView(id) {
     api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
     api("GET", `apps/${id}/runs`).catch(() => ({ results: [] })),
   ]);
-  const origin = location.origin.replace("://", `://${id}.apps.`);
   show(
     h("p", {}, h("a", { href: "#/apps" }, "← Apps")),
     h("h1", {}, app.display_name),
     h("p", { class: "muted" }, app.version ? `Version ${app.version}` : "An app with a token, not an installed bundle"),
-    app.version ? h("div", { class: "row" }, h("a", { class: "button primary", href: `${origin}/`, target: "_blank", rel: "noopener" }, "Open")) : null,
+    app.description ? h("p", {}, app.description) : null,
+    app.has_pages && app.url ? h("div", { class: "row" }, h("a", { class: "button primary", href: app.url, target: "_blank", rel: "noopener" }, "Open")) : null,
     h("h2", {}, "It can"),
     h("ul", {}, ...app.scopes.map((s) => h("li", {}, h("code", {}, s)))),
     versions.results.length > 1
@@ -1633,24 +1706,66 @@ async function connectAppView(id, req) {
       out)));
 }
 
-// ---------- a member's page ----------
+// ---------- member and guest home pages ----------
 
-// Members don't run the Homestead; here they see what they've connected.
+// Members see their Homestead's apps, anything shared with them, and their connected phone apps/agents.
 async function memberView() {
-  const conns = (await api("GET", "agent-connections").catch(() => ({ results: [] }))).results;
+  const [appsRes, sharesRes, connsRes, phone] = await Promise.all([
+    api("GET", "apps").catch(() => ({ results: [] })),
+    api("GET", "shares").catch(() => ({ results: [] })),
+    api("GET", "agent-connections").catch(() => ({ results: [] })),
+    phoneCard(),
+  ]);
+  const apps = (appsRes.results || []).filter((a) => a.has_pages && a.url);
+  const shares = sharesRes.results || [];
+  const conns = connsRes.results || [];
+  const personId = state.me.principal.replace("people/", "");
+  const who = state.me.display_name || personId;
+  const passkeyMsg = h("span", { class: "muted" });
   const access = { ready: "Working", waiting: "Waiting for an admin", declined: "An admin said no" };
   const rows = conns.map((c) => h("tr", {},
     h("td", {}, c.client_name),
     h("td", { class: "muted" }, c.kind === "app" ? access[c.access] || "" : "Agent"),
     h("td", { class: "muted" }, c.last_used_time ? `Used ${when(c.last_used_time)}` : `Connected ${when(c.create_time)}`),
-    h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); route(); }) }, "Disconnect"))));
-  show(h("div", { class: "center" },
-    h("h1", {}, state.homestead.display_name || "Your Homestead"),
-    h("p", { class: "muted" }, "The admins of your Homestead run it from here. Your apps work as usual."),
-    h("h2", {}, "Connected apps and agents"),
+    h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); memberView(); }) }, "Disconnect"))));
+  show(h("div", { class: "home-narrow" },
+    h("div", { class: "home-head" },
+      h("div", {},
+        h("h1", {}, state.homestead.display_name || "Your Homestead"),
+        h("p", { class: "muted", style: "margin: 0" }, `Signed in as ${who}`)),
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", {
+          onclick: action(async () => {
+            await registerPasskey(personId);
+            passkeyMsg.textContent = "Passkey saved on this device.";
+          }),
+        }, "Add a passkey"),
+        h("button", { onclick: action(async () => { await api("POST", "sessions:signOut", {}); location.reload(); }) }, "Sign out"))),
+    passkeyMsg,
+    h("h2", {}, "Your apps"),
+    apps.length
+      ? appLauncherGrid(apps)
+      : h("div", { class: "card" }, h("p", { class: "muted", style: "margin: 0" }, "No apps are installed yet. Once an admin installs an app, it will show up here.")),
+    shares.length ? [h("h2", {}, "Shared with you"), sharesGrid(shares)] : null,
+    h("h2", {}, "Connected phone apps and agents"),
     rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "None yet."),
-    await phoneCard(),
-    h("button", { onclick: action(async () => { await api("POST", "sessions:signOut", {}); location.reload(); }) }, "Sign out")));
+    phone));
+}
+
+// Guests see only the pages shared with them.
+async function guestView() {
+  const shares = (await api("GET", "shares").catch(() => ({ results: [] }))).results || [];
+  const who = state.me.display_name || state.me.principal.replace("people/", "");
+  show(h("div", { class: "home-narrow" },
+    h("div", { class: "home-head" },
+      h("div", {},
+        h("h1", {}, state.homestead.display_name || "Your Homestead"),
+        h("p", { class: "muted", style: "margin: 0" }, `Signed in as ${who}`)),
+      h("button", { onclick: action(async () => { await api("POST", "sessions:signOut", {}); location.reload(); }) }, "Sign out")),
+    h("h2", {}, "Shared with you"),
+    shares.length
+      ? sharesGrid(shares)
+      : h("div", { class: "card" }, h("p", { class: "muted", style: "margin: 0" }, "Nothing is shared with you right now. When your family shares a page with you, it will appear here."))));
 }
 
 // The address phones use, as a code to scan.

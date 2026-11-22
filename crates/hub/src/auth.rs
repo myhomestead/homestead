@@ -8,7 +8,7 @@
 //! | Sign in | `POST /v1/sessions:startPasskeySignIn`, then `sessions:finishPasskeySignIn` | anyone with a passkey |
 //! | Sign out | `POST /v1/sessions:signOut` | signed in |
 //! | Who am I | `GET /v1/sessions/current` | signed in |
-//! | Apps | `GET/POST /v1/apps`, `GET/DELETE /v1/apps/{id}`, `POST /v1/apps/{id}:issueToken` | admins |
+//! | Apps | `GET /v1/apps` (members & admins); `POST /v1/apps`, `GET/DELETE /v1/apps/{id}`, `POST /v1/apps/{id}:issueToken` (admins) | members, admins |
 //! | Invites | `GET/POST /v1/invites`, `DELETE /v1/invites/{id}` | admins |
 //! | Claim an invite | `POST /v1/invites/{id}:claim` | the guest's device |
 //! | Devices | `GET /v1/people/{id}/devices`, `DELETE .../devices/{id}` | that person or an admin |
@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap};
-use homestead_core::{auth::hash_secret, ids, Error, Principal, Store};
+use homestead_core::auth::{hash_secret, App, Role};
+use homestead_core::{ids, Error, Principal, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use webauthn_rs::prelude::{
@@ -693,7 +694,15 @@ pub async fn get_session(
     }
     let who = require(&hub, &headers)?;
     let body = match &who {
-        Principal::Person { role, .. } => json!({"principal": who.path(), "role": role}),
+        Principal::Person { id, role } => {
+            let mut v = json!({"principal": who.path(), "role": role});
+            if let Ok(rec) = hub.store.get("people", id) {
+                if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
+                    v["display_name"] = name.into();
+                }
+            }
+            v
+        }
         Principal::App {
             scopes,
             extensions,
@@ -933,9 +942,73 @@ pub(crate) fn person_method(
 
 // Apps
 
+fn app_json(hub: &Hub, app: &App, admin: bool) -> Result<Value, ApiError> {
+    let manifest = hub.store.manifest(&app.id)?;
+    let has_pages = manifest.as_ref().and_then(|m| m.pages.as_ref()).is_some();
+    let description = manifest
+        .as_ref()
+        .map(|m| m.description.as_str())
+        .unwrap_or("");
+    let url = has_pages.then(|| format!("{}/", hub.app_origin(&app.id)));
+    if admin {
+        let mut out =
+            serde_json::to_value(app).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+        out["has_pages"] = has_pages.into();
+        if !description.is_empty() {
+            out["description"] = description.into();
+        }
+        if let Some(u) = url {
+            out["url"] = u.into();
+        }
+        Ok(out)
+    } else {
+        let mut out = json!({
+            "path": app.path,
+            "id": app.id,
+            "display_name": app.display_name,
+            "has_pages": has_pages,
+        });
+        if !description.is_empty() {
+            out["description"] = description.into();
+        }
+        if let Some(u) = url {
+            out["url"] = u.into();
+        }
+        Ok(out)
+    }
+}
+
 pub async fn list_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    ok_json(json!({"results": hub.store.apps()?}))
+    if who.is_admin() {
+        let results: Vec<Value> = hub
+            .store
+            .apps()?
+            .iter()
+            .map(|a| app_json(&hub, a, true))
+            .collect::<Result<_, _>>()?;
+        return ok_json(json!({"results": results}));
+    }
+    if matches!(
+        who,
+        Principal::Person {
+            role: Role::Member,
+            ..
+        }
+    ) {
+        let mut results = Vec::new();
+        for a in hub.store.apps()? {
+            if a.version.is_some() {
+                let v = app_json(&hub, &a, false)?;
+                if v["has_pages"].as_bool().unwrap_or(false) {
+                    results.push(v);
+                }
+            }
+        }
+        return ok_json(json!({"results": results}));
+    }
+    Err(ApiError(Error::PermissionDenied(
+        "only household members can list apps".into(),
+    )))
 }
 
 #[derive(Deserialize)]
@@ -968,16 +1041,30 @@ pub struct AuthorizeQuery {
 
 pub async fn get_app(
     State(hub): State<AppState>,
-    Auth(who): Auth,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<AuthorizeQuery>,
 ) -> ApiResult {
     if let Some((app_id, "authorizePage")) = id.split_once(':') {
+        let who = match require_read(&hub, &headers) {
+            Ok(who) => who,
+            Err(ApiError(Error::Unauthenticated(_))) if prefers_html_redirect(&headers) => {
+                ids::validate(app_id)?;
+                let return_path = safe_return_path(q.return_to.as_deref())?;
+                let next = format!(
+                    "/v1/apps/{app_id}:authorizePage?return_to={}",
+                    percent_encode(&return_path)
+                );
+                return sign_in_redirect(&hub, &next);
+            }
+            Err(e) => return Err(e),
+        };
         return authorize_page(&hub, &who, app_id, q.return_to.as_deref());
     }
+    let who = require_read(&hub, &headers)?;
     who.require_admin()?;
     match id.split_once(':') {
-        None => ok_json(hub.store.app(&id)?),
+        None => ok_json(app_json(&hub, &hub.store.app(&id)?, true)?),
         Some((id, "exportData")) => ok_json(hub.store.export_app_data(id)?),
         Some((_, other)) => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
@@ -1392,15 +1479,59 @@ pub(crate) fn redirect(location: &str) -> ApiResult {
     Ok(res)
 }
 
+pub(crate) fn percent_encode(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// True when a request looks like a browser page navigation rather than an API call.
+pub(crate) fn prefers_html_redirect(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return false;
+    }
+    !matches!(
+        headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()),
+        Some(accept) if accept.contains("application/json") && !accept.contains("text/html")
+    )
+}
+
+/// Redirects an unauthenticated browser navigation to the Homestead sign-in screen,
+/// returning to `next_path` once the person signs in.
+pub(crate) fn sign_in_redirect(hub: &Hub, next_path: &str) -> ApiResult {
+    let prefix = hub
+        .sandbox
+        .as_deref()
+        .map(|s| format!("/sandboxes/{s}"))
+        .unwrap_or_default();
+    let full_next = format!("{prefix}{next_path}");
+    redirect(&format!(
+        "{prefix}/#/signin?next={}",
+        percent_encode(&full_next)
+    ))
+}
+
 /// `GET /v1/apps/{id}:authorizePage?return_to=/path`: an app page sends a
 /// signed-in household member here; the hub sends them back to the app's
 /// origin with a page token after `#`, acting as the app for that person.
 fn authorize_page(hub: &Hub, who: &Principal, app_id: &str, return_to: Option<&str>) -> ApiResult {
-    let Principal::Person { id, .. } = who else {
+    let Principal::Person { id, role } = who else {
         return Err(ApiError(Error::PermissionDenied(
             "sign in to your Homestead first".into(),
         )));
     };
+    if *role == Role::Guest {
+        return Err(ApiError(Error::PermissionDenied(
+            "guests can only open shared pages".into(),
+        )));
+    }
     let path = safe_return_path(return_to)?;
     if hub.store.manifest(app_id)?.and_then(|m| m.pages).is_none() {
         return Err(ApiError(Error::NotFound(format!(
