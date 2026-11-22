@@ -21,6 +21,11 @@ fn format(t: OffsetDateTime) -> String {
         .expect("canonical time format")
 }
 
+/// The canonical time `seconds` from now.
+pub fn after(seconds: i64) -> String {
+    format(OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
+}
+
 /// Parses any RFC 3339 timestamp and returns it in the canonical UTC form.
 pub fn normalize(input: &str) -> Result<String> {
     let t = OffsetDateTime::parse(input, &Rfc3339)

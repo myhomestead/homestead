@@ -44,6 +44,40 @@ API say "hub" and "relay."
 - Timestamps are stored as canonical UTC RFC 3339 strings, so comparing them
   as text orders them correctly.
 
+## Sign-in and access (built)
+
+Callers are people or apps. Each sends a bearer token. Only SHA-256 hashes
+of tokens are stored.
+
+| Caller | How they get a token | Lifetime | What they can do |
+| --- | --- | --- | --- |
+| First admin | `homestead:setup` with the one-time setup code the hub prints | 1 hour, enough to add a passkey | Everything |
+| Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | Admins: everything. Members: household records and their own; can't change `people` |
+| Guest | Their device claims an invite link | 90 days past last use | No records yet. Shared pages come later |
+| App | An admin creates the app with scopes and issues a token | Until revoked | Household records in the collections its scopes name, such as `receipts:read` |
+
+- Records owned by someone a caller can't see answer "not found," so their
+  existence doesn't leak.
+- Invites work on up to 3 devices (configurable, 1 to 10) for 24 hours after
+  they're made. After that the guest asks for a new link. The secret sits
+  after `#` in the link, so browsers never send it to a server.
+- The change log records the caller's path (`people/alex`, `apps/finance`)
+  as the actor of every write.
+- Passkeys are bound to the hub's origin (`--origin`, default
+  `http://localhost:8787`). Reaching the hub through the relay will need its
+  origin handled, probably with a passkey per origin or a related-origins
+  setup.
+
+Known gaps:
+- No rate limiting on setup, sign-in or invite claims yet.
+- Nothing stops removing or demoting the last admin, which would lock the
+  family out until recovery exists.
+- Admins can add a passkey for any person. That fits "admins hold the
+  keys," but it means an admin can sign in as anyone.
+- Browsers will need a cookie mode, since a page can't attach a bearer token
+  to image requests. The invite landing page (`/i/{id}`) isn't built yet.
+- Auth changes (new apps, revoked devices) aren't in the change log yet.
+
 ## API conventions (built)
 
 Follows AEP (<https://aep.dev>):
@@ -76,10 +110,9 @@ Follows AEP (<https://aep.dev>):
 
 ## Next
 
-1. Authentication: admin passkeys, app tokens with scopes, guest device claims
-2. Blob storage for photos and documents (stored by content hash)
-3. The menu-bar app (Tauri) and the setup flow
-4. Surfaces and invite links, then the relay
-5. App manifests and the WASM handler runtime
-6. An MCP server for builder agents, possibly generated from the AEP surface
-7. The steward and proposals (`proposals/{id}:approve`)
+1. Blob storage for photos and documents (stored by content hash)
+2. The menu-bar app (Tauri) and the setup flow, including passkeys in the browser
+3. Surfaces, the invite landing page and cookie sessions, then the relay
+4. App manifests and the WASM handler runtime
+5. An MCP server for builder agents, possibly generated from the AEP surface
+6. The steward and proposals (`proposals/{id}:approve`)

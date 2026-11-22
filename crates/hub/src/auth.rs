@@ -1,0 +1,536 @@
+//! Sign-in and access management.
+//!
+//! | What | Route | Who |
+//! | --- | --- | --- |
+//! | Homestead name, setup state | `GET /v1/homestead` | anyone |
+//! | First-run setup | `POST /v1/homestead:setup` | holder of the setup code |
+//! | Add a passkey | `POST /v1/people/{id}:startPasskeyRegistration`, then `:finishPasskeyRegistration` | that person or an admin |
+//! | Sign in | `POST /v1/sessions:startPasskeySignIn`, then `sessions:finishPasskeySignIn` | anyone with a passkey |
+//! | Sign out | `POST /v1/sessions:signOut` | signed in |
+//! | Who am I | `GET /v1/sessions/current` | signed in |
+//! | Apps | `GET/POST /v1/apps`, `GET/DELETE /v1/apps/{id}`, `POST /v1/apps/{id}:issueToken` | admins |
+//! | Invites | `GET/POST /v1/invites`, `DELETE /v1/invites/{id}` | admins |
+//! | Claim an invite | `POST /v1/invites/{id}:claim` | the guest's device |
+//! | Devices | `GET /v1/people/{id}/devices`, `DELETE .../devices/{id}` | that person or an admin |
+//! | Passkeys | `GET /v1/people/{id}/passkeys`, `DELETE .../passkeys/{id}` | that person or an admin |
+//! | Revoke all access | `POST /v1/people/{id}:revokeAllAccess` | admins |
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap};
+use homestead_core::{auth::hash_secret, ids, Error, Principal, Store};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use webauthn_rs::prelude::{
+    Passkey as WebauthnPasskey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder,
+};
+
+use crate::{ok_json, ApiError, ApiResult, AppState};
+
+/// How long a passkey ceremony may take between its start and finish.
+const CEREMONY_TTL: Duration = Duration::from_secs(5 * 60);
+
+pub struct Config {
+    /// The origin browsers use to reach the hub, such as
+    /// `http://localhost:8787`. Passkeys are bound to its host.
+    pub origin: String,
+    /// One-time code that authorizes first-run setup. `None` once set up.
+    pub setup_code: Option<String>,
+}
+
+enum Ceremony {
+    Register {
+        person: String,
+        display_name: String,
+        state: PasskeyRegistration,
+    },
+    SignIn {
+        person: String,
+        state: PasskeyAuthentication,
+    },
+}
+
+pub struct Hub {
+    pub store: Store,
+    origin: String,
+    webauthn: Webauthn,
+    setup_code: Mutex<Option<String>>,
+    ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
+}
+
+impl Hub {
+    pub fn new(store: Store, config: Config) -> Result<Hub, String> {
+        let origin =
+            Url::parse(&config.origin).map_err(|e| format!("bad origin {}: {e}", config.origin))?;
+        let rp_id = origin
+            .host_str()
+            .ok_or_else(|| format!("origin {} has no host", config.origin))?
+            .to_string();
+        let webauthn = WebauthnBuilder::new(&rp_id, &origin)
+            .and_then(|b| b.rp_name("Homestead").build())
+            .map_err(|e| format!("passkeys can't use origin {}: {e}", config.origin))?;
+        Ok(Hub {
+            store,
+            origin: config.origin.trim_end_matches('/').to_string(),
+            webauthn,
+            setup_code: Mutex::new(config.setup_code),
+            ceremonies: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn start_ceremony(&self, ceremony: Ceremony) -> String {
+        let id = ids::random(24);
+        let mut map = self.ceremonies.lock().expect("ceremonies lock");
+        map.retain(|_, (t, _)| t.elapsed() < CEREMONY_TTL);
+        map.insert(id.clone(), (Instant::now(), ceremony));
+        id
+    }
+
+    fn take_ceremony(&self, id: &str) -> Result<Ceremony, ApiError> {
+        let mut map = self.ceremonies.lock().expect("ceremonies lock");
+        match map.remove(id) {
+            Some((t, c)) if t.elapsed() < CEREMONY_TTL => Ok(c),
+            _ => Err(ApiError(Error::FailedPrecondition(
+                "that passkey request expired; start again".into(),
+            ))),
+        }
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+pub(crate) fn require(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    let token =
+        bearer(headers).ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
+    Ok(hub.store.authenticate(token)?)
+}
+
+/// Extracts the signed-in caller, or answers 401.
+pub struct Auth(pub Principal);
+
+impl FromRequestParts<AppState> for Auth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, hub: &AppState) -> Result<Self, ApiError> {
+        require(hub, &parts.headers).map(Auth)
+    }
+}
+
+/// The person themself, or an admin.
+fn self_or_admin(who: &Principal, person_id: &str) -> Result<(), ApiError> {
+    match who {
+        Principal::Person { id, .. } if id == person_id => Ok(()),
+        _ if who.is_admin() => Ok(()),
+        _ => Err(ApiError(Error::PermissionDenied(
+            "only that person or an admin can do this".into(),
+        ))),
+    }
+}
+
+fn field<'a>(body: &'a Value, name: &str) -> Result<&'a str, ApiError> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError(Error::invalid(format!("{name} is required"))))
+}
+
+fn credential<T: serde::de::DeserializeOwned>(body: &Value) -> Result<T, ApiError> {
+    let raw = body
+        .get("credential")
+        .cloned()
+        .ok_or_else(|| ApiError(Error::invalid("credential is required")))?;
+    serde_json::from_value(raw)
+        .map_err(|e| ApiError(Error::invalid(format!("credential is not valid: {e}"))))
+}
+
+fn passkey_failed(e: impl std::fmt::Display) -> ApiError {
+    ApiError(Error::Unauthenticated(format!(
+        "the passkey didn't check out: {e}"
+    )))
+}
+
+/// Passkeys are bound to a stable handle per person, as a UUID.
+fn user_uuid(hub: &Hub, person: &str) -> Result<Uuid, ApiError> {
+    let handle = hub.store.passkey_handle(person)?;
+    let hex = &hash_secret(&handle)[..32];
+    let n = u128::from_str_radix(hex, 16).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+    Ok(Uuid::from_u128(n))
+}
+
+fn stored_passkeys(hub: &Hub, person: &str) -> Result<Vec<(String, WebauthnPasskey)>, ApiError> {
+    hub.store
+        .passkeys(person)?
+        .into_iter()
+        .map(|p| {
+            serde_json::from_str(&p.data)
+                .map(|pk| (p.id, pk))
+                .map_err(|e| {
+                    ApiError(Error::Internal(format!(
+                        "stored passkey is unreadable: {e}"
+                    )))
+                })
+        })
+        .collect()
+}
+
+pub async fn get_homestead(State(hub): State<AppState>) -> ApiResult {
+    ok_json(json!({
+        "path": "homestead",
+        "display_name": hub.store.setting("homestead_name")?,
+        "setup_complete": !hub.store.needs_setup()?,
+    }))
+}
+
+pub async fn get_session(
+    State(hub): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    if id != "current" {
+        return Err(ApiError(Error::NotFound(
+            "only sessions/current can be read".into(),
+        )));
+    }
+    let who = require(&hub, &headers)?;
+    let body = match &who {
+        Principal::Person { role, .. } => json!({"principal": who.path(), "role": role}),
+        Principal::App { scopes, .. } => json!({"principal": who.path(), "scopes": scopes}),
+    };
+    ok_json(body)
+}
+
+/// Collection-level custom methods: `homestead:setup` and `sessions:*`.
+pub(crate) fn collection_method(
+    hub: &Hub,
+    headers: &HeaderMap,
+    collection: &str,
+    method: &str,
+    body: Value,
+) -> ApiResult {
+    match (collection, method) {
+        ("homestead", "setup") => setup(hub, &body),
+        ("sessions", "startPasskeySignIn") => {
+            let person = field(&body, "person")?.to_string();
+            let passkeys: Vec<_> = stored_passkeys(hub, &person)?
+                .into_iter()
+                .map(|(_, pk)| pk)
+                .collect();
+            if passkeys.is_empty() {
+                return Err(ApiError(Error::FailedPrecondition(format!(
+                    "{person} has no passkey yet"
+                ))));
+            }
+            let (options, state) = hub
+                .webauthn
+                .start_passkey_authentication(&passkeys)
+                .map_err(passkey_failed)?;
+            let ceremony_id = hub.start_ceremony(Ceremony::SignIn { person, state });
+            ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
+        }
+        ("sessions", "finishPasskeySignIn") => {
+            let Ceremony::SignIn { person, state } =
+                hub.take_ceremony(field(&body, "ceremony_id")?)?
+            else {
+                return Err(ApiError(Error::invalid("that request wasn't a sign-in")));
+            };
+            let cred: PublicKeyCredential = credential(&body)?;
+            let result = hub
+                .webauthn
+                .finish_passkey_authentication(&cred, &state)
+                .map_err(passkey_failed)?;
+            for (id, mut pk) in stored_passkeys(hub, &person)? {
+                if pk.update_credential(&result).is_some() {
+                    let data = serde_json::to_string(&pk)
+                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                    hub.store.touch_passkey(&person, &id, &data)?;
+                }
+            }
+            let device = body.get("device_name").and_then(Value::as_str);
+            ok_json(hub.store.start_session(&person, device)?)
+        }
+        ("sessions", "signOut") => {
+            let token = bearer(headers)
+                .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
+            hub.store.authenticate(token)?;
+            hub.store.revoke_token(token)?;
+            ok_json(json!({}))
+        }
+        (c, m) => Err(ApiError(Error::NotFound(format!(
+            "no method named {c}:{m}"
+        )))),
+    }
+}
+
+fn setup(hub: &Hub, body: &Value) -> ApiResult {
+    let code = field(body, "setup_code")?;
+    {
+        let guard = hub.setup_code.lock().expect("setup lock");
+        match guard.as_deref() {
+            Some(expected) if hash_secret(expected) == hash_secret(code) => {}
+            _ => {
+                return Err(ApiError(Error::PermissionDenied(
+                    "that setup code isn't right".into(),
+                )))
+            }
+        }
+    }
+    let token = hub.store.complete_setup(
+        field(body, "homestead_name")?,
+        field(body, "admin_id")?,
+        field(body, "display_name")?,
+    )?;
+    *hub.setup_code.lock().expect("setup lock") = None;
+    ok_json(token)
+}
+
+/// `people/{id}:{method}`.
+pub(crate) fn person_method(
+    hub: &Hub,
+    who: &Principal,
+    id: &str,
+    method: &str,
+    body: Value,
+) -> ApiResult {
+    let person = format!("people/{id}");
+    match method {
+        "startPasskeyRegistration" => {
+            self_or_admin(who, id)?;
+            let record = hub.store.get("people", id)?;
+            let shown = record
+                .data
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string();
+            let exclude: Vec<_> = stored_passkeys(hub, &person)?
+                .iter()
+                .map(|(_, pk)| pk.cred_id().clone())
+                .collect();
+            let (options, state) = hub
+                .webauthn
+                .start_passkey_registration(
+                    user_uuid(hub, &person)?,
+                    id,
+                    &shown,
+                    Some(exclude).filter(|e| !e.is_empty()),
+                )
+                .map_err(passkey_failed)?;
+            let display_name = body
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Passkey")
+                .to_string();
+            let ceremony_id = hub.start_ceremony(Ceremony::Register {
+                person,
+                display_name,
+                state,
+            });
+            ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
+        }
+        "finishPasskeyRegistration" => {
+            self_or_admin(who, id)?;
+            let Ceremony::Register {
+                person: started_for,
+                display_name,
+                state,
+            } = hub.take_ceremony(field(&body, "ceremony_id")?)?
+            else {
+                return Err(ApiError(Error::invalid(
+                    "that request wasn't a passkey registration",
+                )));
+            };
+            if started_for != person {
+                return Err(ApiError(Error::invalid(
+                    "that request was for someone else",
+                )));
+            }
+            let cred: RegisterPublicKeyCredential = credential(&body)?;
+            let passkey = hub
+                .webauthn
+                .finish_passkey_registration(&cred, &state)
+                .map_err(passkey_failed)?;
+            let data = serde_json::to_string(&passkey)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            ok_json(hub.store.add_passkey(&person, &display_name, &data)?)
+        }
+        "revokeAllAccess" => {
+            who.require_admin()?;
+            hub.store.get("people", id)?;
+            hub.store.revoke_all_access(&person)?;
+            ok_json(json!({}))
+        }
+        other => Err(ApiError(Error::NotFound(format!(
+            "no method named \"{other}\""
+        )))),
+    }
+}
+
+// Apps
+
+pub async fn list_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    ok_json(json!({"results": hub.store.apps()?}))
+}
+
+#[derive(Deserialize)]
+pub struct IdQuery {
+    id: Option<String>,
+}
+
+pub async fn create_app(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<IdQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    let scopes: Vec<String> =
+        serde_json::from_value(body.get("scopes").cloned().unwrap_or_default())
+            .map_err(|_| ApiError(Error::invalid("scopes must be a list of strings")))?;
+    ok_json(
+        hub.store
+            .create_app(q.id.as_deref(), field(&body, "display_name")?, scopes)?,
+    )
+}
+
+pub async fn get_app(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    ok_json(hub.store.app(&id)?)
+}
+
+pub async fn delete_app(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    hub.store.delete_app(&id)?;
+    ok_json(json!({}))
+}
+
+pub async fn app_method(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id_method): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    match id_method.split_once(':') {
+        Some((id, "issueToken")) => ok_json(hub.store.issue_app_token(id)?),
+        _ => Err(ApiError(Error::NotFound(format!(
+            "no method at apps/{id_method}"
+        )))),
+    }
+}
+
+// Invites
+
+pub async fn list_invites(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    ok_json(json!({"results": hub.store.invites()?}))
+}
+
+/// Makes an invite and returns its link. The link holds the secret after
+/// `#`, which browsers never send to a server, and it's shown only once.
+pub async fn create_invite(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    let max_devices = body.get("max_devices").and_then(Value::as_i64);
+    let (invite, secret) = hub
+        .store
+        .create_invite(field(&body, "person")?, max_devices)?;
+    let mut out =
+        serde_json::to_value(&invite).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+    out["invite_link"] = format!("{}/i/{}#{}", hub.origin, invite.id, secret).into();
+    out["secret"] = secret.into();
+    ok_json(out)
+}
+
+pub async fn revoke_invite(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    hub.store.revoke_invite(&id)?;
+    ok_json(json!({}))
+}
+
+/// `invites/{id}:claim`, called by the guest's device with no sign-in.
+pub async fn invite_method(
+    State(hub): State<AppState>,
+    Path(id_method): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let body = crate::parse_json(&body)?;
+    match id_method.split_once(':') {
+        Some((id, "claim")) => ok_json(hub.store.claim_invite(
+            id,
+            field(&body, "secret")?,
+            body.get("device_name").and_then(Value::as_str),
+        )?),
+        _ => Err(ApiError(Error::NotFound(format!(
+            "no method at invites/{id_method}"
+        )))),
+    }
+}
+
+// Devices and passkeys
+
+pub async fn list_devices(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(person): Path<String>,
+) -> ApiResult {
+    self_or_admin(&who, &person)?;
+    ok_json(json!({"results": hub.store.devices(&format!("people/{person}"))?}))
+}
+
+pub async fn remove_device(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path((person, id)): Path<(String, String)>,
+) -> ApiResult {
+    self_or_admin(&who, &person)?;
+    hub.store.remove_device(&format!("people/{person}"), &id)?;
+    ok_json(json!({}))
+}
+
+pub async fn list_passkeys(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(person): Path<String>,
+) -> ApiResult {
+    self_or_admin(&who, &person)?;
+    ok_json(json!({"results": hub.store.passkeys(&format!("people/{person}"))?}))
+}
+
+pub async fn delete_passkey(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path((person, id)): Path<(String, String)>,
+) -> ApiResult {
+    self_or_admin(&who, &person)?;
+    hub.store.delete_passkey(&format!("people/{person}"), &id)?;
+    ok_json(json!({}))
+}
