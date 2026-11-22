@@ -4021,3 +4021,324 @@ async fn invites_include_qr_svg_and_starter_apps_install_in_one_click() {
         .iter()
         .any(|e| e["id"] == "grocery-list" && e["installed"] == true));
 }
+
+#[tokio::test]
+async fn members_discover_installed_apps_and_urls_respect_flat_hosts() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let june = hub.person(&admin, "june", "guest").await;
+
+    // 1. Page app with description.
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({
+                "display_name": "Chores",
+                "description": "Weekly household chores",
+                "permissions": ["receipts:read"],
+                "pages": {"entry": "index.html"},
+            }),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+
+    // 2. Headless (handler-only) app without pages.
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "worker",
+            "1.0.0",
+            json!({
+                "display_name": "Background Worker",
+                "permissions": ["receipts:read"],
+                "handlers": [{"id": "run", "file": "run.js"}],
+            }),
+            &[("run.js", "function run() { return {}; }")],
+        ),
+    )
+    .await;
+
+    // 3. Token-only app.
+    hub.call(
+        "POST",
+        "/v1/apps?id=script",
+        Some(&admin),
+        &[],
+        Some(json!({"display_name": "Backup Script", "scopes": ["receipts:read"]})),
+    )
+    .await;
+
+    // Admins see every app with hub-computed launch metadata.
+    let r = hub.call("GET", "/v1/apps", Some(&admin), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let results = r.body["results"].as_array().unwrap();
+    let chores = results.iter().find(|a| a["id"] == "chores").unwrap();
+    assert_eq!(chores["has_pages"], true);
+    assert_eq!(chores["url"], "http://chores.apps.localhost:8787/");
+    assert_eq!(chores["description"], "Weekly household chores");
+    let worker = results.iter().find(|a| a["id"] == "worker").unwrap();
+    assert_eq!(worker["has_pages"], false);
+    assert!(worker.get("url").is_none());
+    let script = results.iter().find(|a| a["id"] == "script").unwrap();
+    assert_eq!(script["has_pages"], false);
+    assert!(script.get("url").is_none());
+
+    // Single-app GET for admins includes the same launch metadata.
+    let r = hub
+        .call("GET", "/v1/apps/chores", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["has_pages"], true);
+    assert_eq!(r.body["url"], "http://chores.apps.localhost:8787/");
+    assert_eq!(r.body["description"], "Weekly household chores");
+
+    // Members see installed apps with pages (and no admin-only fields).
+    let r = hub.call("GET", "/v1/apps", Some(&maya), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let member_apps = r.body["results"].as_array().unwrap();
+    assert_eq!(member_apps.len(), 1, "{}", r.body);
+    assert_eq!(member_apps[0]["id"], "chores");
+    assert_eq!(member_apps[0]["display_name"], "Chores");
+    assert_eq!(member_apps[0]["description"], "Weekly household chores");
+    assert_eq!(member_apps[0]["has_pages"], true);
+    assert_eq!(member_apps[0]["url"], "http://chores.apps.localhost:8787/");
+    assert!(member_apps[0].get("scopes").is_none());
+
+    // Admin detail routes remain admin-only; guests cannot list apps.
+    let r = hub
+        .call("GET", "/v1/apps/chores", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub.call("GET", "/v1/apps", Some(&june), &[], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Flat app hosts (Cloudflare / shared relay style) compute `--` URLs.
+    let flat_hub = TestHub::with("https://ellis.example.com", true);
+    let r = flat_hub
+        .call(
+            "POST",
+            "/v1/homestead:setup",
+            None,
+            &[],
+            Some(json!({
+                "setup_code": SETUP_CODE,
+                "homestead_name": "Ellis Homestead",
+                "admin_id": "alex",
+                "display_name": "Alex",
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let flat_admin = r.body["token"].as_str().unwrap().to_string();
+    install(
+        &flat_hub,
+        &flat_admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({
+                "display_name": "Chores",
+                "pages": {"entry": "index.html"},
+            }),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+    let r = flat_hub
+        .call("GET", "/v1/apps/chores", Some(&flat_admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["url"], "https://chores--ellis.example.com/");
+}
+
+#[tokio::test]
+async fn guests_and_members_discover_their_active_shares_only() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let june = hub.person(&admin, "june", "guest").await;
+
+    // sessions/current includes display_name for greeting people in the console.
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&june), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["display_name"], "june");
+
+    let handler = r#"
+        function run(event) {
+          const s1 = homestead.surfaces.publish("weekly", {
+            people: ["people/june", "people/maya"],
+            data: { secret: "family-photos" },
+          });
+          const s2 = homestead.surfaces.publish("weekly", {
+            people: ["people/maya"],
+            data: { secret: "maya-only" },
+          });
+          const s3 = homestead.surfaces.publish("weekly", {
+            people: ["people/june"],
+            data: { secret: "to-revoke" },
+          });
+          return { s1: s1.id, s2: s2.id, s3: s3.id };
+        }
+    "#;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "digest",
+            "1.0.0",
+            json!({
+                "display_name": "Photo Digest",
+                "handlers": [{"id": "pub", "file": "pub.js"}],
+                "surfaces": [{"id": "weekly", "display_name": "This week's photos", "page": "weekly.html"}],
+            }),
+            &[("pub.js", handler), ("weekly.html", "<h1>Photos</h1>")],
+        ),
+    )
+    .await;
+
+    let run = hub
+        .call(
+            "POST",
+            "/v1/apps/digest:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "pub"})),
+        )
+        .await;
+    assert_eq!(run.status, StatusCode::OK, "{}", run.body);
+    let s1 = run.body["result"]["s1"].as_str().unwrap().to_string();
+    let s3 = run.body["result"]["s3"].as_str().unwrap().to_string();
+
+    // Revoke s3 so June should no longer see it.
+    let r = hub
+        .call("DELETE", &format!("/v1/shares/{s3}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // Guest sees only her active share with display metadata, without other recipients or snapshot data.
+    let r = hub.call("GET", "/v1/shares", Some(&june), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let june_shares = r.body["results"].as_array().unwrap();
+    assert_eq!(june_shares.len(), 1, "{}", r.body);
+    assert_eq!(june_shares[0]["id"], s1);
+    assert_eq!(june_shares[0]["display_name"], "This week's photos");
+    assert_eq!(june_shares[0]["app_display_name"], "Photo Digest");
+    assert_eq!(
+        june_shares[0]["open_link"],
+        format!("{ORIGIN}/v1/shares/{s1}:open")
+    );
+    assert!(june_shares[0].get("people").is_none());
+    assert!(june_shares[0].get("data").is_none());
+
+    // Guest cannot query someone else's shares.
+    let r = hub
+        .call(
+            "GET",
+            "/v1/shares?person=people/maya",
+            Some(&june),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Member sees both shares open to her.
+    let r = hub.call("GET", "/v1/shares", Some(&maya), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn unauthenticated_app_and_share_links_redirect_to_signin() {
+    let (hub, admin) = TestHub::set_up().await;
+    let june = hub.person(&admin, "june", "guest").await;
+
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({
+                "display_name": "Chores",
+                "pages": {"entry": "index.html"},
+            }),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+
+    // Unauthenticated browser hitting :authorizePage bounces to /#/signin?next=...
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=/index.html%3Fv%3D1")
+        .header("accept", "text/html")
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    let loc = res.headers()["location"].to_str().unwrap();
+    assert_eq!(
+        loc,
+        "/#/signin?next=%2Fv1%2Fapps%2Fchores%3AauthorizePage%3Freturn_to%3D%252Findex.html%253Fv%253D1"
+    );
+
+    // Unsafe return_to is still rejected before redirecting.
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=//evil.example")
+        .header("accept", "text/html")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::BAD_REQUEST);
+
+    // API clients asking for JSON still get 401.
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=/index.html")
+        .header("accept", "application/json")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::UNAUTHORIZED);
+
+    // Guests cannot mint household app page tokens.
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=/index.html")
+        .header("cookie", format!("hs_session={june}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::FORBIDDEN);
+
+    // Unauthenticated browser hitting shares/{id}:open bounces to /#/signin?next=...
+    let req = Request::builder()
+        .uri("/v1/shares/sh123:open")
+        .header("accept", "text/html")
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    assert_eq!(
+        res.headers()["location"].to_str().unwrap(),
+        "/#/signin?next=%2Fv1%2Fshares%2Fsh123%3Aopen"
+    );
+
+    // Claiming a general invite lands on the Homestead home page instead of a dead end.
+    let req = Request::builder()
+        .uri("/i/inv123")
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("location.href = (base || \"\") + \"/\""), "{body}");
+}
+

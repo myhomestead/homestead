@@ -2,7 +2,7 @@
 //!
 //! | What | Route | Who |
 //! | --- | --- | --- |
-//! | List shares | `GET /v1/shares?person=&app=` | admins |
+//! | List shares | `GET /v1/shares?person=&app=` | admins (all), signed-in people (their active shares) |
 //! | One share and its responses | `GET /v1/shares/{id}` | admins, the app that made it |
 //! | Revoke | `DELETE /v1/shares/{id}` | admins |
 //! | Open | `GET /v1/shares/{id}:open` | anyone it's shared with (browser navigation) |
@@ -102,17 +102,86 @@ pub struct ListQuery {
     app: Option<String>,
 }
 
+fn share_json(
+    hub: &Hub,
+    share: &homestead_core::share::Share,
+    admin: bool,
+) -> std::result::Result<Value, ApiError> {
+    let app_id = share.app.strip_prefix("apps/").unwrap_or(&share.app);
+    let manifest = hub.store.manifest(app_id)?;
+    let display_name = manifest
+        .as_ref()
+        .and_then(|m| m.surfaces.iter().find(|s| s.id == share.surface))
+        .map(|s| s.display_name.clone())
+        .unwrap_or_else(|| share.surface.clone());
+    let app_display_name = manifest
+        .as_ref()
+        .map(|m| m.display_name.clone())
+        .or_else(|| hub.store.app(app_id).ok().map(|a| a.display_name))
+        .unwrap_or_else(|| app_id.to_string());
+    let open_link = format!("{}/v1/{}:open", hub.origin(), share.path);
+    if admin {
+        let mut out =
+            serde_json::to_value(share).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+        out["display_name"] = display_name.into();
+        out["app_display_name"] = app_display_name.into();
+        out["open_link"] = open_link.into();
+        Ok(out)
+    } else {
+        let mut out = json!({
+            "path": share.path,
+            "id": share.id,
+            "app": share.app,
+            "app_display_name": app_display_name,
+            "surface": share.surface,
+            "display_name": display_name,
+            "open_link": open_link,
+            "update_time": share.update_time,
+        });
+        if let Some(exp) = &share.expire_time {
+            out["expire_time"] = exp.clone().into();
+        }
+        Ok(out)
+    }
+}
+
 pub async fn list(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Query(q): Query<ListQuery>,
 ) -> ApiResult {
-    who.require_admin()?;
     let app = q
         .app
         .as_deref()
         .map(|a| a.strip_prefix("apps/").unwrap_or(a).to_string());
-    ok_json(json!({"results": hub.store.shares(app.as_deref(), q.person.as_deref())?}))
+    if who.is_admin() {
+        let shares = hub.store.shares(app.as_deref(), q.person.as_deref())?;
+        let results: Vec<Value> = shares
+            .iter()
+            .map(|s| share_json(&hub, s, true))
+            .collect::<std::result::Result<_, _>>()?;
+        return ok_json(json!({"results": results}));
+    }
+    let Principal::Person { id, .. } = &who else {
+        return Err(ApiError(Error::PermissionDenied(
+            "only signed-in people can list shares".into(),
+        )));
+    };
+    let me = format!("people/{id}");
+    if let Some(person) = q.person.as_deref() {
+        if person != me {
+            return Err(ApiError(Error::PermissionDenied(
+                "you can only list pages shared with you".into(),
+            )));
+        }
+    }
+    let shares = hub.store.shares(app.as_deref(), Some(&me))?;
+    let results: Vec<Value> = shares
+        .iter()
+        .filter(|s| s.open_to(&me))
+        .map(|s| share_json(&hub, s, false))
+        .collect::<std::result::Result<_, _>>()?;
+    ok_json(json!({"results": results}))
 }
 
 /// `GET /v1/shares/{id}`, `{id}:open` and `{id}:content`.
@@ -147,7 +216,14 @@ pub async fn get(
 }
 
 fn open(hub: &Hub, headers: &HeaderMap, id: &str) -> ApiResult {
-    let who = require_read(hub, headers)?;
+    let who = match require_read(hub, headers) {
+        Ok(who) => who,
+        Err(ApiError(Error::Unauthenticated(_))) if crate::auth::prefers_html_redirect(headers) => {
+            ids::validate(id)?;
+            return crate::auth::sign_in_redirect(hub, &format!("/v1/shares/{id}:open"));
+        }
+        Err(e) => return Err(e),
+    };
     let Principal::Person { id: person, .. } = &who else {
         return Err(ApiError(Error::PermissionDenied(
             "open shares from a signed-in device".into(),
@@ -316,7 +392,7 @@ const LANDING: &str = r#"<!doctype html>
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) { msg.textContent = body.detail || "This link no longer works. Ask your family for a new one."; return; }
-    if (body.share) { location.href = base + "/v1/" + body.share + ":open"; } else { msg.textContent = "You're all set."; }
+    if (body.share) { location.href = base + "/v1/" + body.share + ":open"; } else { msg.textContent = "Opening your Homestead…"; location.href = (base || "") + "/"; }
   });
 </script>
 </body>

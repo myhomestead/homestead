@@ -32,7 +32,8 @@ table { width: 100%; border-collapse: collapse; background: var(--card); }
 th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid #EEF0EB; vertical-align: top; }
 th { color: var(--muted); font-size: 13px; font-weight: 600; }
 button, .button { font: inherit; font-weight: 600; border-radius: 10px; padding: 0 16px; min-height: 42px; border: 1px solid #C9CEC6; background: #fff; color: var(--ink); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
-button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.primary, .button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.primary:hover, .button.primary:hover { background: var(--accent-ink); border-color: var(--accent-ink); color: #fff; }
 button.danger { color: var(--danger); border-color: #E2B4AE; }
 button.link { border: 0; background: none; color: var(--muted); min-height: 32px; padding: 0 12px; justify-content: flex-start; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
@@ -48,6 +49,12 @@ pre { background: #F1F3EF; padding: 12px; border-radius: 10px; overflow-x: auto;
 .pill.open { background: var(--accent-soft); color: var(--accent-ink); }
 .pill.failed { background: var(--warn-soft); color: var(--warn-ink); }
 .center { max-width: 30rem; margin: 10vh auto; }
+.home-narrow { max-width: 52rem; margin: 4vh auto; }
+.home-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+.app-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
+.app-card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; }
+.app-card .app-title { font-size: 17px; font-weight: 700; display: block; margin-bottom: 4px; }
+.app-card p { margin: 0; }
 textarea { width: 100%; }
 .row { margin-top: 12px; }
 details summary { cursor: pointer; }
