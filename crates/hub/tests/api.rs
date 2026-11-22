@@ -1143,8 +1143,9 @@ async fn app_pages_are_served_on_their_own_origin() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        get("localhost:8787", "/").await.status(),
-        StatusCode::NOT_FOUND
+        get("localhost:8787", "/index.html").await.status(),
+        StatusCode::OK,
+        "the hub's own root is the console"
     );
     assert_eq!(
         get("nope.apps.localhost:8787", "/").await.status(),
