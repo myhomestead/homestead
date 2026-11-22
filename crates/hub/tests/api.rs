@@ -27,6 +27,7 @@ impl TestHub {
             Config {
                 origin: ORIGIN.into(),
                 setup_code: Some(SETUP_CODE.into()),
+                sandbox: None,
             },
         )
         .unwrap();
@@ -1563,4 +1564,104 @@ async fn apps_notify_people_through_the_outbox() {
         r.body["settings"].get("password").is_none(),
         "passwords are write-only"
     );
+}
+
+#[tokio::test]
+async fn sandboxes_are_separate_homesteads_with_sample_data() {
+    let (hub, admin) = TestHub::set_up().await;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({"permissions": ["events:read"], "pages": {"entry": "index.html"}}),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+    let member = hub.person(&admin, "maya", "member").await;
+    let r = hub
+        .call("POST", "/v1/sandboxes", Some(&member), &[], Some(json!({})))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    let builder = hub
+        .app(&admin, "builder", &["sandboxes:write", "schema:read"])
+        .await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            Some(&builder),
+            &[],
+            Some(json!({"copy_apps": true})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let sid = r.body["id"].as_str().unwrap().to_string();
+    let token = r.body["token"].as_str().unwrap().to_string();
+    assert_eq!(r.body["copied_apps"], json!(["apps/chores"]));
+    assert_eq!(r.body["sample_data"]["receipts"], 8);
+
+    let r = hub
+        .call(
+            "GET",
+            &format!("/sandboxes/{sid}/v1/receipts"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 8);
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&admin), &[], None)
+        .await;
+    assert_eq!(
+        r.body["results"].as_array().unwrap().len(),
+        0,
+        "the real Homestead is untouched"
+    );
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&token), &[], None)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "sandbox tokens don't work on the real Homestead"
+    );
+
+    let req = Request::builder()
+        .uri("/")
+        .header("host", format!("chores--{sid}.apps.localhost:8787"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"<h1>Chores</h1>");
+
+    let r = hub
+        .call("GET", "/v1/sandboxes", Some(&builder), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+    hub.call(
+        "DELETE",
+        &format!("/v1/sandboxes/{sid}"),
+        Some(&builder),
+        &[],
+        None,
+    )
+    .await;
+    let r = hub
+        .call(
+            "GET",
+            &format!("/sandboxes/{sid}/v1/receipts"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }

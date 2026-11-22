@@ -44,6 +44,9 @@ pub struct Config {
     pub origin: String,
     /// One-time code that authorizes first-run setup. `None` once set up.
     pub setup_code: Option<String>,
+    /// Set for a sandbox: its ID, which app origins carry so previews stay
+    /// apart from the real Homestead's apps.
+    pub sandbox: Option<String>,
 }
 
 enum Ceremony {
@@ -87,6 +90,8 @@ impl Limiter {
 const TEN_MINUTES: Duration = Duration::from_secs(600);
 
 pub struct Hub {
+    sandbox: Option<String>,
+    pub sandboxes: crate::sandboxes::Sandboxes,
     /// Set once the hub is shared, for background work that outlives a request.
     me: std::sync::OnceLock<std::sync::Weak<Hub>>,
     pub store: Store,
@@ -115,6 +120,8 @@ impl Hub {
             webauthn,
             setup_code: Mutex::new(config.setup_code),
             limiter: Limiter::default(),
+            sandbox: config.sandbox,
+            sandboxes: Default::default(),
             me: std::sync::OnceLock::new(),
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
@@ -206,12 +213,19 @@ impl Hub {
         &self.origin
     }
 
-    /// The origin an app's pages are served from.
+    /// The origin an app's pages are served from. In a sandbox, the app
+    /// label carries the sandbox ID: `chores--sb1.apps.localhost:8787`.
     pub fn app_origin(&self, app_id: &str) -> String {
-        match self.origin.split_once("://") {
-            Some((scheme, host)) => format!("{scheme}://{app_id}.apps.{host}"),
-            None => format!("http://{app_id}.apps.{}", self.origin),
-        }
+        let label = match &self.sandbox {
+            Some(sid) => format!("{app_id}--{sid}"),
+            None => app_id.to_string(),
+        };
+        let (scheme, rest) = self
+            .origin
+            .split_once("://")
+            .unwrap_or(("http", &self.origin));
+        let host = rest.split('/').next().unwrap_or(rest);
+        format!("{scheme}://{label}.apps.{host}")
     }
 
     /// `Set-Cookie` for a session token, or to clear it.

@@ -276,6 +276,12 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
     coll_ok && level_ok
 }
 
+/// Scopes that aren't record collections. `blobs` covers files; the rest
+/// are for builder agents: `sandboxes` (make throwaway Homesteads),
+/// `proposals` (suggest changes for an admin to approve) and `schema`
+/// (read the types and installed apps).
+pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "proposals", "schema"];
+
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     if scopes.is_empty() {
         return Err(Error::invalid(
@@ -284,7 +290,7 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     }
     for scope in scopes {
         let ok = scope.split_once(':').is_some_and(|(coll, level)| {
-            (coll == "*" || coll == "blobs" || schema::collection(coll).is_ok())
+            (coll == "*" || SERVICE_SCOPES.contains(&coll) || schema::collection(coll).is_ok())
                 && matches!(level, "read" | "write")
         });
         if !ok {

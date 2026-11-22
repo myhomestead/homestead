@@ -49,6 +49,7 @@ async fn main() {
         Config {
             origin: origin.clone(),
             setup_code: setup_code.clone(),
+            sandbox: None,
         },
     )
     .unwrap_or_else(|e| {

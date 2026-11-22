@@ -1053,3 +1053,23 @@ impl Store {
         Ok(())
     }
 }
+
+impl Store {
+    /// Every file of an app's installed version, for copying it elsewhere.
+    pub fn app_bundle(&self, app_id: &str) -> Result<Files> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT f.path, f.content FROM apps a JOIN app_files f
+               ON f.app_id = a.id AND f.version = a.version
+             WHERE a.id = ?1 AND a.delete_time IS NULL",
+        )?;
+        let rows = stmt.query_map(params![app_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let files: Files = rows.collect::<std::result::Result<_, _>>()?;
+        if files.is_empty() {
+            return Err(Error::NotFound(format!("apps/{app_id} isn't installed")));
+        }
+        Ok(files)
+    }
+}

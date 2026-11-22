@@ -21,6 +21,7 @@ pub mod notify;
 pub mod ops;
 pub mod pages;
 pub mod runtime;
+pub mod sandboxes;
 pub mod surfaces;
 
 use std::sync::Arc;
@@ -78,6 +79,15 @@ pub fn router(hub: Hub) -> Router {
                 .post(surfaces::method),
         )
         .route("/i/{invite}", get(surfaces::landing))
+        .route(
+            "/v1/sandboxes",
+            get(sandboxes::list).post(sandboxes::create),
+        )
+        .route("/v1/sandboxes/{id}", delete(sandboxes::delete))
+        .route(
+            "/sandboxes/{id}/{*rest}",
+            axum::routing::any(sandboxes::proxy),
+        )
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
         .route(

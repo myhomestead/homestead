@@ -18,6 +18,7 @@ pub mod ids;
 pub mod merge;
 pub mod notify;
 pub mod schema;
+pub mod seed;
 pub mod share;
 pub mod store;
 pub mod timefmt;
