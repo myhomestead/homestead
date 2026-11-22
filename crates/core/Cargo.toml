@@ -1,0 +1,13 @@
+[package]
+name = "homestead-core"
+description = "Homestead2 core: the family data store, schema registry and filters"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+rand.workspace = true
+time.workspace = true

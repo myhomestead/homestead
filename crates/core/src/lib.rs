@@ -1,0 +1,22 @@
+//! Homestead2 core: the family data store.
+//!
+//! One SQLite database holds every record a family's apps share. Records
+//! belong to collections of built-in core types (`receipts`, `photos`, ...),
+//! carry an owner (the household or one person), and keep a full revision
+//! history. Deleting is soft, so anything can be restored.
+//!
+//! The shapes follow the AEP API standard (<https://aep.dev>): resource paths
+//! like `receipts/rc8f3k2m9q`, lowercase IDs that start with a letter, JSON
+//! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
+
+pub mod error;
+pub mod filter;
+pub mod ids;
+pub mod merge;
+pub mod schema;
+pub mod store;
+pub mod timefmt;
+
+pub use error::{Error, Result};
+pub use schema::{collection, collections, Collection};
+pub use store::{ListParams, ListResult, Resource, Revision, Store};

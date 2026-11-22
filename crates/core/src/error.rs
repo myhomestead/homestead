@@ -1,0 +1,27 @@
+use thiserror::Error;
+
+/// Errors the store reports. Each maps to one HTTP status in the hub.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("{0}")]
+    InvalidArgument(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    AlreadyExists(String),
+    /// The caller's ETag no longer matches: someone changed the record first.
+    #[error("{0}")]
+    FailedPrecondition(String),
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Error::InvalidArgument(msg.into())
+    }
+}

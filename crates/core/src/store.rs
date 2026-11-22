@@ -1,0 +1,779 @@
+//! The SQLite store.
+//!
+//! Tables:
+//! - `records`: one row per resource; core fields and `ext` as JSON in `data`.
+//! - `changes`: append-only log, one row per create, update, delete or
+//!   undelete, with a snapshot of the resource afterward. It backs revisions
+//!   (AEP-162), history, undo and the audit trail.
+//! - `links`: typed relationships between resources, such as
+//!   `receipts/rc1 —paid_by→ transactions/tx1`.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::filter::{self, FieldMap};
+use crate::schema::{self, Collection};
+use crate::{ids, merge, timefmt, Error, Result};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS records (
+    collection  TEXT NOT NULL,
+    id          TEXT NOT NULL,
+    owner       TEXT NOT NULL,
+    data        TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    create_time TEXT NOT NULL,
+    update_time TEXT NOT NULL,
+    delete_time TEXT,
+    PRIMARY KEY (collection, id)
+);
+CREATE TABLE IF NOT EXISTS changes (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    collection  TEXT NOT NULL,
+    id          TEXT NOT NULL,
+    revision    INTEGER NOT NULL,
+    op          TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    patch       TEXT,
+    snapshot    TEXT NOT NULL,
+    time        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS changes_by_record ON changes (collection, id, revision);
+CREATE TABLE IF NOT EXISTS links (
+    from_path   TEXT NOT NULL,
+    rel         TEXT NOT NULL,
+    to_path     TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    create_time TEXT NOT NULL,
+    PRIMARY KEY (from_path, rel, to_path)
+);
+"#;
+
+pub const DEFAULT_PAGE_SIZE: i64 = 50;
+pub const MAX_PAGE_SIZE: i64 = 1000;
+
+/// One resource as the API returns it.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub collection: String,
+    pub id: String,
+    pub owner: String,
+    pub data: Map<String, Value>,
+    pub revision: i64,
+    pub create_time: String,
+    pub update_time: String,
+    pub delete_time: Option<String>,
+}
+
+impl Resource {
+    pub fn path(&self) -> String {
+        format!("{}/{}", self.collection, self.id)
+    }
+
+    /// Strong ETag for the current revision.
+    pub fn etag(&self) -> String {
+        format!("\"r{}\"", self.revision)
+    }
+
+    /// The JSON body: the type's fields plus AEP's output-only fields.
+    pub fn to_json(&self) -> Value {
+        let mut out = self.data.clone();
+        out.insert("path".into(), self.path().into());
+        out.insert("id".into(), self.id.clone().into());
+        out.insert("owner".into(), self.owner.clone().into());
+        out.insert("create_time".into(), self.create_time.clone().into());
+        out.insert("update_time".into(), self.update_time.clone().into());
+        if let Some(t) = &self.delete_time {
+            out.insert("delete_time".into(), t.clone().into());
+        }
+        out.insert("etag".into(), self.etag().into());
+        Value::Object(out)
+    }
+}
+
+/// Fields the server sets; ignored when a client sends them.
+const OUTPUT_ONLY: &[&str] = &[
+    "path",
+    "id",
+    "create_time",
+    "update_time",
+    "delete_time",
+    "etag",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Revision {
+    pub path: String,
+    pub revision_id: String,
+    pub op: String,
+    pub actor: String,
+    pub create_time: String,
+    pub snapshot: Value,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ListParams {
+    pub max_page_size: Option<i64>,
+    pub page_token: Option<String>,
+    pub filter: Option<String>,
+    pub order_by: Option<String>,
+    pub show_deleted: bool,
+}
+
+#[derive(Debug)]
+pub struct ListResult {
+    pub results: Vec<Resource>,
+    pub next_page_token: Option<String>,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+struct Columns;
+
+impl FieldMap for Columns {
+    fn column(&self, path: &str) -> Result<String> {
+        let segments = filter::check_path(path)?;
+        Ok(match path {
+            "id" | "owner" | "create_time" | "update_time" | "delete_time" => path.to_string(),
+            _ => format!("json_extract(data, '$.{}')", segments.join(".")),
+        })
+    }
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("store lock poisoned")
+    }
+
+    /// Creates a resource. `id` is optional and caller-chosen (AEP-133).
+    pub fn create(
+        &self,
+        collection: &str,
+        id: Option<&str>,
+        body: Value,
+        actor: &str,
+    ) -> Result<Resource> {
+        let coll = schema::collection(collection)?;
+        let id = match id {
+            Some(id) => {
+                ids::validate(id)?;
+                id.to_string()
+            }
+            None => ids::generate(coll.id_prefix),
+        };
+        let (owner, data) = split_body(&coll, body, "household")?;
+        let now = timefmt::now();
+        let res = Resource {
+            collection: coll.name.to_string(),
+            id,
+            owner,
+            data,
+            revision: 1,
+            create_time: now.clone(),
+            update_time: now,
+            delete_time: None,
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM records WHERE collection = ?1 AND id = ?2",
+                params![res.collection, res.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_some() {
+            return Err(Error::AlreadyExists(format!(
+                "{} already exists",
+                res.path()
+            )));
+        }
+        tx.execute(
+            "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                res.collection,
+                res.id,
+                res.owner,
+                Value::Object(res.data.clone()).to_string(),
+                res.revision,
+                res.create_time,
+                res.update_time
+            ],
+        )?;
+        log_change(&tx, &res, "create", actor, None)?;
+        tx.commit()?;
+        Ok(res)
+    }
+
+    /// Gets a resource. Soft-deleted resources are still returned, with
+    /// `delete_time` set, so they can be inspected and restored.
+    pub fn get(&self, collection: &str, id: &str) -> Result<Resource> {
+        schema::collection(collection)?;
+        get_row(&self.conn(), collection, id)
+    }
+
+    pub fn list(&self, collection: &str, params: &ListParams) -> Result<ListResult> {
+        schema::collection(collection)?;
+        let page_size = match params.max_page_size {
+            None | Some(0) => DEFAULT_PAGE_SIZE,
+            Some(n) if n < 0 => return Err(Error::invalid("max_page_size must not be negative")),
+            Some(n) => n.min(MAX_PAGE_SIZE),
+        };
+        let offset = match &params.page_token {
+            None => 0,
+            Some(t) if t.is_empty() => 0,
+            Some(t) => decode_token(t)?,
+        };
+
+        let mut sql = String::from(
+            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+             FROM records WHERE collection = ?",
+        );
+        let mut values: Vec<SqlValue> = vec![SqlValue::Text(collection.to_string())];
+        if !params.show_deleted {
+            sql.push_str(" AND delete_time IS NULL");
+        }
+        if let Some(f) = params.filter.as_deref().filter(|f| !f.trim().is_empty()) {
+            let cond = filter::compile(f, &Columns)?;
+            sql.push_str(&format!(" AND ({})", cond.sql));
+            values.extend(cond.params);
+        }
+        sql.push_str(&format!(
+            " ORDER BY {}",
+            order_clause(params.order_by.as_deref())?
+        ));
+        sql.push_str(" LIMIT ? OFFSET ?");
+        values.push(SqlValue::Integer(page_size + 1));
+        values.push(SqlValue::Integer(offset));
+
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut results = stmt
+            .query_map(params_from_iter(values), row_to_resource)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let next_page_token = if results.len() as i64 > page_size {
+            results.truncate(page_size as usize);
+            Some(encode_token(offset + page_size))
+        } else {
+            None
+        };
+        Ok(ListResult {
+            results,
+            next_page_token,
+        })
+    }
+
+    /// Applies a JSON Merge Patch (AEP-134). When `if_match` is given it must
+    /// equal the current ETag, so two apps can't overwrite each other.
+    pub fn update(
+        &self,
+        collection: &str,
+        id: &str,
+        patch: Value,
+        if_match: Option<&str>,
+        actor: &str,
+    ) -> Result<Resource> {
+        let coll = schema::collection(collection)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current = get_row(&tx, collection, id)?;
+        if current.delete_time.is_some() {
+            return Err(Error::FailedPrecondition(format!(
+                "{} is deleted; undelete it first",
+                current.path()
+            )));
+        }
+        check_etag(
+            &current,
+            if_match.or_else(|| patch.get("etag").and_then(Value::as_str)),
+        )?;
+
+        let mut patch = patch;
+        if let Some(obj) = patch.as_object_mut() {
+            for key in OUTPUT_ONLY {
+                obj.remove(*key);
+            }
+        } else {
+            return Err(Error::invalid("an update must be a JSON object"));
+        }
+
+        let mut merged = Value::Object(current.data.clone());
+        merged
+            .as_object_mut()
+            .expect("object")
+            .insert("owner".into(), current.owner.clone().into());
+        merge::apply(&mut merged, &patch);
+        let (owner, data) = split_body(&coll, merged, &current.owner)?;
+
+        let updated = Resource {
+            owner,
+            data,
+            revision: current.revision + 1,
+            update_time: timefmt::now(),
+            ..current
+        };
+        tx.execute(
+            "UPDATE records SET owner = ?3, data = ?4, revision = ?5, update_time = ?6
+             WHERE collection = ?1 AND id = ?2",
+            params![
+                updated.collection,
+                updated.id,
+                updated.owner,
+                Value::Object(updated.data.clone()).to_string(),
+                updated.revision,
+                updated.update_time
+            ],
+        )?;
+        log_change(&tx, &updated, "update", actor, Some(&patch))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Soft delete (AEP-164): sets `delete_time`; the record stays restorable.
+    pub fn delete(
+        &self,
+        collection: &str,
+        id: &str,
+        if_match: Option<&str>,
+        actor: &str,
+    ) -> Result<Resource> {
+        self.set_deleted(collection, id, if_match, actor, true)
+    }
+
+    pub fn undelete(
+        &self,
+        collection: &str,
+        id: &str,
+        if_match: Option<&str>,
+        actor: &str,
+    ) -> Result<Resource> {
+        self.set_deleted(collection, id, if_match, actor, false)
+    }
+
+    fn set_deleted(
+        &self,
+        collection: &str,
+        id: &str,
+        if_match: Option<&str>,
+        actor: &str,
+        deleted: bool,
+    ) -> Result<Resource> {
+        schema::collection(collection)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let current = get_row(&tx, collection, id)?;
+        check_etag(&current, if_match)?;
+        if current.delete_time.is_some() == deleted {
+            return Err(Error::FailedPrecondition(format!(
+                "{} is {}",
+                current.path(),
+                if deleted {
+                    "already deleted"
+                } else {
+                    "not deleted"
+                }
+            )));
+        }
+        let now = timefmt::now();
+        let updated = Resource {
+            revision: current.revision + 1,
+            update_time: now.clone(),
+            delete_time: deleted.then_some(now),
+            ..current
+        };
+        tx.execute(
+            "UPDATE records SET revision = ?3, update_time = ?4, delete_time = ?5
+             WHERE collection = ?1 AND id = ?2",
+            params![
+                updated.collection,
+                updated.id,
+                updated.revision,
+                updated.update_time,
+                updated.delete_time
+            ],
+        )?;
+        log_change(
+            &tx,
+            &updated,
+            if deleted { "delete" } else { "undelete" },
+            actor,
+            None,
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Every revision of a resource, newest first.
+    pub fn revisions(&self, collection: &str, id: &str) -> Result<Vec<Revision>> {
+        schema::collection(collection)?;
+        let conn = self.conn();
+        get_row(&conn, collection, id)?;
+        let mut stmt = conn.prepare(
+            "SELECT revision, op, actor, snapshot, time FROM changes
+             WHERE collection = ?1 AND id = ?2 ORDER BY revision DESC",
+        )?;
+        let rows = stmt.query_map(params![collection, id], |r| {
+            let revision: i64 = r.get(0)?;
+            let snapshot: String = r.get(3)?;
+            Ok(Revision {
+                path: format!("{collection}/{id}/revisions/{revision}"),
+                revision_id: revision.to_string(),
+                op: r.get(1)?,
+                actor: r.get(2)?,
+                create_time: r.get(4)?,
+                snapshot: serde_json::from_str(&snapshot).unwrap_or(Value::Null),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Links two existing resources with a relationship name, such as `paid_by`.
+    pub fn link(&self, from_path: &str, rel: &str, to_path: &str, actor: &str) -> Result<()> {
+        filter::check_path(rel)?;
+        let conn = self.conn();
+        for path in [from_path, to_path] {
+            let (c, id) = split_path(path)?;
+            get_row(&conn, c, id)?;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO links (from_path, rel, to_path, actor, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![from_path, rel, to_path, actor, timefmt::now()],
+        )?;
+        Ok(())
+    }
+
+    /// Links touching a resource, as (from, rel, to) triples.
+    pub fn links(&self, path: &str) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT from_path, rel, to_path FROM links WHERE from_path = ?1 OR to_path = ?1
+             ORDER BY create_time",
+        )?;
+        let rows = stmt.query_map(params![path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+fn split_path(path: &str) -> Result<(&str, &str)> {
+    path.split_once('/')
+        .filter(|(_, id)| !id.contains('/'))
+        .ok_or_else(|| Error::invalid(format!("\"{path}\" is not a resource path")))
+}
+
+/// Separates `owner` from the type's fields and validates both.
+fn split_body(
+    coll: &Collection,
+    body: Value,
+    default_owner: &str,
+) -> Result<(String, Map<String, Value>)> {
+    let mut data = match body {
+        Value::Object(m) => m,
+        _ => return Err(Error::invalid("a resource must be a JSON object")),
+    };
+    for key in OUTPUT_ONLY {
+        data.remove(*key);
+    }
+    let owner = match data.remove("owner") {
+        None | Some(Value::Null) => default_owner.to_string(),
+        Some(Value::String(s)) => s,
+        Some(_) => return Err(Error::invalid("owner must be a string")),
+    };
+    schema::validate_owner(&owner)?;
+    coll.validate(&mut data)?;
+    Ok((owner, data))
+}
+
+fn check_etag(current: &Resource, if_match: Option<&str>) -> Result<()> {
+    match if_match {
+        Some(tag) if tag != "*" && tag != current.etag() => {
+            Err(Error::FailedPrecondition(format!(
+                "{} has changed (etag is now {}); read it again and retry",
+                current.path(),
+                current.etag()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn order_clause(order_by: Option<&str>) -> Result<String> {
+    let mut parts = Vec::new();
+    if let Some(spec) = order_by.filter(|s| !s.trim().is_empty()) {
+        for item in spec.split(',') {
+            let item = item.trim();
+            let (field, dir) = match item.strip_prefix('-') {
+                Some(f) => (f, "DESC"),
+                None => (item, "ASC"),
+            };
+            parts.push(format!("{} {dir}", Columns.column(field)?));
+        }
+    }
+    parts.push("create_time ASC".into());
+    parts.push("id ASC".into());
+    Ok(parts.join(", "))
+}
+
+fn encode_token(offset: i64) -> String {
+    format!("p{offset:x}")
+}
+
+fn decode_token(token: &str) -> Result<i64> {
+    token
+        .strip_prefix('p')
+        .and_then(|hex| i64::from_str_radix(hex, 16).ok())
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| Error::invalid("page_token is not valid"))
+}
+
+fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<Resource> {
+    conn.query_row(
+        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+         FROM records WHERE collection = ?1 AND id = ?2",
+        params![collection, id],
+        row_to_resource,
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound(format!("{collection}/{id} not found")))?
+}
+
+fn row_to_resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> {
+    let data: String = r.get(3)?;
+    let data = match serde_json::from_str::<Value>(&data) {
+        Ok(Value::Object(m)) => m,
+        _ => {
+            return Ok(Err(Error::Internal(
+                "stored record is not a JSON object".into(),
+            )))
+        }
+    };
+    Ok(Ok(Resource {
+        collection: r.get(0)?,
+        id: r.get(1)?,
+        owner: r.get(2)?,
+        data,
+        revision: r.get(4)?,
+        create_time: r.get(5)?,
+        update_time: r.get(6)?,
+        delete_time: r.get(7)?,
+    }))
+}
+
+fn log_change(
+    conn: &Connection,
+    res: &Resource,
+    op: &str,
+    actor: &str,
+    patch: Option<&Value>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO changes (collection, id, revision, op, actor, patch, snapshot, time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            res.collection,
+            res.id,
+            res.revision,
+            op,
+            actor,
+            patch.map(Value::to_string),
+            res.to_json().to_string(),
+            res.update_time
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn receipt(merchant: &str, amount: f64, when: &str) -> Value {
+        json!({
+            "merchant": merchant,
+            "purchase_time": when,
+            "total": {"amount": amount, "currency_code": "USD"}
+        })
+    }
+
+    #[test]
+    fn create_get_update_with_etags() {
+        let store = Store::open_in_memory().unwrap();
+        let r = store
+            .create(
+                "receipts",
+                None,
+                receipt("Costco", 412.88, "2026-10-09T17:30:00Z"),
+                "shopping",
+            )
+            .unwrap();
+        assert!(r.id.starts_with("rc"));
+        assert_eq!(r.owner, "household");
+        assert_eq!(r.etag(), "\"r1\"");
+
+        let patch = json!({"ext": {"finance": {"category": "Groceries"}}});
+        let r2 = store
+            .update("receipts", &r.id, patch.clone(), Some("\"r1\""), "finance")
+            .unwrap();
+        assert_eq!(r2.data["ext"]["finance"]["category"], "Groceries");
+        assert_eq!(r2.data["merchant"], "Costco");
+
+        let stale = store.update("receipts", &r.id, patch, Some("\"r1\""), "keepwell");
+        assert!(matches!(stale, Err(Error::FailedPrecondition(_))));
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_bad_owners() {
+        let store = Store::open_in_memory().unwrap();
+        let body = receipt("Target", 86.19, "2026-11-02T20:00:00Z");
+        store
+            .create("receipts", Some("party"), body.clone(), "a")
+            .unwrap();
+        assert!(matches!(
+            store.create("receipts", Some("party"), body.clone(), "a"),
+            Err(Error::AlreadyExists(_))
+        ));
+        let mut bad = body;
+        bad["owner"] = "june".into();
+        assert!(store.create("receipts", None, bad, "a").is_err());
+    }
+
+    #[test]
+    fn soft_delete_undelete_and_revisions() {
+        let store = Store::open_in_memory().unwrap();
+        let r = store
+            .create(
+                "receipts",
+                Some("r1"),
+                receipt("Costco", 1.0, "2026-01-01T00:00:00Z"),
+                "a",
+            )
+            .unwrap();
+        store.delete("receipts", &r.id, None, "alex").unwrap();
+        assert!(store
+            .list("receipts", &ListParams::default())
+            .unwrap()
+            .results
+            .is_empty());
+        let shown = store
+            .list(
+                "receipts",
+                &ListParams {
+                    show_deleted: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(shown.results.len(), 1);
+        assert!(store
+            .update("receipts", "r1", json!({"merchant": "x"}), None, "a")
+            .is_err());
+        store.undelete("receipts", "r1", None, "alex").unwrap();
+
+        let revs = store.revisions("receipts", "r1").unwrap();
+        let ops: Vec<_> = revs.iter().map(|r| r.op.as_str()).collect();
+        assert_eq!(ops, ["undelete", "delete", "create"]);
+        assert_eq!(revs[0].path, "receipts/r1/revisions/3");
+    }
+
+    #[test]
+    fn list_filters_orders_and_pages() {
+        let store = Store::open_in_memory().unwrap();
+        for (i, (m, amt, t)) in [
+            ("Costco", 214.37, "2026-11-14T18:00:00Z"),
+            ("Costco", 412.88, "2026-10-09T17:30:00Z"),
+            ("Costco", 89.10, "2026-09-01T17:30:00Z"),
+            ("Target", 150.00, "2026-08-01T17:30:00Z"),
+            ("Costco", 305.60, "2025-07-02T17:30:00Z"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .create("receipts", Some(&format!("r{i}")), receipt(m, amt, t), "a")
+                .unwrap();
+        }
+        let filter = r#"merchant == "Costco" && total.amount > 100 && purchase_time >= timestamp("2026-01-01T00:00:00Z")"#;
+        let page1 = store
+            .list(
+                "receipts",
+                &ListParams {
+                    filter: Some(filter.into()),
+                    order_by: Some("-purchase_time".into()),
+                    max_page_size: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page1.results.len(), 1);
+        assert_eq!(page1.results[0].id, "r0");
+        let page2 = store
+            .list(
+                "receipts",
+                &ListParams {
+                    filter: Some(filter.into()),
+                    order_by: Some("-purchase_time".into()),
+                    max_page_size: Some(1),
+                    page_token: page1.next_page_token.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page2.results[0].id, "r1");
+        assert!(page2.next_page_token.is_none());
+    }
+
+    #[test]
+    fn links_need_existing_resources() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create(
+                "receipts",
+                Some("r1"),
+                receipt("Costco", 1.0, "2026-01-01T00:00:00Z"),
+                "a",
+            )
+            .unwrap();
+        store
+            .create(
+                "transactions",
+                Some("t1"),
+                json!({"description": "COSTCO", "post_time": "2026-01-02T00:00:00Z", "amount": {"amount": -1.0, "currency_code": "USD"}}),
+                "finance",
+            )
+            .unwrap();
+        store
+            .link("receipts/r1", "paid_by", "transactions/t1", "steward")
+            .unwrap();
+        assert_eq!(store.links("transactions/t1").unwrap().len(), 1);
+        assert!(store
+            .link("receipts/r1", "paid_by", "transactions/nope", "steward")
+            .is_err());
+    }
+}

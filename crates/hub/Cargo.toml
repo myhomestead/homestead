@@ -1,0 +1,17 @@
+[package]
+name = "homestead-hub"
+description = "Homestead2 hub: serves the AEP-style API over the core data store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+homestead-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tokio.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true
