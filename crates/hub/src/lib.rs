@@ -20,6 +20,7 @@ pub mod blobs;
 pub mod notify;
 pub mod ops;
 pub mod pages;
+pub mod proposals;
 pub mod runtime;
 pub mod sandboxes;
 pub mod surfaces;
@@ -84,6 +85,16 @@ pub fn router(hub: Hub) -> Router {
             get(sandboxes::list).post(sandboxes::create),
         )
         .route("/v1/sandboxes/{id}", delete(sandboxes::delete))
+        .route(
+            "/v1/proposals",
+            get(proposals::list)
+                .post(proposals::create)
+                .layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/proposals/{id}",
+            get(proposals::get).post(proposals::method),
+        )
         .route(
             "/sandboxes/{id}/{*rest}",
             axum::routing::any(sandboxes::proxy),

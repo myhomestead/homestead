@@ -1665,3 +1665,239 @@ async fn sandboxes_are_separate_homesteads_with_sample_data() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn agents_propose_changes_and_admins_approve_or_undo_them() {
+    let (hub, admin) = TestHub::set_up().await;
+    let steward = hub
+        .app(&admin, "steward", &["receipts:read", "proposals:write"])
+        .await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r1",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r2",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+
+    // The steward can read but not write receipts, so it proposes.
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/receipts/r2",
+            Some(&steward),
+            &[],
+            Some(json!({"ext": {"steward": {"same_as": "receipts/r1"}}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&steward),
+            &[],
+            Some(json!({
+                "kind": "record_changes",
+                "title": "Merge a duplicate Costco receipt",
+                "summary": "r2 matches r1 by merchant, date and total.",
+                "changes": [
+                    {"op": "update", "path": "receipts/r1", "patch": {"ext": {"steward": {"merged_from": "receipts/r2"}}}},
+                    {"op": "delete", "path": "receipts/r2"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["state"], "open");
+    assert_eq!(r.body["preview"]["changes"][1]["op"], "delete");
+    let id = r.body["id"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call(
+            "GET",
+            "/v1/notifications?state=pending",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert!(r.body["results"][0]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("New proposal"));
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:approve"),
+            Some(&steward),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "agents can't approve");
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:approve"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "applied", "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        r.body["results"][0]["ext"]["steward"]["merged_from"],
+        "receipts/r2"
+    );
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:revert"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "reverted", "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
+    let r = hub
+        .call("GET", "/v1/receipts/r1", Some(&admin), &[], None)
+        .await;
+    assert!(
+        r.body["ext"].get("steward").is_none(),
+        "undo restored the record"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_proposal_changes_nothing() {
+    let (hub, admin) = TestHub::set_up().await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r1",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&admin),
+            &[],
+            Some(
+                json!({"kind": "record_changes", "title": "Two deletes", "changes": [
+                    {"op": "update", "path": "receipts/r1", "patch": {"merchant": "Changed"}},
+                    {"op": "delete", "path": "receipts/r1"},
+                    {"op": "delete", "path": "receipts/r1"}
+                ]}),
+            ),
+        )
+        .await;
+    let id = r.body["id"].as_str().unwrap().to_string();
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:approve"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "failed", "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/receipts/r1", Some(&admin), &[], None)
+        .await;
+    assert!(r.body.get("delete_time").is_none());
+    assert_eq!(r.body["merchant"], "Costco");
+}
+
+#[tokio::test]
+async fn members_propose_app_installs() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let app = bundle(
+        "chores",
+        "1.0.0",
+        json!({"permissions": ["events:write"], "pages": {"entry": "index.html"}}),
+        &[("index.html", "hi")],
+    );
+    let mut body = app.clone();
+    body["kind"] = "app_install".into();
+    body["title"] = "Install Chores".into();
+    let r = hub
+        .call("POST", "/v1/proposals", Some(&maya), &[], Some(body))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["preview"]["permissions"][0],
+        "Read and change events"
+    );
+    let id = r.body["id"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:approve"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "applied", "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/apps/chores", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["version"], "1.0.0");
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{id}:revert"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "reverted");
+    let r = hub
+        .call("GET", "/v1/apps/chores", Some(&admin), &[], None)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::NOT_FOUND,
+        "undoing a first install uninstalls it"
+    );
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&maya),
+            &[],
+            Some(json!({"kind": "record_changes", "title": "x", "changes": []})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "members only propose apps");
+}

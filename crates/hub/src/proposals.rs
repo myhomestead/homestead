@@ -1,0 +1,375 @@
+//! Proposals: suggested changes that wait for an admin.
+//!
+//! | What | Route | Who |
+//! | --- | --- | --- |
+//! | Propose | `POST /v1/proposals` | apps with `proposals:write`, members (app installs only), admins |
+//! | List | `GET /v1/proposals?state=open` | admins see all; others their own |
+//! | One | `GET /v1/proposals/{id}` | admins, the proposer |
+//! | Approve | `POST /v1/proposals/{id}:approve` | admins |
+//! | Reject | `POST /v1/proposals/{id}:reject` `{"reason": "..."}` | admins, or the proposer to withdraw |
+//! | Undo | `POST /v1/proposals/{id}:revert` | admins |
+//!
+//! Bodies:
+//!
+//! ```json
+//! {"kind": "app_install", "title": "Install Chores", "summary": "...", "files": {"manifest.json": "<base64>"}}
+//! {"kind": "record_changes", "title": "Link 214 receipts", "summary": "...",
+//!  "changes": [{"op": "update", "path": "receipts/r1", "patch": {"ext": {"steward": {"same_as": "receipts/r9"}}}},
+//!              {"op": "create", "collection": "events", "body": {...}},
+//!              {"op": "delete", "path": "receipts/r9"}]}
+//! ```
+//!
+//! Approving applies every change through the normal checks (as the
+//! approving admin), so triggers fire and the change log records it. If any
+//! change fails, the ones already made are undone and the proposal is
+//! marked `failed`. Reverting undoes an applied proposal, refusing records
+//! someone changed since.
+
+use axum::extract::{Path, Query, State};
+use homestead_core::app::decode_files;
+use homestead_core::proposal::{diff, editable, Change};
+use homestead_core::{Access, Error, Principal, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::Auth;
+use crate::{ok_json, ops, ApiError, ApiResult, AppState, Hub};
+
+fn may_propose(who: &Principal, kind: &str) -> std::result::Result<(), ApiError> {
+    let ok = match who {
+        _ if who.is_admin() => true,
+        Principal::App {
+            scopes,
+            person: None,
+            ..
+        } => scopes.iter().any(|s| s == "proposals:write"),
+        Principal::Person {
+            role: homestead_core::Role::Member,
+            ..
+        } => kind == "app_install",
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't propose {kind}",
+            who.path()
+        ))))
+    }
+}
+
+fn changes_of(payload: &Value) -> Result<Vec<Change>> {
+    serde_json::from_value(payload.get("changes").cloned().unwrap_or(Value::Null))
+        .map_err(|e| Error::invalid(format!("changes aren't valid: {e}")))
+}
+
+pub async fn create(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let body = crate::parse_json(&body)?;
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    may_propose(&who, &kind)?;
+    let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+    let summary = body.get("summary").and_then(Value::as_str).unwrap_or("");
+    let (payload, preview) = match kind.as_str() {
+        "app_install" => {
+            let files = decode_files(&body)?;
+            let preview = hub.store.preview_install(&files)?;
+            (
+                json!({"files": body["files"]}),
+                serde_json::to_value(preview)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
+            )
+        }
+        "record_changes" => {
+            let changes = changes_of(&body)?;
+            for c in &changes {
+                match c {
+                    Change::Update { path, .. } | Change::Delete { path } => {
+                        let (coll, id) = ops::split_path(path)?;
+                        ops::visible(&hub, &who, coll, id, Access::Read)?;
+                    }
+                    Change::Create { collection, .. } => {
+                        who.check(Access::Read, collection, None)?;
+                    }
+                }
+            }
+            let previews = hub.store.dry_run(&changes)?;
+            (
+                json!({"changes": changes}),
+                json!({"count": previews.len(), "changes": previews}),
+            )
+        }
+        _ => {
+            return Err(ApiError(Error::invalid(
+                "kind must be app_install or record_changes",
+            )))
+        }
+    };
+    let proposal =
+        hub.store
+            .create_proposal(&kind, title, summary, &who.path(), &payload, &preview)?;
+    tell_admins(
+        &hub,
+        &format!("New proposal from {}: {}", who.path(), proposal.title),
+    );
+    ok_json(proposal)
+}
+
+/// Puts a note in each admin's feed. Best effort.
+fn tell_admins(hub: &Hub, message: &str) {
+    let Ok(page) = hub.store.list(
+        "people",
+        &homestead_core::ListParams {
+            filter: Some(r#"role == "admin""#.into()),
+            ..Default::default()
+        },
+    ) else {
+        return;
+    };
+    for admin in page.results {
+        let _ = hub.store.queue_notification(
+            "homestead",
+            &admin.path(),
+            message,
+            Some(&format!("{}/", hub.origin())),
+        );
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    state: Option<String>,
+}
+
+pub async fn list(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<ListQuery>,
+) -> ApiResult {
+    let proposer = if who.is_admin() {
+        None
+    } else {
+        Some(who.path())
+    };
+    ok_json(json!({"results": hub.store.proposals(q.state.as_deref(), proposer.as_deref())?}))
+}
+
+pub async fn get(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let p = hub.store.proposal(&id)?;
+    if !who.is_admin() && p.proposer != who.path() {
+        return Err(ApiError(Error::NotFound(format!(
+            "proposals/{id} not found"
+        ))));
+    }
+    ok_json(p)
+}
+
+pub async fn method(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id_method): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let body = crate::parse_json(&body)?;
+    let Some((id, method)) = id_method.split_once(':') else {
+        return Err(ApiError(Error::NotFound(format!(
+            "no method at proposals/{id_method}"
+        ))));
+    };
+    match method {
+        "approve" => {
+            who.require_admin()?;
+            let p = hub.store.proposal(id)?;
+            if p.state != "open" {
+                return Err(ApiError(Error::FailedPrecondition(format!(
+                    "proposals/{id} is {}",
+                    p.state
+                ))));
+            }
+            let payload = hub.store.proposal_payload(id)?;
+            let outcome = match p.kind.as_str() {
+                "app_install" => apply_install(&hub, &who, &payload),
+                _ => apply_changes(&hub, &who, &payload),
+            };
+            let decided = match outcome {
+                Ok(result) => hub.store.decide_proposal(
+                    id,
+                    &["open"],
+                    "applied",
+                    &who.path(),
+                    Some(&result),
+                    None,
+                )?,
+                Err(e) => hub.store.decide_proposal(
+                    id,
+                    &["open"],
+                    "failed",
+                    &who.path(),
+                    None,
+                    Some(&e.to_string()),
+                )?,
+            };
+            hub.store.log_auth(
+                &who.path(),
+                &format!("proposal.{}", decided.state),
+                &decided.path,
+            )?;
+            ok_json(decided)
+        }
+        "reject" => {
+            let p = hub.store.proposal(id)?;
+            if !who.is_admin() && p.proposer != who.path() {
+                return Err(ApiError(Error::PermissionDenied(
+                    "only admins or the proposer can reject".into(),
+                )));
+            }
+            let reason = body.get("reason").and_then(Value::as_str);
+            ok_json(hub.store.decide_proposal(
+                id,
+                &["open"],
+                "rejected",
+                &who.path(),
+                None,
+                reason,
+            )?)
+        }
+        "revert" => {
+            who.require_admin()?;
+            let p = hub.store.proposal(id)?;
+            if p.state != "applied" {
+                return Err(ApiError(Error::FailedPrecondition(format!(
+                    "only applied proposals can be undone; proposals/{id} is {}",
+                    p.state
+                ))));
+            }
+            let result = p.result.clone().unwrap_or(Value::Null);
+            match p.kind.as_str() {
+                "app_install" => revert_install(&hub, &who, &result)?,
+                _ => revert_changes(&hub, &who, &result)?,
+            }
+            let done =
+                hub.store
+                    .decide_proposal(id, &["applied"], "reverted", &who.path(), None, None)?;
+            hub.store
+                .log_auth(&who.path(), "proposal.revert", &done.path)?;
+            ok_json(done)
+        }
+        other => Err(ApiError(Error::NotFound(format!(
+            "no method named \"{other}\""
+        )))),
+    }
+}
+
+fn apply_install(hub: &Hub, who: &Principal, payload: &Value) -> Result<Value> {
+    let files = decode_files(payload)?;
+    let preview = hub.store.preview_install(&files)?;
+    let app = hub.store.install_app(&files, &who.path())?;
+    Ok(
+        json!({"app": app.path, "version": app.version, "previous_version": preview.current_version}),
+    )
+}
+
+fn revert_install(hub: &Hub, who: &Principal, result: &Value) -> Result<()> {
+    let app = result["app"].as_str().unwrap_or_default();
+    let id = app.strip_prefix("apps/").unwrap_or(app);
+    match result["previous_version"].as_str() {
+        Some(v) => hub.store.rollback_app(id, v).map(|_| ()),
+        None => hub.store.uninstall_app(id, false, &who.path()).map(|_| ()),
+    }
+}
+
+/// Applies changes in order. On failure, undoes the ones already applied.
+fn apply_changes(hub: &Hub, who: &Principal, payload: &Value) -> Result<Value> {
+    let changes = changes_of(payload)?;
+    let mut applied: Vec<Value> = Vec::new();
+    for c in &changes {
+        let step = (|| -> Result<Value> {
+            Ok(match c {
+                Change::Create {
+                    collection,
+                    id,
+                    body,
+                } => {
+                    let res = ops::create(hub, who, collection, id.as_deref(), body.clone())?;
+                    json!({"op": "create", "path": res.path(), "revision": res.revision})
+                }
+                Change::Update { path, patch } => {
+                    let (coll, id) = ops::split_path(path)?;
+                    let before = editable(&hub.store.get(coll, id)?);
+                    let res = ops::update(hub, who, coll, id, patch.clone(), None)?;
+                    json!({"op": "update", "path": path, "before": before, "revision": res.revision})
+                }
+                Change::Delete { path } => {
+                    let (coll, id) = ops::split_path(path)?;
+                    let res = ops::delete(hub, who, coll, id, None)?;
+                    json!({"op": "delete", "path": path, "revision": res.revision})
+                }
+            })
+        })();
+        match step {
+            Ok(entry) => applied.push(entry),
+            Err(e) => {
+                let undo = json!({"applied": applied});
+                let _ = revert_changes(hub, who, &undo);
+                return Err(Error::FailedPrecondition(format!(
+                    "{} failed ({e}); the {} change(s) before it were undone",
+                    c.path(),
+                    applied.len()
+                )));
+            }
+        }
+    }
+    Ok(json!({"applied": applied}))
+}
+
+/// Undoes applied changes, newest first. Refuses records changed since.
+fn revert_changes(hub: &Hub, who: &Principal, result: &Value) -> Result<()> {
+    let applied = result["applied"].as_array().cloned().unwrap_or_default();
+    // Each record must still be at the revision the proposal left it at.
+    let mut last: std::collections::BTreeMap<String, i64> = Default::default();
+    for entry in &applied {
+        let path = entry["path"].as_str().unwrap_or_default().to_string();
+        let rev = entry["revision"].as_i64().unwrap_or(0);
+        let slot = last.entry(path).or_insert(rev);
+        *slot = (*slot).max(rev);
+    }
+    for (path, rev) in &last {
+        let (coll, id) = ops::split_path(path)?;
+        let current = hub.store.get(coll, id)?;
+        if current.revision != *rev {
+            return Err(Error::FailedPrecondition(format!(
+                "{path} has changed since; undo it by hand or from its history"
+            )));
+        }
+    }
+    for entry in applied.iter().rev() {
+        let path = entry["path"].as_str().unwrap_or_default();
+        let (coll, id) = ops::split_path(path)?;
+        match entry["op"].as_str() {
+            Some("create") => {
+                ops::delete(hub, who, coll, id, None)?;
+            }
+            Some("update") => {
+                let current = editable(&hub.store.get(coll, id)?);
+                ops::update(hub, who, coll, id, diff(&current, &entry["before"]), None)?;
+            }
+            Some("delete") => {
+                ops::undelete(hub, who, coll, id, None)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
