@@ -17,6 +17,7 @@
 
 pub mod auth;
 pub mod blobs;
+pub mod mcp;
 pub mod notify;
 pub mod ops;
 pub mod pages;
@@ -80,6 +81,10 @@ pub fn router(hub: Hub) -> Router {
                 .post(surfaces::method),
         )
         .route("/i/{invite}", get(surfaces::landing))
+        .route(
+            "/mcp",
+            post(mcp::handle).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+        )
         .route(
             "/v1/sandboxes",
             get(sandboxes::list).post(sandboxes::create),
