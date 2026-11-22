@@ -33,6 +33,7 @@ app guide is [docs/apps.md](docs/apps.md).
 | `crates/hub` | `homestead-hub`: the API, sign-in, app runtime, sharing, sandboxes, proposals, MCP, and the console at `/` |
 | `examples` | Working example apps agents start from; tested in a sandbox |
 | `integrations/claude-code` | The Claude Code plugin: `/plugin marketplace add rambleraptor/homestead2`, then `/plugin install homestead@homestead` |
+| `clients/` | The native library for phone, desktop and web apps (`homestead-client`, with Swift and Kotlin bindings): `docs/native-library.md` |
 | `desktop` | The desktop app (Tauri): runs the hub with a tray icon and opens the console. Its own workspace; see `desktop/README.md` |
 | `crates/relay` | `homestead-relay`, the front door: reach a Homestead from anywhere without the relay reading traffic (`docs/frontdoor.md`) |
 | `crates/cli` | `homestead`, the developer CLI |
