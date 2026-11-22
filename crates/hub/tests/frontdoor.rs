@@ -106,6 +106,7 @@ async fn visitors_reach_the_hub_through_the_front_door() {
     let relay = Relay::new(RelayConfig {
         domain: "front.test".into(),
         registry: dir.join("names.json"),
+        owner_key: None,
     })
     .unwrap();
     let hubs = TcpListener::bind("127.0.0.1:0").await.unwrap();

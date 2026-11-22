@@ -94,6 +94,9 @@ pub struct Config {
     pub domain: String,
     /// Where names and their keys are kept (JSON).
     pub registry: PathBuf,
+    /// If set, only this public key (base64) may claim names: a relay made
+    /// for one Homestead.
+    pub owner_key: Option<String>,
 }
 
 struct Pending {
@@ -398,6 +401,14 @@ impl Relay {
         )
         .map_err(|_| "the signature doesn't match")?;
         let public = b64(&key_bytes);
+        if self
+            .config
+            .owner_key
+            .as_ref()
+            .is_some_and(|owner| *owner != public)
+        {
+            return Err("this front door belongs to another Homestead".into());
+        }
         let mut registry = self.registry.lock().expect("registry lock");
         match registry.get(&name) {
             Some(owner) if *owner != public => {
@@ -642,6 +653,7 @@ mod tests {
         let r = Relay::new(Config {
             domain: "front.example".into(),
             registry: "/nonexistent/x.json".into(),
+            owner_key: None,
         })
         .unwrap();
         assert_eq!(r.name_for("ellis.front.example"), Some("ellis".into()));

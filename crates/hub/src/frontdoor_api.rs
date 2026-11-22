@@ -31,6 +31,7 @@ pub async fn get(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         "status": hub.front_door.status(),
         "job": hub.front_door.job.lock().expect("front door lock").clone(),
         "provider": hub.store.setting("front_door_provider")?,
+        "server": crate::digitalocean::summary(&hub)?,
     }))
 }
 
@@ -166,13 +167,10 @@ pub async fn remove(
     let result = tokio::task::spawn_blocking(move || -> homestead_core::Result<()> {
         // Give cloudflared a moment to disconnect before deleting its tunnel.
         std::thread::sleep(std::time::Duration::from_millis(500));
-        match provider.as_str() {
-            "cloudflare" => crate::cloudflare::remove(&h)?,
-            "digitalocean" => {
-                crate::digitalocean::remove(&h, body["api_token"].as_str().unwrap_or(""))?
-            }
-            _ => {}
-        }
+        // Clean up whatever exists, even from a setup that failed halfway.
+        let _ = &provider;
+        crate::cloudflare::remove(&h)?;
+        crate::digitalocean::remove(&h, body["api_token"].as_str().unwrap_or(""))?;
         h.store.put_setting("front_door", "")?;
         h.store.put_setting("front_door_provider", "")?;
         h.store.put_setting("remote_access", "local")

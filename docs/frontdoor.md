@@ -105,6 +105,47 @@ whatever `Cf-Connecting-IP` says.
 names and the tunnel, and forgets both tokens. Like setup, it takes effect
 when the hub restarts.
 
+## On your own DigitalOcean server
+
+The console can also create the family's own relay, so nobody along the
+way can read the traffic. It costs about $4 a month for the smallest
+server, which includes 500 GiB of transfer.
+
+```json
+{"provider": "digitalocean", "api_token": "...", "domain": "example.com", "name": "ellis",
+ "dns": "digitalocean" | "cloudflare", "cloudflare_api_token": "...",
+ "region": "sfo3", "size": "s-1vcpu-512mb-10gb"}
+```
+
+Setup:
+
+1. It checks the token, and that the domain is in DigitalOcean DNS (or
+   Cloudflare, with `"dns": "cloudflare"`).
+2. It creates the server with a startup script. The script holds no
+   secrets. It downloads `homestead-relay`, checks its SHA-256, and runs it
+   as a locked-down systemd service with `--owner-key` set to this
+   Homestead's public key, so no one else can claim a name on it. It also
+   locks the root password, turns off SSH, and opens only ports 80, 443
+   and 7835.
+3. It waits for the server's address, then adds `ellis.example.com` and
+   `*.ellis.example.com` as A records. At Cloudflare they're "DNS only," so
+   traffic doesn't pass through Cloudflare.
+4. It waits until the relay answers, then turns the front door on for the
+   next start, with Let's Encrypt certificates.
+
+If something fails after the server exists, the server is deleted again.
+
+**Tokens:** the hub keeps the DigitalOcean token (and the Cloudflare one,
+for DNS there), write-only, so `:remove` can delete the server and records
+later.
+
+**The relay binary:** `.github/workflows/relay-release.yml` builds a static
+Linux binary and its SHA-256 on `relay-v*` tags. Hubs find it at
+`HOMESTEAD_RELAY_URL` and `HOMESTEAD_RELAY_SHA256`, set when they're built,
+or at the `relay_download_url` and `relay_sha256` settings. The release has
+to be publicly downloadable: the repo is private for now, so publish it
+somewhere public first.
+
 ## Running a relay
 
 ```sh
@@ -121,6 +162,10 @@ seconds to send their first bytes. Hubs that don't dial back within 10
 seconds lose the visitor.
 
 ## Not done yet
+
+- None of this has run against the real Cloudflare or DigitalOcean APIs;
+  the tests use fakes of both.
+- Warnings when a server nears its included transfer.
 
 - **Not yet tried against Let's Encrypt itself.** The ACME code compiles
   and follows instant-acme's documented flow, but issuing a real
