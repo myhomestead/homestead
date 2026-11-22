@@ -239,7 +239,17 @@ pub async fn get_session(
     let who = require(&hub, &headers)?;
     let body = match &who {
         Principal::Person { role, .. } => json!({"principal": who.path(), "role": role}),
-        Principal::App { scopes, .. } => json!({"principal": who.path(), "scopes": scopes}),
+        Principal::App {
+            scopes,
+            extensions,
+            person,
+            ..
+        } => json!({
+            "principal": who.path(),
+            "scopes": scopes,
+            "extensions": extensions,
+            "acting_for": person.as_ref().map(|p| format!("people/{p}")),
+        }),
     };
     ok_json(body)
 }

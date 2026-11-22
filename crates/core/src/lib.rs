@@ -9,6 +9,7 @@
 //! like `receipts/rc8f3k2m9q`, lowercase IDs that start with a letter, JSON
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
+pub mod app;
 pub mod auth;
 pub mod blob;
 pub mod error;

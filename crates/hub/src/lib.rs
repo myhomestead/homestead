@@ -238,6 +238,7 @@ async fn create(
         .and_then(Value::as_str)
         .unwrap_or("household");
     who.check(Access::Write, &collection, Some(owner))?;
+    who.check_ext(&body)?;
     let res = hub
         .store
         .create(&collection, q.id.as_deref(), body, &who.path())?;
@@ -286,6 +287,7 @@ async fn update(
 ) -> ApiResult {
     visible(&hub, &who, &collection, &id, Access::Write)?;
     let patch = parse_json(&body)?;
+    who.check_ext(&patch)?;
     if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
         who.check(Access::Write, &collection, Some(owner))?;
     }
