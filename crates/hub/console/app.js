@@ -884,7 +884,7 @@ async function settingsView() {
   ]);
   const nameIn = h("input", { value: state.homestead.display_name || "" });
   const choice = (value, head, text) =>
-    h("label", { class: "choice" }, h("input", { type: "radio", name: "access", value, checked: state.homestead.remote_access === value }), h("span", {}, h("strong", {}, head), h("br"), h("span", { class: "muted" }, text)));
+    h("label", { class: "choice" }, h("input", { type: "radio", name: "access", value, checked: state.homestead.remote_access === value, onchange: () => onAccess() }), h("span", {}, h("strong", {}, head), h("br"), h("span", { class: "muted" }, text)));
   const s = email.settings || {};
   const host = h("input", { value: s.smtp_host || "", placeholder: "smtp.example.com" });
   const port = h("input", { value: s.smtp_port || 587, inputmode: "numeric" });
@@ -892,6 +892,18 @@ async function settingsView() {
   const pass = h("input", { type: "password", placeholder: s.smtp_host ? "Unchanged" : "", autocomplete: "new-password" });
   const from = h("input", { value: s.from_address || "", placeholder: "home@example.com" });
   const saved = h("div");
+  const fd = state.homestead.front_door || {};
+  const relayIn = h("input", { value: fd.relay || "", placeholder: "front.example:7835" });
+  const fdName = h("input", { value: fd.name || "", placeholder: idFromName(state.homestead.display_name || "home").replace(/-homestead$/, "") });
+  const fdBox = h("div", { class: "card", hidden: state.homestead.remote_access !== "relay" },
+    h("p", {}, "Your Homestead will be at ", h("strong", {}, fd.origin || "https://<name>.<front door>"), "."),
+    fd.status ? h("p", { class: "muted" }, `Front door: ${fd.status.state}${fd.status.error ? ` (${fd.status.error})` : ""}${fd.status.certificate_error ? `. Certificate: ${fd.status.certificate_error}` : ""}`) : null,
+    label("Front door address", relayIn, "Given by whoever runs your front door."),
+    label("Your name there", fdName, "Lowercase letters, digits and hyphens."));
+  const onAccess = () => {
+    const a = document.querySelector('input[name="access"]:checked');
+    fdBox.hidden = !a || a.value !== "relay";
+  };
   show(
     h("h1", {}, "Settings"),
     h("div", { class: "card" },
@@ -900,13 +912,18 @@ async function settingsView() {
       choice("local", "Just this network", "Phones and computers at home. Nothing leaves the house."),
       choice("tailscale", "This network and Tailscale", "For family members who have Tailscale set up."),
       choice("relay", "Anywhere, through the front door", "Guests open links from anywhere. The front door passes traffic along and can't read it."),
+      fdBox,
       h("div", { class: "row" }, h("button", {
         class: "primary",
         onclick: action(async () => {
           const access = document.querySelector('input[name="access"]:checked');
-          state.homestead = await api("PATCH", "homestead", { display_name: nameIn.value.trim(), remote_access: access ? access.value : "local" });
+          const before = JSON.stringify([state.homestead.remote_access, state.homestead.front_door && state.homestead.front_door.origin]);
+          const body = { display_name: nameIn.value.trim(), remote_access: access ? access.value : "local" };
+          if (body.remote_access === "relay") body.front_door = { relay: relayIn.value.trim(), name: fdName.value.trim() };
+          state.homestead = await api("PATCH", "homestead", body);
           $("#brand-name").textContent = state.homestead.display_name;
-          saved.replaceChildren(h("p", {}, "Saved."));
+          const after = JSON.stringify([state.homestead.remote_access, state.homestead.front_door && state.homestead.front_door.origin]);
+          saved.replaceChildren(h("p", {}, before === after ? "Saved." : "Saved. Quit and reopen Homestead to switch how it's reached."));
         }),
       }, "Save")),
       saved),

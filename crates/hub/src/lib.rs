@@ -17,6 +17,7 @@
 
 pub mod auth;
 pub mod blobs;
+pub mod frontdoor;
 pub mod mcp;
 pub mod notify;
 pub mod ops;
@@ -203,10 +204,16 @@ pub fn local_key_for(db: &str) -> std::io::Result<String> {
 /// connect info (as `main` does) is what makes this known.
 async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     req.headers_mut().remove("x-homestead-peer");
-    let loopback = req
+    // Through the front door is never "this computer", whatever the relay says.
+    let via_front_door = req
         .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .is_some_and(|c| c.0.ip().is_loopback());
+        .get::<frontdoor::FrontDoorClient>()
+        .is_some();
+    let loopback = !via_front_door
+        && req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|c| c.0.ip().is_loopback());
     if loopback {
         req.headers_mut()
             .insert("x-homestead-peer", HeaderValue::from_static("loopback"));

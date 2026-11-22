@@ -104,6 +104,7 @@ pub struct Hub {
     webauthn: Webauthn,
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
+    pub front_door: crate::frontdoor::FrontDoor,
 }
 
 impl Hub {
@@ -129,6 +130,7 @@ impl Hub {
             me: std::sync::OnceLock::new(),
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
+            front_door: Default::default(),
         })
     }
 
@@ -360,6 +362,15 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
         "remote_access": hub.store.setting("remote_access")?.unwrap_or_else(|| "local".into()),
         "bundle_public_key": hub.store.bundle_public_key()?,
         "local_sign_in": hub.local_key.is_some(),
+        "front_door": match crate::frontdoor::Settings::load(hub)? {
+            Some(s) => {
+                let mut v = json!({"relay": s.relay, "name": s.name, "domain": s.domain, "certificates": s.certificates, "origin": s.origin()});
+                let status = hub.front_door.status();
+                v["status"] = if status.is_null() { json!({"state": "off"}) } else { status };
+                v
+            }
+            None => Value::Null,
+        },
     }))
 }
 
@@ -380,10 +391,33 @@ pub async fn update_homestead(
         }
         hub.store.put_setting("homestead_name", name)?;
     }
+    if let Some(fd) = body.get("front_door") {
+        if fd.is_null() {
+            hub.store.put_setting("front_door", "")?;
+        } else {
+            let s: crate::frontdoor::Settings = serde_json::from_value(fd.clone())
+                .map_err(|e| ApiError(Error::invalid(format!("front_door: {e}"))))?;
+            let s = s.validate()?;
+            hub.store.put_setting(
+                "front_door",
+                &serde_json::to_string(&s).map_err(|e| ApiError(Error::Internal(e.to_string())))?,
+            )?;
+            hub.store
+                .log_auth(&who.path(), "front_door.update", &s.origin())?;
+        }
+    }
     if let Some(access) = body.get("remote_access").and_then(Value::as_str) {
         if !REMOTE_ACCESS.contains(&access) {
             return Err(ApiError(Error::invalid(
                 "remote_access must be local, tailscale or relay",
+            )));
+        }
+        if access == "relay"
+            && body.get("front_door").is_none()
+            && crate::frontdoor::Settings::load(&hub)?.is_none()
+        {
+            return Err(ApiError(Error::invalid(
+                "set up the front door first: front_door needs relay and name",
             )));
         }
         hub.store.put_setting("remote_access", access)?;

@@ -32,6 +32,7 @@ app guide is [docs/apps.md](docs/apps.md).
 | `crates/core` | The data store: SQLite, v1 core types, revisions, soft delete, CEL filters |
 | `crates/hub` | `homestead-hub`: the API, sign-in, app runtime, sharing, sandboxes, proposals, MCP, and the console at `/` |
 | `desktop` | The desktop app (Tauri): runs the hub with a tray icon and opens the console. Its own workspace; see `desktop/README.md` |
+| `crates/relay` | `homestead-relay`, the front door: reach a Homestead from anywhere without the relay reading traffic (`docs/frontdoor.md`) |
 | `crates/cli` | `homestead`, the developer CLI |
 | `sdk/js` | The JavaScript SDK for app pages, and types for handlers |
 | `docs/` | Architecture and decisions |

@@ -134,8 +134,8 @@ server for builder agents. `docs/apps.md` is the guide.
 
 ## Next
 
-1. The desktop app: a console the hub serves at `/`, in a Tauri shell with
-   a tray icon
-2. The front door (relay)
-3. The steward agent
-4. Backups, recovery and sync
+1. The steward agent
+2. Backups, recovery and sync
+
+The console, the desktop app (`desktop/`) and the front door
+(`docs/frontdoor.md`) are built.

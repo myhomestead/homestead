@@ -11,7 +11,10 @@ use crate::{Config, Hub};
 #[derive(Debug, Clone)]
 pub struct Running {
     pub addr: SocketAddr,
+    /// The Homestead's address: through the front door when it's on.
     pub origin: String,
+    /// The address on this computer, `http://localhost:<port>`.
+    pub local: String,
     /// Set until the Homestead is set up.
     pub setup_code: Option<String>,
     /// Signs an admin in from this computer (`POST /v1/sessions:localSignIn`).
@@ -24,8 +27,8 @@ impl Running {
     pub fn console_url(&self) -> String {
         // Both, so the same link works before and after setup.
         match &self.setup_code {
-            Some(code) => format!("{}/#setup={code}&local={}", self.origin, self.local_key),
-            None => format!("{}/#local={}", self.origin, self.local_key),
+            Some(code) => format!("{}/#setup={code}&local={}", self.local, self.local_key),
+            None => format!("{}/#local={}", self.local, self.local_key),
         }
     }
 }
@@ -42,10 +45,22 @@ pub async fn start(
     let local_key = crate::local_key_for(db)
         .map_err(|e| format!("could not write the local sign-in key: {e}"))?;
     let setup_code = needs_setup.then(|| ids::random(12));
+    // With the front door on, the Homestead's address is the public one.
+    let front_door = match store.setting("remote_access").ok().flatten().as_deref() {
+        Some("relay") => store
+            .setting("front_door")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<crate::frontdoor::Settings>(&s).ok()),
+        _ => None,
+    };
+    let origin = front_door
+        .as_ref()
+        .map_or_else(|| origin.to_string(), |s| s.origin());
     let hub = Hub::new(
         store,
         Config {
-            origin: origin.to_string(),
+            origin: origin.clone(),
             setup_code: setup_code.clone(),
             sandbox: None,
             local_key: Some(local_key.clone()),
@@ -53,7 +68,17 @@ pub async fn start(
     )
     .map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let app = crate::router(hub).into_make_service_with_connect_info::<SocketAddr>();
+    let hub = std::sync::Arc::new(hub);
+    let router = crate::router_shared(hub.clone());
+    if let Some(settings) = front_door {
+        crate::frontdoor::start(
+            hub.clone(),
+            router.clone(),
+            settings,
+            format!("{db}.certs").into(),
+        );
+    }
+    let app = router.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             eprintln!("server error: {e}");
@@ -61,7 +86,8 @@ pub async fn start(
     });
     Ok(Running {
         addr,
-        origin: origin.to_string(),
+        local: format!("http://localhost:{}", addr.port()),
+        origin,
         setup_code,
         local_key,
     })
@@ -84,7 +110,8 @@ mod tests {
         assert_eq!(
             running.console_url(),
             format!(
-                "http://localhost:8787/#setup={code}&local={}",
+                "http://localhost:{}/#setup={code}&local={}",
+                running.addr.port(),
                 running.local_key
             )
         );
