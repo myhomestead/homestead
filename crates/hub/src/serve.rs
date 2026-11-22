@@ -68,14 +68,12 @@ pub async fn start(
     )
     .map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let local = format!("http://localhost:{}", addr.port());
     let hub = std::sync::Arc::new(hub);
     let router = crate::router_shared(hub.clone());
-    match front_door {
-        Some(s) if s.kind == "cloudflare" => crate::cloudflare::start(hub.clone(), router.clone()),
-        Some(s) => {
-            crate::frontdoor::start(hub.clone(), router.clone(), s, format!("{db}.certs").into())
-        }
-        None => {}
+    hub.configure_front_door_runtime(router.clone(), format!("{db}.certs").into(), local.clone());
+    if front_door.is_some() {
+        hub.apply_front_door()?;
     }
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
@@ -85,7 +83,7 @@ pub async fn start(
     });
     Ok(Running {
         addr,
-        local: format!("http://localhost:{}", addr.port()),
+        local,
         origin,
         setup_code,
         local_key,

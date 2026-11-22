@@ -518,3 +518,143 @@ async fn hub_auth_rate_limit_is_isolated_per_client_ip() {
         axum::http::StatusCode::PRECONDITION_FAILED
     );
 }
+
+#[tokio::test]
+async fn shared_front_door_connects_live_with_one_paste_uri_and_invite_code() {
+    let dir = std::env::temp_dir().join(format!("hs-fd-sh-{}", homestead_core::ids::random(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Shared relay gated by an invite code.
+    let mut cfg = RelayConfig::simple("shared.test", dir.join("names.json"));
+    cfg.invite_code = Some("welcome-family".into());
+    let relay = Relay::new(cfg).unwrap();
+    let hubs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (hubs_addr, tls_addr) = (hubs.local_addr().unwrap(), tls.local_addr().unwrap());
+    tokio::spawn(relay.clone().serve_hubs(hubs));
+    tokio::spawn(relay.clone().serve_tls(tls));
+
+    // Hub starts in LOCAL mode with no front door configured.
+    let db = dir.join("home.db").to_string_lossy().into_owned();
+    let admin = {
+        let store = Store::open(&db).unwrap();
+        store
+            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .unwrap();
+        store
+            .start_session("people/alex", Some("test"))
+            .unwrap()
+            .token
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+        .await
+        .unwrap();
+
+    async fn call_local(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let body = body.map(|b| b.to_string()).unwrap_or_default();
+        s.write_all(
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let v = out
+            .split("\r\n\r\n")
+            .nth(1)
+            .and_then(|b| serde_json::from_str(b).ok())
+            .unwrap_or(Value::Null);
+        (out[9..12].parse().unwrap(), v)
+    }
+
+    // Wrong invite code fails cleanly and leaves the Homestead in local mode.
+    let bad_uri = format!(
+        "homestead-relay://{hubs_addr}?fp={}&domain=shared.test&invite=wrong",
+        relay.fingerprint()
+    );
+    let (status, _) = call_local(
+        running.addr,
+        "POST",
+        "/v1/homestead/front-door:setUp",
+        &admin,
+        Some(json!({
+            "provider": "shared",
+            "connect_uri": bad_uri,
+            "name": "ellis",
+            "certificates": "self-signed",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let mut job = Value::Null;
+    for _ in 0..100 {
+        let (_, v) = call_local(running.addr, "GET", "/v1/homestead/front-door", &admin, None).await;
+        if v["job"]["state"] != "running" {
+            job = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(job["job"]["state"], "failed", "{job}");
+    assert_eq!(job["kind"], Value::Null);
+    assert!(relay.connected().is_empty());
+
+    // Valid one-paste connect string activates LIVE without restarting!
+    let uri = relay.connect_uri(&hubs_addr.to_string());
+    let (status, _) = call_local(
+        running.addr,
+        "POST",
+        "/v1/homestead/front-door:setUp",
+        &admin,
+        Some(json!({
+            "provider": "shared",
+            "connect_uri": uri,
+            "name": "ellis",
+            "certificates": "self-signed",
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    for _ in 0..100 {
+        let (_, v) = call_local(running.addr, "GET", "/v1/homestead/front-door", &admin, None).await;
+        if v["job"]["state"] != "running" {
+            job = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(job["job"]["state"], "done", "{job}");
+    assert_eq!(job["job"]["restart_needed"], false, "{job}");
+    assert_eq!(job["active_origin"], "https://ellis.shared.test");
+    assert_eq!(relay.connected(), ["ellis"]);
+
+    // A visitor reaches the running hub immediately over TLS through the shared relay.
+    let res = https(tls_addr, "ellis.shared.test", "GET", "/v1/homestead", None)
+        .await
+        .unwrap();
+    assert!(res.starts_with("HTTP/1.1 200"), "{res}");
+
+    // Removing it disconnects and reverts origin to localhost live.
+    let (status, _) = call_local(
+        running.addr,
+        "POST",
+        "/v1/homestead/front-door:remove",
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, after) = call_local(running.addr, "GET", "/v1/homestead/front-door", &admin, None).await;
+    assert_eq!(after["active_origin"], running.local);
+
+    std::fs::remove_dir_all(&dir).ok();
+}

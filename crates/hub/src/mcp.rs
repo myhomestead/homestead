@@ -490,10 +490,8 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             } else {
                 format!("/{path}")
             };
-            let (scheme, host) = hub
-                .origin()
-                .split_once("://")
-                .unwrap_or(("http", hub.origin()));
+            let origin = hub.origin();
+            let (scheme, host) = origin.split_once("://").unwrap_or(("http", origin.as_str()));
             let bare_host = host.split('/').next().unwrap_or(host);
             let req = Request::builder()
                 .uri(&path)

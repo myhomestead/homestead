@@ -3965,3 +3965,59 @@ async fn phone_apps_connect_and_an_admin_allows_each_app_once() {
         r.body
     );
 }
+
+#[tokio::test]
+async fn invites_include_qr_svg_and_starter_apps_install_in_one_click() {
+    let (hub, admin) = TestHub::set_up().await;
+    let _ = hub.person(&admin, "june", "member").await;
+
+    // Invites return a scannable QR SVG directly.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({"person": "people/june"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body["qr_svg"].as_str().unwrap_or("").contains("<svg"),
+        "{}",
+        r.body
+    );
+    assert_eq!(r.body["phones_can_reach"], false);
+
+    // Built-in starter apps can be listed and installed in one click.
+    let r = hub
+        .call("GET", "/v1/examples", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let examples = r.body["results"].as_array().unwrap();
+    assert!(examples.len() >= 3);
+    assert!(examples
+        .iter()
+        .any(|e| e["id"] == "grocery-list" && e["installed"] == false));
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:installExample",
+            Some(&admin),
+            &[],
+            Some(json!({"id": "grocery-list"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["id"], "grocery-list");
+
+    let r = hub
+        .call("GET", "/v1/examples", Some(&admin), &[], None)
+        .await;
+    assert!(r.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "grocery-list" && e["installed"] == true));
+}

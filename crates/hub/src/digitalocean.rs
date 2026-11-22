@@ -471,10 +471,39 @@ pub fn set_up(
         domain: domain.to_string(),
         certificates,
         fingerprint,
+        invite_code: String::new(),
+        connect_uri: String::new(),
     }
     .validate()?;
     crate::frontdoor_api::save(hub, &settings, "digitalocean")?;
     Ok(json!({"origin": settings.origin(), "ip": ip, "droplet_id": droplet_id}))
+}
+
+/// Checks a DigitalOcean token and lists domains managed in DigitalOcean DNS.
+pub fn check_token(hub: &Hub, token: &str) -> Result<Vec<String>> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(Error::invalid("api_token is required"));
+    }
+    let api = Client::new(
+        base(hub, "digitalocean_api_base", DO_API)?,
+        token,
+        "DigitalOcean",
+    );
+    api.call("GET", "/account", None)?;
+    let domains = match api.call("GET", "/domains?per_page=100", None) {
+        Ok(v) => v["domains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["name"].as_str().map(str::to_string))
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    let mut domains = domains;
+    domains.sort();
+    domains.dedup();
+    Ok(domains)
 }
 
 /// Connects to a newly provisioned relay over TLS, checks that it greets a hub

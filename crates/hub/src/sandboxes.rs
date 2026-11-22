@@ -184,12 +184,13 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
     );
     hub.store
         .log_auth(&who.path(), "sandbox.create", &format!("sandboxes/{id}"))?;
+    let origin = hub.origin();
     Ok(json!({
         "path": format!("sandboxes/{id}"),
         "id": id,
-        "api_base": format!("{}/sandboxes/{id}/v1", hub.origin()),
+        "api_base": format!("{origin}/sandboxes/{id}/v1"),
         "token": session.token,
-        "preview_origin": crate::hosts::app_origin(hub.origin(), "<app>", Some(&id), hub.flat_app_hosts()),
+        "preview_origin": crate::hosts::app_origin(&origin, "<app>", Some(&id), hub.flat_app_hosts()),
         "sample_data": summary,
         "copied_apps": copied,
         "create_time": create_time,

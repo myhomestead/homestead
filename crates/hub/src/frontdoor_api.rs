@@ -3,14 +3,16 @@
 //! | What | Route |
 //! | --- | --- |
 //! | How it's set up, and any setup running | `GET /v1/homestead/front-door` |
-//! | Set one up | `POST /v1/homestead/front-door:setUp` |
+//! | Check a cloud token and list its domains | `POST /v1/homestead/front-door:checkToken` |
+//! | Set one up (DigitalOcean, Cloudflare, or shared relay) | `POST /v1/homestead/front-door:setUp` |
+//! | Test live reachability | `POST /v1/homestead/front-door:test` |
 //! | Take it down | `POST /v1/homestead/front-door:remove` |
 //!
-//! All admins only. Setup runs in the background; the GET shows each step.
-//! It takes effect when the hub next starts, since the Homestead's address
-//! changes.
+//! All admins only. Setup and removal take effect immediately without
+//! restarting the hub.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use homestead_core::Error;
@@ -29,6 +31,7 @@ pub async fn get(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         "origin": settings.as_ref().map(Settings::origin),
         "active_origin": hub.origin(),
         "status": hub.front_door.status(),
+        "caa_record": crate::frontdoor::caa_record_for(&hub),
         "job": hub.front_door.job.lock().expect("front door lock").clone(),
         "provider": hub.store.setting("front_door_provider")?,
         "server": crate::digitalocean::summary(&hub)?,
@@ -43,6 +46,99 @@ fn field<'a>(body: &'a Value, key: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| ApiError(Error::invalid(format!("{key} is required"))))
 }
 
+/// `POST /v1/homestead/front-door:checkToken`: validates a DigitalOcean or
+/// Cloudflare API token up front and returns the domains in that account so
+/// the wizard can offer a dropdown.
+pub async fn check_token(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    let provider = field(&body, "provider")?.to_string();
+    let token = field(&body, "api_token")?.to_string();
+    if !matches!(provider.as_str(), "digitalocean" | "cloudflare") {
+        return Err(ApiError(Error::invalid(
+            "provider is digitalocean or cloudflare",
+        )));
+    }
+    let h = hub.clone();
+    let p = provider.clone();
+    let domains = tokio::task::spawn_blocking(move || match p.as_str() {
+        "cloudflare" => crate::cloudflare::check_token(&h, &token),
+        _ => crate::digitalocean::check_token(&h, &token),
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
+    ok_json(json!({
+        "ok": true,
+        "provider": provider,
+        "domains": domains,
+    }))
+}
+
+/// `POST /v1/homestead/front-door:test`: checks that the active front door is
+/// connected and (when using real HTTPS) reachable at its public address.
+pub async fn test_connection(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let Some(settings) = Settings::load(&hub)? else {
+        return Err(ApiError(Error::FailedPrecondition(
+            "no front door is set up".into(),
+        )));
+    };
+    let origin = settings.origin();
+    let status = hub.front_door.status();
+    let state = status["state"].as_str().unwrap_or("off").to_string();
+    if state != "connected" {
+        let detail = status["error"]
+            .as_str()
+            .unwrap_or("not connected yet; wait a moment and try again")
+            .to_string();
+        return ok_json(json!({
+            "ok": false,
+            "origin": origin,
+            "state": state,
+            "detail": detail,
+        }));
+    }
+    if settings.certificates == "self-signed" {
+        return ok_json(json!({
+            "ok": true,
+            "origin": origin,
+            "state": state,
+            "detail": "Connected to the front door (self-signed development certificate).",
+        }));
+    }
+    let url = format!("{origin}/v1/homestead");
+    let probe = tokio::task::spawn_blocking(move || {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(6))
+            .build();
+        match agent.get(&url).call() {
+            Ok(r) if r.status() == 200 => Ok(()),
+            Ok(r) => Err(format!("answered with HTTP {}", r.status())),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+    match probe {
+        Ok(()) => ok_json(json!({
+            "ok": true,
+            "origin": origin,
+            "state": state,
+            "detail": "Verified: your Homestead answers over HTTPS from the Internet.",
+        })),
+        Err(why) => ok_json(json!({
+            "ok": false,
+            "origin": origin,
+            "state": state,
+            "detail": format!("Connected to the front door, but the public HTTPS check didn't pass yet ({why}). DNS or the first certificate can take a minute."),
+        })),
+    }
+}
+
 pub async fn set_up(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -52,22 +148,33 @@ pub async fn set_up(
     let body = crate::parse_json(&body)?;
     let provider = field(&body, "provider")?.to_string();
     let name = field(&body, "name")?.to_lowercase();
-    let domain = field(&body, "domain")?.trim_end_matches('.').to_lowercase();
     if !homestead_relay::valid_name(&name) {
         return Err(ApiError(Error::invalid(
             "the name must be 3-30 lowercase letters, digits and single hyphens",
         )));
     }
-    if !domain.contains('.') || domain.contains(['/', ':', ' ']) {
+    if !matches!(provider.as_str(), "cloudflare" | "digitalocean" | "shared") {
         return Err(ApiError(Error::invalid(
-            "the domain looks like example.com",
+            "provider is digitalocean, cloudflare, or shared",
         )));
     }
-    if !matches!(provider.as_str(), "cloudflare" | "digitalocean") {
-        return Err(ApiError(Error::invalid(
-            "provider is cloudflare or digitalocean",
-        )));
-    }
+    let domain = if provider == "shared" {
+        let uri_raw = field(&body, "connect_uri")?;
+        let parsed = homestead_relay::parse_relay_uri(uri_raw).ok_or_else(|| {
+            ApiError(Error::invalid(
+                "connect_uri must look like homestead-relay://front.example:7835?fp=<fingerprint>",
+            ))
+        })?;
+        parsed.domain
+    } else {
+        let d = field(&body, "domain")?.trim_end_matches('.').to_lowercase();
+        if !d.contains('.') || d.contains(['/', ':', ' ']) {
+            return Err(ApiError(Error::invalid(
+                "the domain looks like example.com",
+            )));
+        }
+        d
+    };
     if Settings::load(&hub)?.is_some() {
         return Err(ApiError(Error::FailedPrecondition(
             "remove the current front door first".into(),
@@ -106,19 +213,76 @@ pub async fn set_up(
                         domain: domain.clone(),
                         certificates: "cloudflare".into(),
                         fingerprint: String::new(),
+                        invite_code: String::new(),
+                        connect_uri: String::new(),
                     };
                     save(&h, &s, "cloudflare")?;
                     Ok(out)
                 })
             }
+            "shared" => (|| -> homestead_core::Result<Value> {
+                progress("Checking the front door link");
+                let connect_uri = body["connect_uri"].as_str().unwrap_or("").trim().to_string();
+                let certificates = body
+                    .get("certificates")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("acme")
+                    .to_string();
+                let s = Settings {
+                    kind: "relay".into(),
+                    relay: String::new(),
+                    name: name.clone(),
+                    domain: String::new(),
+                    certificates,
+                    fingerprint: String::new(),
+                    invite_code: String::new(),
+                    connect_uri,
+                }
+                .validate()?;
+                save(&h, &s, "shared")?;
+                Ok(json!({"origin": s.origin()}))
+            })(),
             _ => crate::digitalocean::set_up(&h, &body, &domain, &name, &progress),
         };
+        let result = result.and_then(|out| {
+            if h.has_front_door_runtime() {
+                progress("Opening your front door");
+                h.apply_front_door().map_err(Error::Internal)?;
+                if provider != "cloudflare" {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Instant::now() < deadline {
+                        let st = h.front_door.status();
+                        match st["state"].as_str() {
+                            Some("connected") => break,
+                            Some("error") => {
+                                if provider == "shared" {
+                                    let why = st["error"]
+                                        .as_str()
+                                        .unwrap_or("couldn't connect to the front door")
+                                        .to_string();
+                                    h.store.put_setting("front_door", "")?;
+                                    h.store.put_setting("front_door_provider", "")?;
+                                    h.store.put_setting("remote_access", "local")?;
+                                    let _ = h.apply_front_door();
+                                    return Err(Error::FailedPrecondition(why));
+                                }
+                                break;
+                            }
+                            _ => std::thread::sleep(Duration::from_millis(50)),
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        });
         let mut job = h.front_door.job.lock().expect("front door lock");
         match result {
             Ok(out) => {
                 job["state"] = "done".into();
                 job["result"] = out;
-                job["restart_needed"] = true.into();
+                job["restart_needed"] = (!h.has_front_door_runtime()).into();
             }
             Err(e) => {
                 job["state"] = "failed".into();
@@ -129,7 +293,7 @@ pub async fn set_up(
     get_json(&hub)
 }
 
-/// Saves the front door's settings and turns it on for the next start.
+/// Saves the front door's settings and turns it on.
 pub(crate) fn save(hub: &Hub, s: &Settings, provider: &str) -> homestead_core::Result<()> {
     hub.store.put_setting(
         "front_door",
@@ -174,12 +338,19 @@ pub async fn remove(
         crate::digitalocean::remove(&h, body["api_token"].as_str().unwrap_or(""))?;
         h.store.put_setting("front_door", "")?;
         h.store.put_setting("front_door_provider", "")?;
-        h.store.put_setting("remote_access", "local")
+        h.store.put_setting("remote_access", "local")?;
+        if h.has_front_door_runtime() {
+            h.apply_front_door().map_err(Error::Internal)?;
+        }
+        Ok(())
     })
     .await
     .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
     result?;
-    *hub.front_door.job.lock().expect("front door lock") =
-        json!({"action": "remove", "state": "done", "restart_needed": true});
+    *hub.front_door.job.lock().expect("front door lock") = json!({
+        "action": "remove",
+        "state": "done",
+        "restart_needed": !hub.has_front_door_runtime(),
+    });
     get_json(&hub)
 }

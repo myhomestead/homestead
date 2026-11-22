@@ -48,6 +48,7 @@ async fn fake_do(State(fake): State<Shared>, req: Request) -> axum::response::Re
     let ok = |v: Value| axum::Json(v).into_response();
     match (method.as_str(), path.as_str()) {
         ("GET", "/account") => ok(json!({"account": {"status": "active"}})),
+        ("GET", "/domains") => ok(json!({"domains": [{"name": "example.com"}]})),
         ("GET", "/domains/example.com") => ok(json!({"domain": {"name": "example.com"}})),
         ("POST", "/droplets") => {
             assert_eq!(body["size"], "s-1vcpu-512mb-10gb");
@@ -169,6 +170,27 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
         .unwrap();
     let local = running.addr;
 
+    // Preflight token check returns the domains in the DigitalOcean account.
+    let (status, v) = http(
+        local,
+        "POST",
+        "/v1/homestead/front-door:checkToken",
+        &admin,
+        Some(json!({"provider": "digitalocean", "api_token": "bad"})),
+    )
+    .await;
+    assert_eq!(status, 403, "{v}");
+    let (status, v) = http(
+        local,
+        "POST",
+        "/v1/homestead/front-door:checkToken",
+        &admin,
+        Some(json!({"provider": "digitalocean", "api_token": "do-token"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["domains"], json!(["example.com"]));
+
     // The "server" comes up as a relay locked to this Homestead's key, which
     // the startup script carries. Read the key from there.
     let set_up = json!({"provider": "digitalocean", "api_token": "do-token", "domain": "example.com", "name": "ellis", "certificates": "self-signed"});
@@ -213,6 +235,7 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
         domain: "example.com".into(),
         registry: dir.join("names.json"),
         owner_key: Some(owner),
+        invite_code: None,
         tls_cert: None,
         limits: homestead_relay::Limits::default(),
     })
@@ -230,7 +253,9 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(job["job"]["state"], "done", "{job}");
+    assert_eq!(job["job"]["restart_needed"], false, "{job}");
     assert_eq!(job["job"]["result"]["origin"], "https://ellis.example.com");
+    assert_eq!(job["active_origin"], "https://ellis.example.com");
     assert_eq!(job["server"]["ip"], "127.0.0.1");
     let (_, hs) = http(local, "GET", "/v1/homestead", &admin, None).await;
     assert_eq!(hs["front_door"]["fingerprint"], expected_fp);
@@ -254,23 +279,22 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
         "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/123456; validationmethods=http-01"
     );
 
-    // After a restart, the hub connects to its own relay.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let again = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
-        .await
-        .unwrap();
-    assert_eq!(again.origin, "https://ellis.example.com");
-    for _ in 0..100 {
-        if relay.connected() == ["ellis"] {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Live hot-swap: the running hub is ALREADY connected without restarting!
     assert_eq!(relay.connected(), ["ellis"]);
+    let (status, tested) = http(
+        local,
+        "POST",
+        "/v1/homestead/front-door:test",
+        &admin,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{tested}");
+    assert_eq!(tested["ok"], true, "{tested}");
 
-    // Removing it deletes the server and its names.
+    // Removing it deletes the server, DNS records, and reverts live to localhost.
     let (status, v) = http(
-        again.addr,
+        local,
         "POST",
         "/v1/homestead/front-door:remove",
         &admin,
@@ -278,11 +302,13 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
     )
     .await;
     assert_eq!(status, 200, "{v}");
+    assert_eq!(v["job"]["restart_needed"], false, "{v}");
+    let (_, after) = http(local, "GET", "/v1/homestead/front-door", &admin, None).await;
+    assert_eq!(after["active_origin"], running.local);
     let f = fake.lock().unwrap();
     assert!(!f.droplet_alive);
     assert!(f.records.is_empty());
     drop(f);
-    let _ = running;
     std::fs::remove_dir_all(&dir).ok();
 }
 
