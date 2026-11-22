@@ -76,9 +76,16 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["sandbox", "method", "path"], "properties": {
             "sandbox": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "DELETE"]},
             "path": {"type": "string", "description": "After /v1/, e.g. receipts?order_by=-purchase_time"},
-            "body": {}}}},
+            "body": {},
+            "as": {"type": "string", "description": "Act as one of the sandbox's people, e.g. people/sam (a member) or people/june (a guest). Default: the sandbox admin."},
+            "headers": {"type": "object", "description": "Extra headers, such as If-Match", "additionalProperties": {"type": "string"}}}}},
+        {"name": "sandbox_open_share",
+         "description": "A link that opens a shared page in the sandbox as a guest would see it, signed in as that guest.",
+         "inputSchema": {"type": "object", "required": ["sandbox", "share", "person"], "properties": {
+            "sandbox": {"type": "string"}, "share": {"type": "string", "description": "shares/<id>"},
+            "person": {"type": "string", "description": "A person it's shared with, e.g. people/june"}}}},
         {"name": "sandbox_preview",
-         "description": "Fetch one of an app's pages from the sandbox, and the URL a person can open to see it.",
+         "description": "Fetch one of an app's pages from the sandbox (raw, no JavaScript run), plus a link that opens it in a browser already signed in, with the page's API calls going to the sandbox.",
          "inputSchema": {"type": "object", "required": ["sandbox", "app"], "properties": {
             "sandbox": {"type": "string"}, "app": {"type": "string"}, "path": {"type": "string", "description": "Default: the entry page."}}}},
         {"name": "propose_app",
@@ -219,12 +226,53 @@ async fn sandbox_request(
     path: &str,
     body: Option<Value>,
 ) -> Result<(u16, Value)> {
-    let (router, token) = hub.sandboxes.open_for(sandbox, who).map_err(|e| e.0)?;
+    sandbox_request_as(
+        hub,
+        who,
+        sandbox,
+        method,
+        path,
+        body,
+        None,
+        &serde_json::Map::new(),
+    )
+    .await
+}
+
+/// Like `sandbox_request`, optionally as one of the sandbox's people
+/// (`people/sam`) and with extra headers such as `If-Match`.
+#[allow(clippy::too_many_arguments)]
+async fn sandbox_request_as(
+    hub: &Hub,
+    who: &Principal,
+    sandbox: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    person: Option<&str>,
+    extra: &serde_json::Map<String, Value>,
+) -> Result<(u16, Value)> {
+    let (router, admin_token) = hub.sandboxes.open_for(sandbox, who).map_err(|e| e.0)?;
+    let token = match person {
+        None | Some("admin") | Some("people/sandbox-admin") => admin_token,
+        Some(p) => {
+            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
+            child.store.start_session(p, Some("agent test"))?.token
+        }
+    };
     let path = path.trim_start_matches('/').trim_start_matches("v1/");
     let mut req = Request::builder()
         .method(method)
         .uri(format!("/v1/{path}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    for (k, v) in extra {
+        if let Some(v) = v.as_str() {
+            let k = k.to_ascii_lowercase();
+            if k != "authorization" && k != "host" {
+                req = req.header(k, v);
+            }
+        }
+    }
     let body = match body {
         Some(b) if !b.is_null() => {
             req = req.header(header::CONTENT_TYPE, "application/json");
@@ -332,13 +380,11 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                 )));
             }
             let app = body["id"].as_str().unwrap_or_default().to_string();
-            let (scheme, host) = hub
-                .origin()
-                .split_once("://")
-                .unwrap_or(("http", hub.origin()));
-            Ok(
-                json!({"installed": body, "preview_url": format!("{scheme}://{app}--{sandbox}.apps.{host}/")}),
-            )
+            let mut out = json!({"installed": body});
+            if let Ok(url) = signed_preview(hub, who, sandbox, &app, "/") {
+                out["preview_url"] = url.into();
+            }
+            Ok(out)
         }
         "sandbox_run_handler" => {
             let sandbox = s(args, "sandbox")?;
@@ -359,13 +405,21 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             if !matches!(method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
                 return Err(Error::invalid("method must be GET, POST, PATCH or DELETE"));
             }
-            let (status, body) = sandbox_request(
+            let headers = args
+                .get("headers")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let person = args.get("as").and_then(Value::as_str);
+            let (status, body) = sandbox_request_as(
                 hub,
                 who,
                 s(args, "sandbox")?,
                 &method,
                 s(args, "path")?,
                 args.get("body").cloned(),
+                person,
+                &headers,
             )
             .await?;
             Ok(json!({"status": status, "body": body}))
@@ -404,11 +458,13 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             let bytes = to_bytes(res.into_body(), 2 * 1024 * 1024)
                 .await
                 .map_err(|e| Error::Internal(e.to_string()))?;
+            let _ = scheme;
             Ok(json!({
                 "status": status,
                 "content_type": content_type,
                 "content": String::from_utf8_lossy(&bytes),
-                "url": format!("{scheme}://{app}--{sandbox}.apps.{bare_host}{path}"),
+                "url": signed_preview(hub, who, sandbox, app, &path)
+                    .unwrap_or_else(|_| format!("{}/", hub.origin())),
             }))
         }
         "propose_app" | "propose_changes" => {
@@ -427,6 +483,31 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             body["summary"] = args.get("summary").cloned().unwrap_or_else(|| "".into());
             crate::proposals::propose(hub, who, &body).map_err(|e| e.0)
         }
+        "sandbox_open_share" => {
+            let sandbox = s(args, "sandbox")?;
+            let share = s(args, "share")?;
+            let sid = share.strip_prefix("shares/").unwrap_or(share);
+            let person = s(args, "person")?;
+            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
+            let sh = child.store.share(sid)?;
+            if !sh.open_to(person) {
+                return Err(Error::invalid(format!(
+                    "{share} isn't shared with {person}"
+                )));
+            }
+            let app = sh.app.strip_prefix("apps/").unwrap_or(&sh.app).to_string();
+            let page = child
+                .store
+                .manifest(&app)?
+                .and_then(|m| m.surfaces.into_iter().find(|x| x.id == sh.surface))
+                .map(|x| x.page)
+                .ok_or_else(|| Error::NotFound("that surface is gone".into()))?;
+            let token = child.store.issue_share_token(sid, person)?;
+            Ok(json!({
+                "url": format!("{}/{page}?share={sid}#homestead_token={}", child.app_origin(&app), token.token),
+                "note": "Opens the shared page as that guest would see it. The link works for 2 hours.",
+            }))
+        }
         "get_proposal" => {
             let id = s(args, "id")?;
             let id = id.strip_prefix("proposals/").unwrap_or(id);
@@ -441,4 +522,22 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             Err(Error::NotFound(format!("no tool named {other}")))
         }
     }
+}
+
+/// A preview link that signs the page in as the sandbox's admin, so it
+/// works in a browser straight away.
+fn signed_preview(
+    hub: &Hub,
+    who: &Principal,
+    sandbox: &str,
+    app: &str,
+    path: &str,
+) -> Result<String> {
+    let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
+    let token = child.store.issue_page_token(app, "people/sandbox-admin")?;
+    Ok(format!(
+        "{}{path}#homestead_token={}",
+        child.app_origin(app),
+        token.token
+    ))
 }

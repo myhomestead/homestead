@@ -36,6 +36,10 @@ function fakeFetch(responses) {
 test("finds the hub from an app origin", () => {
   assert.equal(hubOrigin(fakeLocation("http://chores.apps.localhost:8787/x")), "http://localhost:8787");
   assert.equal(hubOrigin(fakeLocation("https://home.example/x")), "https://home.example");
+  assert.equal(
+    hubOrigin(fakeLocation("http://chores--sb1.apps.localhost:8787/")),
+    "http://localhost:8787/sandboxes/sb1",
+  );
 });
 
 test("without a token, an app page goes to the hub to authorize", async () => {
@@ -96,4 +100,14 @@ test("shared pages read their content and respond", async () => {
   await hs.share.respond({ heart: true });
   assert.equal(fetch.calls[1].url, "/v1/shares/sh9:respond");
   assert.deepEqual(JSON.parse(fetch.calls[1].body), { response: { heart: true } });
+});
+
+test("in a sandbox preview, sign-in goes to the sandbox", async () => {
+  const loc = fakeLocation("http://chores--sb1.apps.localhost:8787/index.html");
+  connect({ location: loc, storage: memoryStorage(), fetch: fakeFetch([]) });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(
+    loc.assigned,
+    "http://localhost:8787/sandboxes/sb1/v1/apps/chores:authorizePage?return_to=%2Findex.html",
+  );
 });

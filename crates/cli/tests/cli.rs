@@ -20,6 +20,7 @@ async fn start_hub() -> (String, String) {
             origin: origin.clone(),
             setup_code: None,
             sandbox: None,
+            local_key: None,
         },
     )
     .unwrap();

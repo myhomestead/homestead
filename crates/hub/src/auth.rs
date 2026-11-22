@@ -47,6 +47,8 @@ pub struct Config {
     /// Set for a sandbox: its ID, which app origins carry so previews stay
     /// apart from the real Homestead's apps.
     pub sandbox: Option<String>,
+    /// A secret the desktop app on this computer uses to sign in an admin.
+    pub local_key: Option<String>,
 }
 
 enum Ceremony {
@@ -91,6 +93,7 @@ const TEN_MINUTES: Duration = Duration::from_secs(600);
 
 pub struct Hub {
     sandbox: Option<String>,
+    local_key: Option<String>,
     pub sandboxes: crate::sandboxes::Sandboxes,
     /// Set once the hub is shared, for background work that outlives a request.
     me: std::sync::OnceLock<std::sync::Weak<Hub>>,
@@ -121,6 +124,7 @@ impl Hub {
             setup_code: Mutex::new(config.setup_code),
             limiter: Limiter::default(),
             sandbox: config.sandbox,
+            local_key: config.local_key,
             sandboxes: Default::default(),
             me: std::sync::OnceLock::new(),
             runtime: crate::runtime::Runtime::default(),
@@ -235,12 +239,16 @@ impl Hub {
         } else {
             ""
         };
-        match token {
-            Some(t) => {
-                format!("{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
-            }
-            None => format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"),
-        }
+        // A sandbox's cookie stays under its own path, apart from the real one.
+        let path = match &self.sandbox {
+            Some(sid) => format!("/sandboxes/{sid}"),
+            None => "/".to_string(),
+        };
+        let (value, age) = match token {
+            Some(t) => (t, max_age),
+            None => ("", 0),
+        };
+        format!("{COOKIE}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={age}{secure}")
     }
 }
 
@@ -337,12 +345,115 @@ fn stored_passkeys(hub: &Hub, person: &str) -> Result<Vec<(String, WebauthnPassk
 }
 
 pub async fn get_homestead(State(hub): State<AppState>) -> ApiResult {
-    ok_json(json!({
+    ok_json(homestead_json(&hub)?)
+}
+
+/// Who can reach this Homestead: `local` (home network only), `tailscale`
+/// or `relay` (the front door).
+pub const REMOTE_ACCESS: &[&str] = &["local", "tailscale", "relay"];
+
+fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
+    Ok(json!({
         "path": "homestead",
         "display_name": hub.store.setting("homestead_name")?,
         "setup_complete": !hub.store.needs_setup()?,
+        "remote_access": hub.store.setting("remote_access")?.unwrap_or_else(|| "local".into()),
         "bundle_public_key": hub.store.bundle_public_key()?,
+        "local_sign_in": hub.local_key.is_some(),
     }))
+}
+
+/// `PATCH /v1/homestead`: rename it or change who can reach it (admins).
+pub async fn update_homestead(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    if let Some(name) = body.get("display_name").and_then(Value::as_str) {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 80 {
+            return Err(ApiError(Error::invalid(
+                "display_name must be 1-80 characters",
+            )));
+        }
+        hub.store.put_setting("homestead_name", name)?;
+    }
+    if let Some(access) = body.get("remote_access").and_then(Value::as_str) {
+        if !REMOTE_ACCESS.contains(&access) {
+            return Err(ApiError(Error::invalid(
+                "remote_access must be local, tailscale or relay",
+            )));
+        }
+        hub.store.put_setting("remote_access", access)?;
+        hub.store
+            .log_auth(&who.path(), "remote_access.update", access)?;
+    }
+    ok_json(homestead_json(&hub)?)
+}
+
+/// `GET /v1/homestead/stats`: counts for the overview (admins).
+pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let mut collections = serde_json::Map::new();
+    for c in homestead_core::collections() {
+        collections.insert(c.name.into(), hub.store.count(c.name)?.into());
+    }
+    ok_json(json!({
+        "collections": collections,
+        "apps": hub.store.apps()?.len(),
+        "open_proposals": hub.store.proposals(Some("open"), None)?.len(),
+        "pending_notifications": hub.store.notifications(None, Some("pending"), 500)?.len(),
+        "files": hub.store.blobs(None, 1000)?.len(),
+    }))
+}
+
+/// `POST /v1/sessions:localSignIn {key, person}`: the desktop app, on the
+/// same computer, signs in an admin with the key the hub keeps beside its
+/// database. Only accepted over loopback.
+fn local_sign_in(hub: &Hub, peer_is_loopback: bool, body: &Value) -> ApiResult {
+    hub.limiter.check("local-sign-in", 20, TEN_MINUTES)?;
+    let Some(expected) = &hub.local_key else {
+        return Err(ApiError(Error::FailedPrecondition(
+            "this hub has no local sign-in".into(),
+        )));
+    };
+    if !peer_is_loopback {
+        return Err(ApiError(Error::PermissionDenied(
+            "local sign-in only works on this computer".into(),
+        )));
+    }
+    if hash_secret(field(body, "key")?) != hash_secret(expected) {
+        return Err(ApiError(Error::PermissionDenied(
+            "that key isn't right".into(),
+        )));
+    }
+    let person = field(body, "person")?;
+    let pid = person.strip_prefix("people/").unwrap_or(person);
+    let record = hub.store.get("people", pid)?;
+    if record.data.get("role").and_then(Value::as_str) != Some("admin")
+        || record.delete_time.is_some()
+    {
+        return Err(ApiError(Error::PermissionDenied(
+            "local sign-in is for admins".into(),
+        )));
+    }
+    let session = hub
+        .store
+        .start_session(&format!("people/{pid}"), Some("This computer"))?;
+    hub.store.log_auth(
+        &format!("people/{pid}"),
+        "session.start_local",
+        &format!("people/{pid}"),
+    )?;
+    let token = session.token.clone();
+    with_cookie(
+        hub,
+        &session,
+        Some(&token),
+        homestead_core::auth::SESSION_SECONDS,
+    )
 }
 
 pub async fn get_session(
@@ -440,6 +551,13 @@ pub(crate) fn collection_method(
                 );
             }
             ok_json(session)
+        }
+        ("sessions", "localSignIn") => {
+            let loopback = headers
+                .get("x-homestead-peer")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ip| ip == "loopback");
+            local_sign_in(hub, loopback, &body)
         }
         ("sessions", "signOut") => {
             if bearer(headers).is_none() && cookie(headers).is_some() {
