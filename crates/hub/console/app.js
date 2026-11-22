@@ -247,7 +247,6 @@ async function start() {
     return;
   }
   if (state.me.role !== "admin") {
-    if (state.me.role === "member") return memberView();
     show(
       h("div", { class: "center" },
         h("h1", {}, "This is for admins"),
@@ -839,7 +838,7 @@ async function readBundle(fileList) {
   return files;
 }
 
-function installCard(preview, files, owner) {
+function installCard(preview, files) {
   return h(
     "div",
     { class: "card" },
@@ -853,9 +852,8 @@ function installCard(preview, files, owner) {
     h("div", { class: "row" }, h("button", {
       class: "primary",
       onclick: action(async () => {
-        const app = await api("POST", "apps:install", owner ? { files, owner } : { files });
-        if (owner) route();
-        else location.hash = `#/apps/${app.id}`;
+        const app = await api("POST", "apps:install", { files });
+        location.hash = `#/apps/${app.id}`;
       }),
     }, preview.current_version ? "Upgrade" : "Install")),
   );
@@ -1339,50 +1337,4 @@ async function authorizeView(id) {
         h("button", { class: "primary", onclick: decide("approve") }, "Connect"),
         h("button", { onclick: decide("deny") }, "Don't connect")),
       out)));
-}
-
-// ---------- a member's own page ----------
-
-// Members don't run the Homestead, but they keep their own apps, and see
-// the agents and apps they've connected.
-async function memberView() {
-  const me = state.me.principal;
-  const [apps, conns] = await Promise.all([
-    api("GET", "apps").catch(() => ({ results: [] })),
-    api("GET", "agent-connections").catch(() => ({ results: [] })),
-  ]);
-  const picker = h("input", { type: "file", webkitdirectory: true, multiple: true });
-  const out = h("div");
-  picker.addEventListener("change", async () => {
-    out.replaceChildren(h("p", { class: "muted" }, "Checking…"));
-    try {
-      const files = await readBundle(picker.files);
-      const preview = await api("POST", "apps:previewInstall", { files, owner: me });
-      out.replaceChildren(installCard(preview, files, me));
-    } catch (e) {
-      out.replaceChildren(errorBox(e));
-    }
-  });
-  const appRows = apps.results.map((a) => h("tr", {},
-    h("td", {}, a.version ? h("a", { href: `${location.origin.replace("://", `://${a.id}.apps.`)}/` }, a.display_name) : a.display_name),
-    h("td", { class: "muted" }, a.version ? `Version ${a.version}` : "Connected"),
-    h("td", {}, h("button", { class: "danger", onclick: action(async () => {
-      if (!confirm(`Remove ${a.display_name}? Its notes on your records go too.`)) return;
-      await api("POST", `apps/${a.id}:uninstall`, { data: "delete" });
-      route();
-    }) }, "Remove"))));
-  const connRows = conns.results.map((c) => h("tr", {},
-    h("td", {}, c.client_name),
-    h("td", { class: "muted" }, c.last_used_time ? `Used ${when(c.last_used_time)}` : `Connected ${when(c.create_time)}`),
-    h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); route(); }) }, "Disconnect"))));
-  show(h("div", { class: "center" },
-    h("h1", {}, state.homestead.display_name || "Your Homestead"),
-    h("h2", {}, "Your own apps"),
-    h("p", { class: "muted" }, "Apps you add here see only your own records, never the family's or anyone else's. No one else can open them."),
-    appRows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...appRows))) : h("p", { class: "muted" }, "None yet."),
-    h("div", { class: "card" }, h("p", {}, "To add one, choose its folder (the one with manifest.json). You'll see what it asks for first."), picker, out),
-    h("h2", {}, "Connected agents"),
-    connRows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...connRows))) : h("p", { class: "muted" }, "None."),
-    h("p", { class: "muted" }, "Apps for the whole family are added by an admin."),
-    h("button", { onclick: action(async () => { await api("POST", "sessions:signOut", {}); location.reload(); }) }, "Sign out")));
 }

@@ -518,42 +518,6 @@ pub struct AppVersion {
     pub current: bool,
 }
 
-/// Scopes a personal app can't have: they reach beyond one person.
-const NOT_PERSONAL: &[&str] = &["proposals", "sandboxes", "schema", "people"];
-
-/// Turns a bundle into one person's copy of the app: its ID becomes
-/// `{id}-{person}` so everyone can have their own, and its `ext` fields keep
-/// their names, so the app's code doesn't change. Personal apps can't share
-/// pages with guests or use builder scopes.
-pub fn personalize(files: &Files, person: &str) -> Result<Files> {
-    let pid = person
-        .strip_prefix("people/")
-        .ok_or_else(|| Error::invalid(format!("\"{person}\" isn't a person path")))?;
-    let mut manifest = manifest_of(files)?;
-    if !manifest.surfaces.is_empty() {
-        return Err(Error::invalid(
-            "a personal app can't share pages with guests; leave out \"surfaces\"",
-        ));
-    }
-    if let Some(p) = manifest.permissions.iter().find(|p| {
-        let coll = p.split(':').next().unwrap_or("");
-        NOT_PERSONAL.contains(&coll) || coll == "*"
-    }) {
-        return Err(Error::invalid(format!(
-            "a personal app can't ask for {p}; it only sees its person's own records"
-        )));
-    }
-    manifest.extensions = Some(manifest.namespaces());
-    manifest.id = format!("{}-{pid}", manifest.id);
-    let mut out = files.clone();
-    out.insert(
-        "manifest.json".into(),
-        serde_json::to_vec_pretty(&manifest).expect("json"),
-    );
-    manifest_of(&out)?;
-    Ok(out)
-}
-
 fn manifest_of(files: &Files) -> Result<Manifest> {
     let bytes = files
         .get("manifest.json")
@@ -618,26 +582,7 @@ impl Store {
     }
 
     pub fn preview_install(&self, files: &Files) -> Result<InstallPreview> {
-        self.preview_install_for(files, None)
-    }
-
-    /// Like `preview_install`, for a household app (`owner: None`) or one
-    /// person's (`people/<id>`; the files already personalized).
-    pub fn preview_install_for(
-        &self,
-        files: &Files,
-        owner: Option<&str>,
-    ) -> Result<InstallPreview> {
         let manifest = manifest_of(files)?;
-        if let Ok(existing) = self.app(&manifest.id) {
-            if existing.owner.as_deref() != owner {
-                return Err(Error::AlreadyExists(format!(
-                    "apps/{} belongs to {}; pick another id",
-                    manifest.id,
-                    existing.owner.as_deref().unwrap_or("the household")
-                )));
-            }
-        }
         let current = self.current_version(&manifest.id)?;
         let (current_version, old_scopes) = match &current {
             Some((v, scopes, false)) => (v.clone(), scopes.clone()),
@@ -661,12 +606,6 @@ impl Store {
         for other in self.apps()? {
             if other.id == manifest.id {
                 continue;
-            }
-            // Different people's personal apps never see the same records.
-            if let (Some(a), Some(b)) = (owner, other.owner.as_deref()) {
-                if a != b {
-                    continue;
-                }
             }
             if let Some(ns) = manifest
                 .namespaces()
@@ -700,18 +639,7 @@ impl Store {
     /// Installs or upgrades an app from its bundle. The caller must be an
     /// admin who has seen the preview.
     pub fn install_app(&self, files: &Files, installer: &str) -> Result<crate::App> {
-        self.install_app_for(files, installer, None)
-    }
-
-    /// Installs a household app (`owner: None`) or one person's
-    /// (`people/<id>`; the files already personalized).
-    pub fn install_app_for(
-        &self,
-        files: &Files,
-        installer: &str,
-        owner: Option<&str>,
-    ) -> Result<crate::App> {
-        self.preview_install_for(files, owner)?;
+        self.preview_install(files)?;
         let manifest = manifest_of(files)?;
         let digest = bundle_digest(files);
         let signature = b64(&self.signing_key()?.sign(digest.as_bytes()).to_bytes());
@@ -738,19 +666,18 @@ impl Store {
             )?;
         }
         tx.execute(
-            "INSERT INTO apps (id, display_name, scopes, extensions, version, create_time, owner)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO apps (id, display_name, scopes, extensions, version, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name,
                scopes = excluded.scopes, extensions = excluded.extensions,
-               version = excluded.version, owner = excluded.owner, delete_time = NULL",
+               version = excluded.version, delete_time = NULL",
             params![
                 manifest.id,
                 manifest.display_name,
                 serde_json::to_string(&manifest.permissions).expect("json"),
                 serde_json::to_string(&manifest.namespaces()).expect("json"),
                 manifest.version,
-                now,
-                owner
+                now
             ],
         )?;
         tx.commit()?;
@@ -908,9 +835,6 @@ impl Store {
                             coll.name,
                             &ListParams {
                                 filter: Some(format!("ext.{ns} != null")),
-                                // A personal app's fields are only on its
-                                // person's records; others may share the name.
-                                owners: app.owner.clone().map(|o| vec![o]),
                                 max_page_size: Some(500),
                                 ..Default::default()
                             },

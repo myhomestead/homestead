@@ -171,10 +171,6 @@ pub fn app_principal(hub: &Hub, app: &homestead_core::App) -> Principal {
         extensions: app.extensions.clone(),
         person: None,
         granted: hub.store.app_grants(&app.id).unwrap_or_default(),
-        owner: app
-            .owner
-            .as_deref()
-            .map(|o| o.trim_start_matches("people/").to_string()),
     }
 }
 
@@ -623,7 +619,6 @@ mod tests {
             extensions: vec!["t".into()],
             person: None,
             granted: vec![],
-            owner: None,
         }
     }
 
