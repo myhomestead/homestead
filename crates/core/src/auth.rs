@@ -434,6 +434,7 @@ fn issue(
         "app" => ("ak", 'a'),
         "page" => ("pg", 'p'),
         "share" => ("sv", 'v'),
+        "agent" => ("at", 'o'),
         _ => return Err(Error::Internal(format!("unknown token kind {kind}"))),
     };
     let secret = new_secret(letter);
@@ -457,6 +458,16 @@ fn issue(
         expire_time,
         principal: principal.to_string(),
     })
+}
+
+/// Issues a token of `kind` for `principal`, for other modules.
+pub(crate) fn issue_kind(
+    conn: &Connection,
+    kind: &str,
+    principal: &str,
+    ttl: Option<i64>,
+) -> Result<IssuedToken> {
+    issue(conn, kind, principal, ttl, None, None)
 }
 
 fn grants_for(conn: &Connection, app: &str) -> Result<Vec<String>> {
@@ -586,10 +597,13 @@ impl Store {
                 }
                 None => None,
             };
+            let mut scopes: Vec<String> =
+                serde_json::from_str(&scopes).map_err(|e| Error::Internal(e.to_string()))?;
+            // An agent may have been allowed to read some real data, for now.
+            scopes.extend(crate::oauth::temporary_scopes(&conn, app)?);
             Principal::App {
                 id: app.to_string(),
-                scopes: serde_json::from_str(&scopes)
-                    .map_err(|e| Error::Internal(e.to_string()))?,
+                scopes,
                 extensions: serde_json::from_str(&extensions)
                     .map_err(|e| Error::Internal(e.to_string()))?,
                 person,

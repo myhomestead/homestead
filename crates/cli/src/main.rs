@@ -7,7 +7,7 @@ use serde_json::Value;
 
 const HELP: &str = "homestead: make, try and ship Homestead apps
 
-  homestead login --hub <url> --token <token>
+  homestead login --hub <url> [--token <token>]
   homestead new <id> [--from grocery-list | weekly-digest | receipt-tagger]
   homestead validate [dir]
   homestead dev [dir] [--once]
@@ -20,9 +20,24 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
+/// Best effort; the address is printed too.
+fn open_browser(url: &str) {
+    let cmd = if cfg!(target_os = "macos") {
+        ("open", vec![url])
+    } else if cfg!(windows) {
+        ("cmd", vec!["/C", "start", "", url])
+    } else {
+        ("xdg-open", vec![url])
+    };
+    let _ = std::process::Command::new(cmd.0)
+        .args(cmd.1)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn client() -> Client {
-    let c = load_config().unwrap_or_else(|e| fail(e));
-    Client::new(&c.hub, &c.token)
+    Client::from_config(load_config().unwrap_or_else(|e| fail(e)))
 }
 
 fn main() {
@@ -61,14 +76,27 @@ fn main() {
 
     match positional.first().map(|s| s.as_str()) {
         Some("login") => {
-            let (Some(hub), Some(token)) = (flag("--hub"), flag("--token")) else {
-                fail("login needs --hub and --token");
+            let Some(hub) = flag("--hub").or_else(|| load_config().ok().map(|c| c.hub)) else {
+                fail("login needs --hub, your Homestead's address");
             };
-            let c = Client::new(&hub, &token);
+            let config = match flag("--token") {
+                Some(token) => Config {
+                    hub,
+                    token,
+                    ..Config::default()
+                },
+                None => homestead_cli::oauth::login(&hub, |url| {
+                    println!("Approve signing in at your Homestead:\n\n  {url}\n");
+                    open_browser(url);
+                    println!("Waiting for you to approve…");
+                })
+                .unwrap_or_else(|e| fail(e)),
+            };
+            let c = Client::new(&config.hub, &config.token);
             let me = c
                 .call("GET", "v1/sessions/current", None)
                 .unwrap_or_else(|e| fail(e));
-            let path = save_config(&Config { hub, token }).unwrap_or_else(|e| fail(e));
+            let path = save_config(&config).unwrap_or_else(|e| fail(e));
             println!(
                 "Signed in as {} (saved to {})",
                 me["principal"].as_str().unwrap_or("?"),

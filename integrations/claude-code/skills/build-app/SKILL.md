@@ -16,9 +16,10 @@ approves it in their console. Never install for real yourself.
 3. Start from the closest `get_example`: `grocery-list`, `weekly-digest` or
    `receipt-tagger`.
 
-If the `homestead` tools aren't available, the plugin isn't configured:
-ask the person for their Homestead's address and an agent token (Settings →
-Connect an agent in their console), and run `/plugin configure homestead`.
+If the `homestead` tools aren't available, the connection isn't signed in
+or configured: ask the person to run `/mcp`, choose `homestead` and sign in
+(their Homestead asks them to approve), or `/plugin configure homestead` to
+set its address.
 
 ## Two ways to work
 

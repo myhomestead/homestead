@@ -33,4 +33,8 @@ impl Error {
     pub fn invalid(msg: impl Into<String>) -> Self {
         Error::InvalidArgument(msg.into())
     }
+
+    pub fn is_unauthenticated(&self) -> bool {
+        matches!(self, Error::Unauthenticated(_))
+    }
 }

@@ -26,6 +26,7 @@ pub mod frontdoor_api;
 pub mod hosts;
 pub mod mcp;
 pub mod notify;
+pub mod oauth;
 pub mod ops;
 pub mod pages;
 pub mod proposals;
@@ -132,6 +133,31 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .post(surfaces::method),
         )
         .route("/i/{invite}", get(surfaces::landing))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::server_metadata),
+        )
+        .route("/oauth/register", post(oauth::register))
+        .route("/oauth/authorize", get(oauth::authorize))
+        .route("/oauth/token", post(oauth::token))
+        .route("/oauth/revoke", post(oauth::revoke))
+        .route(
+            "/v1/oauth-requests/{id}",
+            get(oauth::get_request).post(oauth::decide),
+        )
+        .route("/v1/agent-connections", get(oauth::list_connections))
+        .route(
+            "/v1/agent-connections/{id}",
+            delete(oauth::delete_connection),
+        )
         .route(
             "/mcp",
             post(mcp::handle).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),

@@ -236,6 +236,16 @@ async function boot() {
 }
 
 async function start() {
+  const authorizing = location.hash.match(/^#\/authorize\/([a-z0-9]+)$/);
+  if (authorizing) {
+    // Members may connect agents too; this page is all they need here.
+    try {
+      await authorizeView(authorizing[1]);
+    } catch (e) {
+      show(h("div", { class: "center" }, h("h1", {}, "Can't connect"), errorBox(e)));
+    }
+    return;
+  }
   if (state.me.role !== "admin") {
     show(
       h("div", { class: "center" },
@@ -1064,8 +1074,8 @@ async function settingsView() {
       ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", {}, "What"), h("th", {}, "Read"), h("th", {}, "Changed"))),
           h("tbody", {}, ...access.results.slice(0, 50).map((a) => h("tr", {}, h("td", {}, a.day), h("td", {}, a.principal), h("td", {}, title(a.collection)), h("td", {}, a.reads), h("td", {}, a.writes))))))
       : h("p", { class: "muted" }, "Nothing yet."),
-    h("h2", { id: "agents" }, "Connect an agent"),
-    agentCard(),
+    h("h2", { id: "agents" }, "Agents"),
+    await agentsCard(),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },
       h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
@@ -1225,11 +1235,27 @@ async function frontDoorView() {
 
 /// Gives an agent such as Claude Code a token that can build in practice
 /// copies and suggest installs, never install or read real data.
+async function agentsCard() {
+  const list = await api("GET", "agent-connections").catch(() => ({ results: [] }));
+  const rows = list.results.map((c) => h("tr", {},
+    h("td", {}, c.client_name),
+    h("td", { class: "muted" }, `by ${c.person.replace("people/", "")} · ${c.last_used_time ? `used ${when(c.last_used_time)}` : `connected ${when(c.create_time)}`}`),
+    h("td", {}, c.read_until && new Date(c.read_until) > new Date() ? `Can read ${c.read_scopes.map((s) => words(s.replace(":read", ""))).join(", ")} until ${when(c.read_until)}` : "Builds only"),
+    h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); route(); }) }, "Disconnect"))));
+  return h("div", { class: "card" },
+    h("p", {}, "Connect Claude Code or another agent by adding your Homestead's address, then signing in when it asks:"),
+    h("pre", {}, `claude mcp add --transport http homestead ${location.origin}/mcp`),
+    h("p", { class: "muted" }, "Or install the Homestead plugin in Claude Code:"),
+    h("pre", {}, "/plugin marketplace add rambleraptor/homestead2\n/plugin install homestead@homestead"),
+    rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "No agents connected."),
+    h("details", {}, h("summary", {}, "For agents that can't sign in: make a token"), agentCard()));
+}
+
 function agentCard() {
   const name = h("input", { value: "Claude Code", required: true });
   const out = h("div");
   return h("div", { class: "card" },
-    h("p", { class: "muted" }, "Let Claude Code or another AI agent build apps for you. It works in a practice copy with made-up data and can only suggest installs; you approve them under Proposals."),
+    h("p", { class: "muted" }, "It works in a practice copy with made-up data and can only suggest installs; you approve them under Proposals."),
     label("Agent name", name),
     h("div", { class: "row" }, h("button", {
       class: "primary",
@@ -1243,16 +1269,59 @@ function agentCard() {
         const url = location.origin;
         const cmd = `claude mcp add --transport http homestead ${url}/mcp --header "Authorization: Bearer ${t.token}"`;
         out.replaceChildren(h("div", { class: "card" },
-          h("p", {}, h("strong", {}, "Shown only now. "), "With the Homestead plugin for Claude Code, run this and paste the address and token when it asks:"),
-          h("pre", {}, "/plugin install homestead --marketplace rambleraptor/homestead2"),
-          h("p", {}, "Address: ", h("code", {}, url)),
+          h("p", {}, h("strong", {}, "Shown only now. "), "This token doesn't expire, so prefer signing in when the agent supports it."),
           h("pre", {}, t.token),
           h("button", { onclick: (e) => copy(t.token, e.currentTarget) }, "Copy token"),
-          h("p", {}, "Or add it to any MCP client. For Claude Code without the plugin:"),
+          h("p", {}, "For example, in Claude Code:"),
           h("pre", {}, cmd),
           h("button", { onclick: (e) => copy(cmd, e.currentTarget) }, "Copy command"),
           h("p", { class: "muted" }, `To disconnect it, uninstall "${name.value.trim()}" under Apps.`)));
       }),
     }, "Connect")),
     out);
+}
+
+// ---------- connecting an agent (OAuth approval) ----------
+
+async function authorizeView(id) {
+  const req = await api("GET", `oauth-requests/${id}`);
+  const types = state.types.length ? state.types : (await api("GET", "types")).results;
+  const readBox = h("input", { type: "checkbox" });
+  const picks = types.filter((t) => t.name !== "people" || state.me.role === "admin").map((t) => {
+    const box = h("input", { type: "checkbox", value: t.name });
+    return { box, el: h("label", { class: "pick" }, box, title(t.name)) };
+  });
+  const hours = h("select", {}, h("option", { value: "3600" }, "1 hour"), h("option", { value: "14400" }, "4 hours"), h("option", { value: "86400" }, "1 day"));
+  const readDetails = h("div", { hidden: true }, h("div", { class: "picks" }, ...picks.map((p) => p.el)), label("For", hours));
+  readBox.addEventListener("change", () => { readDetails.hidden = !readBox.checked; });
+  const out = h("div");
+  const decide = (what) => action(async () => {
+    const body = {};
+    if (what === "approve" && readBox.checked) {
+      body.read = picks.filter((p) => p.box.checked).map((p) => p.box.value);
+      body.read_seconds = Number(hours.value);
+    }
+    const r = await api("POST", `oauth-requests/${id}:${what}`, body);
+    out.replaceChildren(h("p", {}, what === "approve" ? "Connected. You can go back to the agent." : "Not connected."));
+    location.href = r.redirect_uri;
+  });
+  show(h("div", { class: "center" },
+    h("h1", {}, `Connect ${req.client_name}?`),
+    h("div", { class: "card" },
+      h("p", {}, h("strong", {}, req.client_name), " wants to build apps for ", h("strong", {}, state.homestead.display_name || "your Homestead"), "."),
+      h("p", {}, "It will be able to:"),
+      h("ul", {},
+        h("li", {}, "See what kinds of records your Homestead keeps, and which apps are installed"),
+        h("li", {}, "Build and test apps in practice copies with made-up data"),
+        h("li", {}, "Suggest installing apps, which an admin approves under Proposals")),
+      h("p", {}, "It won't see your family's real data unless you allow it below."),
+      h("label", { class: "choice" }, readBox, h("span", {}, "Also let it read some real records for a while")),
+      readDetails,
+      h("p", { class: "muted" }, req.loopback
+        ? "Signing in finishes in the agent on this computer. Only continue if you just started connecting an agent here."
+        : `Signing in finishes at ${req.redirect_host}. Only continue if you trust that address.`),
+      h("div", { class: "row" },
+        h("button", { class: "primary", onclick: decide("approve") }, "Connect"),
+        h("button", { onclick: decide("deny") }, "Don't connect")),
+      out)));
 }

@@ -180,6 +180,7 @@ impl Store {
         conn.execute_batch(crate::notify::SCHEMA)?;
         conn.execute_batch(crate::proposal::SCHEMA)?;
         conn.execute_batch(crate::feed::SCHEMA)?;
+        conn.execute_batch(crate::oauth::SCHEMA)?;
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
