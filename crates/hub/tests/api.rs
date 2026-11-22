@@ -1122,6 +1122,12 @@ async fn app_pages_are_served_on_their_own_origin() {
         get("chores.apps.localhost:8787", "/app.js").await.status(),
         StatusCode::OK
     );
+    let sdk = get("chores.apps.localhost:8787", "/_homestead/sdk.js").await;
+    assert_eq!(sdk.status(), StatusCode::OK);
+    assert_eq!(
+        sdk.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
     assert_eq!(
         get("chores.apps.localhost:8787", "/secret.js")
             .await
