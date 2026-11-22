@@ -26,6 +26,7 @@ pub mod proposals;
 pub mod runtime;
 pub mod sandboxes;
 pub mod serve;
+pub mod steward;
 pub mod surfaces;
 
 use std::sync::Arc;
@@ -59,6 +60,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
     hub.set_shared();
     if tokio::runtime::Handle::try_current().is_ok() {
         runtime::start(hub.clone());
+        steward::start(hub.clone());
     }
     Router::new()
         .route(
@@ -66,6 +68,11 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(auth::get_homestead).patch(auth::update_homestead),
         )
         .route("/v1/homestead/stats", get(auth::stats))
+        .route("/v1/homestead:runSteward", post(steward::run_now))
+        .route(
+            "/v1/homestead/steward-settings",
+            get(steward::get_settings).patch(steward::set_settings),
+        )
         .route("/v1/types", get(list_types))
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(

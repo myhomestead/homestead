@@ -21,6 +21,7 @@ pub mod proposal;
 pub mod schema;
 pub mod seed;
 pub mod share;
+pub mod steward;
 pub mod store;
 pub mod timefmt;
 
