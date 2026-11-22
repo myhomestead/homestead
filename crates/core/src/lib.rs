@@ -16,6 +16,7 @@ pub mod error;
 pub mod filter;
 pub mod ids;
 pub mod merge;
+pub mod notify;
 pub mod schema;
 pub mod share;
 pub mod store;

@@ -1472,3 +1472,89 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
         .unwrap();
     assert_eq!(raw(&hub, req).await.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn apps_notify_people_through_the_outbox() {
+    let (hub, admin) = TestHub::set_up().await;
+    let handler = r#"
+        function run(event) {
+          const share = homestead.surfaces.publish("weekly", { people: ["people/june"], data: {} });
+          homestead.notify(["people/june"], "New photos of the kids", { share: share.path });
+          try {
+            homestead.notify("people/june", "Click here", { link: "https://evil.example/" });
+          } catch (e) {
+            homestead.log("refused: " + e.message);
+          }
+          return share.path;
+        }
+    "#;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "digest",
+            "1.0.0",
+            json!({"handlers": [{"id": "send", "file": "send.js"}], "surfaces": [{"id": "weekly", "display_name": "Weekly", "page": "w.html"}]}),
+            &[("send.js", handler), ("w.html", "<p>hi</p>")],
+        ),
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/people?id=june",
+        Some(&admin),
+        &[],
+        Some(json!({"display_name": "June", "role": "guest"})),
+    )
+    .await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/digest:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "send"})),
+        )
+        .await;
+    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
+    assert!(r.body["logs"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("refused: links must point"));
+
+    let r = hub
+        .call(
+            "GET",
+            "/v1/notifications?state=pending",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    let pending = r.body["results"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["channel"], "link");
+    assert_eq!(pending[0]["person"], "people/june");
+    assert!(pending[0]["link"].as_str().unwrap().ends_with(":open"));
+    let id = pending[0]["id"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/notifications/{id}:markSent"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["state"], "sent");
+
+    let r = hub
+        .call("PATCH", "/v1/homestead/email-settings", Some(&admin), &[], Some(json!({"smtp_host": "smtp.example.com", "password": "pw", "from_address": "home@example.com"})))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body["settings"].get("password").is_none(),
+        "passwords are write-only"
+    );
+}
