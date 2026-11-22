@@ -30,7 +30,8 @@ app guide is [docs/apps.md](docs/apps.md).
 | Path | What it is |
 | --- | --- |
 | `crates/core` | The data store: SQLite, v1 core types, revisions, soft delete, CEL filters |
-| `crates/hub` | `homestead-hub`: the API, sign-in, app runtime, sharing, sandboxes, proposals, MCP |
+| `crates/hub` | `homestead-hub`: the API, sign-in, app runtime, sharing, sandboxes, proposals, MCP, and the console at `/` |
+| `desktop` | The desktop app (Tauri): runs the hub with a tray icon and opens the console. Its own workspace; see `desktop/README.md` |
 | `crates/cli` | `homestead`, the developer CLI |
 | `sdk/js` | The JavaScript SDK for app pages, and types for handlers |
 | `docs/` | Architecture and decisions |
@@ -41,7 +42,8 @@ app guide is [docs/apps.md](docs/apps.md).
 cargo run -p homestead-hub -- --db homestead.db --listen 127.0.0.1:8787
 ```
 
-On first run it prints a one-time setup code. Use it to name the Homestead
+On first run it prints a one-time setup code and a link to the console that
+sets it up in the browser. Or, by hand: use the code to name the Homestead
 and create the first admin. You get back a short session (1 hour) for adding
 a passkey:
 
