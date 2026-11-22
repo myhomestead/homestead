@@ -151,6 +151,19 @@ impl FieldMap for Columns {
     }
 }
 
+/// Adds a column to a table made before it existed, once.
+pub(crate) fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+    let exists = conn
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
+        ))?
+        .exists([column])?;
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Opens the database at `path`. Uploaded files go in a `<path>.files`
     /// folder beside it.
@@ -181,6 +194,20 @@ impl Store {
         conn.execute_batch(crate::proposal::SCHEMA)?;
         conn.execute_batch(crate::feed::SCHEMA)?;
         conn.execute_batch(crate::oauth::SCHEMA)?;
+        conn.execute_batch(crate::connect::SCHEMA)?;
+        for (table, column, decl) in [
+            ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
+            ("oauth_clients", "logo_uri", "TEXT"),
+            ("oauth_clients", "client_uri", "TEXT"),
+            ("oauth_clients", "permissions", "TEXT"),
+            ("oauth_clients", "extensions", "TEXT"),
+            ("oauth_clients", "fetch_time", "TEXT"),
+            ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
+            ("agent_connections", "app_key", "TEXT"),
+            ("tokens", "connection", "TEXT"),
+        ] {
+            add_column(&conn, table, column, decl)?;
+        }
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,

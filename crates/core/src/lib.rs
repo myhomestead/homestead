@@ -13,6 +13,7 @@ pub mod app;
 pub mod auth;
 pub mod backup;
 pub mod blob;
+pub mod connect;
 pub mod error;
 pub mod examples;
 pub mod feed;

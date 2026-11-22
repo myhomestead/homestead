@@ -221,7 +221,7 @@ pub fn validate_owner(owner: &str) -> Result<()> {
     )))
 }
 
-fn is_namespace(s: &str) -> bool {
+pub(crate) fn is_namespace(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')

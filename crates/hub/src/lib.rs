@@ -22,6 +22,7 @@ pub mod cloudflare;
 pub mod digitalocean;
 pub mod frontdoor;
 pub use homestead_core::examples;
+pub mod appclients;
 pub mod frontdoor_api;
 pub mod hosts;
 pub mod mcp;
@@ -153,6 +154,9 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/oauth-requests/{id}",
             get(oauth::get_request).post(oauth::decide),
         )
+        .route("/v1/app-approvals", get(appclients::list))
+        .route("/v1/homestead:connectCode", get(appclients::connect_code))
+        .route("/v1/app-approvals/{key}", post(appclients::decide))
         .route("/v1/agent-connections", get(oauth::list_connections))
         .route(
             "/v1/agent-connections/{id}",

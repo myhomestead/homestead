@@ -830,6 +830,9 @@ impl Store {
             "UPDATE apps SET delete_time = ?2 WHERE id = ?1",
             params![id, now],
         )?;
+        // A connected app's standing goes with it: the next connection asks
+        // an admin again.
+        conn.execute("DELETE FROM app_approvals WHERE app_key = ?1", params![id])?;
         conn.execute(
             "UPDATE tokens SET revoke_time = ?2 WHERE principal = ?1 AND revoke_time IS NULL",
             params![format!("apps/{id}"), now],
@@ -1039,6 +1042,16 @@ impl Store {
         )?;
         conn.execute(
             "UPDATE invites SET revoke_time = ?2 WHERE person = ?1 AND revoke_time IS NULL",
+            params![person, now],
+        )?;
+        // App pages and connected apps acting for them stop too.
+        conn.execute(
+            "UPDATE tokens SET revoke_time = ?2 WHERE principal LIKE 'apps/%@' || ?1 AND revoke_time IS NULL",
+            params![person.trim_start_matches("people/"), now],
+        )?;
+        conn.execute(
+            "UPDATE agent_connections SET revoke_time = ?2, refresh_hash = NULL, previous_hash = NULL
+             WHERE person = ?1 AND revoke_time IS NULL AND kind = 'app'",
             params![person, now],
         )?;
         Ok(())

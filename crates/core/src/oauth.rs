@@ -8,10 +8,12 @@
 //! after 30 days unused. Reusing an old refresh token ends the connection,
 //! since it means a copy leaked.
 //!
-//! Each approval makes one **agent connection**, backed by an app with the
-//! builder scopes (schema, sandboxes, proposals): it works on sample data
-//! and can only suggest installs. A person may also let it read some real
-//! collections for a limited time.
+//! Each approval makes one **connection**. With the `build` scope it's an
+//! agent's, backed by an app with the builder scopes (schema, sandboxes,
+//! proposals): it works on sample data and can only suggest installs, and a
+//! person may also let it read some real collections for a limited time.
+//! With record permissions instead (`tasks:write …`) it's a connected app's,
+//! such as one on a phone; see `connect`.
 
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -108,6 +110,14 @@ pub struct Client {
     pub client_id: String,
     pub client_name: String,
     pub redirect_uris: Vec<String>,
+    /// Identified by a metadata document the hub fetched.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+    /// From the document: the most it may ask for, and its `ext` names.
+    #[serde(skip)]
+    pub permissions: Vec<String>,
+    #[serde(skip)]
+    pub extensions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,12 +141,31 @@ pub struct Request {
     pub loopback: bool,
     pub scope: String,
     pub expire_time: String,
+    /// `agent` (builds) or `app` (uses the family's records).
+    pub kind: &'static str,
+    /// The client proved who it is with a metadata document.
+    pub verified: bool,
+    /// For verified apps, where they're published, like `chorely.app`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    /// For apps: what they ask for, in plain words.
+    pub permissions: Vec<String>,
+    /// For apps: `ready` (already allowed for the household), `new` or
+    /// `more` (an admin needs to allow it), `pending` (already asked), or
+    /// `declined`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub household: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Connection {
     pub path: String,
     pub id: String,
+    /// `agent` or `app`.
+    pub kind: String,
+    /// For apps: `ready`, `waiting` (for an admin) or `declined`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
     pub client_name: String,
     pub app: String,
     pub person: String,
@@ -164,13 +193,20 @@ type RefreshRow = (
     Option<String>,
 );
 
-/// Loopback redirect URIs (RFC 8252) or HTTPS ones, with no fragment.
-fn redirect_ok(uri: &str) -> bool {
+/// Loopback redirect URIs (RFC 8252), HTTPS ones (which phones can hand to
+/// the app that claims them), or an app's own reverse-domain scheme
+/// (`com.example.app:/oauth`), with no fragment.
+pub(crate) fn redirect_ok(uri: &str) -> bool {
     if uri.contains('#') || uri.len() > 500 {
         return false;
     }
     if uri.starts_with("https://") {
         return uri.len() > "https://".len();
+    }
+    if let Some((scheme, rest)) = uri.split_once(':') {
+        if is_app_scheme(scheme) {
+            return rest.starts_with('/') && !rest.starts_with("//");
+        }
     }
     let Some(rest) = uri.strip_prefix("http://") else {
         return false;
@@ -185,6 +221,31 @@ fn redirect_ok(uri: &str) -> bool {
 
 fn is_loopback(uri: &str) -> bool {
     uri.starts_with("http://")
+}
+
+/// A private-use scheme (RFC 8252 §7.1): reverse-domain, with a dot.
+fn is_app_scheme(scheme: &str) -> bool {
+    scheme.contains('.')
+        && scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".+-".contains(c))
+}
+
+/// The scopes of a request: `build` for agents, or app permissions.
+fn parse_scope(scope: &str) -> std::result::Result<Vec<String>, OAuthError> {
+    let parts: Vec<String> = scope.split_whitespace().map(str::to_string).collect();
+    if parts.is_empty() || parts.iter().all(|s| s == SCOPE) {
+        return Ok(vec![SCOPE.to_string()]);
+    }
+    if parts.iter().any(|s| s == SCOPE) {
+        return Err(oauth(
+            "invalid_scope",
+            "ask for \"build\" or for record permissions, not both",
+        ));
+    }
+    crate::connect::check_app_scopes(&parts).map_err(|e| oauth("invalid_scope", e.to_string()))?;
+    Ok(parts)
 }
 
 fn host_of(uri: &str) -> String {
@@ -264,22 +325,33 @@ impl Store {
             client_id: id,
             client_name: name.to_string(),
             redirect_uris: redirect_uris.to_vec(),
+            verified: false,
+            permissions: vec![],
+            extensions: vec![],
         })
     }
 
     pub fn oauth_client(&self, id: &str) -> Result<Option<Client>> {
-        let row: Option<(String, String)> = self
+        type ClientRow = (String, String, i64, Option<String>, Option<String>);
+        let row: Option<ClientRow> = self
             .conn()
             .query_row(
-                "SELECT name, redirect_uris FROM oauth_clients WHERE id = ?1",
+                "SELECT name, redirect_uris, verified, permissions, extensions FROM oauth_clients WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        Ok(row.map(|(name, uris)| Client {
+        let list = |s: Option<String>| -> Vec<String> {
+            s.and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        };
+        Ok(row.map(|(name, uris, verified, perms, ext)| Client {
             client_id: id.to_string(),
             client_name: name,
             redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
+            verified: verified != 0,
+            permissions: list(perms),
+            extensions: list(ext),
         }))
     }
 
@@ -320,15 +392,21 @@ impl Store {
                 "code_challenge is missing or malformed",
             ));
         }
-        let scope = scope.unwrap_or(SCOPE).trim();
-        if !scope.split_whitespace().all(|s| s == SCOPE) {
-            return Err(oauth("invalid_scope", "the only scope is \"build\""));
+        let scopes = parse_scope(scope.unwrap_or(SCOPE))?;
+        if scopes != [SCOPE] && client.verified && !client.permissions.is_empty() {
+            if let Some(s) = scopes.iter().find(|s| !client.permissions.contains(s)) {
+                return Err(oauth(
+                    "invalid_scope",
+                    format!("{s} isn't among the permissions the app publishes"),
+                ));
+            }
         }
+        let scope = scopes.join(" ");
         let id = format!("ar{}", ids::random(20));
         self.conn().execute(
             "INSERT INTO oauth_requests (id, client_id, redirect_uri, code_challenge, state, scope, create_time, expire_time)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, client.client_id, redirect_uri, code_challenge, state, SCOPE, timefmt::now(), timefmt::after(REQUEST_SECONDS)],
+            params![id, client.client_id, redirect_uri, code_challenge, state, scope, timefmt::now(), timefmt::after(REQUEST_SECONDS)],
         )?;
         Ok(id)
     }
@@ -353,12 +431,46 @@ impl Store {
         let client = self
             .oauth_client(&client_id)?
             .ok_or_else(|| Error::NotFound("that agent is gone".into()))?;
+        let scopes: Vec<String> = scope.split_whitespace().map(str::to_string).collect();
+        let is_app = scopes != [SCOPE];
+        let household = if is_app {
+            let key = crate::connect::app_key(&client_id, &client.client_name);
+            Some(match self.app_approval(&key)? {
+                None => "new".to_string(),
+                Some(a) if a.client_id != client_id => "new".to_string(),
+                Some(a)
+                    if crate::connect::covers(&a.approved_scopes, &scopes)
+                        && self.app(&key).is_ok() =>
+                {
+                    "ready".into()
+                }
+                Some(a) if a.state == "pending" && crate::connect::covers(&a.scopes, &scopes) => {
+                    "pending".into()
+                }
+                Some(a) if a.state == "declined" => "declined".into(),
+                Some(a) if a.approved_scopes.is_empty() => "new".into(),
+                Some(_) => "more".into(),
+            })
+        } else {
+            None
+        };
         Ok(Request {
+            kind: if is_app { "app" } else { "agent" },
+            verified: client.verified,
+            publisher: client.verified.then(|| host_of(&client_id)),
+            permissions: if is_app {
+                crate::connect::describe_scopes(&scopes, &client.extensions)
+            } else {
+                vec![]
+            },
+            household,
             id: id.to_string(),
             client_id,
-            client_name: client.client_name,
+            client_name: client.client_name.clone(),
             redirect_host: if is_loopback(&redirect_uri) {
                 "this computer".into()
+            } else if !redirect_uri.starts_with("https://") {
+                format!("the {} app", client.client_name)
             } else {
                 host_of(&redirect_uri)
             },
@@ -386,6 +498,9 @@ impl Store {
             ));
         }
         let req = self.authorization_request(id)?;
+        if req.kind == "app" {
+            return self.approve_app(&req, person, role, issuer);
+        }
         for c in read {
             let coll = schema::collection(c)?;
             if coll.name == "people" && role != Role::Admin {
@@ -436,6 +551,54 @@ impl Store {
         let state: Option<String> = self.conn().query_row(
             "SELECT state FROM oauth_requests WHERE id = ?1",
             params![id],
+            |r| r.get(0),
+        )?;
+        let mut params = vec![("code", code.as_str()), ("iss", issuer)];
+        if let Some(s) = state.as_deref() {
+            params.push(("state", s));
+        }
+        Ok(redirect_with(&req.redirect_uri, &params))
+    }
+
+    /// Connecting an app: the household's app is made or asked for, and
+    /// the connection acts through it for this person.
+    fn approve_app(&self, req: &Request, person: &str, role: Role, issuer: &str) -> Result<String> {
+        let client = self
+            .oauth_client(&req.client_id)?
+            .ok_or_else(|| Error::NotFound("that app is gone".into()))?;
+        let scopes: Vec<String> = req.scope.split_whitespace().map(str::to_string).collect();
+        let key = crate::connect::app_key(&req.client_id, &client.client_name);
+        self.request_app(
+            &key,
+            &req.client_id,
+            &client.client_name,
+            &scopes,
+            &client.extensions,
+            person,
+            role == Role::Admin,
+        )?;
+        let conn_id = ids::generate("ac");
+        let code = secret('c');
+        {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO agent_connections (id, client_id, app_id, person, scope, create_time, kind, app_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'app', ?3)",
+                params![conn_id, req.client_id, key, person, req.scope, timefmt::now()],
+            )?;
+            conn.execute(
+                "UPDATE oauth_requests SET code_hash = ?2, code_expire = ?3, connection_id = ?4 WHERE id = ?1",
+                params![req.id, hash_secret(&code), timefmt::after(CODE_SECONDS), conn_id],
+            )?;
+        }
+        self.log_auth(
+            person,
+            "app.connect",
+            &format!("agent-connections/{conn_id}"),
+        )?;
+        let state: Option<String> = self.conn().query_row(
+            "SELECT state FROM oauth_requests WHERE id = ?1",
+            params![req.id],
             |r| r.get(0),
         )?;
         let mut params = vec![("code", code.as_str()), ("iss", issuer)];
@@ -547,20 +710,32 @@ impl Store {
     }
 
     fn issue_agent_tokens(&self, connection: &str) -> std::result::Result<Tokens, OAuthError> {
-        let (app_id, scope): (String, String) = self
+        let (app_id, scope, kind, person): (String, String, String, String) = self
             .conn()
             .query_row(
-                "SELECT app_id, scope FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                "SELECT app_id, scope, kind, person FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
                 params![connection],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or_else(|| oauth("invalid_grant", "this connection has ended"))?;
-        let access = crate::auth::issue_kind(
-            &self.conn(),
-            "agent",
-            &format!("apps/{app_id}"),
-            Some(ACCESS_SECONDS),
+        // Agents act as their own app; connected apps act for their person.
+        let principal = if kind == "app" {
+            if self.app(&app_id).is_err() {
+                return Err(oauth(
+                    "invalid_grant",
+                    "an admin removed this app from the Homestead",
+                ));
+            }
+            format!("apps/{app_id}@{}", person.trim_start_matches("people/"))
+        } else {
+            format!("apps/{app_id}")
+        };
+        let access =
+            crate::auth::issue_kind(&self.conn(), "agent", &principal, Some(ACCESS_SECONDS))?;
+        self.conn().execute(
+            "UPDATE tokens SET connection = ?2 WHERE hash = ?1",
+            params![hash_secret(&access.token), connection],
         )?;
         let refresh = secret('r');
         self.conn().execute(
@@ -579,22 +754,30 @@ impl Store {
 
     /// Ends a connection: its tokens stop working and its agent app goes.
     pub fn revoke_connection(&self, id: &str) -> Result<()> {
-        let app: Option<String> = self
+        let row: Option<(String, String)> = self
             .conn()
             .query_row(
-                "SELECT app_id FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                "SELECT app_id, kind FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
                 params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(app) = app else {
+        let Some((app, kind)) = row else {
             return Err(Error::NotFound(format!("agent-connections/{id} not found")));
         };
+        let now = timefmt::now();
         self.conn().execute(
             "UPDATE agent_connections SET revoke_time = ?2, refresh_hash = NULL, previous_hash = NULL WHERE id = ?1",
-            params![id, timefmt::now()],
+            params![id, now],
         )?;
-        let _ = self.delete_app(&app);
+        self.conn().execute(
+            "UPDATE tokens SET revoke_time = ?2 WHERE connection = ?1 AND revoke_time IS NULL",
+            params![id, now],
+        )?;
+        // An agent's app is its own; a connected app's is the household's.
+        if kind == "agent" {
+            let _ = self.delete_app(&app);
+        }
         Ok(())
     }
 
@@ -611,6 +794,18 @@ impl Store {
             .optional()?;
         if let Some(id) = by_refresh {
             return self.revoke_connection(&id);
+        }
+        let by_access: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT connection FROM tokens WHERE hash = ?1 AND kind = 'agent'",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(id) = by_access {
+            return self.revoke_connection(&id).or(Ok(()));
         }
         let principal: Option<String> = self
             .conn()
@@ -640,8 +835,10 @@ impl Store {
     pub fn agent_connections(&self, person: Option<&str>) -> Result<Vec<Connection>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT c.id, c.app_id, c.person, c.read_scopes, c.read_until, c.create_time, c.last_used_time, a.display_name
-             FROM agent_connections c JOIN apps a ON a.id = c.app_id
+            "SELECT c.id, c.app_id, c.person, c.read_scopes, c.read_until, c.create_time, c.last_used_time, a.display_name,
+                    c.kind, c.scope, a.scopes, p.state
+             FROM agent_connections c JOIN apps a ON a.id = c.app_id AND a.delete_time IS NULL
+             LEFT JOIN app_approvals p ON p.app_key = c.app_key
              WHERE c.revoke_time IS NULL AND (?1 IS NULL OR c.person = ?1)
                AND c.refresh_expire > ?2
              ORDER BY c.create_time DESC",
@@ -649,9 +846,32 @@ impl Store {
         let rows = stmt.query_map(params![person, timefmt::now()], |r| {
             let id: String = r.get(0)?;
             let scopes: String = r.get(3)?;
+            let kind: String = r.get(8)?;
+            let access = (kind == "app").then(|| {
+                let wanted: Vec<String> = r
+                    .get::<_, String>(9)
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                let has: Vec<String> =
+                    serde_json::from_str(&r.get::<_, String>(10).unwrap_or_default())
+                        .unwrap_or_default();
+                let state: Option<String> = r.get(11).unwrap_or(None);
+                if crate::connect::covers(&has, &wanted) {
+                    "ready"
+                } else if state.as_deref() == Some("declined") {
+                    "declined"
+                } else {
+                    "waiting"
+                }
+                .to_string()
+            });
             Ok(Connection {
                 path: format!("agent-connections/{id}"),
                 id,
+                kind,
+                access,
                 app: format!("apps/{}", r.get::<_, String>(1)?),
                 person: r.get(2)?,
                 read_scopes: serde_json::from_str(&scopes).unwrap_or_default(),
@@ -706,9 +926,9 @@ pub fn server_metadata(issuer: &str) -> Value {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": [SCOPE],
+        "scopes_supported": [SCOPE, "tasks:read", "tasks:write", "events:read", "events:write"],
         "authorization_response_iss_parameter_supported": true,
-        "client_id_metadata_document_supported": false,
+        "client_id_metadata_document_supported": true,
     })
 }
 
