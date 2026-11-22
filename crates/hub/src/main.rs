@@ -43,6 +43,10 @@ async fn main() {
         std::process::exit(1);
     });
     let needs_setup = store.needs_setup().unwrap_or(true);
+    let local_key = homestead_hub::local_key_for(&db).unwrap_or_else(|e| {
+        eprintln!("could not write the local sign-in key: {e}");
+        std::process::exit(1);
+    });
     let setup_code = needs_setup.then(|| ids::random(12));
     let hub = Hub::new(
         store,
@@ -50,6 +54,7 @@ async fn main() {
             origin: origin.clone(),
             setup_code: setup_code.clone(),
             sandbox: None,
+            local_key: Some(local_key),
         },
     )
     .unwrap_or_else(|e| {
@@ -67,7 +72,10 @@ async fn main() {
     if let Some(code) = setup_code {
         println!("Not set up yet. Setup code: {code}");
     }
-    axum::serve(listener, homestead_hub::router(hub))
-        .await
-        .expect("server error");
+    axum::serve(
+        listener,
+        homestead_hub::router(hub).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("server error");
 }

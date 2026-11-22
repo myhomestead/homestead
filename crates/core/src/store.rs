@@ -668,6 +668,28 @@ fn log_change(
     Ok(())
 }
 
+impl Store {
+    /// How many live records a collection holds.
+    pub fn count(&self, collection: &str) -> Result<i64> {
+        schema::collection(collection)?;
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
+            params![collection],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Sets a plain setting, such as the Homestead's name.
+    pub fn put_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,8 +41,8 @@ Unknown fields are rejected, so typos fail loudly.
 ## Rules the hub enforces
 
 - **Core fields are shared.** A record's top level holds only its type's
-  fields (see `crates/core/src/schema.rs`). Anything app-specific goes under
-  `ext.<namespace>`.
+  fields (`GET /v1/types` lists every type and field). Anything app-specific
+  goes under `ext.<namespace>`.
 - **Apps can't touch each other's fields.** An app may only write its own
   `ext` namespaces. Trying to change or remove another's is refused.
 - **Apps see household data only**, in the collections their permissions
@@ -53,8 +53,8 @@ Unknown fields are rejected, so typos fail loudly.
 
 ## The install screen
 
-`Manifest::permission_summary` turns a manifest into the plain-language list
-an admin approves, for example:
+The hub turns a manifest into the plain-language list an admin approves
+(`POST /v1/apps:previewInstall` returns it as `summary`), for example:
 
 - Read photos
 - Add its own fields to records (photo_digest)
@@ -140,6 +140,38 @@ JavaScript well and it needs no build step. A WASM path can use the same
 off after an `await`, so those runs leak their engine (up to 64 MB) instead
 of crashing the hub. Running handlers in a separate process would fix this
 and add a second wall around app code.
+
+## The page SDK
+
+Pages import the SDK from their own origin. Every app origin serves it at
+`/_homestead/sdk.js`, matching the hub's version, with types at
+`/_homestead/sdk.d.ts`:
+
+```js
+import { connect } from "/_homestead/sdk.js";
+
+const homestead = await connect();   // signs the page in, through the hub if needed
+const me = await homestead.me();     // {principal: "apps/chores", acting_for: "people/sam", role}
+const { results } = await homestead.records.list("events", { order_by: "-start_time" });
+await homestead.records.update(results[0].path, { ext: { chores: { done: true } } });
+const blob = await homestead.blobs.upload(file);
+img.src = homestead.blobs.url(blob.path);   // signed, so it works in <img>
+```
+
+| Call | Does |
+| --- | --- |
+| `connect()` | Returns a client. With no token yet, it sends the person through sign-in and back |
+| `me()` | Who the page is acting as |
+| `records.list/get/create/update/delete` | Same as the handler calls below, but they return promises |
+| `records.revisions(path)` | A record's history |
+| `blobs.get(path)`, `blobs.url(path)`, `blobs.upload(file)` | File metadata, a signed URL, and uploads |
+| `share.content()`, `share.respond(value)` | On a shared page (opened with `?share=`); `share` is `null` otherwise |
+| `hub`, `token()` | The hub's address and the current token, for calls the SDK doesn't wrap |
+
+Errors throw `HomesteadError` with the API's `status`, `title` and `detail`.
+A 401 sends the page back through sign-in. The SDK works the same in a
+sandbox preview: it sees the `--<sandbox>` in the page's address and talks
+to that sandbox.
 
 ## Pages
 
@@ -255,7 +287,8 @@ POST /v1/sandboxes {"copy_apps": true, "sample_data": true}
 - `copy_apps` installs the real Homestead's apps (code only, never data), so
   an upgrade can be tried against them.
 - Pages preview on `<app>--<sandbox>.apps.<host>`, a separate origin from
-  both the real apps and the hub.
+  both the real apps and the hub. Their API calls, invite pages and cookies
+  stay inside the sandbox.
 - Admins and apps with the `sandboxes:write` scope can make them. There are
   at most five, and each lasts two hours after its last use.
 
@@ -288,3 +321,47 @@ POST /v1/proposals
 - `:reject` takes an optional `reason`. The proposer can also withdraw.
 - Members can propose app installs only. A proposer can only touch records
   it can read.
+
+## API reference
+
+Every route is under the hub's address, and inside a sandbox under
+`/sandboxes/{id}` too. Lists take `max_page_size`, `page_token`, `filter` (a
+subset of CEL) and `order_by`. Errors are RFC 9457 problem details.
+
+**Records** (the core types, plus `people`):
+
+| Route | Scope | Notes |
+| --- | --- | --- |
+| `GET /v1/{collection}` | `{collection}:read` or `*:read` | `show_deleted=true` includes soft-deleted |
+| `GET /v1/{collection}/{id}` | read | Returns an `ETag` |
+| `GET /v1/{collection}/{id}/revisions` | read | Every revision |
+| `POST /v1/{collection}?id=` | `{collection}:write` | `id` is optional |
+| `PATCH /v1/{collection}/{id}` | write | JSON Merge Patch; `If-Match` to guard |
+| `DELETE /v1/{collection}/{id}` | write | Soft delete |
+| `POST /v1/{collection}/{id}:undelete` | write | |
+| `GET /v1/types` | any | Types and their fields |
+
+**Files:** `POST /v1/blobs` (raw body; `blobs:write`), `GET /v1/blobs`,
+`GET /v1/blobs/{id}`, `GET /v1/blobs/{id}:download` (`blobs:read`),
+`DELETE /v1/blobs/{id}`.
+
+**Sharing and notifications:** see the sections above. Handlers use
+`homestead.surfaces` and `homestead.notify`; pages use `share.*`.
+
+**Services** an app can ask for with a scope:
+
+| Scope | Routes |
+| --- | --- |
+| `proposals:write` / `:read` | `POST /v1/proposals`, `GET /v1/proposals`, `GET /v1/proposals/{id}`, and `:reject` on its own proposals to withdraw |
+| `sandboxes:write` | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `DELETE /v1/sandboxes/{id}`, and everything under `/sandboxes/{id}/` |
+| `schema:read` | The MCP tool that returns the schema and these docs (`GET /v1/types` needs no scope) |
+
+**Admin only:** `GET/PATCH /v1/homestead`, `GET /v1/homestead/stats`,
+`/v1/apps…` (install, preview, versions, runs, rollback, uninstall, export,
+issue tokens), `/v1/invites`, `/v1/people/{p}/devices` and `/passkeys`,
+`GET /v1/auth-events`, `/v1/homestead/email-settings`,
+`POST /v1/proposals/{id}:approve|reject|revert`, and `GET /v1/shares`.
+
+**Agents** connect over MCP at `POST /mcp` with an app token; see
+`docs/agents.md`.
+

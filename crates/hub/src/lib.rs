@@ -49,13 +49,21 @@ const BUNDLE_BODY_LIMIT: usize = homestead_core::app::MAX_BUNDLE_BYTES * 3 / 2;
 /// Builds the API. Inside a Tokio runtime it also starts the app runtime's
 /// run queue and scheduler.
 pub fn router(hub: Hub) -> Router {
-    let hub = Arc::new(hub);
+    router_shared(Arc::new(hub))
+}
+
+/// Like [`router`], for a hub that's already shared.
+pub fn router_shared(hub: Arc<Hub>) -> Router {
     hub.set_shared();
     if tokio::runtime::Handle::try_current().is_ok() {
         runtime::start(hub.clone());
     }
     Router::new()
-        .route("/v1/homestead", get(auth::get_homestead))
+        .route(
+            "/v1/homestead",
+            get(auth::get_homestead).patch(auth::update_homestead),
+        )
+        .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/types", get(list_types))
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(
@@ -150,7 +158,47 @@ pub fn router(hub: Hub) -> Router {
         )
         .route("/v1/{collection}/{id}/revisions", get(list_revisions))
         .fallback(pages::fallback)
+        .layer(axum::middleware::from_fn_with_state(
+            hub.clone(),
+            sandboxes::route_preview_hosts,
+        ))
+        .layer(axum::middleware::from_fn(mark_peer))
         .with_state(hub)
+}
+
+/// Reads or creates the desktop sign-in key beside the database
+/// (`<db>.local-key`, readable only by this user).
+pub fn local_key_for(db: &str) -> std::io::Result<String> {
+    let path = format!("{db}.local-key");
+    if let Ok(k) = std::fs::read_to_string(&path) {
+        if k.trim().len() >= 32 {
+            return Ok(k.trim().to_string());
+        }
+    }
+    let key = homestead_core::ids::random(40);
+    std::fs::write(&path, &key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(key)
+}
+
+/// Replaces any `X-Homestead-Peer` header a client sent with the truth:
+/// `loopback` when the connection comes from this computer. Serving with
+/// connect info (as `main` does) is what makes this known.
+async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    req.headers_mut().remove("x-homestead-peer");
+    let loopback = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .is_some_and(|c| c.0.ip().is_loopback());
+    if loopback {
+        req.headers_mut()
+            .insert("x-homestead-peer", HeaderValue::from_static("loopback"));
+    }
+    next.run(req).await
 }
 
 /// Errors as RFC 9457 problem details.

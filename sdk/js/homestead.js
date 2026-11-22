@@ -24,17 +24,31 @@ export class HomesteadError extends Error {
   }
 }
 
-/** The hub's origin for an app origin like http://chores.apps.localhost:8787. */
-export function hubOrigin(loc = globalThis.location) {
+function parseHost(loc) {
   const host = loc.host;
   const i = host.indexOf(".apps.");
-  if (i < 0) return loc.origin;
-  return `${loc.protocol}//${host.slice(i + ".apps.".length)}`;
+  if (i < 0) return null;
+  const label = host.slice(0, i);
+  const hub = host.slice(i + ".apps.".length);
+  const [app, sandbox] = label.split("--");
+  return { app, sandbox: sandbox || null, hub };
+}
+
+/**
+ * The hub's address for an app origin. `http://chores.apps.localhost:8787`
+ * → `http://localhost:8787`; a sandbox preview,
+ * `http://chores--sb1.apps.localhost:8787` → `http://localhost:8787/sandboxes/sb1`.
+ */
+export function hubOrigin(loc = globalThis.location) {
+  const p = parseHost(loc);
+  if (!p) return loc.origin;
+  const base = `${loc.protocol}//${p.hub}`;
+  return p.sandbox ? `${base}/sandboxes/${p.sandbox}` : base;
 }
 
 function appId(loc) {
-  const i = loc.host.indexOf(".apps.");
-  return i < 0 ? null : loc.host.slice(0, i);
+  const p = parseHost(loc);
+  return p ? p.app : null;
 }
 
 function takeToken(loc, storage, history) {

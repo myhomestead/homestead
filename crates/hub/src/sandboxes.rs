@@ -34,6 +34,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(2 * 3600);
 
 struct Sandbox {
     router: Router,
+    hub: std::sync::Arc<Hub>,
     /// The sandbox admin's token, for tools that act inside it.
     token: String,
     creator: String,
@@ -59,6 +60,21 @@ impl Sandboxes {
             Some(s) if who.is_admin() || s.creator == who.path() => {
                 s.last_used = Instant::now();
                 Ok((s.router.clone(), s.token.clone()))
+            }
+            _ => Err(ApiError(Error::NotFound(format!(
+                "sandboxes/{id} not found"
+            )))),
+        }
+    }
+
+    /// The sandbox's own hub, for tools that mint tokens inside it.
+    pub fn hub_for(&self, id: &str, who: &Principal) -> Result<std::sync::Arc<Hub>, ApiError> {
+        let mut map = self.map.lock().expect("sandboxes lock");
+        Self::prune(&mut map);
+        match map.get_mut(id) {
+            Some(s) if who.is_admin() || s.creator == who.path() => {
+                s.last_used = Instant::now();
+                Ok(s.hub.clone())
             }
             _ => Err(ApiError(Error::NotFound(format!(
                 "sandboxes/{id} not found"
@@ -147,15 +163,18 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
             origin: format!("{}/sandboxes/{id}", hub.origin()),
             setup_code: None,
             sandbox: Some(id.clone()),
+            local_key: None,
         },
     )
     .map_err(|e| ApiError(Error::Internal(e)))?;
-    let router = crate::router(child);
+    let child = std::sync::Arc::new(child);
+    let router = crate::router_shared(child.clone());
     let create_time = homestead_core::timefmt::now();
     hub.sandboxes.map.lock().expect("sandboxes lock").insert(
         id.clone(),
         Sandbox {
             router,
+            hub: child,
             token: session.token.clone(),
             creator: who.path(),
             create_time: create_time.clone(),
@@ -255,4 +274,33 @@ pub async fn preview(hub: &Hub, host: &str, req: Request<Body>) -> Option<Respon
     let router = hub.sandboxes.router(sid)?;
     let path = req.uri().path().to_string();
     Some(forward(router, req, &path, Some(format!("{app}.{rest}"))).await)
+}
+
+/// Sends every request for a preview host (`{app}--{sandbox}.apps.{host}`),
+/// API calls included, to that sandbox. So a page's `/v1/...` calls reach
+/// the sandbox's data, never the real Homestead's.
+pub async fn route_preview_hosts(
+    State(hub): State<AppState>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let is_preview = host
+        .split_once('.')
+        .is_some_and(|(label, rest)| label.contains("--") && rest.starts_with("apps."));
+    if !is_preview {
+        return next.run(req).await;
+    }
+    match preview(&hub, &host, req).await {
+        Some(res) => res,
+        None => ApiError(Error::NotFound(
+            "that sandbox is gone; make a new one".into(),
+        ))
+        .into_response(),
+    }
 }

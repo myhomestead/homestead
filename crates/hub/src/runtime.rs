@@ -526,6 +526,7 @@ mod tests {
                     origin: "http://localhost:8787".into(),
                     setup_code: None,
                     sandbox: None,
+                    local_key: None,
                 },
             )
             .unwrap(),

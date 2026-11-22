@@ -301,20 +301,22 @@ const LANDING: &str = r#"<!doctype html>
 </main>
 <script nonce="__NONCE__">
   const secret = location.hash.slice(1);
+  // Works under a path prefix too, as in a sandbox (/sandboxes/sb…/i/…).
+  const base = location.pathname.replace(/\/i\/[^/]+$/, "");
   history.replaceState(null, "", location.pathname);
   const msg = document.getElementById("msg");
   document.getElementById("open").addEventListener("click", async () => {
     msg.textContent = "Opening…";
     const device = /iPad/.test(navigator.userAgent) ? "iPad" : /iPhone/.test(navigator.userAgent) ? "iPhone"
       : /Android/.test(navigator.userAgent) ? "Android phone" : "Web browser";
-    const res = await fetch("/v1/invites/__INVITE__:claim", {
+    const res = await fetch(base + "/v1/invites/__INVITE__:claim", {
       method: "POST",
       headers: { "content-type": "application/json", "x-homestead-request": "1" },
       body: JSON.stringify({ secret, device_name: device, set_cookie: true }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) { msg.textContent = body.detail || "This link no longer works. Ask your family for a new one."; return; }
-    if (body.share) { location.href = "/v1/" + body.share + ":open"; } else { msg.textContent = "You're all set."; }
+    if (body.share) { location.href = base + "/v1/" + body.share + ":open"; } else { msg.textContent = "You're all set."; }
   });
 </script>
 </body>

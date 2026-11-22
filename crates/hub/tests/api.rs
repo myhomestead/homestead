@@ -28,6 +28,7 @@ impl TestHub {
                 origin: ORIGIN.into(),
                 setup_code: Some(SETUP_CODE.into()),
                 sandbox: None,
+                local_key: None,
             },
         )
         .unwrap();
@@ -1971,7 +1972,7 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("# Building Homestead apps"));
@@ -2009,10 +2010,29 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     )
     .await;
     assert!(!err, "{installed}");
-    assert!(installed["preview_url"]
-        .as_str()
-        .unwrap()
-        .starts_with(&format!("http://spend--{sandbox}.apps.")));
+    let preview = installed["preview_url"].as_str().unwrap();
+    assert!(preview.starts_with(&format!("http://spend--{sandbox}.apps.")));
+    // The link is signed in, and the page's calls go to the sandbox.
+    let page_token = fragment_token(preview);
+    assert!(page_token.starts_with("hsp_"));
+    let r = hub
+        .call(
+            "GET",
+            &format!("/sandboxes/{sandbox}/v1/receipts"),
+            Some(&page_token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&page_token), &[], None)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::UNAUTHORIZED,
+        "not on the real Homestead"
+    );
 
     let (err, run) = tool(
         &hub,
@@ -2032,6 +2052,52 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     let (_, call) = tool(&hub, &agent, "sandbox_call", json!({"sandbox": sandbox, "method": "GET", "path": "receipts?filter=merchant%20%3D%3D%20%22Costco%22"})).await;
     assert_eq!(call["body"]["results"].as_array().unwrap().len(), 2);
 
+    // Members see household receipts plus their own; a guest sees none.
+    let (_, maya) = tool(
+        &hub,
+        &agent,
+        "sandbox_call",
+        json!({"sandbox": sandbox, "method": "GET", "path": "receipts", "as": "people/maya"}),
+    )
+    .await;
+    assert_eq!(maya["status"], 200, "{maya}");
+    assert_eq!(
+        maya["body"]["results"].as_array().unwrap().len(),
+        6,
+        "{maya}"
+    );
+    let (_, sam) = tool(
+        &hub,
+        &agent,
+        "sandbox_call",
+        json!({"sandbox": sandbox, "method": "GET", "path": "receipts", "as": "people/sam"}),
+    )
+    .await;
+    assert_eq!(sam["body"]["results"].as_array().unwrap().len(), 8, "{sam}");
+    let (_, guest) = tool(
+        &hub,
+        &agent,
+        "sandbox_call",
+        json!({"sandbox": sandbox, "method": "GET", "path": "receipts", "as": "people/june"}),
+    )
+    .await;
+    assert_eq!(guest["status"], 403, "{guest}");
+    // Headers pass through, so an agent can test If-Match.
+    let first = call["body"]["results"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, stale) = tool(
+        &hub,
+        &agent,
+        "sandbox_call",
+        json!({
+        "sandbox": sandbox, "method": "PATCH", "path": first,
+        "body": {"notes": "x"}, "headers": {"If-Match": "\"r99\""}}),
+    )
+    .await;
+    assert_eq!(stale["status"], 412, "{stale}");
+
     let (err, page) = tool(
         &hub,
         &agent,
@@ -2041,6 +2107,10 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     .await;
     assert!(!err, "{page}");
     assert_eq!(page["content"], "<h1>Spending</h1>");
+    assert!(page["url"]
+        .as_str()
+        .unwrap()
+        .contains("#homestead_token=hsp_"));
 
     let (err, check) = tool(&hub, &agent, "validate_app", json!({"files": files})).await;
     assert!(!err, "{check}");
@@ -2083,4 +2153,107 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     let reader = hub.app(&admin, "reader", &["receipts:read"]).await;
     let (err, msg) = tool(&hub, &reader, "create_sandbox", json!({})).await;
     assert!(err, "{msg}");
+}
+
+#[tokio::test]
+async fn the_desktop_app_signs_in_locally_and_manages_the_homestead() {
+    let hub = Hub::new(
+        Store::open_in_memory().unwrap(),
+        Config {
+            origin: ORIGIN.into(),
+            setup_code: Some(SETUP_CODE.into()),
+            sandbox: None,
+            local_key: Some("local-key-123".into()),
+        },
+    )
+    .unwrap();
+    let hub = TestHub(homestead_hub::router(hub));
+    hub.call(
+        "POST",
+        "/v1/homestead:setup",
+        None,
+        &[],
+        Some(json!({"setup_code": SETUP_CODE, "homestead_name": "Ellis Homestead", "admin_id": "alex", "display_name": "Alex"})),
+    )
+    .await;
+
+    let sign_in = |peer: &str, key: &str, header: bool| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/sessions:localSignIn")
+            .header("content-type", "application/json");
+        if header {
+            req = req.header("x-homestead-peer", "loopback");
+        }
+        let mut req = req
+            .body(Body::from(
+                json!({"key": key, "person": "people/alex"}).to_string(),
+            ))
+            .unwrap();
+        let addr: std::net::SocketAddr = peer.parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        req
+    };
+    let res = raw(&hub, sign_in("192.168.1.20:5000", "local-key-123", true)).await;
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "a spoofed peer header is stripped"
+    );
+    let res = raw(&hub, sign_in("127.0.0.1:5000", "wrong", false)).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let res = raw(&hub, sign_in("127.0.0.1:5000", "local-key-123", false)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers().get("set-cookie").is_some());
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let admin = body["token"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead",
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "The Ellises", "remote_access": "tailscale"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["display_name"], "The Ellises");
+    assert_eq!(r.body["remote_access"], "tailscale");
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead",
+            Some(&admin),
+            &[],
+            Some(json!({"remote_access": "carrier-pigeon"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(costco()))
+        .await;
+    let r = hub
+        .call("GET", "/v1/homestead/stats", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["collections"]["receipts"], 1);
+    assert_eq!(r.body["collections"]["people"], 1);
+    let member = hub.person(&admin, "maya", "member").await;
+    let r = hub
+        .call("GET", "/v1/homestead/stats", Some(&member), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead",
+            Some(&member),
+            &[],
+            Some(json!({"display_name": "x"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
