@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS apps (
 CREATE TABLE IF NOT EXISTS invites (
     id             TEXT PRIMARY KEY,
     person         TEXT NOT NULL,
+    share          TEXT,
     secret_hash    TEXT NOT NULL,
     max_devices    INTEGER NOT NULL,
     claimed        INTEGER NOT NULL DEFAULT 0,
@@ -128,8 +129,14 @@ pub enum Principal {
         scopes: Vec<String>,
         /// The `ext` namespaces it may write.
         extensions: Vec<String>,
-        /// Set when an app's page acts for a signed-in person.
-        person: Option<String>,
+        /// Set when an app's page acts for a signed-in person: never more
+        /// than that person could do, nor more than the app was granted.
+        person: Option<(String, Role)>,
+    },
+    /// A guest viewing one shared page. Can only use that share.
+    Share {
+        share: String,
+        person: String,
     },
 }
 
@@ -139,6 +146,7 @@ impl Principal {
         match self {
             Principal::Person { id, .. } => format!("people/{id}"),
             Principal::App { id, .. } => format!("apps/{id}"),
+            Principal::Share { person, .. } => format!("people/{person}"),
         }
     }
 
@@ -164,9 +172,15 @@ impl Principal {
             Principal::Person {
                 role: Role::Guest, ..
             } => false,
-            Principal::App { scopes, .. } => {
-                scopes.iter().any(|s| scope_allows(s, access, collection))
+            Principal::App { scopes, person, .. } => {
+                let person_ok = match person {
+                    Some((_, Role::Member)) => collection != "people" || access == Access::Read,
+                    Some((_, Role::Guest)) => false,
+                    _ => true,
+                };
+                person_ok && scopes.iter().any(|s| scope_allows(s, access, collection))
             }
+            Principal::Share { .. } => false,
         }
     }
 
@@ -185,8 +199,10 @@ impl Principal {
             } => Some(Vec::new()),
             Principal::App { person: None, .. } => Some(vec!["household".into()]),
             Principal::App {
-                person: Some(p), ..
+                person: Some((p, _)),
+                ..
             } => Some(vec!["household".into(), format!("people/{p}")]),
+            Principal::Share { .. } => Some(Vec::new()),
         }
     }
 
@@ -390,6 +406,8 @@ fn issue(
         "session" => ("ss", 's'),
         "device" => ("dv", 'd'),
         "app" => ("ak", 'a'),
+        "page" => ("pg", 'p'),
+        "share" => ("sv", 'v'),
         _ => return Err(Error::Internal(format!("unknown token kind {kind}"))),
     };
     let secret = new_secret(letter);
@@ -528,9 +546,13 @@ impl Store {
                 )
                 .optional()?;
             let (scopes, extensions) = row.ok_or_else(unauthenticated)?;
-            if let Some(p) = &person {
-                person_role(&conn, p)?.ok_or_else(unauthenticated)?;
-            }
+            let person = match person {
+                Some(p) => {
+                    let role = person_role(&conn, &p)?.ok_or_else(unauthenticated)?;
+                    Some((p, role))
+                }
+                None => None,
+            };
             Principal::App {
                 id: app.to_string(),
                 scopes: serde_json::from_str(&scopes)
@@ -538,6 +560,13 @@ impl Store {
                 extensions: serde_json::from_str(&extensions)
                     .map_err(|e| Error::Internal(e.to_string()))?,
                 person,
+            }
+        } else if let Some(rest) = principal.strip_prefix("shares/") {
+            let (share, person) = rest.split_once('@').ok_or_else(unauthenticated)?;
+            person_role(&conn, person)?.ok_or_else(unauthenticated)?;
+            Principal::Share {
+                share: share.to_string(),
+                person: person.to_string(),
             }
         } else {
             return Err(unauthenticated());
@@ -560,6 +589,46 @@ impl Store {
             params![id, now, slide.map(timefmt::after)],
         )?;
         Ok(resolved)
+    }
+
+    /// How long an app page's token lasts.
+    pub const PAGE_SECONDS: i64 = 12 * 3600;
+    /// How long a guest's token for one shared page lasts.
+    pub const SHARE_SECONDS: i64 = 2 * 3600;
+
+    /// A token for an app's page, acting for a signed-in household member.
+    pub fn issue_page_token(&self, app_id: &str, person: &str) -> Result<IssuedToken> {
+        let pid = person_id(person)?;
+        let conn = self.conn();
+        match person_role(&conn, pid)? {
+            Some(Role::Admin | Role::Member) => {}
+            _ => {
+                return Err(Error::PermissionDenied(
+                    "only household members use app pages".into(),
+                ))
+            }
+        }
+        issue(
+            &conn,
+            "page",
+            &format!("apps/{app_id}@{pid}"),
+            Some(Self::PAGE_SECONDS),
+            None,
+            None,
+        )
+    }
+
+    /// A token for a guest to view one shared page.
+    pub fn issue_share_token(&self, share_id: &str, person: &str) -> Result<IssuedToken> {
+        let pid = person_id(person)?;
+        issue(
+            &self.conn(),
+            "share",
+            &format!("shares/{share_id}@{pid}"),
+            Some(Self::SHARE_SECONDS),
+            None,
+            None,
+        )
     }
 
     /// Starts a full session for a person, after a passkey sign-in.
@@ -777,6 +846,28 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Makes an invite open a share once its device is claimed.
+    pub fn set_invite_share(&self, id: &str, share: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE invites SET share = ?2 WHERE id = ?1",
+            params![id, share],
+        )?;
+        Ok(())
+    }
+
+    /// The share an invite opens, if any.
+    pub fn invite_share(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT share FROM invites WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn revoke_invite(&self, id: &str) -> Result<()> {

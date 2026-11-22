@@ -1143,3 +1143,332 @@ async fn app_pages_are_served_on_their_own_origin() {
         StatusCode::NOT_FOUND
     );
 }
+
+async fn raw(hub: &TestHub, req: Request<Body>) -> axum::response::Response {
+    hub.0.clone().oneshot(req).await.unwrap()
+}
+
+async fn upload(hub: &TestHub, token: &str, bytes: &'static [u8]) -> String {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "image/png")
+        .body(Body::from(bytes))
+        .unwrap();
+    let res = raw(hub, req).await;
+    let v: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    v["path"].as_str().unwrap().to_string()
+}
+
+fn fragment_token(location: &str) -> String {
+    location
+        .split("#homestead_token=")
+        .nth(1)
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn guests_go_from_invite_link_to_a_shared_page() {
+    let (hub, admin) = TestHub::set_up().await;
+    let publish = r#"
+        function run(event) {
+          return homestead.surfaces.publish("weekly", {
+            people: ["people/june"],
+            data: { title: "This week", photos: event.input.photos },
+            files: event.input.photos,
+          });
+        }
+    "#;
+    let check =
+        r#"function run(event) { return homestead.surfaces.get(event.input.share).responses; }"#;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "digest",
+            "1.0.0",
+            json!({
+                "permissions": ["photos:read", "blobs:read"],
+                "handlers": [{"id": "publish", "file": "publish.js"}, {"id": "check", "file": "check.js"}],
+                "surfaces": [{"id": "weekly", "display_name": "This week's photos", "page": "weekly.html"}]
+            }),
+            &[("publish.js", publish), ("check.js", check), ("weekly.html", "<h1>Weekly</h1>")],
+        ),
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/people?id=june",
+        Some(&admin),
+        &[],
+        Some(json!({"display_name": "June", "role": "guest"})),
+    )
+    .await;
+    let shared = upload(&hub, &admin, b"shared photo").await;
+    let private = upload(&hub, &admin, b"not shared").await;
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/digest:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "publish", "input": {"photos": [shared]}})),
+        )
+        .await;
+    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
+    let share = r.body["result"]["path"].as_str().unwrap().to_string();
+    let share_id = share.strip_prefix("shares/").unwrap().to_string();
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({"person": "people/june", "share": share})),
+        )
+        .await;
+    let invite = r.body["id"].as_str().unwrap().to_string();
+    let secret = r.body["secret"].as_str().unwrap().to_string();
+
+    // The landing page waits for a tap and runs only its own script.
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/i/{invite}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let csp = res.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("script-src 'nonce-"));
+    let html =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(html.contains("Ellis Homestead invited you"));
+
+    // Tapping Open claims the invite with a cookie.
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/invites/{invite}:claim"))
+        .header("content-type", "application/json")
+        .header("x-homestead-request", "1")
+        .body(Body::from(
+            json!({"secret": secret, "set_cookie": true}).to_string(),
+        ))
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let set_cookie = res.headers()["set-cookie"].to_str().unwrap().to_string();
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax"));
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["share"], share);
+
+    // A cookie alone can't make changes.
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/shares/{share_id}:respond"))
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"response": "x"}).to_string()))
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::FORBIDDEN);
+
+    // Opening the share goes to the app's own origin with a share token.
+    let req = Request::builder()
+        .uri(format!("/v1/shares/{share_id}:open"))
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    let location = res.headers()["location"].to_str().unwrap().to_string();
+    assert!(location.starts_with(&format!(
+        "http://digest.apps.localhost:8787/weekly.html?share={share_id}#homestead_token=hsv_"
+    )));
+    let token = fragment_token(&location);
+
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/shares/{share_id}:content"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["data"]["title"], "This week");
+    assert_eq!(r.body["display_name"], "This week's photos");
+
+    let dl = |path: String, t: String| {
+        let router = hub.0.clone();
+        async move {
+            let req = Request::builder()
+                .uri(format!("/v1/{path}:download?access_token={t}"))
+                .body(Body::empty())
+                .unwrap();
+            router.oneshot(req).await.unwrap().status()
+        }
+    };
+    assert_eq!(dl(shared.clone(), token.clone()).await, StatusCode::OK);
+    assert_eq!(
+        dl(private.clone(), token.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&token), &[], None)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "a share token reads only its share"
+    );
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/shares/{share_id}:respond"),
+            Some(&token),
+            &[],
+            Some(json!({"response": {"heart": true}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/digest:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "check", "input": {"share": share}})),
+        )
+        .await;
+    assert_eq!(r.body["result"][0]["person"], "people/june");
+    assert_eq!(r.body["result"][0]["response"]["heart"], true);
+
+    // Revoking ends it.
+    hub.call(
+        "DELETE",
+        &format!("/v1/shares/{share_id}"),
+        Some(&admin),
+        &[],
+        None,
+    )
+    .await;
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/shares/{share_id}:content"),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
+    let (hub, admin) = TestHub::set_up().await;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({"permissions": ["receipts:read"], "pages": {"entry": "index.html"}}),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+    let mut mine = costco();
+    mine["owner"] = "people/alex".into();
+    hub.call(
+        "POST",
+        "/v1/receipts?id=alexs",
+        Some(&admin),
+        &[],
+        Some(mine),
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=shared",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let mut hers = costco();
+    hers["owner"] = "people/maya".into();
+    hub.call(
+        "POST",
+        "/v1/receipts?id=mayas",
+        Some(&maya),
+        &[],
+        Some(hers),
+    )
+    .await;
+
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=/index.html%3Fv%3D1")
+        .header("cookie", format!("hs_session={maya}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    let location = res.headers()["location"].to_str().unwrap().to_string();
+    assert!(
+        location
+            .starts_with("http://chores.apps.localhost:8787/index.html?v=1#homestead_token=hsp_"),
+        "{location}"
+    );
+    let page = fragment_token(&location);
+
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&page), &[], None)
+        .await;
+    assert_eq!(r.body["principal"], "apps/chores");
+    assert_eq!(r.body["acting_for"], "people/maya");
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&page), &[], None)
+        .await;
+    let mut seen: Vec<String> = r.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().into())
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        ["mayas", "shared"],
+        "the app sees household and Maya's records, not Alex's"
+    );
+    let r = hub
+        .call("POST", "/v1/receipts", Some(&page), &[], Some(costco()))
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "and only reads, as the app was granted"
+    );
+
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=//evil.example")
+        .header("cookie", format!("hs_session={maya}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::BAD_REQUEST);
+}

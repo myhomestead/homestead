@@ -83,6 +83,11 @@ pub async fn list(
 }
 
 fn visible(hub: &Hub, who: &Principal, id: &str, access: Access) -> Result<(), ApiError> {
+    if access == Access::Read
+        && crate::surfaces::share_allows_file(hub, who, &format!("blobs/{id}"))
+    {
+        return Ok(());
+    }
     who.check(access, "blobs", None)?;
     let blob = hub.store.blob(id)?;
     if !who.can_see_owner(&blob.owner) {
@@ -91,12 +96,26 @@ fn visible(hub: &Hub, who: &Principal, id: &str, access: Access) -> Result<(), A
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct DownloadQuery {
+    /// For `<img src>` on app pages, which can't send headers. Only share
+    /// and page tokens work here, and only for downloads.
+    access_token: Option<String>,
+}
+
 /// `GET /v1/blobs/{id}` for metadata, `GET /v1/blobs/{id}:download` for bytes.
 pub async fn get(
     State(hub): State<AppState>,
-    Auth(who): Auth,
     Path(id_method): Path<String>,
+    Query(q): Query<DownloadQuery>,
+    headers: HeaderMap,
 ) -> ApiResult {
+    let who = match (&q.access_token, id_method.ends_with(":download")) {
+        (Some(t), true) if t.starts_with("hsv_") || t.starts_with("hsp_") => {
+            hub.store.authenticate(t)?
+        }
+        _ => crate::auth::require_read(&hub, &headers)?,
+    };
     match id_method.split_once(':') {
         None => {
             visible(&hub, &who, &id_method, Access::Read)?;

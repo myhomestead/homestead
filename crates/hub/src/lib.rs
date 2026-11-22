@@ -61,6 +61,14 @@ pub fn router(hub: Hub) -> Router {
                 .layer(DefaultBodyLimit::max(homestead_core::blob::MAX_BLOB_BYTES)),
         )
         .route("/v1/blobs/{id}", get(blobs::get).delete(blobs::delete))
+        .route("/v1/shares", get(surfaces::list))
+        .route(
+            "/v1/shares/{id}",
+            get(surfaces::get)
+                .delete(surfaces::revoke)
+                .post(surfaces::method),
+        )
+        .route("/i/{invite}", get(surfaces::landing))
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
         .route(
