@@ -63,6 +63,9 @@ of tokens are stored.
   covers lists, single records, the change feed, files, app exports and the
   steward, which only looks at household records. An admin can't let an app
   into another adult's records either; only the person or a guardian can.
+- **Personal apps** belong to one person and see only their records; they
+  don't need an admin (`docs/apps.md`). Apps that use household records
+  still do.
 - This is enforced by the hub, not by encryption. Whoever holds the recovery
   key, or the computer the hub runs on, can still read everything.
 - Records owned by someone a caller can't see answer "not found," so their

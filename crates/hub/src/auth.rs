@@ -829,6 +829,20 @@ pub(crate) fn person_method(
 // Apps
 
 pub async fn list_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    // Everyone sees their own personal apps; admins see every app, so they
+    // know what runs in the Homestead, but not personal apps' data.
+    if let Principal::Person { id, role, .. } = &who {
+        if *role != homestead_core::Role::Admin {
+            let mine = format!("people/{id}");
+            let apps: Vec<_> = hub
+                .store
+                .apps()?
+                .into_iter()
+                .filter(|a| a.owner.as_deref() == Some(mine.as_str()))
+                .collect();
+            return ok_json(json!({"results": apps}));
+        }
+    }
     who.require_admin()?;
     ok_json(json!({"results": hub.store.apps()?}))
 }
@@ -870,7 +884,7 @@ pub async fn get_app(
     if let Some((app_id, "authorizePage")) = id.split_once(':') {
         return authorize_page(&hub, &who, app_id, q.return_to.as_deref());
     }
-    who.require_admin()?;
+    manage_app(&hub, &who, id.split(':').next().unwrap_or(&id), false)?;
     match id.split_once(':') {
         None => ok_json(hub.store.app(&id)?),
         Some((id, "exportData")) => ok_json(hub.store.export_app_data(id, who.visible_owners())?),
@@ -885,7 +899,7 @@ pub async fn list_app_versions(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    who.require_admin()?;
+    manage_app(&hub, &who, &id, false)?;
     ok_json(json!({"results": hub.store.app_versions(&id)?}))
 }
 
@@ -895,9 +909,20 @@ pub async fn preview_install(
     Auth(who): Auth,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    who.require_admin()?;
-    let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
-    ok_json(hub.store.preview_install(&files)?)
+    let body = crate::parse_json(&body)?;
+    let owner = install_owner(&who, &body)?;
+    let mut files = homestead_core::app::decode_files(&body)?;
+    if let Some(o) = &owner {
+        files = homestead_core::app::personalize(&files, o)?;
+    }
+    let mut preview = hub.store.preview_install_for(&files, owner.as_deref())?;
+    if owner.is_some() {
+        preview.permissions.insert(
+            0,
+            "Only your own records: it never sees the household's or anyone else's".into(),
+        );
+    }
+    ok_json(preview)
 }
 
 /// `apps:install`: installs or upgrades an app from a bundle. Admins only;
@@ -907,9 +932,15 @@ pub async fn install(
     Auth(who): Auth,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    who.require_admin()?;
-    let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
-    let app = hub.store.install_app(&files, &who.path())?;
+    let body = crate::parse_json(&body)?;
+    let owner = install_owner(&who, &body)?;
+    let mut files = homestead_core::app::decode_files(&body)?;
+    if let Some(o) = &owner {
+        files = homestead_core::app::personalize(&files, o)?;
+    }
+    let app = hub
+        .store
+        .install_app_for(&files, &who.path(), owner.as_deref())?;
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
@@ -924,7 +955,7 @@ pub async fn delete_app(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    who.require_admin()?;
+    manage_app(&hub, &who, &id, true)?;
     hub.store.delete_app(&id)?;
     hub.store
         .log_auth(&who.path(), "app.delete", &format!("apps/{id}"))?;
@@ -948,6 +979,10 @@ pub async fn app_method(
             },
             Some((id, "runHandler")),
         ) if app == id => Some(p.clone()),
+        (_, Some((id, method))) => {
+            manage_app(&hub, &who, id, method == "uninstall")?;
+            None
+        }
         _ => {
             who.require_admin()?;
             None
@@ -985,6 +1020,14 @@ pub async fn app_method(
                     )))
                 }
             };
+            // An admin removing someone's personal app leaves its data: the
+            // data is theirs.
+            let personal = hub.store.app(id)?.owner;
+            if delete_data && personal.is_some_and(|o| o != who.path()) {
+                return Err(ApiError(Error::PermissionDenied(
+                    "only its person can delete a personal app's data; uninstall it with \"data\": \"keep\"".into(),
+                )));
+            }
             let stripped = hub.store.uninstall_app(id, delete_data, &who.path())?;
             hub.front_door.names_changed.notify_one();
             hub.store
@@ -1165,7 +1208,7 @@ pub async fn list_app_runs(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    who.require_admin()?;
+    manage_app(&hub, &who, &id, false)?;
     hub.store.app(&id)?;
     ok_json(json!({"results": hub.store.runs(&id, 100)?}))
 }
@@ -1216,6 +1259,13 @@ fn authorize_page(hub: &Hub, who: &Principal, app_id: &str, return_to: Option<&s
         )));
     };
     let path = safe_return_path(return_to)?;
+    if let Some(owner) = hub.store.app(app_id).ok().and_then(|a| a.owner) {
+        if owner != format!("people/{id}") {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "apps/{app_id} is someone else's own app"
+            ))));
+        }
+    }
     if hub.store.manifest(app_id)?.and_then(|m| m.pages).is_none() {
         return Err(ApiError(Error::NotFound(format!(
             "apps/{app_id} has no pages"
@@ -1231,11 +1281,52 @@ fn authorize_page(hub: &Hub, who: &Principal, app_id: &str, return_to: Option<&s
     ))
 }
 
-/// The app itself (its token, or a page acting for someone) or an admin.
-fn require_app_or_admin(who: &Principal, app_id: &str) -> Result<(), ApiError> {
+/// The app itself (its token, or a page acting for someone), or whoever
+/// manages it.
+fn require_app_or_admin(hub: &Hub, who: &Principal, app_id: &str) -> Result<(), ApiError> {
     match who {
         Principal::App { id, .. } if id == app_id => Ok(()),
-        _ => Ok(who.require_admin()?),
+        _ => manage_app(hub, who, app_id, false),
+    }
+}
+
+/// Admins manage household apps. A personal app is managed by its person;
+/// admins may only remove it (`removing`), which never reads its data.
+fn manage_app(hub: &Hub, who: &Principal, app_id: &str, removing: bool) -> Result<(), ApiError> {
+    let owner = hub.store.app(app_id).ok().and_then(|a| a.owner);
+    match owner {
+        None => Ok(who.require_admin()?),
+        Some(o) => match who {
+            Principal::Person { id, .. } if o == format!("people/{id}") => Ok(()),
+            _ if removing && who.is_admin() => Ok(()),
+            _ => Err(ApiError(Error::PermissionDenied(format!(
+                "apps/{app_id} is {}'s own app; only they can do this",
+                o.trim_start_matches("people/")
+            )))),
+        },
+    }
+}
+
+/// Reads `"owner"` from an install request: who a personal app is for.
+/// People install personal apps only for themselves.
+fn install_owner(who: &Principal, body: &Value) -> Result<Option<String>, ApiError> {
+    let Some(owner) = body.get("owner").and_then(Value::as_str) else {
+        who.require_admin()?;
+        return Ok(None);
+    };
+    if owner == "household" {
+        who.require_admin()?;
+        return Ok(None);
+    }
+    match who {
+        Principal::Person { id, role, .. }
+            if owner == format!("people/{id}") && *role != homestead_core::Role::Guest =>
+        {
+            Ok(Some(owner.to_string()))
+        }
+        _ => Err(ApiError(Error::PermissionDenied(
+            "people add personal apps only for themselves".into(),
+        ))),
     }
 }
 
@@ -1245,7 +1336,7 @@ pub async fn get_app_state(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_app_or_admin(&who, &id)?;
+    require_app_or_admin(&hub, &who, &id)?;
     ok_json(hub.store.app_state(&id)?)
 }
 
@@ -1256,7 +1347,7 @@ pub async fn patch_app_state(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    require_app_or_admin(&who, &id)?;
+    require_app_or_admin(&hub, &who, &id)?;
     let body = crate::parse_json(&body)?;
     let patch = body.get("values").cloned().unwrap_or(Value::Null);
     ok_json(hub.store.patch_app_state(&id, &patch)?)
@@ -1300,6 +1391,11 @@ pub async fn create_app_grant(
                 .map(|a| a.trim_start_matches("apps/").to_string())
         })
         .ok_or_else(|| ApiError(Error::invalid("name the app, with ?id= or \"app\"")))?;
+    if hub.store.app(&app)?.owner.is_some() {
+        return Err(ApiError(Error::invalid(
+            "personal apps only ever see their own person's records",
+        )));
+    }
     let grant = hub.store.grant_app(&person, &app)?;
     hub.store.log_auth(
         &who.path(),

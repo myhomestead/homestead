@@ -3927,3 +3927,241 @@ async fn personal_records_stay_private_except_to_people_who_look_after_them() {
         r.body
     );
 }
+
+#[tokio::test]
+async fn people_add_personal_apps_that_only_touch_their_own_records() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let sam = hub.person(&admin, "sam", "member").await;
+    let june = hub.person(&admin, "june", "guest").await;
+    let handler = r#"
+        function run(event) {
+          const made = homestead.records.create("tasks", { title: "Stretch", ext: { journal: { mood: "good" } } });
+          const { results } = homestead.records.list("tasks", {});
+          return { made_owner: made.owner, seen: results.map((t) => t.title).sort() };
+        }"#;
+    let journal = |owner: &str| {
+        let mut b = bundle(
+            "journal",
+            "1.0.0",
+            json!({"permissions": ["tasks:write", "notifications:write"], "extensions": ["journal"], "pages": {"entry": "index.html"},
+                   "handlers": [{"id": "today", "file": "today.js", "from_pages": true}]}),
+            &[("today.js", handler), ("index.html", "<h1>Journal</h1>")],
+        );
+        b["owner"] = owner.into();
+        b
+    };
+    hub.call(
+        "POST",
+        "/v1/tasks?id=milk",
+        Some(&admin),
+        &[],
+        Some(json!({"title": "Milk"})),
+    )
+    .await;
+
+    // No admin needed for your own; nobody installs one for someone else.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&maya),
+            &[],
+            Some(journal("people/maya")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["app"], "apps/journal-maya");
+    assert!(r.body["permissions"][0]
+        .as_str()
+        .unwrap()
+        .starts_with("Only your own records"));
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&admin),
+            &[],
+            Some(journal("people/maya")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&june),
+            &[],
+            Some(journal("people/june")),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "guests don't");
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&maya),
+            &[],
+            Some(json!({"owner": "people/maya", "files": {}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&maya),
+            &[],
+            Some(journal("household")),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "household apps stay with admins"
+    );
+    for who in [&maya, &sam] {
+        let me = if who == &maya { "maya" } else { "sam" };
+        let r = hub
+            .call(
+                "POST",
+                "/v1/apps:install",
+                Some(who),
+                &[],
+                Some(journal(&format!("people/{me}"))),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.body["owner"], format!("people/{me}"));
+    }
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&maya),
+            &[],
+            Some({
+                let mut b = bundle("peek", "1.0.0", json!({"permissions": ["*:read"]}), &[]);
+                b["owner"] = "people/maya".into();
+                b
+            }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    // Its page runs as Maya, sees only her records, and makes them hers.
+    let page = page_token(&hub, "journal-maya", &maya).await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/journal-maya:runHandler",
+            Some(&page),
+            &[],
+            Some(json!({"handler": "today"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["result"],
+        json!({"made_owner": "people/maya", "seen": ["Stretch"]}),
+        "{}",
+        r.body
+    );
+    let r = hub
+        .call(
+            "GET",
+            "/v1/apps/journal-sam:authorizePage?return_to=/index.html",
+            Some(&maya),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "not someone else's");
+
+    // The admin knows it exists, but can't run it, read it or give it more.
+    let r = hub.call("GET", "/v1/apps", Some(&admin), &[], None).await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
+    let r = hub.call("GET", "/v1/apps", Some(&maya), &[], None).await;
+    assert_eq!(
+        r.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!("journal-maya")]
+    );
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/apps/journal-maya:runHandler",
+            Some(json!({"handler": "today"})),
+        ),
+        ("POST", "/v1/apps/journal-maya:issueToken", None),
+        ("GET", "/v1/apps/journal-maya/state", None),
+        ("GET", "/v1/apps/journal-maya:exportData", None),
+        (
+            "POST",
+            "/v1/apps/journal-maya:uninstall",
+            Some(json!({"data": "delete"})),
+        ),
+    ] {
+        let r = hub.call(method, path, Some(&admin), &[], body).await;
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "{method} {path}: {}",
+            r.body
+        );
+    }
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people/maya/app-grants?id=journal-sam",
+            Some(&maya),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // Maya's export and cleanup touch only her records, not Sam's.
+    let sams = hub.call("POST", "/v1/tasks?id=samday", Some(&sam), &[], Some(json!({"title": "Sam's", "owner": "people/sam", "ext": {"journal": {"mood": "ok"}}}))).await;
+    assert_eq!(sams.status, StatusCode::OK, "{}", sams.body);
+    let r = hub
+        .call(
+            "GET",
+            "/v1/apps/journal-maya:exportData",
+            Some(&maya),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.body["records"].as_array().unwrap().len(), 1, "{}", r.body);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/journal-maya:uninstall",
+            Some(&maya),
+            &[],
+            Some(json!({"data": "delete"})),
+        )
+        .await;
+    assert_eq!(r.body["records_cleaned"], 1, "{}", r.body);
+    let r = hub
+        .call("GET", "/v1/tasks/samday", Some(&sam), &[], None)
+        .await;
+    assert_eq!(r.body["ext"]["journal"]["mood"], "ok");
+
+    // An admin may remove someone's personal app, leaving its data.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/journal-sam:uninstall",
+            Some(&admin),
+            &[],
+            Some(json!({"data": "keep"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}

@@ -59,15 +59,18 @@ pub fn create(
     who: &Principal,
     collection: &str,
     id: Option<&str>,
-    body: Value,
+    mut body: Value,
 ) -> Result<Resource> {
     let owner = body
         .get("owner")
         .and_then(Value::as_str)
-        .unwrap_or("household")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| who.default_owner());
     who.check(Access::Write, collection, Some(&owner))?;
     who.check_ext(&body)?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("owner".into(), Value::String(owner));
+    }
     let res = hub.store.create(collection, id, body, &who.path())?;
     note(hub, who, collection, true);
     hub.runtime.record_changed(hub, "create", &res, who);
