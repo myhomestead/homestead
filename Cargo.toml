@@ -1,12 +1,18 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/hub", "crates/cli"]
+members = ["crates/core", "crates/hub", "crates/cli", "crates/relay"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 
 [workspace.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio", "service"] }
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

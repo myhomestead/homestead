@@ -2239,6 +2239,36 @@ async fn the_desktop_app_signs_in_locally_and_manages_the_homestead() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead",
+            Some(&admin),
+            &[],
+            Some(json!({"remote_access": "relay"})),
+        )
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "the front door needs settings first"
+    );
+    let r = hub
+        .call("PATCH", "/v1/homestead", Some(&admin), &[], Some(json!({"remote_access": "relay", "front_door": {"relay": "front.example:7835", "name": "www"}})))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "reserved name");
+    let r = hub
+        .call("PATCH", "/v1/homestead", Some(&admin), &[], Some(json!({"remote_access": "relay", "front_door": {"relay": "front.example:7835", "name": "ellis"}})))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["front_door"]["origin"],
+        "https://ellis.front.example"
+    );
+    assert_eq!(
+        r.body["front_door"]["status"]["state"], "off",
+        "until the hub restarts"
+    );
 
     hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(costco()))
         .await;

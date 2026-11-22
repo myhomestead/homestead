@@ -1,0 +1,16 @@
+[package]
+name = "homestead-relay"
+description = "Homestead2 front door: routes encrypted traffic to hubs by name without reading it"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "time", "sync"] }
+ed25519-dalek.workspace = true
+base64.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "time", "sync", "macros", "rt-multi-thread"] }
