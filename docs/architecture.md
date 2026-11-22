@@ -35,8 +35,11 @@ API say "hub" and "relay."
 - **Core types** are defined in `crates/core/src/schema.rs`: person, photo,
   event, receipt, transaction, place, document, task. A record's top level holds
   only its type's fields. App-specific fields go under `ext.<app namespace>`.
-- **Owner** on every record: `household` or `people/<id>`. That leaves room
-  for personal apps later without a migration.
+- **One set of data for now.** Every record has an `owner`, and for now it
+  is always `household`: everyone in the family (and every app, within its
+  permissions) works on the same records. Records that belong to one person
+  can come later without a migration; the visibility rules for them are
+  already in place.
 - **`changes`** is an append-only log with a snapshot after every write. It
   provides revisions, history, undo, sync cursors and the audit trail.
 - **`links`** stores typed relationships, such as
@@ -52,7 +55,7 @@ of tokens are stored.
 | Caller | How they get a token | Lifetime | What they can do |
 | --- | --- | --- | --- |
 | First admin | `homestead:setup` with the one-time setup code the hub prints | 1 hour, enough to add a passkey | Everything |
-| Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | Admins: everything. Members: household records and their own; can't change `people` |
+| Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | All records. Admins also run the Homestead; members can't change `people` |
 | Guest | Their device claims an invite link | 90 days past last use | No records yet. Shared pages come later |
 | App | An admin creates the app with scopes and issues a token | Until revoked | Household records in the collections its scopes name, such as `receipts:read` |
 | Agent (or the CLI) | An admin or member approves an OAuth sign-in (`docs/agents.md`) | 1-hour access tokens, renewed with rotating refresh tokens; the connection lapses after 30 days unused | Build in sandboxes and propose; read collections only during a time-limited grant the approver chose |
@@ -81,7 +84,7 @@ Known gaps:
 
 ## Files (built)
 
-- Uploads go to `POST /v1/blobs?owner=` as the raw body. They're stored
+- Uploads go to `POST /v1/blobs` as the raw body. They're stored
   beside the database (`<db>.files/`) under their SHA-256 hash, so the same
   bytes are stored once. Re-uploading the same file for the same owner
   returns the existing blob.

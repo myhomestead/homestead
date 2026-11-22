@@ -521,19 +521,9 @@ async fn guests_claim_invites_on_a_few_devices() {
 }
 
 #[tokio::test]
-async fn members_see_household_and_their_own_records() {
+async fn members_share_one_set_of_records() {
     let (hub, admin) = TestHub::set_up().await;
     let maya = hub.person(&admin, "maya", "member").await;
-    let mut alexs = costco();
-    alexs["owner"] = "people/alex".into();
-    hub.call(
-        "POST",
-        "/v1/receipts?id=alexs",
-        Some(&admin),
-        &[],
-        Some(alexs),
-    )
-    .await;
     hub.call(
         "POST",
         "/v1/receipts?id=shared",
@@ -542,22 +532,18 @@ async fn members_see_household_and_their_own_records() {
         Some(costco()),
     )
     .await;
-
     let r = hub
         .call("GET", "/v1/receipts", Some(&maya), &[], None)
         .await;
     assert_eq!(ids(&r), [json!("shared")]);
-    let r = hub
-        .call("GET", "/v1/receipts/alexs", Some(&maya), &[], None)
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
 
+    // One set of data for now: nothing belongs to just one person.
     let mut hers = costco();
     hers["owner"] = "people/maya".into();
     let r = hub
         .call("POST", "/v1/receipts", Some(&maya), &[], Some(hers))
         .await;
-    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     let r = hub
         .call(
             "PATCH",
@@ -567,7 +553,7 @@ async fn members_see_household_and_their_own_records() {
             Some(json!({"owner": "people/alex"})),
         )
         .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_ne!(r.status, StatusCode::OK);
     let r = hub
         .call(
             "POST",
@@ -720,7 +706,7 @@ async fn access_changes_are_logged_and_attempts_are_limited() {
 }
 
 #[tokio::test]
-async fn files_upload_download_and_respect_owners() {
+async fn files_upload_and_download() {
     let (hub, admin) = TestHub::set_up().await;
     let photos = hub
         .app(&admin, "photos", &["blobs:write", "photos:write"])
@@ -765,7 +751,7 @@ async fn files_upload_download_and_respect_owners() {
     // HTML never renders on the hub's origin.
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/blobs?owner=people/alex")
+        .uri("/v1/blobs")
         .header("authorization", format!("Bearer {admin}"))
         .header("content-type", "text/html")
         .body(Body::from("<script>alert(1)</script>"))
@@ -782,19 +768,18 @@ async fn files_upload_download_and_respect_owners() {
     assert_eq!(res.headers()["content-disposition"], "attachment");
     assert_eq!(res.headers()["content-type"], "application/octet-stream");
 
-    // The app can't see Alex's personal file.
-    let r = hub
-        .call(
-            "GET",
-            &format!("/v1/{}", html["path"].as_str().unwrap()),
-            Some(&photos),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // Files belong to the household too, for now.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs?owner=people/alex")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "image/png")
+        .body(Body::from("x"))
+        .unwrap();
+    let res = hub.0.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let r = hub.call("GET", "/v1/blobs", Some(&photos), &[], None).await;
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1405,16 +1390,6 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
         ),
     )
     .await;
-    let mut mine = costco();
-    mine["owner"] = "people/alex".into();
-    hub.call(
-        "POST",
-        "/v1/receipts?id=alexs",
-        Some(&admin),
-        &[],
-        Some(mine),
-    )
-    .await;
     hub.call(
         "POST",
         "/v1/receipts?id=shared",
@@ -1424,16 +1399,6 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
     )
     .await;
     let maya = hub.person(&admin, "maya", "member").await;
-    let mut hers = costco();
-    hers["owner"] = "people/maya".into();
-    hub.call(
-        "POST",
-        "/v1/receipts?id=mayas",
-        Some(&maya),
-        &[],
-        Some(hers),
-    )
-    .await;
 
     let req = Request::builder()
         .uri("/v1/apps/chores:authorizePage?return_to=/index.html%3Fv%3D1")
@@ -1465,11 +1430,7 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
         .map(|r| r["id"].as_str().unwrap().into())
         .collect();
     seen.sort();
-    assert_eq!(
-        seen,
-        ["mayas", "shared"],
-        "the app sees household and Maya's records, not Alex's"
-    );
+    assert_eq!(seen, ["shared"], "the app sees the household's records");
     let r = hub
         .call("POST", "/v1/receipts", Some(&page), &[], Some(costco()))
         .await;
@@ -2057,14 +2018,14 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     assert_eq!(run["status"], "succeeded", "{run}");
     let total = run["result"].as_f64().unwrap();
     assert!(
-        (total - 861.2).abs() < 0.01,
-        "household receipts only, not Sam's: {run}"
+        (total - 932.7).abs() < 0.01,
+        "all eight sample receipts: {run}"
     );
 
     let (_, call) = tool(&hub, &agent, "sandbox_call", json!({"sandbox": sandbox, "method": "GET", "path": "receipts?filter=merchant%20%3D%3D%20%22Costco%22"})).await;
     assert_eq!(call["body"]["results"].as_array().unwrap().len(), 2);
 
-    // Members see household receipts plus their own; a guest sees none.
+    // Members see every receipt; a guest sees none.
     let (_, maya) = tool(
         &hub,
         &agent,
@@ -2075,7 +2036,7 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     assert_eq!(maya["status"], 200, "{maya}");
     assert_eq!(
         maya["body"]["results"].as_array().unwrap().len(),
-        6,
+        8,
         "{maya}"
     );
     let (_, sam) = tool(
@@ -2314,7 +2275,7 @@ async fn page_token(hub: &TestHub, app: &str, session: &str) -> String {
 }
 
 #[tokio::test]
-async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
+async fn apps_get_tasks_state_and_page_runs() {
     let (hub, admin) = TestHub::set_up().await;
     let handler = r#"
         function run(event) {
@@ -2372,7 +2333,7 @@ async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
     // Tasks are a core type.
     for (id, title, owner) in [
         ("milk", "Milk", "household"),
-        ("call", "Call the bank", "people/maya"),
+        ("call", "Call the bank", "household"),
     ] {
         hub.call(
             "POST",
@@ -2478,28 +2439,7 @@ async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Without a page, the app sees household tasks only, until Maya says yes.
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/chores:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "open"})),
-        )
-        .await;
-    assert_eq!(r.body["result"]["open"], json!(["Milk"]));
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/maya/app-grants?id=chores",
-            Some(&maya),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["path"], "people/maya/app-grants/chores");
+    // Without a page, the app sees the same household tasks.
     let r = hub
         .call(
             "POST",
@@ -2510,33 +2450,6 @@ async fn apps_get_tasks_state_page_runs_and_personal_records_by_consent() {
         )
         .await;
     assert_eq!(r.body["result"]["open"], json!(["Call the bank", "Milk"]));
-    let r = hub
-        .call("GET", "/v1/tasks/call", Some(&app), &[], None)
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
-    let sam = hub.person(&admin, "sam", "member").await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/people/maya/app-grants?id=chores",
-            Some(&sam),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "only Maya or an admin");
-    hub.call(
-        "DELETE",
-        "/v1/people/maya/app-grants/chores",
-        Some(&maya),
-        &[],
-        None,
-    )
-    .await;
-    let r = hub
-        .call("GET", "/v1/tasks/call", Some(&app), &[], None)
-        .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -3007,15 +2920,9 @@ async fn native_apps_sync_from_the_change_feed() {
     assert_eq!(results[0]["path"], "receipts/r1");
     let cursor = r.body["next_cursor"].as_str().unwrap().to_string();
 
-    // Made personal: the app should drop it. Deleted: likewise.
-    hub.call(
-        "PATCH",
-        "/v1/receipts/r1",
-        Some(&admin),
-        &[],
-        Some(json!({"owner": "people/alex"})),
-    )
-    .await;
+    // Deleted: the app should drop it.
+    hub.call("DELETE", "/v1/receipts/r1", Some(&admin), &[], None)
+        .await;
     let r = hub
         .call(
             "GET",

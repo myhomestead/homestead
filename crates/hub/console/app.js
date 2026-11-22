@@ -724,10 +724,9 @@ async function peopleView() {
 
 async function personView(id) {
   const p = await api("GET", `people/${id}`);
-  const [devices, passkeys, grants, shares] = await Promise.all([
+  const [devices, passkeys, shares] = await Promise.all([
     api("GET", `people/${id}/devices`),
     api("GET", `people/${id}/passkeys`),
-    api("GET", `people/${id}/app-grants`).catch(() => ({ results: [] })),
     api("GET", `shares?person=people/${id}`).catch(() => ({ results: [] })),
   ]);
   const inviteOut = h("div");
@@ -757,14 +756,6 @@ async function personView(id) {
   ];
   if (shares.results.length) {
     parts.push(h("h2", {}, "Shared with them"), h("ul", {}, ...shares.results.map((s) => h("li", {}, `${s.display_name || s.surface} from ${s.app.replace("apps/", "")}`))));
-  }
-  if (p.role !== "guest") {
-    parts.push(
-      h("h2", {}, "Apps that can see their own records"),
-      grants.results.length
-        ? h("ul", {}, ...grants.results.map((g) => h("li", {}, g.app.replace("apps/", ""), " ", h("button", { class: "link", onclick: action(async () => { await api("DELETE", g.path); route(); }) }, "Stop"))))
-        : h("p", { class: "muted" }, "None. Apps see household records only."),
-    );
   }
   parts.push(
     h("h2", {}, "Take away access"),
