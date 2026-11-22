@@ -786,7 +786,9 @@ impl Store {
     }
 
     /// Every record holding this app's extension fields, with just those.
-    pub fn export_app_data(&self, app_id: &str) -> Result<Value> {
+    /// Every record where the app keeps fields, among `owners` (`None`:
+    /// all), plus its state.
+    pub fn export_app_data(&self, app_id: &str, owners: Option<Vec<String>>) -> Result<Value> {
         let app = self.app(app_id)?;
         let mut records = Vec::new();
         for coll in crate::schema::collections() {
@@ -797,6 +799,7 @@ impl Store {
                         coll.name,
                         &ListParams {
                             filter: Some(format!("ext.{ns} != null")),
+                            owners: owners.clone(),
                             max_page_size: Some(500),
                             page_token: token.take(),
                             show_deleted: true,
@@ -931,7 +934,7 @@ mod install_tests {
                 "apps/chores",
             )
             .unwrap();
-        let export = store.export_app_data("chores").unwrap();
+        let export = store.export_app_data("chores", None).unwrap();
         assert_eq!(export["records"][0]["ext"]["chores"]["who"], "Sam");
         assert_eq!(
             store.uninstall_app("chores", true, "people/alex").unwrap(),

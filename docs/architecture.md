@@ -52,11 +52,19 @@ of tokens are stored.
 | Caller | How they get a token | Lifetime | What they can do |
 | --- | --- | --- | --- |
 | First admin | `homestead:setup` with the one-time setup code the hub prints | 1 hour, enough to add a passkey | Everything |
-| Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | Admins: everything. Members: household records and their own; can't change `people` |
+| Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | Household records, their own, and those of people they look after. Admins also run the Homestead (people, apps, settings); members can't change `people` |
 | Guest | Their device claims an invite link | 90 days past last use | No records yet. Shared pages come later |
 | App | An admin creates the app with scopes and issues a token | Until revoked | Household records in the collections its scopes name, such as `receipts:read` |
 | Agent (or the CLI) | An admin or member approves an OAuth sign-in (`docs/agents.md`) | 1-hour access tokens, renewed with rotating refresh tokens; the connection lapses after 30 days unused | Build in sandboxes and propose; read collections only during a time-limited grant the approver chose |
 
+- **Personal records are private, even from admins.** A person's records
+  (`owner: people/<id>`) are seen only by them and by the people listed in
+  their `guardians` field, which only admins set (for children). The rule
+  covers lists, single records, the change feed, files, app exports and the
+  steward, which only looks at household records. An admin can't let an app
+  into another adult's records either; only the person or a guardian can.
+- This is enforced by the hub, not by encryption. Whoever holds the recovery
+  key, or the computer the hub runs on, can still read everything.
 - Records owned by someone a caller can't see answer "not found," so their
   existence doesn't leak.
 - Invites work on up to 3 devices (configurable, 1 to 10) for 24 hours after
@@ -75,9 +83,14 @@ of tokens are stored.
 - Every sign-in and access change is logged in `auth_events`
   (`GET /v1/auth-events`, admins only).
 
+- Admins can add a passkey for someone who has none yet, or for people they
+  look after. They can still add one for another adult, to help them back
+  in after losing theirs, but that person gets a message saying who did it.
+
 Known gaps:
-- Admins can add a passkey for any person. That fits "admins hold the
-  keys," but it means an admin can sign in as anyone.
+- An admin could still add a passkey for another adult and sign in as them
+  before that person sees the message. Closing this needs recovery that
+  doesn't go through an admin.
 
 ## Files (built)
 
