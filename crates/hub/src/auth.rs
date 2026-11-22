@@ -429,8 +429,30 @@ fn local_sign_in(hub: &Hub, peer_is_loopback: bool, body: &Value) -> ApiResult {
             "that key isn't right".into(),
         )));
     }
-    let person = field(body, "person")?;
-    let pid = person.strip_prefix("people/").unwrap_or(person);
+    // Without a person, the first admin.
+    let person = match body.get("person").and_then(Value::as_str) {
+        Some(p) => p.to_string(),
+        None => hub
+            .store
+            .list(
+                "people",
+                &homestead_core::ListParams {
+                    filter: Some(r#"role == "admin""#.into()),
+                    order_by: Some("create_time".into()),
+                    max_page_size: Some(1),
+                    ..Default::default()
+                },
+            )?
+            .results
+            .first()
+            .map(|r| r.id.clone())
+            .ok_or_else(|| {
+                ApiError(Error::FailedPrecondition(
+                    "set up your Homestead first".into(),
+                ))
+            })?,
+    };
+    let pid = person.strip_prefix("people/").unwrap_or(&person);
     let record = hub.store.get("people", pid)?;
     if record.data.get("role").and_then(Value::as_str) != Some("admin")
         || record.delete_time.is_some()
@@ -600,6 +622,10 @@ fn setup(hub: &Hub, body: &Value) -> ApiResult {
     *hub.setup_code.lock().expect("setup lock") = None;
     hub.store
         .log_auth("setup", "homestead.setup", &token.principal)?;
+    if wants_cookie(body) {
+        let t = token.token.clone();
+        return with_cookie(hub, &token, Some(&t), homestead_core::auth::SESSION_SECONDS);
+    }
     ok_json(token)
 }
 

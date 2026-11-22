@@ -2542,3 +2542,50 @@ async fn failing_triggers_retry_once_then_tell_admins() {
         .await;
     assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn the_console_is_served_at_the_root_but_not_on_app_origins() {
+    let (hub, admin) = TestHub::set_up().await;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({"permissions": ["tasks:read"], "pages": {"entry": "index.html"}}),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+    for (host, path, want) in [
+        ("localhost:8787", "/", "<title>Your Homestead</title>"),
+        ("localhost:8787", "/console/app.js", "function boot()"),
+        ("chores.apps.localhost:8787", "/", "<h1>Chores</h1>"),
+    ] {
+        let req = Request::builder()
+            .uri(path)
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap();
+        let res = raw(&hub, req).await;
+        assert_eq!(res.status(), StatusCode::OK, "{host}{path}");
+        if host == "localhost:8787" {
+            let csp = res.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(csp.contains("script-src 'self'"), "{csp}");
+        }
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains(want),
+            "{host}{path}"
+        );
+    }
+    let req = Request::builder()
+        .uri("/console/nope.js")
+        .header("host", "localhost:8787")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::NOT_FOUND);
+}
