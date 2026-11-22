@@ -90,7 +90,13 @@ pub fn collections() -> Vec<Collection> {
             type_name: "photo",
             id_prefix: "ph",
             fields: vec![
-                f("blob", String, true),
+                f(
+                    "blob",
+                    Reference {
+                        collection: "blobs",
+                    },
+                    true,
+                ),
                 f("capture_time", Timestamp, false),
                 f("caption", String, false),
                 f("people", reference_array("people"), false),
@@ -131,7 +137,13 @@ pub fn collections() -> Vec<Collection> {
                 f("total", Money, true),
                 f("tax", Money, false),
                 f("line_item_count", Number, false),
-                f("attachment", String, false),
+                f(
+                    "attachment",
+                    Reference {
+                        collection: "blobs",
+                    },
+                    false,
+                ),
             ],
         },
         Collection {
@@ -162,7 +174,13 @@ pub fn collections() -> Vec<Collection> {
             id_prefix: "dc",
             fields: vec![
                 f("title", String, true),
-                f("blob", String, false),
+                f(
+                    "blob",
+                    Reference {
+                        collection: "blobs",
+                    },
+                    false,
+                ),
                 f("kind", String, false),
             ],
         },
@@ -344,7 +362,7 @@ mod tests {
             "total": {"amount": "412.88", "currency_code": "USD"}
         }))
         .is_err());
-        let mut photo = json!({"blob": "b1", "people": ["people/june", "receipts/x"]})
+        let mut photo = json!({"blob": "blobs/b1", "people": ["people/june", "receipts/x"]})
             .as_object()
             .unwrap()
             .clone();

@@ -10,6 +10,7 @@
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
 pub mod auth;
+pub mod blob;
 pub mod error;
 pub mod filter;
 pub mod ids;
@@ -19,6 +20,7 @@ pub mod store;
 pub mod timefmt;
 
 pub use auth::{Access, App, AuthEvent, Device, Invite, Passkey, Principal, Role};
+pub use blob::Blob;
 pub use error::{Error, Result};
 pub use schema::{collection, collections, Collection};
 pub use store::{ListParams, ListResult, Resource, Revision, Store};

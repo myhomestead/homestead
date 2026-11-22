@@ -135,6 +135,8 @@ pub struct ListResult {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Folder holding uploaded files, by content hash.
+    pub(crate) blob_dir: std::path::PathBuf,
 }
 
 struct Columns;
@@ -150,20 +152,31 @@ impl FieldMap for Columns {
 }
 
 impl Store {
+    /// Opens the database at `path`. Uploaded files go in a `<path>.files`
+    /// folder beside it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let path = path.as_ref();
+        let mut dir = path.as_os_str().to_owned();
+        dir.push(".files");
+        Self::init(Connection::open(path)?, dir.into())
     }
 
+    /// An in-memory database, with files in a fresh temporary folder.
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        let dir = std::env::temp_dir().join(format!("homestead-{}", ids::random(12)));
+        Self::init(Connection::open_in_memory()?, dir)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection, blob_dir: std::path::PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&blob_dir)
+            .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::auth::SCHEMA)?;
+        conn.execute_batch(crate::blob::SCHEMA)?;
         Ok(Store {
             conn: Mutex::new(conn),
+            blob_dir,
         })
     }
 
