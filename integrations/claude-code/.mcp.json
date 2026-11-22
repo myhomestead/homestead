@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "homestead": {
+      "type": "http",
+      "url": "${user_config.homestead_url}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${user_config.homestead_token}"
+      }
+    }
+  }
+}

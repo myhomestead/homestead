@@ -1,0 +1,11 @@
+{
+  "name": "homestead",
+  "owner": {"name": "Homestead"},
+  "plugins": [
+    {
+      "name": "homestead",
+      "source": "./integrations/claude-code",
+      "description": "Build and change apps for your family's Homestead"
+    }
+  ]
+}

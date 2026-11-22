@@ -24,12 +24,16 @@ use crate::{ops, sandboxes, AppState, Hub};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DOCS: &str = include_str!("../../../docs/apps.md");
+const GUIDE: &str = include_str!("../../../docs/building.md");
 
-const INSTRUCTIONS: &str = "This is a Homestead: a family's data and apps, kept at home. \
-Build apps by reading `read_docs` and `describe_homestead`, then work in a sandbox: \
-`create_sandbox`, `sandbox_install`, `sandbox_run_handler`, `sandbox_call`, `sandbox_preview`. \
-Iterate until it works on the sample data. Then `propose_app` so an admin can review its \
-permissions and approve it. Never ask for more permissions than the app needs.";
+const INSTRUCTIONS: &str = "This is a Homestead: a family's data and small apps, kept at home. \
+You build apps for them in a sandbox with sample data and propose installs; an admin approves. \
+Before building, call `read_docs` (the building guide: how to work, rules, patterns and a checklist) \
+and `describe_homestead`, and start from the closest `get_example`. The loop: `create_sandbox`, \
+`sandbox_install`, then prove it works with `sandbox_run_handler`, `sandbox_call` (also `as` a member \
+and a guest), `sandbox_preview` and `sandbox_open_share`; `validate_app` until the steward has no \
+warnings; show the person the preview link and what the app may do; then `propose_app` and \
+`get_proposal`. Ask for the fewest permissions that work, and never install for real yourself.";
 
 fn tools() -> Value {
     let files = json!({
@@ -44,8 +48,13 @@ fn tools() -> Value {
     });
     json!([
         {"name": "read_docs",
-         "description": "The guide to building Homestead apps: manifest, handlers, the homestead API, pages, sharing, notifications, sandboxes and proposals. Read this first.",
-         "inputSchema": {"type": "object", "properties": {}}},
+         "description": "Read this first. topic \"guide\" (default): how to build a Homestead app, the rules that get proposals approved, common patterns and a checklist. topic \"reference\": the full manifest, handler, page SDK, sharing and API reference.",
+         "inputSchema": {"type": "object", "properties": {
+            "topic": {"type": "string", "enum": ["guide", "reference"]}}}},
+        {"name": "get_example",
+         "description": "A complete, working example app to start from: grocery-list (a shared list page on tasks), weekly-digest (a scheduled handler that shares a page with guests and messages them), receipt-tagger (a trigger that adds the app's own fields, and a page that runs a handler). Without a name, lists them.",
+         "inputSchema": {"type": "object", "properties": {
+            "name": {"type": "string", "enum": ["grocery-list", "weekly-digest", "receipt-tagger"]}}}},
         {"name": "describe_homestead",
          "description": "This Homestead's core types and their fields, and the installed apps with their permissions, extension namespaces, handlers and surfaces.",
          "inputSchema": {"type": "object", "properties": {}}},
@@ -147,7 +156,11 @@ pub async fn handle(
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
+                    "capabilities": {
+                        "tools": {"listChanged": false},
+                        "resources": {"listChanged": false},
+                        "prompts": {"listChanged": false},
+                    },
                     "serverInfo": {"name": "homestead", "title": "Homestead", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": INSTRUCTIONS,
                 }),
@@ -155,6 +168,26 @@ pub async fn handle(
         }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => rpc_ok(id, json!({"tools": tools()})),
+        "resources/list" => rpc_ok(id, json!({"resources": resources()})),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match read_resource(uri) {
+                Some((mime, text)) => rpc_ok(
+                    id,
+                    json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}),
+                ),
+                None => rpc_err(id, -32002, &format!("no resource {uri}")),
+            }
+        }
+        "prompts/list" => rpc_ok(id, json!({"prompts": prompts()})),
+        "prompts/get" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match prompt(name, &args) {
+                Some(p) => rpc_ok(id, p),
+                None => rpc_err(id, -32602, &format!("no prompt {name}")),
+            }
+        }
         "tools/call" => {
             let name = params
                 .get("name")
@@ -296,7 +329,28 @@ async fn sandbox_request_as(
 
 async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
     match name {
-        "read_docs" => Ok(Value::String(DOCS.to_string())),
+        "read_docs" => Ok(Value::String(
+            match args.get("topic").and_then(Value::as_str) {
+                Some("reference") => DOCS,
+                _ => GUIDE,
+            }
+            .to_string(),
+        )),
+        "get_example" => match args.get("name").and_then(Value::as_str) {
+            None => Ok(json!({"examples": example_names()})),
+            Some(name) => {
+                let files: serde_json::Map<String, Value> = crate::examples::EXAMPLES
+                    .iter()
+                    .filter(|(app, _, _)| *app == name)
+                    .map(|(_, path, text)| (path.to_string(), Value::String(text.to_string())))
+                    .collect();
+                if files.is_empty() {
+                    return Err(Error::NotFound(format!("no example called {name}")));
+                }
+                Ok(json!({"name": name, "files": files,
+                    "note": "Change the id, display_name and description before installing your own version."}))
+            }
+        },
         "describe_homestead" => {
             require_scope(who, "schema:read")?;
             let apps: Vec<Value> = hub
@@ -540,4 +594,95 @@ fn signed_preview(
         child.app_origin(app),
         token.token
     ))
+}
+
+fn example_names() -> Vec<&'static str> {
+    let mut names: Vec<&str> = crate::examples::EXAMPLES
+        .iter()
+        .map(|(app, _, _)| *app)
+        .collect();
+    names.dedup();
+    names
+}
+
+/// The guide, the reference and every example file, for clients that read
+/// MCP resources (Claude Code lets people @-mention them).
+fn resources() -> Vec<Value> {
+    let mut out = vec![
+        json!({"uri": "homestead://docs/guide", "name": "Building guide", "mimeType": "text/markdown",
+               "description": "How to build a Homestead app: the loop, rules, patterns and a checklist"}),
+        json!({"uri": "homestead://docs/reference", "name": "App reference", "mimeType": "text/markdown",
+               "description": "Manifest, handlers, page SDK, sharing and the API"}),
+    ];
+    for (app, path, _) in crate::examples::EXAMPLES {
+        out.push(json!({"uri": format!("homestead://examples/{app}/{path}"), "name": format!("{app}/{path}"),
+                        "mimeType": mime_for(path)}));
+    }
+    out
+}
+
+fn mime_for(path: &str) -> &'static str {
+    match path.rsplit('.').next() {
+        Some("json") => "application/json",
+        Some("js") => "text/javascript",
+        Some("html") => "text/html",
+        Some("css") => "text/css",
+        _ => "text/plain",
+    }
+}
+
+fn read_resource(uri: &str) -> Option<(&'static str, &'static str)> {
+    match uri {
+        "homestead://docs/guide" => Some(("text/markdown", GUIDE)),
+        "homestead://docs/reference" => Some(("text/markdown", DOCS)),
+        _ => {
+            let rest = uri.strip_prefix("homestead://examples/")?;
+            let (app, path) = rest.split_once('/')?;
+            crate::examples::EXAMPLES
+                .iter()
+                .find(|(a, p, _)| *a == app && *p == path)
+                .map(|(_, p, text)| (mime_for(p), *text))
+        }
+    }
+}
+
+/// Prompts clients can offer as commands (in Claude Code,
+/// `/mcp__homestead__build_app`).
+fn prompts() -> Value {
+    json!([
+        {"name": "build_app", "title": "Build a Homestead app",
+         "description": "Build a new app for this Homestead, in a sandbox, and propose it",
+         "arguments": [{"name": "idea", "description": "What the family wants, in their words", "required": true}]},
+        {"name": "change_app", "title": "Change a Homestead app",
+         "description": "Change an installed app and propose the new version",
+         "arguments": [
+            {"name": "app", "description": "The app's id", "required": true},
+            {"name": "change", "description": "What should be different", "required": true}]},
+    ])
+}
+
+fn prompt(name: &str, args: &Value) -> Option<Value> {
+    let arg = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let text = match name {
+        "build_app" => format!(
+            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: look at describe_homestead, start from the closest example, build and test in a sandbox (as a member and a guest too), fix every steward warning, show me the preview link and the permission list in plain words, then propose it.",
+            arg("idea")
+        ),
+        "change_app" => format!(
+            "Change the installed app \"{}\": {}\n\nFollow the building guide (read_docs): start from its current version in describe_homestead, raise the version, test the change in a sandbox, show me the preview and anything new it would be allowed to do, then propose the upgrade.",
+            arg("app"),
+            arg("change")
+        ),
+        _ => return None,
+    };
+    Some(json!({
+        "description": prompts().as_array()?.iter().find(|p| p["name"] == name)?["description"],
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+    }))
 }

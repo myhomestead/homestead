@@ -1064,6 +1064,8 @@ async function settingsView() {
       ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", {}, "What"), h("th", {}, "Read"), h("th", {}, "Changed"))),
           h("tbody", {}, ...access.results.slice(0, 50).map((a) => h("tr", {}, h("td", {}, a.day), h("td", {}, a.principal), h("td", {}, title(a.collection)), h("td", {}, a.reads), h("td", {}, a.writes))))))
       : h("p", { class: "muted" }, "Nothing yet."),
+    h("h2", { id: "agents" }, "Connect an agent"),
+    agentCard(),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },
       h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
@@ -1217,4 +1219,40 @@ async function frontDoorView() {
     h("div", { class: "row" }, h("button", { class: "primary", type: "submit" }, "Set it up"), h("button", { type: "button", onclick: () => pick(null) }, "Back")),
     out));
   show(...parts);
+}
+
+// ---------- agents ----------
+
+/// Gives an agent such as Claude Code a token that can build in practice
+/// copies and suggest installs, never install or read real data.
+function agentCard() {
+  const name = h("input", { value: "Claude Code", required: true });
+  const out = h("div");
+  return h("div", { class: "card" },
+    h("p", { class: "muted" }, "Let Claude Code or another AI agent build apps for you. It works in a practice copy with made-up data and can only suggest installs; you approve them under Proposals."),
+    label("Agent name", name),
+    h("div", { class: "row" }, h("button", {
+      class: "primary",
+      onclick: action(async () => {
+        const id = idFromName(name.value).slice(0, 30) || "agent";
+        await api("POST", `apps?id=${encodeURIComponent(id)}`, {
+          display_name: name.value.trim() || "Agent",
+          scopes: ["schema:read", "sandboxes:write", "proposals:write"],
+        });
+        const t = await api("POST", `apps/${id}:issueToken`, {});
+        const url = location.origin;
+        const cmd = `claude mcp add --transport http homestead ${url}/mcp --header "Authorization: Bearer ${t.token}"`;
+        out.replaceChildren(h("div", { class: "card" },
+          h("p", {}, h("strong", {}, "Shown only now. "), "With the Homestead plugin for Claude Code, run this and paste the address and token when it asks:"),
+          h("pre", {}, "/plugin install homestead --marketplace rambleraptor/homestead2"),
+          h("p", {}, "Address: ", h("code", {}, url)),
+          h("pre", {}, t.token),
+          h("button", { onclick: (e) => copy(t.token, e.currentTarget) }, "Copy token"),
+          h("p", {}, "Or add it to any MCP client. For Claude Code without the plugin:"),
+          h("pre", {}, cmd),
+          h("button", { onclick: (e) => copy(cmd, e.currentTarget) }, "Copy command"),
+          h("p", { class: "muted" }, `To disconnect it, uninstall "${name.value.trim()}" under Apps.`)));
+      }),
+    }, "Connect")),
+    out);
 }

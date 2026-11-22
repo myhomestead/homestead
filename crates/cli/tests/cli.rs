@@ -44,8 +44,23 @@ async fn new_dev_run_and_deploy() {
         assert!(new_app(&dir, "family-chores").is_err(), "won't overwrite");
         assert!(new_app(&dir, "Bad_Id").is_err());
 
+        let agents = std::fs::read_to_string(app.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("homestead dev") && agents.contains("## Rules that save you a rejected proposal"));
+        assert!(agents.contains("## Patterns") && !agents.contains("## Before you propose"));
+        assert_eq!(std::fs::read_to_string(app.join("CLAUDE.md")).unwrap(), "@AGENTS.md\n");
+
         let files = read_bundle(&app).unwrap();
         assert!(files.contains_key("handlers/hello.js"));
+        assert!(!files.contains_key("AGENTS.md") && !files.contains_key("CLAUDE.md"), "agent notes stay out of the bundle");
+
+        // Starting from an example renames it, fields and all.
+        let tags = new_from_example(&dir, "spend-sorter", "receipt-tagger").unwrap();
+        let bundle = read_bundle(&tags).unwrap();
+        let manifest = String::from_utf8(bundle["manifest.json"].clone()).unwrap();
+        assert!(manifest.contains("\"spend-sorter\""));
+        assert!(String::from_utf8(bundle["handlers/tag.js"].clone()).unwrap().contains("ext: { spend_sorter:"));
+        assert!(validate(&bundle).is_ok());
+        assert!(new_from_example(&dir, "x-app", "nope").is_err());
         let summary = validate(&files).unwrap();
         assert_eq!(summary[0], "Read events");
 

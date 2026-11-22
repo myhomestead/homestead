@@ -1,0 +1,10 @@
+{
+  "manifest_version": 1,
+  "id": "grocery-list",
+  "display_name": "Grocery List",
+  "version": "1.0.0",
+  "description": "The family's shared grocery list. Add things, check them off at the store.",
+  "permissions": ["tasks:write"],
+  "extensions": [],
+  "pages": {"entry": "index.html"}
+}

@@ -116,7 +116,18 @@ impl Client {
     }
 }
 
-const SKIP: &[&str] = &[".git", "node_modules", ".homestead-dev.json", ".DS_Store"];
+/// Never part of a bundle: tooling, and notes for agents, which stay on the
+/// builder's computer.
+const SKIP: &[&str] = &[
+    ".git",
+    "node_modules",
+    ".homestead-dev.json",
+    ".DS_Store",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".claude",
+    ".mcp.json",
+];
 
 /// Reads an app folder into bundle files.
 pub fn read_bundle(dir: &Path) -> Result<Files> {
@@ -186,6 +197,97 @@ pub fn with_version(files: &Files, version: &str) -> Result<Files> {
 }
 
 /// Writes a starter app into `dir/<id>`.
+const GUIDE: &str = include_str!("../../../docs/building.md");
+
+/// A section of the building guide, from its heading to the next one.
+fn guide_section(heading: &str) -> &'static str {
+    let Some(start) = GUIDE.find(heading) else {
+        return "";
+    };
+    let rest = &GUIDE[start..];
+    let end = rest[heading.len()..]
+        .find("\n## ")
+        .map_or(rest.len(), |i| i + heading.len() + 1);
+    rest[..end].trim_end()
+}
+
+/// `AGENTS.md` for an app folder: how to build and ship this app with the
+/// `homestead` CLI, for Claude Code, Codex, Cursor and other agents that
+/// read it. `CLAUDE.md` points at it.
+pub fn agents_md(id: &str, name: &str) -> String {
+    format!(
+        r#"# {name}: a Homestead app
+
+This folder is a Homestead app (`{id}`): a small app for one family, running
+on their Homestead at home. `manifest.json` says what it is and what it may
+do; the other files are its pages and handlers.
+
+## How to work on it
+
+1. `homestead dev` installs this folder into a sandbox (a practice copy with
+   sample data) and reinstalls on every save. It prints a preview link.
+2. `homestead run <handler>` runs a handler there and prints its logs and
+   result. Run every handler after a change.
+3. `homestead validate` prints the permission list an admin will read and
+   the steward's notes. Fix every warning.
+4. Show the person the preview and the permission list in plain words.
+5. `homestead deploy` proposes the install; an admin approves it in their
+   console. Raise `version` in `manifest.json` for each new version.
+
+If the Homestead's MCP server is connected (`homestead`), its `read_docs`
+tool has the full guide and reference, and `get_example` has working
+example apps.
+
+{rules}
+
+{patterns}
+"#,
+        rules = guide_section("## Rules that save you a rejected proposal"),
+        patterns = guide_section("## Patterns"),
+    )
+}
+
+/// Makes a new app folder from one of the built-in examples, renamed to `id`.
+pub fn new_from_example(dir: &Path, id: &str, example: &str) -> Result<PathBuf> {
+    homestead_core::ids::validate(id).map_err(|e| e.to_string())?;
+    let files: Vec<_> = homestead_core::examples::EXAMPLES
+        .iter()
+        .filter(|(app, _, _)| *app == example)
+        .collect();
+    if files.is_empty() {
+        let mut names: Vec<&str> = homestead_core::examples::EXAMPLES
+            .iter()
+            .map(|(a, _, _)| *a)
+            .collect();
+        names.dedup();
+        return Err(format!(
+            "no example called {example}; try {}",
+            names.join(", ")
+        ));
+    }
+    let root = dir.join(id);
+    if root.exists() {
+        return Err(format!("{} already exists", root.display()));
+    }
+    let (old_ns, new_ns) = (example.replace('-', "_"), id.replace('-', "_"));
+    for (_, path, text) in files {
+        let text = text.replace(example, id).replace(&old_ns, &new_ns);
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().expect("parent")).map_err(|e| e.to_string())?;
+        std::fs::write(&p, text).map_err(|e| e.to_string())?;
+    }
+    let manifest =
+        Manifest::parse(&std::fs::read(root.join("manifest.json")).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    write_agent_files(&root, id, &manifest.display_name)?;
+    Ok(root)
+}
+
+fn write_agent_files(root: &Path, id: &str, name: &str) -> Result<()> {
+    std::fs::write(root.join("AGENTS.md"), agents_md(id, name)).map_err(|e| e.to_string())?;
+    std::fs::write(root.join("CLAUDE.md"), "@AGENTS.md\n").map_err(|e| e.to_string())
+}
+
 pub fn new_app(dir: &Path, id: &str) -> Result<PathBuf> {
     homestead_core::ids::validate(id).map_err(|e| e.to_string())?;
     let root = dir.join(id);
@@ -272,6 +374,7 @@ function run(event) {
         std::fs::create_dir_all(p.parent().expect("parent")).map_err(|e| e.to_string())?;
         std::fs::write(&p, content).map_err(|e| e.to_string())?;
     }
+    write_agent_files(&root, id, &name)?;
     Ok(root)
 }
 

@@ -1,0 +1,97 @@
+# Building a Homestead app: the agent's guide
+
+You're building an app for a family's Homestead: their data, kept at home,
+with small apps they asked for. Work in a sandbox with sample data, show the
+person a preview, and propose the install. An admin approves it. You never
+install anything for real yourself.
+
+The full reference is `docs/apps.md` (MCP: `read_docs` with
+`topic: "reference"`). This guide is the short version: how to work, the
+patterns that fit most requests, and the mistakes agents make most.
+
+## How to work
+
+1. **Understand the request in the family's terms.** Who uses it (parents,
+   kids, grandparents far away)? On what (phones, mostly)? What should
+   happen without anyone opening it? Ask one question if the answer changes
+   the design; otherwise pick the simplest reading and say so.
+2. **Look before you build.** `describe_homestead` lists the record types,
+   their fields, and the apps already installed. Use core types (`tasks`,
+   `events`, `receipts`, …) wherever they fit, so other apps and the family
+   see the same data. Put only app-specific fields under `ext.<your app>`.
+3. **Start from the closest example** (`get_example`): `grocery-list` (a
+   shared list page), `weekly-digest` (a scheduled handler that shares a
+   page with guests and messages them) or `receipt-tagger` (a trigger that
+   adds the app's own fields, and a page that runs a handler).
+4. **Build in a sandbox.** `create_sandbox`, then `sandbox_install`. Each
+   reinstall needs a higher `version`.
+5. **Prove it works on the sample data:**
+   - `sandbox_run_handler` for every handler. Read the logs, not just the
+     status.
+   - `sandbox_call` the API as the people it's for: `"as": "people/maya"`
+     (a member) and `"as": "people/june"` (a guest), not just the admin.
+   - `sandbox_preview` every page and open the link it returns. That page is
+     signed in and talks to the sandbox.
+   - For shared pages, `sandbox_open_share` as the guest.
+6. **Check what it asks for.** `validate_app` returns the permission list the
+   admin will read and the steward's notes. Fix every warning.
+7. **Show the person the preview link**, say in plain words what the app
+   will be able to do, and change things they don't like.
+8. **`propose_app`**, then tell them an admin needs to approve it in the
+   console. `get_proposal` tells you if it was approved or turned down, and
+   why.
+
+To change an installed app, start from its current version (it's in
+`describe_homestead`), raise the version, and go through the same loop.
+
+## Rules that save you a rejected proposal
+
+- **Ask for the least.** `tasks:read` to show tasks; `receipts:extend` to add
+  your own notes to receipts (you can't change their own fields); `:write`
+  only if the app creates or deletes records. `*:read` almost never.
+- **`ext` is yours alone.** Write only `ext.<your namespace>` (your app id
+  with `_` for `-`). Other apps' fields are off limits, and two apps can't
+  share a namespace.
+- **Apps see household records.** Personal records stay private unless the
+  person grants your app access. A page acting for someone sees their
+  records too. Design for that: a chores app sees household tasks.
+- **Handlers have no network and no files.** They run JavaScript (QuickJS)
+  with the `homestead` object, for up to 10 seconds and 5,000 calls. `fetch`
+  doesn't exist. Do the work with records, state and shares.
+- **Pages run under a strict CSP.** Scripts and styles come from files in the
+  bundle: no inline `<script>`, no `style="…"` attributes, no CDNs. Import
+  the SDK from `/_homestead/sdk.js`.
+- **Guests never read records.** Share a snapshot with
+  `homestead.surfaces.publish(...)`; the guest page reads it with
+  `share.content()` and can answer once with `share.respond(...)`.
+- **Messages need `notifications:write`** and go to an outbox that a family
+  member sends on, unless email is set up. Keep them short and kind; 20 a
+  day per person is the limit.
+- **Settings belong in app state** (`homestead.state`), not in a fake
+  record.
+- **Filters are a CEL subset:** `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`,
+  `!`, `timestamp("…")`. There's no `in`; a missing field matches nothing,
+  so set booleans like `done: false` explicitly when you create records.
+- **Write for phones and non-technical people:** large tap targets, plain
+  words, no jargon, and something sensible when the list is empty.
+
+## Patterns
+
+| The family wants | Build |
+| --- | --- |
+| A shared list (groceries, packing, chores) | A page on `tasks` with a `list` name; `tasks:write` |
+| Something to happen every week | A `schedule` handler (five-field cron, the hub's local time) |
+| To react when something is added | A `triggers` handler; it never sees its own writes |
+| Grandparents to see something | A surface page, published with `people`, plus `notify` with the `share` |
+| A button that does real work | A handler with `"from_pages": true`, run with `runHandler` |
+| To remember settings | `homestead.state.get()` / `state.update(patch)` |
+| Extra details on existing records | `ext.<app>` with `<collection>:extend` |
+
+## Before you propose
+
+- [ ] Every handler ran in the sandbox and returned what you expected.
+- [ ] Pages work as a member and, if shared, as a guest.
+- [ ] `validate_app` shows no steward warnings, and every permission is
+      needed.
+- [ ] The person saw the preview and the permission list.
+- [ ] `description` says in one sentence what the app does for the family.

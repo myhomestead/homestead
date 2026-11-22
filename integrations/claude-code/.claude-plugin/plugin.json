@@ -1,0 +1,18 @@
+{
+  "name": "homestead",
+  "version": "0.1.0",
+  "description": "Build and change apps for your family's Homestead: connects Claude Code to your Homestead and teaches it the build workflow.",
+  "userConfig": {
+    "homestead_url": {
+      "type": "string",
+      "title": "Homestead address",
+      "description": "Your Homestead's address, such as http://localhost:8787 or https://ellis.example.com"
+    },
+    "homestead_token": {
+      "type": "string",
+      "title": "Agent token",
+      "description": "From your Homestead's console: Settings → Connect an agent",
+      "sensitive": true
+    }
+  }
+}
