@@ -150,3 +150,65 @@ another's storage or using the hub's sign-in. Handler files and
 `manifest.json` are never served. Pages get a strict Content-Security-Policy,
 and every file carries the bundle's digest and signature in
 `X-Homestead-Bundle-Digest` and `X-Homestead-Bundle-Signature`.
+
+## Page tokens
+
+An app page needs a token to call the API. It sends the signed-in person to
+the hub:
+
+```
+GET {hub}/v1/apps/{id}:authorizePage?return_to=/index.html
+```
+
+The hub checks their session cookie and sends them back to
+`{app origin}/index.html#homestead_token=hsp_…`. The page reads the token
+from the fragment (and should remove it from the address bar), then calls
+the API with `Authorization: Bearer`. A page token lasts 12 hours, acts as
+the app *for that person*, and can never do more than either of them: it
+sees household records and that person's own, only in the app's scopes, and
+members still can't change `people`.
+
+## Sharing pages with guests
+
+A handler publishes a share of one of the app's surfaces:
+
+```js
+const share = homestead.surfaces.publish("weekly", {
+  people: ["people/june", "people/lou"],
+  data: { title: "This week", photos },   // what the page shows, up to 256 KB
+  files: photos,                          // blobs the page may load
+  expire_time: "2026-12-31T00:00:00Z",    // optional
+  share: "shares/sh…",                    // optional: update an existing share
+});
+// share.open_link → {hub}/v1/shares/sh…:open
+const { responses } = homestead.surfaces.get(share.path);
+```
+
+Guests never read records. They see the share's `data` snapshot and its
+`files`, and can leave one response each (a heart, an RSVP).
+
+The guest's path:
+
+1. An admin makes an invite for them, optionally naming the share:
+   `POST /v1/invites {"person": "people/june", "share": "shares/sh…"}`.
+2. They tap the link and land on `/i/{invite}`. It waits for a real tap, so
+   link previews in messaging apps can't use the invite.
+3. Tapping Open claims the invite and sets a cookie for this device.
+4. They go to `/v1/shares/{id}:open`, which mints a 2-hour share token and
+   sends them to the surface page on the app's origin:
+   `{app origin}/{page}?share={id}#homestead_token=hsv_…`.
+5. The page calls `GET /v1/shares/{id}:content` and
+   `POST /v1/shares/{id}:respond`. Images can use
+   `/v1/blobs/{id}:download?access_token=…`, since `<img>` can't send
+   headers.
+
+Admins list shares at `GET /v1/shares?person=&app=`, see responses at
+`GET /v1/shares/{id}`, and revoke with `DELETE /v1/shares/{id}`.
+
+## Cookies
+
+The hub's own pages sign in with an `HttpOnly`, `SameSite=Lax` cookie
+(`set_cookie: true` on passkey sign-in or invite claims). A cookie is enough
+to read, but anything that changes data also needs the
+`X-Homestead-Request` header, which other sites can't send. The cookie is
+host-only, so app origins (`*.apps.<host>`) never receive it.

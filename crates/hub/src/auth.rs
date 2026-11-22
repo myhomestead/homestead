@@ -146,10 +146,95 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+pub const COOKIE: &str = "hs_session";
+
+/// The session cookie's value, if the request carries one.
+pub fn cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == COOKIE)
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
+}
+
+/// The caller of a request that changes something. A bearer token works as
+/// is. A cookie also needs the `X-Homestead-Request` header, which other
+/// sites can't send, so a cookie alone can't be used for cross-site writes.
 pub(crate) fn require(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
-    let token =
-        bearer(headers).ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
-    Ok(hub.store.authenticate(token)?)
+    if let Some(token) = bearer(headers) {
+        return Ok(hub.store.authenticate(token)?);
+    }
+    if let Some(token) = cookie(headers) {
+        if !headers.contains_key("x-homestead-request") {
+            return Err(ApiError(Error::PermissionDenied(
+                "requests signed in with a cookie need the X-Homestead-Request header".into(),
+            )));
+        }
+        return Ok(hub.store.authenticate(token)?);
+    }
+    Err(ApiError(Error::Unauthenticated("sign in first".into())))
+}
+
+/// The caller of a request that only reads, such as a page load or an image.
+/// The session cookie alone is enough.
+pub(crate) fn require_read(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    if let Some(token) = bearer(headers).or_else(|| cookie(headers)) {
+        return Ok(hub.store.authenticate(token)?);
+    }
+    Err(ApiError(Error::Unauthenticated("sign in first".into())))
+}
+
+impl Hub {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// The origin an app's pages are served from.
+    pub fn app_origin(&self, app_id: &str) -> String {
+        match self.origin.split_once("://") {
+            Some((scheme, host)) => format!("{scheme}://{app_id}.apps.{host}"),
+            None => format!("http://{app_id}.apps.{}", self.origin),
+        }
+    }
+
+    /// `Set-Cookie` for a session token, or to clear it.
+    pub fn session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
+        let secure = if self.origin.starts_with("https://") {
+            "; Secure"
+        } else {
+            ""
+        };
+        match token {
+            Some(t) => {
+                format!("{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+            }
+            None => format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}"),
+        }
+    }
+}
+
+/// A JSON response that also sets the session cookie.
+pub(crate) fn with_cookie(
+    hub: &Hub,
+    value: &impl serde::Serialize,
+    token: Option<&str>,
+    max_age: i64,
+) -> ApiResult {
+    let mut res = ok_json(value)?;
+    if let Ok(v) = axum::http::HeaderValue::from_str(&hub.session_cookie(token, max_age)) {
+        res.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    Ok(res)
+}
+
+fn wants_cookie(body: &Value) -> bool {
+    body.get("set_cookie")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Extracts the signed-in caller, or answers 401.
@@ -159,7 +244,11 @@ impl FromRequestParts<AppState> for Auth {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, hub: &AppState) -> Result<Self, ApiError> {
-        require(hub, &parts.headers).map(Auth)
+        if parts.method == axum::http::Method::GET || parts.method == axum::http::Method::HEAD {
+            require_read(hub, &parts.headers).map(Auth)
+        } else {
+            require(hub, &parts.headers).map(Auth)
+        }
     }
 }
 
@@ -251,8 +340,11 @@ pub async fn get_session(
             "principal": who.path(),
             "scopes": scopes,
             "extensions": extensions,
-            "acting_for": person.as_ref().map(|p| format!("people/{p}")),
+            "acting_for": person.as_ref().map(|(p, _)| format!("people/{p}")),
         }),
+        Principal::Share { share, .. } => {
+            json!({"principal": who.path(), "share": format!("shares/{share}")})
+        }
     };
     ok_json(body)
 }
@@ -311,16 +403,29 @@ pub(crate) fn collection_method(
             let device = body.get("device_name").and_then(Value::as_str);
             let session = hub.store.start_session(&person, device)?;
             hub.store.log_auth(&person, "session.start", &person)?;
+            if wants_cookie(&body) {
+                let token = session.token.clone();
+                return with_cookie(
+                    hub,
+                    &session,
+                    Some(&token),
+                    homestead_core::auth::SESSION_SECONDS,
+                );
+            }
             ok_json(session)
         }
         ("sessions", "signOut") => {
+            if bearer(headers).is_none() && cookie(headers).is_some() {
+                require(hub, headers)?;
+            }
             let token = bearer(headers)
+                .or_else(|| cookie(headers))
                 .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
             let who = hub.store.authenticate(token)?;
             hub.store.revoke_token(token)?;
             hub.store
                 .log_auth(&who.path(), "session.end", &who.path())?;
-            ok_json(json!({}))
+            with_cookie(hub, &json!({}), None, 0)
         }
         (c, m) => Err(ApiError(Error::NotFound(format!(
             "no method named {c}:{m}"
@@ -470,11 +575,20 @@ pub async fn create_app(
     ok_json(app)
 }
 
+#[derive(Deserialize)]
+pub struct AuthorizeQuery {
+    return_to: Option<String>,
+}
+
 pub async fn get_app(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path(id): Path<String>,
+    Query(q): Query<AuthorizeQuery>,
 ) -> ApiResult {
+    if let Some((app_id, "authorizePage")) = id.split_once(':') {
+        return authorize_page(&hub, &who, app_id, q.return_to.as_deref());
+    }
     who.require_admin()?;
     match id.split_once(':') {
         None => ok_json(hub.store.app(&id)?),
@@ -612,6 +726,19 @@ pub async fn create_invite(
     let (invite, secret) = hub
         .store
         .create_invite(field(&body, "person")?, max_devices)?;
+    if let Some(share) = body.get("share").and_then(Value::as_str) {
+        let sid = share
+            .strip_prefix("shares/")
+            .ok_or_else(|| ApiError(Error::invalid("share must look like shares/<id>")))?;
+        let s = hub.store.share(sid)?;
+        if !s.people.contains(&invite.person) {
+            return Err(ApiError(Error::invalid(format!(
+                "{share} isn't shared with {}",
+                invite.person
+            ))));
+        }
+        hub.store.set_invite_share(&invite.id, share)?;
+    }
     hub.store
         .log_auth(&who.path(), "invite.create", &invite.person)?;
     let mut out =
@@ -650,7 +777,16 @@ pub async fn invite_method(
             )?;
             hub.store
                 .log_auth(&token.principal, "invite.claim", &format!("invites/{id}"))?;
-            ok_json(token)
+            let mut out = serde_json::to_value(&token)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            if let Some(share) = hub.store.invite_share(id)? {
+                out["share"] = share.into();
+            }
+            if wants_cookie(&body) {
+                let t = token.token.clone();
+                return with_cookie(&hub, &out, Some(&t), homestead_core::auth::DEVICE_SECONDS);
+            }
+            ok_json(out)
         }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at invites/{id_method}"
@@ -735,4 +871,65 @@ pub async fn list_app_runs(
     who.require_admin()?;
     hub.store.app(&id)?;
     ok_json(json!({"results": hub.store.runs(&id, 100)?}))
+}
+
+/// Only paths on the same origin, like `/index.html?x=1`.
+pub(crate) fn safe_return_path(path: Option<&str>) -> Result<String, ApiError> {
+    let path = path.unwrap_or("/");
+    let ok = path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.contains('#')
+        && path.chars().all(|c| c.is_ascii_graphic());
+    if ok {
+        Ok(path.to_string())
+    } else {
+        Err(ApiError(Error::invalid(
+            "return_to must be a path like /index.html",
+        )))
+    }
+}
+
+pub(crate) fn redirect(location: &str) -> ApiResult {
+    use axum::response::IntoResponse;
+    let mut res = axum::http::StatusCode::FOUND.into_response();
+    res.headers_mut().insert(
+        header::LOCATION,
+        axum::http::HeaderValue::from_str(location)
+            .map_err(|_| ApiError(Error::invalid("bad redirect")))?,
+    );
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res.headers_mut().insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    Ok(res)
+}
+
+/// `GET /v1/apps/{id}:authorizePage?return_to=/path`: an app page sends a
+/// signed-in household member here; the hub sends them back to the app's
+/// origin with a page token after `#`, acting as the app for that person.
+fn authorize_page(hub: &Hub, who: &Principal, app_id: &str, return_to: Option<&str>) -> ApiResult {
+    let Principal::Person { id, .. } = who else {
+        return Err(ApiError(Error::PermissionDenied(
+            "sign in to your Homestead first".into(),
+        )));
+    };
+    let path = safe_return_path(return_to)?;
+    if hub.store.manifest(app_id)?.and_then(|m| m.pages).is_none() {
+        return Err(ApiError(Error::NotFound(format!(
+            "apps/{app_id} has no pages"
+        ))));
+    }
+    let token = hub
+        .store
+        .issue_page_token(app_id, &format!("people/{id}"))?;
+    redirect(&format!(
+        "{}{path}#homestead_token={}",
+        hub.app_origin(app_id),
+        token.token
+    ))
 }

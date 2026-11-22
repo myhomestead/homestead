@@ -65,6 +65,7 @@ const PRELUDE: &str = r#"
     }),
     surfaces: Object.freeze({
       publish: (surface, options = {}) => call("surfaces.publish", surface, options),
+      get: (share) => call("surfaces.get", share),
     }),
     notify: (people, message, options = {}) => call("notify", people, message, options),
     log,
@@ -498,6 +499,7 @@ pub fn host_call(hub: &Hub, who: &Principal, method: &str, args: &str) -> Result
             let (_, bytes) = hub.store.read_blob(id)?;
             Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         }
+        "surfaces.get" => crate::surfaces::get_from_app(hub, who, &text(0, "a share path")?),
         "surfaces.publish" => {
             crate::surfaces::publish_from_app(hub, who, &text(0, "a surface id")?, &arg(1))
         }

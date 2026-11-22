@@ -17,6 +17,7 @@ pub mod filter;
 pub mod ids;
 pub mod merge;
 pub mod schema;
+pub mod share;
 pub mod store;
 pub mod timefmt;
 

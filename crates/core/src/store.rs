@@ -176,6 +176,7 @@ impl Store {
         conn.execute_batch(crate::blob::SCHEMA)?;
         conn.execute_batch(crate::app::SCHEMA)?;
         conn.execute_batch(crate::app::RUNS_SCHEMA)?;
+        conn.execute_batch(crate::share::SCHEMA)?;
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
