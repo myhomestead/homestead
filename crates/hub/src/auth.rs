@@ -800,20 +800,34 @@ pub async fn app_method(
     Path(id_method): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    who.require_admin()?;
+    // An app's own page may run its `from_pages` handlers for the person
+    // signed in; everything else here is for admins.
+    let page_person = match (&who, id_method.split_once(':')) {
+        (
+            Principal::App {
+                id: app,
+                person: Some(p),
+                ..
+            },
+            Some((id, "runHandler")),
+        ) if app == id => Some(p.clone()),
+        _ => {
+            who.require_admin()?;
+            None
+        }
+    };
     let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
         Some((id, "runHandler")) => {
             let handler = field(&body, "handler")?.to_string();
             let input = body.get("input").cloned().unwrap_or(Value::Null);
             let (hub2, id2) = (hub.clone(), id.to_string());
+            let mut event = json!({"type": "call", "input": input});
+            if let Some((p, _)) = &page_person {
+                event["person"] = format!("people/{p}").into();
+            }
             let run = tokio::task::spawn_blocking(move || {
-                crate::runtime::run_handler(
-                    &hub2,
-                    &id2,
-                    &handler,
-                    json!({"type": "call", "input": input}),
-                )
+                crate::runtime::run_handler_as(&hub2, &id2, &handler, event, page_person)
             })
             .await
             .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
@@ -1077,4 +1091,97 @@ fn authorize_page(hub: &Hub, who: &Principal, app_id: &str, return_to: Option<&s
         hub.app_origin(app_id),
         token.token
     ))
+}
+
+/// The app itself (its token, or a page acting for someone) or an admin.
+fn require_app_or_admin(who: &Principal, app_id: &str) -> Result<(), ApiError> {
+    match who {
+        Principal::App { id, .. } if id == app_id => Ok(()),
+        _ => Ok(who.require_admin()?),
+    }
+}
+
+/// `GET /v1/apps/{id}/state`: the app's own small JSON state.
+pub async fn get_app_state(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    require_app_or_admin(&who, &id)?;
+    ok_json(hub.store.app_state(&id)?)
+}
+
+/// `PATCH /v1/apps/{id}/state`: JSON Merge Patch on `values`.
+pub async fn patch_app_state(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    require_app_or_admin(&who, &id)?;
+    let body = crate::parse_json(&body)?;
+    let patch = body.get("values").cloned().unwrap_or(Value::Null);
+    ok_json(hub.store.patch_app_state(&id, &patch)?)
+}
+
+/// `GET /v1/people/{p}/app-grants`: apps this person lets see their
+/// personal records.
+pub async fn list_app_grants(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(person): Path<String>,
+) -> ApiResult {
+    self_or_admin(&who, &person)?;
+    ok_json(json!({"results": hub.store.person_app_grants(&person)?}))
+}
+
+#[derive(Deserialize)]
+pub struct GrantQuery {
+    id: Option<String>,
+}
+
+/// `POST /v1/people/{p}/app-grants?id={app}`: let an app's handlers and
+/// agents see this person's personal records, as well as the household's.
+pub async fn create_app_grant(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(person): Path<String>,
+    Query(q): Query<GrantQuery>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    self_or_admin(&who, &person)?;
+    let body = if body.is_empty() {
+        json!({})
+    } else {
+        crate::parse_json(&body)?
+    };
+    let app =
+        q.id.or_else(|| {
+            body.get("app")
+                .and_then(Value::as_str)
+                .map(|a| a.trim_start_matches("apps/").to_string())
+        })
+        .ok_or_else(|| ApiError(Error::invalid("name the app, with ?id= or \"app\"")))?;
+    let grant = hub.store.grant_app(&person, &app)?;
+    hub.store.log_auth(
+        &who.path(),
+        "app_grant.create",
+        &format!("people/{person}/app-grants/{app}"),
+    )?;
+    ok_json(grant)
+}
+
+pub async fn delete_app_grant(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path((person, app)): Path<(String, String)>,
+) -> ApiResult {
+    self_or_admin(&who, &person)?;
+    hub.store.revoke_app_grant(&person, &app)?;
+    hub.store.log_auth(
+        &who.path(),
+        "app_grant.delete",
+        &format!("people/{person}/app-grants/{app}"),
+    )?;
+    ok_json(json!({}))
 }

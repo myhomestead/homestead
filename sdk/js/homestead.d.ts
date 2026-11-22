@@ -75,6 +75,13 @@ export interface PageClient {
   hub: string;
   token(): string;
   me(): Promise<{ principal: string; role?: string; acting_for?: string }>;
+  /** Runs a handler marked "from_pages" for the signed-in person. */
+  runHandler(handler: string, input?: unknown): Promise<{ status: string; result?: unknown; error?: string }>;
+  /** The app's own small JSON state (up to 256 KB), shared by its pages and handlers. */
+  state: {
+    get(): Promise<Record<string, unknown>>;
+    update(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+  };
   records: Records<Promise<unknown>> & { revisions(path: string): Promise<ListResult<unknown>> };
   blobs: {
     get(path: string): Promise<Blob>;
@@ -106,7 +113,7 @@ export function hubOrigin(location?: Location): string;
 export type HandlerEvent =
   | { type: "schedule"; schedule: string; time: string }
   | { type: "record.create" | "record.update" | "record.delete"; path: string; record: Resource }
-  | { type: "call"; input: unknown };
+  | { type: "call"; input: unknown; /** Set when one of the app's pages ran it. */ person?: string };
 
 export interface Share {
   path: string;
@@ -132,6 +139,10 @@ export interface HandlerAPI {
     get(share: string): Share;
   };
   notify(people: string | string[], message: string, options?: { share?: string; link?: string }): unknown[];
+  state: {
+    get(): Record<string, unknown>;
+    update(patch: Record<string, unknown>): Record<string, unknown>;
+  };
   log(...args: unknown[]): void;
 }
 

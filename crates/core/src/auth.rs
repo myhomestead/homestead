@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS apps (
     create_time  TEXT NOT NULL,
     delete_time  TEXT
 );
+CREATE TABLE IF NOT EXISTS app_grants (
+    app_id      TEXT NOT NULL,
+    person      TEXT NOT NULL,
+    create_time TEXT NOT NULL,
+    PRIMARY KEY (app_id, person)
+);
 CREATE TABLE IF NOT EXISTS invites (
     id             TEXT PRIMARY KEY,
     person         TEXT NOT NULL,
@@ -115,6 +121,8 @@ impl Role {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     Read,
+    /// Change only the caller's own `ext` fields on an existing record.
+    Extend,
     Write,
 }
 
@@ -132,6 +140,8 @@ pub enum Principal {
         /// Set when an app's page acts for a signed-in person: never more
         /// than that person could do, nor more than the app was granted.
         person: Option<(String, Role)>,
+        /// People who let this app see their personal records too.
+        granted: Vec<String>,
     },
     /// A guest viewing one shared page. Can only use that share.
     Share {
@@ -197,7 +207,15 @@ impl Principal {
             Principal::Person {
                 role: Role::Guest, ..
             } => Some(Vec::new()),
-            Principal::App { person: None, .. } => Some(vec!["household".into()]),
+            Principal::App {
+                person: None,
+                granted,
+                ..
+            } => Some(
+                std::iter::once("household".to_string())
+                    .chain(granted.iter().map(|g| format!("people/{g}")))
+                    .collect(),
+            ),
             Principal::App {
                 person: Some((p, _)),
                 ..
@@ -270,6 +288,7 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
     let coll_ok = coll == "*" || coll == collection;
     let level_ok = match level {
         "write" => true,
+        "extend" => access != Access::Write,
         "read" => access == Access::Read,
         _ => false,
     };
@@ -280,7 +299,7 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
 /// are for builder agents: `sandboxes` (make throwaway Homesteads),
 /// `proposals` (suggest changes for an admin to approve) and `schema`
 /// (read the types and installed apps).
-pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "proposals", "schema"];
+pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "proposals", "schema", "notifications"];
 
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     if scopes.is_empty() {
@@ -290,12 +309,13 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     }
     for scope in scopes {
         let ok = scope.split_once(':').is_some_and(|(coll, level)| {
-            (coll == "*" || SERVICE_SCOPES.contains(&coll) || schema::collection(coll).is_ok())
-                && matches!(level, "read" | "write")
+            let record = coll == "*" || schema::collection(coll).is_ok();
+            (record || SERVICE_SCOPES.contains(&coll))
+                && (matches!(level, "read" | "write") || (level == "extend" && record))
         });
         if !ok {
             return Err(Error::invalid(format!(
-                "scope \"{scope}\" must look like receipts:read, receipts:write or *:read"
+                "scope \"{scope}\" must look like receipts:read, receipts:extend, receipts:write or *:read"
             )));
         }
     }
@@ -439,6 +459,13 @@ fn issue(
     })
 }
 
+fn grants_for(conn: &Connection, app: &str) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT person FROM app_grants WHERE app_id = ?1 ORDER BY person")?;
+    let rows = stmt.query_map(params![app], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 fn person_role(conn: &Connection, id: &str) -> Result<Option<Role>> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -566,6 +593,7 @@ impl Store {
                 extensions: serde_json::from_str(&extensions)
                     .map_err(|e| Error::Internal(e.to_string()))?,
                 person,
+                granted: grants_for(&conn, app)?,
             }
         } else if let Some(rest) = principal.strip_prefix("shares/") {
             let (share, person) = rest.split_once('@').ok_or_else(unauthenticated)?;
@@ -792,6 +820,7 @@ impl Store {
             "UPDATE tokens SET revoke_time = ?2 WHERE principal = ?1 AND revoke_time IS NULL",
             params![format!("apps/{id}"), now],
         )?;
+        conn.execute("DELETE FROM app_grants WHERE app_id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1082,6 +1111,66 @@ impl Store {
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("{person}/passkeys/{id} not found")));
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// The people who let an app see their personal records.
+    pub fn app_grants(&self, app_id: &str) -> Result<Vec<String>> {
+        grants_for(&self.conn(), app_id)
+    }
+
+    /// The apps a person has let see their personal records, as
+    /// `people/{p}/app-grants/{app}` resources.
+    pub fn person_app_grants(&self, person: &str) -> Result<Vec<Value>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT app_id, create_time FROM app_grants WHERE person = ?1 ORDER BY app_id",
+        )?;
+        let rows = stmt.query_map(params![person], |r| {
+            let (app, time): (String, String) = (r.get(0)?, r.get(1)?);
+            Ok(serde_json::json!({
+                "path": format!("people/{person}/app-grants/{app}"),
+                "app": format!("apps/{app}"),
+                "create_time": time,
+            }))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Lets an app's handlers and agents see a person's personal records.
+    pub fn grant_app(&self, person: &str, app_id: &str) -> Result<Value> {
+        self.app(app_id)?;
+        match person_role(&self.conn(), person)? {
+            Some(Role::Admin | Role::Member) => {}
+            Some(Role::Guest) => {
+                return Err(Error::FailedPrecondition(
+                    "guests don't have personal records to share".into(),
+                ))
+            }
+            None => return Err(Error::NotFound(format!("people/{person} not found"))),
+        }
+        self.conn().execute(
+            "INSERT OR IGNORE INTO app_grants (app_id, person, create_time) VALUES (?1, ?2, ?3)",
+            params![app_id, person, timefmt::now()],
+        )?;
+        self.person_app_grants(person)?
+            .into_iter()
+            .find(|g| g["app"] == format!("apps/{app_id}"))
+            .ok_or_else(|| Error::Internal("grant vanished".into()))
+    }
+
+    pub fn revoke_app_grant(&self, person: &str, app_id: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "DELETE FROM app_grants WHERE app_id = ?1 AND person = ?2",
+            params![app_id, person],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!(
+                "people/{person}/app-grants/{app_id} not found"
+            )));
         }
         Ok(())
     }

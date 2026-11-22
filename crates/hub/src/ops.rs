@@ -61,7 +61,16 @@ pub fn update(
     patch: Value,
     if_match: Option<&str>,
 ) -> Result<Resource> {
-    visible(hub, who, collection, id, Access::Write)?;
+    // A patch that only touches `ext` needs just the `extend` level.
+    let only_ext = patch
+        .as_object()
+        .is_some_and(|o| o.keys().all(|k| k == "ext"));
+    let access = if only_ext {
+        Access::Extend
+    } else {
+        Access::Write
+    };
+    visible(hub, who, collection, id, access)?;
     who.check_ext(&patch)?;
     if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
         who.check(Access::Write, collection, Some(owner))?;

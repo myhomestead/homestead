@@ -38,11 +38,20 @@ pub fn send_from_app(
     message: &str,
     opts: &Value,
 ) -> Result<Value> {
-    let Principal::App { id: app_id, .. } = who else {
+    let Principal::App {
+        id: app_id, scopes, ..
+    } = who
+    else {
         return Err(Error::PermissionDenied(
             "only apps send notifications this way".into(),
         ));
     };
+    if !scopes.iter().any(|s| s == "notifications:write") {
+        return Err(Error::PermissionDenied(format!(
+            "apps/{app_id} needs the notifications:write permission to send messages"
+        )));
+    }
+    let mut share_path = None;
     let link = match (
         opts.get("share").and_then(Value::as_str),
         opts.get("link").and_then(Value::as_str),
@@ -53,6 +62,7 @@ pub fn send_from_app(
             if s.app != format!("apps/{app_id}") {
                 return Err(Error::NotFound(format!("shares/{sid} not found")));
             }
+            share_path = Some(format!("shares/{sid}"));
             Some(format!("{}/v1/shares/{sid}:open", hub.origin()))
         }
         (None, Some(link)) => {
@@ -71,6 +81,13 @@ pub fn send_from_app(
     };
     let mut queued = Vec::new();
     for person in people_list(people)? {
+        let link = match &share_path {
+            Some(share) => Some(
+                first_time_link(hub, &person, share)?
+                    .unwrap_or_else(|| link.clone().unwrap_or_default()),
+            ),
+            None => link.clone(),
+        };
         let n = hub
             .store
             .queue_notification(app_id, &person, message, link.as_deref())?;
@@ -80,6 +97,26 @@ pub fn send_from_app(
         queued.push(n);
     }
     serde_json::to_value(queued).map_err(|e| Error::Internal(e.to_string()))
+}
+
+/// Someone who has never signed in on any device can't open a share link
+/// yet, so they get an invite that leads straight to the share instead.
+fn first_time_link(hub: &Hub, person: &str, share: &str) -> Result<Option<String>> {
+    let person = if person.starts_with("people/") {
+        person.to_string()
+    } else {
+        format!("people/{person}")
+    };
+    if !hub.store.devices(&person)?.is_empty() || !hub.store.passkeys(&person)?.is_empty() {
+        return Ok(None);
+    }
+    let sid = share.trim_start_matches("shares/");
+    if !hub.store.share(sid)?.open_to(&person) {
+        return Ok(None);
+    }
+    let (invite, secret) = hub.store.create_invite(&person, None)?;
+    hub.store.set_invite_share(&invite.id, share)?;
+    Ok(Some(format!("{}/i/{}#{}", hub.origin(), invite.id, secret)))
 }
 
 /// Sends an email in the background and records how it went.
