@@ -16,6 +16,7 @@
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
 pub mod auth;
+pub mod backups;
 pub mod blobs;
 pub mod frontdoor;
 pub mod mcp;
@@ -28,6 +29,7 @@ pub mod sandboxes;
 pub mod serve;
 pub mod steward;
 pub mod surfaces;
+pub mod sync;
 
 use std::sync::Arc;
 
@@ -61,6 +63,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
     if tokio::runtime::Handle::try_current().is_ok() {
         runtime::start(hub.clone());
         steward::start(hub.clone());
+        backups::start(hub.clone());
     }
     Router::new()
         .route(
@@ -69,6 +72,23 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/homestead:runSteward", post(steward::run_now))
+        .route(
+            "/v1/homestead:createRecoveryKey",
+            post(backups::create_recovery_key),
+        )
+        .route("/v1/homestead:backup", post(backups::backup_now))
+        .route(
+            "/v1/homestead:restore",
+            post(backups::restore).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/v1/homestead/backup-settings",
+            get(backups::get_settings).patch(backups::set_settings),
+        )
+        .route("/v1/backups", get(backups::list))
+        .route("/v1/changes", get(sync::changes))
+        .route("/v1/access-log", get(sync::access_log))
+        .route("/v1/backups/{name}", get(backups::download))
         .route(
             "/v1/homestead/steward-settings",
             get(steward::get_settings).patch(steward::set_settings),

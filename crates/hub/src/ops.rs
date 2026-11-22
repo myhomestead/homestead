@@ -20,7 +20,26 @@ pub fn visible(
     if !who.can_see_owner(&res.owner) {
         return Err(Error::NotFound(format!("{collection}/{id} not found")));
     }
+    if access == Access::Read {
+        note(hub, who, collection, false);
+    }
     Ok(res)
+}
+
+/// Counts what apps and guests read and change, for the access log.
+/// People using the Homestead themselves aren't tracked.
+pub fn note(hub: &Hub, who: &Principal, collection: &str, write: bool) {
+    let name = match who {
+        Principal::App {
+            id,
+            person: Some((p, _)),
+            ..
+        } => format!("apps/{id} for people/{p}"),
+        Principal::App { id, .. } => format!("apps/{id}"),
+        Principal::Share { share, person } => format!("people/{person} via shares/{share}"),
+        Principal::Person { .. } => return,
+    };
+    let _ = hub.store.log_access(&name, collection, write);
 }
 
 pub fn list(
@@ -30,6 +49,7 @@ pub fn list(
     mut params: ListParams,
 ) -> Result<ListResult> {
     who.check(Access::Read, collection, None)?;
+    note(hub, who, collection, false);
     params.owners = who.visible_owners();
     hub.store.list(collection, &params)
 }
@@ -49,6 +69,7 @@ pub fn create(
     who.check(Access::Write, collection, Some(&owner))?;
     who.check_ext(&body)?;
     let res = hub.store.create(collection, id, body, &who.path())?;
+    note(hub, who, collection, true);
     hub.runtime.record_changed(hub, "create", &res, who);
     Ok(res)
 }
@@ -78,6 +99,7 @@ pub fn update(
     let res = hub
         .store
         .update(collection, id, patch, if_match, &who.path())?;
+    note(hub, who, collection, true);
     hub.runtime.record_changed(hub, "update", &res, who);
     Ok(res)
 }
@@ -91,6 +113,7 @@ pub fn delete(
 ) -> Result<Resource> {
     visible(hub, who, collection, id, Access::Write)?;
     let res = hub.store.delete(collection, id, if_match, &who.path())?;
+    note(hub, who, collection, true);
     hub.runtime.record_changed(hub, "delete", &res, who);
     Ok(res)
 }

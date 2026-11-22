@@ -1,0 +1,125 @@
+//! The change feed for native apps, and the access log.
+//!
+//! `GET /v1/changes?since=<cursor>&max_page_size=100&wait=30`
+//!
+//! A native app lists what it needs once, then follows the feed: each entry
+//! is a record the caller can see, after a change, or `remove` when it
+//! was deleted or the caller can no longer see it. `next_cursor` goes in
+//! the next call's `since`. Without `since`, it answers at once with the
+//! current cursor, to start from after a full list. With `wait` (up to 30
+//! seconds), it waits for something new instead of answering with nothing.
+//!
+//! `GET /v1/access-log?principal=&days=7` (admins): per day, what each app
+//! or guest read and changed, by collection.
+
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use homestead_core::{Access, Error, Principal};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::Auth;
+use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
+
+#[derive(Deserialize)]
+pub struct FeedQuery {
+    since: Option<i64>,
+    max_page_size: Option<i64>,
+    wait: Option<u64>,
+}
+
+pub async fn changes(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<FeedQuery>,
+) -> ApiResult {
+    if matches!(who, Principal::Share { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "shared pages don't sync".into(),
+        )));
+    }
+    let Some(since) = q.since else {
+        return ok_json(
+            json!({"results": [], "next_cursor": hub.store.latest_change()?.to_string()}),
+        );
+    };
+    let limit = q.max_page_size.unwrap_or(100).clamp(1, 500);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(30));
+    loop {
+        let (results, cursor, scanned_all) = page(&hub, &who, since, limit)?;
+        if !results.is_empty() || tokio::time::Instant::now() >= deadline || !scanned_all {
+            return ok_json(json!({"results": results, "next_cursor": cursor.to_string()}));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// One page of the feed. Changes the caller can't see are skipped, but
+/// the cursor still moves past them.
+fn page(
+    hub: &Hub,
+    who: &Principal,
+    since: i64,
+    limit: i64,
+) -> Result<(Vec<Value>, i64, bool), ApiError> {
+    let rows = hub.store.changes_after(since, limit * 4)?;
+    let scanned_all = (rows.len() as i64) < limit * 4;
+    let mut cursor = since;
+    let mut out = Vec::new();
+    for row in rows {
+        if out.len() as i64 >= limit {
+            return Ok((out, cursor, false));
+        }
+        cursor = row.seq;
+        if !who.can(Access::Read, &row.collection) {
+            continue;
+        }
+        let owner = row
+            .snapshot
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("household");
+        let path = format!("{}/{}", row.collection, row.id);
+        let entry = if who.can_see_owner(owner) {
+            if row.op == "delete" {
+                json!({"op": "remove", "path": path, "time": row.time})
+            } else {
+                json!({"op": "upsert", "path": path, "time": row.time, "record": row.snapshot})
+            }
+        } else {
+            // Visible before this change but not after: tell the app to drop it.
+            let before = hub
+                .store
+                .snapshot_at(&row.collection, &row.id, row.revision - 1)?;
+            let was = before
+                .as_ref()
+                .and_then(|b| b.get("owner").and_then(Value::as_str))
+                .is_some_and(|o| who.can_see_owner(o));
+            if !was {
+                continue;
+            }
+            json!({"op": "remove", "path": path, "time": row.time})
+        };
+        let mut entry = entry;
+        entry["cursor"] = row.seq.to_string().into();
+        out.push(entry);
+    }
+    Ok((out, cursor, scanned_all))
+}
+
+#[derive(Deserialize)]
+pub struct AccessQuery {
+    principal: Option<String>,
+    days: Option<i64>,
+}
+
+pub async fn access_log(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<AccessQuery>,
+) -> ApiResult {
+    who.require_admin()?;
+    let days = q.days.unwrap_or(7).clamp(1, 90);
+    ok_json(json!({"results": hub.store.access_log(q.principal.as_deref(), days)?}))
+}

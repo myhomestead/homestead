@@ -11,8 +11,10 @@
 
 pub mod app;
 pub mod auth;
+pub mod backup;
 pub mod blob;
 pub mod error;
+pub mod feed;
 pub mod filter;
 pub mod ids;
 pub mod merge;

@@ -53,3 +53,4 @@ textarea { width: 100%; }
 details summary { cursor: pointer; }
 ul { padding-left: 20px; }
 [hidden] { display: none !important; }
+pre.key { font-size: 18px; letter-spacing: 1px; text-align: center; }
