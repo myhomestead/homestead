@@ -61,3 +61,32 @@ an admin approves, for example:
 - Run "send" on a schedule (0 9 * * SUN)
 - Run "tag" when photos are created
 - Share a page with people you invite: "This week's photos"
+
+## Installing
+
+Bundles are sent as JSON, with every file base64-encoded:
+
+```json
+{"files": {"manifest.json": "<base64>", "index.html": "<base64>", "send.js": "<base64>"}}
+```
+
+| What | Route | Who |
+| --- | --- | --- |
+| Preview an install | `POST /v1/apps:previewInstall` | admins |
+| Install or upgrade | `POST /v1/apps:install` | admins |
+| Versions | `GET /v1/apps/{id}/versions` | admins |
+| Roll back | `POST /v1/apps/{id}:rollback` `{"version": "1.0.0"}` | admins |
+| Export its data | `GET /v1/apps/{id}:exportData` | admins |
+| Uninstall | `POST /v1/apps/{id}:uninstall` `{"data": "keep" \| "delete"}` | admins |
+
+- The preview lists everything the app may do in plain words, plus
+  `new_scopes`: what this version asks for that the installed one didn't.
+- An upgrade needs a higher version. Every version is kept, so rollback is
+  instant.
+- The hub signs each bundle's digest with its own Ed25519 key. The public
+  key is at `GET /v1/homestead` (`bundle_public_key`), so browsers can check
+  app code later even when it comes through the relay.
+- Uninstalling with `"data": "delete"` removes the app's `ext` fields from
+  every record, through the normal change log. `"keep"` leaves them.
+- Agents don't install apps directly. They propose installs, and an admin
+  approves them.

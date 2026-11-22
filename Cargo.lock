@@ -642,6 +642,7 @@ name = "homestead-hub"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "homestead-core",
  "http-body-util",
  "serde",

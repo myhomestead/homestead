@@ -24,7 +24,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use homestead_core::{collections, Access, Error, ListParams, Principal, Resource};
 use serde::Deserialize;
@@ -34,6 +34,9 @@ use auth::Auth;
 pub use auth::{Config, Hub};
 
 pub type AppState = Arc<Hub>;
+
+/// Bundles arrive as base64 JSON, about a third bigger than their files.
+const BUNDLE_BODY_LIMIT: usize = homestead_core::app::MAX_BUNDLE_BYTES * 3 / 2;
 
 pub fn router(hub: Hub) -> Router {
     Router::new()
@@ -49,6 +52,15 @@ pub fn router(hub: Hub) -> Router {
         .route("/v1/blobs/{id}", get(blobs::get).delete(blobs::delete))
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
+        .route(
+            "/v1/apps:install",
+            post(auth::install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/apps:previewInstall",
+            post(auth::preview_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+        )
+        .route("/v1/apps/{id}/versions", get(auth::list_app_versions))
         .route(
             "/v1/apps/{id}",
             get(auth::get_app)
