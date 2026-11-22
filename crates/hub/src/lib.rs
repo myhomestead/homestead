@@ -37,6 +37,7 @@ pub fn router(hub: Hub) -> Router {
     Router::new()
         .route("/v1/homestead", get(auth::get_homestead))
         .route("/v1/types", get(list_types))
+        .route("/v1/auth-events", get(auth::list_auth_events))
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
         .route(
@@ -92,6 +93,7 @@ impl IntoResponse for ApiError {
             Error::PermissionDenied(_) => (StatusCode::FORBIDDEN, "Permission denied"),
             Error::NotFound(_) => (StatusCode::NOT_FOUND, "Not found"),
             Error::AlreadyExists(_) => (StatusCode::CONFLICT, "Already exists"),
+            Error::ResourceExhausted(_) => (StatusCode::TOO_MANY_REQUESTS, "Too many requests"),
             Error::FailedPrecondition(_) => {
                 (StatusCode::PRECONDITION_FAILED, "Failed precondition")
             }

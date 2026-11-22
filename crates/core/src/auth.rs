@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS passkeys (
     create_time    TEXT NOT NULL,
     last_used_time TEXT
 );
+CREATE TABLE IF NOT EXISTS auth_events (
+    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    time   TEXT NOT NULL,
+    actor  TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS passkey_users (
     person TEXT PRIMARY KEY,
     handle TEXT NOT NULL
@@ -307,6 +314,16 @@ pub struct Passkey {
     pub data: String,
 }
 
+/// One entry in the log of sign-in and access changes.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthEvent {
+    pub path: String,
+    pub create_time: String,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+}
+
 /// A token as handed to the caller, once.
 #[derive(Debug, Clone, Serialize)]
 pub struct IssuedToken {
@@ -518,6 +535,36 @@ impl Store {
             params![hash_secret(token), timefmt::now()],
         )?;
         Ok(())
+    }
+
+    /// Records a sign-in or access change, such as `passkey.add`.
+    pub fn log_auth(&self, actor: &str, action: &str, target: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO auth_events (time, actor, action, target) VALUES (?1, ?2, ?3, ?4)",
+            params![timefmt::now(), actor, action, target],
+        )?;
+        Ok(())
+    }
+
+    /// Recent access changes, newest first, optionally only about `target`.
+    pub fn auth_events(&self, target: Option<&str>, limit: i64) -> Result<Vec<AuthEvent>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT seq, time, actor, action, target FROM auth_events
+             WHERE ?1 IS NULL OR target = ?1 OR actor = ?1
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![target, limit.clamp(1, 1000)], |r| {
+            let seq: i64 = r.get(0)?;
+            Ok(AuthEvent {
+                path: format!("auth-events/e{seq}"),
+                create_time: r.get(1)?,
+                actor: r.get(2)?,
+                action: r.get(3)?,
+                target: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     // Apps
@@ -1019,6 +1066,20 @@ mod tests {
         store.authenticate(&t.token).unwrap();
         store.delete("people", "sam", None, "people/alex").unwrap();
         assert!(store.authenticate(&t.token).is_err());
+    }
+
+    #[test]
+    fn auth_events_are_logged_newest_first() {
+        let (store, _) = set_up();
+        store
+            .log_auth("people/alex", "app.create", "apps/finance")
+            .unwrap();
+        store
+            .log_auth("people/alex", "invite.create", "people/june")
+            .unwrap();
+        let all = store.auth_events(None, 10).unwrap();
+        assert_eq!(all[0].action, "invite.create");
+        assert_eq!(store.auth_events(Some("people/june"), 10).unwrap().len(), 1);
     }
 
     #[test]
