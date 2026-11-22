@@ -1,0 +1,1037 @@
+//! Who is calling, and what they may do.
+//!
+//! Two kinds of caller:
+//! - **People**, signed in with a passkey (session token) or, for guests, on
+//!   a device that claimed an invite (device token). Their `role` in the
+//!   `people` collection decides what they can do.
+//! - **Apps**, with an app token and a fixed list of scopes the admin
+//!   approved, such as `receipts:read`.
+//!
+//! Tokens are random strings shown once. Only their SHA-256 hash is stored.
+//!
+//! What each caller can see:
+//! - Admins: everything.
+//! - Members: household records and their own; they can't change `people`.
+//! - Guests: no records. They only see shared pages, which come later.
+//! - Apps: household records in the collections their scopes name.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::schema;
+use crate::store::Store;
+use crate::{ids, timefmt, Error, Result};
+
+pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    id             TEXT PRIMARY KEY,
+    hash           TEXT NOT NULL UNIQUE,
+    kind           TEXT NOT NULL,
+    principal      TEXT NOT NULL,
+    device_name    TEXT,
+    invite         TEXT,
+    create_time    TEXT NOT NULL,
+    expire_time    TEXT,
+    last_used_time TEXT,
+    revoke_time    TEXT
+);
+CREATE INDEX IF NOT EXISTS tokens_by_principal ON tokens (principal);
+CREATE TABLE IF NOT EXISTS apps (
+    id           TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    scopes       TEXT NOT NULL,
+    create_time  TEXT NOT NULL,
+    delete_time  TEXT
+);
+CREATE TABLE IF NOT EXISTS invites (
+    id             TEXT PRIMARY KEY,
+    person         TEXT NOT NULL,
+    secret_hash    TEXT NOT NULL,
+    max_devices    INTEGER NOT NULL,
+    claimed        INTEGER NOT NULL DEFAULT 0,
+    claim_end_time TEXT NOT NULL,
+    create_time    TEXT NOT NULL,
+    revoke_time    TEXT
+);
+CREATE TABLE IF NOT EXISTS passkeys (
+    id             TEXT PRIMARY KEY,
+    person         TEXT NOT NULL,
+    display_name   TEXT NOT NULL,
+    data           TEXT NOT NULL,
+    create_time    TEXT NOT NULL,
+    last_used_time TEXT
+);
+CREATE TABLE IF NOT EXISTS passkey_users (
+    person TEXT PRIMARY KEY,
+    handle TEXT NOT NULL
+);
+"#;
+
+/// A session lasts 30 days past its last use.
+pub const SESSION_SECONDS: i64 = 30 * 24 * 3600;
+/// A guest's device stays signed in for 90 days past its last use.
+pub const DEVICE_SECONDS: i64 = 90 * 24 * 3600;
+/// The session handed out by setup is short: enough to add a passkey.
+pub const SETUP_SESSION_SECONDS: i64 = 3600;
+/// An invite can be claimed for 24 hours after it's made.
+pub const INVITE_CLAIM_SECONDS: i64 = 24 * 3600;
+pub const DEFAULT_INVITE_DEVICES: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Admin,
+    Member,
+    Guest,
+}
+
+impl Role {
+    fn parse(s: &str) -> Option<Role> {
+        match s {
+            "admin" => Some(Role::Admin),
+            "member" => Some(Role::Member),
+            "guest" => Some(Role::Guest),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    Person { id: String, role: Role },
+    App { id: String, scopes: Vec<String> },
+}
+
+impl Principal {
+    /// The resource path recorded as the actor in the change log.
+    pub fn path(&self) -> String {
+        match self {
+            Principal::Person { id, .. } => format!("people/{id}"),
+            Principal::App { id, .. } => format!("apps/{id}"),
+        }
+    }
+
+    pub fn is_admin(&self) -> bool {
+        matches!(
+            self,
+            Principal::Person {
+                role: Role::Admin,
+                ..
+            }
+        )
+    }
+
+    /// Whether this caller may read or write a collection at all.
+    pub fn can(&self, access: Access, collection: &str) -> bool {
+        match self {
+            Principal::Person {
+                role: Role::Admin, ..
+            } => true,
+            Principal::Person {
+                role: Role::Member, ..
+            } => collection != "people" || access == Access::Read,
+            Principal::Person {
+                role: Role::Guest, ..
+            } => false,
+            Principal::App { scopes, .. } => {
+                scopes.iter().any(|s| scope_allows(s, access, collection))
+            }
+        }
+    }
+
+    /// Owners whose records this caller can see; `None` means all.
+    pub fn visible_owners(&self) -> Option<Vec<String>> {
+        match self {
+            Principal::Person {
+                role: Role::Admin, ..
+            } => None,
+            Principal::Person {
+                role: Role::Member,
+                id,
+            } => Some(vec!["household".into(), format!("people/{id}")]),
+            Principal::Person {
+                role: Role::Guest, ..
+            } => Some(Vec::new()),
+            Principal::App { .. } => Some(vec!["household".into()]),
+        }
+    }
+
+    pub fn can_see_owner(&self, owner: &str) -> bool {
+        self.visible_owners()
+            .is_none_or(|o| o.iter().any(|x| x == owner))
+    }
+
+    /// Fails unless this caller may do `access` on a record with `owner`.
+    pub fn check(&self, access: Access, collection: &str, owner: Option<&str>) -> Result<()> {
+        if !self.can(access, collection) {
+            return Err(Error::PermissionDenied(format!(
+                "{} can't {} {collection}",
+                self.path(),
+                if access == Access::Read {
+                    "read"
+                } else {
+                    "change"
+                }
+            )));
+        }
+        if let Some(owner) = owner {
+            if !self.can_see_owner(owner) {
+                return Err(Error::PermissionDenied(format!(
+                    "{} can't use records owned by {owner}",
+                    self.path()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn require_admin(&self) -> Result<()> {
+        if self.is_admin() {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied("only admins can do this".into()))
+        }
+    }
+}
+
+fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
+    let Some((coll, level)) = scope.split_once(':') else {
+        return false;
+    };
+    let coll_ok = coll == "*" || coll == collection;
+    let level_ok = match level {
+        "write" => true,
+        "read" => access == Access::Read,
+        _ => false,
+    };
+    coll_ok && level_ok
+}
+
+fn validate_scopes(scopes: &[String]) -> Result<()> {
+    if scopes.is_empty() {
+        return Err(Error::invalid(
+            "an app needs at least one scope, such as receipts:read",
+        ));
+    }
+    for scope in scopes {
+        let ok = scope.split_once(':').is_some_and(|(coll, level)| {
+            (coll == "*" || schema::collection(coll).is_ok()) && matches!(level, "read" | "write")
+        });
+        if !ok {
+            return Err(Error::invalid(format!(
+                "scope \"{scope}\" must look like receipts:read, receipts:write or *:read"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn hash_secret(secret: &str) -> String {
+    Sha256::digest(secret.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn new_secret(kind: char) -> String {
+    format!("hs{kind}_{}", ids::random(32))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct App {
+    pub path: String,
+    pub id: String,
+    pub display_name: String,
+    pub scopes: Vec<String>,
+    pub create_time: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Invite {
+    pub path: String,
+    pub id: String,
+    pub person: String,
+    pub max_devices: i64,
+    pub claimed_devices: i64,
+    pub claim_end_time: String,
+    pub create_time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoke_time: Option<String>,
+}
+
+/// A signed-in browser or phone: a session or a claimed guest device.
+#[derive(Debug, Clone, Serialize)]
+pub struct Device {
+    pub path: String,
+    pub id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub create_time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Passkey {
+    pub path: String,
+    pub id: String,
+    pub display_name: String,
+    pub create_time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_time: Option<String>,
+    /// The library's serialized credential. Never sent to clients.
+    #[serde(skip)]
+    pub data: String,
+}
+
+/// A token as handed to the caller, once.
+#[derive(Debug, Clone, Serialize)]
+pub struct IssuedToken {
+    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire_time: Option<String>,
+    pub principal: String,
+}
+
+fn person_id(path: &str) -> Result<&str> {
+    path.strip_prefix("people/")
+        .filter(|id| ids::validate(id).is_ok())
+        .ok_or_else(|| Error::invalid(format!("\"{path}\" is not a person path like people/june")))
+}
+
+fn issue(
+    conn: &Connection,
+    kind: &str,
+    principal: &str,
+    ttl: Option<i64>,
+    device_name: Option<&str>,
+    invite: Option<&str>,
+) -> Result<IssuedToken> {
+    let (prefix, letter) = match kind {
+        "session" => ("ss", 's'),
+        "device" => ("dv", 'd'),
+        "app" => ("ak", 'a'),
+        _ => return Err(Error::Internal(format!("unknown token kind {kind}"))),
+    };
+    let secret = new_secret(letter);
+    let expire_time = ttl.map(timefmt::after);
+    conn.execute(
+        "INSERT INTO tokens (id, hash, kind, principal, device_name, invite, create_time, expire_time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            ids::generate(prefix),
+            hash_secret(&secret),
+            kind,
+            principal,
+            device_name,
+            invite,
+            timefmt::now(),
+            expire_time
+        ],
+    )?;
+    Ok(IssuedToken {
+        token: secret,
+        expire_time,
+        principal: principal.to_string(),
+    })
+}
+
+fn person_role(conn: &Connection, id: &str) -> Result<Option<Role>> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT data, delete_time FROM records WHERE collection = 'people' AND id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((data, None)) => serde_json::from_str::<Value>(&data)
+            .ok()
+            .and_then(|v| v.get("role").and_then(Value::as_str).and_then(Role::parse)),
+        _ => None,
+    })
+}
+
+impl Store {
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn needs_setup(&self) -> Result<bool> {
+        Ok(self.setting("setup_time")?.is_none())
+    }
+
+    /// First run: names the Homestead, creates the first admin and returns a
+    /// short session so they can add a passkey. Works once.
+    pub fn complete_setup(
+        &self,
+        homestead_name: &str,
+        admin_id: &str,
+        display_name: &str,
+    ) -> Result<IssuedToken> {
+        if !self.needs_setup()? {
+            return Err(Error::FailedPrecondition(
+                "this Homestead is already set up".into(),
+            ));
+        }
+        if homestead_name.trim().is_empty() {
+            return Err(Error::invalid("the Homestead needs a name"));
+        }
+        self.create(
+            "people",
+            Some(admin_id),
+            json!({"display_name": display_name, "role": "admin"}),
+            "setup",
+        )?;
+        let conn = self.conn();
+        Self::set_setting(&conn, "homestead_name", homestead_name.trim())?;
+        Self::set_setting(&conn, "setup_time", &timefmt::now())?;
+        issue(
+            &conn,
+            "session",
+            &format!("people/{admin_id}"),
+            Some(SETUP_SESSION_SECONDS),
+            None,
+            None,
+        )
+    }
+
+    /// Resolves a bearer token to its caller, and slides its expiry forward.
+    pub fn authenticate(&self, token: &str) -> Result<Principal> {
+        let unauthenticated = || Error::Unauthenticated("sign in again".into());
+        let conn = self.conn();
+        let row: Option<(String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, kind, principal, expire_time FROM tokens
+                 WHERE hash = ?1 AND revoke_time IS NULL",
+                params![hash_secret(token)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (id, kind, principal, expire_time) = row.ok_or_else(unauthenticated)?;
+        let now = timefmt::now();
+        if expire_time.as_deref().is_some_and(|t| t <= now.as_str()) {
+            return Err(unauthenticated());
+        }
+
+        let resolved = if let Some(person) = principal.strip_prefix("people/") {
+            let role = person_role(&conn, person)?.ok_or_else(unauthenticated)?;
+            Principal::Person {
+                id: person.to_string(),
+                role,
+            }
+        } else if let Some(app) = principal.strip_prefix("apps/") {
+            let scopes: Option<String> = conn
+                .query_row(
+                    "SELECT scopes FROM apps WHERE id = ?1 AND delete_time IS NULL",
+                    params![app],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let scopes = serde_json::from_str(&scopes.ok_or_else(unauthenticated)?)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+            Principal::App {
+                id: app.to_string(),
+                scopes,
+            }
+        } else {
+            return Err(unauthenticated());
+        };
+
+        let slide = match kind.as_str() {
+            "device" => Some(DEVICE_SECONDS),
+            // Setup sessions keep their short expiry until a real sign-in.
+            "session"
+                if expire_time
+                    .as_deref()
+                    .is_some_and(|t| t > timefmt::after(SETUP_SESSION_SECONDS * 2).as_str()) =>
+            {
+                Some(SESSION_SECONDS)
+            }
+            _ => None,
+        };
+        conn.execute(
+            "UPDATE tokens SET last_used_time = ?2, expire_time = COALESCE(?3, expire_time) WHERE id = ?1",
+            params![id, now, slide.map(timefmt::after)],
+        )?;
+        Ok(resolved)
+    }
+
+    /// Starts a full session for a person, after a passkey sign-in.
+    pub fn start_session(&self, person: &str, device_name: Option<&str>) -> Result<IssuedToken> {
+        let conn = self.conn();
+        person_role(&conn, person_id(person)?)?
+            .ok_or_else(|| Error::NotFound(format!("{person} not found")))?;
+        issue(
+            &conn,
+            "session",
+            person,
+            Some(SESSION_SECONDS),
+            device_name,
+            None,
+        )
+    }
+
+    /// Revokes the token itself, for signing out.
+    pub fn revoke_token(&self, token: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE tokens SET revoke_time = ?2 WHERE hash = ?1 AND revoke_time IS NULL",
+            params![hash_secret(token), timefmt::now()],
+        )?;
+        Ok(())
+    }
+
+    // Apps
+
+    pub fn create_app(
+        &self,
+        id: Option<&str>,
+        display_name: &str,
+        scopes: Vec<String>,
+    ) -> Result<App> {
+        validate_scopes(&scopes)?;
+        if display_name.trim().is_empty() {
+            return Err(Error::invalid("an app needs a display_name"));
+        }
+        let id = match id {
+            Some(id) => {
+                ids::validate(id)?;
+                id.to_string()
+            }
+            None => ids::generate("ap"),
+        };
+        let conn = self.conn();
+        let exists: Option<i64> = conn
+            .query_row("SELECT 1 FROM apps WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if exists.is_some() {
+            return Err(Error::AlreadyExists(format!("apps/{id} already exists")));
+        }
+        let now = timefmt::now();
+        conn.execute(
+            "INSERT INTO apps (id, display_name, scopes, create_time) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                id,
+                display_name.trim(),
+                serde_json::to_string(&scopes).expect("json"),
+                now
+            ],
+        )?;
+        Ok(App {
+            path: format!("apps/{id}"),
+            id,
+            display_name: display_name.trim().into(),
+            scopes,
+            create_time: now,
+        })
+    }
+
+    pub fn apps(&self) -> Result<Vec<App>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, display_name, scopes, create_time FROM apps WHERE delete_time IS NULL ORDER BY create_time, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let scopes: String = r.get(2)?;
+            Ok(App {
+                path: format!("apps/{id}"),
+                id,
+                display_name: r.get(1)?,
+                scopes: serde_json::from_str(&scopes).unwrap_or_default(),
+                create_time: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn app(&self, id: &str) -> Result<App> {
+        self.apps()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| Error::NotFound(format!("apps/{id} not found")))
+    }
+
+    /// Issues a new token for an app. It's shown once.
+    pub fn issue_app_token(&self, id: &str) -> Result<IssuedToken> {
+        self.app(id)?;
+        issue(&self.conn(), "app", &format!("apps/{id}"), None, None, None)
+    }
+
+    /// Removes an app and revokes all its tokens.
+    pub fn delete_app(&self, id: &str) -> Result<()> {
+        self.app(id)?;
+        let conn = self.conn();
+        let now = timefmt::now();
+        conn.execute(
+            "UPDATE apps SET delete_time = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        conn.execute(
+            "UPDATE tokens SET revoke_time = ?2 WHERE principal = ?1 AND revoke_time IS NULL",
+            params![format!("apps/{id}"), now],
+        )?;
+        Ok(())
+    }
+
+    // Invites
+
+    /// Makes an invite link secret for a person. The secret is shown once.
+    pub fn create_invite(
+        &self,
+        person: &str,
+        max_devices: Option<i64>,
+    ) -> Result<(Invite, String)> {
+        let pid = person_id(person)?;
+        let max_devices = max_devices.unwrap_or(DEFAULT_INVITE_DEVICES);
+        if !(1..=10).contains(&max_devices) {
+            return Err(Error::invalid("max_devices must be between 1 and 10"));
+        }
+        let conn = self.conn();
+        person_role(&conn, pid)?.ok_or_else(|| Error::NotFound(format!("{person} not found")))?;
+        let id = ids::generate("iv");
+        let secret = ids::random(32);
+        let now = timefmt::now();
+        let claim_end_time = timefmt::after(INVITE_CLAIM_SECONDS);
+        conn.execute(
+            "INSERT INTO invites (id, person, secret_hash, max_devices, claim_end_time, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, person, hash_secret(&secret), max_devices, claim_end_time, now],
+        )?;
+        let invite = Invite {
+            path: format!("invites/{id}"),
+            id,
+            person: person.to_string(),
+            max_devices,
+            claimed_devices: 0,
+            claim_end_time,
+            create_time: now,
+            revoke_time: None,
+        };
+        Ok((invite, secret))
+    }
+
+    pub fn invites(&self) -> Result<Vec<Invite>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, person, max_devices, claimed, claim_end_time, create_time, revoke_time
+             FROM invites ORDER BY create_time DESC, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            Ok(Invite {
+                path: format!("invites/{id}"),
+                id,
+                person: r.get(1)?,
+                max_devices: r.get(2)?,
+                claimed_devices: r.get(3)?,
+                claim_end_time: r.get(4)?,
+                create_time: r.get(5)?,
+                revoke_time: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn revoke_invite(&self, id: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE invites SET revoke_time = ?2 WHERE id = ?1 AND revoke_time IS NULL",
+            params![id, timefmt::now()],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!(
+                "invites/{id} not found or already revoked"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A guest's device opens an invite link and taps the button: it gets a
+    /// long-lived device token. Each invite works on a few devices, for a day.
+    pub fn claim_invite(
+        &self,
+        id: &str,
+        secret: &str,
+        device_name: Option<&str>,
+    ) -> Result<IssuedToken> {
+        let ask = || {
+            Error::FailedPrecondition(
+                "this link no longer works; ask your family for a new one".into(),
+            )
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let row: Option<(String, String, i64, i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT person, secret_hash, max_devices, claimed, claim_end_time, revoke_time
+                 FROM invites WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (person, secret_hash, max_devices, claimed, claim_end, revoked) =
+            row.ok_or_else(ask)?;
+        if !constant_time_eq(&secret_hash, &hash_secret(secret)) {
+            return Err(ask());
+        }
+        if revoked.is_some() || claim_end <= timefmt::now() || claimed >= max_devices {
+            return Err(ask());
+        }
+        person_role(&tx, person_id(&person)?)?.ok_or_else(ask)?;
+        tx.execute(
+            "UPDATE invites SET claimed = claimed + 1 WHERE id = ?1",
+            params![id],
+        )?;
+        let token = issue(
+            &tx,
+            "device",
+            &person,
+            Some(DEVICE_SECONDS),
+            device_name,
+            Some(id),
+        )?;
+        tx.commit()?;
+        Ok(token)
+    }
+
+    // Devices
+
+    /// Signed-in sessions and claimed devices for a person.
+    pub fn devices(&self, person: &str) -> Result<Vec<Device>> {
+        person_id(person)?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, device_name, create_time, last_used_time, expire_time FROM tokens
+             WHERE principal = ?1 AND kind IN ('session', 'device') AND revoke_time IS NULL
+               AND (expire_time IS NULL OR expire_time > ?2)
+             ORDER BY create_time DESC",
+        )?;
+        let rows = stmt.query_map(params![person, timefmt::now()], |r| {
+            let id: String = r.get(0)?;
+            Ok(Device {
+                path: format!("{person}/devices/{id}"),
+                id,
+                kind: r.get(1)?,
+                display_name: r.get(2)?,
+                create_time: r.get(3)?,
+                last_used_time: r.get(4)?,
+                expire_time: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn remove_device(&self, person: &str, id: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "UPDATE tokens SET revoke_time = ?3
+             WHERE principal = ?1 AND id = ?2 AND kind IN ('session', 'device') AND revoke_time IS NULL",
+            params![person, id, timefmt::now()],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("{person}/devices/{id} not found")));
+        }
+        Ok(())
+    }
+
+    /// The "Revoke all access" button: every session, device and open invite.
+    pub fn revoke_all_access(&self, person: &str) -> Result<()> {
+        person_id(person)?;
+        let conn = self.conn();
+        let now = timefmt::now();
+        conn.execute(
+            "UPDATE tokens SET revoke_time = ?2 WHERE principal = ?1 AND revoke_time IS NULL",
+            params![person, now],
+        )?;
+        conn.execute(
+            "UPDATE invites SET revoke_time = ?2 WHERE person = ?1 AND revoke_time IS NULL",
+            params![person, now],
+        )?;
+        Ok(())
+    }
+
+    // Passkeys
+
+    /// A stable random handle for the person, which passkeys are bound to.
+    pub fn passkey_handle(&self, person: &str) -> Result<String> {
+        person_id(person)?;
+        let conn = self.conn();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT handle FROM passkey_users WHERE person = ?1",
+                params![person],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(h) = existing {
+            return Ok(h);
+        }
+        let handle = ids::random(32);
+        conn.execute(
+            "INSERT INTO passkey_users (person, handle) VALUES (?1, ?2)",
+            params![person, handle],
+        )?;
+        Ok(handle)
+    }
+
+    pub fn add_passkey(&self, person: &str, display_name: &str, data: &str) -> Result<Passkey> {
+        let conn = self.conn();
+        person_role(&conn, person_id(person)?)?
+            .ok_or_else(|| Error::NotFound(format!("{person} not found")))?;
+        let id = ids::generate("pk");
+        let now = timefmt::now();
+        conn.execute(
+            "INSERT INTO passkeys (id, person, display_name, data, create_time) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, person, display_name, data, now],
+        )?;
+        Ok(Passkey {
+            path: format!("{person}/passkeys/{id}"),
+            id,
+            display_name: display_name.into(),
+            create_time: now,
+            last_used_time: None,
+            data: data.into(),
+        })
+    }
+
+    pub fn passkeys(&self, person: &str) -> Result<Vec<Passkey>> {
+        person_id(person)?;
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, display_name, data, create_time, last_used_time FROM passkeys
+             WHERE person = ?1 ORDER BY create_time",
+        )?;
+        let rows = stmt.query_map(params![person], |r| {
+            let id: String = r.get(0)?;
+            Ok(Passkey {
+                path: format!("{person}/passkeys/{id}"),
+                id,
+                display_name: r.get(1)?,
+                data: r.get(2)?,
+                create_time: r.get(3)?,
+                last_used_time: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Saves a passkey after use: its sign counter may have changed.
+    pub fn touch_passkey(&self, person: &str, id: &str, data: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE passkeys SET data = ?3, last_used_time = ?4 WHERE person = ?1 AND id = ?2",
+            params![person, id, data, timefmt::now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_passkey(&self, person: &str, id: &str) -> Result<()> {
+        let n = self.conn().execute(
+            "DELETE FROM passkeys WHERE person = ?1 AND id = ?2",
+            params![person, id],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound(format!("{person}/passkeys/{id} not found")));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_up() -> (Store, IssuedToken) {
+        let store = Store::open_in_memory().unwrap();
+        let token = store
+            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .unwrap();
+        (store, token)
+    }
+
+    #[test]
+    fn setup_runs_once_and_signs_in_the_admin() {
+        let (store, token) = set_up();
+        assert!(token.token.starts_with("hss_"));
+        assert_eq!(
+            store.authenticate(&token.token).unwrap(),
+            Principal::Person {
+                id: "alex".into(),
+                role: Role::Admin
+            }
+        );
+        assert_eq!(
+            store.setting("homestead_name").unwrap().as_deref(),
+            Some("Ellis Homestead")
+        );
+        assert!(store.complete_setup("Again", "sam", "Sam").is_err());
+    }
+
+    #[test]
+    fn bad_and_revoked_tokens_fail() {
+        let (store, token) = set_up();
+        assert!(matches!(
+            store.authenticate("hss_nope"),
+            Err(Error::Unauthenticated(_))
+        ));
+        store.revoke_token(&token.token).unwrap();
+        assert!(store.authenticate(&token.token).is_err());
+    }
+
+    #[test]
+    fn apps_get_scoped_tokens() {
+        let (store, _) = set_up();
+        assert!(store
+            .create_app(Some("finance"), "Finance", vec!["receipts:destroy".into()])
+            .is_err());
+        store
+            .create_app(
+                Some("finance"),
+                "Finance",
+                vec!["receipts:read".into(), "transactions:write".into()],
+            )
+            .unwrap();
+        let token = store.issue_app_token("finance").unwrap();
+        let app = store.authenticate(&token.token).unwrap();
+        assert!(app.can(Access::Read, "receipts"));
+        assert!(!app.can(Access::Write, "receipts"));
+        assert!(app.can(Access::Write, "transactions"));
+        assert!(!app.can(Access::Read, "photos"));
+        assert!(!app.can_see_owner("people/alex"));
+
+        store.delete_app("finance").unwrap();
+        assert!(store.authenticate(&token.token).is_err());
+    }
+
+    #[test]
+    fn invites_work_on_a_few_devices_then_stop() {
+        let (store, _) = set_up();
+        store
+            .create(
+                "people",
+                Some("june"),
+                json!({"display_name": "Grandma June", "role": "guest"}),
+                "people/alex",
+            )
+            .unwrap();
+        let (invite, secret) = store.create_invite("people/june", Some(2)).unwrap();
+        assert!(store.claim_invite(&invite.id, "wrong", None).is_err());
+        let phone = store
+            .claim_invite(&invite.id, &secret, Some("iPhone"))
+            .unwrap();
+        store
+            .claim_invite(&invite.id, &secret, Some("iPad"))
+            .unwrap();
+        assert!(store
+            .claim_invite(&invite.id, &secret, Some("someone else"))
+            .is_err());
+
+        let june = store.authenticate(&phone.token).unwrap();
+        assert!(!june.can(Access::Read, "photos"));
+        assert_eq!(store.devices("people/june").unwrap().len(), 2);
+
+        store.revoke_all_access("people/june").unwrap();
+        assert!(store.authenticate(&phone.token).is_err());
+        assert!(store.devices("people/june").unwrap().is_empty());
+    }
+
+    #[test]
+    fn members_see_household_and_their_own() {
+        let member = Principal::Person {
+            id: "maya".into(),
+            role: Role::Member,
+        };
+        assert!(member
+            .check(Access::Write, "receipts", Some("household"))
+            .is_ok());
+        assert!(member
+            .check(Access::Write, "receipts", Some("people/maya"))
+            .is_ok());
+        assert!(member
+            .check(Access::Read, "receipts", Some("people/alex"))
+            .is_err());
+        assert!(member.check(Access::Write, "people", None).is_err());
+        assert!(member
+            .check(Access::Read, "people", Some("household"))
+            .is_ok());
+    }
+
+    #[test]
+    fn deleting_a_person_signs_them_out() {
+        let (store, _) = set_up();
+        store
+            .create(
+                "people",
+                Some("sam"),
+                json!({"display_name": "Sam", "role": "member"}),
+                "people/alex",
+            )
+            .unwrap();
+        let t = store.start_session("people/sam", Some("Laptop")).unwrap();
+        store.authenticate(&t.token).unwrap();
+        store.delete("people", "sam", None, "people/alex").unwrap();
+        assert!(store.authenticate(&t.token).is_err());
+    }
+
+    #[test]
+    fn passkeys_store_and_update() {
+        let (store, _) = set_up();
+        let h1 = store.passkey_handle("people/alex").unwrap();
+        assert_eq!(h1, store.passkey_handle("people/alex").unwrap());
+        let pk = store.add_passkey("people/alex", "MacBook", "{}").unwrap();
+        store
+            .touch_passkey("people/alex", &pk.id, "{\"n\":1}")
+            .unwrap();
+        assert_eq!(store.passkeys("people/alex").unwrap()[0].data, "{\"n\":1}");
+        store.delete_passkey("people/alex", &pk.id).unwrap();
+        assert!(store.passkeys("people/alex").unwrap().is_empty());
+    }
+}

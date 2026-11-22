@@ -5,6 +5,12 @@ use thiserror::Error;
 pub enum Error {
     #[error("{0}")]
     InvalidArgument(String),
+    /// No valid credentials were given.
+    #[error("{0}")]
+    Unauthenticated(String),
+    /// The caller is signed in but not allowed to do this.
+    #[error("{0}")]
+    PermissionDenied(String),
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]

@@ -123,6 +123,8 @@ pub struct ListParams {
     pub filter: Option<String>,
     pub order_by: Option<String>,
     pub show_deleted: bool,
+    /// Only return records with one of these owners. `None` means any owner.
+    pub owners: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -159,12 +161,13 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::auth::SCHEMA)?;
         Ok(Store {
             conn: Mutex::new(conn),
         })
     }
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("store lock poisoned")
     }
 
@@ -256,6 +259,17 @@ impl Store {
         let mut values: Vec<SqlValue> = vec![SqlValue::Text(collection.to_string())];
         if !params.show_deleted {
             sql.push_str(" AND delete_time IS NULL");
+        }
+        if let Some(owners) = &params.owners {
+            if owners.is_empty() {
+                return Ok(ListResult {
+                    results: Vec::new(),
+                    next_page_token: None,
+                });
+            }
+            let marks = vec!["?"; owners.len()].join(", ");
+            sql.push_str(&format!(" AND owner IN ({marks})"));
+            values.extend(owners.iter().cloned().map(SqlValue::Text));
         }
         if let Some(f) = params.filter.as_deref().filter(|f| !f.trim().is_empty()) {
             let cond = filter::compile(f, &Columns)?;

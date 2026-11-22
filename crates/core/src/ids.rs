@@ -11,13 +11,15 @@ const ALPHABET: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
 const RANDOM_LEN: usize = 8;
 
 pub fn generate(prefix: &str) -> String {
+    format!("{prefix}{}", random(RANDOM_LEN))
+}
+
+/// `len` random characters from an unambiguous lowercase alphabet.
+pub fn random(len: usize) -> String {
     let mut rng = rand::thread_rng();
-    let mut id = String::with_capacity(prefix.len() + RANDOM_LEN);
-    id.push_str(prefix);
-    for _ in 0..RANDOM_LEN {
-        id.push(ALPHABET[rng.gen_range(0..ALPHABET.len())] as char);
-    }
-    id
+    (0..len)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
 }
 
 /// Checks a caller-chosen ID against the AEP-122 rules.

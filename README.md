@@ -7,8 +7,8 @@ place, runs personal apps (usually built by an AI agent), and lets the people
 you choose use them. Relatives can open an invite without installing
 anything, as long as you open the front door.
 
-This repo is early. Today it has the core data store and its API. The desktop
-app, the relay ("front door"), sharing and agents come next. See
+This repo is early. Today it has the core data store, its API and sign-in.
+The desktop app, the relay ("front door"), sharing and agents come next. See
 [docs/architecture.md](docs/architecture.md) for the design.
 
 ## Layout
@@ -25,33 +25,48 @@ app, the relay ("front door"), sharing and agents come next. See
 cargo run -p homestead-hub -- --db homestead.db --listen 127.0.0.1:8787
 ```
 
-Then try it:
+On first run it prints a one-time setup code. Use it to name the Homestead
+and create the first admin. You get back a short session (1 hour) for adding
+a passkey:
 
 ```sh
-# Create a receipt with a chosen ID
-curl -X POST 'localhost:8787/v1/receipts?id=costco-oct-9' \
+TOKEN=$(curl -s -X POST localhost:8787/v1/homestead:setup \
   -H 'content-type: application/json' \
-  -H 'x-homestead-actor: shopping' \
+  -d '{"setup_code":"<code>","homestead_name":"Ellis Homestead",
+       "admin_id":"alex","display_name":"Alex"}' | jq -r .token)
+
+# Give an app its own scoped token
+curl -X POST 'localhost:8787/v1/apps?id=shopping' -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"display_name":"Shopping","scopes":["receipts:write"]}'
+APP=$(curl -s -X POST localhost:8787/v1/apps/shopping:issueToken \
+  -H "authorization: Bearer $TOKEN" | jq -r .token)
+
+# The app creates a receipt
+curl -X POST 'localhost:8787/v1/receipts?id=costco-oct-9' -H "authorization: Bearer $APP" \
+  -H 'content-type: application/json' \
   -d '{"merchant":"Costco","purchase_time":"2026-10-09T10:30:00-07:00",
        "total":{"amount":412.88,"currency_code":"USD"},
        "ext":{"shopping":{"list":"Weekly groceries"}}}'
 
-# Add a field from another app, guarded by the ETag
-curl -X PATCH localhost:8787/v1/receipts/costco-oct-9 \
+# Change it, guarded by the ETag
+curl -X PATCH localhost:8787/v1/receipts/costco-oct-9 -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/merge-patch+json' -H 'if-match: "r1"' \
-  -H 'x-homestead-actor: finance' \
   -d '{"ext":{"finance":{"category":"Groceries"}}}'
 
 # Search with a CEL filter
-curl -G localhost:8787/v1/receipts \
+curl -G localhost:8787/v1/receipts -H "authorization: Bearer $TOKEN" \
   --data-urlencode 'filter=merchant == "Costco" && total.amount > 100' \
   --data-urlencode 'order_by=-purchase_time'
 
 # History, delete and restore
-curl localhost:8787/v1/receipts/costco-oct-9/revisions
-curl -X DELETE localhost:8787/v1/receipts/costco-oct-9
-curl -X POST localhost:8787/v1/receipts/costco-oct-9:undelete
+curl localhost:8787/v1/receipts/costco-oct-9/revisions -H "authorization: Bearer $TOKEN"
+curl -X DELETE localhost:8787/v1/receipts/costco-oct-9 -H "authorization: Bearer $TOKEN"
+curl -X POST localhost:8787/v1/receipts/costco-oct-9:undelete -H "authorization: Bearer $TOKEN"
 ```
+
+Passkeys need a browser or the desktop app. The tests in
+`crates/hub/tests/api.rs` run the whole flow with a software passkey.
 
 ## Test
 
@@ -76,6 +91,22 @@ still to be tested.
 | Undelete | `POST /v1/{collection}/{id}:undelete` |
 | Revisions | `GET /v1/{collection}/{id}/revisions` |
 | Types | `GET /v1/types` |
+
+Sign-in and access (see `crates/hub/src/auth.rs`):
+
+| What | Route |
+| --- | --- |
+| Setup state | `GET /v1/homestead` |
+| First-run setup | `POST /v1/homestead:setup` |
+| Add a passkey | `POST /v1/people/{id}:startPasskeyRegistration`, then `:finishPasskeyRegistration` |
+| Sign in | `POST /v1/sessions:startPasskeySignIn`, then `sessions:finishPasskeySignIn` |
+| Sign out, who am I | `POST /v1/sessions:signOut`, `GET /v1/sessions/current` |
+| Apps and their tokens | `/v1/apps`, `POST /v1/apps/{id}:issueToken` |
+| Invites | `/v1/invites`, `POST /v1/invites/{id}:claim` |
+| Devices and passkeys | `/v1/people/{id}/devices`, `/v1/people/{id}/passkeys` |
+| Revoke all access | `POST /v1/people/{id}:revokeAllAccess` |
+
+Send tokens as `Authorization: Bearer <token>`.
 
 Collections: `people`, `photos`, `events`, `receipts`, `transactions`,
 `places`, `documents`. Errors are RFC 9457 problem details.

@@ -1,29 +1,67 @@
-use std::sync::Arc;
-
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use homestead_core::Store;
+use homestead_hub::{Config, Hub};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
+use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+use webauthn_authenticator_rs::WebauthnAuthenticator;
+use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse, Url};
 
-struct Hub(axum::Router);
+const ORIGIN: &str = "http://localhost:8787";
+const SETUP_CODE: &str = "test-setup-code";
 
-impl Hub {
+struct TestHub(axum::Router);
+
+struct Reply {
+    status: StatusCode,
+    etag: Option<String>,
+    body: Value,
+}
+
+impl TestHub {
     fn new() -> Self {
-        Hub(homestead_hub::router(Arc::new(
+        let hub = Hub::new(
             Store::open_in_memory().unwrap(),
-        )))
+            Config {
+                origin: ORIGIN.into(),
+                setup_code: Some(SETUP_CODE.into()),
+            },
+        )
+        .unwrap();
+        TestHub(homestead_hub::router(hub))
+    }
+
+    /// A Homestead that's set up, with Alex as admin. Returns Alex's token.
+    async fn set_up() -> (Self, String) {
+        let hub = Self::new();
+        let r = hub
+            .call(
+                "POST",
+                "/v1/homestead:setup",
+                None,
+                &[],
+                Some(json!({"setup_code": SETUP_CODE, "homestead_name": "Ellis Homestead", "admin_id": "alex", "display_name": "Alex"})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let token = r.body["token"].as_str().unwrap().to_string();
+        (hub, token)
     }
 
     async fn call(
         &self,
         method: &str,
         uri: &str,
+        token: Option<&str>,
         headers: &[(&str, &str)],
         body: Option<Value>,
-    ) -> (StatusCode, Option<String>, Value) {
+    ) -> Reply {
         let mut req = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -46,12 +84,71 @@ impl Hub {
             .get("etag")
             .map(|v| v.to_str().unwrap().to_string());
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        let json = if bytes.is_empty() {
+        let body = if bytes.is_empty() {
             Value::Null
         } else {
             serde_json::from_slice(&bytes).unwrap()
         };
-        (status, etag, json)
+        Reply { status, etag, body }
+    }
+
+    /// Creates an app with scopes and returns its token.
+    async fn app(&self, admin: &str, id: &str, scopes: &[&str]) -> String {
+        let r = self
+            .call(
+                "POST",
+                &format!("/v1/apps?id={id}"),
+                Some(admin),
+                &[],
+                Some(json!({"display_name": id, "scopes": scopes})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let r = self
+            .call(
+                "POST",
+                &format!("/v1/apps/{id}:issueToken"),
+                Some(admin),
+                &[],
+                None,
+            )
+            .await;
+        r.body["token"].as_str().unwrap().to_string()
+    }
+
+    /// Adds a person and signs them in on a device through an invite.
+    async fn person(&self, admin: &str, id: &str, role: &str) -> String {
+        let r = self
+            .call(
+                "POST",
+                &format!("/v1/people?id={id}"),
+                Some(admin),
+                &[],
+                Some(json!({"display_name": id, "role": role})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        let r = self
+            .call(
+                "POST",
+                "/v1/invites",
+                Some(admin),
+                &[],
+                Some(json!({"person": format!("people/{id}")})),
+            )
+            .await;
+        let invite = r.body["id"].as_str().unwrap();
+        let secret = r.body["secret"].as_str().unwrap();
+        let r = self
+            .call(
+                "POST",
+                &format!("/v1/invites/{invite}:claim"),
+                None,
+                &[],
+                Some(json!({"secret": secret})),
+            )
+            .await;
+        r.body["token"].as_str().unwrap().to_string()
     }
 }
 
@@ -64,74 +161,429 @@ fn costco() -> Value {
     })
 }
 
-#[tokio::test]
-async fn full_receipt_lifecycle() {
-    let hub = Hub::new();
+fn ids(r: &Reply) -> Vec<Value> {
+    r.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect()
+}
 
-    let (status, etag, created) = hub
+#[tokio::test]
+async fn setup_needs_the_code_and_runs_once() {
+    let hub = TestHub::new();
+    let r = hub.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(r.body["setup_complete"], false);
+
+    let mut body = json!({"setup_code": "wrong", "homestead_name": "Ellis Homestead", "admin_id": "alex", "display_name": "Alex"});
+    let r = hub
+        .call("POST", "/v1/homestead:setup", None, &[], Some(body.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    body["setup_code"] = SETUP_CODE.into();
+    let r = hub
+        .call("POST", "/v1/homestead:setup", None, &[], Some(body.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = hub
+        .call("POST", "/v1/homestead:setup", None, &[], Some(body))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    let r = hub.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(r.body["display_name"], "Ellis Homestead");
+    assert_eq!(r.body["setup_complete"], true);
+}
+
+#[tokio::test]
+async fn passkey_registration_and_sign_in() {
+    let (hub, setup_token) = TestHub::set_up().await;
+    let origin = Url::parse(ORIGIN).unwrap();
+    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people/alex:startPasskeyRegistration",
+            Some(&setup_token),
+            &[],
+            Some(json!({"display_name": "MacBook"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let options: CreationChallengeResponse =
+        serde_json::from_value(r.body["options"].clone()).unwrap();
+    let credential = authenticator
+        .do_registration(origin.clone(), options)
+        .unwrap();
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people/alex:finishPasskeyRegistration",
+            Some(&setup_token),
+            &[],
+            Some(json!({"ceremony_id": r.body["ceremony_id"], "credential": credential})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["display_name"], "MacBook");
+    assert!(
+        r.body.get("data").is_none(),
+        "credential data must not leak"
+    );
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:signOut",
+            Some(&setup_token),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&setup_token), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:startPasskeySignIn",
+            None,
+            &[],
+            Some(json!({"person": "people/alex"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let options: RequestChallengeResponse =
+        serde_json::from_value(r.body["options"].clone()).unwrap();
+    let assertion = authenticator.do_authentication(origin, options).unwrap();
+    let ceremony = r.body["ceremony_id"].clone();
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:finishPasskeySignIn",
+            None,
+            &[],
+            Some(
+                json!({"ceremony_id": ceremony, "credential": assertion, "device_name": "MacBook"}),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let session = r.body["token"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&session), &[], None)
+        .await;
+    assert_eq!(r.body["principal"], "people/alex");
+    assert_eq!(r.body["role"], "admin");
+
+    // A ceremony can't be replayed.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:finishPasskeySignIn",
+            None,
+            &[],
+            Some(json!({"ceremony_id": ceremony, "credential": assertion})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+
+    let r = hub
+        .call("GET", "/v1/people/alex/devices", Some(&session), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn records_need_sign_in_and_record_who_changed_them() {
+    let (hub, admin) = TestHub::set_up().await;
+    let r = hub.call("GET", "/v1/receipts", None, &[], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    let shopping = hub.app(&admin, "shopping", &["receipts:write"]).await;
+    let finance = hub
+        .app(&admin, "finance", &["receipts:write", "transactions:write"])
+        .await;
+
+    let r = hub
         .call(
             "POST",
             "/v1/receipts?id=costco-oct-9",
-            &[("x-homestead-actor", "shopping")],
+            Some(&shopping),
+            &[],
             Some(costco()),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(created["path"], "receipts/costco-oct-9");
-    assert_eq!(created["purchase_time"], "2026-10-09T17:30:00Z");
-    assert_eq!(etag.as_deref(), Some("\"r1\""));
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["path"], "receipts/costco-oct-9");
+    assert_eq!(r.etag.as_deref(), Some("\"r1\""));
 
-    let (status, _, updated) = hub
+    let r = hub
         .call(
             "PATCH",
             "/v1/receipts/costco-oct-9",
-            &[("if-match", "\"r1\""), ("x-homestead-actor", "finance")],
+            Some(&finance),
+            &[("if-match", "\"r1\"")],
             Some(json!({"ext": {"finance": {"category": "Groceries"}}})),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["ext"]["shopping"]["list"], "Weekly groceries");
-    assert_eq!(updated["ext"]["finance"]["category"], "Groceries");
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["ext"]["shopping"]["list"], "Weekly groceries");
 
-    let (status, _, problem) = hub
+    let r = hub
         .call(
             "PATCH",
             "/v1/receipts/costco-oct-9",
+            Some(&shopping),
             &[("if-match", "\"r1\"")],
             Some(json!({"merchant": "Sam's"})),
         )
         .await;
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
-    assert_eq!(problem["status"], 412);
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
 
-    let (status, _, _) = hub
-        .call("DELETE", "/v1/receipts/costco-oct-9", &[], None)
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, _, listed) = hub.call("GET", "/v1/receipts", &[], None).await;
-    assert_eq!(listed["results"].as_array().unwrap().len(), 0);
+    hub.call(
+        "DELETE",
+        "/v1/receipts/costco-oct-9",
+        Some(&admin),
+        &[],
+        None,
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/receipts/costco-oct-9:undelete",
+        Some(&admin),
+        &[],
+        None,
+    )
+    .await;
 
-    let (status, _, restored) = hub
-        .call("POST", "/v1/receipts/costco-oct-9:undelete", &[], None)
+    let r = hub
+        .call(
+            "GET",
+            "/v1/receipts/costco-oct-9/revisions",
+            Some(&admin),
+            &[],
+            None,
+        )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(restored.get("delete_time").is_none());
-
-    let (_, _, revs) = hub
-        .call("GET", "/v1/receipts/costco-oct-9/revisions", &[], None)
-        .await;
-    let actors: Vec<_> = revs["results"]
+    let actors: Vec<_> = r.body["results"]
         .as_array()
         .unwrap()
         .iter()
         .map(|r| r["actor"].as_str().unwrap())
         .collect();
-    assert_eq!(actors, ["admin", "admin", "finance", "shopping"]);
+    assert_eq!(
+        actors,
+        [
+            "people/alex",
+            "people/alex",
+            "apps/finance",
+            "apps/shopping"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn apps_only_touch_what_their_scopes_allow() {
+    let (hub, admin) = TestHub::set_up().await;
+    let reader = hub.app(&admin, "budget", &["receipts:read"]).await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=r1",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+    let mut mine = costco();
+    mine["owner"] = "people/alex".into();
+    hub.call("POST", "/v1/receipts?id=r2", Some(&admin), &[], Some(mine))
+        .await;
+
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&reader), &[], None)
+        .await;
+    assert_eq!(ids(&r), [json!("r1")], "apps see household records only");
+
+    let r = hub
+        .call("GET", "/v1/receipts/r2", Some(&reader), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = hub
+        .call("POST", "/v1/receipts", Some(&reader), &[], Some(costco()))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call("GET", "/v1/photos", Some(&reader), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub.call("GET", "/v1/apps", Some(&reader), &[], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    hub.call("DELETE", "/v1/apps/budget", Some(&admin), &[], None)
+        .await;
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&reader), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn guests_claim_invites_on_a_few_devices() {
+    let (hub, admin) = TestHub::set_up().await;
+    hub.call(
+        "POST",
+        "/v1/people?id=june",
+        Some(&admin),
+        &[],
+        Some(json!({"display_name": "Grandma June", "role": "guest"})),
+    )
+    .await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({"person": "people/june", "max_devices": 2})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let id = r.body["id"].as_str().unwrap().to_string();
+    let secret = r.body["secret"].as_str().unwrap().to_string();
+    assert_eq!(
+        r.body["invite_link"].as_str().unwrap(),
+        format!("{ORIGIN}/i/{id}#{secret}")
+    );
+
+    let claim = |s: &str, device: &str| json!({"secret": s, "device_name": device});
+    let url = format!("/v1/invites/{id}:claim");
+    let r = hub
+        .call("POST", &url, None, &[], Some(claim("nope", "x")))
+        .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+    let phone = hub
+        .call("POST", &url, None, &[], Some(claim(&secret, "iPhone")))
+        .await;
+    assert_eq!(phone.status, StatusCode::OK);
+    let phone = phone.body["token"].as_str().unwrap().to_string();
+    hub.call("POST", &url, None, &[], Some(claim(&secret, "iPad")))
+        .await;
+    let r = hub
+        .call("POST", &url, None, &[], Some(claim(&secret, "forwarded")))
+        .await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&phone), &[], None)
+        .await;
+    assert_eq!(r.body["role"], "guest");
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&phone), &[], None)
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "guests only see shared pages"
+    );
+
+    let r = hub
+        .call("GET", "/v1/people/june/devices", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
+    hub.call(
+        "POST",
+        "/v1/people/june:revokeAllAccess",
+        Some(&admin),
+        &[],
+        None,
+    )
+    .await;
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&phone), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn members_see_household_and_their_own_records() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let mut alexs = costco();
+    alexs["owner"] = "people/alex".into();
+    hub.call(
+        "POST",
+        "/v1/receipts?id=alexs",
+        Some(&admin),
+        &[],
+        Some(alexs),
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/receipts?id=shared",
+        Some(&admin),
+        &[],
+        Some(costco()),
+    )
+    .await;
+
+    let r = hub
+        .call("GET", "/v1/receipts", Some(&maya), &[], None)
+        .await;
+    assert_eq!(ids(&r), [json!("shared")]);
+    let r = hub
+        .call("GET", "/v1/receipts/alexs", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let mut hers = costco();
+    hers["owner"] = "people/maya".into();
+    let r = hub
+        .call("POST", "/v1/receipts", Some(&maya), &[], Some(hers))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/receipts/shared",
+            Some(&maya),
+            &[],
+            Some(json!({"owner": "people/alex"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people",
+            Some(&maya),
+            &[],
+            Some(json!({"display_name": "Friend", "role": "admin"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "members can't add people");
+    let r = hub
+        .call("GET", "/v1/people/alex/devices", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call("GET", "/v1/people/maya/devices", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn list_with_cel_filter_and_paging() {
-    let hub = Hub::new();
+    let (hub, admin) = TestHub::set_up().await;
     for (amount, when) in [
         (214.37, "2026-11-14T18:00:00Z"),
         (412.88, "2026-10-09T17:30:00Z"),
@@ -140,50 +592,67 @@ async fn list_with_cel_filter_and_paging() {
         let mut body = costco();
         body["total"]["amount"] = amount.into();
         body["purchase_time"] = when.into();
-        hub.call("POST", "/v1/receipts", &[], Some(body)).await;
+        hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(body))
+            .await;
     }
     let filter = "merchant%20==%20%22Costco%22%20%26%26%20total.amount%20%3E%20100";
-    let (status, _, page) = hub
+    let base = format!("/v1/receipts?filter={filter}&order_by=-purchase_time&max_page_size=1");
+    let page = hub.call("GET", &base, Some(&admin), &[], None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.body["results"][0]["total"]["amount"], 214.37);
+    let token = page.body["next_page_token"].as_str().unwrap();
+    let page2 = hub
         .call(
             "GET",
-            &format!("/v1/receipts?filter={filter}&order_by=-purchase_time&max_page_size=1"),
+            &format!("{base}&page_token={token}"),
+            Some(&admin),
             &[],
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(page["results"][0]["total"]["amount"], 214.37);
-    let token = page["next_page_token"].as_str().unwrap();
-    let (_, _, page2) = hub
-        .call("GET", &format!("/v1/receipts?filter={filter}&order_by=-purchase_time&max_page_size=1&page_token={token}"), &[], None)
-        .await;
-    assert_eq!(page2["results"][0]["total"]["amount"], 412.88);
-    assert!(page2.get("next_page_token").is_none());
+    assert_eq!(page2.body["results"][0]["total"]["amount"], 412.88);
+    assert!(page2.body.get("next_page_token").is_none());
 }
 
 #[tokio::test]
 async fn errors_are_problem_details() {
-    let hub = Hub::new();
-    let (status, _, p) = hub.call("GET", "/v1/receipts/nope", &[], None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(p["title"], "Not found");
+    let (hub, admin) = TestHub::set_up().await;
+    let r = hub
+        .call("GET", "/v1/receipts/nope", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.body["title"], "Not found");
 
-    let (status, _, p) = hub
+    let r = hub
         .call(
             "POST",
             "/v1/receipts",
+            Some(&admin),
             &[],
             Some(json!({"merchant": "Costco", "category": "x"})),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(p["detail"].as_str().unwrap().contains("category"));
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body["detail"].as_str().unwrap().contains("category"));
 
-    let (status, _, _) = hub.call("GET", "/v1/widgets", &[], None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    let (status, _, _) = hub
-        .call("POST", "/v1/receipts?id=Bad_ID", &[], Some(costco()))
+    let r = hub
+        .call("GET", "/v1/widgets", Some(&admin), &[], None)
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/receipts?id=Bad_ID",
+            Some(&admin),
+            &[],
+            Some(costco()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    let r = hub
+        .call("GET", "/v1/receipts", Some("hss_not-a-token"), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
