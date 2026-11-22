@@ -40,6 +40,13 @@ works only at the desk.
 
 ## Turning it on
 
+In the console: **Settings → Anywhere, through the front door → Set up a
+front door**. The wizard offers your own DigitalOcean server (about $4 a
+month, nobody can read the traffic) or Cloudflare Tunnel (free, Cloudflare
+can see the traffic). It asks for a domain and a token, shows each step as
+it runs, and has **Remove the front door** afterwards. The sections below
+describe both, and the manual way with a relay address someone gave you:
+
 ```http
 PATCH /v1/homestead
 {"remote_access": "relay",
