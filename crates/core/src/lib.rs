@@ -17,6 +17,7 @@ pub mod filter;
 pub mod ids;
 pub mod merge;
 pub mod notify;
+pub mod proposal;
 pub mod schema;
 pub mod seed;
 pub mod share;

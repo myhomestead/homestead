@@ -258,3 +258,33 @@ POST /v1/sandboxes {"copy_apps": true, "sample_data": true}
   both the real apps and the hub.
 - Admins and apps with the `sandboxes:write` scope can make them. There are
   at most five, and each lasts two hours after its last use.
+
+## Proposals
+
+Agents (apps with `proposals:write`) and members don't change things
+directly. They propose, and an admin approves:
+
+```json
+POST /v1/proposals
+{"kind": "record_changes", "title": "Merge a duplicate Costco receipt",
+ "summary": "r2 matches r1 by merchant, date and total.",
+ "changes": [
+   {"op": "update", "path": "receipts/r1", "patch": {"ext": {"steward": {"merged_from": "receipts/r2"}}}},
+   {"op": "delete", "path": "receipts/r2"}
+ ]}
+
+POST /v1/proposals
+{"kind": "app_install", "title": "Install Chores", "files": {"manifest.json": "<base64>", ...}}
+```
+
+- The hub validates a proposal when it's made and stores a **preview**: the
+  install screen's permission list, or every record before and after.
+  Nothing changes yet. Admins get a note in their feed.
+- `POST /v1/proposals/{id}:approve` applies it through the normal checks.
+  If any change fails, the earlier ones are undone and it's marked `failed`.
+- `POST /v1/proposals/{id}:revert` undoes an applied proposal. It refuses
+  if someone changed those records since. Undoing a first install
+  uninstalls the app (keeping data); undoing an upgrade rolls back.
+- `:reject` takes an optional `reason`. The proposer can also withdraw.
+- Members can propose app installs only. A proposer can only touch records
+  it can read.
