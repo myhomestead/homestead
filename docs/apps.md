@@ -115,6 +115,22 @@ Bundles are sent as JSON, with every file base64-encoded:
 - Agents don't install apps directly. They propose installs, and an admin
   approves them.
 
+### Personal apps
+
+Anyone who isn't a guest can add an app for themselves, without an admin:
+send `"owner": "people/<you>"` with the bundle to `apps:previewInstall`
+and `apps:install`.
+
+- It's installed as `{id}-{person}` (`journal-maya`), so everyone can have
+  their own copy. Its `ext` names don't change, so its code doesn't either.
+- It sees and makes only its person's records. What it creates belongs to
+  them, and it never sees household records or anyone else's.
+- It can't ask for `*`, `people`, `proposals`, `sandboxes` or `schema`
+  scopes, or share pages with guests. Its messages go only to its person.
+- Only its person can open its pages, run it, read its state or data, or
+  upgrade it. Admins see that it exists and may remove it (keeping its
+  data), but can't read it or let it see more.
+
 ## Handlers
 
 A handler file defines `run(event)`, which may be `async`. The return value

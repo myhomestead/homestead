@@ -81,6 +81,14 @@ pub fn send_from_app(
     };
     let mut queued = Vec::new();
     for person in people_list(people)? {
+        // A personal app only talks to its own person.
+        if let Principal::App { owner: Some(o), .. } = who {
+            if person != format!("people/{o}") {
+                return Err(Error::PermissionDenied(format!(
+                    "apps/{app_id} is {o}'s own app; it can only message them"
+                )));
+            }
+        }
         let link = match &share_path {
             Some(share) => Some(
                 first_time_link(hub, &person, share)?
