@@ -376,3 +376,525 @@ mod tests {
         assert!(version_key("1.10.0") > version_key("1.9.3"));
     }
 }
+
+// Installs
+
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::store::{ListParams, Store};
+use crate::timefmt;
+
+pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS app_versions (
+    app_id      TEXT NOT NULL,
+    version     TEXT NOT NULL,
+    manifest    TEXT NOT NULL,
+    digest      TEXT NOT NULL,
+    signature   TEXT NOT NULL,
+    installer   TEXT NOT NULL,
+    create_time TEXT NOT NULL,
+    PRIMARY KEY (app_id, version)
+);
+CREATE TABLE IF NOT EXISTS app_files (
+    app_id  TEXT NOT NULL,
+    version TEXT NOT NULL,
+    path    TEXT NOT NULL,
+    content BLOB NOT NULL,
+    PRIMARY KEY (app_id, version, path)
+);
+"#;
+
+/// Largest bundle the hub accepts, in bytes of file content.
+pub const MAX_BUNDLE_BYTES: usize = 50 * 1024 * 1024;
+
+/// Reads `{"files": {"path": "<base64>"}}` into bundle files.
+pub fn decode_files(body: &Value) -> Result<Files> {
+    let obj = body
+        .get("files")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::invalid("a bundle is {\"files\": {\"path\": \"<base64>\"}}"))?;
+    let mut files = Files::new();
+    let mut total = 0;
+    for (path, content) in obj {
+        let text = content
+            .as_str()
+            .ok_or_else(|| Error::invalid(format!("{path} must be a base64 string")))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .map_err(|_| Error::invalid(format!("{path} isn't valid base64")))?;
+        total += bytes.len();
+        files.insert(path.clone(), bytes);
+    }
+    if total > MAX_BUNDLE_BYTES {
+        return Err(Error::invalid("bundles can be at most 50 MB"));
+    }
+    Ok(files)
+}
+
+/// The bundle's digest: SHA-256 over each file's path and content hash.
+pub fn bundle_digest(files: &Files) -> String {
+    let mut outer = Sha256::new();
+    for (path, content) in files {
+        outer.update(path.as_bytes());
+        outer.update([0]);
+        outer.update(Sha256::digest(content));
+        outer.update(b"\n");
+    }
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// An app's installed version, scopes, and whether it was uninstalled.
+type AppRow = (Option<String>, Vec<String>, bool);
+
+/// What the admin sees before approving an install.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallPreview {
+    pub app: String,
+    pub display_name: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    /// Everything the app may do, in plain words.
+    pub permissions: Vec<String>,
+    /// Scopes this version asks for that the installed one didn't.
+    pub new_scopes: Vec<String>,
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppVersion {
+    pub path: String,
+    pub version: String,
+    pub digest: String,
+    /// Ed25519 signature of the digest by this Homestead's bundle key.
+    pub signature: String,
+    pub installer: String,
+    pub create_time: String,
+    pub current: bool,
+}
+
+fn manifest_of(files: &Files) -> Result<Manifest> {
+    let bytes = files
+        .get("manifest.json")
+        .ok_or_else(|| Error::invalid("the bundle needs a manifest.json"))?;
+    let manifest = Manifest::parse(bytes)?;
+    manifest.validate(files)?;
+    Ok(manifest)
+}
+
+impl Store {
+    fn signing_key(&self) -> Result<SigningKey> {
+        if let Some(stored) = self.setting("bundle_signing_key")? {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(stored)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+            let arr: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| Error::Internal("bad signing key".into()))?;
+            return Ok(SigningKey::from_bytes(&arr));
+        }
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        self.conn().execute(
+            "INSERT INTO settings (key, value) VALUES ('bundle_signing_key', ?1)",
+            params![b64(key.as_bytes())],
+        )?;
+        Ok(key)
+    }
+
+    /// The public key browsers use to check app code, as base64.
+    pub fn bundle_public_key(&self) -> Result<String> {
+        Ok(b64(self.signing_key()?.verifying_key().as_bytes()))
+    }
+
+    /// Checks a signature made by this Homestead's bundle key.
+    pub fn verify_bundle_signature(&self, digest: &str, signature: &str) -> Result<bool> {
+        let key: VerifyingKey = self.signing_key()?.verifying_key();
+        let Ok(sig) = base64::engine::general_purpose::STANDARD.decode(signature) else {
+            return Ok(false);
+        };
+        let Ok(sig) = ed25519_dalek::Signature::from_slice(&sig) else {
+            return Ok(false);
+        };
+        Ok(key.verify(digest.as_bytes(), &sig).is_ok())
+    }
+
+    fn current_version(&self, app_id: &str) -> Result<Option<AppRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT version, scopes, delete_time IS NOT NULL FROM apps WHERE id = ?1",
+                params![app_id],
+                |r| {
+                    let scopes: String = r.get(1)?;
+                    Ok((
+                        r.get(0)?,
+                        serde_json::from_str(&scopes).unwrap_or_default(),
+                        r.get(2)?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn preview_install(&self, files: &Files) -> Result<InstallPreview> {
+        let manifest = manifest_of(files)?;
+        let current = self.current_version(&manifest.id)?;
+        let (current_version, old_scopes) = match &current {
+            Some((v, scopes, false)) => (v.clone(), scopes.clone()),
+            _ => (None, Vec::new()),
+        };
+        if let Some((None, _, false)) = current {
+            return Err(Error::AlreadyExists(format!(
+                "apps/{} is a token-only app; pick another id",
+                manifest.id
+            )));
+        }
+        if let Some(cv) = &current_version {
+            if version_key(&manifest.version) <= version_key(cv) {
+                return Err(Error::FailedPrecondition(format!(
+                    "apps/{} is at {cv}; a new install needs a higher version",
+                    manifest.id
+                )));
+            }
+        }
+        let new_scopes = manifest
+            .permissions
+            .iter()
+            .filter(|p| !old_scopes.contains(p))
+            .cloned()
+            .collect();
+        Ok(InstallPreview {
+            app: format!("apps/{}", manifest.id),
+            display_name: manifest.display_name.clone(),
+            version: manifest.version.clone(),
+            current_version,
+            permissions: manifest.permission_summary(),
+            new_scopes,
+            digest: bundle_digest(files),
+        })
+    }
+
+    /// Installs or upgrades an app from its bundle. The caller must be an
+    /// admin who has seen the preview.
+    pub fn install_app(&self, files: &Files, installer: &str) -> Result<crate::App> {
+        self.preview_install(files)?;
+        let manifest = manifest_of(files)?;
+        let digest = bundle_digest(files);
+        let signature = b64(&self.signing_key()?.sign(digest.as_bytes()).to_bytes());
+        let now = timefmt::now();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO app_versions (app_id, version, manifest, digest, signature, installer, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                manifest.id,
+                manifest.version,
+                serde_json::to_string(&manifest).expect("json"),
+                digest,
+                signature,
+                installer,
+                now
+            ],
+        )?;
+        for (path, content) in files {
+            tx.execute(
+                "INSERT INTO app_files (app_id, version, path, content) VALUES (?1, ?2, ?3, ?4)",
+                params![manifest.id, manifest.version, path, content],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO apps (id, display_name, scopes, extensions, version, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name,
+               scopes = excluded.scopes, extensions = excluded.extensions,
+               version = excluded.version, delete_time = NULL",
+            params![
+                manifest.id,
+                manifest.display_name,
+                serde_json::to_string(&manifest.permissions).expect("json"),
+                serde_json::to_string(&manifest.namespaces()).expect("json"),
+                manifest.version,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.app(&manifest.id)
+    }
+
+    /// The installed manifest of an app, if it has one.
+    pub fn manifest(&self, app_id: &str) -> Result<Option<Manifest>> {
+        let row: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT v.manifest FROM apps a JOIN app_versions v
+                   ON v.app_id = a.id AND v.version = a.version
+                 WHERE a.id = ?1 AND a.delete_time IS NULL",
+                params![app_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        row.map(|m| serde_json::from_str(&m).map_err(|e| Error::Internal(e.to_string())))
+            .transpose()
+    }
+
+    /// Manifests of every installed app.
+    pub fn installed_manifests(&self) -> Result<Vec<Manifest>> {
+        let ids: Vec<String> = self
+            .apps()?
+            .into_iter()
+            .filter(|a| a.version.is_some())
+            .map(|a| a.id)
+            .collect();
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(m) = self.manifest(&id)? {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// One file of the installed version.
+    pub fn app_file(&self, app_id: &str, path: &str) -> Result<Vec<u8>> {
+        self.conn()
+            .query_row(
+                "SELECT f.content FROM apps a JOIN app_files f
+                   ON f.app_id = a.id AND f.version = a.version
+                 WHERE a.id = ?1 AND a.delete_time IS NULL AND f.path = ?2",
+                params![app_id, path],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("apps/{app_id} has no file {path}")))
+    }
+
+    pub fn app_versions(&self, app_id: &str) -> Result<Vec<AppVersion>> {
+        let current = self.app(app_id)?.version;
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT version, digest, signature, installer, create_time FROM app_versions
+             WHERE app_id = ?1 ORDER BY create_time DESC",
+        )?;
+        let rows = stmt.query_map(params![app_id], |r| {
+            let version: String = r.get(0)?;
+            Ok(AppVersion {
+                path: format!("apps/{app_id}/versions/{}", version.replace('.', "-")),
+                current: current.as_deref() == Some(version.as_str()),
+                version,
+                digest: r.get(1)?,
+                signature: r.get(2)?,
+                installer: r.get(3)?,
+                create_time: r.get(4)?,
+            })
+        })?;
+        let mut versions: Vec<AppVersion> = rows.collect::<std::result::Result<_, _>>()?;
+        versions.sort_by_key(|v| std::cmp::Reverse(version_key(&v.version)));
+        Ok(versions)
+    }
+
+    /// Switches an app back to an earlier installed version.
+    pub fn rollback_app(&self, app_id: &str, version: &str) -> Result<crate::App> {
+        self.app(app_id)?;
+        let manifest: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT manifest FROM app_versions WHERE app_id = ?1 AND version = ?2",
+                params![app_id, version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let manifest: Manifest =
+            serde_json::from_str(&manifest.ok_or_else(|| {
+                Error::NotFound(format!("apps/{app_id} has no version {version}"))
+            })?)
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        self.conn().execute(
+            "UPDATE apps SET version = ?2, scopes = ?3, extensions = ?4, display_name = ?5 WHERE id = ?1",
+            params![
+                app_id,
+                version,
+                serde_json::to_string(&manifest.permissions).expect("json"),
+                serde_json::to_string(&manifest.namespaces()).expect("json"),
+                manifest.display_name
+            ],
+        )?;
+        self.app(app_id)
+    }
+
+    /// Every record holding this app's extension fields, with just those.
+    pub fn export_app_data(&self, app_id: &str) -> Result<Value> {
+        let app = self.app(app_id)?;
+        let mut records = Vec::new();
+        for coll in crate::schema::collections() {
+            for ns in &app.extensions {
+                let mut token = None;
+                loop {
+                    let page = self.list(
+                        coll.name,
+                        &ListParams {
+                            filter: Some(format!("ext.{ns} != null")),
+                            max_page_size: Some(500),
+                            page_token: token.take(),
+                            show_deleted: true,
+                            ..Default::default()
+                        },
+                    )?;
+                    for r in &page.results {
+                        records.push(json!({"path": r.path(), "ext": {ns: r.data["ext"][ns]}}));
+                    }
+                    match page.next_page_token {
+                        Some(t) => token = Some(t),
+                        None => break,
+                    }
+                }
+            }
+        }
+        Ok(json!({"app": app.path, "version": app.version, "records": records}))
+    }
+
+    /// Uninstalls an app: removes it and its tokens, and with `delete_data`
+    /// strips its extension fields from every record (logged as changes).
+    pub fn uninstall_app(&self, app_id: &str, delete_data: bool, actor: &str) -> Result<usize> {
+        let app = self.app(app_id)?;
+        let mut stripped = 0;
+        if delete_data {
+            for coll in crate::schema::collections() {
+                for ns in &app.extensions {
+                    loop {
+                        let page = self.list(
+                            coll.name,
+                            &ListParams {
+                                filter: Some(format!("ext.{ns} != null")),
+                                max_page_size: Some(500),
+                                ..Default::default()
+                            },
+                        )?;
+                        if page.results.is_empty() {
+                            break;
+                        }
+                        for r in page.results {
+                            self.update(coll.name, &r.id, json!({"ext": {ns: null}}), None, actor)?;
+                            stripped += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.delete_app(app_id)?;
+        Ok(stripped)
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    fn files(version: &str, perms: &[&str]) -> Files {
+        let manifest = json!({
+            "manifest_version": 1, "id": "chores", "display_name": "Chores",
+            "version": version, "permissions": perms, "pages": {"entry": "index.html"}
+        });
+        Files::from([
+            ("manifest.json".into(), manifest.to_string().into_bytes()),
+            (
+                "index.html".into(),
+                format!("<h1>v{version}</h1>").into_bytes(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn install_upgrade_rollback_and_signatures() {
+        let store = Store::open_in_memory().unwrap();
+        let v1 = files("1.0.0", &["events:read"]);
+        let preview = store.preview_install(&v1).unwrap();
+        assert_eq!(preview.new_scopes, ["events:read"]);
+        let app = store.install_app(&v1, "people/alex").unwrap();
+        assert_eq!(app.version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            store.app_file("chores", "index.html").unwrap(),
+            b"<h1>v1.0.0</h1>"
+        );
+
+        assert!(
+            store.install_app(&v1, "people/alex").is_err(),
+            "same version again"
+        );
+        let v2 = files("1.1.0", &["events:read", "events:write"]);
+        assert_eq!(
+            store.preview_install(&v2).unwrap().new_scopes,
+            ["events:write"]
+        );
+        store.install_app(&v2, "people/alex").unwrap();
+        assert_eq!(store.app("chores").unwrap().scopes.len(), 2);
+
+        let versions = store.app_versions("chores").unwrap();
+        assert!(versions[0].current);
+        assert!(store
+            .verify_bundle_signature(&versions[0].digest, &versions[0].signature)
+            .unwrap());
+        assert!(!store
+            .verify_bundle_signature("tampered", &versions[0].signature)
+            .unwrap());
+
+        store.rollback_app("chores", "1.0.0").unwrap();
+        assert_eq!(
+            store.app_file("chores", "index.html").unwrap(),
+            b"<h1>v1.0.0</h1>"
+        );
+        assert_eq!(store.app("chores").unwrap().scopes, ["events:read"]);
+    }
+
+    #[test]
+    fn uninstall_can_strip_the_apps_fields() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .install_app(&files("1.0.0", &["events:write"]), "people/alex")
+            .unwrap();
+        store
+            .create(
+                "events",
+                Some("dinner"),
+                json!({"title": "Dinner", "start_time": "2026-11-29T01:00:00Z",
+                       "ext": {"chores": {"who": "Sam"}, "other": {"keep": true}}}),
+                "apps/chores",
+            )
+            .unwrap();
+        let export = store.export_app_data("chores").unwrap();
+        assert_eq!(export["records"][0]["ext"]["chores"]["who"], "Sam");
+        assert_eq!(
+            store.uninstall_app("chores", true, "people/alex").unwrap(),
+            1
+        );
+        let ev = store.get("events", "dinner").unwrap();
+        assert!(ev.data["ext"].get("chores").is_none());
+        assert_eq!(ev.data["ext"]["other"]["keep"], true);
+        assert!(store.app("chores").is_err());
+        // Reinstalling works after an uninstall.
+        store
+            .install_app(&files("1.0.1", &["events:write"]), "people/alex")
+            .unwrap();
+    }
+
+    #[test]
+    fn digest_changes_with_any_file() {
+        let a = files("1.0.0", &[]);
+        let mut b = a.clone();
+        b.insert("index.html".into(), b"changed".to_vec());
+        assert_ne!(bundle_digest(&a), bundle_digest(&b));
+    }
+}

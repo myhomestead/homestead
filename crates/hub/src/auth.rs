@@ -223,6 +223,7 @@ pub async fn get_homestead(State(hub): State<AppState>) -> ApiResult {
         "path": "homestead",
         "display_name": hub.store.setting("homestead_name")?,
         "setup_complete": !hub.store.needs_setup()?,
+        "bundle_public_key": hub.store.bundle_public_key()?,
     }))
 }
 
@@ -473,7 +474,51 @@ pub async fn get_app(
     Path(id): Path<String>,
 ) -> ApiResult {
     who.require_admin()?;
-    ok_json(hub.store.app(&id)?)
+    match id.split_once(':') {
+        None => ok_json(hub.store.app(&id)?),
+        Some((id, "exportData")) => ok_json(hub.store.export_app_data(id)?),
+        Some((_, other)) => Err(ApiError(Error::NotFound(format!(
+            "no method named \"{other}\""
+        )))),
+    }
+}
+
+pub async fn list_app_versions(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    ok_json(json!({"results": hub.store.app_versions(&id)?}))
+}
+
+/// `apps:previewInstall`: what an install would do, without doing it.
+pub async fn preview_install(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
+    ok_json(hub.store.preview_install(&files)?)
+}
+
+/// `apps:install`: installs or upgrades an app from a bundle. Admins only;
+/// agents propose installs instead.
+pub async fn install(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
+    let app = hub.store.install_app(&files, &who.path())?;
+    hub.store.log_auth(
+        &who.path(),
+        "app.install",
+        &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
+    )?;
+    ok_json(app)
 }
 
 pub async fn delete_app(
@@ -492,9 +537,31 @@ pub async fn app_method(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path(id_method): Path<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
+    let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
+        Some((id, "rollback")) => {
+            let app = hub.store.rollback_app(id, field(&body, "version")?)?;
+            hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
+            ok_json(app)
+        }
+        Some((id, "uninstall")) => {
+            let delete_data = match body.get("data").and_then(Value::as_str).unwrap_or("keep") {
+                "keep" => false,
+                "delete" => true,
+                _ => {
+                    return Err(ApiError(Error::invalid(
+                        "data must be \"keep\" or \"delete\"",
+                    )))
+                }
+            };
+            let stripped = hub.store.uninstall_app(id, delete_data, &who.path())?;
+            hub.store
+                .log_auth(&who.path(), "app.uninstall", &format!("apps/{id}"))?;
+            ok_json(json!({"records_cleaned": stripped}))
+        }
         Some((id, "issueToken")) => {
             let token = hub.store.issue_app_token(id)?;
             hub.store

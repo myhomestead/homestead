@@ -836,3 +836,129 @@ async fn apps_only_write_their_own_extension_fields() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
+
+pub fn bundle(id: &str, version: &str, manifest_extra: Value, files: &[(&str, &str)]) -> Value {
+    use base64::Engine;
+    let mut manifest = json!({
+        "manifest_version": 1, "id": id, "display_name": id, "version": version,
+    });
+    for (k, v) in manifest_extra.as_object().unwrap() {
+        manifest[k] = v.clone();
+    }
+    let enc = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "manifest.json".into(),
+        enc(manifest.to_string().as_bytes()).into(),
+    );
+    for (path, content) in files {
+        out.insert(path.to_string(), enc(content.as_bytes()).into());
+    }
+    json!({"files": out})
+}
+
+#[tokio::test]
+async fn admins_install_upgrade_roll_back_and_uninstall_apps() {
+    let (hub, admin) = TestHub::set_up().await;
+    let v1 = bundle(
+        "chores",
+        "1.0.0",
+        json!({"permissions": ["events:read"], "pages": {"entry": "index.html"}}),
+        &[("index.html", "v1")],
+    );
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(v1.clone()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["permissions"][0], "Read events");
+
+    let member = hub.person(&admin, "maya", "member").await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&member),
+            &[],
+            Some(v1.clone()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "only admins install");
+
+    let r = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(v1))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["version"], "1.0.0");
+
+    let v2 = bundle(
+        "chores",
+        "1.1.0",
+        json!({"permissions": ["events:write"], "pages": {"entry": "index.html"}}),
+        &[("index.html", "v2")],
+    );
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(v2.clone()),
+        )
+        .await;
+    assert_eq!(r.body["new_scopes"], json!(["events:write"]));
+    hub.call("POST", "/v1/apps:install", Some(&admin), &[], Some(v2))
+        .await;
+
+    let r = hub
+        .call("GET", "/v1/apps/chores/versions", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.body["results"][0]["version"], "1.1.0");
+    assert_eq!(r.body["results"][0]["current"], true);
+    assert!(r.body["results"][0]["signature"].as_str().unwrap().len() > 40);
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:rollback",
+            Some(&admin),
+            &[],
+            Some(json!({"version": "1.0.0"})),
+        )
+        .await;
+    assert_eq!(r.body["version"], "1.0.0");
+
+    let r = hub.call("GET", "/v1/homestead", None, &[], None).await;
+    assert!(r.body["bundle_public_key"].as_str().unwrap().len() > 20);
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/chores:uninstall",
+            Some(&admin),
+            &[],
+            Some(json!({"data": "delete"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = hub
+        .call("GET", "/v1/apps/chores", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let bad = bundle(
+        "broken",
+        "1.0.0",
+        json!({"pages": {"entry": "missing.html"}}),
+        &[],
+    );
+    let r = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(bad))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}

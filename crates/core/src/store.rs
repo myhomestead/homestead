@@ -174,6 +174,7 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::auth::SCHEMA)?;
         conn.execute_batch(crate::blob::SCHEMA)?;
+        conn.execute_batch(crate::app::SCHEMA)?;
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
