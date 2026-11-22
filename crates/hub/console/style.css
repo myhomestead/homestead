@@ -52,3 +52,4 @@ textarea { width: 100%; }
 .row { margin-top: 12px; }
 details summary { cursor: pointer; }
 ul { padding-left: 20px; }
+[hidden] { display: none !important; }

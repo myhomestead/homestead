@@ -24,6 +24,7 @@ pub mod pages;
 pub mod proposals;
 pub mod runtime;
 pub mod sandboxes;
+pub mod serve;
 pub mod surfaces;
 
 use std::sync::Arc;

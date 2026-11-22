@@ -1,4 +1,8 @@
 /target
+target/
 *.db
 *.db-shm
 *.db-wal
+*.db.files/
+*.local-key
+desktop/gen/
