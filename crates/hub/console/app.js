@@ -246,6 +246,7 @@ async function start() {
     }
     return;
   }
+  if (state.me.role === "member") return memberView();
   if (state.me.role !== "admin") {
     show(
       h("div", { class: "center" },
@@ -788,10 +789,37 @@ async function appsView() {
       out.replaceChildren(errorBox(e));
     }
   });
+  const approvals = (await api("GET", "app-approvals").catch(() => ({ results: [] }))).results;
+  const waiting = approvals.filter((a) => a.state === "pending");
+  const connected = approvals.filter((a) => a.state === "approved");
+  const connectedIds = new Set(connected.map((a) => a.app_key).concat(waiting.map((a) => a.app_key)));
   show(
     h("h1", {}, "Apps"),
-    apps.length
-      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"))), h("tbody", {}, ...apps.map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/apps/${a.id}` }, a.display_name)), h("td", {}, a.version || "Token only"), h("td", { class: "muted" }, when(a.create_time)))))))
+    waiting.length ? h("div", {},
+      h("h2", {}, "Waiting for you"),
+      ...waiting.map((a) => h("div", { class: "card" },
+        h("p", {}, h("strong", {}, a.display_name), ` · ${a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "unverified app"} · asked by ${a.requested_by.replace("people/", "")}`),
+        h("p", {}, "It wants to:"),
+        h("ul", {}, ...a.permissions.map((p) => h("li", {}, p))),
+        a.approved_scopes.length ? h("p", { class: "muted" }, `Already allowed: ${a.approved_scopes.join(", ")}`) : null,
+        h("p", { class: "muted" }, "Allowing it lets everyone in the family connect it. It acts for whoever connects it, never more than they could do."),
+        h("div", { class: "row" },
+          h("button", { class: "primary", onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:approve`); route(); }) }, "Allow for the family"),
+          h("button", { onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:decline`); route(); }) }, "Don't allow"))))) : null,
+    connected.length ? h("div", {},
+      h("h2", {}, "Phone and web apps"),
+      h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...connected.map((a) => h("tr", {},
+        h("td", {}, a.display_name),
+        h("td", { class: "muted" }, a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "Unverified"),
+        h("td", { class: "muted" }, a.permissions.join("; ")),
+        h("td", {}, h("button", { class: "danger", onclick: action(async () => {
+          if (!confirm(`Remove ${a.display_name}? Everyone's connections to it stop.`)) return;
+          await api("DELETE", `apps/${a.app_key}`);
+          route();
+        }) }, "Remove")))))))) : null,
+    h("h2", {}, "Installed apps"),
+    apps.filter((a) => !connectedIds.has(a.id)).length
+      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"))), h("tbody", {}, ...apps.filter((a) => !connectedIds.has(a.id)).map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/apps/${a.id}` }, a.display_name)), h("td", {}, a.version || "Token only"), h("td", { class: "muted" }, when(a.create_time)))))))
       : h("p", { class: "muted" }, "No apps yet."),
     h("h2", {}, "Install an app"),
     h("div", { class: "card" }, h("p", {}, "Choose the app's folder (the one with manifest.json). You'll see what it asks for before anything is installed."), picker, out),
@@ -1065,8 +1093,9 @@ async function settingsView() {
       ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", {}, "What"), h("th", {}, "Read"), h("th", {}, "Changed"))),
           h("tbody", {}, ...access.results.slice(0, 50).map((a) => h("tr", {}, h("td", {}, a.day), h("td", {}, a.principal), h("td", {}, title(a.collection)), h("td", {}, a.reads), h("td", {}, a.writes))))))
       : h("p", { class: "muted" }, "Nothing yet."),
-    h("h2", { id: "agents" }, "Agents"),
+    h("h2", { id: "agents" }, "Agents and connected apps"),
     await agentsCard(),
+    await phoneCard(),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },
       h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
@@ -1231,7 +1260,7 @@ async function agentsCard() {
   const rows = list.results.map((c) => h("tr", {},
     h("td", {}, c.client_name),
     h("td", { class: "muted" }, `by ${c.person.replace("people/", "")} · ${c.last_used_time ? `used ${when(c.last_used_time)}` : `connected ${when(c.create_time)}`}`),
-    h("td", {}, c.read_until && new Date(c.read_until) > new Date() ? `Can read ${c.read_scopes.map((s) => words(s.replace(":read", ""))).join(", ")} until ${when(c.read_until)}` : "Builds only"),
+    h("td", {}, c.kind === "app" ? ({ ready: "App · working", waiting: "App · waiting for you, under Apps", declined: "App · not allowed" })[c.access] : c.read_until && new Date(c.read_until) > new Date() ? `Can read ${c.read_scopes.map((s) => words(s.replace(":read", ""))).join(", ")} until ${when(c.read_until)}` : "Builds only"),
     h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); route(); }) }, "Disconnect"))));
   return h("div", { class: "card" },
     h("p", {}, "Connect Claude Code or another agent by adding your Homestead's address, then signing in when it asks:"),
@@ -1276,6 +1305,7 @@ function agentCard() {
 
 async function authorizeView(id) {
   const req = await api("GET", `oauth-requests/${id}`);
+  if (req.kind === "app") return connectAppView(id, req);
   const types = state.types.length ? state.types : (await api("GET", "types")).results;
   const readBox = h("input", { type: "checkbox" });
   const picks = types.filter((t) => t.name !== "people" || state.me.role === "admin").map((t) => {
@@ -1315,4 +1345,79 @@ async function authorizeView(id) {
         h("button", { class: "primary", onclick: decide("approve") }, "Connect"),
         h("button", { onclick: decide("deny") }, "Don't connect")),
       out)));
+}
+
+// ---------- connecting a phone or web app ----------
+
+async function connectAppView(id, req) {
+  const admin = state.me.role === "admin";
+  const out = h("div");
+  const decide = (what) => action(async () => {
+    const r = await api("POST", `oauth-requests/${id}:${what}`, {});
+    out.replaceChildren(h("p", {}, what === "approve" ? "Connected. You can go back to the app." : "Not connected."));
+    location.href = r.redirect_uri;
+  });
+  const who = req.verified
+    ? h("p", { class: "muted" }, `From ${req.publisher}`)
+    : h("p", { class: "banner warn" }, "Unverified app: it didn't say who publishes it. Only continue if you're testing an app you're building.");
+  const household = {
+    ready: null,
+    pending: h("p", { class: "banner" }, "An admin hasn't allowed this app yet. You can connect now; it starts working once they do."),
+    new: admin
+      ? h("p", { class: "banner" }, "Connecting allows this app for the whole family: anyone can then connect it, and it acts for whoever does.")
+      : h("p", { class: "banner" }, "An admin needs to allow this app for the family first. You can connect now, and we'll ask them; it starts working once they say yes."),
+    more: admin
+      ? h("p", { class: "banner" }, "This asks for more than the family allowed before. Connecting allows the rest too.")
+      : h("p", { class: "banner" }, "This asks for more than the family allowed before. We'll ask an admin."),
+    declined: admin
+      ? h("p", { class: "banner" }, "An admin said no to this app before. Connecting allows it now.")
+      : h("p", { class: "banner warn" }, "An admin said no to this app before. Connecting asks them again."),
+  }[req.household];
+  show(h("div", { class: "center" },
+    h("h1", {}, `Connect ${req.client_name}?`),
+    h("div", { class: "card" },
+      who,
+      h("p", {}, h("strong", {}, req.client_name), " wants to use ", h("strong", {}, state.homestead.display_name || "your Homestead"), " as you. It will be able to:"),
+      h("ul", {}, ...req.permissions.map((p) => h("li", {}, p))),
+      h("p", { class: "muted" }, "It can never do more than you can."),
+      household,
+      h("p", { class: "muted" }, `Signing in finishes in ${req.redirect_host}.`),
+      h("div", { class: "row" },
+        h("button", { class: "primary", onclick: decide("approve") }, admin && req.household !== "ready" ? "Allow and connect" : "Connect"),
+        h("button", { onclick: decide("deny") }, "Don't connect")),
+      out)));
+}
+
+// ---------- a member's page ----------
+
+// Members don't run the Homestead; here they see what they've connected.
+async function memberView() {
+  const conns = (await api("GET", "agent-connections").catch(() => ({ results: [] }))).results;
+  const access = { ready: "Working", waiting: "Waiting for an admin", declined: "An admin said no" };
+  const rows = conns.map((c) => h("tr", {},
+    h("td", {}, c.client_name),
+    h("td", { class: "muted" }, c.kind === "app" ? access[c.access] || "" : "Agent"),
+    h("td", { class: "muted" }, c.last_used_time ? `Used ${when(c.last_used_time)}` : `Connected ${when(c.create_time)}`),
+    h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); route(); }) }, "Disconnect"))));
+  show(h("div", { class: "center" },
+    h("h1", {}, state.homestead.display_name || "Your Homestead"),
+    h("p", { class: "muted" }, "The admins of your Homestead run it from here. Your apps work as usual."),
+    h("h2", {}, "Connected apps and agents"),
+    rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "None yet."),
+    await phoneCard(),
+    h("button", { onclick: action(async () => { await api("POST", "sessions:signOut", {}); location.reload(); }) }, "Sign out")));
+}
+
+// The address phones use, as a code to scan.
+async function phoneCard() {
+  const c = await api("GET", "homestead:connectCode").catch(() => null);
+  if (!c) return null;
+  if (!c.phones_can_reach) {
+    return h("div", { class: "card" }, h("h2", {}, "Connect a phone app"),
+      h("p", { class: "muted" }, "Phones reach your Homestead through its front door. Once an admin sets one up, the code to scan shows here."));
+  }
+  const img = h("img", { alt: `QR code for ${c.url}`, width: 220, height: 220, src: `data:image/svg+xml;base64,${btoa(c.svg)}` });
+  return h("div", { class: "card" }, h("h2", {}, "Connect a phone app"),
+    h("p", {}, "In an app that works with Homestead, choose to connect, then scan this or type the address:"),
+    img, h("pre", {}, c.url));
 }

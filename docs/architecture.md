@@ -58,6 +58,7 @@ of tokens are stored.
 | Admin or member | Passkey sign-in (WebAuthn, via `webauthn-rs`) | 30 days past last use | All records. Admins also run the Homestead; members can't change `people` |
 | Guest | Their device claims an invite link | 90 days past last use | No records yet. Shared pages come later |
 | App | An admin creates the app with scopes and issues a token | Until revoked | Household records in the collections its scopes name, such as `receipts:read` |
+| Phone or web app | Someone approves an OAuth sign-in; an admin allows the app once for the family (`docs/native-apps.md`) | As for agents | What the app was allowed, never more than the person who connected it |
 | Agent (or the CLI) | An admin or member approves an OAuth sign-in (`docs/agents.md`) | 1-hour access tokens, renewed with rotating refresh tokens; the connection lapses after 30 days unused | Build in sandboxes and propose; read collections only during a time-limited grant the approver chose |
 
 - Records owned by someone a caller can't see answer "not found," so their
@@ -135,7 +136,9 @@ runtime with triggers, schedules, retries and app state; app pages on their
 own origins with page tokens and the page SDK; shares, the invite page and
 cookie sessions; the notification outbox; sandboxes; proposals; and the MCP
 server for builder agents. `docs/apps.md` is the guide. Agents and the CLI
-sign in with OAuth (`docs/agents.md`).
+sign in with OAuth (`docs/agents.md`). Phone and web apps connect the same way, acting
+for the person who connected them, once an admin allows each app
+(`docs/native-apps.md`).
 
 ## Next
 

@@ -106,6 +106,9 @@ pub struct Hub {
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
     flat_hosts: std::sync::atomic::AtomicBool,
+    /// Tests only: let app descriptions come from plain HTTP on this
+    /// computer. Never set in a real Homestead.
+    local_documents: std::sync::atomic::AtomicBool,
 }
 
 impl Hub {
@@ -133,6 +136,7 @@ impl Hub {
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
             flat_hosts: Default::default(),
+            local_documents: Default::default(),
         })
     }
 
@@ -268,6 +272,17 @@ impl Hub {
     pub fn set_flat_app_hosts(&self, flat: bool) {
         self.flat_hosts
             .store(flat, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// For tests: fetch app descriptions from `http://127.0.0.1`.
+    pub fn allow_local_app_documents(&self) {
+        self.local_documents
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn local_app_documents(&self) -> bool {
+        self.local_documents
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `Set-Cookie` for a session token, or to clear it.
@@ -566,12 +581,18 @@ pub async fn get_session(
             extensions,
             person,
             ..
-        } => json!({
-            "principal": who.path(),
-            "scopes": scopes,
-            "extensions": extensions,
-            "acting_for": person.as_ref().map(|(p, _)| format!("people/{p}")),
-        }),
+        } => {
+            let mut v = json!({
+                "principal": who.path(),
+                "scopes": scopes,
+                "extensions": extensions,
+                "acting_for": person.as_ref().map(|(p, _)| format!("people/{p}")),
+            });
+            if let Some(standing) = crate::appclients::standing(&hub, &who) {
+                v["household_approval"] = standing;
+            }
+            v
+        }
         Principal::Share { share, .. } => {
             json!({"principal": who.path(), "share": format!("shares/{share}")})
         }

@@ -37,6 +37,7 @@ impl TestHub {
         )
         .unwrap();
         hub.set_flat_app_hosts(flat);
+        hub.allow_local_app_documents();
         TestHub(homestead_hub::router(hub))
     }
 
@@ -3649,4 +3650,312 @@ async fn agents_connect_by_signing_in_with_oauth() {
     let asm: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(asm["issuer"], ORIGIN);
+}
+
+/// Serves an app's description, as its publisher would.
+async fn publish_app(permissions: Value) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/homestead.json", listener.local_addr().unwrap());
+    let doc = json!({
+        "client_id": url, "client_name": "Chorely", "client_uri": "https://chorely.example",
+        "redirect_uris": ["app.chorely:/oauth"],
+        "homestead": {"permissions": permissions, "extensions": ["chorely"]},
+    });
+    let app = axum::Router::new().route(
+        "/homestead.json",
+        axum::routing::get(move || async move { axum::Json(doc) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// Connects an app as someone, through the approval page; returns what the
+/// page showed, and the tokens.
+async fn connect_app(
+    hub: &TestHub,
+    client: &str,
+    redirect: &str,
+    scope: &str,
+    who: &str,
+) -> (Value, Value) {
+    use base64::Engine;
+    use sha2::Digest;
+    let verifier = "w".repeat(50);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", client),
+        ("redirect_uri", redirect),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("state", "s1"),
+        ("scope", scope),
+    ]);
+    let req = Request::builder()
+        .uri(format!("/oauth/authorize?{q}"))
+        .header("host", "ellis.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(hub, req).await;
+    let status = res.status();
+    let location = res
+        .headers()
+        .get("location")
+        .map(|l| l.to_str().unwrap().to_string());
+    assert_eq!(
+        status,
+        StatusCode::FOUND,
+        "{:?}",
+        res.into_body().collect().await.unwrap().to_bytes()
+    );
+    let location = location.unwrap();
+    let id = location.rsplit('/').next().unwrap().to_string();
+    let request = hub
+        .call(
+            "GET",
+            &format!("/v1/oauth-requests/{id}"),
+            Some(who),
+            &[],
+            None,
+        )
+        .await
+        .body;
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/oauth-requests/{id}:approve"),
+            Some(who),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let back = r.body["redirect_uri"].as_str().unwrap().to_string();
+    assert!(back.starts_with(&format!("{redirect}?code=")), "{back}");
+    let code = back
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let (status, tokens) = post_form(
+        hub,
+        "/oauth/token",
+        form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", client),
+            ("redirect_uri", redirect),
+            ("code_verifier", &verifier),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    (request, tokens)
+}
+
+#[tokio::test]
+async fn phone_apps_connect_and_an_admin_allows_each_app_once() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let sam = hub.person(&admin, "sam", "member").await;
+    let client = publish_app(json!(["tasks:write", "notifications:write"])).await;
+    hub.call(
+        "POST",
+        "/v1/tasks?id=milk",
+        Some(&admin),
+        &[],
+        Some(json!({"title": "Milk"})),
+    )
+    .await;
+
+    // Maya connects first: she sees who it is and what it wants.
+    let (request, tokens) =
+        connect_app(&hub, &client, "app.chorely:/oauth", "tasks:write", &maya).await;
+    assert_eq!(request["kind"], "app");
+    assert_eq!(request["verified"], true);
+    assert_eq!(request["publisher"], client.split('/').nth(2).unwrap());
+    assert_eq!(request["redirect_host"], "the Chorely app");
+    assert_eq!(request["household"], "new");
+    assert_eq!(request["permissions"][0], "Read and change tasks");
+    let mayas = tokens["access_token"].as_str().unwrap().to_string();
+
+    // Until an admin allows it, it's connected but reaches nothing.
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&mayas), &[], None)
+        .await;
+    assert_eq!(r.body["acting_for"], "people/maya");
+    assert_eq!(
+        r.body["household_approval"]["state"], "pending",
+        "{}",
+        r.body
+    );
+    let r = hub.call("GET", "/v1/tasks", Some(&mayas), &[], None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "GET",
+            "/v1/notifications?person=people/alex",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert!(
+        r.body.to_string().contains("maya wants to use Chorely"),
+        "{}",
+        r.body
+    );
+    let r = hub
+        .call("GET", "/v1/agent-connections", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.body["results"][0]["access"], "waiting", "{}", r.body);
+
+    // The admin allows it; Maya's token works at once.
+    let r = hub
+        .call("GET", "/v1/app-approvals", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call("GET", "/v1/app-approvals", Some(&admin), &[], None)
+        .await;
+    let key = r.body["results"][0]["app_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(key.starts_with("app-127-0-0-1"), "{key}");
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/app-approvals/{key}:approve"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub.call("GET", "/v1/tasks", Some(&mayas), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/tasks?id=dishes",
+            Some(&mayas),
+            &[],
+            Some(json!({"title": "Dishes", "ext": {"chorely": {"points": 3}}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/tasks/dishes",
+            Some(&mayas),
+            &[],
+            Some(json!({"ext": {"other": {"x": 1}}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "only its own fields");
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people",
+            Some(&mayas),
+            &[],
+            Some(json!({"display_name": "X", "role": "admin"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Sam connects later without waiting for anyone.
+    let (request, sams) =
+        connect_app(&hub, &client, "app.chorely:/oauth", "tasks:write", &sam).await;
+    assert_eq!(request["household"], "ready");
+    let sams = sams["access_token"].as_str().unwrap().to_string();
+    let r = hub.call("GET", "/v1/tasks", Some(&sams), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // It can't ask for more than it publishes.
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", &client),
+        ("redirect_uri", "app.chorely:/oauth"),
+        ("code_challenge", &"c".repeat(43)),
+        ("code_challenge_method", "S256"),
+        ("scope", "events:write"),
+    ]);
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/oauth/authorize?{q}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(res.headers()["location"]
+        .to_str()
+        .unwrap()
+        .contains("error=invalid_scope"));
+
+    // Maya disconnects her phone; Sam's keeps working.
+    let r = hub
+        .call("GET", "/v1/agent-connections", Some(&maya), &[], None)
+        .await;
+    let path = r.body["results"][0]["path"].as_str().unwrap().to_string();
+    hub.call("DELETE", &format!("/v1/{path}"), Some(&maya), &[], None)
+        .await;
+    let r = hub.call("GET", "/v1/tasks", Some(&mayas), &[], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = hub.call("GET", "/v1/tasks", Some(&sams), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // Removing the app stops everyone's, and the next connection asks again.
+    let r = hub
+        .call(
+            "DELETE",
+            &format!("/v1/apps/{key}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub.call("GET", "/v1/tasks", Some(&sams), &[], None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let (request, _) = connect_app(&hub, &client, "app.chorely:/oauth", "tasks:write", &sam).await;
+    assert_eq!(request["household"], "new");
+
+    // An app in development registers itself, and says so.
+    let r = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(
+                json!({"client_name": "Chorely dev", "redirect_uris": ["app.chorely.dev:/oauth"]}),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let dev = r.body["client_id"].as_str().unwrap().to_string();
+    let (request, _) =
+        connect_app(&hub, &dev, "app.chorely.dev:/oauth", "tasks:read", &admin).await;
+    assert_eq!(request["verified"], false);
+    assert_eq!(request["household"], "new");
+    let r = hub
+        .call("GET", "/v1/app-approvals", Some(&admin), &[], None)
+        .await;
+    assert!(
+        r.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["display_name"] == "Chorely dev" && a["state"] == "approved"),
+        "admins allow as they connect: {}",
+        r.body
+    );
 }

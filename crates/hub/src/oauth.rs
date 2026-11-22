@@ -174,6 +174,23 @@ pub async fn authorize(
             "The agent's sign-in link is missing parts. Try connecting again from the agent.",
         );
     };
+    // A published app: read its description first (off the async threads).
+    if client_id.starts_with("https://") || client_id.starts_with("http://") {
+        let (h, id) = (hub.clone(), client_id.to_string());
+        let fetched =
+            tokio::task::spawn_blocking(move || crate::appclients::refresh_document(&h, &id)).await;
+        match fetched {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return page(StatusCode::BAD_REQUEST, "Can't connect", &e.to_string()),
+            Err(e) => {
+                return page(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Can't connect",
+                    &e.to_string(),
+                )
+            }
+        }
+    }
     let client = match hub.store.check_redirect(client_id, redirect_uri) {
         Ok(c) => c,
         Err(e) => return page(StatusCode::BAD_REQUEST, "Can't connect", &e.to_string()),
@@ -341,8 +358,18 @@ pub async fn decide(
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
             let seconds = body["read_seconds"].as_i64().unwrap_or(3600);
-            hub.store
-                .approve_authorization(id, &person, role, &read, seconds, &issuer)?
+            let req = hub.store.authorization_request(id)?;
+            let to = hub
+                .store
+                .approve_authorization(id, &person, role, &read, seconds, &issuer)?;
+            // A member connected an app the household hasn't allowed (yet):
+            // the admins hear about it.
+            if role != homestead_core::Role::Admin
+                && matches!(req.household.as_deref(), Some("new" | "more" | "declined"))
+            {
+                crate::appclients::tell_admins_waiting(&hub, &person, &req.client_name);
+            }
+            to
         }
         Some((id, "deny")) => hub.store.deny_authorization(id, &issuer)?,
         _ => return Err(ApiError(Error::NotFound("use :approve or :deny".into()))),
