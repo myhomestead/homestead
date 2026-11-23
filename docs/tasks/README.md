@@ -3,6 +3,7 @@
 Design references:
 - [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md)
 - [`docs/app-registry-and-security.md`](../app-registry-and-security.md)
+- [`docs/app-ai-service.md`](../app-ai-service.md)
 
 ## Tasks (Execute in Order)
 
@@ -22,6 +23,8 @@ Design references:
 | 12 | [Zero-API-Key Agent Onboarding, Local Model Detection & Agent Task Queue](./12-zero-api-key-agent-onboarding.md) | `homestead-core`, `homestead-hub`, console | Pending |
 | 13 | [Guided First-Run Wizard, Auto-Detected Cloud Backups & Verification](./13-guided-setup-wizard-and-cloud-backups.md) | `homestead-hub`, console | Pending |
 | 14 | [Zero-Typing Home Wi-Fi Discovery (`_homestead._tcp`) & Desktop Installers](./14-wifi-discovery-and-desktop-installers.md) | `homestead-hub`, `homestead-client`, `desktop`, `.github` | Pending |
+| 15 | [Homestead-Wide AI Service, Capability Tiers, Privacy Locks & Quotas](./15-homestead-ai-service.md) | `homestead-core`, `homestead-hub`, console | Pending |
+| 16 | [App AI Runtime (`homestead.ai`), Streaming HTTP/SDK/Native APIs & Example Integration](./16-app-ai-sdk-streaming-and-runtime.md) | `homestead-hub`, `sdk/js`, `clients/homestead-client`, `examples`, `docs` | Pending |
 
 ## Dependency Flow
 
@@ -33,11 +36,13 @@ Design references:
        │     ├──► 05 (Two-Tier Schema Evolution)
        │     └──► 06 (Agent Meshing, Generic Steward & Bridges)
        │           └──► 12 (Zero-API-Key Agent Onboarding & Task Queue)
-       ├──► 07 (Web SDK, Dynamic .d.ts & UI Kit)
-       └──► 08 (Native Client Parity)
+       │                 └──► 15 (Homestead-Wide AI Service, Privacy Locks & Quotas)
+       │                       └──► 16 (App AI Runtime, Streaming SDK/Native & Example)
+       ├──► 07 (Web SDK, Dynamic .d.ts & UI Kit) ──────────────► 16
+       └──► 08 (Native Client Parity) ─────────────────────────► 16
              ├──► 14 (Zero-Typing Wi-Fi Discovery & Desktop Installers)
              └──► 09 (Migrate Examples, Console & Docs)
-                   └──► 10 (App Security Hardening & 1-Click Undo)
+                   └──► 10 (App Security Hardening & 1-Click Undo) ──► 15
                          └──► 11 (GitHub App Registry, CI & Browse UI)
                                └──► 13 (Guided Setup Wizard & Cloud Backups)
 ```
