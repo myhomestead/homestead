@@ -335,13 +335,22 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
     let bytes = match hub.store.app_file(app_id, &path) {
         Ok(b) => b,
         Err(_) if path == "manifest.webmanifest" => {
+            let accent = hub
+                .store
+                .homestead_accent_color()
+                .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
             return Ok(pwa_manifest_response(
                 &manifest.display_name,
                 &manifest.description,
+                accent,
             ));
         }
         Err(_) if path == "icon.svg" => {
-            return Ok(icon_svg_response(&manifest.display_name));
+            let accent = hub
+                .store
+                .homestead_accent_color()
+                .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+            return Ok(icon_svg_response(&manifest.display_name, accent));
         }
         Err(e) => return Err(e.into()),
     };
@@ -379,7 +388,9 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
     Ok(res)
 }
 
-fn pwa_manifest_response(name: &str, description: &str) -> Response {
+fn pwa_manifest_response(name: &str, description: &str, accent_color: &str) -> Response {
+    let safe_accent = homestead_core::validate_accent_color(accent_color)
+        .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
     let short = if name.chars().count() > 14 {
         name.split_whitespace()
             .next()
@@ -396,7 +407,7 @@ fn pwa_manifest_response(name: &str, description: &str) -> Response {
         "start_url": "/",
         "display": "standalone",
         "background_color": "#F6F7F4",
-        "theme_color": "#1F6F5C",
+        "theme_color": safe_accent,
         "icons": [
             {
                 "src": "/icon.svg",
@@ -423,7 +434,9 @@ fn pwa_manifest_response(name: &str, description: &str) -> Response {
     res
 }
 
-fn icon_svg_response(label: &str) -> Response {
+fn icon_svg_response(label: &str, accent_color: &str) -> Response {
+    let safe_accent = homestead_core::validate_accent_color(accent_color)
+        .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
     let initial = label
         .chars()
         .find(|c| c.is_ascii_alphanumeric())
@@ -431,7 +444,7 @@ fn icon_svg_response(label: &str) -> Response {
         .unwrap_or('H');
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#1F6F5C"/>
+  <rect width="512" height="512" rx="112" fill="{safe_accent}"/>
   <path d="M116 240 L256 120 L396 240" fill="none" stroke="#E4F1EC" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" opacity="0.35"/>
   <text x="256" y="328" text-anchor="middle" font-family="-apple-system, system-ui, sans-serif" font-size="224" font-weight="700" fill="#FFFFFF">{initial}</text>
 </svg>"##
@@ -489,7 +502,15 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
             .ok()
             .flatten()
             .unwrap_or_else(|| "Your Homestead".into());
-        return Some(pwa_manifest_response(&name, "Your family's Homestead"));
+        let accent = hub
+            .store
+            .homestead_accent_color()
+            .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+        return Some(pwa_manifest_response(
+            &name,
+            "Your family's Homestead",
+            accent,
+        ));
     }
     if path == "/icon.svg" {
         let name = hub
@@ -498,7 +519,11 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
             .ok()
             .flatten()
             .unwrap_or_else(|| "Homestead".into());
-        return Some(icon_svg_response(&name));
+        let accent = hub
+            .store
+            .homestead_accent_color()
+            .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+        return Some(icon_svg_response(&name, accent));
     }
     let (body, kind) = match path {
         "/" | "/index.html" => (CONSOLE_HTML, "text/html; charset=utf-8"),

@@ -11560,3 +11560,452 @@ async fn verify_backup_endpoint_handles_missing_valid_wrong_key_corrupted_and_au
 
     let _ = std::fs::remove_dir_all(&backup_dir);
 }
+
+#[tokio::test]
+async fn homestead_personalization_validation_persistence_and_dynamic_pwa_branding() {
+    let dir = std::env::temp_dir().join(format!(
+        "homestead-personalization-test-{}",
+        homestead_core::ids::random(10)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("homestead.db");
+
+    let store = Store::open(&db_path).unwrap();
+    let hub = TestHub(homestead_hub::router(
+        Hub::new(
+            store,
+            Config {
+                origin: ORIGIN.into(),
+                setup_code: Some(SETUP_CODE.into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    ));
+    let admin = hub
+        .call(
+            "POST",
+            "/v1/homestead:setup",
+            None,
+            &[],
+            Some(json!({
+                "setup_code": SETUP_CODE,
+                "homestead_name": "Maple Home",
+                "admin_id": "alex",
+                "display_name": "Alex"
+            })),
+        )
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Defaults exposed publicly on GET /v1/homestead.
+    let initial = hub.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(initial.status, StatusCode::OK, "{}", initial.body);
+    assert_eq!(initial.body["emblem"], "🏡");
+    assert_eq!(initial.body["accent_color"], "#2f6f4e");
+
+    // 2. Auth enforcement on PATCH /v1/homestead (401 unauth, 403 non-admin member).
+    let unauth = hub
+        .call(
+            "PATCH",
+            "/v1/homestead",
+            None,
+            &[],
+            Some(json!({"emblem": "🌲"})),
+        )
+        .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+    let june = hub.person(&admin, "june", "member").await;
+    let member_patch = hub
+        .call(
+            "PATCH",
+            "/v1/homestead",
+            Some(&june),
+            &[],
+            Some(json!({"emblem": "🌲"})),
+        )
+        .await;
+    assert_eq!(member_patch.status, StatusCode::FORBIDDEN);
+
+    // 3. Valid update (including uppercase hex normalization).
+    let updated = hub
+        .call(
+            "PATCH",
+            "/v1/homestead",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "Sunny Hollow",
+                "emblem": "☀️",
+                "accent_color": "#B85437"
+            })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["display_name"], "Sunny Hollow");
+    assert_eq!(updated.body["emblem"], "☀️");
+    assert_eq!(updated.body["accent_color"], "#b85437");
+
+    // 4. Reject invalid hex, non-curated emblems, injection payloads, and non-strings (400).
+    for bad in [
+        json!({"accent_color": "#ff00ff"}),
+        json!({"accent_color": "red"}),
+        json!({"accent_color": "\"><script>alert(1)</script>"}),
+        json!({"accent_color": 123}),
+        json!({"emblem": "<svg onload=alert(1)>"}),
+        json!({"emblem": ""}),
+        json!({"emblem": "🚀"}),
+        json!({"emblem": 42}),
+        // Partial invalid payload must not overwrite valid fields either.
+        json!({"display_name": "Should Not Persist", "accent_color": "#000000"}),
+    ] {
+        let r = hub
+            .call("PATCH", "/v1/homestead", Some(&admin), &[], Some(bad.clone()))
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad}, got {} {}",
+            r.status,
+            r.body
+        );
+    }
+    let unchanged = hub.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(unchanged.body["display_name"], "Sunny Hollow");
+    assert_eq!(unchanged.body["emblem"], "☀️");
+    assert_eq!(unchanged.body["accent_color"], "#b85437");
+
+    // 5. Dynamic /manifest.webmanifest, /icon.svg, and /i/{invite} reflect saved branding.
+    let manifest_res = raw(
+        &hub,
+        Request::builder()
+            .uri("/manifest.webmanifest")
+            .header("host", "localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(manifest_res.status(), StatusCode::OK);
+    let manifest: Value = serde_json::from_slice(
+        &axum::body::to_bytes(manifest_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["name"], "Sunny Hollow");
+    assert_eq!(manifest["theme_color"], "#b85437");
+
+    let icon_res = raw(
+        &hub,
+        Request::builder()
+            .uri("/icon.svg")
+            .header("host", "localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(icon_res.status(), StatusCode::OK);
+    let icon = String::from_utf8(
+        axum::body::to_bytes(icon_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(icon.contains("fill=\"#b85437\""), "{icon}");
+    assert!(icon.contains(">S<"), "{icon}");
+
+    let inv = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({"person": "people/june"})),
+        )
+        .await;
+    assert_eq!(inv.status, StatusCode::OK, "{}", inv.body);
+    let inv_id = inv.body["id"].as_str().unwrap().to_string();
+
+    let landing_res = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/i/{inv_id}"))
+            .header("host", "localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(landing_res.status(), StatusCode::OK);
+    let landing_html = String::from_utf8(
+        axum::body::to_bytes(landing_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(landing_html.contains("background: #b85437"), "{landing_html}");
+    assert!(landing_html.contains("☀️ Sunny Hollow"), "{landing_html}");
+
+    // 6. Persists across store reopen.
+    drop(hub);
+    let reopened_store = Store::open(&db_path).unwrap();
+    let reopened_hub = std::sync::Arc::new(
+        Hub::new(
+            reopened_store,
+            Config {
+                origin: ORIGIN.into(),
+                setup_code: Some(SETUP_CODE.into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let reopened = TestHub(homestead_hub::router_shared(reopened_hub.clone()));
+    let after_reopen = reopened.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(after_reopen.status, StatusCode::OK);
+    assert_eq!(after_reopen.body["display_name"], "Sunny Hollow");
+    assert_eq!(after_reopen.body["emblem"], "☀️");
+    assert_eq!(after_reopen.body["accent_color"], "#b85437");
+
+    // 7. Defense-in-depth fallback if DB settings are tampered directly.
+    reopened_hub
+        .store
+        .put_setting("homestead_accent_color", "\"><script>alert(1)</script>")
+        .unwrap();
+    reopened_hub
+        .store
+        .put_setting("homestead_emblem", "<img src=x onerror=alert(1)>")
+        .unwrap();
+
+    let safe_meta = reopened.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(safe_meta.body["emblem"], "🏡");
+    assert_eq!(safe_meta.body["accent_color"], "#2f6f4e");
+
+    let safe_icon = String::from_utf8(
+        axum::body::to_bytes(
+            raw(
+                &reopened,
+                Request::builder()
+                    .uri("/icon.svg")
+                    .header("host", "localhost:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(safe_icon.contains("fill=\"#2f6f4e\""), "{safe_icon}");
+    assert!(!safe_icon.contains("<script>"), "{safe_icon}");
+
+    let safe_landing = String::from_utf8(
+        axum::body::to_bytes(
+            raw(
+                &reopened,
+                Request::builder()
+                    .uri(format!("/i/{inv_id}"))
+                    .header("host", "localhost:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(safe_landing.contains("background: #2f6f4e"), "{safe_landing}");
+    assert!(safe_landing.contains("🏡 Sunny Hollow"), "{safe_landing}");
+    assert!(!safe_landing.contains("<img"), "{safe_landing}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn onboarding_events_tracks_sessions_claimed_invites_revocations_and_auth() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // 1. Auth enforcement: 401 unauthenticated, 403 non-admin member.
+    assert_eq!(
+        hub.call("GET", "/v1/homestead/onboarding-events", None, &[], None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Baseline before adding a family member.
+    let baseline = hub
+        .call(
+            "GET",
+            "/v1/homestead/onboarding-events",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(baseline.status, StatusCode::OK, "{}", baseline.body);
+    let base_count = baseline.body["session_count"].as_u64().unwrap();
+    assert!(base_count >= 1);
+
+    // Create a family member and an invite.
+    let create_person = hub
+        .call(
+            "POST",
+            "/v1/people?id=june",
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "June", "role": "member"})),
+        )
+        .await;
+    assert_eq!(create_person.status, StatusCode::OK, "{}", create_person.body);
+
+    let inv = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({"person": "people/june"})),
+        )
+        .await;
+    assert_eq!(inv.status, StatusCode::OK, "{}", inv.body);
+    let inv_id = inv.body["id"].as_str().unwrap().to_string();
+    let inv_secret = inv.body["secret"].as_str().unwrap().to_string();
+
+    // Claim invite -> creates a new device session.
+    let claim = hub
+        .call(
+            "POST",
+            &format!("/v1/invites/{inv_id}:claim"),
+            None,
+            &[],
+            Some(json!({"secret": inv_secret, "device_name": "June's iPhone"})),
+        )
+        .await;
+    assert_eq!(claim.status, StatusCode::OK, "{}", claim.body);
+    let june_token = claim.body["token"].as_str().unwrap().to_string();
+
+    // Member is forbidden from calling onboarding-events.
+    assert_eq!(
+        hub.call(
+            "GET",
+            "/v1/homestead/onboarding-events",
+            Some(&june_token),
+            &[],
+            None,
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin sees incremented session_count, new device session, and claimed invite details.
+    let after = hub
+        .call(
+            "GET",
+            "/v1/homestead/onboarding-events",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    assert_eq!(after.body["session_count"].as_u64().unwrap(), base_count + 1);
+    let june_sess = after.body["recent_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["principal"] == "people/june" && s["invite"] == inv_id)
+        .expect("expected June's claimed device session in recent_sessions");
+    assert_eq!(june_sess["kind"], "device");
+    assert_eq!(june_sess["display_name"], "June's iPhone");
+    let june_dev_id = june_sess["id"].as_str().unwrap().to_string();
+
+    let tracked_inv = after.body["invites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == inv_id)
+        .expect("expected invite in onboarding-events");
+    assert_eq!(tracked_inv["claimed_devices"], 1);
+    assert_eq!(tracked_inv["claimed_by"], "people/june");
+    assert!(tracked_inv["claim_time"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Revoking the device removes it from active session_count / recent_sessions.
+    let revoke = hub
+        .call(
+            "DELETE",
+            &format!("/v1/people/june/devices/{june_dev_id}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(revoke.status, StatusCode::OK, "{}", revoke.body);
+
+    let after_revoke = hub
+        .call(
+            "GET",
+            "/v1/homestead/onboarding-events",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(after_revoke.status, StatusCode::OK);
+    assert_eq!(after_revoke.body["session_count"].as_u64().unwrap(), base_count);
+    assert!(after_revoke.body["recent_sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s["id"] != june_dev_id));
+}
+
+#[tokio::test]
+async fn app_wish_submission_round_trips_through_agent_tasks() {
+    let (hub, admin) = TestHub::set_up().await;
+    let created = hub
+        .call(
+            "POST",
+            "/v1/agent-tasks",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "kind": "build_app",
+                "title": "Track our dog's meds",
+                "detail": "Track our dog's meds",
+                "context": {"source": "wizard"}
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    assert_eq!(created.body["kind"], "build_app");
+    assert_eq!(created.body["state"], "open");
+    assert_eq!(created.body["context"]["source"], "wizard");
+    let id = created.body["id"].as_str().unwrap().to_string();
+
+    let list = hub
+        .call("GET", "/v1/agent-tasks?state=open", Some(&admin), &[], None)
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert!(list.body["agent_tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == id && t["title"] == "Track our dog's meds"));
+}

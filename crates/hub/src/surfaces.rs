@@ -366,13 +366,13 @@ const LANDING: &str = r#"<!doctype html>
   main { max-width: 28rem; margin: 18vh auto; padding: 0 1.5rem; text-align: center; }
   h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
   p { color: #4A535C; margin: 0 0 2rem; }
-  button { font: inherit; font-weight: 600; color: #fff; background: #1F6F5C; border: 0; border-radius: 12px; padding: 1rem 2.5rem; min-height: 56px; cursor: pointer; }
+  button { font: inherit; font-weight: 600; color: #fff; background: __ACCENT__; border: 0; border-radius: 12px; padding: 1rem 2.5rem; min-height: 56px; cursor: pointer; }
   #msg { margin-top: 1.5rem; min-height: 1.5em; }
 </style>
 </head>
 <body>
 <main>
-  <h1>__HOMESTEAD__ invited you</h1>
+  <h1>__EMBLEM__ __HOMESTEAD__ invited you</h1>
   <p>Tap the button to open it on this device. You won't need a password.</p>
   <button id="open" type="button">Open</button>
   <div id="msg" role="status"></div>
@@ -427,7 +427,17 @@ pub async fn landing(
             c => c.to_string(),
         })
         .collect();
+    let emblem = hub
+        .store
+        .homestead_emblem()
+        .unwrap_or(homestead_core::DEFAULT_EMBLEM);
+    let accent = hub
+        .store
+        .homestead_accent_color()
+        .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
     let html = LANDING
+        .replace("__EMBLEM__", emblem)
+        .replace("__ACCENT__", accent)
         .replace("__HOMESTEAD__", &escaped)
         .replace("__NONCE__", &nonce)
         .replace("__INVITE__", &invite);

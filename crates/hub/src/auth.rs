@@ -588,6 +588,8 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     let mut v = json!({
         "path": "homestead",
         "display_name": hub.store.setting("homestead_name")?,
+        "emblem": hub.store.homestead_emblem()?,
+        "accent_color": hub.store.homestead_accent_color()?,
         "setup_complete": !hub.store.needs_setup()?,
         "remote_access": hub.store.setting("remote_access")?.unwrap_or_else(|| "local".into()),
         "bundle_public_key": hub.store.bundle_public_key()?,
@@ -621,7 +623,7 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     Ok(v)
 }
 
-/// `PATCH /v1/homestead`: rename it or change who can reach it (admins).
+/// `PATCH /v1/homestead`: rename it, personalize emblem/accent color, or change who can reach it (admins).
 pub async fn update_homestead(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -629,15 +631,61 @@ pub async fn update_homestead(
 ) -> ApiResult {
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
-    if let Some(name) = body.get("display_name").and_then(Value::as_str) {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 80 {
-            return Err(ApiError(Error::invalid(
-                "display_name must be 1-80 characters",
-            )));
+
+    // Validate all supplied fields before writing so invalid requests never partially mutate settings.
+    let next_name = match body.get("display_name") {
+        None => None,
+        Some(v) => {
+            let name = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("display_name must be a string")))?
+                .trim();
+            if name.is_empty() || name.len() > 80 {
+                return Err(ApiError(Error::invalid(
+                    "display_name must be 1-80 characters",
+                )));
+            }
+            Some(name.to_string())
         }
-        hub.store.put_setting("homestead_name", name)?;
+    };
+    let next_emblem = match body.get("emblem") {
+        None => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("emblem must be a string")))?;
+            Some(homestead_core::validate_emblem(raw)?)
+        }
+    };
+    let next_accent = match body.get("accent_color") {
+        None => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("accent_color must be a string")))?;
+            Some(homestead_core::validate_accent_color(raw)?)
+        }
+    };
+
+    if let Some(name) = next_name {
+        hub.store.put_setting("homestead_name", &name)?;
     }
+    if let Some(emblem) = next_emblem {
+        hub.store.put_setting("homestead_emblem", emblem)?;
+    }
+    if let Some(accent) = next_accent {
+        hub.store.put_setting("homestead_accent_color", accent)?;
+    }
+    if next_emblem.is_some() || next_accent.is_some() {
+        let emblem = hub.store.homestead_emblem()?;
+        let accent = hub.store.homestead_accent_color()?;
+        hub.store.log_auth(
+            &who.path(),
+            "homestead.appearance.update",
+            &format!("{emblem} {accent}"),
+        )?;
+    }
+
     if let Some(fd) = body.get("front_door") {
         if fd.is_null() {
             hub.store.put_setting("front_door", "")?;
@@ -678,6 +726,12 @@ pub async fn update_homestead(
             .map_err(|e| ApiError(Error::Internal(e)))?;
     }
     ok_json(homestead_json(&hub)?)
+}
+
+/// `GET /v1/homestead/onboarding-events`: active sessions & invite claim status (admins).
+pub async fn onboarding_events(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    ok_json(hub.store.onboarding_events()?)
 }
 
 /// `GET /v1/homestead/stats`: counts for the overview (admins).

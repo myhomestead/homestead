@@ -81,6 +81,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead",
             get(auth::get_homestead).patch(auth::update_homestead),
         )
+        .route(
+            "/v1/homestead/onboarding-events",
+            get(auth::onboarding_events),
+        )
         .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/homestead:runSteward", post(steward::run_now))
         .route("/v1/homestead/front-door", get(frontdoor_api::get))

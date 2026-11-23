@@ -99,6 +99,54 @@ pub const SETUP_SESSION_SECONDS: i64 = 3600;
 pub const INVITE_CLAIM_SECONDS: i64 = 24 * 3600;
 pub const DEFAULT_INVITE_DEVICES: i64 = 3;
 
+/// Default Homestead home emblem shown in the launcher, invite page, and console.
+pub const DEFAULT_EMBLEM: &str = "🏡";
+/// Curated safe set of Homestead emblems.
+pub const ALLOWED_EMBLEMS: &[&str] = &["🏡", "🌲", "☀️", "🐝", "🌊", "🏔️", "🌻", "🦉"];
+/// Default WCAG-accessible Homestead accent color (forest).
+pub const DEFAULT_ACCENT_COLOR: &str = "#2f6f4e";
+/// Curated WCAG-accessible Homestead accent palette (`(name, lowercase_hex)`).
+pub const ALLOWED_ACCENT_COLORS: &[(&str, &str)] = &[
+    ("forest", "#2f6f4e"),
+    ("terracotta", "#b85437"),
+    ("ocean", "#25638f"),
+    ("plum", "#6d458a"),
+    ("amber", "#a6631b"),
+    ("slate", "#3f556b"),
+];
+
+/// Validates a Homestead emblem against the curated allowlist.
+pub fn validate_emblem(raw: &str) -> Result<&'static str> {
+    let trimmed = raw.trim();
+    ALLOWED_EMBLEMS
+        .iter()
+        .copied()
+        .find(|&e| e == trimmed)
+        .ok_or_else(|| {
+            Error::invalid(format!(
+                "emblem must be one of the curated emblems: {}",
+                ALLOWED_EMBLEMS.join(" ")
+            ))
+        })
+}
+
+/// Validates and normalizes (ASCII lowercase) a Homestead accent color against
+/// the curated WCAG-accessible palette.
+pub fn validate_accent_color(raw: &str) -> Result<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    ALLOWED_ACCENT_COLORS
+        .iter()
+        .find(|(_, hex)| *hex == lower)
+        .map(|(_, hex)| *hex)
+        .ok_or_else(|| {
+            let allowed: Vec<&str> = ALLOWED_ACCENT_COLORS.iter().map(|(_, hex)| *hex).collect();
+            Error::invalid(format!(
+                "accent_color must be one of the curated palette colors: {}",
+                allowed.join(", ")
+            ))
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -380,6 +428,47 @@ pub struct Device {
     pub last_used_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<String>,
+}
+
+/// An active browser session or claimed device returned by onboarding status polling.
+#[derive(Debug, Clone, Serialize)]
+pub struct OnboardingSession {
+    pub id: String,
+    pub kind: String,
+    pub principal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
+    pub create_time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_time: Option<String>,
+}
+
+/// Invite status including live claim tracking for the setup wizard.
+#[derive(Debug, Clone, Serialize)]
+pub struct OnboardingInvite {
+    pub path: String,
+    pub id: String,
+    pub person: String,
+    pub max_devices: i64,
+    pub claimed_devices: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_time: Option<String>,
+    pub claim_end_time: String,
+    pub create_time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoke_time: Option<String>,
+}
+
+/// Snapshot of active sessions and invite claim state for real-time onboarding feedback.
+#[derive(Debug, Clone, Serialize)]
+pub struct OnboardingEvents {
+    pub session_count: u64,
+    pub recent_sessions: Vec<OnboardingSession>,
+    pub invites: Vec<OnboardingInvite>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1036,6 +1125,88 @@ impl Store {
         Ok(())
     }
 
+    /// Validated Homestead emblem from settings, falling back to [`DEFAULT_EMBLEM`]
+    /// if missing or invalid (defense in depth against direct DB tampering).
+    pub fn homestead_emblem(&self) -> Result<&'static str> {
+        Ok(self
+            .setting("homestead_emblem")?
+            .and_then(|raw| validate_emblem(&raw).ok())
+            .unwrap_or(DEFAULT_EMBLEM))
+    }
+
+    /// Validated Homestead accent color from settings, falling back to
+    /// [`DEFAULT_ACCENT_COLOR`] if missing or invalid (defense in depth).
+    pub fn homestead_accent_color(&self) -> Result<&'static str> {
+        Ok(self
+            .setting("homestead_accent_color")?
+            .and_then(|raw| validate_accent_color(&raw).ok())
+            .unwrap_or(DEFAULT_ACCENT_COLOR))
+    }
+
+    /// Snapshot of active sessions/devices and invites (with latest claim timestamp)
+    /// for the admin setup wizard's real-time connection celebration.
+    pub fn onboarding_events(&self) -> Result<OnboardingEvents> {
+        let conn = self.conn();
+        let now = timefmt::now();
+        let mut sess_stmt = conn.prepare(
+            "SELECT id, kind, principal, device_name, invite, create_time, last_used_time
+             FROM tokens
+             WHERE kind IN ('session', 'device')
+               AND revoke_time IS NULL
+               AND (expire_time IS NULL OR expire_time > ?1)
+             ORDER BY create_time DESC, id DESC",
+        )?;
+        let recent_sessions: Vec<OnboardingSession> = sess_stmt
+            .query_map(params![now], |r| {
+                Ok(OnboardingSession {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    principal: r.get(2)?,
+                    display_name: r.get(3)?,
+                    invite: r.get(4)?,
+                    create_time: r.get(5)?,
+                    last_used_time: r.get(6)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let mut inv_stmt = conn.prepare(
+            "SELECT i.id, i.person, i.max_devices, i.claimed, i.claim_end_time, i.create_time, i.revoke_time,
+                    (SELECT MAX(t.create_time) FROM tokens t WHERE t.invite = i.id) AS claim_time
+             FROM invites i
+             ORDER BY i.create_time DESC, i.id",
+        )?;
+        let invites: Vec<OnboardingInvite> = inv_stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let person: String = r.get(1)?;
+                let claimed_devices: i64 = r.get(3)?;
+                Ok(OnboardingInvite {
+                    path: format!("invites/{id}"),
+                    id,
+                    claimed_by: if claimed_devices > 0 {
+                        Some(person.clone())
+                    } else {
+                        None
+                    },
+                    person,
+                    max_devices: r.get(2)?,
+                    claimed_devices,
+                    claim_end_time: r.get(4)?,
+                    create_time: r.get(5)?,
+                    revoke_time: r.get(6)?,
+                    claim_time: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+
+        Ok(OnboardingEvents {
+            session_count: recent_sessions.len() as u64,
+            recent_sessions,
+            invites,
+        })
+    }
+
     /// The "Revoke all access" button: every session, device and open invite.
     pub fn revoke_all_access(&self, person: &str) -> Result<()> {
         person_id(person)?;
@@ -1404,5 +1575,100 @@ mod tests {
             validate_scopes(&["schema:extend".into()]),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn personalization_validation_and_tamper_fallback() {
+        assert_eq!(validate_emblem("🌲").unwrap(), "🌲");
+        assert_eq!(validate_emblem("  ☀️  ").unwrap(), "☀️");
+        assert!(validate_emblem("").is_err());
+        assert!(validate_emblem("<svg onload=alert(1)>").is_err());
+        assert!(validate_emblem("🏡🏡").is_err());
+
+        assert_eq!(validate_accent_color("#2f6f4e").unwrap(), "#2f6f4e");
+        assert_eq!(validate_accent_color(" #2F6F4E ").unwrap(), "#2f6f4e");
+        assert_eq!(validate_accent_color("#B85437").unwrap(), "#b85437");
+        assert!(validate_accent_color("#ff00ff").is_err());
+        assert!(validate_accent_color("red").is_err());
+        assert!(validate_accent_color("\"><script>alert(1)</script>").is_err());
+
+        let (store, _) = set_up();
+        assert_eq!(store.homestead_emblem().unwrap(), DEFAULT_EMBLEM);
+        assert_eq!(
+            store.homestead_accent_color().unwrap(),
+            DEFAULT_ACCENT_COLOR
+        );
+
+        store.put_setting("homestead_emblem", "🦉").unwrap();
+        store
+            .put_setting("homestead_accent_color", "#25638f")
+            .unwrap();
+        assert_eq!(store.homestead_emblem().unwrap(), "🦉");
+        assert_eq!(store.homestead_accent_color().unwrap(), "#25638f");
+
+        // Direct DB tamper falls back cleanly to curated defaults.
+        store
+            .put_setting("homestead_emblem", "<img src=x>")
+            .unwrap();
+        store
+            .put_setting("homestead_accent_color", "\"><script>")
+            .unwrap();
+        assert_eq!(store.homestead_emblem().unwrap(), DEFAULT_EMBLEM);
+        assert_eq!(
+            store.homestead_accent_color().unwrap(),
+            DEFAULT_ACCENT_COLOR
+        );
+    }
+
+    #[test]
+    fn onboarding_events_tracks_sessions_claims_and_revocations() {
+        let (store, _) = set_up();
+        let before = store.onboarding_events().unwrap();
+        assert_eq!(before.session_count, 1);
+        assert_eq!(before.recent_sessions.len(), 1);
+        assert!(before.invites.is_empty());
+
+        store
+            .create(
+                "people",
+                Some("june"),
+                json!({"display_name": "June", "role": "member"}),
+                "people/alex",
+            )
+            .unwrap();
+        let (inv, secret) = store.create_invite("people/june", None).unwrap();
+
+        let unclaimed = store.onboarding_events().unwrap();
+        assert_eq!(unclaimed.invites.len(), 1);
+        assert_eq!(unclaimed.invites[0].id, inv.id);
+        assert_eq!(unclaimed.invites[0].claimed_devices, 0);
+        assert!(unclaimed.invites[0].claimed_by.is_none());
+        assert!(unclaimed.invites[0].claim_time.is_none());
+
+        let _claimed_tok = store
+            .claim_invite(&inv.id, &secret, Some("June's iPhone"))
+            .unwrap();
+        let after = store.onboarding_events().unwrap();
+        assert_eq!(after.session_count, 2);
+        assert!(after
+            .recent_sessions
+            .iter()
+            .any(|s| s.principal == "people/june"
+                && s.kind == "device"
+                && s.invite.as_deref() == Some(inv.id.as_str())));
+        let tracked = after.invites.iter().find(|i| i.id == inv.id).unwrap();
+        assert_eq!(tracked.claimed_devices, 1);
+        assert_eq!(tracked.claimed_by.as_deref(), Some("people/june"));
+        assert!(tracked.claim_time.is_some());
+
+        // Revoking the device removes it from active sessions.
+        let dev_id = store.devices("people/june").unwrap()[0].id.clone();
+        store.remove_device("people/june", &dev_id).unwrap();
+        let post_revoke = store.onboarding_events().unwrap();
+        assert_eq!(post_revoke.session_count, 1);
+        assert!(post_revoke
+            .recent_sessions
+            .iter()
+            .all(|s| s.id != dev_id));
     }
 }

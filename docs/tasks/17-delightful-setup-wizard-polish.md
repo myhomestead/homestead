@@ -1,6 +1,6 @@
 # Task 17: Delightful Setup Wizard Polish (Personalization, Live Preview, Cross-Device Celebration & App Wishlist)
 
-Status: Pending
+Status: Done
 Depends on: [Task 12](./12-zero-api-key-agent-onboarding.md), [Task 13](./13-guided-setup-wizard-and-cloud-backups.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md)
 

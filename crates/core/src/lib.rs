@@ -34,7 +34,11 @@ pub mod store;
 pub mod timefmt;
 
 pub use agent_tasks::AgentTask;
-pub use auth::{Access, App, AuthEvent, Device, Invite, Passkey, Principal, Role};
+pub use auth::{
+    validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,
+    OnboardingEvents, OnboardingInvite, OnboardingSession, Passkey, Principal, Role,
+    ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR, DEFAULT_EMBLEM,
+};
 pub use bindings::{
     AppSchemaRecord, Binding, CollectionResolution, EvolutionTier, NewBinding, SchemaChange,
     SchemaDiff,
