@@ -1081,6 +1081,15 @@ impl Store {
         Ok(handle)
     }
 
+    /// All `(person, handle)` pairs with registered passkey handles, for
+    /// resolving discoverable (usernameless) passkey sign-ins.
+    pub fn all_passkey_users(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT person, handle FROM passkey_users")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn add_passkey(&self, person: &str, display_name: &str, data: &str) -> Result<Passkey> {
         let conn = self.conn();
         person_role(&conn, person_id(person)?)?

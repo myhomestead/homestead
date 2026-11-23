@@ -62,6 +62,9 @@ async fn main() {
         "Homestead hub serving {db} at http://{}/v1 (origin {origin})",
         running.addr
     );
+    if let Some(lan) = &running.lan_origin {
+        println!("Home Wi-Fi: {lan}/");
+    }
     match &running.setup_code {
         Some(code) => {
             println!("Not set up yet. Setup code: {code}");

@@ -169,5 +169,70 @@ export async function connect(options = {}) {
       respond: (response) => request("POST", `shares/${shareId}:respond`, { response }),
     };
   }
+  if (options.nav !== false && typeof globalThis.document !== "undefined" && globalThis.document && globalThis.document.body) {
+    ensurePwaHead(globalThis.document);
+    mountHomeBar(globalThis.document, hub, doFetch, storage);
+  }
   return homestead;
 }
+
+function ensurePwaHead(doc) {
+  if (!doc.head || !doc.createElement) return;
+  const add = (selector, tag, attrs) => {
+    if (doc.head.querySelector(selector)) return;
+    const el = doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    doc.head.appendChild(el);
+  };
+  add('link[rel="manifest"]', "link", { rel: "manifest", href: "/manifest.webmanifest" });
+  add('link[rel="icon"]', "link", { rel: "icon", href: "/icon.svg", type: "image/svg+xml" });
+  add('link[rel="apple-touch-icon"]', "link", { rel: "apple-touch-icon", href: "/icon.svg" });
+  add('meta[name="theme-color"]', "meta", { name: "theme-color", content: "#1F6F5C" });
+  add('meta[name="apple-mobile-web-app-capable"]', "meta", { name: "apple-mobile-web-app-capable", content: "yes" });
+}
+
+function mountHomeBar(doc, hub, doFetch, storage) {
+  const HIDE_KEY = "homestead_nav_hidden";
+  try {
+    if (storage && storage.getItem(HIDE_KEY) === "1") return;
+  } catch (_) { /* ignore */ }
+  if (doc.getElementById("homestead-nav-bar")) return;
+  const host = doc.createElement("div");
+  host.id = "homestead-nav-bar";
+  const root = host.attachShadow ? host.attachShadow({ mode: "open" }) : host;
+  const style = doc.createElement("style");
+  style.textContent =
+    ":host{display:block;position:sticky;top:0;z-index:2147483647;font:14px/1.3 -apple-system,system-ui,sans-serif;}" +
+    ".bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 14px;" +
+    "background:#FFFFFF;border-bottom:1px solid #E2E5DF;color:#1C2328;}" +
+    "a{color:#1F6F5C;text-decoration:none;font-weight:600;display:inline-flex;align-items:center;gap:6px;}" +
+    "a:hover{color:#16503F;}" +
+    "button{background:none;border:0;color:#5A6470;font:inherit;cursor:pointer;padding:2px 6px;border-radius:6px;}" +
+    "button:hover{background:#F1F3EF;color:#1C2328;}";
+  const bar = doc.createElement("div");
+  bar.className = "bar";
+  const link = doc.createElement("a");
+  link.href = `${hub}/`;
+  link.textContent = "← Your Homestead";
+  const close = doc.createElement("button");
+  close.type = "button";
+  close.title = "Hide bar";
+  close.setAttribute("aria-label", "Hide Homestead bar");
+  close.textContent = "×";
+  close.addEventListener("click", () => {
+    try { storage && storage.setItem(HIDE_KEY, "1"); } catch (_) { /* ignore */ }
+    host.remove();
+  });
+  bar.append(link, close);
+  root.append(style, bar);
+  doc.body.prepend(host);
+  // Fill in the household's real name asynchronously without blocking app render.
+  Promise.resolve()
+    .then(() => doFetch("/v1/homestead"))
+    .then((r) => (r && r.ok ? r.json() : null))
+    .then((h) => {
+      if (h && h.display_name) link.textContent = `← ${h.display_name}`;
+    })
+    .catch(() => {});
+}
+

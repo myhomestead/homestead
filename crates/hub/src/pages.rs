@@ -87,7 +87,19 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
     if manifest.handlers.iter().any(|h| h.file == path) || path == "manifest.json" {
         return Err(ApiError(Error::NotFound(format!("{path} isn't a page"))));
     }
-    let bytes = hub.store.app_file(app_id, &path)?;
+    let bytes = match hub.store.app_file(app_id, &path) {
+        Ok(b) => b,
+        Err(_) if path == "manifest.webmanifest" => {
+            return Ok(pwa_manifest_response(
+                &manifest.display_name,
+                &manifest.description,
+            ));
+        }
+        Err(_) if path == "icon.svg" => {
+            return Ok(icon_svg_response(&manifest.display_name));
+        }
+        Err(e) => return Err(e.into()),
+    };
     let version = hub
         .store
         .app_versions(app_id)?
@@ -122,6 +134,77 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
     Ok(res)
 }
 
+fn pwa_manifest_response(name: &str, description: &str) -> Response {
+    let short = if name.chars().count() > 14 {
+        name.split_whitespace()
+            .next()
+            .unwrap_or(name)
+            .chars()
+            .take(14)
+            .collect::<String>()
+    } else {
+        name.to_string()
+    };
+    let mut manifest = serde_json::json!({
+        "name": name,
+        "short_name": short,
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#F6F7F4",
+        "theme_color": "#1F6F5C",
+        "icons": [
+            {
+                "src": "/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            }
+        ]
+    });
+    if !description.is_empty() {
+        manifest["description"] = description.into();
+    }
+    let mut res = (StatusCode::OK, manifest.to_string()).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/manifest+json; charset=utf-8"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
+}
+
+fn icon_svg_response(label: &str) -> Response {
+    let initial = label
+        .chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('H');
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#1F6F5C"/>
+  <path d="M116 240 L256 120 L396 240" fill="none" stroke="#E4F1EC" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" opacity="0.35"/>
+  <text x="256" y="328" text-anchor="middle" font-family="-apple-system, system-ui, sans-serif" font-size="224" font-weight="700" fill="#FFFFFF">{initial}</text>
+</svg>"##
+    );
+    let mut res = (StatusCode::OK, svg).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
+}
+
 /// Requests to an app origin are app pages; anything else isn't found.
 pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
     let host = req
@@ -141,7 +224,7 @@ pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
     }
     match app_from_host(&host) {
         Some(app) => serve(&hub, app, req.uri().path()).unwrap_or_else(IntoResponse::into_response),
-        None => console(req.uri().path()).unwrap_or_else(|| {
+        None => console(&hub, req.uri().path()).unwrap_or_else(|| {
             ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()
         }),
     }
@@ -150,13 +233,33 @@ pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
 const CONSOLE_HTML: &str = include_str!("../console/index.html");
 const CONSOLE_JS: &str = include_str!("../console/app.js");
 const CONSOLE_CSS: &str = include_str!("../console/style.css");
+const CONSOLE_SW: &str = include_str!("../console/sw.js");
 
 /// The console: the hub's own pages for running your Homestead, at `/`.
-fn console(path: &str) -> Option<Response> {
+fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
+    if path == "/manifest.webmanifest" {
+        let name = hub
+            .store
+            .setting("homestead_name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Your Homestead".into());
+        return Some(pwa_manifest_response(&name, "Your family's Homestead"));
+    }
+    if path == "/icon.svg" {
+        let name = hub
+            .store
+            .setting("homestead_name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Homestead".into());
+        return Some(icon_svg_response(&name));
+    }
     let (body, kind) = match path {
         "/" | "/index.html" => (CONSOLE_HTML, "text/html; charset=utf-8"),
         "/console/app.js" => (CONSOLE_JS, "text/javascript; charset=utf-8"),
         "/console/style.css" => (CONSOLE_CSS, "text/css; charset=utf-8"),
+        "/sw.js" => (CONSOLE_SW, "text/javascript; charset=utf-8"),
         _ => return None,
     };
     let mut res = body.into_response();
