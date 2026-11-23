@@ -26,6 +26,7 @@ pub mod frontdoor;
 pub use homestead_core::examples;
 pub mod appclients;
 pub mod frontdoor_api;
+pub mod harnesses;
 pub mod hosts;
 pub mod lan;
 pub mod lan_https;
@@ -230,13 +231,29 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             delete(oauth::delete_connection),
         )
         .route(
+            "/v1/homestead/agent-harnesses",
+            get(harnesses::get_harnesses).patch(harnesses::patch_harnesses),
+        )
+        .route(
+            "/v1/agent-runs",
+            get(harnesses::list_runs).post(harnesses::start_run),
+        )
+        .route(
+            "/v1/agent-runs/{id}",
+            get(harnesses::get_run).post(harnesses::run_method),
+        )
+        .route("/v1/agent-runs/{id}/stream", get(harnesses::stream_run))
+        .route(
             "/v1/agent-tasks",
             get(agent_tasks::list).post(agent_tasks::create),
         )
         .route("/v1/agent-tasks/{id}", post(agent_tasks::method))
         .route(
             "/mcp",
-            post(mcp::handle).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+            post(mcp::handle)
+                .get(mcp::handle_get)
+                .delete(mcp::handle_delete)
+                .layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
         )
         .route(
             "/v1/sandboxes",

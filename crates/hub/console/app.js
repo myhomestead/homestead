@@ -4050,7 +4050,7 @@ async function frontDoorView(query) {
   show(...parts);
 }
 
-// ---------- agents & agent tasks ----------
+// ---------- agents, local harnesses & agent tasks ----------
 
 function promptForAgentTask(task) {
   const id = task.id || "";
@@ -4067,6 +4067,198 @@ function taskKindLabel(kind) {
   })[kind] || words(String(kind || "task"));
 }
 
+function harnessDisplayName(id) {
+  return ({
+    codex: "OpenAI Codex",
+    gemini: "Google Gemini CLI",
+    claude: "Claude",
+  })[id] || words(String(id || "assistant"));
+}
+
+function runStatePillClass(st) {
+  if (st === "succeeded") return "pill applied";
+  if (st === "failed") return "pill failed";
+  if (st === "cancelled") return "pill";
+  return "pill open";
+}
+
+function runStateLabel(st) {
+  return ({
+    starting: "Starting…",
+    running: "Running…",
+    succeeded: "Done",
+    failed: "Failed",
+    cancelled: "Cancelled",
+  })[st] || words(String(st || "running"));
+}
+
+async function streamAgentRun(runId, { onEvent, signal }) {
+  const res = await fetch(`/v1/agent-runs/${encodeURIComponent(runId)}/stream`, {
+    method: "GET",
+    credentials: "same-origin",
+    headers: { "X-Homestead-Request": "1", Accept: "text/event-stream" },
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`Could not stream run (${res.status})`);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let curEvent = "message";
+  let curData = [];
+  const flush = () => {
+    if (!curData.length) return;
+    const raw = curData.join("\n");
+    curData = [];
+    let parsed = raw;
+    try { parsed = JSON.parse(raw); } catch (_) { /* keep text */ }
+    onEvent(curEvent, parsed);
+    curEvent = "message";
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx).replace(/\r$/, "");
+      buf = buf.slice(idx + 1);
+      if (line === "") {
+        flush();
+      } else if (line.startsWith("event:")) {
+        curEvent = line.slice(6).trim() || "message";
+      } else if (line.startsWith("data:")) {
+        curData.push(line.slice(5).trimStart());
+      }
+    }
+  }
+  flush();
+}
+
+function renderRunCard(initialRun, { onFinished } = {}) {
+  const run = {
+    ...initialRun,
+    proposals: Array.isArray(initialRun.proposals) ? [...initialRun.proposals] : [],
+    preview_urls: Array.isArray(initialRun.preview_urls) ? [...initialRun.preview_urls] : [],
+  };
+  const pill = h("span", { class: runStatePillClass(run.state) }, runStateLabel(run.state));
+  const cancelBtn = h("button", {
+    type: "button",
+    class: "danger",
+    hidden: run.state === "succeeded" || run.state === "failed" || run.state === "cancelled",
+    onclick: action(async () => {
+      await api("POST", `agent-runs/${encodeURIComponent(run.id)}:cancel`, {});
+    }),
+  }, "Cancel");
+  const toolsRow = h("div", { class: "run-tools" });
+  const outputPre = h("pre", { class: "run-output", hidden: !run.output }, run.output || "");
+  const errBox = h("p", { class: "error", style: "margin: 0", hidden: !run.error }, run.error || "");
+  const linksRow = h("div", { class: "row", style: "margin-top: 0" });
+
+  const renderLinks = () => {
+    const kids = [];
+    for (const p of run.proposals) {
+      kids.push(h("a", { class: "button primary", href: "#proposals" }, `Review ${p.replace("proposals/", "proposal ")}`));
+    }
+    for (const u of run.preview_urls) {
+      kids.push(h("a", { class: "button", href: u, target: "_blank", rel: "noopener noreferrer" }, "Open sandbox preview"));
+    }
+    linksRow.replaceChildren(...kids);
+    linksRow.hidden = kids.length === 0;
+  };
+
+  const addToolChip = (labelText, status) => {
+    if (!labelText) return;
+    const text = status ? `${labelText} (${status})` : labelText;
+    toolsRow.append(h("span", { class: "pill" }, text));
+    while (toolsRow.childNodes.length > 16) toolsRow.removeChild(toolsRow.firstChild);
+  };
+
+  for (const ev of (initialRun.events || [])) {
+    if (ev.kind === "tool" && ev.tool) addToolChip(ev.tool, ev.status);
+    else if (ev.kind === "permission" && ev.text) addToolChip(ev.text, "");
+  }
+  renderLinks();
+
+  const card = h("div", { class: "run-card" },
+    h("div", { class: "run-head" },
+      h("div", {},
+        h("strong", {}, harnessDisplayName(run.harness)),
+        " ",
+        pill,
+        run.task_id ? h("span", { class: "muted", style: "margin-left: 8px; font-size: 12px" }, `task ${run.task_id}`) : null),
+      cancelBtn),
+    toolsRow,
+    outputPre,
+    errBox,
+    linksRow);
+
+  const isTerminal = (st) => st === "succeeded" || st === "failed" || st === "cancelled";
+  if (!isTerminal(run.state)) {
+    const ac = new AbortController();
+    let seenSeq = (initialRun.events || []).reduce((m, e) => Math.max(m, e.seq || 0), 0);
+    streamAgentRun(run.id, {
+      signal: ac.signal,
+      onEvent: (evKind, data) => {
+        if (data && typeof data === "object" && typeof data.seq === "number") {
+          if (data.seq <= seenSeq) return;
+          seenSeq = data.seq;
+        }
+        if (evKind === "delta" && data?.text) {
+          run.output = (run.output || "") + data.text;
+          outputPre.hidden = false;
+          outputPre.textContent = run.output;
+          outputPre.scrollTop = outputPre.scrollHeight;
+        } else if (evKind === "tool" && data?.tool) {
+          addToolChip(data.tool, data.status);
+        } else if (evKind === "permission" && data?.text) {
+          addToolChip(data.text, "");
+        } else if (evKind === "status" && data?.status) {
+          run.state = data.status;
+          pill.className = runStatePillClass(run.state);
+          pill.textContent = runStateLabel(run.state);
+        } else if (evKind === "done" || evKind === "error" || evKind === "snapshot") {
+          const nextState = data?.detail?.state || data?.state || data?.status || (evKind === "error" ? "failed" : "succeeded");
+          run.state = nextState;
+          pill.className = runStatePillClass(run.state);
+          pill.textContent = runStateLabel(run.state);
+          cancelBtn.hidden = true;
+          const errText = data?.detail?.error || data?.error || (evKind === "error" ? data?.text : null);
+          if (errText) {
+            errBox.hidden = false;
+            errBox.textContent = errText;
+          }
+          const props = data?.detail?.proposals || data?.proposals || [];
+          const prevs = data?.detail?.preview_urls || data?.preview_urls || [];
+          for (const p of props) if (!run.proposals.includes(p)) run.proposals.push(p);
+          for (const u of prevs) if (!run.preview_urls.includes(u)) run.preview_urls.push(u);
+          renderLinks();
+          // Fetch final run snapshot so any proposals/preview links extracted server-side appear immediately.
+          api("GET", `agent-runs/${encodeURIComponent(run.id)}`).then((finalRun) => {
+            if (!finalRun) return;
+            for (const p of (finalRun.proposals || [])) if (!run.proposals.includes(p)) run.proposals.push(p);
+            for (const u of (finalRun.preview_urls || [])) if (!run.preview_urls.includes(u)) run.preview_urls.push(u);
+            if (finalRun.output && finalRun.output.length > (run.output || "").length) {
+              run.output = finalRun.output;
+              outputPre.hidden = false;
+              outputPre.textContent = run.output;
+            }
+            renderLinks();
+            if (onFinished) onFinished(finalRun);
+          }).catch(() => {
+            if (onFinished) onFinished(run);
+          });
+        }
+      },
+    }).catch(() => {
+      /* stream closed or aborted */
+    });
+  }
+
+  return card;
+}
+
 async function agentTasksSection({ allowList = true } = {}) {
   const kindSel = h("select", {},
     h("option", { value: "build_app" }, "Build a new app"),
@@ -4081,6 +4273,45 @@ async function agentTasksSection({ allowList = true } = {}) {
   });
   const formOut = h("div");
   const listWrap = h("div");
+  const runsWrap = h("div");
+
+  const isAdmin = state.me?.role === "admin";
+  let harnessInfo = { via_front_door: false, harnesses: [] };
+  if (allowList && isAdmin) {
+    harnessInfo = await api("GET", "homestead/agent-harnesses").catch(() => ({ via_front_door: false, harnesses: [] }));
+  }
+  const runnableHarnesses = (harnessInfo.harnesses || []).filter((x) => x.runnable && (x.id === "codex" || x.id === "gemini"));
+
+  const loadRuns = async () => {
+    if (!allowList || !isAdmin) return;
+    const res = await api("GET", "agent-runs").catch(() => ({ agent_runs: [] }));
+    const runs = Array.isArray(res.agent_runs) ? res.agent_runs : (res.results || []);
+    if (!runs.length) {
+      runsWrap.replaceChildren();
+      return;
+    }
+    runsWrap.replaceChildren(
+      h("p", { class: "muted", style: "margin: 14px 0 4px" }, "Local assistant runs"),
+      ...runs.slice(0, 5).map((r) => renderRunCard(r, { onFinished: () => { loadList(); } })),
+    );
+  };
+
+  const launchTaskRun = async (task, harnessId) => {
+    const started = await api("POST", `agent-tasks/${encodeURIComponent(task.id)}:run`, { harness: harnessId });
+    const card = renderRunCard(started, {
+      onFinished: () => {
+        loadList();
+      },
+    });
+    if (!runsWrap.firstChild) {
+      runsWrap.replaceChildren(
+        h("p", { class: "muted", style: "margin: 14px 0 4px" }, "Local assistant runs"),
+        card,
+      );
+    } else {
+      runsWrap.insertBefore(card, runsWrap.children[1] || null);
+    }
+  };
 
   const loadList = async () => {
     if (!allowList) return;
@@ -4106,12 +4337,19 @@ async function agentTasksSection({ allowList = true } = {}) {
             h("span", {}, `Asked by ${String(t.created_by || "").replace("people/", "")}`),
             t.create_time ? h("span", {}, when(t.create_time)) : null)),
         h("div", { class: "row", style: "margin-top: 0" },
-          h("button", {
+          ...runnableHarnesses.map((hr) => h("button", {
             type: "button",
             class: "primary",
+            onclick: action(async () => {
+              await launchTaskRun(t, hr.id);
+            }),
+          }, `Run with ${hr.id === "codex" ? "Codex" : "Gemini CLI"}`)),
+          h("button", {
+            type: "button",
+            class: runnableHarnesses.length ? "" : "primary",
             onclick: (e) => copy(promptForAgentTask(t), e.currentTarget),
-          }, "Copy prompt for your AI assistant"),
-          state.me?.role === "admin"
+          }, "Copy prompt (Claude / MCP)"),
+          isAdmin
             ? h("button", {
                 type: "button",
                 class: "danger",
@@ -4124,10 +4362,15 @@ async function agentTasksSection({ allowList = true } = {}) {
     );
   };
 
-  if (allowList) await loadList();
+  if (allowList) {
+    await Promise.all([loadList(), loadRuns()]);
+  }
 
   return h("div", { class: "card" },
-    h("p", { class: "muted", style: "margin-top: 0" }, "Describe what you want in plain English, then copy the prompt into Claude, ChatGPT, or Cursor. No API key needed."),
+    h("p", { class: "muted", style: "margin-top: 0" }, "Describe what you want in plain English, then run it with Codex or Gemini CLI on this computer, or copy the prompt into Claude, ChatGPT, Gemini, or Cursor."),
+    harnessInfo.via_front_door && isAdmin
+      ? h("p", { class: "muted", style: "font-size: 13px" }, "Local CLI runners are only available on your home network or this computer. Copy a prompt below to use your connected assistant remotely.")
+      : null,
     label("What would you like help with?", kindSel),
     label("Request", titleIn),
     label("Extra details (optional)", detailIn),
@@ -4149,23 +4392,41 @@ async function agentTasksSection({ allowList = true } = {}) {
           formOut.replaceChildren(
             h("div", { class: "banner", style: "margin-top: 10px" },
               h("span", {}, `Added "${created.title}" to your assistant's task queue.`),
+              ...runnableHarnesses.map((hr) => h("button", {
+                type: "button",
+                class: "primary",
+                onclick: action(async () => {
+                  await launchTaskRun(created, hr.id);
+                }),
+              }, `Run with ${hr.id === "codex" ? "Codex" : "Gemini CLI"}`)),
               h("button", {
                 type: "button",
                 onclick: (e) => copy(promptForAgentTask(created), e.currentTarget),
-              }, "Copy prompt for your AI assistant")),
+              }, "Copy prompt (Claude / MCP)")),
           );
           if (allowList) await loadList();
         }),
       }, "Add task")),
     formOut,
-    allowList ? h("div", { style: "margin-top: 14px" }, listWrap) : null);
+    allowList ? h("div", { style: "margin-top: 14px" }, listWrap) : null,
+    allowList ? runsWrap : null);
 }
 
-/// Zero-API-key AI assistants onboarding card + connected assistants list.
+/// First-party MCP onboarding cards (Claude, OpenAI, Gemini, Cursor),
+/// local CLI runner detection (Codex & Gemini CLI), and connected assistants list.
 async function agentsCard() {
-  const list = await api("GET", "agent-connections").catch(() => ({ results: [] }));
+  const isAdmin = state.me?.role === "admin";
+  const [list, harnessInfo] = await Promise.all([
+    api("GET", "agent-connections").catch(() => ({ results: [] })),
+    isAdmin
+      ? api("GET", "homestead/agent-harnesses").catch(() => null)
+      : Promise.resolve(null),
+  ]);
   const mcpUrl = `${location.origin}/mcp`;
-  const cliCmd = `claude mcp add --transport http homestead ${mcpUrl}`;
+  const claudeCliCmd = `claude mcp add --transport http --scope user homestead ${mcpUrl}`;
+  const codexCliCmd = `codex mcp add homestead --url ${mcpUrl}`;
+  const geminiCliCmd = `gemini mcp add --transport http --scope user homestead ${mcpUrl}`;
+
   const rows = list.results.map((c) => h("tr", {},
     h("td", {}, c.client_name),
     h("td", { class: "muted" }, `by ${c.person.replace("people/", "")} · ${c.last_used_time ? `used ${when(c.last_used_time)}` : `connected ${when(c.create_time)}`}`),
@@ -4182,14 +4443,81 @@ async function agentsCard() {
         onclick: (e) => copy(copyValue, e.currentTarget),
       }, copyLabel)));
 
+  let localRunnersBlock = null;
+  if (harnessInfo && Array.isArray(harnessInfo.harnesses)) {
+    const codexH = harnessInfo.harnesses.find((x) => x.id === "codex");
+    const geminiH = harnessInfo.harnesses.find((x) => x.id === "gemini");
+    const claudeH = harnessInfo.harnesses.find((x) => x.id === "claude");
+
+    const codexPathIn = h("input", {
+      value: codexH?.configured_path || "",
+      placeholder: codexH?.binary_path || "Auto-detect `codex` on PATH",
+      disabled: !!harnessInfo.via_front_door,
+    });
+    const geminiPathIn = h("input", {
+      value: geminiH?.configured_path || "",
+      placeholder: geminiH?.binary_path || "Auto-detect `gemini` on PATH",
+      disabled: !!harnessInfo.via_front_door,
+    });
+    const pathMsg = h("div");
+
+    const statusRow = (item) => {
+      if (!item) return null;
+      const badge = item.mode === "first_party_mcp_only"
+        ? h("span", { class: "pill" }, "First-party MCP only")
+        : item.runnable
+          ? h("span", { class: "pill applied" }, item.version ? `Ready · ${item.version}` : "Ready")
+          : item.installed && harnessInfo.via_front_door
+            ? h("span", { class: "pill" }, "Installed (home network only)")
+            : h("span", { class: "pill" }, "Not installed");
+      return h("div", { class: "harness-row" },
+        h("div", {},
+          h("strong", {}, item.display_name),
+          " ",
+          badge,
+          h("div", { class: "muted", style: "font-size: 13px; margin-top: 2px" },
+            item.note || (item.binary_path ? `Detected at ${item.binary_path} (${item.protocol})` : item.install_hint || ""))),
+      );
+    };
+
+    localRunnersBlock = h("div", { style: "margin: 14px 0" },
+      h("p", { class: "muted", style: "margin-bottom: 6px" }, "Local CLI runners on this computer (optional)"),
+      h("div", { class: "harness-list" },
+        statusRow(codexH),
+        statusRow(geminiH),
+        statusRow(claudeH)),
+      !harnessInfo.via_front_door
+        ? h("details", {},
+            h("summary", {}, "Custom Codex / Gemini CLI paths"),
+            h("div", { class: "card", style: "margin-top: 8px" },
+              h("p", { class: "muted", style: "margin-top: 0" }, "Leave blank to auto-detect on PATH. Each local run uses an empty scratch folder and a temporary build-only token revoked when the run finishes."),
+              label("Codex CLI path (`codex`)", codexPathIn),
+              label("Gemini CLI path (`gemini`)", geminiPathIn),
+              h("div", { class: "row" },
+                h("button", {
+                  type: "button",
+                  class: "primary",
+                  onclick: action(async () => {
+                    await api("PATCH", "homestead/agent-harnesses", {
+                      codex_bin: codexPathIn.value.trim(),
+                      gemini_bin: geminiPathIn.value.trim(),
+                    });
+                    pathMsg.replaceChildren(h("p", { class: "muted" }, "Saved. Refreshing status…"));
+                    route();
+                  }),
+                }, "Save paths")),
+              pathMsg))
+        : null);
+  }
+
   return h("div", { class: "card" },
-    h("p", { style: "margin-top: 0" }, "Connect the AI assistant you already use — no developer API key required. Your assistant signs in to your Homestead, works in a practice copy, and suggests changes you approve under Proposals."),
+    h("p", { style: "margin-top: 0" }, "Connect the AI assistant you already use — no developer API key required. Your assistant signs in to your Homestead over MCP, works in a practice copy, and suggests changes you approve under Proposals."),
     h("div", { class: "row", style: "margin-top: 0" },
       h("code", {}, mcpUrl),
       h("button", { type: "button", onclick: (e) => copy(mcpUrl, e.currentTarget) }, "Copy Homestead MCP address")),
     h("div", { class: "assistant-grid" },
       guideCard(
-        "Claude",
+        "Claude (Desktop & claude.ai)",
         [
           "Open Settings → Connectors in Claude.",
           "Add a custom connector and paste your Homestead MCP address.",
@@ -4199,7 +4527,17 @@ async function agentsCard() {
         mcpUrl,
       ),
       guideCard(
-        "ChatGPT",
+        "Claude Code (CLI)",
+        [
+          "Run the command below in your terminal (first-party Claude Code MCP).",
+          "Start Claude Code and run /mcp to sign in to your Homestead.",
+          "Ask it to check list_agent_tasks or build an app.",
+        ],
+        "Copy Claude Code command",
+        claudeCliCmd,
+      ),
+      guideCard(
+        "ChatGPT (OpenAI)",
         [
           "Open Settings → Connectors (or Apps) in ChatGPT.",
           "Add a new MCP server using your Homestead MCP address.",
@@ -4207,6 +4545,36 @@ async function agentsCard() {
         ],
         "Copy MCP address",
         mcpUrl,
+      ),
+      guideCard(
+        "Codex CLI (OpenAI)",
+        [
+          "Run the command below to connect Codex CLI over MCP.",
+          "Sign in to your Homestead when prompted (or launch Codex locally from Agent Tasks).",
+          "Ask it to check list_agent_tasks or propose an app.",
+        ],
+        "Copy Codex CLI command",
+        codexCliCmd,
+      ),
+      guideCard(
+        "Gemini (Connected Apps)",
+        [
+          "Open Connected Apps / MCP extensions in Gemini.",
+          "Add a custom MCP server with your Homestead MCP address.",
+          "Sign in to your Homestead to approve build-only access.",
+        ],
+        "Copy MCP address",
+        mcpUrl,
+      ),
+      guideCard(
+        "Gemini CLI (Google)",
+        [
+          "Run the command below to register Homestead in Gemini CLI.",
+          "Sign in to your Homestead when prompted (or launch Gemini CLI locally from Agent Tasks).",
+          "Ask it to check list_agent_tasks or build an app.",
+        ],
+        "Copy Gemini CLI command",
+        geminiCliCmd,
       ),
       guideCard(
         "Cursor",
@@ -4218,17 +4586,8 @@ async function agentsCard() {
         "Copy MCP address",
         mcpUrl,
       ),
-      guideCard(
-        "Claude Code / CLI",
-        [
-          "Paste the command below into your terminal.",
-          "Run Claude Code and sign in to your Homestead when prompted.",
-          "Ask it to check list_agent_tasks or build an app.",
-        ],
-        "Copy CLI command",
-        cliCmd,
-      ),
     ),
+    localRunnersBlock,
     h("p", { class: "muted", style: "margin-bottom: 6px" }, "Connected assistants and apps"),
     rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "No AI assistants connected yet."),
     h("details", { style: "margin-top: 10px" }, h("summary", {}, "For assistants that can't sign in: make a token"), agentCard()));

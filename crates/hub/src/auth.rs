@@ -136,6 +136,7 @@ pub struct Hub {
     pub front_door: crate::frontdoor::FrontDoor,
     pub pairings: crate::pairing::DevicePairings,
     pub lan_https: crate::lan_https::LanHttps,
+    pub harnesses: crate::harnesses::AgentHarnesses,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
@@ -173,6 +174,7 @@ impl Hub {
             front_door: Default::default(),
             pairings: Default::default(),
             lan_https: Default::default(),
+            harnesses: Default::default(),
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),
@@ -406,6 +408,23 @@ impl Hub {
         }
         let local = self.local_origin.lock().expect("local origin lock").clone();
         Url::parse(&local).ok().and_then(|u| u.port())
+    }
+
+    /// Updates the loopback origin used by local agent harnesses (e.g. once an
+    /// ephemeral test port is bound).
+    pub fn set_local_origin(&self, origin: &str) {
+        *self.local_origin.lock().expect("local origin lock") =
+            origin.trim_end_matches('/').to_string();
+    }
+
+    /// Loopback HTTP MCP endpoint for local harness subprocesses on this
+    /// computer, bypassing any remote front door or TLS layer.
+    pub fn local_mcp_url(&self) -> String {
+        if let Some(port) = self.local_port() {
+            return format!("http://127.0.0.1:{port}/mcp");
+        }
+        let local = self.local_origin.lock().expect("local origin lock").clone();
+        format!("{}/mcp", local.trim_end_matches('/'))
     }
 
     /// Applies the currently saved `remote_access` and `front_door` settings live,
