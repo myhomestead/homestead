@@ -134,6 +134,8 @@ pub struct Hub {
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
+    pub pairings: crate::pairing::DevicePairings,
+    pub lan_https: crate::lan_https::LanHttps,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
@@ -169,6 +171,8 @@ impl Hub {
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
+            pairings: Default::default(),
+            lan_https: Default::default(),
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),
@@ -353,6 +357,25 @@ impl Hub {
         self.runtime_handle.get().is_some()
     }
 
+    pub(crate) fn cert_dir(&self) -> Option<std::path::PathBuf> {
+        self.runtime_handle.get().map(|(_, dir)| dir.clone())
+    }
+
+    pub(crate) fn runtime_parts(&self) -> Option<(axum::Router, std::path::PathBuf)> {
+        self.runtime_handle
+            .get()
+            .map(|(router, dir)| (router.clone(), dir.clone()))
+    }
+
+    pub fn lan_https_origin(&self) -> Option<String> {
+        self.lan_https.active_origin().or_else(|| {
+            crate::lan_https::Settings::load(self)
+                .ok()
+                .flatten()
+                .map(|s| s.origin())
+        })
+    }
+
     pub fn set_lan_info(&self, ip: std::net::Ipv4Addr, port: u16) {
         *self.lan_info.lock().expect("lan info lock") = Some((ip, port));
     }
@@ -426,7 +449,13 @@ impl Hub {
             } else {
                 None
             };
+            let lan_tls = if remote_access == "lan_https" {
+                self.lan_https_origin()
+            } else {
+                None
+            };
             let target = ts
+                .or(lan_tls)
                 .unwrap_or_else(|| self.local_origin.lock().expect("local origin lock").clone());
             self.set_origin(&target)?;
         }
@@ -446,11 +475,23 @@ impl Hub {
     }
 
     /// Like [`app_origin`], but when a browser reaches the hub over a Home Wi-Fi
-    /// `.local` mDNS hostname (e.g. `ellis-homestead.local:8787`), returns the
-    /// single-label flat mDNS app origin (`http://chores--ellis-homestead.local:8787`).
+    /// `.local` mDNS hostname (e.g. `ellis-homestead.local:8787`) or the active
+    /// LAN HTTPS hostname, returns the matching isolated app origin.
     pub fn app_origin_for_host(&self, app_id: &str, request_host: Option<&str>) -> String {
         if let Some(raw_host) = request_host {
             let host_only = raw_host.split(':').next().unwrap_or(raw_host);
+            if let Some(lan_tls_host) = self.lan_https.active_host() {
+                if host_only.eq_ignore_ascii_case(&lan_tls_host)
+                    && matches!(crate::hosts::classify(raw_host), crate::hosts::Host::Hub)
+                {
+                    return crate::hosts::app_origin(
+                        &format!("https://{raw_host}"),
+                        app_id,
+                        self.sandbox.as_deref(),
+                        false,
+                    );
+                }
+            }
             if host_only.ends_with(".local")
                 && matches!(crate::hosts::classify(raw_host), crate::hosts::Host::Hub)
             {
@@ -603,9 +644,9 @@ pub async fn get_homestead(State(hub): State<AppState>) -> ApiResult {
     ok_json(homestead_json(&hub)?)
 }
 
-/// Who can reach this Homestead: `local` (home network only), `tailscale`
-/// or `relay` (the front door).
-pub const REMOTE_ACCESS: &[&str] = &["local", "tailscale", "relay"];
+/// Who can reach this Homestead: `local` (home network only), `lan_https`
+/// (trusted HTTPS on home Wi-Fi), `tailscale`, or `relay` (the front door).
+pub const REMOTE_ACCESS: &[&str] = &["local", "lan_https", "tailscale", "relay"];
 
 fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     let mut v = json!({
@@ -629,9 +670,26 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
             }
             None => Value::Null,
         },
+        "lan_https": match crate::lan_https::Settings::load(hub)? {
+            Some(s) => {
+                let origin = hub.lan_https.active_origin().unwrap_or_else(|| s.origin());
+                json!({
+                    "mode": s.mode,
+                    "host": s.host,
+                    "port": hub.lan_https.bound_port().unwrap_or(s.port),
+                    "origin": origin,
+                    "certificates": s.certificates,
+                    "status": hub.lan_https.status(),
+                })
+            }
+            None => Value::Null,
+        },
     });
     if let Some(lan_origin) = hub.lan_origin() {
         v["lan_origin"] = lan_origin.into();
+    }
+    if let Some(lan_https_origin) = hub.lan_https_origin() {
+        v["lan_https_origin"] = lan_https_origin.into();
     }
     if let Some(lan_ip) = hub.lan_ip() {
         v["lan_ip"] = lan_ip.into();

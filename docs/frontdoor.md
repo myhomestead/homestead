@@ -185,6 +185,16 @@ timeouts, and 90-second control-link pong liveness timeout. The hub caps
 concurrent front-door visitors at 256 and enforces HTTP header and port-80
 timeouts.
 
+## Home Wi-Fi device pairing & LAN HTTPS
+
+Phones on the same Wi-Fi network can connect without a relay:
+
+- **6-digit Wi-Fi device pairing (`/v1/device-pairings`):** Because browsers disallow WebAuthn passkeys over plain HTTP `.local` origins, the sign-in page offers a 6-digit pairing code (`POST /v1/device-pairings`) whenever a device is on HTTP or doesn't have a passkey yet. Signed-in admins see a live approval banner (`GET /v1/device-pairings`) and can approve (`:approve`) or deny (`:deny`) the request for any household member. The waiting phone polls `:claim` with its private `poll_secret` and receives a single-use session cookie once approved.
+- **Home Wi-Fi HTTPS (`/v1/homestead/lan-https`):** Runs a dedicated local TLS listener (default port `8788`) while keeping 100% of household traffic inside the local Wi-Fi network (zero relay traffic), unlocking Face ID / Touch ID passkeys, service workers, and installable PWAs on phones:
+  - `cloudflare`: Creates DNS-only (`proxied: false`) `A` records for `<name>.<domain>` and `*.apps.<name>.<domain>` pointing to the computer's private LAN IPv4, issues a wildcard Let's Encrypt certificate via DNS-01 (no router ports opened), and automatically updates the `A` records if DHCP changes the LAN IP.
+  - `dns_helper`: Plex-style wildcard LAN DNS helper (`POST /v1/lan-dns/register`, `PUT /v1/lan-dns/ip`, `PUT`/`DELETE /v1/lan-dns/txt`) where the private key stays strictly on the home computer.
+  - `self_signed`: Instant offline local HTTPS signed by a local Homestead CA (public cert downloadable at `GET /v1/homestead/lan-https/ca.crt`).
+
 ## Not done yet
 
 - None of this has run against the real Cloudflare or DigitalOcean APIs;

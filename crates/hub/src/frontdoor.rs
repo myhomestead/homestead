@@ -740,7 +740,7 @@ pub(crate) async fn ensure_acme_account(
     Ok((account, uri))
 }
 
-fn write_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = PathBuf::from(format!(
         "{}.tmp.{}",
@@ -972,7 +972,7 @@ fn self_signed(host: &str) -> std::result::Result<String, String> {
 }
 
 /// A PEM file with a private key and its certificate chain.
-fn certified_key(pem: &[u8]) -> std::result::Result<CertifiedKey, String> {
+pub(crate) fn certified_key(pem: &[u8]) -> std::result::Result<CertifiedKey, String> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let key = PrivateKeyDer::from_pem_slice(pem).map_err(|e| e.to_string())?;
