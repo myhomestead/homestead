@@ -95,11 +95,13 @@ pub async fn create(
     ok_json(task)
 }
 
-/// `POST /v1/agent-tasks/{id}:dismiss`
+/// `POST /v1/agent-tasks/{id}:dismiss`, `:run`, or `:mcpGrant`
 pub async fn method(
     State(hub): State<AppState>,
     Auth(who): Auth,
+    headers: axum::http::HeaderMap,
     Path(id_method): Path<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
     match id_method.split_once(':') {
@@ -108,6 +110,10 @@ pub async fn method(
             hub.store
                 .log_auth(&who.path(), "agent_task.dismiss", &task.path)?;
             ok_json(task)
+        }
+        Some((id, "run")) => crate::harnesses::start_task_run(hub, who, headers, id, &body).await,
+        Some((id, "mcpGrant")) => {
+            crate::harnesses::issue_task_mcp_grant(&hub, &who, &headers, id).await
         }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at agent-tasks/{id_method}"

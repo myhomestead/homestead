@@ -154,6 +154,43 @@ fn tools() -> Value {
     ])
 }
 
+/// Canonical list of MCP tool names served by Homestead, used by local harness
+/// runners to distinguish Homestead MCP tool calls from host FS/shell actions.
+pub const TOOL_NAMES: &[&str] = &[
+    "read_docs",
+    "get_example",
+    "describe_homestead",
+    "list_schemas",
+    "suggest_bindings",
+    "propose_binding",
+    "list_records",
+    "validate_app",
+    "create_sandbox",
+    "sandbox_install",
+    "sandbox_run_handler",
+    "sandbox_call",
+    "sandbox_open_share",
+    "sandbox_preview",
+    "propose_app",
+    "propose_changes",
+    "get_proposal",
+    "list_agent_tasks",
+    "claim_agent_task",
+    "complete_agent_task",
+];
+
+fn with_mcp_headers(mut res: Response, protocol_version: &str) -> Response {
+    if let Ok(v) = header::HeaderValue::from_str(protocol_version) {
+        res.headers_mut()
+            .insert(header::HeaderName::from_static("mcp-protocol-version"), v);
+    }
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
 fn rpc_ok(id: Value, result: Value) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
 }
@@ -161,6 +198,44 @@ fn rpc_ok(id: Value, result: Value) -> Response {
 fn rpc_err(id: Value, code: i64, message: &str) -> Response {
     Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
         .into_response()
+}
+
+fn requested_protocol_version(headers: &HeaderMap) -> &'static str {
+    let asked = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| *v == asked)
+        .unwrap_or(PROTOCOL_VERSIONS[0])
+}
+
+/// `GET /mcp`: Unauthenticated callers receive the RFC 9728 OAuth challenge;
+/// authenticated callers receive `405 Method Not Allowed` per MCP Streamable
+/// HTTP §2.1 because this server responds with JSON on `POST /mcp` rather than
+/// server-initiated SSE streams.
+pub async fn handle_get(State(hub): State<AppState>, headers: HeaderMap) -> Response {
+    match require(&hub, &headers) {
+        Ok(_) => {
+            let mut res = (StatusCode::METHOD_NOT_ALLOWED, "use POST /mcp").into_response();
+            res.headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+            with_mcp_headers(res, requested_protocol_version(&headers))
+        }
+        Err(e) if e.0.is_unauthenticated() => crate::oauth::challenge(&hub, &headers, e),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /mcp`: Stateless Streamable HTTP server has no server-side session
+/// to terminate.
+pub async fn handle_delete(headers: HeaderMap) -> Response {
+    let mut res = (StatusCode::METHOD_NOT_ALLOWED, "stateless MCP endpoint").into_response();
+    res.headers_mut()
+        .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+    with_mcp_headers(res, requested_protocol_version(&headers))
 }
 
 /// `POST /mcp`
@@ -175,27 +250,29 @@ pub async fn handle(
         Err(e) if e.0.is_unauthenticated() => return crate::oauth::challenge(&hub, &headers, e),
         Err(e) => return e.into_response(),
     };
+    let mut proto = requested_protocol_version(&headers);
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
-        return rpc_err(Value::Null, -32700, "parse error");
+        return with_mcp_headers(rpc_err(Value::Null, -32700, "parse error"), proto);
     };
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(json!({}));
     let Some(id) = id else {
         // A notification, such as notifications/initialized.
-        return StatusCode::ACCEPTED.into_response();
+        return with_mcp_headers(StatusCode::ACCEPTED.into_response(), proto);
     };
-    match method {
+    let res = match method {
         "initialize" => {
             let asked = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let version = if PROTOCOL_VERSIONS.contains(&asked) {
-                asked
-            } else {
-                PROTOCOL_VERSIONS[0]
-            };
+            let version = PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|v| *v == asked)
+                .unwrap_or(PROTOCOL_VERSIONS[0]);
+            proto = version;
             rpc_ok(
                 id,
                 json!({
@@ -250,7 +327,8 @@ pub async fn handle(
             )
         }
         _ => rpc_err(id, -32601, &format!("no method {method}")),
-    }
+    };
+    with_mcp_headers(res, proto)
 }
 
 fn s<'a>(args: &'a Value, name: &str) -> Result<&'a str> {

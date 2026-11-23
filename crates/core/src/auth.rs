@@ -929,6 +929,21 @@ impl Store {
         issue(&self.conn(), "app", &format!("apps/{id}"), None, None, None)
     }
 
+    /// Issues a short-lived token for an app (e.g. a single local harness run or
+    /// scoped single-task MCP grant). Expiry is clamped between 60 seconds and 24 hours.
+    pub fn issue_app_token_ttl(&self, id: &str, seconds: i64) -> Result<IssuedToken> {
+        self.app(id)?;
+        let ttl = seconds.clamp(60, 24 * 3600);
+        issue(
+            &self.conn(),
+            "app",
+            &format!("apps/{id}"),
+            Some(ttl),
+            None,
+            None,
+        )
+    }
+
     /// Removes an app and revokes all its tokens.
     pub fn delete_app(&self, id: &str) -> Result<()> {
         self.app(id)?;

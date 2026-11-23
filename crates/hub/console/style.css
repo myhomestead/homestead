@@ -94,6 +94,12 @@ pre.key { font-size: 18px; letter-spacing: 1px; text-align: center; }
 .task-row:last-child { border-bottom: 0; padding-bottom: 0; }
 .task-body { flex: 1 1 260px; min-width: 0; }
 .task-meta { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin-top: 4px; }
+.harness-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 14px; }
+.harness-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--ground); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+.run-card { background: var(--ground); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.run-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.run-tools { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.run-output { margin: 0; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 13px; line-height: 1.45; }
 .steward-detected { background: var(--accent-soft); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 10px 0 14px; }
 .wizard-wrap { max-width: 68rem; margin: 3vh auto; }
 .wizard-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
