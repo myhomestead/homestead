@@ -347,15 +347,24 @@ fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Error
         let Some(sp) = data[pos..].iter().position(|&b| b == b' ') else {
             break;
         };
-        let len_str = std::str::from_utf8(&data[pos..pos + sp])
+        let Some(len_end) = pos.checked_add(sp) else {
+            return Err(Error::invalid("PAX extended header length overflow"));
+        };
+        let len_str = std::str::from_utf8(&data[pos..len_end])
             .map_err(|_| Error::invalid("invalid PAX header length"))?;
         let rec_len: usize = len_str
             .parse()
             .map_err(|_| Error::invalid("invalid PAX header length"))?;
-        if rec_len == 0 || pos + rec_len > data.len() {
-            return Err(Error::invalid("truncated PAX extended header"));
+        let Some(rec_end) = pos.checked_add(rec_len) else {
+            return Err(Error::invalid("PAX extended header length overflow"));
+        };
+        let Some(body_start) = len_end.checked_add(1) else {
+            return Err(Error::invalid("PAX extended header length overflow"));
+        };
+        if rec_len == 0 || rec_end > data.len() || body_start > rec_end {
+            return Err(Error::invalid("invalid PAX extended header length"));
         }
-        let rec = &data[pos + sp + 1..pos + rec_len];
+        let rec = &data[body_start..rec_end];
         let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
         if let Some(eq) = rec.iter().position(|&b| b == b'=') {
             let key = &rec[..eq];
@@ -375,7 +384,7 @@ fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Error
                 );
             }
         }
-        pos += rec_len;
+        pos = rec_end;
     }
     Ok((path, size))
 }
@@ -1075,5 +1084,53 @@ mod tests {
         enc.write_all(&tar).unwrap();
         let bomb = enc.finish().unwrap();
         assert!(extract_github_tarball(&bomb, ".").is_err());
+    }
+
+    #[test]
+    fn parse_pax_records_rejects_malformed_overflow_and_truncated_headers_without_panicking() {
+        // Length smaller than length-prefix + space (`body_start > rec_end`) must return InvalidArgument.
+        assert!(matches!(
+            parse_pax_records(b"1 a=b\n"),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Zero record length must return InvalidArgument.
+        assert!(matches!(
+            parse_pax_records(b"0 a=b\n"),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // usize::MAX length overflow at pos == 0 and at pos > 0 must return InvalidArgument.
+        let max_at_zero = format!("{} a=b\n", usize::MAX);
+        assert!(matches!(
+            parse_pax_records(max_at_zero.as_bytes()),
+            Err(Error::InvalidArgument(_))
+        ));
+        let max_after_first = format!("10 a=1234\n{} a=b\n", usize::MAX);
+        assert!(matches!(
+            parse_pax_records(max_after_first.as_bytes()),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Truncated PAX header where declared record length exceeds buffer length.
+        assert!(matches!(
+            parse_pax_records(b"25 path=repo-1/a.js\n"),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Full tarball extraction with a malformed PAX record must cleanly return InvalidArgument.
+        let malformed_pax_tar = gzip_tar(&[
+            ("PaxHeaders.0/manifest.json", b'x', b"1 a=b\n"),
+            ("repo-1/manifest.json", b'0', b"{}"),
+        ]);
+        assert!(matches!(
+            extract_github_tarball(&malformed_pax_tar, "."),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Valid PAX records still parse cleanly.
+        let (path, size) = parse_pax_records(b"20 path=repo-1/a.js\n11 size=42\n").unwrap();
+        assert_eq!(path.as_deref(), Some("repo-1/a.js"));
+        assert_eq!(size, Some(42));
     }
 }

@@ -1817,7 +1817,7 @@ impl AiService {
             Principal::App { id, .. } => Some(id.as_str()),
             _ => None,
         };
-        let policy = match app_id {
+        let mut policy = match app_id {
             Some(id) => policy_store.app_ai_policy(id)?,
             None => homestead_core::ai::AppAiPolicy {
                 app_id: String::new(),
@@ -1827,6 +1827,12 @@ impl AiService {
                 update_time: String::new(),
             },
         };
+        if sandbox_live_remaining.is_some() {
+            if let Some(id) = app_id {
+                let parent_pol = settings_store.app_ai_policy(id)?;
+                policy.local_only = policy.local_only || parent_pol.local_only;
+            }
+        }
         if !principal.has_exact_scope("ai:use") {
             return Ok(AiCapabilities {
                 available: false,
@@ -2076,7 +2082,11 @@ impl AiService {
         // 5. Strict per-app local_only privacy lock BEFORE quota
         let app_policy = if ctx.enforce_app_policy {
             if let Some(app_id) = ctx.app_id() {
-                let pol = policy_store.app_ai_policy(app_id)?;
+                let mut pol = policy_store.app_ai_policy(app_id)?;
+                if sandbox_live_remaining.is_some() {
+                    let parent_pol = settings_store.app_ai_policy(app_id)?;
+                    pol.local_only = pol.local_only || parent_pol.local_only;
+                }
                 if pol.local_only && provider_kind == "cloud" {
                     let _ = policy_store.log_ai_access(
                         &actor,

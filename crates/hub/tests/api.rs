@@ -13501,4 +13501,472 @@ async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_wi
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binding_filter_blocks_out_of_filter_create_and_update() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Register shared household `tasks` collection with `title` and `list`.
+    let reg = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "tasks",
+                "type_name": "task",
+                "id_prefix": "tk",
+                "fields": [
+                    { "name": "title", "kind": "string", "required": true },
+                    { "name": "list", "kind": "string" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+
+    // Install `chorely` bound to `tasks` with filter `list == "Chores"`.
+    let mut chorely = bundle(
+        "chorely",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["chores:write"],
+            "collections": [{
+                "name": "chores",
+                "type_name": "chore",
+                "id_prefix": "ch",
+                "fields": [
+                    { "name": "label", "kind": "string", "required": true }
+                ]
+            }],
+            "handlers": [
+                { "id": "smuggle-create", "file": "handlers/smuggle_create.js" },
+                { "id": "smuggle-update", "file": "handlers/smuggle_update.js" }
+            ]
+        }),
+        &[
+            (
+                "handlers/smuggle_create.js",
+                r#"function run() {
+                    return homestead.records.create("chores", { label: "JS smuggle", list: "Groceries" });
+                }"#,
+            ),
+            (
+                "handlers/smuggle_update.js",
+                r#"function run(event) {
+                    return homestead.records.update("chores/" + event.input.id, { list: "Groceries" });
+                }"#,
+            ),
+        ],
+    );
+    chorely["collection_resolutions"] = json!({
+        "chores": {
+            "mode": "bind_existing",
+            "target_collection": "tasks",
+            "filter": "list == \"Chores\"",
+            "defaults": { "list": "Chores" },
+            "field_map": { "label": "title" }
+        }
+    });
+    install(&hub, &admin, chorely).await;
+    let tok = hub
+        .call("POST", "/v1/apps/chorely:issueToken", Some(&admin), &[], None)
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. App POST smuggling a raw discriminator outside `binding.filter` -> 403 and nothing written.
+    let smuggled = hub
+        .call(
+            "POST",
+            "/v1/chores",
+            Some(&tok),
+            &[],
+            Some(json!({ "label": "Smuggled grocery", "list": "Groceries" })),
+        )
+        .await;
+    assert_eq!(smuggled.status, StatusCode::FORBIDDEN, "{}", smuggled.body);
+
+    let smuggled_null = hub
+        .call(
+            "POST",
+            "/v1/chores",
+            Some(&tok),
+            &[],
+            Some(json!({ "label": "Null list", "list": null })),
+        )
+        .await;
+    assert_eq!(
+        smuggled_null.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        smuggled_null.body
+    );
+
+    let tasks_after_reject = hub
+        .call("GET", "/v1/tasks", Some(&admin), &[], None)
+        .await;
+    assert_eq!(tasks_after_reject.status, StatusCode::OK);
+    assert_eq!(
+        tasks_after_reject.body["results"].as_array().unwrap().len(),
+        0,
+        "rejected creates must not write to store"
+    );
+
+    // 2. Valid app POST within `binding.filter` succeeds and populates default `list: "Chores"`.
+    let created = hub
+        .call(
+            "POST",
+            "/v1/chores",
+            Some(&tok),
+            &[],
+            Some(json!({ "label": "Mow lawn" })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let chore_id = created.body["id"].as_str().unwrap().to_string();
+    assert_eq!(created.body["label"], "Mow lawn");
+
+    let raw_task = hub
+        .call(
+            "GET",
+            &format!("/v1/tasks/{chore_id}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(raw_task.status, StatusCode::OK);
+    assert_eq!(raw_task.body["title"], "Mow lawn");
+    assert_eq!(raw_task.body["list"], "Chores");
+
+    // 3. Valid app PATCH within `binding.filter` succeeds.
+    let updated = hub
+        .call(
+            "PATCH",
+            &format!("/v1/chores/{chore_id}"),
+            Some(&tok),
+            &[],
+            Some(json!({ "label": "Mow front lawn" })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["label"], "Mow front lawn");
+
+    // 4. App PATCH mutating discriminator outside `binding.filter` (or clearing to null) -> 403 and record intact.
+    let bad_patch = hub
+        .call(
+            "PATCH",
+            &format!("/v1/chores/{chore_id}"),
+            Some(&tok),
+            &[],
+            Some(json!({ "list": "Groceries" })),
+        )
+        .await;
+    assert_eq!(bad_patch.status, StatusCode::FORBIDDEN, "{}", bad_patch.body);
+
+    let null_patch = hub
+        .call(
+            "PATCH",
+            &format!("/v1/chores/{chore_id}"),
+            Some(&tok),
+            &[],
+            Some(json!({ "list": null })),
+        )
+        .await;
+    assert_eq!(
+        null_patch.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        null_patch.body
+    );
+
+    // 5. QuickJS handler calls through ops::create_with_version_and_depth / update_with_version_and_depth are also blocked.
+    let js_create = hub
+        .call(
+            "POST",
+            "/v1/apps/chorely:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({ "handler": "smuggle-create" })),
+        )
+        .await;
+    assert_eq!(
+        js_create.body["status"], "failed",
+        "QuickJS create outside binding filter must fail: {}",
+        js_create.body
+    );
+    assert!(
+        js_create.body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("binding filter"),
+        "expected binding filter rejection, got: {}",
+        js_create.body
+    );
+
+    let js_update = hub
+        .call(
+            "POST",
+            "/v1/apps/chorely:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({ "handler": "smuggle-update", "input": { "id": chore_id } })),
+        )
+        .await;
+    assert_eq!(
+        js_update.body["status"], "failed",
+        "QuickJS update outside binding filter must fail: {}",
+        js_update.body
+    );
+    assert!(
+        js_update.body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("binding filter"),
+        "expected binding filter rejection, got: {}",
+        js_update.body
+    );
+
+    // Verify underlying household record is completely intact and no smuggled record exists.
+    let all_tasks = hub
+        .call("GET", "/v1/tasks", Some(&admin), &[], None)
+        .await;
+    assert_eq!(all_tasks.status, StatusCode::OK);
+    let results = all_tasks.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], chore_id);
+    assert_eq!(results[0]["title"], "Mow front lawn");
+    assert_eq!(results[0]["list"], "Chores");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_live_ai_preserves_and_enforces_parent_local_only_policy() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let cloud_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = cloud_hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut tmp = [0u8; 4096];
+            let _ = stream.read(&mut tmp);
+            let body = json!({
+                "choices": [{ "message": { "content": "CLOUD_OK" } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Configure parent Homestead with cloud AI provider.
+    let cfg = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/ai-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "mode": "cloud",
+                "cloud_provider": {
+                    "kind": "openai_compat",
+                    "base_url": format!("http://127.0.0.1:{mock_port}"),
+                    "api_key": "sk-test-sandbox-local-only"
+                },
+                "tiers": {
+                    "fast": { "provider": "cloud", "model": "gpt-4o-mini" }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
+
+    // Install `ai-probe` with `ai:use` and lock it to `local_only: true` on parent Homestead.
+    let app = bundle(
+        "ai-probe",
+        "1.0.0",
+        json!({
+            "permissions": ["ai:use"],
+            "ai": { "required": false, "tiers": ["fast"] }
+        }),
+        &[],
+    );
+    install(&hub, &admin, app).await;
+
+    let lock = hub
+        .call(
+            "PATCH",
+            "/v1/apps/ai-probe/ai-policy",
+            Some(&admin),
+            &[],
+            Some(json!({ "local_only": true, "daily_call_limit": 7 })),
+        )
+        .await;
+    assert_eq!(lock.status, StatusCode::OK, "{}", lock.body);
+    assert_eq!(lock.body["local_only"], true);
+    assert_eq!(lock.body["daily_call_limit"], 7);
+
+    let parent_app_tok = hub
+        .call("POST", "/v1/apps/ai-probe:issueToken", Some(&admin), &[], None)
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent_blocked = hub
+        .call(
+            "POST",
+            "/v1/ai:generate",
+            Some(&parent_app_tok),
+            &[],
+            Some(json!({ "prompt": "hello", "tier": "fast" })),
+        )
+        .await;
+    assert_eq!(
+        parent_blocked.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        parent_blocked.body
+    );
+    assert_eq!(parent_blocked.body["code"], "local_only_required");
+    assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+
+    // Create a live-AI sandbox copying installed apps.
+    let sb = hub
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            Some(&admin),
+            &[],
+            Some(json!({ "copy_apps": true, "sample_data": false, "ai_mode": "live" })),
+        )
+        .await;
+    assert_eq!(sb.status, StatusCode::OK, "{}", sb.body);
+    let sb_id = sb.body["id"].as_str().unwrap();
+    let sb_admin_tok = sb.body["token"].as_str().unwrap();
+
+    // Sandbox must copy parent `app_ai_policy` (`local_only: true`, `daily_call_limit: 7`).
+    let sb_pol = hub
+        .call(
+            "GET",
+            &format!("/sandboxes/{sb_id}/v1/apps/ai-probe/ai-policy"),
+            Some(sb_admin_tok),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(sb_pol.status, StatusCode::OK, "{}", sb_pol.body);
+    assert_eq!(sb_pol.body["local_only"], true);
+    assert_eq!(sb_pol.body["daily_call_limit"], 7);
+
+    // Issue sandbox app token and verify `ai:generate` is blocked with 403 local_only_required and 0 cloud requests.
+    let sb_app_tok = hub
+        .call(
+            "POST",
+            &format!("/sandboxes/{sb_id}/v1/apps/ai-probe:issueToken"),
+            Some(sb_admin_tok),
+            &[],
+            None,
+        )
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sb_caps = hub
+        .call(
+            "GET",
+            &format!("/sandboxes/{sb_id}/v1/ai/capabilities"),
+            Some(&sb_app_tok),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(sb_caps.status, StatusCode::OK, "{}", sb_caps.body);
+    assert_eq!(sb_caps.body["local_only"], true);
+    assert_eq!(sb_caps.body["available"], false);
+
+    let sb_blocked = hub
+        .call(
+            "POST",
+            &format!("/sandboxes/{sb_id}/v1/ai:generate"),
+            Some(&sb_app_tok),
+            &[],
+            Some(json!({ "prompt": "leak to cloud", "tier": "fast" })),
+        )
+        .await;
+    assert_eq!(
+        sb_blocked.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        sb_blocked.body
+    );
+    assert_eq!(sb_blocked.body["code"], "local_only_required");
+    assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+
+    // Defense-in-depth: even if sandbox admin patches sandbox policy to `local_only: false`,
+    // parent's `local_only: true` lock still blocks live cloud AI calls with 403 local_only_required!
+    let unlock_sb = hub
+        .call(
+            "PATCH",
+            &format!("/sandboxes/{sb_id}/v1/apps/ai-probe/ai-policy"),
+            Some(sb_admin_tok),
+            &[],
+            Some(json!({ "local_only": false })),
+        )
+        .await;
+    assert_eq!(unlock_sb.status, StatusCode::OK, "{}", unlock_sb.body);
+    assert_eq!(unlock_sb.body["local_only"], false);
+
+    let sb_caps_after = hub
+        .call(
+            "GET",
+            &format!("/sandboxes/{sb_id}/v1/ai/capabilities"),
+            Some(&sb_app_tok),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(sb_caps_after.status, StatusCode::OK, "{}", sb_caps_after.body);
+    assert_eq!(sb_caps_after.body["local_only"], true);
+    assert_eq!(sb_caps_after.body["available"], false);
+
+    let sb_still_blocked = hub
+        .call(
+            "POST",
+            &format!("/sandboxes/{sb_id}/v1/ai:generate"),
+            Some(&sb_app_tok),
+            &[],
+            Some(json!({ "prompt": "bypass via sandbox patch", "tier": "fast" })),
+        )
+        .await;
+    assert_eq!(
+        sb_still_blocked.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        sb_still_blocked.body
+    );
+    assert_eq!(sb_still_blocked.body["code"], "local_only_required");
+    assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+}
+
 

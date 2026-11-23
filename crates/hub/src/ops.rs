@@ -256,6 +256,102 @@ pub fn create_with_version(
     create_with_version_and_depth(hub, who, collection, id, body, schema_version, 0)
 }
 
+const OUTPUT_ONLY_KEYS: &[&str] = &[
+    "path",
+    "id",
+    "create_time",
+    "update_time",
+    "delete_time",
+    "etag",
+];
+
+fn has_binding_filter(binding: &Binding) -> bool {
+    binding
+        .filter
+        .as_deref()
+        .is_some_and(|f| !f.trim().is_empty())
+}
+
+fn candidate_for_create(
+    target_collection: &str,
+    id: Option<&str>,
+    owner: &str,
+    translated: &Value,
+    target_schema: Option<&Collection>,
+) -> Result<Resource> {
+    let mut data = match translated.as_object() {
+        Some(obj) => obj.clone(),
+        None => return Err(Error::invalid("a resource must be a JSON object")),
+    };
+    for key in OUTPUT_ONLY_KEYS {
+        data.remove(*key);
+    }
+    data.remove("owner");
+    if let Some(schema) = target_schema {
+        let mut normalized = data.clone();
+        if schema.validate(&mut normalized).is_ok() {
+            data = normalized;
+        }
+    }
+    let now = homestead_core::timefmt::now();
+    Ok(Resource {
+        collection: target_collection.to_string(),
+        id: id.unwrap_or("").to_string(),
+        owner: owner.to_string(),
+        data,
+        revision: 1,
+        create_time: now.clone(),
+        update_time: now,
+        delete_time: None,
+    })
+}
+
+fn candidate_for_update(
+    current: &Resource,
+    translated: &Value,
+    target_schema: Option<&Collection>,
+) -> Result<Resource> {
+    let mut patch = translated.clone();
+    if let Some(obj) = patch.as_object_mut() {
+        for key in OUTPUT_ONLY_KEYS {
+            obj.remove(*key);
+        }
+    } else {
+        return Err(Error::invalid("an update must be a JSON object"));
+    }
+    let mut merged = Value::Object(current.data.clone());
+    merged
+        .as_object_mut()
+        .expect("object")
+        .insert("owner".into(), current.owner.clone().into());
+    homestead_core::merge::apply(&mut merged, &patch);
+    let mut data = match merged {
+        Value::Object(m) => m,
+        _ => return Err(Error::invalid("an update must be a JSON object")),
+    };
+    for key in OUTPUT_ONLY_KEYS {
+        data.remove(*key);
+    }
+    let owner = match data.remove("owner") {
+        None | Some(Value::Null) => current.owner.clone(),
+        Some(Value::String(s)) => s,
+        Some(_) => return Err(Error::invalid("owner must be a string")),
+    };
+    if let Some(schema) = target_schema {
+        let mut normalized = data.clone();
+        if schema.validate(&mut normalized).is_ok() {
+            data = normalized;
+        }
+    }
+    Ok(Resource {
+        owner,
+        data,
+        revision: current.revision + 1,
+        update_time: homestead_core::timefmt::now(),
+        ..current.clone()
+    })
+}
+
 pub fn create_with_version_and_depth(
     hub: &Hub,
     who: &Principal,
@@ -284,6 +380,24 @@ pub fn create_with_version_and_depth(
     who.check(Access::Write, &resolved.scope_collection, Some(&owner))?;
     check_people_write_guard(who, &resolved.target_collection, Access::Write)?;
     who.check_ext(&translated)?;
+    if let Some(ref binding) = resolved.binding {
+        if has_binding_filter(binding) {
+            let candidate = candidate_for_create(
+                &resolved.target_collection,
+                id,
+                &owner,
+                &translated,
+                resolved.target_schema.as_ref(),
+            )?;
+            if !bindings::record_matches_binding(binding, &candidate)? {
+                return Err(Error::PermissionDenied(format!(
+                    "{} cannot create a record outside its binding filter for \"{}\"",
+                    who.path(),
+                    binding.app_collection
+                )));
+            }
+        }
+    }
     let res = hub
         .store
         .create(&resolved.target_collection, id, translated, &who.path())?;
@@ -347,10 +461,23 @@ pub fn update_with_version_and_depth(
     } else {
         Access::Write
     };
-    visible_raw(hub, who, &resolved, collection, id, access)?;
+    let current = visible_raw(hub, who, &resolved, collection, id, access)?;
     who.check_ext(&translated)?;
     if let Some(owner) = translated.get("owner").and_then(Value::as_str) {
         who.check(Access::Write, &resolved.scope_collection, Some(owner))?;
+    }
+    if let Some(ref binding) = resolved.binding {
+        if has_binding_filter(binding) {
+            let candidate =
+                candidate_for_update(&current, &translated, resolved.target_schema.as_ref())?;
+            if !bindings::record_matches_binding(binding, &candidate)? {
+                return Err(Error::PermissionDenied(format!(
+                    "{} cannot update {collection}/{id} outside its binding filter for \"{}\"",
+                    who.path(),
+                    binding.app_collection
+                )));
+            }
+        }
     }
     let res =
         hub.store

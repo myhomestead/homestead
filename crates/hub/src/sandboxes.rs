@@ -187,6 +187,19 @@ pub fn make(
                 );
             }
             store.install_app_with_resolutions(&files, "people/sandbox-admin", &resolutions)?;
+            let parent_policy = hub.store.app_ai_policy(&app.id)?;
+            if !parent_policy.update_time.is_empty()
+                || parent_policy.local_only
+                || parent_policy.daily_call_limit.is_some()
+                || parent_policy.daily_token_limit.is_some()
+            {
+                store.set_app_ai_policy(
+                    &app.id,
+                    Some(parent_policy.local_only),
+                    Some(parent_policy.daily_call_limit),
+                    Some(parent_policy.daily_token_limit),
+                )?;
+            }
             copied.push(app.path);
         }
     }
