@@ -1259,8 +1259,22 @@ pub async fn install(
     body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
-    let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
-    let app = hub.store.install_app(&files, &who.path())?;
+    let body = crate::parse_json(&body)?;
+    let files = homestead_core::app::decode_files(&body)?;
+    let resolutions: std::collections::HashMap<
+        String,
+        homestead_core::bindings::CollectionResolution,
+    > = match body.get("collection_resolutions") {
+        None | Some(Value::Null) => Default::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            ApiError(Error::invalid(format!(
+                "collection_resolutions isn't valid: {e}"
+            )))
+        })?,
+    };
+    let app = hub
+        .store
+        .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
@@ -1268,6 +1282,57 @@ pub async fn install(
         &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
     )?;
     ok_json(app)
+}
+
+#[derive(Deserialize)]
+pub struct BindingsQuery {
+    app: Option<String>,
+    collection: Option<String>,
+}
+
+/// `GET /v1/bindings`: lists active app collection bindings (admins only).
+pub async fn list_bindings(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<BindingsQuery>,
+) -> ApiResult {
+    who.require_admin()?;
+    let app = q
+        .app
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("apps/").unwrap_or(s));
+    let collection = q.collection.as_deref().filter(|s| !s.is_empty());
+    ok_json(json!({"results": hub.store.bindings(app, collection)?}))
+}
+
+/// `POST /v1/bindings`: creates or updates an app collection binding (admins only).
+pub async fn upsert_binding(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    let input: homestead_core::bindings::NewBinding = serde_json::from_value(body)
+        .map_err(|e| ApiError(Error::invalid(format!("binding isn't valid: {e}"))))?;
+    let binding = hub.store.upsert_binding(input)?;
+    hub.store
+        .log_auth(&who.path(), "binding.upsert", &binding.path)?;
+    ok_json(binding)
+}
+
+/// `DELETE /v1/bindings/{id}`: deletes an app collection binding (admins only).
+pub async fn delete_binding(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    hub.store.delete_binding(&id)?;
+    hub.store
+        .log_auth(&who.path(), "binding.delete", &format!("bindings/{id}"))?;
+    ok_json(json!({}))
 }
 
 pub async fn delete_app(

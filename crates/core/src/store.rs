@@ -171,6 +171,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(crate::schema::SCHEMA)?;
+    conn.execute_batch(crate::bindings::SCHEMA)?;
     conn.execute_batch(crate::auth::SCHEMA)?;
     conn.execute_batch(crate::blob::SCHEMA)?;
     conn.execute_batch(crate::app::SCHEMA)?;
@@ -447,6 +448,22 @@ impl Store {
                     "collection \"{name}\" still has {live} live record(s)"
                 )));
             }
+            let bound: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM app_collection_bindings WHERE target_collection = ?1",
+                params![name],
+                |r| r.get(0),
+            )?;
+            if bound > 0 {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{name}\" still has {bound} active app binding(s)"
+                )));
+            }
+        }
+        if force {
+            tx.execute(
+                "DELETE FROM app_collection_bindings WHERE target_collection = ?1",
+                params![name],
+            )?;
         }
         tx.execute(
             "DELETE FROM links
@@ -912,7 +929,7 @@ fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collectio
     }))
 }
 
-fn collection_exists_conn(conn: &Connection, name: &str) -> Result<bool> {
+pub(crate) fn collection_exists_conn(conn: &Connection, name: &str) -> Result<bool> {
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM collections WHERE name = ?1",
@@ -923,7 +940,7 @@ fn collection_exists_conn(conn: &Connection, name: &str) -> Result<bool> {
     Ok(exists.is_some())
 }
 
-fn get_collection_conn(conn: &Connection, name: &str) -> Result<Collection> {
+pub(crate) fn get_collection_conn(conn: &Connection, name: &str) -> Result<Collection> {
     conn.query_row(
         "SELECT name, type_name, id_prefix, description, fields
          FROM collections WHERE name = ?1",

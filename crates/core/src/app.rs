@@ -23,12 +23,16 @@
 //!   `schedule`, on `triggers` (record changes), or when called.
 //! - `surfaces` are pages the app can share with people by invite.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::auth::validate_scopes;
-use crate::{ids, schema, Error, Result};
+use crate::{bindings, ids, schema, Error, Result};
+
+fn default_schema_version() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +43,10 @@ pub struct Manifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub collections: Vec<schema::Collection>,
     #[serde(default)]
     pub permissions: Vec<String>,
     /// The `ext` namespaces it may write. Left out, the app gets one named
@@ -176,6 +184,19 @@ impl Manifest {
             return Err(Error::invalid("display_name must be 1-80 characters"));
         }
         check_semver(&self.version)?;
+        if self.schema_version < 1 {
+            return Err(Error::invalid("schema_version must be at least 1"));
+        }
+        let mut declared = BTreeSet::new();
+        for coll in &self.collections {
+            schema::validate_collection_spec(coll)?;
+            if !declared.insert(coll.name.as_str()) {
+                return Err(Error::invalid(format!(
+                    "collection \"{}\" is declared more than once",
+                    coll.name
+                )));
+            }
+        }
         if !self.permissions.is_empty() {
             validate_scopes(&self.permissions)?;
         }
@@ -264,6 +285,28 @@ impl Manifest {
                 )));
             }
             need(&s.page, "surface page")?;
+        }
+        Ok(())
+    }
+
+    /// Validates that every `reference` target in `self.collections` points to
+    /// `"people"`, `"blobs"`, another collection in `self.collections`, or a
+    /// collection already registered on the Homestead.
+    pub fn validate_references(&self, existing: &HashSet<String>) -> Result<()> {
+        let declared: HashSet<&str> = self.collections.iter().map(|c| c.name.as_str()).collect();
+        for coll in &self.collections {
+            for target in schema::reference_targets(coll) {
+                let ok = target == "people"
+                    || target == "blobs"
+                    || declared.contains(target)
+                    || existing.contains(target);
+                if !ok {
+                    return Err(Error::invalid(format!(
+                        "collection \"{}\" references unknown collection \"{target}\"",
+                        coll.name
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -494,6 +537,24 @@ fn b64(bytes: &[u8]) -> String {
 /// An app's installed version, scopes, and whether it was uninstalled.
 type AppRow = (Option<String>, Vec<String>, bool);
 
+/// How a collection declared by an app relates to existing household collections.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CollectionPreview {
+    pub name: String,
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub fields: Vec<schema::Field>,
+    /// `"create"` when no household collection uses this name yet,
+    /// `"existing"` when this app is already bound to it, or
+    /// `"conflict"` when another household collection already uses this name.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_collection: Option<String>,
+    /// Default target collection name if installed with `CreateDefault`.
+    pub default_target: String,
+}
+
 /// What the admin sees before approving an install.
 #[derive(Debug, Clone, Serialize)]
 pub struct InstallPreview {
@@ -502,10 +563,17 @@ pub struct InstallPreview {
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_version: Option<String>,
+    pub schema_version: u32,
     /// Everything the app may do, in plain words.
     pub permissions: Vec<String>,
     /// Scopes this version asks for that the installed one didn't.
     pub new_scopes: Vec<String>,
+    /// Collections declared by the app and how they relate to existing ones.
+    pub collections: Vec<CollectionPreview>,
+    /// Declared collection names that do not exist yet on the Homestead.
+    pub new_collections: Vec<String>,
+    /// Declared collection names that overlap with an existing household collection.
+    pub overlapping_collections: Vec<String>,
     pub digest: String,
     /// The steward's notes on what the app asks for.
     pub review: Vec<crate::steward::Note>,
@@ -623,6 +691,62 @@ impl Store {
                 )));
             }
         }
+        let existing_names: HashSet<String> = self
+            .collections()?
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        manifest.validate_references(&existing_names)?;
+
+        let mut simulated_taken = existing_names.clone();
+        let mut collections = Vec::with_capacity(manifest.collections.len());
+        let mut new_collections = Vec::new();
+        let mut overlapping_collections = Vec::new();
+        for coll in &manifest.collections {
+            let norm = schema::normalize_collection_spec(coll)?;
+            if let Some(prev) = self.resolve_binding(&manifest.id, &norm.name, None)? {
+                if existing_names.contains(&prev.target_collection) {
+                    collections.push(CollectionPreview {
+                        name: norm.name,
+                        type_name: norm.type_name,
+                        description: norm.description,
+                        fields: norm.fields,
+                        status: "existing".into(),
+                        existing_collection: Some(prev.target_collection.clone()),
+                        default_target: prev.target_collection,
+                    });
+                    continue;
+                }
+            }
+            if existing_names.contains(&norm.name) {
+                let default_target =
+                    bindings::sanitized_prefixed_name(&manifest.id, &norm.name, &simulated_taken);
+                simulated_taken.insert(default_target.clone());
+                overlapping_collections.push(norm.name.clone());
+                collections.push(CollectionPreview {
+                    existing_collection: Some(norm.name.clone()),
+                    name: norm.name,
+                    type_name: norm.type_name,
+                    description: norm.description,
+                    fields: norm.fields,
+                    status: "conflict".into(),
+                    default_target,
+                });
+            } else {
+                simulated_taken.insert(norm.name.clone());
+                new_collections.push(norm.name.clone());
+                collections.push(CollectionPreview {
+                    default_target: norm.name.clone(),
+                    name: norm.name,
+                    type_name: norm.type_name,
+                    description: norm.description,
+                    fields: norm.fields,
+                    status: "create".into(),
+                    existing_collection: None,
+                });
+            }
+        }
+
         let new_scopes = manifest
             .permissions
             .iter()
@@ -634,16 +758,31 @@ impl Store {
             display_name: manifest.display_name.clone(),
             version: manifest.version.clone(),
             current_version,
+            schema_version: manifest.schema_version,
             permissions: manifest.permission_summary(),
             new_scopes,
+            collections,
+            new_collections,
+            overlapping_collections,
             digest: bundle_digest(files),
             review: crate::steward::review(&manifest, files),
         })
     }
 
-    /// Installs or upgrades an app from its bundle. The caller must be an
-    /// admin who has seen the preview.
+    /// Installs or upgrades an app from its bundle using default collection
+    /// resolutions. The caller must be an admin who has seen the preview.
     pub fn install_app(&self, files: &Files, installer: &str) -> Result<crate::App> {
+        self.install_app_with_resolutions(files, installer, &HashMap::new())
+    }
+
+    /// Installs or upgrades an app from its bundle, persisting `app_schemas`
+    /// and provisioning declared collections and bindings atomically.
+    pub fn install_app_with_resolutions(
+        &self,
+        files: &Files,
+        installer: &str,
+        resolutions: &HashMap<String, bindings::CollectionResolution>,
+    ) -> Result<crate::App> {
         self.preview_install(files)?;
         let manifest = manifest_of(files)?;
         let digest = bundle_digest(files);
@@ -684,6 +823,20 @@ impl Store {
                 manifest.version,
                 now
             ],
+        )?;
+        bindings::save_app_schema_conn(
+            &tx,
+            &manifest.id,
+            manifest.schema_version,
+            &manifest.collections,
+        )?;
+        bindings::provision_app_collections_conn(
+            &tx,
+            &manifest.id,
+            manifest.schema_version,
+            &manifest.collections,
+            resolutions,
+            installer,
         )?;
         tx.commit()?;
         drop(conn);
@@ -965,6 +1118,170 @@ mod install_tests {
         let mut b = a.clone();
         b.insert("index.html".into(), b"changed".to_vec());
         assert_ne!(bundle_digest(&a), bundle_digest(&b));
+    }
+
+    #[test]
+    fn manifest_collections_validation_and_preview_overlap_reporting() {
+        let store = Store::open_in_memory().unwrap();
+
+        // schema_version: 0 rejected.
+        let bad_ver = Files::from([
+            (
+                "manifest.json".into(),
+                json!({
+                    "manifest_version": 1,
+                    "id": "bad-ver",
+                    "display_name": "Bad Ver",
+                    "version": "1.0.0",
+                    "schema_version": 0,
+                    "permissions": ["people:read"]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        ]);
+        assert!(store.preview_install(&bad_ver).is_err());
+
+        // Duplicate collection names in manifest rejected.
+        let dup_colls = Files::from([(
+            "manifest.json".into(),
+            json!({
+                "manifest_version": 1,
+                "id": "dup-app",
+                "display_name": "Dup",
+                "version": "1.0.0",
+                "permissions": ["recipes:write"],
+                "collections": [
+                    {"name": "recipes", "type_name": "recipe", "fields": [{"name": "title", "kind": "string", "required": true}]},
+                    {"name": "recipes", "type_name": "recipe", "fields": [{"name": "title", "kind": "string", "required": true}]}
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+        )]);
+        assert!(store.preview_install(&dup_colls).is_err());
+
+        // Dangling reference target rejected in preview_install.
+        let bad_ref = Files::from([(
+            "manifest.json".into(),
+            json!({
+                "manifest_version": 1,
+                "id": "bad-ref",
+                "display_name": "Bad Ref",
+                "version": "1.0.0",
+                "permissions": ["recipes:write"],
+                "collections": [
+                    {
+                        "name": "recipes",
+                        "type_name": "recipe",
+                        "fields": [
+                            {"name": "title", "kind": "string", "required": true},
+                            {"name": "book", "kind": "reference", "collection": "unknown_books"}
+                        ]
+                    }
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+        )]);
+        assert!(store.preview_install(&bad_ref).is_err());
+
+        // Valid app 1 declaring `recipes` (referencing `people` and `blobs`).
+        let app1 = Files::from([
+            (
+                "manifest.json".into(),
+                json!({
+                    "manifest_version": 1,
+                    "id": "recipe-book",
+                    "display_name": "Recipe Book",
+                    "version": "1.0.0",
+                    "permissions": ["recipes:write", "people:read", "blobs:read"],
+                    "collections": [
+                        {
+                            "name": "recipes",
+                            "type_name": "recipe",
+                            "fields": [
+                                {"name": "title", "kind": "string", "required": true},
+                                {"name": "author", "kind": "reference", "collection": "people"},
+                                {"name": "photo", "kind": "reference", "collection": "blobs"}
+                            ]
+                        }
+                    ],
+                    "handlers": [
+                        {"id": "on-recipe", "file": "h.js", "triggers": [{"collection": "recipes", "on": ["create"]}]}
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("h.js".into(), b"export default () => {};".to_vec()),
+        ]);
+
+        let p1 = store.preview_install(&app1).unwrap();
+        assert_eq!(p1.schema_version, 1);
+        assert_eq!(p1.new_collections, ["recipes"]);
+        assert!(p1.overlapping_collections.is_empty());
+        assert_eq!(p1.collections[0].status, "create");
+        assert_eq!(p1.collections[0].default_target, "recipes");
+
+        store.install_app(&app1, "people/alex").unwrap();
+
+        // App 2 declaring `recipes` (overlaps!) and `meal_plans` (new, referencing `recipes`).
+        let app2 = Files::from([(
+            "manifest.json".into(),
+            json!({
+                "manifest_version": 1,
+                "id": "meal-planner",
+                "display_name": "Meal Planner",
+                "version": "1.0.0",
+                "permissions": ["recipes:write", "meal_plans:write"],
+                "collections": [
+                    {
+                        "name": "recipes",
+                        "type_name": "recipe",
+                        "fields": [{"name": "title", "kind": "string", "required": true}]
+                    },
+                    {
+                        "name": "meal_plans",
+                        "type_name": "meal_plan",
+                        "fields": [
+                            {"name": "day", "kind": "string", "required": true},
+                            {"name": "recipe", "kind": "reference", "collection": "recipes"}
+                        ]
+                    }
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+        )]);
+
+        let p2 = store.preview_install(&app2).unwrap();
+        assert_eq!(p2.new_collections, ["meal_plans"]);
+        assert_eq!(p2.overlapping_collections, ["recipes"]);
+        assert_eq!(p2.collections[0].status, "conflict");
+        assert_eq!(
+            p2.collections[0].existing_collection.as_deref(),
+            Some("recipes")
+        );
+        assert_eq!(p2.collections[0].default_target, "meal_planner_recipes");
+        assert_eq!(p2.collections[1].status, "create");
+
+        // Invalid resolution rolls back the entire install atomically.
+        let bad_res = HashMap::from([(
+            "recipes".into(),
+            bindings::CollectionResolution::BindExisting {
+                target_collection: "recipes".into(),
+                filter: Some("bad ==".into()),
+                defaults: Default::default(),
+                field_map: Default::default(),
+            },
+        )]);
+        assert!(store
+            .install_app_with_resolutions(&app2, "people/alex", &bad_res)
+            .is_err());
+        assert!(store.app("meal-planner").is_err());
+        assert!(store.collection("meal_plans").is_err());
+        assert!(store.app_schema("meal-planner", None).unwrap().is_none());
     }
 }
 

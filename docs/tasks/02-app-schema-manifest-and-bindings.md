@@ -1,6 +1,6 @@
 # Task 02: App Schema Manifests & Binding Storage
 
-Status: Pending
+Status: Done
 Depends on: [Task 01](./01-dynamic-collection-registry.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#3-storage-model-sqlite)
 

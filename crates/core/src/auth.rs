@@ -838,6 +838,11 @@ impl Store {
             params![format!("apps/{id}"), now],
         )?;
         conn.execute("DELETE FROM app_grants WHERE app_id = ?1", params![id])?;
+        conn.execute(
+            "DELETE FROM app_collection_bindings WHERE app_id = ?1",
+            params![id],
+        )?;
+        conn.execute("DELETE FROM app_schemas WHERE app_id = ?1", params![id])?;
         Ok(())
     }
 

@@ -5123,5 +5123,497 @@ async fn fresh_homestead_types_only_lists_people_and_admin_registers_custom_coll
     assert_eq!(r.body["title"], "Spicy Chili");
 }
 
+#[tokio::test]
+async fn app_schema_manifests_preview_collision_resolution_and_uninstall() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let recipes_coll = json!({
+        "name": "recipes",
+        "type_name": "recipe",
+        "id_prefix": "rp",
+        "description": "Family recipes",
+        "fields": [
+            {"name": "title", "kind": "string", "required": true},
+            {"name": "servings", "kind": "number"},
+            {"name": "author", "kind": "reference", "collection": "people"}
+        ]
+    });
+
+    // App 1 declares `recipes`.
+    let app1 = bundle(
+        "recipe-book",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["recipes:write", "people:read"],
+            "collections": [recipes_coll],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>Recipes</h1>")],
+    );
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(app1.clone()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["schema_version"], 1);
+    assert_eq!(r.body["new_collections"], json!(["recipes"]));
+    assert_eq!(r.body["overlapping_collections"], json!([]));
+    assert_eq!(r.body["collections"][0]["status"], "create");
+    assert_eq!(r.body["collections"][0]["default_target"], "recipes");
+
+    let r = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(app1))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // `recipes` is now registered in /v1/types.
+    let r = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "recipes"));
+
+    // App 2 also declares `recipes` (colliding!) plus `meal_plans` referencing `recipes`.
+    let app2 = bundle(
+        "meal-planner",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["recipes:write", "meal_plans:write"],
+            "collections": [
+                recipes_coll,
+                {
+                    "name": "meal_plans",
+                    "type_name": "meal_plan",
+                    "fields": [
+                        {"name": "day", "kind": "string", "required": true},
+                        {"name": "recipe", "kind": "reference", "collection": "recipes"}
+                    ]
+                }
+            ],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>Meals</h1>")],
+    );
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(app2.clone()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["new_collections"], json!(["meal_plans"]));
+    assert_eq!(r.body["overlapping_collections"], json!(["recipes"]));
+    assert_eq!(r.body["collections"][0]["status"], "conflict");
+    assert_eq!(r.body["collections"][0]["existing_collection"], "recipes");
+    assert_eq!(
+        r.body["collections"][0]["default_target"],
+        "meal_planner_recipes"
+    );
+    assert_eq!(r.body["collections"][1]["status"], "create");
+
+    // Installing App 2 with default resolutions succeeds with zero collision.
+    let r = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(app2))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let r = hub
+        .call(
+            "GET",
+            "/v1/bindings?app=meal-planner",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let meal_bindings = r.body["results"].as_array().unwrap();
+    assert_eq!(meal_bindings.len(), 2);
+    assert!(meal_bindings
+        .iter()
+        .any(|b| b["app_collection"] == "recipes" && b["target_collection"] == "meal_planner_recipes"));
+    assert!(meal_bindings
+        .iter()
+        .any(|b| b["app_collection"] == "meal_plans" && b["target_collection"] == "meal_plans"));
+
+    // App 3 uses explicit collection_resolutions: BindExisting onto `recipes` and CreateSeparate for `pantry`.
+    let mut app3 = bundle(
+        "chef-notes",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["recipes:write", "pantry:write"],
+            "collections": [
+                {
+                    "name": "recipes",
+                    "type_name": "recipe",
+                    "fields": [
+                        {"name": "name", "kind": "string", "required": true},
+                        {"name": "stars", "kind": "number"}
+                    ]
+                },
+                {
+                    "name": "pantry",
+                    "type_name": "pantry_item",
+                    "fields": [{"name": "item", "kind": "string", "required": true}]
+                }
+            ],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>Chef</h1>")],
+    );
+    app3["collection_resolutions"] = json!({
+        "recipes": {
+            "mode": "bind_existing",
+            "target_collection": "recipes",
+            "filter": "servings >= 2",
+            "defaults": {"servings": 4},
+            "field_map": {
+                "name": "title",
+                "stars": "ext.chef_notes.stars"
+            }
+        },
+        "pantry": {
+            "mode": "create_separate",
+            "target_name": "kitchen_pantry"
+        }
+    });
+    let r = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(app3))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Filter bindings by target collection `recipes`: recipe-book + chef-notes.
+    let r = hub
+        .call(
+            "GET",
+            "/v1/bindings?collection=recipes",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let recipe_bindings = r.body["results"].as_array().unwrap();
+    assert_eq!(recipe_bindings.len(), 2);
+    let chef_b = recipe_bindings
+        .iter()
+        .find(|b| b["app_id"] == "chef-notes")
+        .unwrap();
+    assert_eq!(chef_b["filter"], "servings >= 2");
+    assert_eq!(chef_b["defaults"]["servings"], 4);
+    assert_eq!(chef_b["field_map"]["name"], "title");
+    assert_eq!(chef_b["field_map"]["stars"], "ext.chef_notes.stars");
+
+    // Verify `kitchen_pantry` was created by CreateSeparate.
+    let r = hub
+        .call(
+            "GET",
+            "/v1/bindings?app=chef-notes&collection=kitchen_pantry",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["results"][0]["app_collection"], "pantry");
+
+    // Create a household recipe record with extension data from recipe-book and another app.
+    let rec = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Sourdough",
+                "servings": 6,
+                "ext": {
+                    "recipe_book": {"pinned": true},
+                    "chef_notes": {"stars": 5}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(rec.status, StatusCode::OK, "{}", rec.body);
+    let rec_id = rec.body["id"].as_str().unwrap();
+
+    // Uninstalling recipe-book with data: "delete" cleans up its bindings and strips ext.recipe_book
+    // while preserving the household `recipes` collection and record.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-book:uninstall",
+            Some(&admin),
+            &[],
+            Some(json!({"data": "delete"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["records_cleaned"], 1);
+
+    let r = hub
+        .call(
+            "GET",
+            "/v1/bindings?app=recipe-book",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body["results"].as_array().unwrap().is_empty());
+
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/recipes/{rec_id}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["title"], "Sourdough");
+    assert!(r.body["ext"].get("recipe_book").is_none());
+    assert_eq!(r.body["ext"]["chef_notes"]["stars"], 5);
+}
+
+#[tokio::test]
+async fn bindings_http_api_crud_validation_admin_auth_and_backup_round_trip() {
+    let (hub, admin) = TestHub::set_up().await;
+    let member = hub.person(&admin, "maya", "member").await;
+
+    // Register a household collection `tasks`.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "tasks",
+                "type_name": "task",
+                "id_prefix": "tk",
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "list", "kind": "string"},
+                    {"name": "done", "kind": "bool"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Non-admin receives 403 on GET / POST / DELETE /v1/bindings.
+    let r = hub
+        .call("GET", "/v1/bindings", Some(&member), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&member),
+            &[],
+            Some(json!({
+                "app_id": "chores-app",
+                "app_collection": "chores",
+                "target_collection": "tasks"
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call("DELETE", "/v1/bindings/bd12345678", Some(&member), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Validation rejections: missing target (404), bad CEL (400), bad field_map (400).
+    let r = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "chores-app",
+                "app_collection": "chores",
+                "target_collection": "missing_collection"
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "chores-app",
+                "app_collection": "chores",
+                "target_collection": "tasks",
+                "filter": "list =="
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "chores-app",
+                "app_collection": "chores",
+                "target_collection": "tasks",
+                "field_map": {"label": "nonexistent_field"}
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    // Valid POST creates a binding; second POST with same (app_id, app_collection, schema_version) upserts it.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "chores-app",
+                "app_collection": "chores",
+                "schema_version": 1,
+                "target_collection": "tasks",
+                "filter": "list == \"Chores\"",
+                "defaults": {"list": "Chores"},
+                "field_map": {
+                    "label": "title",
+                    "completed": "done",
+                    "points": "ext.chores_app.points"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let binding_id = r.body["id"].as_str().unwrap().to_string();
+    assert_eq!(r.body["path"], format!("bindings/{binding_id}"));
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "chores-app",
+                "app_collection": "chores",
+                "schema_version": 1,
+                "target_collection": "tasks",
+                "filter": "list == \"Weekly Chores\"",
+                "defaults": {"list": "Weekly Chores"},
+                "field_map": {"label": "title", "completed": "done"}
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["id"], binding_id);
+    assert_eq!(r.body["filter"], "list == \"Weekly Chores\"");
+
+    // Encrypted backup & restore preserves bindings.
+    let key = hub
+        .call(
+            "POST",
+            "/v1/homestead:createRecoveryKey",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await
+        .body["recovery_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let backup_info = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], None)
+        .await;
+    assert_eq!(backup_info.status, StatusCode::OK, "{}", backup_info.body);
+    let backup_name = backup_info.body["name"].as_str().unwrap();
+    let backup_res = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/backups/{backup_name}:download"))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(backup_res.status(), StatusCode::OK);
+    let backup_bytes = backup_res.into_body().collect().await.unwrap().to_bytes();
+
+    let fresh = TestHub::new();
+    let restore_res = raw(
+        &fresh,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/homestead:restore")
+            .header("x-setup-code", SETUP_CODE)
+            .header("x-recovery-key", &key)
+            .body(Body::from(backup_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(restore_res.status(), StatusCode::OK);
+
+    let r = fresh
+        .call("GET", "/v1/bindings?app=chores-app", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(r.body["results"][0]["id"], binding_id);
+    assert_eq!(r.body["results"][0]["filter"], "list == \"Weekly Chores\"");
+
+    // Admin DELETE removes the binding; deleting again returns 404.
+    let r = hub
+        .call(
+            "DELETE",
+            &format!("/v1/bindings/{binding_id}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = hub
+        .call(
+            "DELETE",
+            &format!("/v1/bindings/{binding_id}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+}
+
 
 

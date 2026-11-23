@@ -129,6 +129,11 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(steward::get_settings).patch(steward::set_settings),
         )
         .route("/v1/types", get(list_types).post(create_type))
+        .route(
+            "/v1/bindings",
+            get(auth::list_bindings).post(auth::upsert_binding),
+        )
+        .route("/v1/bindings/{id}", delete(auth::delete_binding))
         .route("/v1/examples", get(auth::list_examples))
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(
