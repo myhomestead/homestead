@@ -134,6 +134,7 @@ pub struct Hub {
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
+    pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
     /// computer. Never set in a real Homestead.
@@ -159,6 +160,7 @@ impl Hub {
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
+            registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),
         })

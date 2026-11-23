@@ -30,6 +30,7 @@ rcgen.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 instant-acme.workspace = true
+flate2.workspace = true
 homestead-relay = { path = "../relay" }
 
 [dev-dependencies]

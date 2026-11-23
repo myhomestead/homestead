@@ -24,6 +24,7 @@ pub mod merge;
 pub mod notify;
 pub mod oauth;
 pub mod proposal;
+pub mod registry;
 pub mod schema;
 pub mod seed;
 pub mod share;

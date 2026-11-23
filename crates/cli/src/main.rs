@@ -13,6 +13,9 @@ const HELP: &str = "homestead: make, try and ship Homestead apps
   homestead dev [dir] [--once]
   homestead run <handler> [dir] [--input <json>]
   homestead deploy [dir] [--yes]
+  homestead publish [dir] --github <owner/repo> --commit <sha> [--category <cat>] [--author <author>] [--summary <summary>] [--path <rel_path>] [--out <file>]
+  homestead registry validate [--registry <dir>]
+  homestead registry build-index [--registry <dir>]
 ";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -57,7 +60,21 @@ fn main() {
                 skip = false;
                 continue;
             }
-            if matches!(a.as_str(), "--hub" | "--token" | "--input" | "--from") {
+            if matches!(
+                a.as_str(),
+                "--hub"
+                    | "--token"
+                    | "--input"
+                    | "--from"
+                    | "--registry"
+                    | "--github"
+                    | "--commit"
+                    | "--category"
+                    | "--author"
+                    | "--summary"
+                    | "--path"
+                    | "--out"
+            ) {
                 skip = true;
                 continue;
             }
@@ -208,6 +225,61 @@ fn main() {
                 );
             } else {
                 println!("Installed.");
+            }
+        }
+        Some("registry") => {
+            let reg_dir = flag("--registry")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("registry"));
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("validate") => {
+                    let report = homestead_cli::registry::validate_registry(&reg_dir)
+                        .unwrap_or_else(|e| fail(e));
+                    for (app_id, note) in &report.notes {
+                        eprintln!("steward [{}: {}]: {}", app_id, note.level, note.message);
+                    }
+                    println!(
+                        "Registry OK ({} apps, {} advisories).",
+                        report.apps_checked, report.advisories_checked
+                    );
+                }
+                Some("build-index") => {
+                    let out_path = homestead_cli::registry::build_registry_index(&reg_dir)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("Wrote {}.", out_path.display());
+                }
+                _ => fail("registry subcommand must be `validate` or `build-index`"),
+            }
+        }
+        Some("publish") => {
+            let github = flag("--github")
+                .unwrap_or_else(|| fail("publish needs --github <owner/repo>"));
+            let commit = flag("--commit")
+                .unwrap_or_else(|| fail("publish needs --commit <40-char-sha>"));
+            let opts = homestead_cli::registry::PublishOptions {
+                github,
+                commit,
+                category: flag("--category"),
+                author: flag("--author"),
+                summary: flag("--summary"),
+                path: flag("--path"),
+            };
+            let out = homestead_cli::registry::publish_bundle(&dir(1), &opts)
+                .unwrap_or_else(|e| fail(e));
+            for note in &out.notes {
+                eprintln!("steward [{}]: {}", note.level, note.message);
+            }
+            if let Some(out_file) = flag("--out") {
+                let path = PathBuf::from(&out_file);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(e));
+                    }
+                }
+                std::fs::write(&path, &out.json).unwrap_or_else(|e| fail(e));
+                eprintln!("Wrote {}.", path.display());
+            } else {
+                print!("{}", out.json);
             }
         }
         _ => print!("{HELP}"),

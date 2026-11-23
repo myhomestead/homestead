@@ -32,6 +32,7 @@ pub mod oauth;
 pub mod ops;
 pub mod pages;
 pub mod proposals;
+pub mod registry;
 pub mod runtime;
 pub mod sandboxes;
 pub mod serve;
@@ -136,6 +137,12 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/bindings/{id}", delete(auth::delete_binding))
         .route("/v1/examples", get(auth::list_examples))
+        .route("/v1/registry", get(registry::list))
+        .route("/v1/registry/{id}", post(registry::method))
+        .route(
+            "/v1/homestead/registry-settings",
+            get(registry::get_settings).patch(registry::set_settings),
+        )
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(
             "/v1/blobs",

@@ -10323,3 +10323,488 @@ async fn upgrade_preview_reports_added_permissions_and_collections() {
         "expected upgrade additional collections warning: {review:?}"
     );
 }
+
+fn build_test_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let mut tar = Vec::new();
+    for &(path, data) in entries {
+        let mut header = [0u8; 512];
+        let pb = path.as_bytes();
+        assert!(pb.len() <= 100);
+        header[..pb.len()].copy_from_slice(pb);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_oct.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let cksum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(cksum.as_bytes());
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
+    }
+    tar.extend(std::iter::repeat_n(0u8, 1024));
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&tar).unwrap();
+    enc.finish().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_mock_remote_preview_install_tampered_rejection_updates_and_advisories() {
+    use axum::extract::{Path as AxumPath, State as AxumState};
+    use axum::routing::get;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let commit_v1 = "9c3f1a8e4b2d0194f7a6c5e3b1d2a4f8c9e0b1a2";
+    let commit_tampered = "1111111111111111111111111111111111111111";
+
+    let recipes_manifest = serde_json::to_vec_pretty(&json!({
+        "manifest_version": 1,
+        "id": "family-recipes",
+        "display_name": "Family Recipes",
+        "version": "1.0.0",
+        "description": "Collect and share favorite family recipes.",
+        "schema_version": 1,
+        "collections": [{
+            "name": "recipes",
+            "type_name": "recipe",
+            "id_prefix": "rp",
+            "description": "Household recipes",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "ingredients", "kind": "string"}
+            ]
+        }],
+        "permissions": ["recipes:write"],
+        "pages": {"entry": "index.html"}
+    }))
+    .unwrap();
+    let recipes_html = b"<!doctype html><h1>Family Recipes</h1>".to_vec();
+    let mut recipes_files = BTreeMap::new();
+    recipes_files.insert("manifest.json".to_string(), recipes_manifest.clone());
+    recipes_files.insert("index.html".to_string(), recipes_html.clone());
+    let recipes_sha = homestead_core::steward::bundle_sha256(&recipes_files);
+
+    let recipes_tarball = build_test_tar_gz(&[
+        ("homestead-recipes-v1/manifest.json", &recipes_manifest),
+        ("homestead-recipes-v1/index.html", &recipes_html),
+    ]);
+    let tampered_tarball = build_test_tar_gz(&[
+        ("tampered-repo/manifest.json", &recipes_manifest),
+        ("tampered-repo/index.html", b"<h1>TAMPERED</h1>"),
+    ]);
+
+    let initial_index = json!({
+        "apps": [
+            {
+                "id": "family-recipes",
+                "kind": "bundle",
+                "display_name": "Family Recipes",
+                "summary": "Collect and share favorite family recipes.",
+                "author": "alice",
+                "category": "kitchen",
+                "tags": ["recipes", "cooking"],
+                "version": "1.0.0",
+                "source": {
+                    "github": "alice/homestead-recipes",
+                    "commit": commit_v1,
+                    "path": "."
+                },
+                "bundle_sha256": recipes_sha,
+                "permissions": ["recipes:write"],
+                "collections": ["recipes"],
+                "homepage": "https://github.com/alice/homestead-recipes"
+            },
+            {
+                "id": "tampered-app",
+                "kind": "bundle",
+                "display_name": "Tampered App",
+                "summary": "Archive does not match its declared SHA-256.",
+                "author": "mallory",
+                "category": "kitchen",
+                "tags": [],
+                "version": "1.0.0",
+                "source": {
+                    "github": "alice/homestead-recipes",
+                    "commit": commit_tampered,
+                    "path": "."
+                },
+                "bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "permissions": ["recipes:write"],
+                "collections": ["recipes"]
+            },
+            {
+                "id": "chorely",
+                "kind": "native",
+                "display_name": "Chorely",
+                "summary": "Phone chore tracker.",
+                "author": "bob",
+                "category": "family",
+                "tags": ["chores"],
+                "collections": ["chores"],
+                "links": {
+                    "ios": "https://apps.apple.com/example/chorely",
+                    "homepage": "https://github.com/bob/chorely"
+                }
+            }
+        ],
+        "advisories": []
+    });
+
+    #[derive(Clone)]
+    struct MockState {
+        index: Arc<Mutex<Value>>,
+        tarballs: Arc<BTreeMap<String, Vec<u8>>>,
+    }
+    let mut tarballs = BTreeMap::new();
+    tarballs.insert(format!("{commit_v1}.tar.gz"), recipes_tarball);
+    tarballs.insert(format!("{commit_tampered}.tar.gz"), tampered_tarball);
+    let mock_state = MockState {
+        index: Arc::new(Mutex::new(initial_index)),
+        tarballs: Arc::new(tarballs),
+    };
+    let index_handle = mock_state.index.clone();
+
+    let mock_router = axum::Router::new()
+        .route(
+            "/raw/{owner}/{repo}/main/registry/index.json",
+            get(|AxumState(st): AxumState<MockState>| async move {
+                let body = st.index.lock().unwrap().to_string();
+                (StatusCode::OK, body)
+            }),
+        )
+        .route(
+            "/archive/{owner}/{repo}/{file}",
+            get(
+                |AxumState(st): AxumState<MockState>,
+                 AxumPath((_owner, _repo, file)): AxumPath<(String, String, String)>| async move {
+                    match st.tarballs.get(&file) {
+                        Some(bytes) => (StatusCode::OK, bytes.clone()),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                },
+            ),
+        )
+        .with_state(mock_state);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_base = format!("http://127.0.0.1:{}", mock_addr.port());
+    tokio::spawn(async move {
+        axum::serve(listener, mock_router).await.unwrap();
+    });
+
+    let store = Store::open_in_memory().unwrap();
+    let admin = store
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap()
+        .token;
+    store.put_setting("registry_api_base", &mock_base).unwrap();
+    let hub_core = Hub::new(
+        store,
+        Config {
+            origin: ORIGIN.into(),
+            setup_code: None,
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let hub = TestHub(homestead_hub::router(hub_core));
+
+    // Add a non-admin member to verify 403 enforcement on all registry endpoints.
+    let maya = hub.person(&admin, "maya", "member").await;
+    for (method, path, body) in [
+        ("GET", "/v1/registry", None),
+        ("POST", "/v1/registry/family-recipes:preview", Some(json!({}))),
+        ("POST", "/v1/registry/family-recipes:install", Some(json!({}))),
+        ("GET", "/v1/homestead/registry-settings", None),
+        (
+            "PATCH",
+            "/v1/homestead/registry-settings",
+            Some(json!({"sources": ["rambleraptor/homestead2"]})),
+        ),
+    ] {
+        let r = hub.call(method, path, Some(&maya), &[], body).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path}: {}", r.body);
+    }
+
+    // Registry settings GET/PATCH validates owner/repo strings.
+    let settings = hub
+        .call("GET", "/v1/homestead/registry-settings", Some(&admin), &[], None)
+        .await;
+    assert_eq!(settings.status, StatusCode::OK);
+    assert_eq!(settings.body["sources"], json!(["rambleraptor/homestead2"]));
+
+    let bad = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/registry-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"sources": ["../evil/repo"]})),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+
+    let updated = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/registry-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"sources": ["alice/homestead-recipes"]})),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["sources"], json!(["alice/homestead-recipes"]));
+
+    // Pre-register an overlapping `dishes` collection so preview returns overlap_suggestions.
+    let reg_coll = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "dishes",
+                "type_name": "dish",
+                "id_prefix": "ds",
+                "description": "Family recipes and dishes",
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "ingredients", "kind": "string"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg_coll.status, StatusCode::OK, "{}", reg_coll.body);
+
+    // GET /v1/registry fetches from the mock server.
+    let reg = hub.call("GET", "/v1/registry", Some(&admin), &[], None).await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+    assert_eq!(reg.body["offline"], false);
+    assert_eq!(reg.body["apps"].as_array().unwrap().len(), 3);
+
+    // Native apps cannot be previewed/installed as bundles.
+    let native_prev = hub
+        .call(
+            "POST",
+            "/v1/registry/chorely:preview",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(native_prev.status, StatusCode::BAD_REQUEST, "{}", native_prev.body);
+
+    // Tampered archive is rejected on both :preview and :install with 400.
+    let tampered_prev = hub
+        .call(
+            "POST",
+            "/v1/registry/tampered-app:preview",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(tampered_prev.status, StatusCode::BAD_REQUEST, "{}", tampered_prev.body);
+    assert!(
+        tampered_prev.body["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("bundle_sha256 mismatch"),
+        "{}",
+        tampered_prev.body
+    );
+    let tampered_inst = hub
+        .call(
+            "POST",
+            "/v1/registry/tampered-app:install",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(tampered_inst.status, StatusCode::BAD_REQUEST, "{}", tampered_inst.body);
+
+    // Valid bundle :preview returns permissions, review, overlap_suggestions, and registry_entry.
+    let prev = hub
+        .call(
+            "POST",
+            "/v1/registry/family-recipes:preview",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(prev.status, StatusCode::OK, "{}", prev.body);
+    assert_eq!(prev.body["app"], "apps/family-recipes");
+    assert_eq!(prev.body["version"], "1.0.0");
+    assert_eq!(prev.body["registry_entry"]["bundle_sha256"], recipes_sha);
+    assert!(
+        prev.body["overlap_suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["app_collection"] == "recipes" && s["target_collection"] == "dishes"),
+        "expected overlap suggestion with dishes: {}",
+        prev.body
+    );
+
+    // Valid bundle :install succeeds (keeping its own `recipes` collection).
+    let inst = hub
+        .call(
+            "POST",
+            "/v1/registry/family-recipes:install",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
+    assert_eq!(inst.body["id"], "family-recipes");
+    assert_eq!(inst.body["version"], "1.0.0");
+
+    // Store a family record in `recipes` to verify advisories NEVER delete user data.
+    let created_rec = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Grandma Chili", "ingredients": "beans, tomatoes"})),
+        )
+        .await;
+    assert_eq!(created_rec.status, StatusCode::OK, "{}", created_rec.body);
+    let recipe_path = created_rec.body["path"].as_str().unwrap().to_string();
+
+    // Mock server now publishes v1.1.0 and an advisory for <1.1.0.
+    {
+        let mut idx = index_handle.lock().unwrap();
+        idx["apps"][0]["version"] = json!("1.1.0");
+        idx["advisories"] = json!([{
+            "app_id": "family-recipes",
+            "versions": ["<1.1.0"],
+            "severity": "warning",
+            "summary": "Version 1.0.0 has a bug when scaling fractions; update to 1.1.0."
+        }]);
+    }
+    // Updating registry-settings clears the 15-minute cache immediately.
+    let refresh = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/registry-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"sources": ["alice/homestead-recipes"]})),
+        )
+        .await;
+    assert_eq!(refresh.status, StatusCode::OK);
+
+    let reg2 = hub.call("GET", "/v1/registry", Some(&admin), &[], None).await;
+    assert_eq!(reg2.status, StatusCode::OK, "{}", reg2.body);
+    let recipes_entry = reg2.body["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "family-recipes")
+        .unwrap();
+    assert_eq!(recipes_entry["installed_version"], "1.0.0");
+    assert_eq!(recipes_entry["update_available"], true);
+    assert_eq!(
+        recipes_entry["advisory"]["summary"],
+        "Version 1.0.0 has a bug when scaling fractions; update to 1.1.0."
+    );
+
+    // User's recipe record is completely untouched by the advisory and app was NOT auto-updated.
+    let still_there = hub
+        .call("GET", &format!("/v1/{recipe_path}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(still_there.status, StatusCode::OK, "{}", still_there.body);
+    assert_eq!(still_there.body["title"], "Grandma Chili");
+    let app_still_v1 = hub
+        .call("GET", "/v1/apps/family-recipes", Some(&admin), &[], None)
+        .await;
+    assert_eq!(app_still_v1.body["version"], "1.0.0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registry_offline_fallback_serves_builtin_examples_when_unreachable() {
+    // Bind and immediately drop a local port so connections fail fast.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let store = Store::open_in_memory().unwrap();
+    let admin = store
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap()
+        .token;
+    store
+        .put_setting("registry_api_base", &format!("http://127.0.0.1:{dead_port}"))
+        .unwrap();
+    let hub_core = Hub::new(
+        store,
+        Config {
+            origin: ORIGIN.into(),
+            setup_code: None,
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let hub = TestHub(homestead_hub::router(hub_core));
+
+    let reg = hub.call("GET", "/v1/registry", Some(&admin), &[], None).await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+    assert_eq!(reg.body["offline"], true);
+    let ids: Vec<&str> = reg.body["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"grocery-list"), "{ids:?}");
+    assert!(ids.contains(&"receipt-tagger"), "{ids:?}");
+    assert!(ids.contains(&"weekly-digest"), "{ids:?}");
+
+    // Even offline, built-in in-repo apps preview and install cleanly with verified SHA-256.
+    let prev = hub
+        .call(
+            "POST",
+            "/v1/registry/grocery-list:preview",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(prev.status, StatusCode::OK, "{}", prev.body);
+    assert_eq!(prev.body["app"], "apps/grocery-list");
+
+    let inst = hub
+        .call(
+            "POST",
+            "/v1/registry/grocery-list:install",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
+    assert_eq!(inst.body["id"], "grocery-list");
+}
+

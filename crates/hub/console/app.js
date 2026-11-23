@@ -1181,33 +1181,205 @@ function collectionApprovalSection(appKey, collections, overlapSuggestions, allo
   return { el, resolutions };
 }
 
+function installedAppAdvisory(app, regById, allAdvisories) {
+  const fromReg = regById.get(app.id)?.advisory;
+  if (fromReg) return fromReg;
+  const list = Array.isArray(allAdvisories) ? allAdvisories : [];
+  return list.find((adv) => {
+    if (adv.app_id !== app.id) return false;
+    const patterns = [
+      ...(Array.isArray(adv.versions) ? adv.versions : []),
+      ...(adv.version ? [adv.version] : []),
+    ];
+    if (!patterns.length) return true;
+    return patterns.some((p) => p === "*" || p === "all" || p === app.version);
+  }) || null;
+}
+
 async function appsView() {
-  const [appsRes, approvalsRes, examplesRes] = await Promise.all([
+  const [appsRes, approvalsRes, registryRes] = await Promise.all([
     api("GET", "apps"),
     api("GET", "app-approvals").catch(() => ({ results: [] })),
-    api("GET", "examples").catch(() => ({ results: [] })),
+    api("GET", "registry").catch(() => ({ apps: [], advisories: [], sources: [], offline: true })),
   ]);
   const apps = appsRes.results;
-  const examples = examplesRes.results || [];
+  const registryApps = Array.isArray(registryRes.apps) ? registryRes.apps : [];
+  const registryAdvisories = Array.isArray(registryRes.advisories) ? registryRes.advisories : [];
+  const regById = new Map(registryApps.map((r) => [r.id, r]));
+
   const picker = h("input", { type: "file", webkitdirectory: true, multiple: true });
-  const out = h("div");
+  const folderOut = h("div");
   picker.addEventListener("change", async () => {
-    out.replaceChildren(h("p", { class: "muted" }, "Checking…"));
+    folderOut.replaceChildren(h("p", { class: "muted" }, "Checking…"));
     try {
       const files = await readBundle(picker.files);
       const preview = await api("POST", "apps:previewInstall", { files });
-      out.replaceChildren(installCard(preview, files));
+      folderOut.replaceChildren(installCard(preview, { files }));
     } catch (e) {
-      out.replaceChildren(errorBox(e));
+      folderOut.replaceChildren(errorBox(e));
     }
   });
+
   const approvals = approvalsRes.results;
   const waiting = approvals.filter((a) => a.state === "pending");
   const connected = approvals.filter((a) => a.state === "approved");
   const connectedIds = new Set(connected.map((a) => a.app_key).concat(waiting.map((a) => a.app_key)));
-  const uninstalledExamples = examples.filter((e) => !e.installed);
+  const installedApps = apps.filter((a) => !connectedIds.has(a.id));
+
+  const registryPreviewOut = h("div");
+  const openRegistryPreview = async (entryId) => {
+    registryPreviewOut.replaceChildren(h("div", { class: "card" }, h("p", { class: "muted", style: "margin: 0" }, "Downloading and verifying bundle…")));
+    registryPreviewOut.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    try {
+      const preview = await api("POST", `registry/${encodeURIComponent(entryId)}:preview`, {});
+      registryPreviewOut.replaceChildren(
+        installCard(preview, {
+          registryId: entryId,
+          onCancel: () => registryPreviewOut.replaceChildren(),
+        }),
+      );
+      registryPreviewOut.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (e) {
+      registryPreviewOut.replaceChildren(errorBox(e));
+    }
+  };
+
+  // Surface prominent advisory warning banners for any installed app matching a registry advisory.
+  const activeAdvisories = installedApps
+    .map((a) => ({ app: a, advisory: installedAppAdvisory(a, regById, registryAdvisories) }))
+    .filter((x) => Boolean(x.advisory));
+
+  // Browse apps interactive filter state.
+  let queryText = "";
+  let selectedCategory = "all";
+  const categories = Array.from(
+    new Set(registryApps.map((r) => String(r.category || "").trim().toLowerCase()).filter(Boolean)),
+  ).sort();
+  const catalogGrid = h("div");
+  const filterPillsWrap = h("div", { class: "filter-pills" });
+
+  const renderCategoryPills = () => {
+    const allCats = ["all", ...categories];
+    filterPillsWrap.replaceChildren(
+      ...allCats.map((cat) => h("button", {
+        type: "button",
+        class: `filter-pill${selectedCategory === cat ? " active" : ""}`,
+        onclick: () => {
+          selectedCategory = cat;
+          renderCategoryPills();
+          renderCatalog();
+        },
+      }, cat === "all" ? "All" : title(cat))),
+    );
+  };
+
+  const renderCatalog = () => {
+    const q = queryText.trim().toLowerCase();
+    const filtered = registryApps.filter((entry) => {
+      if (selectedCategory !== "all" && String(entry.category || "").toLowerCase() !== selectedCategory) {
+        return false;
+      }
+      if (!q) return true;
+      const haystack = [
+        entry.display_name,
+        entry.id,
+        entry.summary,
+        entry.author,
+        entry.category,
+        ...(entry.tags || []),
+        ...(entry.collections || []),
+      ].filter(Boolean).join(" ").toLowerCase();
+      return haystack.includes(q);
+    });
+    if (!filtered.length) {
+      catalogGrid.replaceChildren(
+        h("p", { class: "muted" }, registryApps.length ? "No apps match that filter." : "No apps in your configured registries yet."),
+      );
+      return;
+    }
+    catalogGrid.replaceChildren(
+      h("div", { class: "app-grid" }, ...filtered.map((entry) => {
+        const isNative = entry.kind === "native";
+        const sourceRepo = entry.source?.github || entry.registry_source || "";
+        const colls = Array.isArray(entry.collections) ? entry.collections : [];
+        const links = entry.links || {};
+        let actionsEl;
+        if (isNative) {
+          const linkBtns = [];
+          if (links.ios) linkBtns.push(h("a", { class: "button primary", href: links.ios, target: "_blank", rel: "noopener noreferrer" }, "Get for iPhone"));
+          if (links.android) linkBtns.push(h("a", { class: "button primary", href: links.android, target: "_blank", rel: "noopener noreferrer" }, "Get for Android"));
+          if (links.homepage) linkBtns.push(h("a", { class: "button", href: links.homepage, target: "_blank", rel: "noopener noreferrer" }, "Get app"));
+          actionsEl = h("div", {},
+            h("div", { class: "row" }, ...linkBtns),
+            h("p", { class: "muted", style: "font-size: 12px; margin-top: 8px" }, "Runs outside your Homestead and connects when you sign in from the app."));
+        } else if (entry.update_available) {
+          actionsEl = h("div", { class: "row" },
+            h("button", {
+              class: "primary",
+              onclick: action(() => openRegistryPreview(entry.id)),
+            }, `Preview update (${entry.version})`),
+            h("a", { class: "button", href: `#/apps/${encodeURIComponent(entry.id)}` }, "Manage"));
+        } else if (entry.installed_version) {
+          actionsEl = h("div", { class: "row" },
+            h("span", { class: "pill open" }, `Installed (${entry.installed_version})`),
+            h("a", { class: "button", href: `#/apps/${encodeURIComponent(entry.id)}` }, "Manage"));
+        } else {
+          actionsEl = h("div", { class: "row" },
+            h("button", {
+              class: "primary",
+              onclick: action(() => openRegistryPreview(entry.id)),
+            }, "Preview & Install"));
+        }
+        return h("div", { class: "app-card" },
+          h("div", {},
+            h("div", { class: "app-card-head" },
+              h("span", { class: "app-title" }, entry.display_name),
+              h("span", { class: "pill" }, isNative ? "Phone app" : "Web app")),
+            h("p", { class: "muted", style: "margin-top: 4px" }, entry.summary || ""),
+            h("div", { class: "app-meta", style: "margin-top: 8px" },
+              entry.author ? h("span", {}, `@${entry.author}`) : null,
+              sourceRepo ? h("span", {}, h("code", {}, sourceRepo)) : null,
+              entry.version ? h("span", {}, `v${entry.version}`) : null),
+            colls.length
+              ? h("p", { class: "muted", style: "font-size: 13px; margin-top: 8px" },
+                  "Collections: ",
+                  ...colls.flatMap((c, i) => (i > 0 ? [", ", h("code", {}, c)] : [h("code", {}, c)])))
+              : null,
+            entry.advisory
+              ? h("div", { class: "banner warn", style: "margin-top: 10px; padding: 10px 12px; font-size: 13px" },
+                  h("div", {},
+                    h("strong", {}, `Notice (${entry.advisory.severity || "warning"}): `),
+                    entry.advisory.summary || ""))
+              : null),
+          actionsEl);
+      })),
+    );
+  };
+
+  const searchInput = h("input", {
+    type: "search",
+    placeholder: "Search apps by name, collection, or tag…",
+    oninput: (ev) => {
+      queryText = ev.target.value;
+      renderCatalog();
+    },
+  });
+  renderCategoryPills();
+  renderCatalog();
+
   show(
     h("h1", {}, "Apps"),
+    ...activeAdvisories.map(({ app, advisory }) =>
+      h("div", { class: "banner warn", style: "margin-bottom: 12px" },
+        h("div", {},
+          h("strong", {}, `Registry notice for ${app.display_name}${app.version ? ` (${app.version})` : ""}`),
+          h("p", { style: "margin: 4px 0 0" }, advisory.summary || "This app version has an active advisory."),
+          h("p", { class: "muted", style: "margin: 4px 0 0; font-size: 13px" }, "Your family's records are untouched. You can inspect, undo recent changes, or uninstall this app.")),
+        h("div", { class: "row", style: "margin-top: 0" },
+          advisory.url && advisory.url.startsWith("https://")
+            ? h("a", { class: "button", href: advisory.url, target: "_blank", rel: "noopener noreferrer" }, "Read notice")
+            : null,
+          h("a", { class: "button primary", href: `#/apps/${encodeURIComponent(app.id)}` }, "Review or uninstall")))),
     waiting.length ? h("div", {},
       h("h2", {}, "Waiting for you"),
       ...waiting.map((a) => {
@@ -1247,24 +1419,38 @@ async function appsView() {
           route();
         }) }, "Remove")))))))) : null,
     h("h2", {}, "Installed apps"),
-    apps.filter((a) => !connectedIds.has(a.id)).length
-      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"), h("th", {}))), h("tbody", {}, ...apps.filter((a) => !connectedIds.has(a.id)).map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/apps/${a.id}` }, a.display_name), a.description ? h("div", { class: "muted" }, a.description) : null), h("td", {}, a.version || "Token only"), h("td", { class: "muted" }, when(a.create_time)), h("td", {}, a.has_pages && a.url ? h("a", { class: "button primary", href: a.url, target: "_blank", rel: "noopener" }, "Open") : null))))))
+    installedApps.length
+      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"), h("th", {}))), h("tbody", {}, ...installedApps.map((a) => {
+          const reg = regById.get(a.id);
+          const adv = installedAppAdvisory(a, regById, registryAdvisories);
+          return h("tr", {},
+            h("td", {},
+              h("a", { href: `#/apps/${a.id}` }, a.display_name),
+              adv ? [" ", h("span", { class: "pill failed" }, "Notice")] : null,
+              a.description ? h("div", { class: "muted" }, a.description) : null),
+            h("td", {},
+              a.version || "Token only",
+              reg?.update_available ? [" ", h("span", { class: "pill open" }, `Update available (${reg.version})`)] : null),
+            h("td", { class: "muted" }, when(a.create_time)),
+            h("td", {},
+              h("div", { class: "row", style: "margin-top: 0" },
+                reg?.update_available
+                  ? h("button", {
+                      onclick: action(() => openRegistryPreview(a.id)),
+                    }, "Preview update")
+                  : null,
+                a.has_pages && a.url ? h("a", { class: "button primary", href: a.url, target: "_blank", rel: "noopener" }, "Open") : null)));
+        }))))
       : h("p", { class: "muted" }, "No apps yet."),
-    uninstalledExamples.length ? h("div", {},
-      h("h2", {}, "Starter apps"),
-      h("div", { class: "grid" }, ...uninstalledExamples.map((ex) => h("div", { class: "card", style: "margin: 0" },
-        h("strong", {}, ex.display_name),
-        h("p", { class: "muted" }, ex.description || ""),
-        h("div", { class: "row" }, h("button", {
-          class: "primary",
-          onclick: action(async () => {
-            await api("POST", "apps:installExample", { id: ex.id });
-            await refreshTypes();
-            route();
-          }),
-        }, "Install")))))) : null,
+    h("h2", {}, "Browse apps"),
+    registryRes.offline
+      ? h("p", { class: "banner", style: "margin-bottom: 12px" }, "Couldn't reach GitHub right now — showing built-in apps you can still install offline.")
+      : null,
+    registryPreviewOut,
+    h("div", { class: "catalog-bar" }, searchInput, categories.length ? filterPillsWrap : null),
+    catalogGrid,
     h("h2", {}, "Install from a folder"),
-    h("div", { class: "card" }, h("p", {}, "Choose the app's folder (the one with manifest.json). You'll see what it asks for before anything is installed."), picker, out),
+    h("div", { class: "card" }, h("p", {}, "Choose the app's folder (the one with manifest.json). You'll see what it asks for before anything is installed."), picker, folderOut),
   );
 }
 
@@ -1315,8 +1501,12 @@ function bindingSummaryNode(appLabel, b) {
   );
 }
 
-function installCard(preview, files) {
+function installCard(preview, sourceOrFiles) {
+  const opts = sourceOrFiles && (sourceOrFiles.registryId || sourceOrFiles.files)
+    ? sourceOrFiles
+    : { files: sourceOrFiles };
   const colls = Array.isArray(preview.collections) ? preview.collections : [];
+  const overlaps = Array.isArray(preview.overlap_suggestions) ? preview.overlap_suggestions : [];
   const isUpgrade = Boolean(preview.current_version);
   const newScopes = Array.isArray(preview.new_scopes) ? preview.new_scopes : [];
   const addedCollections = Array.isArray(preview.added_collections) ? preview.added_collections : [];
@@ -1324,10 +1514,23 @@ function installCard(preview, files) {
   const reviewWarnings = reviewNotes.filter((n) => n.level === "warning");
   const reviewInfos = reviewNotes.filter((n) => n.level !== "warning");
   const hasUpgradeExpansion = isUpgrade && (newScopes.length > 0 || addedCollections.length > 0);
+  const regEntry = preview.registry_entry || null;
+  const regSrc = regEntry?.source || null;
+  const appId = String(regEntry?.id || preview.app || "app").replace(/^apps\//, "");
+  const schemaPicker = overlaps.length
+    ? collectionApprovalSection(appId, colls, overlaps, true)
+    : null;
   return h(
     "div",
     { class: "card" },
-    h("h2", {}, isUpgrade ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
+    h("h2", { style: "margin-top: 0" }, isUpgrade ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
+    regEntry
+      ? h("p", { class: "muted", style: "margin-top: 0; font-size: 13px" },
+          regSrc?.github ? ["Source: ", h("code", {}, `github.com/${regSrc.github}`)] : null,
+          regSrc?.commit ? [" @ ", h("code", { title: regSrc.commit }, regSrc.commit.slice(0, 12))] : null,
+          regSrc?.path && regSrc.path !== "." ? [" (", h("code", {}, regSrc.path), ")"] : null,
+          regEntry.bundle_sha256 ? [" · SHA-256 ", h("code", { title: regEntry.bundle_sha256 }, `${regEntry.bundle_sha256.slice(0, 16)}…`)] : null)
+      : null,
     h("p", { class: "banner" }, "Runs privately inside your Homestead. Its server code has no internet access, and its pages are restricted to your Homestead."),
     hasUpgradeExpansion
       ? h("div", { class: "banner warn", style: "margin-top: 10px" },
@@ -1338,14 +1541,16 @@ function installCard(preview, files) {
       : null,
     h("p", {}, "It will be able to:"),
     h("ul", {}, ...preview.permissions.map((p) => h("li", {}, p))),
-    colls.length
-      ? h("div", {},
-          h("p", {}, "Collections it defines:"),
-          h("ul", {}, ...colls.map((c) => h("li", {},
-            h("code", {}, c.name),
-            c.description ? ` — ${c.description}` : "",
-            c.status === "conflict" || c.overlaps ? [" ", h("span", { class: "pill failed" }, "Overlaps existing")] : null))))
-      : null,
+    schemaPicker
+      ? schemaPicker.el
+      : (colls.length
+          ? h("div", {},
+              h("p", {}, "Collections it defines:"),
+              h("ul", {}, ...colls.map((c) => h("li", {},
+                h("code", {}, c.name),
+                c.description ? ` — ${c.description}` : "",
+                c.status === "conflict" || c.overlaps ? [" ", h("span", { class: "pill failed" }, "Overlaps existing")] : null))))
+          : null),
     reviewWarnings.length
       ? h("div", { class: "banner warn", style: "margin-top: 10px" },
           h("div", {},
@@ -1358,14 +1563,28 @@ function installCard(preview, files) {
             h("strong", {}, "Review notes"),
             h("ul", {}, ...reviewInfos.map((n) => h("li", {}, n.message)))))
       : null,
-    h("div", { class: "row" }, h("button", {
-      class: "primary",
-      onclick: action(async () => {
-        const app = await api("POST", "apps:install", { files });
-        await refreshTypes();
-        location.hash = `#/apps/${app.id}`;
-      }),
-    }, isUpgrade ? "Upgrade" : "Install")),
+    h("div", { class: "row" },
+      h("button", {
+        class: "primary",
+        onclick: action(async () => {
+          const collection_resolutions = schemaPicker ? schemaPicker.resolutions() : {};
+          const hasRes = Object.keys(collection_resolutions).length > 0;
+          let app;
+          if (opts.registryId) {
+            app = await api(
+              "POST",
+              `registry/${encodeURIComponent(opts.registryId)}:install`,
+              hasRes ? { collection_resolutions } : {},
+            );
+          } else {
+            const payload = hasRes ? { files: opts.files, collection_resolutions } : { files: opts.files };
+            app = await api("POST", "apps:install", payload);
+          }
+          await refreshTypes();
+          location.hash = `#/apps/${app.id}`;
+        }),
+      }, isUpgrade ? "Upgrade" : "Install"),
+      opts.onCancel ? h("button", { onclick: opts.onCancel }, "Cancel") : null),
   );
 }
 
@@ -1691,14 +1910,40 @@ async function outboxView() {
 // ---------- settings ----------
 
 async function settingsView() {
-  const [email, events, steward, backupSettings, backups, access] = await Promise.all([
+  const [email, events, steward, backupSettings, backups, access, registrySettings] = await Promise.all([
     api("GET", "homestead/email-settings").catch(() => ({})),
     api("GET", "auth-events").catch(() => ({ results: [] })),
     api("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
     api("GET", "homestead/backup-settings").catch(() => ({})),
     api("GET", "backups").catch(() => ({ results: [] })),
     api("GET", "access-log?days=7").catch(() => ({ results: [] })),
+    api("GET", "homestead/registry-settings").catch(() => ({ sources: ["rambleraptor/homestead2"] })),
   ]);
+  let regSources = Array.isArray(registrySettings.sources) ? [...registrySettings.sources] : ["rambleraptor/homestead2"];
+  const regListEl = h("div");
+  const regIn = h("input", { placeholder: "owner/repo (e.g. alice/homestead-apps)" });
+  const regOut = h("div");
+  const saveRegistrySources = async (nextSources) => {
+    regOut.replaceChildren();
+    const res = await api("PATCH", "homestead/registry-settings", { sources: nextSources });
+    regSources = Array.isArray(res.sources) ? res.sources : nextSources;
+    renderRegSources();
+  };
+  const renderRegSources = () => {
+    regListEl.replaceChildren(
+      regSources.length
+        ? h("div", {}, ...regSources.map((repo) => h("div", { class: "binding-row" },
+            h("code", {}, repo),
+            h("button", {
+              class: "danger",
+              onclick: action(async () => {
+                await saveRegistrySources(regSources.filter((r) => r !== repo));
+              }),
+            }, "Remove"))))
+        : h("p", { class: "muted" }, "No app registries configured."),
+    );
+  };
+  renderRegSources();
   const folderIn = h("input", { value: backupSettings.folder || "" });
   const backupOut = h("div");
   const stewardOn = h("input", { type: "checkbox", checked: steward.enabled });
@@ -1805,6 +2050,25 @@ async function settingsView() {
     h("h2", { id: "agents" }, "Agents and connected apps"),
     await agentsCard(),
     await phoneCard(),
+    h("h2", {}, "App registries"),
+    h("div", { class: "card" },
+      h("p", { class: "muted", style: "margin-top: 0" }, "GitHub repositories your Homestead reads when browsing apps. You can add a family or friend group's repository here."),
+      regListEl,
+      h("div", { class: "row" },
+        regIn,
+        h("button", {
+          onclick: action(async () => {
+            const next = regIn.value.trim();
+            if (!next) return;
+            try {
+              await saveRegistrySources([...regSources, next]);
+              regIn.value = "";
+            } catch (e) {
+              regOut.replaceChildren(errorBox(e));
+            }
+          }),
+        }, "Add registry")),
+      regOut),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },
       h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),

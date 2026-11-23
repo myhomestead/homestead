@@ -1,6 +1,6 @@
 # Task 11: GitHub App Registry, CI Validator & Browse UI
 
-Status: Pending
+Status: Done
 Depends on: [Task 09](./09-migrate-examples-console-and-docs.md), [Task 10](./10-app-security-and-undo.md)
 Design reference: [`docs/app-registry-and-security.md`](../app-registry-and-security.md#2-github-based-app-registry-registry)
 

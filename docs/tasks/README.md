@@ -19,7 +19,7 @@ Design references:
 | 08 | [Native Client (`homestead-client`) Schema Handshake & Parity](./08-native-client-parity.md) | `clients/homestead-client` | Done |
 | 09 | [Migrate Starter Examples, Console UI & Docs](./09-migrate-examples-console-and-docs.md) | `examples`, console, `docs` | Done |
 | 10 | [App Security Hardening & 1-Click Undo](./10-app-security-and-undo.md) | `homestead-core`, `homestead-hub`, console | Done |
-| 11 | [GitHub App Registry, CI Validator & Browse UI](./11-github-app-registry.md) | `registry`, `.github`, `homestead-hub`, `homestead-cli`, console | Pending |
+| 11 | [GitHub App Registry, CI Validator & Browse UI](./11-github-app-registry.md) | `registry`, `.github`, `homestead-hub`, `homestead-cli`, console | Done |
 | 12 | [Zero-API-Key Agent Onboarding, Local Model Detection & Agent Task Queue](./12-zero-api-key-agent-onboarding.md) | `homestead-core`, `homestead-hub`, console | Pending |
 | 13 | [Guided First-Run Wizard, Auto-Detected Cloud Backups & Verification](./13-guided-setup-wizard-and-cloud-backups.md) | `homestead-hub`, console | Pending |
 | 14 | [Zero-Typing Home Wi-Fi Discovery (`_homestead._tcp`) & Desktop Installers](./14-wifi-discovery-and-desktop-installers.md) | `homestead-hub`, `homestead-client`, `desktop`, `.github` | Pending |

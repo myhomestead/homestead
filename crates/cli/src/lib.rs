@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub mod oauth;
+pub mod registry;
 
 pub type Result<T> = std::result::Result<T, String>;
 

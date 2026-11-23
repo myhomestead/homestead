@@ -38,3 +38,4 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 webauthn-rs = { version = "0.5", features = ["conditional-ui"] }
 webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }
+flate2 = "1"

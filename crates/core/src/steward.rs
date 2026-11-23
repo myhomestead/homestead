@@ -78,13 +78,13 @@ const FORBIDDEN_REGISTRY_SYSTEM_SCOPES: &[&str] = &[
     "types",
 ];
 
-/// Validates that a manifest obeys GitHub App Registry security policy:
+/// Validates that a scope list obeys GitHub App Registry security policy:
 /// rejects wildcard scopes (`*:*`, `*:read`, `*:write`, `*:extend`, `foo:*`),
 /// `people:write`, and reserved/admin system scopes while permitting normal
 /// collection scopes plus `people:read`, `blobs:read`, `blobs:write`, and
 /// `notifications:write`.
-pub fn validate_registry_policy(manifest: &Manifest) -> Result<()> {
-    for scope in &manifest.permissions {
+pub fn validate_registry_permissions(permissions: &[String]) -> Result<()> {
+    for scope in permissions {
         let Some((resource, action)) = scope.split_once(':') else {
             return Err(Error::invalid(format!(
                 "scope \"{scope}\" must be in the form resource:action"
@@ -116,6 +116,11 @@ pub fn validate_registry_policy(manifest: &Manifest) -> Result<()> {
         crate::auth::validate_scopes(std::slice::from_ref(scope))?;
     }
     Ok(())
+}
+
+/// Validates that a manifest obeys GitHub App Registry security policy.
+pub fn validate_registry_policy(manifest: &Manifest) -> Result<()> {
+    validate_registry_permissions(&manifest.permissions)
 }
 
 fn is_ident_byte(b: u8) -> bool {
