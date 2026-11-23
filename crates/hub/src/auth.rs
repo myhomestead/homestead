@@ -1354,7 +1354,8 @@ pub async fn app_method(
     body: axum::body::Bytes,
 ) -> ApiResult {
     // An app's own page may run its `from_pages` handlers for the person
-    // signed in; everything else here is for admins.
+    // signed in; an app itself (or an admin) may sync its schema; everything
+    // else here is for admins.
     let page_person = match (&who, id_method.split_once(':')) {
         (
             Principal::App {
@@ -1364,6 +1365,7 @@ pub async fn app_method(
             },
             Some((id, "runHandler")),
         ) if app == id => Some(p.clone()),
+        (Principal::App { id: app, .. }, Some((id, "syncSchema"))) if app == id => None,
         _ => {
             who.require_admin()?;
             None
@@ -1386,6 +1388,7 @@ pub async fn app_method(
             .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
             ok_json(run)
         }
+        Some((id, "syncSchema")) => sync_schema(&hub, &who, id, &body),
         Some((id, "rollback")) => {
             let app = hub.store.rollback_app(id, field(&body, "version")?)?;
             hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
@@ -1416,6 +1419,213 @@ pub async fn app_method(
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at apps/{id_method}"
         )))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncSchemaRequest {
+    schema_version: u32,
+    #[serde(default)]
+    collections: Vec<homestead_core::Collection>,
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(suffix);
+    out
+}
+
+fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult {
+    let req: SyncSchemaRequest = serde_json::from_value(body.clone())
+        .map_err(|e| ApiError(Error::invalid(format!("syncSchema body isn't valid: {e}"))))?;
+    if req.schema_version < 1 {
+        return Err(ApiError(Error::invalid(
+            "schema_version must be at least 1",
+        )));
+    }
+    let app = hub.store.app(id)?;
+    let existing_household = hub.store.collections()?;
+    let existing_names: std::collections::HashSet<&str> =
+        existing_household.iter().map(|c| c.name.as_str()).collect();
+
+    let mut normalized = Vec::with_capacity(req.collections.len());
+    let mut declared_names = std::collections::HashSet::with_capacity(req.collections.len());
+    for coll in &req.collections {
+        let spec = homestead_core::schema::normalize_collection_spec(coll)?;
+        if !declared_names.insert(spec.name.clone()) {
+            return Err(ApiError(Error::invalid(format!(
+                "collection \"{}\" is declared more than once",
+                spec.name
+            ))));
+        }
+        normalized.push(spec);
+    }
+    for coll in &normalized {
+        for target in homestead_core::schema::reference_targets(coll) {
+            let ok = target == "people"
+                || target == "blobs"
+                || declared_names.contains(target)
+                || existing_names.contains(target);
+            if !ok {
+                return Err(ApiError(Error::invalid(format!(
+                    "collection \"{}\" references unknown collection \"{target}\"",
+                    coll.name
+                ))));
+            }
+        }
+    }
+
+    let old_schema = hub.store.app_schema(id, None)?;
+    let current_version = old_schema.as_ref().map(|s| s.schema_version).unwrap_or(0);
+    let old_collections = old_schema
+        .as_ref()
+        .map(|s| s.collections.as_slice())
+        .unwrap_or(&[]);
+
+    if current_version > 0 && req.schema_version < current_version {
+        return Err(ApiError(Error::invalid(format!(
+            "cannot downgrade schema_version from {current_version} to {}",
+            req.schema_version
+        ))));
+    }
+
+    let diff = homestead_core::bindings::classify_schema_diff(
+        old_collections,
+        &normalized,
+        &existing_household,
+    );
+
+    match diff.tier {
+        homestead_core::EvolutionTier::Unchanged => {
+            let reported = if current_version > 0 {
+                current_version
+            } else {
+                req.schema_version
+            };
+            ok_json(json!({
+                "status": "unchanged",
+                "schema_version": reported,
+            }))
+        }
+        homestead_core::EvolutionTier::Additive => {
+            if current_version > 0 && req.schema_version <= current_version {
+                return Err(ApiError(Error::invalid(format!(
+                    "schema changed; increment schema_version above {current_version}"
+                ))));
+            }
+            let app_ns = crate::ops::app_namespace_for(&app.id, &app.extensions);
+            hub.store.apply_additive_schema_evolution(
+                id,
+                old_schema.as_ref(),
+                req.schema_version,
+                &normalized,
+                &app_ns,
+                &who.path(),
+            )?;
+            let summary: String = diff
+                .changes
+                .iter()
+                .map(|c| c.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let detail = truncate_utf8(
+                &format!(
+                    "apps/{id} v{current_version}->v{}: {summary}",
+                    req.schema_version
+                ),
+                300,
+                "...",
+            );
+            hub.store
+                .log_auth(&who.path(), "schema.auto_evolve", &detail)?;
+            ok_json(json!({
+                "status": "applied",
+                "schema_version": req.schema_version,
+                "changes": diff.changes,
+            }))
+        }
+        homestead_core::EvolutionTier::Breaking => {
+            if current_version > 0 && req.schema_version <= current_version {
+                return Err(ApiError(Error::invalid(format!(
+                    "schema changed; increment schema_version above {current_version}"
+                ))));
+            }
+            let proposal = match hub
+                .store
+                .open_schema_migration_proposal(id, req.schema_version)?
+            {
+                Some(existing) => existing,
+                None => {
+                    let payload = homestead_core::proposal::SchemaMigrationPayload {
+                        app_id: id.to_string(),
+                        from_version: current_version,
+                        schema_version: req.schema_version,
+                        collections: normalized,
+                        changes: diff.changes.clone(),
+                        bindings: Vec::new(),
+                        collection_resolutions: std::collections::HashMap::new(),
+                    };
+                    let preview = hub.store.preview_schema_migration(&payload)?;
+                    let payload_val = serde_json::to_value(&payload)
+                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                    let title = truncate_utf8(
+                        &format!(
+                            "Update {} schema to v{}",
+                            app.display_name, req.schema_version
+                        ),
+                        200,
+                        "",
+                    );
+                    let bullet_lines: Vec<String> = diff
+                        .changes
+                        .iter()
+                        .map(|c| format!("- {}", c.summary))
+                        .collect();
+                    let summary = truncate_utf8(
+                        &format!(
+                            "{} wants to update its schema from v{current_version} to v{}:\n{}",
+                            app.display_name,
+                            req.schema_version,
+                            bullet_lines.join("\n")
+                        ),
+                        3900,
+                        "...",
+                    );
+                    let created = hub.store.create_proposal(
+                        "schema_migration",
+                        &title,
+                        &summary,
+                        &who.path(),
+                        &payload_val,
+                        &preview,
+                    )?;
+                    crate::proposals::tell_admins(
+                        hub,
+                        &format!(
+                            "{} requested a breaking schema update (v{}); review it in your Homestead",
+                            app.display_name, req.schema_version
+                        ),
+                    );
+                    created
+                }
+            };
+            ok_json(json!({
+                "status": "pending_approval",
+                "proposal": proposal.path,
+                "changes": diff.changes,
+            }))
+        }
     }
 }
 

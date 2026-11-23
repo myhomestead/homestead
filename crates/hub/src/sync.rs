@@ -93,8 +93,12 @@ fn load_app_sync_bindings(
         return Ok(None);
     };
     let active = hub.store.active_bindings_for_app(id, schema_version)?;
+    let all_app_bindings = hub.store.bindings(Some(id), None)?;
     let app_namespace = ops::app_namespace_for(id, extensions);
-    let mut bound_app_collections = HashSet::with_capacity(active.len());
+    let mut bound_app_collections = HashSet::with_capacity(all_app_bindings.len());
+    for b in &all_app_bindings {
+        bound_app_collections.insert(b.app_collection.clone());
+    }
     let mut by_target: HashMap<String, Vec<(Binding, Option<Collection>)>> = HashMap::new();
     for binding in active {
         bound_app_collections.insert(binding.app_collection.clone());

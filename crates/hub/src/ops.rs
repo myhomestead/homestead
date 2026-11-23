@@ -75,6 +75,13 @@ fn resolve_target(
                 app_schema,
             });
         }
+        if let Some(ver) = schema_version {
+            if hub.store.resolve_binding(id, collection, None)?.is_some() {
+                return Err(Error::invalid(format!(
+                    "apps/{id} has no binding for \"{collection}\" at schema version {ver}"
+                )));
+            }
+        }
     }
     Ok(ResolvedTarget {
         scope_collection: collection.to_string(),

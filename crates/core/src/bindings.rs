@@ -1917,6 +1917,1219 @@ pub fn suggest_overlaps(
     Ok(suggestions)
 }
 
+// ---------------------------------------------------------------------------
+// Two-Tier Schema Evolution: Diff Classifier & Transactional Application (Task 05)
+// ---------------------------------------------------------------------------
+
+/// Classification of a schema change between two app schema versions.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvolutionTier {
+    Unchanged,
+    Additive,
+    Breaking,
+}
+
+/// One structured difference detected between an app's old and new schemas.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaChange {
+    pub tier: EvolutionTier,
+    pub collection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub kind: String,
+    pub summary: String,
+}
+
+/// Complete classified diff between two app schemas.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaDiff {
+    pub tier: EvolutionTier,
+    pub changes: Vec<SchemaChange>,
+}
+
+fn kind_label(kind: &schema::Kind) -> String {
+    match kind {
+        schema::Kind::String => "string".into(),
+        schema::Kind::Enum { .. } => "enum".into(),
+        schema::Kind::Number => "number".into(),
+        schema::Kind::Bool => "bool".into(),
+        schema::Kind::Timestamp => "timestamp".into(),
+        schema::Kind::Money => "money".into(),
+        schema::Kind::Reference { collection } => format!("reference({collection})"),
+        schema::Kind::Array { of } => format!("array<{}>", kind_label(of)),
+        schema::Kind::Object { .. } => "object".into(),
+    }
+}
+
+fn field_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+fn diff_kind(
+    collection: &str,
+    path: &str,
+    old_kind: &schema::Kind,
+    new_kind: &schema::Kind,
+    changes: &mut Vec<SchemaChange>,
+) {
+    match (old_kind, new_kind) {
+        (schema::Kind::String, schema::Kind::String)
+        | (schema::Kind::Number, schema::Kind::Number)
+        | (schema::Kind::Bool, schema::Kind::Bool)
+        | (schema::Kind::Timestamp, schema::Kind::Timestamp)
+        | (schema::Kind::Money, schema::Kind::Money) => {}
+        (
+            schema::Kind::Reference { collection: c1 },
+            schema::Kind::Reference { collection: c2 },
+        ) => {
+            if c1 != c2 {
+                changes.push(SchemaChange {
+                    tier: EvolutionTier::Breaking,
+                    collection: collection.to_string(),
+                    field: Some(path.to_string()),
+                    kind: "field_kind_changed".into(),
+                    summary: format!(
+                        "Reference target for \"{path}\" on \"{collection}\" changed from \"{c1}\" to \"{c2}\""
+                    ),
+                });
+            }
+        }
+        (schema::Kind::Enum { values: v1 }, schema::Kind::Enum { values: v2 }) => {
+            let old_set: std::collections::BTreeSet<&str> = v1.iter().map(String::as_str).collect();
+            let new_set: std::collections::BTreeSet<&str> = v2.iter().map(String::as_str).collect();
+            for removed in old_set.difference(&new_set) {
+                changes.push(SchemaChange {
+                    tier: EvolutionTier::Breaking,
+                    collection: collection.to_string(),
+                    field: Some(path.to_string()),
+                    kind: "enum_value_removed".into(),
+                    summary: format!(
+                        "Enum value \"{removed}\" removed from \"{path}\" on \"{collection}\""
+                    ),
+                });
+            }
+            for added in new_set.difference(&old_set) {
+                changes.push(SchemaChange {
+                    tier: EvolutionTier::Additive,
+                    collection: collection.to_string(),
+                    field: Some(path.to_string()),
+                    kind: "enum_value_added".into(),
+                    summary: format!(
+                        "Enum value \"{added}\" added to \"{path}\" on \"{collection}\""
+                    ),
+                });
+            }
+        }
+        (schema::Kind::Array { of: o1 }, schema::Kind::Array { of: o2 }) => {
+            diff_kind(collection, path, o1, o2, changes);
+        }
+        (schema::Kind::Object { fields: f1 }, schema::Kind::Object { fields: f2 }) => {
+            diff_fields(collection, path, f1, f2, changes);
+        }
+        (k1, k2) => {
+            changes.push(SchemaChange {
+                tier: EvolutionTier::Breaking,
+                collection: collection.to_string(),
+                field: Some(path.to_string()),
+                kind: "field_kind_changed".into(),
+                summary: format!(
+                    "Field \"{path}\" on \"{collection}\" changed kind from {} to {}",
+                    kind_label(k1),
+                    kind_label(k2)
+                ),
+            });
+        }
+    }
+}
+
+fn diff_fields(
+    collection: &str,
+    prefix: &str,
+    old_fields: &[schema::Field],
+    new_fields: &[schema::Field],
+    changes: &mut Vec<SchemaChange>,
+) {
+    let old_map: BTreeMap<&str, &schema::Field> =
+        old_fields.iter().map(|f| (f.name.as_str(), f)).collect();
+    let new_map: BTreeMap<&str, &schema::Field> =
+        new_fields.iter().map(|f| (f.name.as_str(), f)).collect();
+
+    for &fname in old_map.keys() {
+        if !new_map.contains_key(fname) {
+            let path = field_path(prefix, fname);
+            changes.push(SchemaChange {
+                tier: EvolutionTier::Breaking,
+                collection: collection.to_string(),
+                field: Some(path.clone()),
+                kind: "field_removed".into(),
+                summary: format!("Field \"{path}\" on \"{collection}\" was removed"),
+            });
+        }
+    }
+
+    for (&fname, nf) in &new_map {
+        let path = field_path(prefix, fname);
+        let Some(of) = old_map.get(fname) else {
+            if nf.required {
+                changes.push(SchemaChange {
+                    tier: EvolutionTier::Breaking,
+                    collection: collection.to_string(),
+                    field: Some(path.clone()),
+                    kind: "required_field_added".into(),
+                    summary: format!("Required field \"{path}\" added to \"{collection}\""),
+                });
+            } else {
+                changes.push(SchemaChange {
+                    tier: EvolutionTier::Additive,
+                    collection: collection.to_string(),
+                    field: Some(path.clone()),
+                    kind: "optional_field_added".into(),
+                    summary: format!("Optional field \"{path}\" added to \"{collection}\""),
+                });
+            }
+            continue;
+        };
+
+        if of.required && !nf.required {
+            changes.push(SchemaChange {
+                tier: EvolutionTier::Additive,
+                collection: collection.to_string(),
+                field: Some(path.clone()),
+                kind: "field_relaxed".into(),
+                summary: format!("Field \"{path}\" on \"{collection}\" is no longer required"),
+            });
+        } else if !of.required && nf.required {
+            changes.push(SchemaChange {
+                tier: EvolutionTier::Breaking,
+                collection: collection.to_string(),
+                field: Some(path.clone()),
+                kind: "field_tightened".into(),
+                summary: format!("Field \"{path}\" on \"{collection}\" is now required"),
+            });
+        }
+
+        if of.description != nf.description {
+            changes.push(SchemaChange {
+                tier: EvolutionTier::Additive,
+                collection: collection.to_string(),
+                field: Some(path.clone()),
+                kind: "field_description_updated".into(),
+                summary: format!("Description updated for field \"{path}\" on \"{collection}\""),
+            });
+        }
+
+        diff_kind(collection, &path, &of.kind, &nf.kind, changes);
+    }
+}
+
+/// Classifies the difference between an app's previous schema (`old`) and its
+/// proposed schema (`new`) relative to the household's currently registered
+/// collections (`existing_household`).
+pub fn classify_schema_diff(
+    old: &[Collection],
+    new: &[Collection],
+    existing_household: &[Collection],
+) -> SchemaDiff {
+    let old_map: BTreeMap<&str, &Collection> = old.iter().map(|c| (c.name.as_str(), c)).collect();
+    let new_map: BTreeMap<&str, &Collection> = new.iter().map(|c| (c.name.as_str(), c)).collect();
+    let mut household_names: HashSet<&str> = existing_household
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    household_names.insert("people");
+
+    let mut changes = Vec::new();
+
+    for &name in old_map.keys() {
+        if !new_map.contains_key(name) {
+            changes.push(SchemaChange {
+                tier: EvolutionTier::Breaking,
+                collection: name.to_string(),
+                field: None,
+                kind: "collection_removed".into(),
+                summary: format!("Collection \"{name}\" was removed"),
+            });
+        }
+    }
+
+    for (&name, new_coll) in &new_map {
+        let Some(old_coll) = old_map.get(name) else {
+            if household_names.contains(name) {
+                changes.push(SchemaChange {
+                    tier: EvolutionTier::Breaking,
+                    collection: name.to_string(),
+                    field: None,
+                    kind: "collection_collision".into(),
+                    summary: format!(
+                        "New collection \"{name}\" collides with an existing household collection"
+                    ),
+                });
+            } else {
+                changes.push(SchemaChange {
+                    tier: EvolutionTier::Additive,
+                    collection: name.to_string(),
+                    field: None,
+                    kind: "collection_added".into(),
+                    summary: format!("Added new collection \"{name}\""),
+                });
+            }
+            continue;
+        };
+
+        if old_coll.description != new_coll.description {
+            changes.push(SchemaChange {
+                tier: EvolutionTier::Additive,
+                collection: name.to_string(),
+                field: None,
+                kind: "collection_description_updated".into(),
+                summary: format!("Description updated for collection \"{name}\""),
+            });
+        }
+
+        diff_fields(name, "", &old_coll.fields, &new_coll.fields, &mut changes);
+    }
+
+    let tier = if changes.iter().any(|c| c.tier == EvolutionTier::Breaking) {
+        EvolutionTier::Breaking
+    } else if changes.iter().any(|c| c.tier == EvolutionTier::Additive) {
+        EvolutionTier::Additive
+    } else {
+        EvolutionTier::Unchanged
+    };
+
+    SchemaDiff { tier, changes }
+}
+
+/// Checks whether an existing target field kind is compatible with an incoming
+/// additive field kind (possibly after merging new enum values or optional nested
+/// fields).
+fn can_merge_kind_additively(target_kind: &schema::Kind, incoming_kind: &schema::Kind) -> bool {
+    match (target_kind, incoming_kind) {
+        (schema::Kind::String, schema::Kind::String)
+        | (schema::Kind::Number, schema::Kind::Number)
+        | (schema::Kind::Bool, schema::Kind::Bool)
+        | (schema::Kind::Timestamp, schema::Kind::Timestamp)
+        | (schema::Kind::Money, schema::Kind::Money)
+        | (schema::Kind::Enum { .. }, schema::Kind::Enum { .. }) => true,
+        (
+            schema::Kind::Reference { collection: c1 },
+            schema::Kind::Reference { collection: c2 },
+        ) => c1 == c2,
+        (schema::Kind::Array { of: o1 }, schema::Kind::Array { of: o2 }) => {
+            can_merge_kind_additively(o1, o2)
+        }
+        (schema::Kind::Object { fields: tf }, schema::Kind::Object { fields: inf }) => {
+            let tmap: HashMap<&str, &schema::Field> =
+                tf.iter().map(|f| (f.name.as_str(), f)).collect();
+            inf.iter().all(|f| match tmap.get(f.name.as_str()) {
+                Some(existing) => can_merge_kind_additively(&existing.kind, &f.kind),
+                None => !f.required,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Applies additive kind changes (new enum values, recursive nested object
+/// optional fields / relaxed required / description updates) into `target_kind`.
+/// Returns `true` if `target_kind` was mutated.
+fn merge_additive_kind(
+    target_kind: &mut schema::Kind,
+    old_kind: Option<&schema::Kind>,
+    new_kind: &schema::Kind,
+) -> bool {
+    match (target_kind, new_kind) {
+        (schema::Kind::Enum { values: tv }, schema::Kind::Enum { values: nv }) => {
+            let mut changed = false;
+            for val in nv {
+                if !tv.contains(val) {
+                    tv.push(val.clone());
+                    changed = true;
+                }
+            }
+            changed
+        }
+        (schema::Kind::Array { of: to }, schema::Kind::Array { of: no }) => {
+            let old_elem = match old_kind {
+                Some(schema::Kind::Array { of }) => Some(of.as_ref()),
+                _ => None,
+            };
+            merge_additive_kind(to, old_elem, no)
+        }
+        (schema::Kind::Object { fields: tf }, schema::Kind::Object { fields: nf }) => {
+            let old_fields: HashMap<&str, &schema::Field> = match old_kind {
+                Some(schema::Kind::Object { fields }) => {
+                    fields.iter().map(|f| (f.name.as_str(), f)).collect()
+                }
+                _ => HashMap::new(),
+            };
+            let mut changed = false;
+            for incoming in nf {
+                if let Some(existing) = tf.iter_mut().find(|f| f.name == incoming.name) {
+                    let prev = old_fields.get(incoming.name.as_str()).copied();
+                    if prev.is_some_and(|of| of.required && !incoming.required) && existing.required
+                    {
+                        existing.required = false;
+                        changed = true;
+                    }
+                    if let Some(of) = prev {
+                        if of.description != incoming.description
+                            && existing.description == of.description
+                        {
+                            existing.description = incoming.description.clone();
+                            changed = true;
+                        }
+                    }
+                    if merge_additive_kind(
+                        &mut existing.kind,
+                        prev.map(|f| &f.kind),
+                        &incoming.kind,
+                    ) {
+                        changed = true;
+                    }
+                } else if !incoming.required {
+                    tf.push(incoming.clone());
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Merges additive schema changes for one app collection into its bound
+/// `target` household collection, updating `new_field_map` when a newly added
+/// app field conflicts with an existing incompatible field on `target` (or when
+/// `target` is built-in `people`).
+/// Returns `true` if `target` itself was modified and needs to be saved.
+pub(crate) fn merge_additive_into_target(
+    old_coll: Option<&Collection>,
+    new_coll: &Collection,
+    target: &mut Collection,
+    new_field_map: &mut BTreeMap<String, String>,
+    app_ns: &str,
+    local_to_target: &HashMap<String, String>,
+) -> bool {
+    let old_fields: HashMap<&str, &schema::Field> = old_coll
+        .map(|c| c.fields.iter().map(|f| (f.name.as_str(), f)).collect())
+        .unwrap_or_default();
+
+    if target.name == "people" {
+        for nf in &new_coll.fields {
+            if new_field_map.contains_key(&nf.name) {
+                continue;
+            }
+            if !target.fields.iter().any(|tf| tf.name == nf.name) {
+                new_field_map.insert(nf.name.clone(), format!("ext.{app_ns}.{}", nf.name));
+            }
+        }
+        return false;
+    }
+
+    let mut target_changed = false;
+    if let Some(oc) = old_coll {
+        if oc.description != new_coll.description && target.name == new_coll.name {
+            target.description = new_coll.description.clone();
+            target_changed = true;
+        }
+    }
+
+    for nf in &new_coll.fields {
+        let mut rewritten = nf.clone();
+        rewrite_kind_refs(&mut rewritten.kind, local_to_target);
+
+        let target_field_name = match new_field_map.get(&nf.name) {
+            Some(mapped) if mapped.starts_with("ext.") => continue,
+            Some(mapped) => mapped.clone(),
+            None => nf.name.clone(),
+        };
+
+        let prev_app_field = old_fields.get(nf.name.as_str()).copied();
+        if let Some(tf) = target
+            .fields
+            .iter_mut()
+            .find(|f| f.name == target_field_name)
+        {
+            if let Some(of) = prev_app_field {
+                if of.required && !nf.required && tf.required {
+                    tf.required = false;
+                    target_changed = true;
+                }
+                if of.description != nf.description && tf.description == of.description {
+                    tf.description = nf.description.clone();
+                    target_changed = true;
+                }
+                if merge_additive_kind(&mut tf.kind, Some(&of.kind), &rewritten.kind) {
+                    target_changed = true;
+                }
+            } else if can_merge_kind_additively(&tf.kind, &rewritten.kind) {
+                if !nf.required && tf.required {
+                    // Existing household field is stricter (`required: true`);
+                    // spill the new optional app field to ext so writes omitting it still succeed.
+                    new_field_map.insert(nf.name.clone(), format!("ext.{app_ns}.{}", nf.name));
+                } else if merge_additive_kind(&mut tf.kind, None, &rewritten.kind) {
+                    target_changed = true;
+                }
+            } else {
+                // Target already has a field with this name of an incompatible kind;
+                // spill the new app field into `ext.<app_ns>.<field>` without corrupting target.
+                new_field_map.insert(nf.name.clone(), format!("ext.{app_ns}.{}", nf.name));
+            }
+        } else if !nf.required {
+            let mut added = rewritten;
+            added.name = target_field_name;
+            target.fields.push(added);
+            target_changed = true;
+        } else {
+            new_field_map.insert(nf.name.clone(), format!("ext.{app_ns}.{}", nf.name));
+        }
+    }
+
+    target_changed
+}
+
+fn update_collection_row_conn(
+    conn: &Connection,
+    spec: &Collection,
+    allowed_targets: &HashSet<String>,
+) -> Result<Collection> {
+    if spec.name == "people" {
+        return Err(Error::FailedPrecondition(
+            "the built-in \"people\" collection cannot be modified".into(),
+        ));
+    }
+    let updated = schema::normalize_collection_spec(spec)?;
+    for target in schema::reference_targets(&updated) {
+        let ok = target == "people"
+            || target == "blobs"
+            || target == updated.name
+            || allowed_targets.contains(target);
+        if !ok {
+            return Err(Error::invalid(format!(
+                "collection \"{}\" references unknown collection \"{target}\"",
+                updated.name
+            )));
+        }
+    }
+    let fields_json = serde_json::to_string(&updated.fields)
+        .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+    let now = timefmt::now();
+    conn.execute(
+        "UPDATE collections
+         SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, update_time = ?6
+         WHERE name = ?1",
+        params![
+            updated.name,
+            updated.type_name,
+            updated.id_prefix,
+            updated.description,
+            fields_json,
+            now
+        ],
+    )?;
+    Ok(updated)
+}
+
+fn app_schema_conn(
+    conn: &Connection,
+    app_id: &str,
+    version: Option<u32>,
+) -> Result<Option<AppSchemaRecord>> {
+    let row: Option<(String, u32, String, String)> = match version {
+        Some(v) => conn
+            .query_row(
+                "SELECT app_id, schema_version, collections, create_time
+                 FROM app_schemas WHERE app_id = ?1 AND schema_version = ?2",
+                params![app_id, v],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT app_id, schema_version, collections, create_time
+                 FROM app_schemas WHERE app_id = ?1
+                 ORDER BY schema_version DESC LIMIT 1",
+                params![app_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?,
+    };
+    match row {
+        None => Ok(None),
+        Some((app_id, schema_version, collections_raw, create_time)) => {
+            let collections: Vec<Collection> = serde_json::from_str(&collections_raw)
+                .map_err(|e| Error::Internal(format!("stored app_schemas JSON is invalid: {e}")))?;
+            Ok(Some(AppSchemaRecord {
+                app_id,
+                schema_version,
+                collections,
+                create_time,
+            }))
+        }
+    }
+}
+
+/// Validates a `NewBinding` without writing it (used by binding proposals & dry runs).
+pub(crate) fn validate_new_binding_conn(conn: &Connection, b: &NewBinding) -> Result<Collection> {
+    ids::validate(&b.app_id)?;
+    if !schema::is_valid_collection_ref(&b.app_collection) {
+        return Err(Error::invalid(format!(
+            "app_collection \"{}\" is not a valid collection name",
+            b.app_collection
+        )));
+    }
+    if b.schema_version < 1 {
+        return Err(Error::invalid("schema_version must be at least 1"));
+    }
+    let target = if b.target_collection == "people" {
+        schema::people_collection()
+    } else {
+        store::get_collection_conn(conn, &b.target_collection)?
+    };
+    if let Some(expr) = b.filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_filter(expr)?;
+    }
+    validate_field_map(&b.field_map, &target)?;
+    Ok(target)
+}
+
+/// Applies an additive schema evolution inside an active SQLite transaction,
+/// merging additive changes into bound target collections, registering new
+/// non-colliding collections, upserting `new_version` bindings (while keeping
+/// all prior-version bindings untouched), and saving `app_schemas`.
+pub(crate) fn apply_additive_schema_evolution_conn(
+    conn: &Connection,
+    app_id: &str,
+    old_schema: Option<&AppSchemaRecord>,
+    new_version: u32,
+    new_collections: &[Collection],
+    app_ns: &str,
+    actor: &str,
+) -> Result<Vec<Binding>> {
+    ids::validate(app_id)?;
+    if new_version < 1 {
+        return Err(Error::invalid("schema_version must be at least 1"));
+    }
+
+    let mut normalized = Vec::with_capacity(new_collections.len());
+    let mut seen = HashSet::with_capacity(new_collections.len());
+    for coll in new_collections {
+        let spec = schema::normalize_collection_spec(coll)?;
+        if !seen.insert(spec.name.clone()) {
+            return Err(Error::invalid(format!(
+                "collection \"{}\" is declared more than once",
+                spec.name
+            )));
+        }
+        normalized.push(spec);
+    }
+
+    let old_version = old_schema.map(|s| s.schema_version);
+    let old_by_name: HashMap<&str, &Collection> = old_schema
+        .map(|s| s.collections.iter().map(|c| (c.name.as_str(), c)).collect())
+        .unwrap_or_default();
+
+    let existing_names = existing_collection_names_conn(conn)?;
+    let mut allowed_targets = existing_names.clone();
+    let mut local_to_target: HashMap<String, String> = HashMap::with_capacity(normalized.len());
+
+    enum AdditivePlan {
+        Existing(Box<Binding>),
+        New,
+    }
+    let mut plans: Vec<AdditivePlan> = Vec::with_capacity(normalized.len());
+
+    for spec in &normalized {
+        let prev = match old_version {
+            Some(v) => resolve_binding_conn(conn, app_id, &spec.name, Some(v))?,
+            None => None,
+        };
+        let prev = match prev {
+            Some(b) => Some(b),
+            None => resolve_binding_conn(conn, app_id, &spec.name, None)?,
+        };
+        if let Some(binding) = prev {
+            if existing_names.contains(&binding.target_collection) {
+                local_to_target.insert(spec.name.clone(), binding.target_collection.clone());
+                plans.push(AdditivePlan::Existing(Box::new(binding)));
+                continue;
+            }
+        }
+        if existing_names.contains(&spec.name) {
+            return Err(Error::AlreadyExists(format!(
+                "collection \"{}\" already exists",
+                spec.name
+            )));
+        }
+        local_to_target.insert(spec.name.clone(), spec.name.clone());
+        allowed_targets.insert(spec.name.clone());
+        plans.push(AdditivePlan::New);
+    }
+
+    // Pass 1: create brand-new collections first so updated existing collections can reference them.
+    let now = timefmt::now();
+    for (spec, plan) in normalized.iter().zip(plans.iter()) {
+        if matches!(plan, AdditivePlan::New) {
+            let mut created = spec.clone();
+            for field in &mut created.fields {
+                rewrite_kind_refs(&mut field.kind, &local_to_target);
+            }
+            let created = schema::normalize_collection_spec(&created)?;
+            for target in schema::reference_targets(&created) {
+                let ok = target == "people" || target == "blobs" || allowed_targets.contains(target);
+                if !ok {
+                    return Err(Error::invalid(format!(
+                        "collection \"{}\" references unknown collection \"{target}\"",
+                        created.name
+                    )));
+                }
+            }
+            let fields_json = serde_json::to_string(&created.fields)
+                .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+            conn.execute(
+                "INSERT INTO collections (name, type_name, id_prefix, description, fields, created_by, create_time, update_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    created.name,
+                    created.type_name,
+                    created.id_prefix,
+                    created.description,
+                    fields_json,
+                    actor,
+                    now,
+                    now
+                ],
+            )?;
+        }
+    }
+
+    // Pass 2: merge additive field changes into bound targets and upsert new-version bindings.
+    let mut out = Vec::with_capacity(normalized.len());
+    for (spec, plan) in normalized.iter().zip(plans) {
+        match plan {
+            AdditivePlan::Existing(prev) => {
+                let mut new_field_map = prev.field_map.clone();
+                let mut target_coll = if prev.target_collection == "people" {
+                    schema::people_collection()
+                } else {
+                    store::get_collection_conn(conn, &prev.target_collection)?
+                };
+                let old_coll = old_by_name.get(spec.name.as_str()).copied();
+                let changed = merge_additive_into_target(
+                    old_coll,
+                    spec,
+                    &mut target_coll,
+                    &mut new_field_map,
+                    app_ns,
+                    &local_to_target,
+                );
+                if changed {
+                    update_collection_row_conn(conn, &target_coll, &allowed_targets)?;
+                }
+                let nb = NewBinding {
+                    app_id: app_id.to_string(),
+                    app_collection: spec.name.clone(),
+                    schema_version: new_version,
+                    target_collection: prev.target_collection,
+                    filter: prev.filter,
+                    defaults: prev.defaults,
+                    field_map: new_field_map,
+                };
+                out.push(upsert_binding_conn(conn, nb)?);
+            }
+            AdditivePlan::New => {
+                let nb = NewBinding {
+                    app_id: app_id.to_string(),
+                    app_collection: spec.name.clone(),
+                    schema_version: new_version,
+                    target_collection: spec.name.clone(),
+                    filter: None,
+                    defaults: Map::new(),
+                    field_map: BTreeMap::new(),
+                };
+                out.push(upsert_binding_conn(conn, nb)?);
+            }
+        }
+    }
+
+    save_app_schema_conn(conn, app_id, new_version, &normalized)?;
+    Ok(out)
+}
+
+/// Records one binding mutation made by a `schema_migration` proposal so `:revert`
+/// can restore the prior binding or delete a newly inserted one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BindingRevertEntry {
+    pub binding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Binding>,
+}
+
+/// Result + revert snapshot saved on an applied `schema_migration` proposal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SchemaMigrationResult {
+    pub app_id: String,
+    pub from_version: u32,
+    pub schema_version: u32,
+    pub applied_bindings: Vec<Binding>,
+    #[serde(default)]
+    pub binding_changes: Vec<BindingRevertEntry>,
+    #[serde(default)]
+    pub created_collections: Vec<String>,
+    #[serde(default)]
+    pub updated_collections: Vec<Collection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_app_schema: Option<AppSchemaRecord>,
+}
+
+impl store::Store {
+    /// Validates a `NewBinding` without writing it, returning the resolved target `Collection`.
+    pub fn validate_new_binding(&self, b: &NewBinding) -> Result<Collection> {
+        validate_new_binding_conn(&self.conn(), b)
+    }
+
+    /// Transactionally applies an additive schema evolution for an app,
+    /// preserving all prior-version bindings.
+    pub fn apply_additive_schema_evolution(
+        &self,
+        app_id: &str,
+        old_schema: Option<&AppSchemaRecord>,
+        new_version: u32,
+        new_collections: &[Collection],
+        app_ns: &str,
+        actor: &str,
+    ) -> Result<Vec<Binding>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let bindings = apply_additive_schema_evolution_conn(
+            &tx,
+            app_id,
+            old_schema,
+            new_version,
+            new_collections,
+            app_ns,
+            actor,
+        )?;
+        tx.commit()?;
+        Ok(bindings)
+    }
+
+    /// Transactionally applies a `schema_migration` proposal, preserving all
+    /// prior-version bindings while activating compatibility bindings and saving
+    /// the new `app_schemas` version.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_schema_migration(
+        &self,
+        app_id: &str,
+        from_version: u32,
+        schema_version: u32,
+        collections: &[Collection],
+        explicit_bindings: &[NewBinding],
+        resolutions: &HashMap<String, CollectionResolution>,
+        app_ns: &str,
+        actor: &str,
+    ) -> Result<SchemaMigrationResult> {
+        ids::validate(app_id)?;
+        if schema_version < 1 {
+            return Err(Error::invalid("schema_version must be at least 1"));
+        }
+
+        let mut normalized = Vec::with_capacity(collections.len());
+        let mut declared_names = HashSet::with_capacity(collections.len());
+        for coll in collections {
+            let spec = schema::normalize_collection_spec(coll)?;
+            if !declared_names.insert(spec.name.clone()) {
+                return Err(Error::invalid(format!(
+                    "collection \"{}\" is declared more than once",
+                    spec.name
+                )));
+            }
+            normalized.push(spec);
+        }
+
+        for nb in explicit_bindings {
+            if nb.app_id != app_id {
+                return Err(Error::invalid(format!(
+                    "compatibility binding app_id \"{}\" does not match \"{app_id}\"",
+                    nb.app_id
+                )));
+            }
+        }
+        let mut explicit_by_coll: HashMap<(String, u32), &NewBinding> = HashMap::new();
+        for nb in explicit_bindings {
+            let key = (nb.app_collection.clone(), nb.schema_version);
+            if explicit_by_coll.insert(key, nb).is_some() {
+                return Err(Error::invalid(format!(
+                    "duplicate compatibility binding for \"{}\" at schema version {}",
+                    nb.app_collection, nb.schema_version
+                )));
+            }
+        }
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+
+        let previous_app_schema = app_schema_conn(&tx, app_id, Some(schema_version))?;
+        let old_schema = if from_version > 0 {
+            app_schema_conn(&tx, app_id, Some(from_version))?
+        } else {
+            app_schema_conn(&tx, app_id, None)?
+        };
+        let old_by_name: HashMap<&str, &Collection> = old_schema
+            .as_ref()
+            .map(|s| s.collections.iter().map(|c| (c.name.as_str(), c)).collect())
+            .unwrap_or_default();
+
+        let existing_names = existing_collection_names_conn(&tx)?;
+        let mut taken_names = existing_names.clone();
+        let mut allowed_targets = existing_names.clone();
+        let mut local_to_target: HashMap<String, String> = HashMap::new();
+
+        enum MigPlan {
+            Explicit,
+            Create { spec: Collection, target_name: String },
+            BindResolution {
+                target_collection: String,
+                filter: Option<String>,
+                defaults: Map<String, Value>,
+                field_map: BTreeMap<String, String>,
+            },
+            ClonePrior(Box<Binding>),
+        }
+
+        let mut plans: Vec<MigPlan> = Vec::with_capacity(normalized.len());
+
+        // Plan collections that do not have an explicit compatibility binding for `schema_version`.
+        for spec in &normalized {
+            if let Some(nb) = explicit_by_coll.get(&(spec.name.clone(), schema_version)) {
+                local_to_target.insert(spec.name.clone(), nb.target_collection.clone());
+                plans.push(MigPlan::Explicit);
+                continue;
+            }
+            match resolutions.get(&spec.name) {
+                Some(CollectionResolution::CreateSeparate { target_name }) => {
+                    let chosen = if target_name.is_empty() {
+                        let name = sanitized_prefixed_name(app_id, &spec.name, &taken_names);
+                        taken_names.insert(name.clone());
+                        name
+                    } else {
+                        schema::validate_collection_name(target_name)?;
+                        if !taken_names.insert(target_name.clone()) {
+                            return Err(Error::AlreadyExists(format!(
+                                "collection \"{target_name}\" already exists"
+                            )));
+                        }
+                        target_name.clone()
+                    };
+                    local_to_target.insert(spec.name.clone(), chosen.clone());
+                    allowed_targets.insert(chosen.clone());
+                    plans.push(MigPlan::Create {
+                        spec: spec.clone(),
+                        target_name: chosen,
+                    });
+                }
+                Some(CollectionResolution::BindExisting {
+                    target_collection,
+                    filter,
+                    defaults,
+                    field_map,
+                }) => {
+                    if !existing_names.contains(target_collection) {
+                        return Err(Error::NotFound(format!(
+                            "no collection named \"{target_collection}\""
+                        )));
+                    }
+                    local_to_target.insert(spec.name.clone(), target_collection.clone());
+                    plans.push(MigPlan::BindResolution {
+                        target_collection: target_collection.clone(),
+                        filter: filter.clone(),
+                        defaults: defaults.clone(),
+                        field_map: field_map.clone(),
+                    });
+                }
+                None | Some(CollectionResolution::CreateDefault) => {
+                    let prev = if from_version > 0 {
+                        resolve_binding_conn(&tx, app_id, &spec.name, Some(from_version))?
+                    } else {
+                        None
+                    };
+                    let prev = match prev {
+                        Some(b) => Some(b),
+                        None => resolve_binding_conn(&tx, app_id, &spec.name, None)?,
+                    };
+                    if let Some(binding) = prev {
+                        if existing_names.contains(&binding.target_collection) {
+                            local_to_target
+                                .insert(spec.name.clone(), binding.target_collection.clone());
+                            plans.push(MigPlan::ClonePrior(Box::new(binding)));
+                            continue;
+                        }
+                    }
+                    let chosen = if taken_names.insert(spec.name.clone()) {
+                        spec.name.clone()
+                    } else {
+                        let name = sanitized_prefixed_name(app_id, &spec.name, &taken_names);
+                        taken_names.insert(name.clone());
+                        name
+                    };
+                    local_to_target.insert(spec.name.clone(), chosen.clone());
+                    allowed_targets.insert(chosen.clone());
+                    plans.push(MigPlan::Create {
+                        spec: spec.clone(),
+                        target_name: chosen,
+                    });
+                }
+            }
+        }
+
+        // Create any new collections needed by the migration.
+        let now = timefmt::now();
+        let mut created_collections = Vec::new();
+        for plan in &plans {
+            if let MigPlan::Create { spec, target_name } = plan {
+                let mut created = spec.clone();
+                created.name = target_name.clone();
+                for field in &mut created.fields {
+                    rewrite_kind_refs(&mut field.kind, &local_to_target);
+                }
+                let created = schema::normalize_collection_spec(&created)?;
+                for target in schema::reference_targets(&created) {
+                    let ok =
+                        target == "people" || target == "blobs" || allowed_targets.contains(target);
+                    if !ok {
+                        return Err(Error::invalid(format!(
+                            "collection \"{}\" references unknown collection \"{target}\"",
+                            created.name
+                        )));
+                    }
+                }
+                let fields_json = serde_json::to_string(&created.fields)
+                    .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+                tx.execute(
+                    "INSERT INTO collections (name, type_name, id_prefix, description, fields, created_by, create_time, update_time)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        created.name,
+                        created.type_name,
+                        created.id_prefix,
+                        created.description,
+                        fields_json,
+                        actor,
+                        now,
+                        now
+                    ],
+                )?;
+                created_collections.push(created.name);
+            }
+        }
+
+        let mut updated_collections = Vec::new();
+        let mut updated_seen = HashSet::new();
+        let mut binding_changes = Vec::new();
+        let mut applied_bindings = Vec::new();
+
+        let mut record_upsert = |tx: &Connection, nb: NewBinding| -> Result<()> {
+            let prev =
+                resolve_binding_conn(tx, &nb.app_id, &nb.app_collection, Some(nb.schema_version))?;
+            let applied = upsert_binding_conn(tx, nb)?;
+            binding_changes.push(BindingRevertEntry {
+                binding_id: applied.id.clone(),
+                previous: prev,
+            });
+            applied_bindings.push(applied);
+            Ok(())
+        };
+
+        // Upsert planned bindings for declared collections not covered by explicit_bindings.
+        for (spec, plan) in normalized.iter().zip(plans) {
+            match plan {
+                MigPlan::Explicit => {}
+                MigPlan::Create { target_name, .. } => {
+                    record_upsert(
+                        &tx,
+                        NewBinding {
+                            app_id: app_id.to_string(),
+                            app_collection: spec.name.clone(),
+                            schema_version,
+                            target_collection: target_name,
+                            filter: None,
+                            defaults: Map::new(),
+                            field_map: BTreeMap::new(),
+                        },
+                    )?;
+                }
+                MigPlan::BindResolution {
+                    target_collection,
+                    filter,
+                    defaults,
+                    field_map,
+                } => {
+                    record_upsert(
+                        &tx,
+                        NewBinding {
+                            app_id: app_id.to_string(),
+                            app_collection: spec.name.clone(),
+                            schema_version,
+                            target_collection,
+                            filter,
+                            defaults,
+                            field_map,
+                        },
+                    )?;
+                }
+                MigPlan::ClonePrior(prev) => {
+                    let mut new_field_map = prev.field_map.clone();
+                    let mut target_coll = if prev.target_collection == "people" {
+                        schema::people_collection()
+                    } else {
+                        store::get_collection_conn(&tx, &prev.target_collection)?
+                    };
+                    let before_snapshot = target_coll.clone();
+                    let old_coll = old_by_name.get(spec.name.as_str()).copied();
+                    let changed = merge_additive_into_target(
+                        old_coll,
+                        spec,
+                        &mut target_coll,
+                        &mut new_field_map,
+                        app_ns,
+                        &local_to_target,
+                    );
+                    if changed {
+                        if updated_seen.insert(before_snapshot.name.clone()) {
+                            updated_collections.push(before_snapshot);
+                        }
+                        update_collection_row_conn(&tx, &target_coll, &allowed_targets)?;
+                    }
+                    record_upsert(
+                        &tx,
+                        NewBinding {
+                            app_id: app_id.to_string(),
+                            app_collection: spec.name.clone(),
+                            schema_version,
+                            target_collection: prev.target_collection,
+                            filter: prev.filter,
+                            defaults: prev.defaults,
+                            field_map: new_field_map,
+                        },
+                    )?;
+                }
+            }
+        }
+
+        // Apply every explicit compatibility binding (for `schema_version` or any version specified).
+        for nb in explicit_bindings {
+            record_upsert(&tx, nb.clone())?;
+        }
+
+        save_app_schema_conn(&tx, app_id, schema_version, &normalized)?;
+        tx.commit()?;
+
+        Ok(SchemaMigrationResult {
+            app_id: app_id.to_string(),
+            from_version,
+            schema_version,
+            applied_bindings,
+            binding_changes,
+            created_collections,
+            updated_collections,
+            previous_app_schema,
+        })
+    }
+
+    /// Transactionally reverts an applied `schema_migration` proposal.
+    pub fn revert_schema_migration(&self, result: &SchemaMigrationResult) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+
+        // Check that any collection created by this migration has no live records before mutating.
+        for name in &result.created_collections {
+            let live: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
+                params![name],
+                |r| r.get(0),
+            )?;
+            if live > 0 {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{name}\" created by this migration now has {live} live record(s) and cannot be automatically reverted"
+                )));
+            }
+        }
+
+        // Restore or delete bindings in reverse order.
+        for entry in result.binding_changes.iter().rev() {
+            match &entry.previous {
+                Some(prev) => {
+                    upsert_binding_conn(
+                        &tx,
+                        NewBinding {
+                            app_id: prev.app_id.clone(),
+                            app_collection: prev.app_collection.clone(),
+                            schema_version: prev.schema_version,
+                            target_collection: prev.target_collection.clone(),
+                            filter: prev.filter.clone(),
+                            defaults: prev.defaults.clone(),
+                            field_map: prev.field_map.clone(),
+                        },
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM app_collection_bindings WHERE id = ?1",
+                        params![entry.binding_id],
+                    )?;
+                }
+            }
+        }
+
+        // Restore updated collections to their pre-migration schemas.
+        let now = timefmt::now();
+        for coll in &result.updated_collections {
+            let fields_json = serde_json::to_string(&coll.fields)
+                .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+            tx.execute(
+                "UPDATE collections
+                 SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, update_time = ?6
+                 WHERE name = ?1",
+                params![
+                    coll.name,
+                    coll.type_name,
+                    coll.id_prefix,
+                    coll.description,
+                    fields_json,
+                    now
+                ],
+            )?;
+        }
+
+        // Delete collections newly created by this migration.
+        for name in &result.created_collections {
+            tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
+        }
+
+        // Restore or delete `app_schemas` row for `(app_id, schema_version)`.
+        match &result.previous_app_schema {
+            Some(prev) => {
+                save_app_schema_conn(&tx, &prev.app_id, prev.schema_version, &prev.collections)?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM app_schemas WHERE app_id = ?1 AND schema_version = ?2",
+                    params![result.app_id, result.schema_version],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3085,5 +4298,456 @@ mod tests {
             suggestions.is_empty(),
             "people collection must always be skipped: {suggestions:?}"
         );
+    }
+
+    fn base_recipe_collection() -> Collection {
+        Collection {
+            name: "recipes".into(),
+            type_name: "recipe".into(),
+            id_prefix: "rp".into(),
+            description: "Household recipes".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: "Recipe title".into(),
+                },
+                Field {
+                    name: "course".into(),
+                    kind: Kind::Enum {
+                        values: vec!["breakfast".into(), "dinner".into()],
+                    },
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "servings".into(),
+                    kind: Kind::Number,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "author".into(),
+                    kind: Kind::Reference {
+                        collection: "people".into(),
+                    },
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "tags".into(),
+                    kind: Kind::Array {
+                        of: Box::new(Kind::String),
+                    },
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "nutrition".into(),
+                    kind: Kind::Object {
+                        fields: vec![
+                            Field {
+                                name: "calories".into(),
+                                kind: Kind::Number,
+                                required: true,
+                                description: "kcal".into(),
+                            },
+                            Field {
+                                name: "note".into(),
+                                kind: Kind::String,
+                                required: false,
+                                description: String::new(),
+                            },
+                        ],
+                    },
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn classify_schema_diff_unchanged_exact_and_reordered() {
+        let base = base_recipe_collection();
+        let household = vec![base.clone()];
+
+        let exact = classify_schema_diff(
+            std::slice::from_ref(&base),
+            std::slice::from_ref(&base),
+            &household,
+        );
+        assert_eq!(exact.tier, EvolutionTier::Unchanged);
+        assert!(exact.changes.is_empty());
+
+        // Reordered fields, reordered enum values, and omitted id_prefix stay Unchanged.
+        let mut reordered = base.clone();
+        reordered.id_prefix = String::new();
+        reordered.fields.reverse();
+        for f in &mut reordered.fields {
+            if let Kind::Enum { values } = &mut f.kind {
+                values.reverse();
+            }
+            if let Kind::Object { fields } = &mut f.kind {
+                fields.reverse();
+            }
+        }
+        let diff = classify_schema_diff(&[base], &[reordered], &household);
+        assert_eq!(diff.tier, EvolutionTier::Unchanged, "{diff:?}");
+        assert!(diff.changes.is_empty());
+    }
+
+    #[test]
+    fn classify_schema_diff_additive_cases() {
+        let base = base_recipe_collection();
+        let household = vec![base.clone()];
+
+        // 1. New optional top-level field + new optional nested object field.
+        let mut v2 = base.clone();
+        v2.fields.push(Field {
+            name: "prep_minutes".into(),
+            kind: Kind::Number,
+            required: false,
+            description: "Prep time".into(),
+        });
+        if let Kind::Object { fields } = &mut v2.fields[5].kind {
+            fields.push(Field {
+                name: "protein_grams".into(),
+                kind: Kind::Number,
+                required: false,
+                description: String::new(),
+            });
+        }
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Additive, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "optional_field_added" && c.field.as_deref() == Some("prep_minutes")));
+        assert!(diff.changes.iter().any(|c| {
+            c.kind == "optional_field_added" && c.field.as_deref() == Some("nutrition.protein_grams")
+        }));
+
+        // 2. New enum value added.
+        let mut v2 = base.clone();
+        if let Kind::Enum { values } = &mut v2.fields[1].kind {
+            values.push("dessert".into());
+        }
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Additive, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "enum_value_added" && c.field.as_deref() == Some("course")));
+
+        // 3. Relax required: true -> false (top-level & nested).
+        let mut v2 = base.clone();
+        v2.fields[1].required = false;
+        if let Kind::Object { fields } = &mut v2.fields[5].kind {
+            fields[0].required = false;
+        }
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Additive, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_relaxed" && c.field.as_deref() == Some("course")));
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_relaxed" && c.field.as_deref() == Some("nutrition.calories")));
+
+        // 4. Field & collection description updated.
+        let mut v2 = base.clone();
+        v2.description = "All family recipes".into();
+        v2.fields[0].description = "Dish name".into();
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Additive, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "collection_description_updated"));
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_description_updated" && c.field.as_deref() == Some("title")));
+
+        // 5. Brand-new non-colliding collection added.
+        let cookbooks = Collection {
+            name: "cookbooks".into(),
+            type_name: "cookbook".into(),
+            id_prefix: "cb".into(),
+            description: String::new(),
+            fields: vec![Field {
+                name: "title".into(),
+                kind: Kind::String,
+                required: true,
+                description: String::new(),
+            }],
+        };
+        let diff = classify_schema_diff(
+            std::slice::from_ref(&base),
+            &[base.clone(), cookbooks],
+            &household,
+        );
+        assert_eq!(diff.tier, EvolutionTier::Additive, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "collection_added" && c.collection == "cookbooks"));
+    }
+
+    #[test]
+    fn classify_schema_diff_breaking_cases() {
+        let base = base_recipe_collection();
+        let existing_tasks = Collection {
+            name: "tasks".into(),
+            type_name: "task".into(),
+            id_prefix: "tk".into(),
+            description: String::new(),
+            fields: vec![],
+        };
+        let household = vec![base.clone(), existing_tasks.clone()];
+
+        // 1. Field kind changed (`string` -> `number`).
+        let mut v2 = base.clone();
+        v2.fields[0].kind = Kind::Number;
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_kind_changed" && c.field.as_deref() == Some("title")));
+
+        // 2. Reference target changed.
+        let mut v2 = base.clone();
+        v2.fields[3].kind = Kind::Reference {
+            collection: "tasks".into(),
+        };
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_kind_changed" && c.field.as_deref() == Some("author")));
+
+        // 3. Array element kind changed.
+        let mut v2 = base.clone();
+        v2.fields[4].kind = Kind::Array {
+            of: Box::new(Kind::Number),
+        };
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_kind_changed" && c.field.as_deref() == Some("tags")));
+
+        // 4. Enum value removed.
+        let mut v2 = base.clone();
+        v2.fields[1].kind = Kind::Enum {
+            values: vec!["dinner".into()],
+        };
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "enum_value_removed" && c.field.as_deref() == Some("course")));
+
+        // 5. Existing field removed.
+        let mut v2 = base.clone();
+        v2.fields.retain(|f| f.name != "servings");
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_removed" && c.field.as_deref() == Some("servings")));
+
+        // 6. Existing field renamed (removed + added).
+        let mut v2 = base.clone();
+        v2.fields[0].name = "dish_name".into();
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_removed" && c.field.as_deref() == Some("title")));
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "required_field_added" && c.field.as_deref() == Some("dish_name")));
+
+        // 7. New required field added (top-level & nested).
+        let mut v2 = base.clone();
+        v2.fields.push(Field {
+            name: "cuisine".into(),
+            kind: Kind::String,
+            required: true,
+            description: String::new(),
+        });
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "required_field_added" && c.field.as_deref() == Some("cuisine")));
+
+        // 8. Existing optional field tightened required: false -> true.
+        let mut v2 = base.clone();
+        v2.fields[2].required = true;
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[v2], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "field_tightened" && c.field.as_deref() == Some("servings")));
+
+        // 9. Existing collection removed.
+        let diff = classify_schema_diff(std::slice::from_ref(&base), &[], &household);
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "collection_removed" && c.collection == "recipes"));
+
+        // 10. New collection colliding with existing household collection.
+        let diff = classify_schema_diff(
+            std::slice::from_ref(&base),
+            &[base.clone(), existing_tasks],
+            &household,
+        );
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "collection_collision" && c.collection == "tasks"));
+
+        // 11. New collection colliding with built-in `"people"`.
+        let people_clash = Collection {
+            name: "people".into(),
+            type_name: "person".into(),
+            id_prefix: "pe".into(),
+            description: String::new(),
+            fields: vec![],
+        };
+        let diff = classify_schema_diff(
+            std::slice::from_ref(&base),
+            &[base.clone(), people_clash],
+            &[],
+        );
+        assert_eq!(diff.tier, EvolutionTier::Breaking, "{diff:?}");
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.kind == "collection_collision" && c.collection == "people"));
+    }
+
+    #[test]
+    fn apply_additive_evolution_preserves_v1_and_spills_conflicting_target_field() {
+        let store = Store::open_in_memory().unwrap();
+        // Existing household collection `tasks` has `priority` as Number.
+        let tasks = Collection {
+            name: "tasks".into(),
+            type_name: "task".into(),
+            id_prefix: "tk".into(),
+            description: "Tasks".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "priority".into(),
+                    kind: Kind::Number,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        };
+        store.register_collection(&tasks, "people/alex").unwrap();
+
+        // App v1 declares `chores { label }` bound to `tasks` with `label -> title`.
+        let v1_chores = Collection {
+            name: "chores".into(),
+            type_name: "chore".into(),
+            id_prefix: "ch".into(),
+            description: String::new(),
+            fields: vec![Field {
+                name: "label".into(),
+                kind: Kind::String,
+                required: true,
+                description: String::new(),
+            }],
+        };
+        store
+            .save_app_schema("chore-app", 1, std::slice::from_ref(&v1_chores))
+            .unwrap();
+        store
+            .upsert_binding(NewBinding {
+                app_id: "chore-app".into(),
+                app_collection: "chores".into(),
+                schema_version: 1,
+                target_collection: "tasks".into(),
+                filter: None,
+                defaults: Map::new(),
+                field_map: BTreeMap::from([("label".into(), "title".into())]),
+            })
+            .unwrap();
+
+        // App v2 additively adds optional `notes: String` (free on `tasks`) AND
+        // optional `priority: String` (conflicts with `tasks.priority: Number`!).
+        let mut v2_chores = v1_chores.clone();
+        v2_chores.fields.push(Field {
+            name: "notes".into(),
+            kind: Kind::String,
+            required: false,
+            description: String::new(),
+        });
+        v2_chores.fields.push(Field {
+            name: "priority".into(),
+            kind: Kind::String,
+            required: false,
+            description: String::new(),
+        });
+        let old = store.app_schema("chore-app", Some(1)).unwrap();
+        let v2_bindings = store
+            .apply_additive_schema_evolution(
+                "chore-app",
+                old.as_ref(),
+                2,
+                &[v2_chores],
+                "chore_app",
+                "apps/chore-app",
+            )
+            .unwrap();
+        assert_eq!(v2_bindings.len(), 1);
+        assert_eq!(v2_bindings[0].schema_version, 2);
+        // Conflicting `priority: String` spilled to `ext.chore_app.priority` in v2 binding!
+        assert_eq!(
+            v2_bindings[0].field_map.get("priority").map(String::as_str),
+            Some("ext.chore_app.priority")
+        );
+        // Non-conflicting `notes` was added to household `tasks` without corrupting `tasks.priority`.
+        let updated_tasks = store.collection("tasks").unwrap();
+        assert!(updated_tasks.fields.iter().any(|f| f.name == "notes"));
+        let prio = updated_tasks
+            .fields
+            .iter()
+            .find(|f| f.name == "priority")
+            .unwrap();
+        assert_eq!(prio.kind, Kind::Number);
+
+        // v1 binding is preserved intact!
+        let v1_binding = store
+            .resolve_binding("chore-app", "chores", Some(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v1_binding.schema_version, 1);
+        assert!(!v1_binding.field_map.contains_key("priority"));
     }
 }

@@ -574,6 +574,9 @@ pub struct InstallPreview {
     pub new_collections: Vec<String>,
     /// Declared collection names that overlap with an existing household collection.
     pub overlapping_collections: Vec<String>,
+    /// Classified schema diff when upgrading an already-installed app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_diff: Option<bindings::SchemaDiff>,
     pub digest: String,
     /// The steward's notes on what the app asks for.
     pub review: Vec<crate::steward::Note>,
@@ -691,10 +694,10 @@ impl Store {
                 )));
             }
         }
-        let existing_names: HashSet<String> = self
-            .collections()?
-            .into_iter()
-            .map(|c| c.name)
+        let existing_household = self.collections()?;
+        let existing_names: HashSet<String> = existing_household
+            .iter()
+            .map(|c| c.name.clone())
             .collect();
         manifest.validate_references(&existing_names)?;
 
@@ -747,6 +750,21 @@ impl Store {
             }
         }
 
+        let schema_diff = if current_version.is_some() {
+            let old_schema = self.app_schema(&manifest.id, None)?;
+            let old_colls = old_schema
+                .as_ref()
+                .map(|s| s.collections.as_slice())
+                .unwrap_or(&[]);
+            Some(bindings::classify_schema_diff(
+                old_colls,
+                &manifest.collections,
+                &existing_household,
+            ))
+        } else {
+            None
+        };
+
         let new_scopes = manifest
             .permissions
             .iter()
@@ -764,6 +782,7 @@ impl Store {
             collections,
             new_collections,
             overlapping_collections,
+            schema_diff,
             digest: bundle_digest(files),
             review: crate::steward::review(&manifest, files),
         })
@@ -783,11 +802,18 @@ impl Store {
         installer: &str,
         resolutions: &HashMap<String, bindings::CollectionResolution>,
     ) -> Result<crate::App> {
-        self.preview_install(files)?;
+        let preview = self.preview_install(files)?;
         let manifest = manifest_of(files)?;
+        let old_schema = self.app_schema(&manifest.id, None)?;
         let digest = bundle_digest(files);
         let signature = b64(&self.signing_key()?.sign(digest.as_bytes()).to_bytes());
         let now = timefmt::now();
+        let app_ns = manifest
+            .namespaces()
+            .into_iter()
+            .next()
+            .map(|ns| bindings::sanitize_namespace(&ns))
+            .unwrap_or_else(|| bindings::sanitize_namespace(&manifest.id));
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
@@ -824,20 +850,40 @@ impl Store {
                 now
             ],
         )?;
-        bindings::save_app_schema_conn(
-            &tx,
-            &manifest.id,
-            manifest.schema_version,
-            &manifest.collections,
-        )?;
-        bindings::provision_app_collections_conn(
-            &tx,
-            &manifest.id,
-            manifest.schema_version,
-            &manifest.collections,
-            resolutions,
-            installer,
-        )?;
+        let use_additive_evolution = resolutions.is_empty()
+            && preview
+                .schema_diff
+                .as_ref()
+                .is_some_and(|d| d.tier == bindings::EvolutionTier::Additive)
+            && old_schema
+                .as_ref()
+                .is_some_and(|s| manifest.schema_version > s.schema_version);
+        if use_additive_evolution {
+            bindings::apply_additive_schema_evolution_conn(
+                &tx,
+                &manifest.id,
+                old_schema.as_ref(),
+                manifest.schema_version,
+                &manifest.collections,
+                &app_ns,
+                installer,
+            )?;
+        } else {
+            bindings::save_app_schema_conn(
+                &tx,
+                &manifest.id,
+                manifest.schema_version,
+                &manifest.collections,
+            )?;
+            bindings::provision_app_collections_conn(
+                &tx,
+                &manifest.id,
+                manifest.schema_version,
+                &manifest.collections,
+                resolutions,
+                installer,
+            )?;
+        }
         tx.commit()?;
         drop(conn);
         self.app(&manifest.id)

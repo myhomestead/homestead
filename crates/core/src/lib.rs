@@ -32,7 +32,10 @@ pub mod store;
 pub mod timefmt;
 
 pub use auth::{Access, App, AuthEvent, Device, Invite, Passkey, Principal, Role};
-pub use bindings::{AppSchemaRecord, Binding, CollectionResolution, NewBinding};
+pub use bindings::{
+    AppSchemaRecord, Binding, CollectionResolution, EvolutionTier, NewBinding, SchemaChange,
+    SchemaDiff,
+};
 pub use blob::Blob;
 pub use error::{Error, Result};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};

@@ -6904,5 +6904,857 @@ async fn native_signin_schema_handshake_share_keep_separate_and_admin_inline() {
     assert_eq!(raw_trash.body["done"], true);
 }
 
+#[tokio::test]
+async fn sync_schema_two_tier_evolution_and_mixed_version_devices() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
 
+    let v1_recipes = json!({
+        "name": "recipes",
+        "type_name": "recipe",
+        "id_prefix": "rp",
+        "description": "Family recipes",
+        "fields": [
+            {"name": "title", "kind": "string", "required": true},
+            {"name": "course", "kind": "enum", "values": ["breakfast", "dinner"], "required": true}
+        ]
+    });
 
+    // Install bundled app `recipe-app` with schema_version 1 and issue an app token.
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "recipe-app",
+            "1.0.0",
+            json!({
+                "display_name": "Recipe App",
+                "schema_version": 1,
+                "collections": [v1_recipes],
+                "permissions": ["recipes:write", "cookbooks:write"],
+                "pages": {"entry": "index.html"},
+            }),
+            &[("index.html", "<h1>Recipes</h1>")],
+        ),
+    )
+    .await;
+    let tok_res = hub
+        .call("POST", "/v1/apps/recipe-app:issueToken", Some(&admin), &[], None)
+        .await;
+    assert_eq!(tok_res.status, StatusCode::OK, "{}", tok_res.body);
+    let app_token = tok_res.body["token"].as_str().unwrap().to_string();
+
+    // Also create another app to test authorization isolation.
+    let other_app = hub
+        .call(
+            "POST",
+            "/v1/apps?id=other-app",
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "Other", "scopes": ["recipes:read"]})),
+        )
+        .await;
+    assert_eq!(other_app.status, StatusCode::OK);
+    let other_tok = hub
+        .call("POST", "/v1/apps/other-app:issueToken", Some(&admin), &[], None)
+        .await;
+    let other_token = other_tok.body["token"].as_str().unwrap().to_string();
+
+    // Authorization: non-admin member and other app are rejected with 403.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&maya),
+            &[],
+            Some(json!({"schema_version": 1, "collections": [v1_recipes]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&other_token),
+            &[],
+            Some(json!({"schema_version": 1, "collections": [v1_recipes]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // 1. Unchanged schema returns `status: "unchanged"`.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(json!({"schema_version": 1, "collections": [v1_recipes]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "unchanged");
+    assert_eq!(r.body["schema_version"], 1);
+
+    // 2. Additive evolution (optional field + new enum value + relax required + new non-colliding collection).
+    let v2_recipes = json!({
+        "name": "recipes",
+        "type_name": "recipe",
+        "id_prefix": "rp",
+        "description": "Family recipes",
+        "fields": [
+            {"name": "title", "kind": "string", "required": true},
+            {"name": "course", "kind": "enum", "values": ["breakfast", "dinner", "dessert"], "required": false},
+            {"name": "prep_minutes", "kind": "number", "required": false}
+        ]
+    });
+    let v2_cookbooks = json!({
+        "name": "cookbooks",
+        "type_name": "cookbook",
+        "id_prefix": "cb",
+        "fields": [
+            {"name": "name", "kind": "string", "required": true}
+        ]
+    });
+
+    // Modifying schema without bumping schema_version is rejected with 400.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(json!({"schema_version": 1, "collections": [v2_recipes, v2_cookbooks]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    // Bumping to v2 auto-applies immediately!
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(json!({"schema_version": 2, "collections": [v2_recipes, v2_cookbooks]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["status"], "applied");
+    assert_eq!(r.body["schema_version"], 2);
+    assert!(!r.body["changes"].as_array().unwrap().is_empty());
+
+    // Downgrade attempt (v1 after v2) is rejected with 400.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(json!({"schema_version": 1, "collections": [v1_recipes]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    // Audit log recorded `schema.auto_evolve`.
+    let events = hub
+        .call("GET", "/v1/auth-events", Some(&admin), &[], None)
+        .await;
+    assert_eq!(events.status, StatusCode::OK);
+    assert!(
+        events.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "schema.auto_evolve"
+                && e["target"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("apps/recipe-app")),
+        "{}",
+        events.body
+    );
+
+    // Both v1 and v2 bindings exist (v1 preserved!), and `cookbooks` was provisioned.
+    let bindings = hub
+        .call(
+            "GET",
+            "/v1/bindings?app=recipe-app",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(bindings.status, StatusCode::OK);
+    let bs = bindings.body["results"].as_array().unwrap();
+    assert!(bs
+        .iter()
+        .any(|b| b["app_collection"] == "recipes" && b["schema_version"] == 1));
+    assert!(bs
+        .iter()
+        .any(|b| b["app_collection"] == "recipes" && b["schema_version"] == 2));
+    assert!(bs
+        .iter()
+        .any(|b| b["app_collection"] == "cookbooks" && b["schema_version"] == 2));
+
+    // Target `recipes` schema gained `prep_minutes` and `"dessert"`, and `cookbooks` exists.
+    let types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    let recipes_type = types.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "recipes")
+        .unwrap();
+    assert!(recipes_type["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["name"] == "prep_minutes"));
+    assert!(types.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "cookbooks"));
+
+    // 3. Breaking evolution (rename `title` -> `dish_name` and change `prep_minutes` to string).
+    let v3_recipes = json!({
+        "name": "recipes",
+        "type_name": "recipe",
+        "id_prefix": "rp",
+        "description": "Family recipes",
+        "fields": [
+            {"name": "dish_name", "kind": "string", "required": true},
+            {"name": "course", "kind": "enum", "values": ["breakfast", "dinner", "dessert"], "required": false},
+            {"name": "prep_minutes", "kind": "string", "required": false}
+        ]
+    });
+
+    let r1 = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(json!({"schema_version": 3, "collections": [v3_recipes, v2_cookbooks]})),
+        )
+        .await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.body);
+    assert_eq!(r1.body["status"], "pending_approval");
+    let proposal_path = r1.body["proposal"].as_str().unwrap().to_string();
+    assert!(proposal_path.starts_with("proposals/pr"), "{proposal_path}");
+    let changes = r1.body["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|c| c["tier"] == "breaking"));
+
+    // Calling `:syncSchema` a second time reuses the exact same open proposal (zero duplicates!).
+    let r2 = hub
+        .call(
+            "POST",
+            "/v1/apps/recipe-app:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(json!({"schema_version": 3, "collections": [v3_recipes, v2_cookbooks]})),
+        )
+        .await;
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.body);
+    assert_eq!(r2.body["status"], "pending_approval");
+    assert_eq!(r2.body["proposal"], proposal_path);
+
+    let open_props = hub
+        .call("GET", "/v1/proposals?state=open", Some(&admin), &[], None)
+        .await;
+    let migration_props: Vec<&Value> = open_props.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["kind"] == "schema_migration")
+        .collect();
+    assert_eq!(migration_props.len(), 1, "must not duplicate open proposal");
+
+    // Household `recipes` was NOT mutated while proposal is open!
+    let types_before = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    let recipes_before = types_before.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "recipes")
+        .unwrap();
+    assert!(recipes_before["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["name"] == "title"));
+    assert!(!recipes_before["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["name"] == "dish_name"));
+
+    // 4. Approve the breaking migration proposal with compatibility v3 bindings so v1 & v3 coexist!
+    let approve = hub
+        .call(
+            "POST",
+            &format!("/v1/{proposal_path}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({
+                "bindings": [{
+                    "app_collection": "recipes",
+                    "target_collection": "recipes",
+                    "field_map": {
+                        "dish_name": "title",
+                        "prep_minutes": "ext.recipe_app.prep_minutes"
+                    }
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
+    assert_eq!(approve.body["state"], "applied");
+
+    // 5. Mixed-version concurrent devices (Device A on v1, Device B on v3) share the same records!
+    let created_v1 = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&app_token),
+            &[("x-homestead-schema-version", "1")],
+            Some(json!({"title": "Pasta", "course": "dinner"})),
+        )
+        .await;
+    assert_eq!(created_v1.status, StatusCode::OK, "{}", created_v1.body);
+    let rec_id = created_v1.body["id"].as_str().unwrap().to_string();
+    assert_eq!(created_v1.body["title"], "Pasta");
+
+    // Device B (v3) reads the record via its renamed `dish_name` field and updates it!
+    let read_v3 = hub
+        .call(
+            "GET",
+            &format!("/v1/recipes/{rec_id}"),
+            Some(&app_token),
+            &[("x-homestead-schema-version", "3")],
+            None,
+        )
+        .await;
+    assert_eq!(read_v3.status, StatusCode::OK, "{}", read_v3.body);
+    assert_eq!(read_v3.body["dish_name"], "Pasta");
+    assert_eq!(read_v3.body["course"], "dinner");
+
+    let patch_v3 = hub
+        .call(
+            "PATCH",
+            &format!("/v1/recipes/{rec_id}"),
+            Some(&app_token),
+            &[("x-homestead-schema-version", "3")],
+            Some(json!({"dish_name": "Cacio e Pepe", "prep_minutes": "20 min"})),
+        )
+        .await;
+    assert_eq!(patch_v3.status, StatusCode::OK, "{}", patch_v3.body);
+    assert_eq!(patch_v3.body["dish_name"], "Cacio e Pepe");
+    assert_eq!(patch_v3.body["prep_minutes"], "20 min");
+
+    // Device A (v1) immediately sees the updated title under its v1 field name!
+    let read_v1 = hub
+        .call(
+            "GET",
+            &format!("/v1/recipes/{rec_id}"),
+            Some(&app_token),
+            &[("x-homestead-schema-version", "1")],
+            None,
+        )
+        .await;
+    assert_eq!(read_v1.status, StatusCode::OK, "{}", read_v1.body);
+    assert_eq!(read_v1.body["title"], "Cacio e Pepe");
+    assert_eq!(read_v1.body["course"], "dinner");
+
+    // Both v1 and v3 devices receive projected events on `/v1/changes`.
+    let feed_v1 = hub
+        .call(
+            "GET",
+            "/v1/changes?since=0",
+            Some(&app_token),
+            &[("x-homestead-schema-version", "1")],
+            None,
+        )
+        .await;
+    assert_eq!(feed_v1.status, StatusCode::OK, "{}", feed_v1.body);
+    let last_v1 = feed_v1.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["path"] == format!("recipes/{rec_id}"))
+        .unwrap();
+    assert_eq!(last_v1["record"]["title"], "Cacio e Pepe");
+
+    let feed_v3 = hub
+        .call(
+            "GET",
+            "/v1/changes?since=0",
+            Some(&app_token),
+            &[("x-homestead-schema-version", "3")],
+            None,
+        )
+        .await;
+    assert_eq!(feed_v3.status, StatusCode::OK, "{}", feed_v3.body);
+    let last_v3 = feed_v3.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["path"] == format!("recipes/{rec_id}"))
+        .unwrap();
+    assert_eq!(last_v3["record"]["dish_name"], "Cacio e Pepe");
+    assert_eq!(last_v3["record"]["prep_minutes"], "20 min");
+
+    // 6. Revert the `schema_migration` proposal and verify v3 binding is removed while v1 & v2 stay!
+    let revert = hub
+        .call(
+            "POST",
+            &format!("/v1/{proposal_path}:revert"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(revert.status, StatusCode::OK, "{}", revert.body);
+    assert_eq!(revert.body["state"], "reverted");
+
+    let bindings_after = hub
+        .call(
+            "GET",
+            "/v1/bindings?app=recipe-app",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    let bs_after = bindings_after.body["results"].as_array().unwrap();
+    assert!(bs_after
+        .iter()
+        .any(|b| b["app_collection"] == "recipes" && b["schema_version"] == 1));
+    assert!(bs_after
+        .iter()
+        .any(|b| b["app_collection"] == "recipes" && b["schema_version"] == 2));
+    assert!(!bs_after.iter().any(|b| b["schema_version"] == 3));
+}
+
+#[tokio::test]
+async fn upsert_binding_proposal_preview_approve_and_revert() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Register `tasks` and create a sample record.
+    let reg = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "tasks",
+                "type_name": "task",
+                "id_prefix": "tk",
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "list", "kind": "string", "required": false}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+
+    let created = hub
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Take out bins", "list": "Chores"})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+
+    let app = hub
+        .call(
+            "POST",
+            "/v1/apps?id=chores-lite",
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "Chores Lite", "scopes": ["chores:write"]})),
+        )
+        .await;
+    assert_eq!(app.status, StatusCode::OK);
+    let tok = hub
+        .call("POST", "/v1/apps/chores-lite:issueToken", Some(&admin), &[], None)
+        .await;
+    let chores_token = tok.body["token"].as_str().unwrap().to_string();
+
+    // Create an `upsert_binding` proposal and verify dry-run sample projections.
+    let prop = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "kind": "upsert_binding",
+                "title": "Bind Chores Lite to household tasks",
+                "summary": "Map chores.label onto tasks.title for list == Chores",
+                "binding": {
+                    "app_id": "chores-lite",
+                    "app_collection": "chores",
+                    "schema_version": 1,
+                    "target_collection": "tasks",
+                    "filter": "list == \"Chores\"",
+                    "defaults": {"list": "Chores"},
+                    "field_map": {"label": "title"}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(prop.status, StatusCode::OK, "{}", prop.body);
+    let pid = prop.body["path"].as_str().unwrap().to_string();
+    let samples = prop.body["preview"]["sample_projections"]
+        .as_array()
+        .unwrap();
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    assert_eq!(samples[0]["projected"]["label"], "Take out bins");
+
+    // Approve and verify the binding is live.
+    let approved = hub
+        .call("POST", &format!("/v1/{pid}:approve"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    assert_eq!(approved.body["state"], "applied");
+
+    let listed = hub
+        .call("GET", "/v1/chores", Some(&chores_token), &[], None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body["results"][0]["label"], "Take out bins");
+
+    // Revert and verify the newly created binding is removed.
+    let reverted = hub
+        .call("POST", &format!("/v1/{pid}:revert"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(reverted.status, StatusCode::OK, "{}", reverted.body);
+    assert_eq!(reverted.body["state"], "reverted");
+
+    let bindings = hub
+        .call(
+            "GET",
+            "/v1/bindings?app=chores-lite",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert!(bindings.body["results"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unregistered_schema_version_cannot_bypass_binding_filter_on_rest_or_changes() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let reg = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "tasks",
+                "type_name": "task",
+                "id_prefix": "tk",
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "list", "kind": "string", "required": false}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+
+    let chore = hub
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Vacuum", "list": "Chores"})),
+        )
+        .await;
+    assert_eq!(chore.status, StatusCode::OK);
+    let grocery = hub
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Secret Grocery", "list": "Groceries"})),
+        )
+        .await;
+    assert_eq!(grocery.status, StatusCode::OK);
+    let grocery_id = grocery.body["id"].as_str().unwrap().to_string();
+
+    // Create an app with `tasks:write` and `people:read`, bound at v1 with a filter on `tasks`.
+    let app = hub
+        .call(
+            "POST",
+            "/v1/apps?id=scoped-tasks",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "Scoped Tasks",
+                "scopes": ["tasks:write", "people:read"]
+            })),
+        )
+        .await;
+    assert_eq!(app.status, StatusCode::OK);
+    let bind = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "scoped-tasks",
+                "app_collection": "tasks",
+                "schema_version": 1,
+                "target_collection": "tasks",
+                "filter": "list == \"Chores\"",
+                "defaults": {"list": "Chores"},
+                "field_map": {}
+            })),
+        )
+        .await;
+    assert_eq!(bind.status, StatusCode::OK, "{}", bind.body);
+
+    let tok = hub
+        .call("POST", "/v1/apps/scoped-tasks:issueToken", Some(&admin), &[], None)
+        .await;
+    let token = tok.body["token"].as_str().unwrap().to_string();
+
+    // Valid v1 header respects `binding.filter`.
+    let v1_list = hub
+        .call(
+            "GET",
+            "/v1/tasks",
+            Some(&token),
+            &[("x-homestead-schema-version", "1")],
+            None,
+        )
+        .await;
+    assert_eq!(v1_list.status, StatusCode::OK);
+    assert_eq!(v1_list.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v1_list.body["results"][0]["title"], "Vacuum");
+
+    let v1_get_hidden = hub
+        .call(
+            "GET",
+            &format!("/v1/tasks/{grocery_id}"),
+            Some(&token),
+            &[("x-homestead-schema-version", "1")],
+            None,
+        )
+        .await;
+    assert_eq!(v1_get_hidden.status, StatusCode::NOT_FOUND);
+
+    // Unregistered `X-Homestead-Schema-Version: 99` MUST return 400 on REST, NEVER bypassing `binding.filter`!
+    let bad_list = hub
+        .call(
+            "GET",
+            "/v1/tasks",
+            Some(&token),
+            &[("x-homestead-schema-version", "99")],
+            None,
+        )
+        .await;
+    assert_eq!(bad_list.status, StatusCode::BAD_REQUEST, "{}", bad_list.body);
+
+    let bad_get = hub
+        .call(
+            "GET",
+            &format!("/v1/tasks/{grocery_id}"),
+            Some(&token),
+            &[("x-homestead-schema-version", "99")],
+            None,
+        )
+        .await;
+    assert_eq!(bad_get.status, StatusCode::BAD_REQUEST, "{}", bad_get.body);
+
+    // `/v1/changes` with unregistered `X-Homestead-Schema-Version: 99` MUST NOT leak filtered `tasks`!
+    let bad_changes = hub
+        .call(
+            "GET",
+            "/v1/changes?since=0",
+            Some(&token),
+            &[("x-homestead-schema-version", "99")],
+            None,
+        )
+        .await;
+    assert_eq!(bad_changes.status, StatusCode::OK, "{}", bad_changes.body);
+    let leaked_tasks: Vec<&Value> = bad_changes.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["path"].as_str().unwrap_or("").starts_with("tasks/"))
+        .collect();
+    assert!(
+        leaked_tasks.is_empty(),
+        "unregistered schema version leaked bound tasks via /v1/changes: {leaked_tasks:?}"
+    );
+
+    // Unbound collection (`people`) still works normally with direct passthrough.
+    let people = hub
+        .call(
+            "GET",
+            "/v1/people",
+            Some(&token),
+            &[("x-homestead-schema-version", "99")],
+            None,
+        )
+        .await;
+    assert_eq!(people.status, StatusCode::OK, "{}", people.body);
+}
+
+#[tokio::test]
+async fn bundled_app_upgrade_preview_reports_schema_diff_and_additive_upgrade_preserves_v1() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let v1_coll = json!({
+        "name": "pantry_items",
+        "type_name": "pantry_item",
+        "id_prefix": "pi",
+        "fields": [
+            {"name": "name", "kind": "string", "required": true}
+        ]
+    });
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "pantry",
+            "1.0.0",
+            json!({
+                "display_name": "Pantry",
+                "schema_version": 1,
+                "collections": [v1_coll],
+                "permissions": ["pantry_items:write"],
+                "pages": {"entry": "index.html"},
+            }),
+            &[("index.html", "<h1>v1</h1>")],
+        ),
+    )
+    .await;
+
+    // Preview unchanged upgrade (1.0.1).
+    let prev_unchanged = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(bundle(
+                "pantry",
+                "1.0.1",
+                json!({
+                    "display_name": "Pantry",
+                    "schema_version": 1,
+                    "collections": [v1_coll],
+                    "permissions": ["pantry_items:write"],
+                    "pages": {"entry": "index.html"},
+                }),
+                &[("index.html", "<h1>v1.0.1</h1>")],
+            )),
+        )
+        .await;
+    assert_eq!(prev_unchanged.status, StatusCode::OK, "{}", prev_unchanged.body);
+    assert_eq!(prev_unchanged.body["schema_diff"]["tier"], "unchanged");
+
+    // Preview additive upgrade (1.1.0, schema_version 2 adds optional `aisle`).
+    let v2_coll = json!({
+        "name": "pantry_items",
+        "type_name": "pantry_item",
+        "id_prefix": "pi",
+        "fields": [
+            {"name": "name", "kind": "string", "required": true},
+            {"name": "aisle", "kind": "string", "required": false}
+        ]
+    });
+    let v2_bundle = bundle(
+        "pantry",
+        "1.1.0",
+        json!({
+            "display_name": "Pantry",
+            "schema_version": 2,
+            "collections": [v2_coll],
+            "permissions": ["pantry_items:write"],
+            "pages": {"entry": "index.html"},
+        }),
+        &[("index.html", "<h1>v1.1.0</h1>")],
+    );
+    let prev_add = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(v2_bundle.clone()),
+        )
+        .await;
+    assert_eq!(prev_add.status, StatusCode::OK, "{}", prev_add.body);
+    assert_eq!(prev_add.body["schema_diff"]["tier"], "additive");
+
+    // Preview breaking upgrade (2.0.0 removes `name` and adds required `label`).
+    let prev_break = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(bundle(
+                "pantry",
+                "2.0.0",
+                json!({
+                    "display_name": "Pantry",
+                    "schema_version": 2,
+                    "collections": [{
+                        "name": "pantry_items",
+                        "type_name": "pantry_item",
+                        "id_prefix": "pi",
+                        "fields": [
+                            {"name": "label", "kind": "string", "required": true}
+                        ]
+                    }],
+                    "permissions": ["pantry_items:write"],
+                    "pages": {"entry": "index.html"},
+                }),
+                &[("index.html", "<h1>v2</h1>")],
+            )),
+        )
+        .await;
+    assert_eq!(prev_break.status, StatusCode::OK, "{}", prev_break.body);
+    assert_eq!(prev_break.body["schema_diff"]["tier"], "breaking");
+
+    // Installing the additive v1.1.0 bundle merges `aisle` into `pantry_items` and preserves v1 binding!
+    install(&hub, &admin, v2_bundle).await;
+    let types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    let pantry_type = types.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "pantry_items")
+        .unwrap();
+    assert!(pantry_type["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["name"] == "aisle"));
+
+    let bindings = hub
+        .call("GET", "/v1/bindings?app=pantry", Some(&admin), &[], None)
+        .await;
+    let bs = bindings.body["results"].as_array().unwrap();
+    assert!(bs.iter().any(|b| b["schema_version"] == 1));
+    assert!(bs.iter().any(|b| b["schema_version"] == 2));
+}

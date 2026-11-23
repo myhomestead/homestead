@@ -1,6 +1,6 @@
 # Task 05: Two-Tier Schema Evolution (Additive Auto / Breaking Proposal)
 
-Status: Pending
+Status: Done
 Depends on: [Task 03](./03-runtime-binding-translation.md), [Task 04](./04-native-signin-schema-handshake.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#6-two-tier-schema-evolution)
 
