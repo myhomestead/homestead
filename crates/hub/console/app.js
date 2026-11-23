@@ -107,7 +107,7 @@ function label(text, input, hint) {
   return h("label", {}, text, input, hint ? h("span", { class: "muted" }, hint) : null);
 }
 
-function prettyValue(v) {
+function prettyValue(v, depth = 0) {
   if (v === null || v === undefined) return "";
   if (typeof v === "object" && "amount" in v && "currency_code" in v) {
     try {
@@ -116,11 +116,45 @@ function prettyValue(v) {
       return `${v.amount} ${v.currency_code}`;
     }
   }
-  if (Array.isArray(v)) return v.map(prettyValue).join(", ");
-  if (typeof v === "object") return JSON.stringify(v);
+  if (Array.isArray(v)) {
+    if (!v.length) return "";
+    const hasNested = v.some((item) => item && typeof item === "object" && !("amount" in item && "currency_code" in item));
+    return v.map((item) => prettyValue(item, depth + 1)).filter(Boolean).join(hasNested ? " · " : ", ");
+  }
+  if (typeof v === "object") {
+    const entries = Object.entries(v).filter(([, val]) => val !== null && val !== undefined && val !== "");
+    if (!entries.length) return "";
+    if (depth >= 5) return `${entries.length} ${entries.length === 1 ? "field" : "fields"}`;
+    return entries.map(([k, val]) => `${title(k)}: ${prettyValue(val, depth + 1)}`).join(", ");
+  }
   if (typeof v === "boolean") return v ? "Yes" : "No";
   if (typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v)) return when(v);
   return String(v);
+}
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v) && !("amount" in v && "currency_code" in v));
+}
+
+function prettyNode(v, depth = 0) {
+  if (v === null || v === undefined || v === "") return "";
+  if (depth >= 5) return prettyValue(v, depth);
+  if (Array.isArray(v)) {
+    if (!v.length) return h("span", { class: "muted" }, "None");
+    const hasNested = v.some((item) => isPlainObject(item) || Array.isArray(item));
+    if (!hasNested) return prettyValue(v, depth);
+    return h("ul", { class: "nested-list" }, ...v.map((item) => h("li", {}, prettyNode(item, depth + 1))));
+  }
+  if (isPlainObject(v)) {
+    const entries = Object.entries(v).filter(([, val]) => val !== null && val !== undefined && val !== "");
+    if (!entries.length) return h("span", { class: "muted" }, "Empty");
+    return h(
+      "dl",
+      { class: "nested-dl" },
+      ...entries.flatMap(([k, val]) => [h("dt", {}, title(k)), h("dd", {}, prettyNode(val, depth + 1))]),
+    );
+  }
+  return prettyValue(v, depth);
 }
 
 const words = (s) => s.replace(/[_-]+/g, " ");
@@ -257,6 +291,158 @@ function installPwaBanner(onDismiss) {
   return null;
 }
 
+// ---------- theme & appearance ----------
+
+const DEFAULT_EMBLEM = "🏡";
+const EMBLEM_OPTIONS = ["🏡", "🌲", "☀️", "🐝", "🌊", "🏔️", "🌻", "🦉"];
+const DEFAULT_ACCENT_COLOR = "#2f6f4e";
+const ACCENT_PALETTE = [
+  { id: "forest", label: "Forest", hex: "#2f6f4e", ink: "#1f4f36", soft: "#e4f1ea" },
+  { id: "terracotta", label: "Terracotta", hex: "#b85437", ink: "#893b24", soft: "#faeae5" },
+  { id: "ocean", label: "Ocean", hex: "#25638f", ink: "#194769", soft: "#e3eff7" },
+  { id: "plum", label: "Plum", hex: "#6d458a", ink: "#4f2f66", soft: "#f0e8f6" },
+  { id: "amber", label: "Amber", hex: "#a6631b", ink: "#78450f", soft: "#f9efe2" },
+  { id: "slate", label: "Slate", hex: "#3f556b", ink: "#2b3c4d", soft: "#e8edf2" },
+];
+
+function homesteadEmblem(hs = state.homestead) {
+  const raw = hs && typeof hs.emblem === "string" ? hs.emblem.trim() : "";
+  return EMBLEM_OPTIONS.includes(raw) ? raw : DEFAULT_EMBLEM;
+}
+
+function accentEntry(hex) {
+  const norm = typeof hex === "string" ? hex.trim().toLowerCase() : "";
+  return ACCENT_PALETTE.find((c) => c.hex === norm) || ACCENT_PALETTE[0];
+}
+
+function homesteadTitle(hs = state.homestead, fallback = "Your Homestead") {
+  const name = (hs && hs.display_name) || fallback;
+  return `${homesteadEmblem(hs)} ${name}`;
+}
+
+function applyTheme(hs = state.homestead) {
+  const entry = accentEntry(hs && hs.accent_color);
+  const root = document.documentElement;
+  root.style.setProperty("--accent", entry.hex);
+  root.style.setProperty("--accent-ink", entry.ink);
+  root.style.setProperty("--accent-soft", entry.soft);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", entry.hex);
+  const brand = $("#brand-name");
+  if (brand && hs) brand.textContent = homesteadTitle(hs, "Homestead");
+}
+
+function appearancePicker({ initialEmblem, initialAccent, onChange }) {
+  let selectedEmblem = EMBLEM_OPTIONS.includes(initialEmblem) ? initialEmblem : DEFAULT_EMBLEM;
+  let selectedAccent = accentEntry(initialAccent).hex;
+  const emblemRow = h("div", { class: "emblem-pills", role: "radiogroup", "aria-label": "Homestead emblem" });
+  const colorRow = h("div", { class: "color-swatches", role: "radiogroup", "aria-label": "Accent color" });
+
+  const render = () => {
+    emblemRow.replaceChildren(
+      ...EMBLEM_OPTIONS.map((em) => h("button", {
+        type: "button",
+        class: `emblem-pill${em === selectedEmblem ? " active" : ""}`,
+        "aria-pressed": em === selectedEmblem ? "true" : "false",
+        "aria-label": `Choose emblem ${em}`,
+        onclick: () => {
+          selectedEmblem = em;
+          render();
+          if (onChange) onChange({ emblem: selectedEmblem, accent_color: selectedAccent });
+        },
+      }, em)),
+    );
+    colorRow.replaceChildren(
+      ...ACCENT_PALETTE.map((c) => h("button", {
+        type: "button",
+        class: `color-swatch${c.hex === selectedAccent ? " active" : ""}`,
+        "aria-pressed": c.hex === selectedAccent ? "true" : "false",
+        onclick: () => {
+          selectedAccent = c.hex;
+          render();
+          if (onChange) onChange({ emblem: selectedEmblem, accent_color: selectedAccent });
+        },
+      }, h("span", { class: "swatch-dot", style: `background: ${c.hex}`, "aria-hidden": "true" }), c.label)),
+    );
+  };
+  render();
+
+  return {
+    el: h("div", {},
+      h("p", { class: "muted", style: "margin: 8px 0 4px; font-weight: 600; font-size: 13px" }, "Home emblem"),
+      emblemRow,
+      h("p", { class: "muted", style: "margin: 8px 0 4px; font-weight: 600; font-size: 13px" }, "Accent color"),
+      colorRow),
+    value: () => ({ emblem: selectedEmblem, accent_color: selectedAccent }),
+  };
+}
+
+function wishForAppCard({ source = "wizard", onWishCreated } = {}) {
+  const wishIn = h("input", {
+    type: "text",
+    placeholder: "Missing something? Describe an app you wish you had, like 'Track our dog's meds'",
+    autocomplete: "off",
+  });
+  const wishOut = h("div");
+  const form = h("form", {
+    class: "card wish-card",
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      const text = wishIn.value.trim();
+      if (!text) {
+        wishOut.replaceChildren(h("p", { class: "muted", style: "margin: 8px 0 0" }, "Type a short idea for an app first."));
+        return;
+      }
+      wishOut.replaceChildren(h("p", { class: "muted", style: "margin: 8px 0 0" }, "Saving wish…"));
+      try {
+        const created = await api("POST", "agent-tasks", {
+          kind: "build_app",
+          title: text,
+          detail: text,
+          context: { source },
+        });
+        wishIn.value = "";
+        if (onWishCreated) onWishCreated(created);
+        wishOut.replaceChildren(
+          h("div", { class: "banner", style: "margin-top: 10px" },
+            h("div", {},
+              h("span", { class: "pill open", style: "margin-right: 8px" }, "Added to your AI assistant's wishlist"),
+              h("strong", {}, created.title)),
+            h("button", {
+              type: "button",
+              onclick: (e) => copy(promptForAgentTask(created), e.currentTarget),
+            }, "Copy prompt for your AI assistant")),
+        );
+      } catch (e) {
+        wishOut.replaceChildren(errorBox(e));
+      }
+    },
+  },
+    h("h2", { style: "margin-top: 0" }, "Wish for an app"),
+    h("p", { class: "muted", style: "margin-top: 0" }, "Tell your AI assistant what you'd love for your Homestead. No API key needed — just paste the prompt whenever you're ready."),
+    h("div", { class: "wish-row" },
+      wishIn,
+      h("button", { type: "submit", class: "primary" }, "Save wish")),
+    wishOut);
+  return form;
+}
+
+// ---------- onboarding live polling ----------
+
+let onboardingPollTimer = null;
+let onboardingPollController = null;
+
+function stopOnboardingPoll() {
+  if (onboardingPollTimer !== null) {
+    clearInterval(onboardingPollTimer);
+    onboardingPollTimer = null;
+  }
+  if (onboardingPollController) {
+    onboardingPollController.abort();
+    onboardingPollController = null;
+  }
+}
+
 // ---------- state ----------
 
 const state = { homestead: null, me: null, types: [], localKey: null };
@@ -272,6 +458,7 @@ async function boot() {
   const frag = takeFragment();
   try {
     state.homestead = await api("GET", "homestead");
+    applyTheme(state.homestead);
   } catch (e) {
     show(h("div", { class: "center" }, h("h1", {}, "Your Homestead isn't answering"), errorBox(e)));
     return;
@@ -305,6 +492,7 @@ function safeSignInNext(hash) {
 }
 
 async function start() {
+  applyTheme(state.homestead);
   document.title = state.homestead.display_name || "Your Homestead";
   const authorizing = location.hash.match(/^#\/authorize\/([a-z0-9]+)$/);
   if (authorizing) {
@@ -332,19 +520,52 @@ async function start() {
     );
     return;
   }
-  state.types = (await api("GET", "types")).results;
-  $("#brand-name").textContent = state.homestead.display_name || "Homestead";
-  const nav = $("#nav-collections");
-  nav.replaceChildren(...state.types.filter((t) => t.name !== "people").map((t) => h("a", { href: `#/c/${t.name}` }, title(t.name))));
+  await refreshTypes();
+  $("#brand-name").textContent = homesteadTitle(state.homestead, "Homestead");
   $("#nav").hidden = false;
   $("#sign-out").onclick = action(async () => {
+    stopOnboardingPoll();
     await api("POST", "sessions:signOut", {});
     location.reload();
   });
-  window.addEventListener("hashchange", route);
-  refreshBadges();
-  setInterval(refreshBadges, 30000);
+  if (!state.started) {
+    state.started = true;
+    window.addEventListener("hashchange", () => {
+      stopOnboardingPoll();
+      route();
+    });
+    refreshBadges();
+    setInterval(refreshBadges, 30000);
+  }
+  if (wizardIsActive() && (!location.hash || location.hash === "#" || location.hash === "#/")) {
+    location.hash = "#/welcome";
+  }
   route();
+}
+
+function renderCollectionNav() {
+  const nav = $("#nav-collections");
+  if (!nav) return;
+  const path = location.hash.slice(1) || "/";
+  nav.replaceChildren(
+    ...state.types
+      .filter((t) => t.name !== "people")
+      .map((t) => {
+        const href = `#/c/${t.name}`;
+        const active = path === `/c/${t.name}` || path.startsWith(`/c/${t.name}/`);
+        return h("a", { href, class: active ? "active" : null }, title(t.name));
+      }),
+  );
+}
+
+async function refreshTypes() {
+  try {
+    const res = await api("GET", "types");
+    state.types = res.results || [];
+    renderCollectionNav();
+  } catch {
+    // Keep existing types if refresh fails.
+  }
 }
 
 async function refreshBadges() {
@@ -366,6 +587,7 @@ function badge(sel, n) {
 
 const routes = [
   [/^\/$/, homeView],
+  [/^\/welcome$/, welcomeView],
   [/^\/c\/([a-z_-]+)$/, collectionView],
   [/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/, recordView],
   [/^\/people$/, peopleView],
@@ -375,12 +597,16 @@ const routes = [
   [/^\/proposals$/, proposalsView],
   [/^\/proposals\/([a-z0-9-]+)$/, proposalView],
   [/^\/outbox$/, outboxView],
-  [/^\/settings$/, settingsView],
+  [/^\/settings(?:\?(.*))?$/, settingsView],
   [/^\/front-door(?:\?(.*))?$/, frontDoorView],
 ];
 
 async function route() {
+  stopOnboardingPoll();
   const path = location.hash.slice(1) || "/";
+  if (state.me && state.me.role === "admin") {
+    $("#nav").hidden = path === "/welcome";
+  }
   for (const a of document.querySelectorAll(".side a")) {
     const href = a.getAttribute("href").slice(1);
     a.classList.toggle("active", href === path || (href !== "/" && path.startsWith(href + "/")));
@@ -425,7 +651,10 @@ function setupView(code) {
           });
           state.homestead = await api("GET", "homestead");
           state.me = await api("GET", "sessions/current");
-          welcomeView();
+          wizardSetDone(false);
+          wizardSetStep(1);
+          location.hash = "#/welcome";
+          await start();
         } catch (e) {
           out.append(errorBox(e));
         }
@@ -482,53 +711,744 @@ function restoreView(code) {
     out)));
 }
 
-async function welcomeView() {
-  const person = state.me.principal.replace("people/", "");
-  const out = h("div");
-  let recovery = null;
+const WIZARD_STEP_KEY = "homestead.wizard.step";
+const WIZARD_DONE_KEY = "homestead.wizard.done";
+const WIZARD_STEPS = [
+  { n: 1, label: "Make it yours" },
+  { n: 2, label: "Pick your first apps" },
+  { n: 3, label: "Connect & invite" },
+  { n: 4, label: "Safety Net" },
+];
+const wizardState = {
+  recoveryKey: null,
+  recoveryConfirmed: false,
+  displayName: "",
+  emblem: DEFAULT_EMBLEM,
+  accentColor: DEFAULT_ACCENT_COLOR,
+  installedApps: [],
+  wishes: [],
+  members: [],
+  joinedPeople: new Set(),
+};
+
+function wizardIsActive() {
   try {
-    recovery = (await api("POST", "homestead:createRecoveryKey", {})).recovery_key;
+    return localStorage.getItem(WIZARD_DONE_KEY) === "0";
   } catch {
-    // Shown later in Settings.
+    return false;
   }
-  const savedCheck = h("input", { type: "checkbox" });
-  const contBtn = h("button", {
-    class: "primary",
-    disabled: Boolean(recovery),
-    onclick: () => { location.hash = "#/"; start(); },
-  }, "Continue");
-  if (recovery) {
-    savedCheck.addEventListener("change", () => { contBtn.disabled = !savedCheck.checked; });
+}
+
+function wizardGetStep() {
+  try {
+    const raw = Number(localStorage.getItem(WIZARD_STEP_KEY) || "1");
+    if (Number.isInteger(raw) && raw >= 1 && raw <= WIZARD_STEPS.length) return raw;
+  } catch { /* ignore */ }
+  return 1;
+}
+
+function wizardSetStep(step) {
+  const clamped = Math.max(1, Math.min(WIZARD_STEPS.length, Number(step) || 1));
+  try { localStorage.setItem(WIZARD_STEP_KEY, String(clamped)); } catch { /* ignore */ }
+  return clamped;
+}
+
+function wizardSetDone(done) {
+  try {
+    localStorage.setItem(WIZARD_DONE_KEY, done ? "1" : "0");
+    if (done) localStorage.removeItem(WIZARD_STEP_KEY);
+  } catch { /* ignore */ }
+}
+
+function wizardFinish() {
+  stopOnboardingPoll();
+  wizardSetDone(true);
+  wizardState.recoveryKey = null;
+  wizardState.recoveryConfirmed = false;
+  if (state.me && state.me.role === "admin") $("#nav").hidden = false;
+  location.hash = "#/";
+  if (state.started) route();
+  else start();
+}
+
+function renderLauncherPreview(hostEl) {
+  const accent = accentEntry(wizardState.accentColor).hex;
+  const emblem = EMBLEM_OPTIONS.includes(wizardState.emblem) ? wizardState.emblem : DEFAULT_EMBLEM;
+  const homeName = (wizardState.displayName || "").trim() || state.homestead?.display_name || "Your Homestead";
+  const tiles = [
+    ...wizardState.installedApps.map((app) => h("div", { class: "preview-tile" }, app.display_name || app.id)),
+    ...wizardState.wishes.slice(0, 4).map((w) => h("div", { class: "preview-tile wish" }, `✨ ${w.title}`)),
+  ];
+  const members = wizardState.members || [];
+  hostEl.replaceChildren(
+    h("details", { class: "preview-collapsible", open: true },
+      h("summary", {},
+        h("span", {}, "Live Home Launcher preview"),
+        h("span", { class: "muted" }, "Toggle")),
+      h("div", { class: "launcher-preview" },
+        h("div", { class: "preview-header", style: `background: ${accent}` },
+          h("span", { class: "preview-emblem", "aria-hidden": "true" }, emblem),
+          h("div", {},
+            h("div", { class: "preview-title" }, homeName),
+            h("div", { class: "preview-sub" }, "Your family's Home Launcher"))),
+        h("div", { class: "preview-body" },
+          h("div", {},
+            h("p", { class: "preview-section-title" }, "Apps"),
+            tiles.length
+              ? h("div", { class: "preview-tiles" }, ...tiles)
+              : h("p", { class: "muted", style: "margin: 0; font-size: 13px" }, "Your installed apps and wishes will appear here.")),
+          h("div", {},
+            h("p", { class: "preview-section-title" }, "Family"),
+            members.length
+              ? h("div", { class: "preview-members" },
+                  ...members.map((m) => {
+                    const personPath = m.path || `people/${m.id}`;
+                    const joined = wizardState.joinedPeople.has(personPath);
+                    return h("span", { class: `preview-member${joined ? " joined" : ""}` },
+                      joined ? h("span", { class: "joined-dot", "aria-label": "Joined" }) : null,
+                      m.display_name || m.id);
+                  }))
+              : h("p", { class: "muted", style: "margin: 0; font-size: 13px" }, "Family members will appear here."))))),
+  );
+}
+
+async function hydrateWizardPreview() {
+  wizardState.displayName = state.homestead?.display_name || "Your Homestead";
+  wizardState.emblem = homesteadEmblem(state.homestead);
+  wizardState.accentColor = accentEntry(state.homestead?.accent_color).hex;
+  const [appsRes, peopleRes, tasksRes] = await Promise.all([
+    api("GET", "apps").catch(() => ({ results: [] })),
+    api("GET", "people?max_page_size=200").catch(() => ({ results: [] })),
+    api("GET", "agent-tasks?state=open").catch(() => ({ agent_tasks: [] })),
+  ]);
+  wizardState.installedApps = Array.isArray(appsRes?.results) ? appsRes.results : [];
+  wizardState.members = Array.isArray(peopleRes?.results) ? peopleRes.results : [];
+  const tasks = Array.isArray(tasksRes?.agent_tasks) ? tasksRes.agent_tasks : (tasksRes?.results || []);
+  wizardState.wishes = tasks.filter((t) => t.kind === "build_app");
+}
+
+async function welcomeView() {
+  stopOnboardingPoll();
+  $("#nav").hidden = true;
+  await hydrateWizardPreview();
+  const step = wizardGetStep();
+  const goToStep = (next) => {
+    stopOnboardingPoll();
+    wizardSetStep(next);
+    welcomeView();
+  };
+  const skipBtn = () => h("button", {
+    type: "button",
+    class: "link no-print",
+    onclick: () => wizardFinish(),
+  }, "Skip to Home");
+
+  const previewHost = h("aside", { class: "launcher-preview-pane no-print", "aria-label": "Live Home Launcher preview" });
+  const headingEl = h("h1", {}, `Welcome to ${homesteadTitle(state.homestead, "your Homestead")}`);
+  const updatePreview = () => {
+    headingEl.textContent = `Welcome to ${wizardState.emblem} ${(wizardState.displayName || "").trim() || "your Homestead"}`;
+    renderLauncherPreview(previewHost);
+  };
+  updatePreview();
+
+  const header = h(
+    "div",
+    { class: "wizard-head no-print" },
+    h("div", {},
+      headingEl,
+      h("p", { class: "muted", style: "margin: 0" }, `Step ${step} of ${WIZARD_STEPS.length} — everything here is optional and can be changed anytime.`)),
+    skipBtn(),
+  );
+
+  const stepper = h(
+    "div",
+    { class: "wizard-steps no-print" },
+    ...WIZARD_STEPS.map((s) => h("button", {
+      type: "button",
+      class: `wizard-step${s.n === step ? " active" : s.n < step ? " done" : ""}`,
+      onclick: () => goToStep(s.n),
+    }, `${s.n}. ${s.label}`)),
+  );
+
+  let body;
+  if (step === 1) {
+    body = await wizardStepPersonalize(goToStep, updatePreview);
+  } else if (step === 2) {
+    body = await wizardStepApps(goToStep, updatePreview);
+  } else if (step === 3) {
+    body = await wizardStepFamily(goToStep, updatePreview);
+  } else {
+    body = await wizardStepSafetyNet(goToStep);
   }
-  const onLocalhost = location.protocol === "http:";
+
   show(
-    h(
-      "div",
-      { class: "center" },
-      h("h1", {}, "You're set up"),
-      recovery ? h("div", { class: "card" },
-        h("h2", {}, `${state.homestead.display_name || "Your Homestead"} — Emergency recovery key`),
-        h("p", {}, "Write this down or print this page and keep it somewhere safe, like with your passports. It's shown only now. It gets you back in if you lose every device, and it's the only way to open your backups."),
-        h("pre", { class: "key" }, recovery),
-        h("div", { class: "row no-print" },
-          h("button", { onclick: (e) => copy(recovery, e.currentTarget) }, "Copy key"),
-          h("button", { onclick: () => window.print() }, "Print emergency sheet")),
-        h("label", { class: "choice no-print" }, savedCheck, h("span", {}, "I've saved or printed my recovery key."))) : null,
-      h("div", { class: "card no-print" },
-        h("h2", {}, "Signing in"),
-        h("p", { class: "muted" }, onLocalhost
-          ? "On this computer you're already signed in. If you plan to open a front door so phones can connect, wait and add your passkey at that address—otherwise you can add one here now."
-          : "Add a passkey so you can sign in from this browser later, and from your phone."),
+    h("div", { class: "wizard-wrap" },
+      header,
+      stepper,
+      h("div", { class: "wizard-layout" },
+        h("div", { class: "wizard-main" }, body),
+        previewHost)),
+  );
+}
+
+async function wizardStepPersonalize(goToStep, updatePreview) {
+  const nameIn = h("input", {
+    value: wizardState.displayName || state.homestead?.display_name || "",
+    placeholder: "The Ellis Homestead",
+    maxlength: "80",
+  });
+  const saveOut = h("div");
+
+  const persistAppearance = async (fields) => {
+    saveOut.replaceChildren();
+    const updated = await api("PATCH", "homestead", fields);
+    state.homestead = updated;
+    wizardState.displayName = updated.display_name || wizardState.displayName;
+    wizardState.emblem = homesteadEmblem(updated);
+    wizardState.accentColor = accentEntry(updated.accent_color).hex;
+    document.title = updated.display_name || "Your Homestead";
+    applyTheme(updated);
+    updatePreview();
+  };
+
+  nameIn.addEventListener("input", () => {
+    wizardState.displayName = nameIn.value.trim() || state.homestead?.display_name || "Your Homestead";
+    updatePreview();
+  });
+
+  const picker = appearancePicker({
+    initialEmblem: wizardState.emblem,
+    initialAccent: wizardState.accentColor,
+    onChange: async ({ emblem, accent_color }) => {
+      wizardState.emblem = emblem;
+      wizardState.accentColor = accent_color;
+      applyTheme({ ...state.homestead, display_name: wizardState.displayName, emblem, accent_color });
+      updatePreview();
+      try {
+        await persistAppearance({ emblem, accent_color });
+      } catch (e) {
+        saveOut.replaceChildren(errorBox(e));
+      }
+    },
+  });
+
+  return h(
+    "div",
+    {},
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Make it yours"),
+      h("p", { class: "muted" }, "Give your Homestead a name, home emblem, and accent color. Your family will see it on the Home Launcher, phone icon, and invite pages."),
+      label("Homestead name", nameIn),
+      picker.el,
+      saveOut),
+    h("div", { class: "wizard-footer no-print" },
+      h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home"),
+      h("button", {
+        type: "button",
+        class: "primary",
+        onclick: action(async () => {
+          const picked = picker.value();
+          const trimmedName = nameIn.value.trim();
+          const body = { emblem: picked.emblem, accent_color: picked.accent_color };
+          if (trimmedName) body.display_name = trimmedName;
+          await persistAppearance(body);
+          goToStep(2);
+        }),
+      }, "Next: Pick your first apps")),
+  );
+}
+
+async function wizardStepApps(goToStep, updatePreview) {
+  const [registryRes, examplesRes, appsRes] = await Promise.all([
+    api("GET", "registry").catch(() => null),
+    api("GET", "examples").catch(() => ({ results: [] })),
+    api("GET", "apps").catch(() => ({ results: [] })),
+  ]);
+  const installedById = new Map((appsRes.results || []).map((a) => [a.id, a]));
+  wizardState.installedApps = Array.from(installedById.values());
+  updatePreview();
+
+  const offline = !registryRes || Boolean(registryRes.offline);
+  let catalog = Array.isArray(registryRes?.apps) && registryRes.apps.length
+    ? registryRes.apps
+    : (examplesRes.results || []).map((ex) => ({
+        id: ex.id,
+        kind: "bundle",
+        display_name: ex.display_name,
+        summary: ex.description || "",
+        collections: ex.collections || [],
+        _fallbackExample: true,
+      }));
+  if (!catalog.length) catalog = [];
+
+  const statusOut = h("div");
+  const grid = h("div", { class: "app-grid" });
+
+  const renderCards = () => {
+    grid.replaceChildren(
+      ...catalog.map((item) => {
+        const installed = installedById.get(item.id);
+        const isNative = item.kind === "native";
+        const colls = Array.isArray(item.collections) ? item.collections : [];
+        let cta;
+        if (isNative) {
+          const href = item.links?.homepage || item.links?.ios || item.links?.android || "";
+          cta = href
+            ? h("a", { class: "button", href, target: "_blank", rel: "noopener noreferrer" }, "Get phone app ↗")
+            : h("span", { class: "muted" }, "Phone app");
+        } else if (installed) {
+          cta = h("div", { class: "row", style: "margin-top: 0" },
+            h("span", { class: "check-done" }, "✓ Installed"),
+            installed.has_pages && installed.url
+              ? h("a", { class: "button", href: installed.url, target: "_blank", rel: "noopener" }, "Open")
+              : null);
+        } else {
+          cta = h("button", {
+            type: "button",
+            class: "primary",
+            onclick: action(async () => {
+              statusOut.replaceChildren();
+              let installedApp;
+              if (item._fallbackExample) {
+                installedApp = await api("POST", "apps:installExample", { id: item.id });
+              } else {
+                installedApp = await api("POST", `registry/${encodeURIComponent(item.id)}:install`, {});
+              }
+              await refreshTypes();
+              const record = installedApp || { id: item.id, display_name: item.display_name || item.id };
+              installedById.set(item.id, record);
+              wizardState.installedApps = Array.from(installedById.values());
+              renderCards();
+              updatePreview();
+            }),
+          }, "Install");
+        }
+        return h("div", { class: "app-card" },
+          h("div", {},
+            h("div", { class: "app-card-head" },
+              h("span", { class: "app-title" }, item.display_name || item.id),
+              h("span", { class: "pill" }, isNative ? "Phone app" : "Web app")),
+            item.summary ? h("p", { class: "muted", style: "margin-top: 4px" }, item.summary) : null,
+            colls.length ? h("p", { class: "muted", style: "margin-top: 6px; font-size: 13px" }, `Data: ${colls.join(", ")}`) : null),
+          cta);
+      }),
+    );
+  };
+  renderCards();
+
+  return h(
+    "div",
+    {},
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Pick your first apps"),
+      h("p", { class: "muted" }, "Install a couple of useful apps so your Homestead feels ready the moment your family joins. You can add or remove apps anytime."),
+      offline ? h("p", { class: "banner", style: "margin-bottom: 12px" }, "Showing built-in apps you can install offline right now.") : null,
+      catalog.length ? grid : h("p", { class: "muted" }, "No apps available right now — you can browse or install apps anytime under Apps."),
+      statusOut),
+    wishForAppCard({
+      source: "wizard",
+      onWishCreated: (task) => {
+        wizardState.wishes = [task, ...(wizardState.wishes || [])];
+        updatePreview();
+      },
+    }),
+    h("div", { class: "wizard-footer no-print" },
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", { type: "button", onclick: () => goToStep(1) }, "← Back"),
+        h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home")),
+      h("button", { type: "button", class: "primary", onclick: () => goToStep(3) }, "Next: Connect phones & invite family")),
+  );
+}
+
+async function wizardStepFamily(goToStep, updatePreview) {
+  const [freshHome, ts, peopleRes, connectCode, baseline] = await Promise.all([
+    api("GET", "homestead").catch(() => state.homestead),
+    api("GET", "homestead/tailscale").catch(() => null),
+    api("GET", "people?max_page_size=200").catch(() => ({ results: [] })),
+    api("GET", "homestead:connectCode").catch(() => null),
+    api("GET", "homestead/onboarding-events").catch(() => ({ session_count: 0, recent_sessions: [], invites: [] })),
+  ]);
+  if (freshHome) state.homestead = freshHome;
+
+  const baselineSessionIds = new Set((baseline?.recent_sessions || []).map((s) => s.id));
+  const baselineInviteClaims = new Map((baseline?.invites || []).map((i) => [i.id, Number(i.claimed_devices || 0)]));
+  const trackedInvites = new Map();
+  let phoneCelebrated = false;
+
+  const adminPhoneCard = h("div", { class: "card" });
+  const adminQrOut = h("div");
+  const mePerson = state.me?.principal || "";
+
+  const renderAdminPhoneCard = (connectedSession) => {
+    if (connectedSession) {
+      adminPhoneCard.className = "celebrate-card";
+      adminPhoneCard.replaceChildren(
+        h("span", { class: "celebrate-badge" }, "✓ Connected"),
+        h("h2", { style: "margin: 4px 0 6px" }, "Your phone is connected!"),
+        h("p", { style: "margin: 0" }, `${connectedSession.display_name || "Your new device"} just signed in to ${state.homestead.display_name || "your Homestead"}.`),
+      );
+      return;
+    }
+    const useLan = connectCode && !connectCode.phones_can_reach && connectCode.lan_svg && connectCode.lan_url;
+    const qrSvg = connectCode ? (useLan ? connectCode.lan_svg : connectCode.svg) : null;
+    const qrUrl = connectCode ? (useLan ? connectCode.lan_url : connectCode.url) : state.homestead.lan_origin || "";
+    adminPhoneCard.className = "card";
+    adminPhoneCard.replaceChildren(
+      h("h2", { style: "margin-top: 0" }, "Connect your phone"),
+      qrSvg
+        ? h("div", { class: "qr-wrap" },
+            qrNode(qrSvg),
+            h("div", { style: "flex: 1 1 220px; min-width: 0" },
+              h("p", { style: "margin-top: 0" }, useLan
+                ? "On your home Wi-Fi, scan this QR code on your phone to connect right now."
+                : "Scan this QR code on your phone to connect to your Homestead."),
+              qrUrl ? h("pre", {}, qrUrl) : null,
+              mePerson ? h("div", { class: "row" },
+                h("button", {
+                  type: "button",
+                  onclick: action(async () => {
+                    const inv = await api("POST", "invites", { person: mePerson });
+                    adminQrOut.replaceChildren(
+                      h("p", { class: "muted", style: "margin-bottom: 6px" }, "Scan this personal sign-in QR on your phone (no password needed):"),
+                      inviteCard(inv, { recipientName: state.me?.display_name || "you" }),
+                    );
+                  }),
+                }, "Show one-tap phone sign-in QR")) : null))
+        : h("p", { class: "muted" }, state.homestead.lan_origin
+            ? `Home Wi-Fi is ready at ${state.homestead.lan_origin}.`
+            : "Phones on your home Wi-Fi can connect as soon as your Homestead is reachable on your local network."),
+      adminQrOut,
+    );
+  };
+  renderAdminPhoneCard(null);
+
+  const accessOut = h("div");
+  const tsActive = Boolean(state.homestead.tailscale_origin || (ts && ts.active));
+  const tsReady = Boolean(ts && ts.running && ts.origin && !tsActive);
+  const relayUriIn = h("input", { placeholder: "homestead-relay://front.example:7835?fp=…", autocomplete: "off" });
+  const defaultSlug = idFromName(state.homestead.display_name || "home").replace(/^the-/, "").replace(/-homestead$/, "").slice(0, 30) || "home";
+  const relayNameIn = h("input", { value: defaultSlug });
+
+  let peopleList = Array.isArray(peopleRes.results) ? [...peopleRes.results] : [];
+  wizardState.members = peopleList;
+  updatePreview();
+
+  const peopleWrap = h("div");
+  const renderPeople = () => {
+    peopleWrap.replaceChildren(
+      peopleList.length
+        ? h("p", { class: "muted", style: "margin-bottom: 0" }, `In your Homestead: ${peopleList.map((p) => p.display_name).join(", ")}.`)
+        : null,
+    );
+  };
+  renderPeople();
+
+  const personNameIn = h("input", { placeholder: "June", required: true });
+  const personRoleIn = h("select", {},
+    h("option", { value: "member" }, "Family member (lives here)"),
+    h("option", { value: "admin" }, "Admin (runs your Homestead)"),
+    h("option", { value: "guest" }, "Guest (sees only what's shared)"));
+  const inviteOut = h("div");
+
+  const pollOnboardingOnce = async () => {
+    if (onboardingPollController) onboardingPollController.abort();
+    const controller = new AbortController();
+    onboardingPollController = controller;
+    try {
+      const res = await fetch("/v1/homestead/onboarding-events", {
+        credentials: "same-origin",
+        headers: { "X-Homestead-Request": "1" },
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      const ev = await res.json();
+      const homeName = state.homestead?.display_name || "your Homestead";
+      const claimedTrackedInviteIds = new Set();
+
+      for (const inv of ev.invites || []) {
+        const tracked = trackedInvites.get(inv.id);
+        if (!tracked) continue;
+        const baseCount = baselineInviteClaims.get(inv.id) || 0;
+        if (Number(inv.claimed_devices || 0) > baseCount) {
+          claimedTrackedInviteIds.add(inv.id);
+          if (!tracked.celebrated) {
+            tracked.celebrated = true;
+            tracked.slot.replaceChildren(
+              h("div", { class: "celebrate-card" },
+                h("span", { class: "celebrate-badge" }, "✓ Joined"),
+                h("h3", { style: "margin: 4px 0 6px; font-size: 18px" }, `${tracked.name} just joined ${homeName}!`),
+                h("p", { style: "margin: 0" }, "Their phone is signed in and ready to open your Homestead's apps.")),
+            );
+            wizardState.joinedPeople.add(tracked.person);
+            updatePreview();
+          }
+        }
+      }
+
+      if (!phoneCelebrated) {
+        const newSession = (ev.recent_sessions || []).find(
+          (s) => !baselineSessionIds.has(s.id) && (!s.invite || !claimedTrackedInviteIds.has(s.invite)),
+        );
+        if (newSession) {
+          phoneCelebrated = true;
+          renderAdminPhoneCard(newSession);
+          if (newSession.principal) {
+            wizardState.joinedPeople.add(newSession.principal);
+            updatePreview();
+          }
+        }
+      }
+    } catch {
+      // Transient poll or abort errors are safely ignored.
+    } finally {
+      if (onboardingPollController === controller) onboardingPollController = null;
+    }
+  };
+
+  onboardingPollTimer = setInterval(pollOnboardingOnce, 2000);
+
+  return h(
+    "div",
+    {},
+    adminPhoneCard,
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Reach away from home (optional)"),
+      tsActive
+        ? h("p", {}, h("span", { class: "check-done" }, "✓ Tailscale is active: "), h("code", {}, state.homestead.tailscale_origin || ts.origin))
+        : (tsReady
+            ? h("div", { class: "row", style: "margin-top: 0" },
+                h("button", {
+                  type: "button",
+                  class: "primary",
+                  onclick: action(async () => {
+                    accessOut.replaceChildren(h("p", { class: "muted" }, "Turning on Tailscale HTTPS…"));
+                    await api("POST", "homestead/tailscale:enable", {});
+                    state.homestead = await api("GET", "homestead");
+                    welcomeView();
+                  }),
+                }, `Turn on Tailscale (${ts.origin})`))
+            : null),
+      h("details", { style: "margin-top: 10px" },
+        h("summary", {}, "Have a friend's front door link (homestead-relay://…)?"),
+        label("Front door link", relayUriIn),
+        label("Your Homestead's name on that front door", relayNameIn),
         h("div", { class: "row" },
           h("button", {
+            type: "button",
             onclick: action(async () => {
-              await registerPasskey(person);
-              out.replaceChildren(h("p", {}, "Passkey saved."));
+              const uri = relayUriIn.value.trim();
+              if (!uri) throw new Error("Paste a homestead-relay:// link first.");
+              await api("POST", "homestead/front-door:setUp", {
+                provider: "shared",
+                connect_uri: uri,
+                name: relayNameIn.value.trim() || defaultSlug,
+              });
+              state.homestead = await api("GET", "homestead");
+              accessOut.replaceChildren(h("div", { class: "banner", style: "margin-top: 10px" }, "✓ Front door connected! You can check its status under Front door anytime."));
             }),
-          }, "Add a passkey now"),
-          contBtn),
-        out),
-    ),
+          }, "Connect front door"))),
+      h("p", { class: "muted", style: "margin-bottom: 0" }, "Want your own domain or Cloudflare Tunnel? You can set that up anytime under ", h("a", { href: "#/front-door", onclick: () => { stopOnboardingPoll(); wizardSetDone(true); } }, "Front door"), "."),
+      accessOut),
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Add a family member"),
+      h("p", { class: "muted" }, "Add someone now and scan the QR code on their phone — this page will celebrate the moment they join."),
+      h("form", {
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          const displayName = personNameIn.value.trim();
+          if (!displayName) return;
+          const pending = h("p", { class: "muted" }, `Creating invite for ${displayName}…`);
+          inviteOut.prepend(pending);
+          try {
+            const created = await api("POST", `people?id=${encodeURIComponent(idFromName(displayName))}`, {
+              display_name: displayName,
+              role: personRoleIn.value,
+            });
+            peopleList.push(created);
+            wizardState.members = [...peopleList];
+            renderPeople();
+            updatePreview();
+            const inv = await api("POST", "invites", { person: `people/${created.id}` });
+            personNameIn.value = "";
+            const slot = h("div", {},
+              h("p", { class: "check-done", style: "margin-bottom: 6px" }, `✓ ${created.display_name} added — scan this QR code on their phone or send a friendly text:`),
+              inviteCard(inv, { recipientName: created.display_name }));
+            pending.replaceWith(slot);
+            baselineInviteClaims.set(inv.id, 0);
+            trackedInvites.set(inv.id, {
+              name: created.display_name,
+              person: `people/${created.id}`,
+              slot,
+              celebrated: false,
+            });
+          } catch (e) {
+            pending.replaceWith(errorBox(e));
+          }
+        },
+      },
+        label("Name", personNameIn),
+        label("Role", personRoleIn),
+        h("div", { class: "row" }, h("button", { type: "submit", class: "primary" }, "Add & show QR code"))),
+      peopleWrap,
+      inviteOut),
+    h("div", { class: "wizard-footer no-print" },
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", { type: "button", onclick: () => goToStep(2) }, "← Back"),
+        h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home")),
+      h("button", { type: "button", class: "primary", onclick: () => goToStep(4) }, "Next: Safety Net")),
+  );
+}
+
+async function wizardStepSafetyNet(goToStep) {
+  const person = (state.me?.principal || "").replace("people/", "");
+  const backupSettings = await api("GET", "homestead/backup-settings").catch(() => ({
+    enabled: true,
+    folder: "",
+    recovery_key_set: false,
+    suggested_folders: [],
+  }));
+  if (!wizardState.recoveryKey && !backupSettings.recovery_key_set) {
+    try {
+      wizardState.recoveryKey = (await api("POST", "homestead:createRecoveryKey", {})).recovery_key;
+    } catch {
+      // Can be created later in Settings.
+    }
+  }
+  const recovery = wizardState.recoveryKey;
+  const suggested = Array.isArray(backupSettings.suggested_folders) ? backupSettings.suggested_folders : [];
+  const statusOut = h("div");
+  const verifyOut = h("div");
+  const passkeyOut = h("div");
+  const customIn = h("input", { value: backupSettings.folder || "", placeholder: "/path/to/backup/folder" });
+  const savedCheck = h("input", { type: "checkbox", checked: wizardState.recoveryConfirmed });
+  if (recovery) {
+    savedCheck.addEventListener("change", () => {
+      wizardState.recoveryConfirmed = savedCheck.checked;
+    });
+  }
+
+  const chooseFolder = async (folderPath, labelName) => {
+    statusOut.replaceChildren(h("p", { class: "muted" }, `Saving ${labelName} and running your first encrypted backup…`));
+    const updated = await api("PATCH", "homestead/backup-settings", { folder: folderPath, enabled: true });
+    customIn.value = updated.folder || folderPath;
+    if (updated.recovery_key_set) {
+      await api("POST", "homestead:backup", {});
+      statusOut.replaceChildren(
+        h("div", { class: "banner", style: "margin-top: 10px" },
+          `✓ Backups are saving to ${labelName} (${updated.folder}) and your first encrypted backup is complete.`),
+      );
+    } else {
+      statusOut.replaceChildren(
+        h("div", { class: "banner", style: "margin-top: 10px" },
+          `✓ Backup folder saved to ${labelName} (${updated.folder}).`),
+      );
+    }
+  };
+
+  const onLocalhost = location.protocol === "http:";
+
+  return h(
+    "div",
+    {},
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Safety Net: Automatic off-site backups"),
+      h("p", { class: "muted" }, "Your Homestead backs up every day, encrypted with your recovery key before leaving this computer. Saving copies into a cloud-synced folder protects your family's data even if this computer dies."),
+      suggested.length
+        ? h("div", { class: "cloud-grid" },
+            ...suggested.map((sf) => h("div", { class: "cloud-card" },
+              h("div", {},
+                h("strong", {}, sf.name),
+                h("p", { class: "muted", style: "margin: 4px 0 0; font-size: 13px; word-break: break-word" }, sf.path)),
+              h("button", {
+                type: "button",
+                class: "primary",
+                onclick: action(() => chooseFolder(sf.path, sf.name)),
+              }, `Back up to ${sf.name}`))))
+        : h("p", { class: "muted" }, "No synced cloud folder (iCloud Drive, Dropbox, Google Drive, or OneDrive) was found automatically on this computer."),
+      h("div", { class: "row" },
+        h("button", {
+          type: "button",
+          onclick: action(async () => {
+            statusOut.replaceChildren(h("p", { class: "muted" }, "Enabling local backups…"));
+            const updated = await api("PATCH", "homestead/backup-settings", { enabled: true });
+            if (updated.recovery_key_set) {
+              await api("POST", "homestead:backup", {});
+              statusOut.replaceChildren(h("div", { class: "banner", style: "margin-top: 10px" }, `✓ Keeping encrypted backups on this computer (${updated.folder}). Your first backup is done.`));
+            } else {
+              statusOut.replaceChildren(h("div", { class: "banner", style: "margin-top: 10px" }, "✓ Keeping backups on this computer for now. You can pick a cloud folder anytime in Settings."));
+            }
+          }),
+        }, "Keep backups on this computer for now"),
+        h("button", {
+          type: "button",
+          onclick: action(async () => {
+            verifyOut.replaceChildren(h("p", { class: "muted" }, "Testing latest backup…"));
+            const r = await api("POST", "homestead:verifyBackup", recovery ? { recovery_key: recovery } : {});
+            verifyOut.replaceChildren(
+              h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px; display: block" },
+                h("strong", {}, r.ok ? "Backup check passed" : "Backup check needs a backup first"),
+                r.detail ? h("p", { style: "margin: 4px 0 0" }, r.detail) : null),
+            );
+          }),
+        }, "Test latest backup")),
+      h("details", { style: "margin-top: 12px" },
+        h("summary", { class: "muted" }, "Or choose a custom folder"),
+        label("Backup folder path", customIn, "Any existing folder, such as an external drive or synced folder."),
+        h("div", { class: "row" },
+          h("button", {
+            type: "button",
+            onclick: action(async () => {
+              const p = customIn.value.trim();
+              if (!p) throw new Error("Enter a full folder path first.");
+              await chooseFolder(p, "custom folder");
+            }),
+          }, "Save custom folder"))),
+      statusOut,
+      verifyOut),
+    recovery
+      ? h("div", { class: "card" },
+          h("h2", { style: "margin-top: 0" }, `${homesteadTitle(state.homestead, "Your Homestead")} — Emergency recovery key`),
+          h("p", {}, "Write this down or print this page and keep it somewhere safe, like with your passports. It's shown only now. It gets you back in if you lose every device, and it's the only way to open your backups."),
+          h("pre", { class: "key" }, recovery),
+          h("div", { class: "row no-print" },
+            h("button", { type: "button", onclick: (e) => copy(recovery, e.currentTarget) }, "Copy key"),
+            h("button", { type: "button", onclick: () => window.print() }, "Print emergency sheet")),
+          h("label", { class: "choice no-print" }, savedCheck, h("span", {}, "I've saved or printed my recovery key.")))
+      : h("div", { class: "card" },
+          h("h2", { style: "margin-top: 0" }, "Emergency recovery key"),
+          h("p", {}, backupSettings.recovery_key_set
+            ? "Your emergency recovery key is already set. Keep the copy you saved somewhere safe."
+            : "Create an emergency recovery key to turn on encrypted backups and protect your Homestead if you lose every device."),
+          h("div", { class: "row no-print" },
+            h("button", {
+              type: "button",
+              onclick: action(async () => {
+                if (backupSettings.recovery_key_set && !confirm("Make a new recovery key? Backups made before this need the old key.")) return;
+                const r = await api("POST", "homestead:createRecoveryKey", {});
+                wizardState.recoveryKey = r.recovery_key;
+                wizardState.recoveryConfirmed = false;
+                welcomeView();
+              }),
+            }, backupSettings.recovery_key_set ? "Make a new recovery key" : "Create recovery key"))),
+    h("div", { class: "card no-print" },
+      h("h2", { style: "margin-top: 0" }, "Signing in on this device"),
+      h("p", { class: "muted" }, onLocalhost
+        ? "On this computer you're already signed in. If you plan to open a front door so phones can connect, wait and add your passkey at that address—otherwise you can add one here now."
+        : "Add a passkey so you can sign in from this browser later, and from your phone."),
+      h("div", { class: "row" },
+        h("button", {
+          type: "button",
+          onclick: action(async () => {
+            await registerPasskey(person);
+            passkeyOut.replaceChildren(h("p", { class: "check-done" }, "✓ Passkey saved on this device."));
+          }),
+        }, "Add a passkey now")),
+      passkeyOut),
+    h("div", { class: "wizard-footer no-print" },
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", { type: "button", onclick: () => goToStep(3) }, "← Back"),
+        h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home")),
+      h("button", { type: "button", class: "primary", onclick: () => wizardFinish() }, "Finish and go to Home")),
   );
 }
 
@@ -588,7 +1508,7 @@ function signInView() {
     h(
       "div",
       { class: "center" },
-      h("h1", {}, `Sign in to ${state.homestead.display_name || "your Homestead"}`),
+      h("h1", {}, `Sign in to ${homesteadTitle(state.homestead, "your Homestead")}`),
       hint,
       oneTapCard,
       state.homestead.local_sign_in ? h("p", { class: "muted" }, "On the computer that runs your Homestead, open it from the Homestead app to sign in without a passkey.") : null,
@@ -628,13 +1548,17 @@ function qrNode(svgText) {
   return h("div", { class: "qr-box" }, document.importNode(svg, true));
 }
 
-function inviteCard(inv) {
+function inviteCard(inv, { recipientName = "" } = {}) {
   const useLan = !inv.phones_can_reach && inv.lan_qr_svg && inv.lan_invite_link;
   const shownSvg = useLan ? inv.lan_qr_svg : inv.qr_svg;
   const shownLink = useLan ? inv.lan_invite_link : inv.invite_link;
+  const homeLabel = homesteadTitle(state.homestead, "your Homestead");
+  const greeting = recipientName ? `Hi ${recipientName}! ` : "";
+  const friendlyText = `${greeting}You're invited to ${homeLabel} (our private family Homestead). Tap this invite link on your phone to open it — no password needed:\n${shownLink}`;
   return h(
     "div",
     { class: "card" },
+    h("p", { style: "margin: 0 0 10px; font-weight: 600" }, `${homeLabel} — Invite`),
     h(
       "div",
       { class: "qr-wrap" },
@@ -642,12 +1566,14 @@ function inviteCard(inv) {
       h(
         "div",
         { style: "flex: 1 1 240px; min-width: 0" },
-        h("p", {}, "Point a phone camera at the code, or copy this link into a text or email. It works on up to ", inv.max_devices, " devices."),
+        h("p", { style: "margin-top: 0" }, "Point a phone camera at the code, or copy this link into a text or email. It works on up to ", inv.max_devices, " devices."),
         useLan
           ? h("p", { class: "muted" }, "Works on your home Wi-Fi right now. To let phones connect away from home too, ", h("a", { href: "#/front-door" }, "open a front door or Tailscale"), ".")
           : (!inv.phones_can_reach ? h("p", { class: "muted" }, "Phones outside this computer need home Wi-Fi or a front door before they can follow this link. ", h("a", { href: "#/front-door" }, "Open the front door")) : null),
         h("pre", {}, shownLink),
-        h("div", { class: "row" }, h("button", { onclick: (e) => copy(shownLink, e.currentTarget) }, "Copy link")),
+        h("div", { class: "row" },
+          h("button", { type: "button", class: "primary", onclick: (e) => copy(friendlyText, e.currentTarget) }, "Copy friendly text message"),
+          h("button", { type: "button", onclick: (e) => copy(shownLink, e.currentTarget) }, "Copy link")),
       ),
     ),
   );
@@ -700,19 +1626,24 @@ function sharesGrid(shares) {
 }
 
 async function homeView() {
-  const [stats, proposals, outbox, backupSettings, examples, appsRes] = await Promise.all([
+  const [stats, proposals, outbox, backupSettings, examples, appsRes, tasksRes] = await Promise.all([
     api("GET", "homestead/stats"),
     api("GET", "proposals?state=open"),
     api("GET", "notifications?state=pending"),
     api("GET", "homestead/backup-settings").catch(() => null),
     api("GET", "examples").catch(() => ({ results: [] })),
     api("GET", "apps").catch(() => ({ results: [] })),
+    api("GET", "agent-tasks?state=open").catch(() => ({ agent_tasks: [] })),
   ]);
+  const openTasks = Array.isArray(tasksRes?.agent_tasks) ? tasksRes.agent_tasks : (tasksRes?.results || []);
   const banners = [];
   const pwaTip = installPwaBanner(() => route());
   if (pwaTip) banners.push(pwaTip);
   if (proposals.results.length) {
     banners.push(h("div", { class: "banner" }, `${proposals.results.length} suggested ${proposals.results.length === 1 ? "change is" : "changes are"} waiting for you.`, h("a", { class: "button", href: "#/proposals" }, "Review")));
+  }
+  if (openTasks.length) {
+    banners.push(h("div", { class: "banner" }, `${openTasks.length} ${openTasks.length === 1 ? "task is" : "tasks are"} waiting for your AI assistant.`, h("a", { class: "button", href: "#/proposals" }, "Open tasks")));
   }
   if (outbox.results.length) {
     banners.push(h("div", { class: "banner warn" }, `${outbox.results.length} ${outbox.results.length === 1 ? "message is" : "messages are"} ready to send.`, h("a", { class: "button", href: "#/outbox" }, "Send")));
@@ -737,13 +1668,16 @@ async function homeView() {
       { class: "card" },
       h("div", { class: "row", style: "justify-content: space-between; margin-top: 0" },
         h("h2", { style: "margin: 0" }, "Get started"),
-        h("button", { class: "link", onclick: () => { try { localStorage.setItem("homestead.checklist.dismissed", "1"); } catch {} route(); } }, "Hide")),
-      checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.effective_folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings" }, "Backup settings")),
+        h("div", { class: "row", style: "margin-top: 0" },
+          h("a", { class: "button", href: "#/welcome" }, "Open setup wizard"),
+          h("button", { class: "link", onclick: () => { try { localStorage.setItem("homestead.checklist.dismissed", "1"); } catch {} route(); } }, "Hide"))),
+      checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings" }, "Backup settings")),
       checkRow(hasRemote, "Reach from phones and anywhere", hasRemote ? `Open at ${(state.homestead.front_door && state.homestead.front_door.origin) || state.homestead.tailscale_origin || "Tailscale"}.` : (state.homestead.lan_origin ? `On home Wi-Fi at ${state.homestead.lan_origin}. Open a front door or Tailscale to connect away from home too.` : "Set up a front door or Tailscale so your family's phones and invited guests can connect."), h("a", { class: "button primary", href: "#/front-door" }, hasRemote ? "Manage" : "Set up remote access")),
       checkRow(hasFamily, "Add your family", hasFamily ? `${stats.collections.people} people added.` : "Add family members and scan a QR code on their phones to sign them in.", h("a", { class: "button", href: "#/people" }, "People")),
-      checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI agent.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
+      checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI assistant.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
         onclick: action(async () => {
           await api("POST", "apps:installExample", { id: ex.id });
+          await refreshTypes();
           route();
         }),
       }, `Install ${ex.display_name}`))) : h("a", { class: "button", href: "#/apps" }, "Apps")),
@@ -754,7 +1688,7 @@ async function homeView() {
     ? `Reachable on home Wi-Fi at ${state.homestead.lan_origin}.`
     : `Reachable ${({ local: "on this network only", tailscale: `on this network and through Tailscale${state.homestead.tailscale_origin ? ` (${state.homestead.tailscale_origin})` : ""}`, relay: "anywhere, through the front door" })[state.homestead.remote_access] || ""}.`;
   show(
-    h("h1", {}, state.homestead.display_name || "Your Homestead"),
+    h("h1", {}, homesteadTitle(state.homestead, "Your Homestead")),
     h("p", { class: "muted" }, reachText),
     ...banners,
     checklist,
@@ -766,6 +1700,7 @@ async function homeView() {
       "div",
       { class: "grid" },
       h("a", { class: "tile", href: "#/apps" }, h("span", { class: "n" }, stats.apps), "Apps"),
+      h("a", { class: "tile", href: "#/settings?section=agents" }, h("span", { class: "n" }, openTasks.length ? openTasks.length : "AI"), openTasks.length ? "AI assistant tasks" : "AI assistants"),
       h("div", { class: "tile" }, h("span", { class: "n" }, stats.files), "Files"),
     ),
   );
@@ -778,7 +1713,11 @@ function typeOf(name) {
 }
 
 async function collectionView(name, pageToken) {
-  const type = typeOf(name);
+  let type = typeOf(name);
+  if (!type) {
+    await refreshTypes();
+    type = typeOf(name);
+  }
   if (!type) throw new Error(`There's no ${name} here.`);
   const filterIn = h("input", { placeholder: 'merchant == "Costco"', value: sessionStorage.getItem(`filter.${name}`) || "" });
   const table = h("div");
@@ -848,12 +1787,31 @@ async function collectionView(name, pageToken) {
   await load(true);
 }
 
+function formatKind(spec) {
+  if (!spec) return "string";
+  if (typeof spec === "string") return spec;
+  const kind = spec.kind || "string";
+  if (kind === "enum" && Array.isArray(spec.values)) return `enum (${spec.values.join(" | ")})`;
+  if (kind === "reference" && spec.collection) return `reference → ${spec.collection}`;
+  if (kind === "array" && spec.of) return `list of ${formatKind(spec.of)}`;
+  if (kind === "object" && Array.isArray(spec.fields)) {
+    return `object { ${spec.fields.map((f) => `${f.name}: ${formatKind(f)}`).join(", ")} }`;
+  }
+  return kind;
+}
+
 function fieldHint(type) {
-  return type.fields.map((f) => `${f.name}${f.required ? " (required)" : ""}: ${f.kind}${f.values ? ` ${f.values.join("|")}` : ""}${f.collection ? ` → ${f.collection}` : ""}`).join("\n");
+  return type.fields
+    .map((f) => `${f.name}${f.required ? " (required)" : ""}: ${formatKind(f)}`)
+    .join("\n");
 }
 
 async function recordView(name, id) {
-  const type = typeOf(name);
+  let type = typeOf(name);
+  if (!type) {
+    await refreshTypes();
+    type = typeOf(name);
+  }
   if (!type) throw new Error(`There's no ${name} here.`);
   const isNew = id === "new";
   const record = isNew ? null : await api("GET", `${name}/${id}`);
@@ -897,7 +1855,7 @@ async function recordView(name, id) {
       h(
         "div",
         { class: "card" },
-        h("table", {}, h("tbody", {}, ...type.fields.filter((f) => record[f.name] !== undefined).map((f) => h("tr", {}, h("th", {}, title(f.name)), h("td", {}, prettyValue(record[f.name])))),
+        h("table", {}, h("tbody", {}, ...type.fields.filter((f) => record[f.name] !== undefined).map((f) => h("tr", {}, h("th", {}, title(f.name)), h("td", {}, prettyNode(record[f.name])))),
           h("tr", {}, h("th", {}, "Path"), h("td", {}, h("code", {}, record.path))),
           record.delete_time ? h("tr", {}, h("th", {}, "Deleted"), h("td", {}, when(record.delete_time))) : null)),
       ),
@@ -1025,73 +1983,381 @@ async function personView(id) {
 
 // ---------- apps ----------
 
+function separateCollectionName(appKey, collName) {
+  let ns = String(appKey || "app").toLowerCase().replace(/[^a-z0-9_]/g, "_");
+  if (!/^[a-z]/.test(ns)) ns = `a${ns}`;
+  const full = `${ns}_${collName}`;
+  if (full.length <= 48) return full;
+  if (collName.length + 2 <= 48) {
+    let prefix = ns.slice(0, 47 - collName.length).replace(/_+$/, "");
+    if (!prefix) prefix = "a";
+    return `${prefix}_${collName}`;
+  }
+  let prefix = ns.slice(0, 8).replace(/_+$/, "") || "a";
+  return `${prefix}_${collName.slice(0, 47 - prefix.length)}`;
+}
+
+function collectionApprovalSection(appKey, collections, overlapSuggestions, allowChoice) {
+  const colls = Array.isArray(collections) ? collections : [];
+  if (!colls.length) return { el: null, resolutions: () => ({}) };
+  const sugByColl = new Map(
+    (Array.isArray(overlapSuggestions) ? overlapSuggestions : []).map((s) => [s.app_collection, s]),
+  );
+  const picks = new Map();
+  const items = colls.map((c) => {
+    const fieldNames = (c.fields || []).map((f) => f.name).filter(Boolean);
+    const desc = [
+      c.description || "",
+      fieldNames.length ? `Fields: ${fieldNames.join(", ")}` : "",
+    ].filter(Boolean).join(" · ");
+    const sug = sugByColl.get(c.name);
+    let choiceEl = null;
+    if (sug && allowChoice) {
+      const groupName = `overlap-${appKey}-${c.name}`;
+      const shareRadio = h("input", { type: "radio", name: groupName, value: "share", checked: true });
+      const separateRadio = h("input", { type: "radio", name: groupName, value: "separate" });
+      const meshOut = h("div");
+      picks.set(c.name, { shareRadio, sug });
+      choiceEl = h("div", { style: "margin: 8px 0 4px" },
+        h("label", { class: "choice" },
+          shareRadio,
+          h("span", {},
+            h("strong", {}, `Share with ${sug.target_collection}`),
+            h("div", { class: "muted" }, sug.summary || `Combines with your Homestead's existing ${sug.target_collection} collection.`))),
+        h("label", { class: "choice" },
+          separateRadio,
+          h("span", {},
+            h("strong", {}, "Keep separate"),
+            h("div", { class: "muted" }, "Creates its own separate collection in your Homestead."))),
+        h("div", { class: "row", style: "margin-top: 6px" },
+          h("button", {
+            type: "button",
+            onclick: action(async () => {
+              const created = await api("POST", "agent-tasks", {
+                kind: "mesh_schemas",
+                title: `Connect ${appKey}'s ${c.name} with ${sug.target_collection}`,
+                detail: sug.summary || `Map ${appKey}'s ${c.name} collection cleanly onto ${sug.target_collection} in your Homestead.`,
+                context: {
+                  app_id: appKey,
+                  app_collection: c.name,
+                  target_collection: sug.target_collection,
+                  suggested_field_map: sug.field_map || {},
+                },
+              });
+              meshOut.replaceChildren(
+                h("div", { class: "banner", style: "margin-top: 8px" },
+                  h("span", {}, "Queued for your AI assistant."),
+                  h("button", {
+                    type: "button",
+                    onclick: (e) => copy(promptForAgentTask(created), e.currentTarget),
+                  }, "Copy prompt for your AI assistant")),
+              );
+            }),
+          }, "Ask my AI assistant to connect them")),
+        meshOut);
+    }
+    return h("li", { style: "margin-bottom: 8px" },
+      h("strong", {}, c.name),
+      desc ? h("div", { class: "muted" }, desc) : null,
+      choiceEl);
+  });
+  const el = h("div", { style: "margin: 12px 0" },
+    h("p", {}, "Collections this app defines:"),
+    h("ul", {}, ...items));
+  const resolutions = () => {
+    const out = {};
+    for (const [collName, { shareRadio, sug }] of picks.entries()) {
+      if (shareRadio.checked) {
+        out[collName] = {
+          mode: "bind_existing",
+          target_collection: sug.target_collection,
+          field_map: sug.field_map || {},
+        };
+      } else {
+        out[collName] = {
+          mode: "create_separate",
+          target_name: separateCollectionName(appKey, collName),
+        };
+      }
+    }
+    return out;
+  };
+  return { el, resolutions };
+}
+
+function installedAppAdvisory(app, regById, allAdvisories) {
+  const fromReg = regById.get(app.id)?.advisory;
+  if (fromReg) return fromReg;
+  const list = Array.isArray(allAdvisories) ? allAdvisories : [];
+  return list.find((adv) => {
+    if (adv.app_id !== app.id) return false;
+    const patterns = [
+      ...(Array.isArray(adv.versions) ? adv.versions : []),
+      ...(adv.version ? [adv.version] : []),
+    ];
+    if (!patterns.length) return true;
+    return patterns.some((p) => p === "*" || p === "all" || p === app.version);
+  }) || null;
+}
+
 async function appsView() {
-  const [appsRes, approvalsRes, examplesRes] = await Promise.all([
+  const [appsRes, approvalsRes, registryRes] = await Promise.all([
     api("GET", "apps"),
     api("GET", "app-approvals").catch(() => ({ results: [] })),
-    api("GET", "examples").catch(() => ({ results: [] })),
+    api("GET", "registry").catch(() => ({ apps: [], advisories: [], sources: [], offline: true })),
   ]);
   const apps = appsRes.results;
-  const examples = examplesRes.results || [];
+  const registryApps = Array.isArray(registryRes.apps) ? registryRes.apps : [];
+  const registryAdvisories = Array.isArray(registryRes.advisories) ? registryRes.advisories : [];
+  const regById = new Map(registryApps.map((r) => [r.id, r]));
+
   const picker = h("input", { type: "file", webkitdirectory: true, multiple: true });
-  const out = h("div");
+  const folderOut = h("div");
   picker.addEventListener("change", async () => {
-    out.replaceChildren(h("p", { class: "muted" }, "Checking…"));
+    folderOut.replaceChildren(h("p", { class: "muted" }, "Checking…"));
     try {
       const files = await readBundle(picker.files);
       const preview = await api("POST", "apps:previewInstall", { files });
-      out.replaceChildren(installCard(preview, files));
+      folderOut.replaceChildren(installCard(preview, { files }));
     } catch (e) {
-      out.replaceChildren(errorBox(e));
+      folderOut.replaceChildren(errorBox(e));
     }
   });
+
   const approvals = approvalsRes.results;
   const waiting = approvals.filter((a) => a.state === "pending");
   const connected = approvals.filter((a) => a.state === "approved");
   const connectedIds = new Set(connected.map((a) => a.app_key).concat(waiting.map((a) => a.app_key)));
-  const uninstalledExamples = examples.filter((e) => !e.installed);
+  const installedApps = apps.filter((a) => !connectedIds.has(a.id));
+
+  const registryPreviewOut = h("div");
+  const openRegistryPreview = async (entryId) => {
+    registryPreviewOut.replaceChildren(h("div", { class: "card" }, h("p", { class: "muted", style: "margin: 0" }, "Downloading and verifying bundle…")));
+    registryPreviewOut.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    try {
+      const preview = await api("POST", `registry/${encodeURIComponent(entryId)}:preview`, {});
+      registryPreviewOut.replaceChildren(
+        installCard(preview, {
+          registryId: entryId,
+          onCancel: () => registryPreviewOut.replaceChildren(),
+        }),
+      );
+      registryPreviewOut.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (e) {
+      registryPreviewOut.replaceChildren(errorBox(e));
+    }
+  };
+
+  // Surface prominent advisory warning banners for any installed app matching a registry advisory.
+  const activeAdvisories = installedApps
+    .map((a) => ({ app: a, advisory: installedAppAdvisory(a, regById, registryAdvisories) }))
+    .filter((x) => Boolean(x.advisory));
+
+  // Browse apps interactive filter state.
+  let queryText = "";
+  let selectedCategory = "all";
+  const categories = Array.from(
+    new Set(registryApps.map((r) => String(r.category || "").trim().toLowerCase()).filter(Boolean)),
+  ).sort();
+  const catalogGrid = h("div");
+  const filterPillsWrap = h("div", { class: "filter-pills" });
+
+  const renderCategoryPills = () => {
+    const allCats = ["all", ...categories];
+    filterPillsWrap.replaceChildren(
+      ...allCats.map((cat) => h("button", {
+        type: "button",
+        class: `filter-pill${selectedCategory === cat ? " active" : ""}`,
+        onclick: () => {
+          selectedCategory = cat;
+          renderCategoryPills();
+          renderCatalog();
+        },
+      }, cat === "all" ? "All" : title(cat))),
+    );
+  };
+
+  const renderCatalog = () => {
+    const q = queryText.trim().toLowerCase();
+    const filtered = registryApps.filter((entry) => {
+      if (selectedCategory !== "all" && String(entry.category || "").toLowerCase() !== selectedCategory) {
+        return false;
+      }
+      if (!q) return true;
+      const haystack = [
+        entry.display_name,
+        entry.id,
+        entry.summary,
+        entry.author,
+        entry.category,
+        ...(entry.tags || []),
+        ...(entry.collections || []),
+      ].filter(Boolean).join(" ").toLowerCase();
+      return haystack.includes(q);
+    });
+    if (!filtered.length) {
+      catalogGrid.replaceChildren(
+        h("p", { class: "muted" }, registryApps.length ? "No apps match that filter." : "No apps in your configured registries yet."),
+      );
+      return;
+    }
+    catalogGrid.replaceChildren(
+      h("div", { class: "app-grid" }, ...filtered.map((entry) => {
+        const isNative = entry.kind === "native";
+        const sourceRepo = entry.source?.github || entry.registry_source || "";
+        const colls = Array.isArray(entry.collections) ? entry.collections : [];
+        const links = entry.links || {};
+        let actionsEl;
+        if (isNative) {
+          const linkBtns = [];
+          if (links.ios) linkBtns.push(h("a", { class: "button primary", href: links.ios, target: "_blank", rel: "noopener noreferrer" }, "Get for iPhone"));
+          if (links.android) linkBtns.push(h("a", { class: "button primary", href: links.android, target: "_blank", rel: "noopener noreferrer" }, "Get for Android"));
+          if (links.homepage) linkBtns.push(h("a", { class: "button", href: links.homepage, target: "_blank", rel: "noopener noreferrer" }, "Get app"));
+          actionsEl = h("div", {},
+            h("div", { class: "row" }, ...linkBtns),
+            h("p", { class: "muted", style: "font-size: 12px; margin-top: 8px" }, "Runs outside your Homestead and connects when you sign in from the app."));
+        } else if (entry.update_available) {
+          actionsEl = h("div", { class: "row" },
+            h("button", {
+              class: "primary",
+              onclick: action(() => openRegistryPreview(entry.id)),
+            }, `Preview update (${entry.version})`),
+            h("a", { class: "button", href: `#/apps/${encodeURIComponent(entry.id)}` }, "Manage"));
+        } else if (entry.installed_version) {
+          actionsEl = h("div", { class: "row" },
+            h("span", { class: "pill open" }, `Installed (${entry.installed_version})`),
+            h("a", { class: "button", href: `#/apps/${encodeURIComponent(entry.id)}` }, "Manage"));
+        } else {
+          actionsEl = h("div", { class: "row" },
+            h("button", {
+              class: "primary",
+              onclick: action(() => openRegistryPreview(entry.id)),
+            }, "Preview & Install"));
+        }
+        return h("div", { class: "app-card" },
+          h("div", {},
+            h("div", { class: "app-card-head" },
+              h("span", { class: "app-title" }, entry.display_name),
+              h("span", { class: "pill" }, isNative ? "Phone app" : "Web app")),
+            h("p", { class: "muted", style: "margin-top: 4px" }, entry.summary || ""),
+            h("div", { class: "app-meta", style: "margin-top: 8px" },
+              entry.author ? h("span", {}, `@${entry.author}`) : null,
+              sourceRepo ? h("span", {}, h("code", {}, sourceRepo)) : null,
+              entry.version ? h("span", {}, `v${entry.version}`) : null),
+            colls.length
+              ? h("p", { class: "muted", style: "font-size: 13px; margin-top: 8px" },
+                  "Collections: ",
+                  ...colls.flatMap((c, i) => (i > 0 ? [", ", h("code", {}, c)] : [h("code", {}, c)])))
+              : null,
+            entry.advisory
+              ? h("div", { class: "banner warn", style: "margin-top: 10px; padding: 10px 12px; font-size: 13px" },
+                  h("div", {},
+                    h("strong", {}, `Notice (${entry.advisory.severity || "warning"}): `),
+                    entry.advisory.summary || ""))
+              : null),
+          actionsEl);
+      })),
+    );
+  };
+
+  const searchInput = h("input", {
+    type: "search",
+    placeholder: "Search apps by name, collection, or tag…",
+    oninput: (ev) => {
+      queryText = ev.target.value;
+      renderCatalog();
+    },
+  });
+  renderCategoryPills();
+  renderCatalog();
+
   show(
     h("h1", {}, "Apps"),
+    ...activeAdvisories.map(({ app, advisory }) =>
+      h("div", { class: "banner warn", style: "margin-bottom: 12px" },
+        h("div", {},
+          h("strong", {}, `Registry notice for ${app.display_name}${app.version ? ` (${app.version})` : ""}`),
+          h("p", { style: "margin: 4px 0 0" }, advisory.summary || "This app version has an active advisory."),
+          h("p", { class: "muted", style: "margin: 4px 0 0; font-size: 13px" }, "Your family's records are untouched. You can inspect, undo recent changes, or uninstall this app.")),
+        h("div", { class: "row", style: "margin-top: 0" },
+          advisory.url && advisory.url.startsWith("https://")
+            ? h("a", { class: "button", href: advisory.url, target: "_blank", rel: "noopener noreferrer" }, "Read notice")
+            : null,
+          h("a", { class: "button primary", href: `#/apps/${encodeURIComponent(app.id)}` }, "Review or uninstall")))),
     waiting.length ? h("div", {},
       h("h2", {}, "Waiting for you"),
-      ...waiting.map((a) => h("div", { class: "card" },
-        h("p", {}, h("strong", {}, a.display_name), ` · ${a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "unverified app"} · asked by ${a.requested_by.replace("people/", "")}`),
-        h("p", {}, "It wants to:"),
-        h("ul", {}, ...a.permissions.map((p) => h("li", {}, p))),
-        a.approved_scopes.length ? h("p", { class: "muted" }, `Already allowed: ${a.approved_scopes.join(", ")}`) : null,
-        h("p", { class: "muted" }, "Allowing it lets everyone in the family connect it. It acts for whoever connects it, never more than they could do."),
-        h("div", { class: "row" },
-          h("button", { class: "primary", onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:approve`); route(); }) }, "Allow for the family"),
-          h("button", { onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:decline`); route(); }) }, "Don't allow"))))) : null,
+      ...waiting.map((a) => {
+        const schemaPicker = collectionApprovalSection(a.app_key, a.collections, a.overlap_suggestions, true);
+        const originText = a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "connected app";
+        return h("div", { class: "card" },
+          h("p", {}, h("strong", {}, a.display_name), ` · ${originText} · asked by ${a.requested_by.replace("people/", "")}`),
+          h("p", { class: "banner" }, "This phone app runs outside your Homestead. Only share collections you're comfortable sending to it."),
+          h("p", {}, "It wants to:"),
+          h("ul", {}, ...a.permissions.map((p) => h("li", {}, p))),
+          schemaPicker.el,
+          a.approved_scopes.length ? h("p", { class: "muted" }, `Already allowed: ${a.approved_scopes.join(", ")}`) : null,
+          h("p", { class: "muted" }, "Allowing it lets everyone in the family connect it. It acts for whoever connects it, never more than they could do."),
+          h("div", { class: "row" },
+            h("button", {
+              class: "primary",
+              onclick: action(async () => {
+                const collection_resolutions = schemaPicker.resolutions();
+                const payload = Object.keys(collection_resolutions).length ? { collection_resolutions } : {};
+                await api("POST", `app-approvals/${a.app_key}:approve`, payload);
+                await refreshTypes();
+                route();
+              }),
+            }, "Allow for the family"),
+            h("button", { onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:decline`, {}); route(); }) }, "Don't allow")));
+      })) : null,
     connected.length ? h("div", {},
       h("h2", {}, "Phone and web apps"),
       h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...connected.map((a) => h("tr", {},
-        h("td", {}, a.display_name),
-        h("td", { class: "muted" }, a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "Unverified"),
+        h("td", {}, h("a", { href: `#/apps/${a.app_key}` }, a.display_name)),
+        h("td", { class: "muted" }, a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "Connected app"),
         h("td", { class: "muted" }, a.permissions.join("; ")),
         h("td", {}, h("button", { class: "danger", onclick: action(async () => {
           if (!confirm(`Remove ${a.display_name}? Everyone's connections to it stop.`)) return;
           await api("DELETE", `apps/${a.app_key}`);
+          await refreshTypes();
           route();
         }) }, "Remove")))))))) : null,
     h("h2", {}, "Installed apps"),
-    apps.filter((a) => !connectedIds.has(a.id)).length
-      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"), h("th", {}))), h("tbody", {}, ...apps.filter((a) => !connectedIds.has(a.id)).map((a) => h("tr", {}, h("td", {}, h("a", { href: `#/apps/${a.id}` }, a.display_name), a.description ? h("div", { class: "muted" }, a.description) : null), h("td", {}, a.version || "Token only"), h("td", { class: "muted" }, when(a.create_time)), h("td", {}, a.has_pages && a.url ? h("a", { class: "button primary", href: a.url, target: "_blank", rel: "noopener" }, "Open") : null))))))
+    installedApps.length
+      ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"), h("th", {}))), h("tbody", {}, ...installedApps.map((a) => {
+          const reg = regById.get(a.id);
+          const adv = installedAppAdvisory(a, regById, registryAdvisories);
+          return h("tr", {},
+            h("td", {},
+              h("a", { href: `#/apps/${a.id}` }, a.display_name),
+              adv ? [" ", h("span", { class: "pill failed" }, "Notice")] : null,
+              a.description ? h("div", { class: "muted" }, a.description) : null),
+            h("td", {},
+              a.version || "Token only",
+              reg?.update_available ? [" ", h("span", { class: "pill open" }, `Update available (${reg.version})`)] : null),
+            h("td", { class: "muted" }, when(a.create_time)),
+            h("td", {},
+              h("div", { class: "row", style: "margin-top: 0" },
+                reg?.update_available
+                  ? h("button", {
+                      onclick: action(() => openRegistryPreview(a.id)),
+                    }, "Preview update")
+                  : null,
+                a.has_pages && a.url ? h("a", { class: "button primary", href: a.url, target: "_blank", rel: "noopener" }, "Open") : null)));
+        }))))
       : h("p", { class: "muted" }, "No apps yet."),
-    uninstalledExamples.length ? h("div", {},
-      h("h2", {}, "Starter apps"),
-      h("div", { class: "grid" }, ...uninstalledExamples.map((ex) => h("div", { class: "card", style: "margin: 0" },
-        h("strong", {}, ex.display_name),
-        h("p", { class: "muted" }, ex.description || ""),
-        h("div", { class: "row" }, h("button", {
-          class: "primary",
-          onclick: action(async () => {
-            await api("POST", "apps:installExample", { id: ex.id });
-            route();
-          }),
-        }, "Install")))))) : null,
+    h("h2", {}, "Browse apps"),
+    registryRes.offline
+      ? h("p", { class: "banner", style: "margin-bottom: 12px" }, "Couldn't reach GitHub right now — showing built-in apps you can still install offline.")
+      : null,
+    registryPreviewOut,
+    h("div", { class: "catalog-bar" }, searchInput, categories.length ? filterPillsWrap : null),
+    catalogGrid,
+    wishForAppCard({ source: "apps" }),
+    h("h2", {}, "Ask your AI assistant"),
+    await agentTasksSection(),
     h("h2", {}, "Install from a folder"),
-    h("div", { class: "card" }, h("p", {}, "Choose the app's folder (the one with manifest.json). You'll see what it asks for before anything is installed."), picker, out),
+    h("div", { class: "card" }, h("p", {}, "Choose the app's folder (the one with manifest.json). You'll see what it asks for before anything is installed."), picker, folderOut),
   );
 }
 
@@ -1113,55 +2379,352 @@ async function readBundle(fileList) {
   return files;
 }
 
-function installCard(preview, files) {
+function formatFieldMap(fieldMap) {
+  const entries = Object.entries(fieldMap || {});
+  if (!entries.length) return null;
+  return entries.map(([from, to]) => `${from} → ${to}`).join(", ");
+}
+
+function bindingSummaryNode(appLabel, b) {
+  const fieldMapText = formatFieldMap(b.field_map);
+  const defaultsEntries = Object.entries(b.defaults || {});
+  return h(
+    "div",
+    { class: "binding-info" },
+    h(
+      "div",
+      {},
+      h("strong", {}, `${appLabel}'s `),
+      h("code", {}, b.app_collection),
+      " → shared with ",
+      h("a", { href: `#/c/${b.target_collection}` }, h("strong", {}, b.target_collection)),
+      b.schema_version && b.schema_version > 1 ? [" ", h("span", { class: "pill" }, `v${b.schema_version}`)] : null,
+    ),
+    fieldMapText ? h("div", { class: "muted" }, `Fields mapped: ${fieldMapText}`) : null,
+    b.filter ? h("div", { class: "muted" }, `Only items matching: `, h("code", {}, b.filter)) : null,
+    defaultsEntries.length
+      ? h("div", { class: "muted" }, `Defaults on new items: ${defaultsEntries.map(([k, v]) => `${k} = ${prettyValue(v)}`).join(", ")}`)
+      : null,
+  );
+}
+
+function aiDestinationText(aiSettings) {
+  const mode = aiSettings?.mode || "off";
+  if (mode === "local") {
+    const kind = aiSettings?.local_provider?.kind;
+    const label = kind === "lm_studio" ? "LM Studio" : kind === "ollama" ? "Ollama" : "your local AI server";
+    return `Runs privately on this computer via ${label}.`;
+  }
+  if (mode === "cloud") {
+    const kind = aiSettings?.cloud_provider?.kind;
+    const label = { anthropic: "Anthropic", openai: "OpenAI", gemini: "Gemini", openai_compat: "cloud AI" }[kind] || "cloud AI";
+    return `Uses your configured ${label} provider — never sent to the app developer.`;
+  }
+  if (mode === "hybrid") {
+    return "Uses your configured local and cloud AI providers — never sent to the app developer.";
+  }
+  return null;
+}
+
+function aiPrivacySection(aiMeta, hasAiScope, aiSettings) {
+  if (!aiMeta && !hasAiScope) return null;
+  const mode = aiSettings?.mode || "off";
+  const dest = aiDestinationText(aiSettings);
+  const needsAiWarning = Boolean(aiMeta?.required) && mode === "off";
+  return h(
+    "div",
+    { style: "margin-top: 10px" },
+    needsAiWarning
+      ? h("div", { class: "banner warn", style: "display: block" },
+          h("strong", {}, "AI model required"),
+          h("p", { style: "margin: 4px 0 0" }, "This app needs an AI model set up on your Homestead to work. You can configure one in Settings."))
+      : h("div", { class: "banner", style: "display: block" },
+          h("strong", {}, "AI on your Homestead"),
+          h("p", { style: "margin: 4px 0 0" },
+            dest || "AI is turned off on your Homestead right now. Smart features stay off until you turn on a model in Settings.")),
+    aiMeta?.reason
+      ? h("p", { class: "muted", style: "margin: 6px 0 0" }, `Why it uses AI: ${aiMeta.reason}`)
+      : null,
+    aiMeta?.default_local_only
+      ? h("p", { class: "muted", style: "margin: 4px 0 0" }, "Defaults to local AI on this computer only (never sent to cloud providers unless you change it).")
+      : null,
+  );
+}
+
+function installCard(preview, sourceOrFiles) {
+  const opts = sourceOrFiles && (sourceOrFiles.registryId || sourceOrFiles.files)
+    ? sourceOrFiles
+    : { files: sourceOrFiles };
+  const colls = Array.isArray(preview.collections) ? preview.collections : [];
+  const overlaps = Array.isArray(preview.overlap_suggestions) ? preview.overlap_suggestions : [];
+  const isUpgrade = Boolean(preview.current_version);
+  const newScopes = Array.isArray(preview.new_scopes) ? preview.new_scopes : [];
+  const addedCollections = Array.isArray(preview.added_collections) ? preview.added_collections : [];
+  const reviewNotes = Array.isArray(preview.review) ? preview.review : [];
+  const reviewWarnings = reviewNotes.filter((n) => n.level === "warning");
+  const reviewInfos = reviewNotes.filter((n) => n.level !== "warning");
+  const hasUpgradeExpansion = isUpgrade && (newScopes.length > 0 || addedCollections.length > 0);
+  const regEntry = preview.registry_entry || null;
+  const regSrc = regEntry?.source || null;
+  const appId = String(regEntry?.id || preview.app || "app").replace(/^apps\//, "");
+  const schemaPicker = overlaps.length
+    ? collectionApprovalSection(appId, colls, overlaps, true)
+    : null;
+  const aiMeta = preview.ai || null;
+  const hasAiScope = Boolean(aiMeta)
+    || (Array.isArray(preview.permissions) && preview.permissions.some((p) => String(p).includes("AI")))
+    || newScopes.some((s) => s === "ai:use" || s === "ai:vision");
+  const aiBox = h("div");
+  if (hasAiScope) {
+    aiBox.replaceChildren(aiPrivacySection(aiMeta, true, { mode: "off" }));
+    api("GET", "homestead/ai-settings")
+      .then((aiSettings) => {
+        aiBox.replaceChildren(aiPrivacySection(aiMeta, true, aiSettings));
+      })
+      .catch(() => {});
+  }
   return h(
     "div",
     { class: "card" },
-    h("h2", {}, preview.current_version ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
+    h("h2", { style: "margin-top: 0" }, isUpgrade ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
+    regEntry
+      ? h("p", { class: "muted", style: "margin-top: 0; font-size: 13px" },
+          regSrc?.github ? ["Source: ", h("code", {}, `github.com/${regSrc.github}`)] : null,
+          regSrc?.commit ? [" @ ", h("code", { title: regSrc.commit }, regSrc.commit.slice(0, 12))] : null,
+          regSrc?.path && regSrc.path !== "." ? [" (", h("code", {}, regSrc.path), ")"] : null,
+          regEntry.bundle_sha256 ? [" · SHA-256 ", h("code", { title: regEntry.bundle_sha256 }, `${regEntry.bundle_sha256.slice(0, 16)}…`)] : null)
+      : null,
+    h("p", { class: "banner" }, "Runs privately inside your Homestead. Its server code has no internet access, and its pages are restricted to your Homestead."),
+    aiBox,
+    hasUpgradeExpansion
+      ? h("div", { class: "banner warn", style: "margin-top: 10px" },
+          h("div", {},
+            h("strong", {}, "This update asks for more access"),
+            newScopes.length ? h("p", { style: "margin: 6px 0 0" }, `New permissions: ${newScopes.join(", ")}`) : null,
+            addedCollections.length ? h("p", { style: "margin: 4px 0 0" }, `Additional collections: ${addedCollections.join(", ")}`) : null))
+      : null,
     h("p", {}, "It will be able to:"),
     h("ul", {}, ...preview.permissions.map((p) => h("li", {}, p))),
-    (preview.review || []).length
-      ? h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...preview.review.map((n) => h("li", {}, n.message)))))
+    schemaPicker
+      ? schemaPicker.el
+      : (colls.length
+          ? h("div", {},
+              h("p", {}, "Collections it defines:"),
+              h("ul", {}, ...colls.map((c) => h("li", {},
+                h("code", {}, c.name),
+                c.description ? ` — ${c.description}` : "",
+                c.status === "conflict" || c.overlaps ? [" ", h("span", { class: "pill failed" }, "Overlaps existing")] : null))))
+          : null),
+    reviewWarnings.length
+      ? h("div", { class: "banner warn", style: "margin-top: 10px" },
+          h("div", {},
+            h("strong", {}, "The steward's warnings"),
+            h("ul", {}, ...reviewWarnings.map((n) => h("li", {}, n.message)))))
       : null,
-    preview.new_scopes.length && preview.current_version ? h("p", { class: "banner warn" }, `New in this version: ${preview.new_scopes.join(", ")}`) : null,
-    h("div", { class: "row" }, h("button", {
-      class: "primary",
-      onclick: action(async () => {
-        const app = await api("POST", "apps:install", { files });
-        location.hash = `#/apps/${app.id}`;
-      }),
-    }, preview.current_version ? "Upgrade" : "Install")),
+    reviewInfos.length
+      ? h("div", { class: "banner", style: "margin-top: 10px" },
+          h("div", {},
+            h("strong", {}, "Review notes"),
+            h("ul", {}, ...reviewInfos.map((n) => h("li", {}, n.message)))))
+      : null,
+    h("div", { class: "row" },
+      h("button", {
+        class: "primary",
+        onclick: action(async () => {
+          const collection_resolutions = schemaPicker ? schemaPicker.resolutions() : {};
+          const hasRes = Object.keys(collection_resolutions).length > 0;
+          let app;
+          if (opts.registryId) {
+            app = await api(
+              "POST",
+              `registry/${encodeURIComponent(opts.registryId)}:install`,
+              hasRes ? { collection_resolutions } : {},
+            );
+          } else {
+            const payload = hasRes ? { files: opts.files, collection_resolutions } : { files: opts.files };
+            app = await api("POST", "apps:install", payload);
+          }
+          await refreshTypes();
+          location.hash = `#/apps/${app.id}`;
+        }),
+      }, isUpgrade ? "Upgrade" : "Install"),
+      opts.onCancel ? h("button", { onclick: opts.onCancel }, "Cancel") : null),
   );
 }
 
 async function appView(id) {
-  const [app, versions, runs] = await Promise.all([
+  const isAdmin = state.me?.role === "admin";
+  const [app, versions, runs, bindingsRes] = await Promise.all([
     api("GET", `apps/${id}`),
     api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
     api("GET", `apps/${id}/runs`).catch(() => ({ results: [] })),
+    api("GET", `bindings?app=${encodeURIComponent(id)}`).catch(() => ({ results: [] })),
   ]);
+  const declared = Array.isArray(app.collections) ? app.collections : [];
+  const bindings = Array.isArray(bindingsRes.results) ? bindingsRes.results : [];
+  const usesAi = Array.isArray(app.scopes) && app.scopes.some((s) => s === "ai:use" || s === "ai:vision");
+  const [aiPolicy, aiSettings] = isAdmin && usesAi
+    ? await Promise.all([
+        api("GET", `apps/${encodeURIComponent(id)}/ai-policy`).catch(() => null),
+        api("GET", "homestead/ai-settings").catch(() => ({ mode: "off", default_daily_calls_local: 100, default_daily_calls_cloud: 50 })),
+      ])
+    : [null, null];
+  const aiPolicyStatus = h("span", { class: "muted", style: "margin-left: 8px" });
+  const aiPolicyCard = (() => {
+    if (!isAdmin || !usesAi || !aiPolicy) return null;
+    const localOnlyCb = h("input", {
+      type: "checkbox",
+      checked: Boolean(aiPolicy.local_only),
+      onchange: action(async () => {
+        aiPolicyStatus.textContent = "Saving…";
+        const updated = await api("PATCH", `apps/${encodeURIComponent(id)}/ai-policy`, {
+          local_only: localOnlyCb.checked,
+        });
+        aiPolicy.local_only = updated.local_only;
+        aiPolicyStatus.textContent = updated.local_only
+          ? "Locked to local AI on this computer."
+          : "Allowed to use your Homestead's configured AI provider.";
+      }),
+    });
+    const usedCalls = aiPolicy.usage_today?.call_count ?? 0;
+    const defaultLimit = (aiPolicy.local_only || aiSettings?.mode === "local")
+      ? (aiSettings?.default_daily_calls_local ?? 100)
+      : (aiSettings?.default_daily_calls_cloud ?? 50);
+    const effectiveLimit = aiPolicy.daily_call_limit ?? defaultLimit;
+    const totalTokens = (aiPolicy.usage_today?.input_tokens ?? 0) + (aiPolicy.usage_today?.output_tokens ?? 0);
+    return [
+      h("h2", {}, "AI privacy & usage"),
+      h("div", { class: "card" },
+        h("label", { class: "choice" },
+          localOnlyCb,
+          h("span", {},
+            h("strong", {}, "Keep AI on this computer only (local-only)"),
+            h("br"),
+            h("span", { class: "muted" }, "Blocks this app from ever using cloud AI models. If no local model is set up, its AI requests will be refused instead of falling back to the cloud."))),
+        h("p", { class: "muted", style: "margin: 10px 0 0" },
+          `Today's usage: ${usedCalls} / ${effectiveLimit} calls`,
+          totalTokens > 0 ? ` (${totalTokens.toLocaleString()} tokens)` : "",
+          aiPolicyStatus)),
+    ];
+  })();
+  const undoOut = h("div");
+  const countLabel = (n, verb) => `${verb} ${n} ${n === 1 ? "record" : "records"}`;
+  const undoSummary = (res) => {
+    const parts = [];
+    if (res.restored) parts.push(countLabel(res.restored, "restore"));
+    if (res.deleted) parts.push(countLabel(res.deleted, "remove"));
+    return parts.join(" and ");
+  };
+  const startUndo = action(async () => {
+    undoOut.replaceChildren(h("p", { class: "muted" }, "Checking changes from this app…"));
+    const preview = await api("POST", `apps/${encodeURIComponent(id)}:undoChanges`, { dry_run: true });
+    const total = (preview.restored || 0) + (preview.deleted || 0);
+    if (!total) {
+      undoOut.replaceChildren(h("p", { class: "muted" }, "No changes from this app to undo."));
+      return;
+    }
+    const records = Array.isArray(preview.records) ? preview.records : [];
+    const shown = records.slice(0, 15);
+    const extra = records.length - shown.length;
+    undoOut.replaceChildren(
+      h("div", { class: "banner warn", style: "margin-top: 10px; display: block" },
+        h("strong", {}, `Ready to ${undoSummary(preview)}`),
+        h("p", { style: "margin: 6px 0" },
+          `This will ${undoSummary(preview)} touched by ${app.display_name}. Every undo step is saved in your Homestead's history.`),
+        shown.length
+          ? h("ul", { style: "margin: 6px 0" },
+              ...shown.map((rec) => h("li", {}, h("code", {}, rec))),
+              extra > 0 ? h("li", { class: "muted" }, `…and ${extra} more`) : null)
+          : null,
+        h("div", { class: "row" },
+          h("button", {
+            class: "danger",
+            onclick: action(async () => {
+              undoOut.replaceChildren(h("p", { class: "muted" }, "Undoing changes…"));
+              const result = await api("POST", `apps/${encodeURIComponent(id)}:undoChanges`, { dry_run: false });
+              await refreshTypes();
+              const doneParts = [];
+              if (result.restored) doneParts.push(`restored ${result.restored} ${result.restored === 1 ? "record" : "records"}`);
+              if (result.deleted) doneParts.push(`removed ${result.deleted} ${result.deleted === 1 ? "record" : "records"}`);
+              undoOut.replaceChildren(
+                h("p", { class: "banner", style: "margin-top: 10px" },
+                  doneParts.length
+                    ? `Done — ${doneParts.join(" and ")}.`
+                    : "No changes from this app to undo."));
+            }),
+          }, "Confirm undo"),
+          h("button", {
+            onclick: () => undoOut.replaceChildren(),
+          }, "Cancel"))),
+    );
+  });
   show(
     h("p", {}, h("a", { href: "#/apps" }, "← Apps")),
     h("h1", {}, app.display_name),
-    h("p", { class: "muted" }, app.version ? `Version ${app.version}` : "An app with a token, not an installed bundle"),
+    h("p", { class: "muted" }, app.version ? `Version ${app.version}` : "Connected app"),
     app.description ? h("p", {}, app.description) : null,
     app.has_pages && app.url ? h("div", { class: "row" }, h("a", { class: "button primary", href: app.url, target: "_blank", rel: "noopener" }, "Open")) : null,
     h("h2", {}, "It can"),
     h("ul", {}, ...app.scopes.map((s) => h("li", {}, h("code", {}, s)))),
+    aiPolicyCard,
+    h("h2", {}, "Data & connections"),
+    h(
+      "div",
+      { class: "card" },
+      h("p", { style: "margin-top: 0" },
+        h("strong", {}, "Collections this app defines"),
+        app.schema_version ? [" ", h("span", { class: "pill" }, `Schema v${app.schema_version}`)] : null),
+      declared.length
+        ? h("ul", {}, ...declared.map((c) => {
+            const fieldSummary = (c.fields || []).map((f) => `${f.name} (${formatKind(f)})`).join(", ");
+            return h("li", { style: "margin-bottom: 8px" },
+              h("strong", {}, c.name),
+              c.description ? ` — ${c.description}` : "",
+              fieldSummary ? h("div", { class: "muted" }, `Fields: ${fieldSummary}`) : null);
+          }))
+        : h("p", { class: "muted" }, "This app uses existing collections and doesn't define its own."),
+      h("p", {}, h("strong", {}, "Connected collections")),
+      bindings.length
+        ? h("div", {}, ...bindings.map((b) => h(
+            "div",
+            { class: "binding-row" },
+            bindingSummaryNode(app.display_name, b),
+            h("button", {
+              class: "danger",
+              onclick: action(async () => {
+                if (!confirm(`Unlink ${app.display_name}'s "${b.app_collection}" from "${b.target_collection}"? Your household records stay safe, and the app will stop reading or writing through this link.`)) return;
+                await api("DELETE", `bindings/${encodeURIComponent(b.id)}`);
+                await refreshTypes();
+                route();
+              }),
+            }, "Unlink"),
+          )))
+        : h("p", { class: "muted", style: "margin-bottom: 0" }, "No collection connections right now."),
+    ),
     versions.results.length > 1
-      ? [h("h2", {}, "Versions"), h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...versions.results.map((v) => h("tr", {}, h("td", {}, v.version), h("td", { class: "muted" }, when(v.install_time || v.create_time)), h("td", {}, v.version === app.version ? "Installed" : h("button", { onclick: action(async () => { await api("POST", `apps/${id}:rollback`, { version: v.version }); route(); }) }, "Switch to this")))))))]
+      ? [h("h2", {}, "Versions"), h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...versions.results.map((v) => h("tr", {}, h("td", {}, v.version), h("td", { class: "muted" }, when(v.install_time || v.create_time)), h("td", {}, v.version === app.version ? "Installed" : h("button", { onclick: action(async () => { await api("POST", `apps/${id}:rollback`, { version: v.version }); await refreshTypes(); route(); }) }, "Switch to this")))))))]
       : null,
     h("h2", {}, "Recent runs"),
     runs.results.length
       ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...runs.results.slice(0, 20).map((r) => h("tr", {}, h("td", {}, r.handler), h("td", {}, h("span", { class: `pill ${r.status === "failed" ? "failed" : ""}` }, r.status)), h("td", { class: "muted" }, `${words(r.event_type)} · ${when(r.start_time)}`), h("td", {}, h("details", {}, h("summary", {}, "Details"), h("pre", {}, [r.error, ...(r.logs || []), r.result !== undefined ? JSON.stringify(r.result, null, 2) : ""].filter(Boolean).join("\n")))))))))
       : h("p", { class: "muted" }, "No runs yet."),
+    isAdmin
+      ? [
+          h("h2", {}, "Undo changes"),
+          h("div", { class: "card" },
+            h("p", { style: "margin-top: 0" }, `Revert records created, edited, or deleted by ${app.display_name}. You'll see what will change before anything is undone.`),
+            h("div", { class: "row" },
+              h("button", { onclick: startUndo }, "Undo recent changes")),
+            undoOut),
+        ]
+      : null,
     h("h2", {}, "Remove"),
     h(
       "div",
       { class: "row" },
       h("button", { onclick: action(async () => { const data = await api("GET", `apps/${id}:exportData`); download(`${id}-data.json`, JSON.stringify(data, null, 2)); }) }, "Download its data"),
-      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name}? Its notes on your records stay.`)) return; await api("POST", `apps/${id}:uninstall`, { data: "keep" }); location.hash = "#/apps"; }) }, "Uninstall"),
-      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name} and remove everything it added?`)) return; await api("POST", `apps/${id}:uninstall`, { data: "delete" }); location.hash = "#/apps"; }) }, "Uninstall and remove its data"),
+      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name}? Its notes on your records stay.`)) return; await api("POST", `apps/${id}:uninstall`, { data: "keep" }); await refreshTypes(); location.hash = "#/apps"; }) }, "Uninstall"),
+      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name} and remove everything it added?`)) return; await api("POST", `apps/${id}:uninstall`, { data: "delete" }); await refreshTypes(); location.hash = "#/apps"; }) }, "Uninstall and remove its data"),
     ),
   );
 }
@@ -1182,9 +2745,96 @@ async function proposalsView() {
   const list = (items) => h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...items.map((p) => h("tr", {}, h("td", {}, h("a", { href: `#/proposals/${p.id}` }, p.title)), h("td", {}, h("span", { class: `pill ${p.state}` }, p.state)), h("td", { class: "muted" }, `${p.proposer} · ${when(p.create_time)}`))))));
   show(
     h("h1", {}, "Proposals"),
-    h("p", { class: "muted" }, "Agents and family members suggest changes here. Nothing happens until you approve."),
+    h("p", { class: "muted" }, "AI assistants and family members suggest changes here. Nothing happens until you approve."),
     open.length ? list(open) : h("p", {}, "Nothing waiting."),
+    h("h2", {}, "Agent tasks"),
+    await agentTasksSection(),
     rest.length ? [h("h2", {}, "Earlier"), list(rest)] : null,
+  );
+}
+
+function renderSchemaMigrationPreview(preview) {
+  const changes = Array.isArray(preview.changes) ? preview.changes : [];
+  const bindings = Array.isArray(preview.bindings) ? preview.bindings : [];
+  const colls = Array.isArray(preview.collections) ? preview.collections : [];
+  const tier = String(preview.tier || "").toLowerCase();
+  const tierLabel = tier === "breaking"
+    ? "Breaking change — needs your approval"
+    : tier === "additive"
+      ? "Additive update"
+      : "Schema update";
+  const fromVer = preview.from_version ? `v${preview.from_version} → ` : "";
+  const toVer = preview.schema_version ? `v${preview.schema_version}` : "";
+  return h(
+    "div",
+    { class: "card" },
+    h("p", { style: "margin-top: 0" },
+      h("strong", {}, preview.app_id || "App"),
+      " wants to update its data layout ",
+      toVer ? h("code", {}, `${fromVer}${toVer}`) : null,
+      " ",
+      h("span", { class: `pill ${tier === "breaking" ? "failed" : "open"}` }, tierLabel)),
+    changes.length
+      ? h("ul", {}, ...changes.map((c) => {
+          const cTier = String(c.tier || "").toLowerCase();
+          return h("li", { style: "margin-bottom: 6px" },
+            h("span", { class: `pill ${cTier === "breaking" ? "failed" : "open"}` }, cTier === "breaking" ? "Breaking" : "Additive"),
+            " ",
+            c.summary || `${c.collection}${c.field ? `.${c.field}` : ""}: ${words(String(c.kind || "changed"))}`);
+        }))
+      : h("p", { class: "muted" }, "No field-level changes listed."),
+    bindings.length
+      ? [
+          h("p", {}, h("strong", {}, "How it will connect to your Homestead's data:")),
+          ...bindings.map((b) => h("div", { class: "binding-row" }, bindingSummaryNode(preview.app_id || "App", b))),
+        ]
+      : null,
+    colls.length
+      ? h("details", { style: "margin-top: 10px" },
+          h("summary", { class: "muted" }, `Inspect ${colls.length} updated ${colls.length === 1 ? "collection" : "collections"}`),
+          h("ul", {}, ...colls.map((c) => h("li", {},
+            h("strong", {}, c.name),
+            " — ",
+            (c.fields || []).map((f) => `${f.name} (${formatKind(f)})`).join(", ")))))
+      : null,
+  );
+}
+
+function renderUpsertBindingPreview(preview) {
+  const b = preview.binding || {};
+  const fieldEntries = Object.entries(b.field_map || {});
+  const defaultsEntries = Object.entries(b.defaults || {});
+  const samples = Array.isArray(preview.sample_projections) ? preview.sample_projections : [];
+  return h(
+    "div",
+    { class: "card" },
+    h("p", { style: "margin-top: 0" },
+      h("strong", {}, `${b.app_id || "This app"}'s `),
+      h("code", {}, b.app_collection || ""),
+      " will share data with ",
+      h("a", { href: `#/c/${b.target_collection || ""}` }, h("strong", {}, b.target_collection || "")),
+      b.schema_version ? [" ", h("span", { class: "pill" }, `v${b.schema_version}`)] : null),
+    preview.replaces_binding
+      ? h("p", { class: "muted" }, `This replaces its existing connection to "${preview.replaces_binding.target_collection}".`)
+      : null,
+    h("p", {}, h("strong", {}, "Field mapping")),
+    fieldEntries.length
+      ? h("div", { class: "table" },
+          h("table", {},
+            h("thead", {}, h("tr", {}, h("th", {}, "App field"), h("th", {}, "Household field"))),
+            h("tbody", {}, ...fieldEntries.map(([from, to]) => h("tr", {}, h("td", {}, h("code", {}, from)), h("td", {}, h("code", {}, to)))))))
+      : h("p", { class: "muted" }, "Fields match directly without renaming."),
+    b.filter
+      ? h("p", {}, h("strong", {}, "Filter: "), "Only includes items matching ", h("code", {}, b.filter))
+      : null,
+    defaultsEntries.length
+      ? h("p", {}, h("strong", {}, "Defaults on new items: "), defaultsEntries.map(([k, v]) => `${k} = ${prettyValue(v)}`).join(", "))
+      : null,
+    samples.length
+      ? h("details", { style: "margin-top: 10px" },
+          h("summary", { class: "muted" }, `Preview ${samples.length} sample ${samples.length === 1 ? "record" : "records"} as the app will see them`),
+          ...samples.map((rec) => h("div", { class: "card" }, prettyNode(rec))))
+      : null,
   );
 }
 
@@ -1192,17 +2842,35 @@ async function proposalView(id) {
   const p = await api("GET", `proposals/${id}`);
   const reason = h("input", { placeholder: "Optional" });
   let preview;
-  const changes = Array.isArray(p.preview) ? p.preview : p.preview && Array.isArray(p.preview.changes) ? p.preview.changes : null;
-  if (changes) {
-    preview = changes.map((c) =>
-      h("div", { class: "card" }, h("p", {}, h("strong", {}, title(c.op)), " ", h("code", {}, c.path)),
-        h("div", { class: "grid" },
-          c.before ? h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(c.before, null, 2))) : null,
-          c.after ? h("div", {}, h("p", { class: "muted" }, "After"), h("pre", {}, JSON.stringify(c.after, null, 2))) : null)));
-  } else if (p.preview && p.preview.permissions) {
-    preview = h("div", { class: "card" }, h("p", {}, `${p.preview.display_name} ${p.preview.version}${p.preview.current_version ? ` (now ${p.preview.current_version})` : ""} will be able to:`), h("ul", {}, ...p.preview.permissions.map((x) => h("li", {}, x))));
+  if (p.kind === "schema_migration" && p.preview) {
+    preview = renderSchemaMigrationPreview(p.preview);
+  } else if (p.kind === "upsert_binding" && p.preview) {
+    preview = renderUpsertBindingPreview(p.preview);
+  } else if (p.kind === "app_install" && p.preview && p.preview.permissions) {
+    const colls = Array.isArray(p.preview.collections) ? p.preview.collections : [];
+    preview = h("div", { class: "card" },
+      h("p", {}, `${p.preview.display_name} ${p.preview.version}${p.preview.current_version ? ` (now ${p.preview.current_version})` : ""} will be able to:`),
+      h("ul", {}, ...p.preview.permissions.map((x) => h("li", {}, x))),
+      colls.length
+        ? [
+            h("p", {}, "Collections it defines:"),
+            h("ul", {}, ...colls.map((c) => h("li", {}, h("code", {}, c.name), c.description ? ` — ${c.description}` : ""))),
+          ]
+        : null,
+      (p.preview.review || []).length
+        ? h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...p.preview.review.map((n) => h("li", {}, n.message)))))
+        : null);
   } else {
-    preview = h("pre", {}, JSON.stringify(p.preview, null, 2));
+    const changes = Array.isArray(p.preview) ? p.preview : p.preview && Array.isArray(p.preview.changes) ? p.preview.changes : null;
+    if (changes) {
+      preview = changes.map((c) =>
+        h("div", { class: "card" }, h("p", {}, h("strong", {}, title(c.op)), " ", h("code", {}, c.path)),
+          h("div", { class: "grid" },
+            c.before ? h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(c.before, null, 2))) : null,
+            c.after ? h("div", {}, h("p", { class: "muted" }, "After"), h("pre", {}, JSON.stringify(c.after, null, 2))) : null)));
+    } else {
+      preview = h("pre", {}, JSON.stringify(p.preview, null, 2));
+    }
   }
   show(
     h("p", {}, h("a", { href: "#/proposals" }, "← Proposals")),
@@ -1215,11 +2883,11 @@ async function proposalView(id) {
     p.state === "open"
       ? h("div", { class: "card" },
           h("div", { class: "row" },
-            h("button", { class: "primary", onclick: action(async () => { await api("POST", `proposals/${id}:approve`, {}); route(); }) }, "Approve"),
-            h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:reject`, { reason: reason.value }); route(); }) }, "Turn down")),
+            h("button", { class: "primary", onclick: action(async () => { await api("POST", `proposals/${id}:approve`, {}); await refreshTypes(); refreshBadges(); route(); }) }, "Approve"),
+            h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:reject`, { reason: reason.value }); refreshBadges(); route(); }) }, "Turn down")),
           label("Why turn it down?", reason))
       : null,
-    p.state === "applied" ? h("div", { class: "row" }, h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:revert`, {}); route(); }) }, "Undo")) : null,
+    p.state === "applied" ? h("div", { class: "row" }, h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:revert`, {}); await refreshTypes(); refreshBadges(); route(); }) }, "Undo")) : null,
   );
 }
 
@@ -1253,25 +2921,159 @@ async function outboxView() {
 
 // ---------- settings ----------
 
-async function settingsView() {
-  const [email, events, steward, backupSettings, backups, access] = await Promise.all([
+async function settingsView(query) {
+  const [email, events, steward, aiSettings, aiModels, backupSettings, backups, access, registrySettings] = await Promise.all([
     api("GET", "homestead/email-settings").catch(() => ({})),
     api("GET", "auth-events").catch(() => ({ results: [] })),
     api("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
+    api("GET", "homestead/ai-settings").catch(() => ({ mode: "off", tiers: { fast: { provider: "off", model: "" }, smart: { provider: "off", model: "" }, vision: { provider: "off", model: "" } } })),
+    api("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
     api("GET", "homestead/backup-settings").catch(() => ({})),
     api("GET", "backups").catch(() => ({ results: [] })),
     api("GET", "access-log?days=7").catch(() => ({ results: [] })),
+    api("GET", "homestead/registry-settings").catch(() => ({ sources: ["rambleraptor/homestead2"] })),
   ]);
+  let regSources = Array.isArray(registrySettings.sources) ? [...registrySettings.sources] : ["rambleraptor/homestead2"];
+  const regListEl = h("div");
+  const regIn = h("input", { placeholder: "owner/repo (e.g. alice/homestead-apps)" });
+  const regOut = h("div");
+  const saveRegistrySources = async (nextSources) => {
+    regOut.replaceChildren();
+    const res = await api("PATCH", "homestead/registry-settings", { sources: nextSources });
+    regSources = Array.isArray(res.sources) ? res.sources : nextSources;
+    renderRegSources();
+  };
+  const renderRegSources = () => {
+    regListEl.replaceChildren(
+      regSources.length
+        ? h("div", {}, ...regSources.map((repo) => h("div", { class: "binding-row" },
+            h("code", {}, repo),
+            h("button", {
+              class: "danger",
+              onclick: action(async () => {
+                await saveRegistrySources(regSources.filter((r) => r !== repo));
+              }),
+            }, "Remove"))))
+        : h("p", { class: "muted" }, "No app registries configured."),
+    );
+  };
+  renderRegSources();
   const folderIn = h("input", { value: backupSettings.folder || "" });
   const backupOut = h("div");
+  const verifyKeyIn = h("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: "Optional: paste recovery key to also test full decryption",
+  });
+  const verifyOut = h("div");
+  const suggestedBackupFolders = Array.isArray(backupSettings.suggested_folders)
+    ? backupSettings.suggested_folders
+    : [];
   const stewardOn = h("input", { type: "checkbox", checked: steward.enabled });
-  const modelWhere = h("select", {},
-    h("option", { value: "off", selected: steward.model.where === "off" }, "No model (rules only)"),
-    h("option", { value: "this-computer", selected: steward.model.where === "this-computer" }, "A model on this computer (such as Ollama)"),
-    h("option", { value: "anthropic", selected: steward.model.where === "anthropic" }, "Claude, through Anthropic's API"));
-  const modelUrl = h("input", { value: steward.model.url || "", placeholder: "http://localhost:11434" });
-  const modelName = h("input", { value: steward.model.name || "", placeholder: "Leave empty for the default" });
-  const modelKey = h("input", { type: "password", placeholder: steward.model.api_key_set ? "Saved" : "", autocomplete: "off" });
+  const detectedAiProviders = Array.isArray(aiModels?.providers) ? aiModels.providers : [];
+  const detectedLocalModels = detectedAiProviders.flatMap((p) =>
+    (Array.isArray(p.models) ? p.models : []).map((m) => ({
+      kind: p.kind || "ollama",
+      providerName: p.name || "Local",
+      baseUrl: p.base_url || "",
+      name: typeof m === "string" ? m : m.name,
+      vision: Boolean(typeof m === "object" && m.vision),
+    })),
+  );
+  const currentTiers = aiSettings?.tiers || {};
+  const localKindIn = h("select", {},
+    ...[["ollama", "Ollama"], ["lm_studio", "LM Studio"], ["openai_compat", "OpenAI-compatible"]].map(([v, t]) =>
+      h("option", { value: v, selected: (aiSettings?.local_provider?.kind || "ollama") === v }, t)));
+  const localUrlIn = h("input", {
+    value: aiSettings?.local_provider?.base_url || detectedAiProviders[0]?.base_url || "",
+    placeholder: "http://127.0.0.1:11434",
+  });
+  const cloudKindIn = h("select", {},
+    ...[["anthropic", "Anthropic"], ["openai", "OpenAI"], ["gemini", "Gemini"], ["openai_compat", "OpenAI-compatible"]].map(([v, t]) =>
+      h("option", { value: v, selected: (aiSettings?.cloud_provider?.kind || "anthropic") === v }, t)));
+  const cloudBaseUrlIn = h("input", {
+    value: aiSettings?.cloud_provider?.base_url || "",
+    placeholder: "Optional custom address (leave empty for default)",
+  });
+  const cloudKeyIn = h("input", {
+    type: "password",
+    placeholder: aiSettings?.cloud_provider?.has_api_key ? "Saved" : "Paste your provider API key",
+    autocomplete: "off",
+  });
+  const cloudFastModelIn = h("input", {
+    value: currentTiers.fast?.provider === "cloud" ? (currentTiers.fast.model || "") : "",
+    placeholder: "e.g. claude-haiku-4-5 or gpt-4o-mini",
+  });
+  const cloudSmartModelIn = h("input", {
+    value: currentTiers.smart?.provider === "cloud" ? (currentTiers.smart.model || "") : "",
+    placeholder: "e.g. claude-sonnet-4-5 or gpt-4o",
+  });
+  const cloudVisionModelIn = h("input", {
+    value: currentTiers.vision?.provider === "cloud" ? (currentTiers.vision.model || "") : "",
+    placeholder: "e.g. claude-sonnet-4-5 or gpt-4o",
+  });
+  const makeTierPicker = (tierKey) => {
+    const cur = currentTiers[tierKey] || { provider: "off", model: "" };
+    const sel = h("select", {}, h("option", { value: "off", selected: cur.provider === "off" }, "Off"));
+    let matched = cur.provider === "off";
+    for (const m of detectedLocalModels) {
+      const val = `local||${m.kind}||${m.baseUrl}||${m.name}`;
+      const isCur = cur.provider === "local" && cur.model === m.name;
+      if (isCur) matched = true;
+      sel.append(h("option", { value: val, selected: isCur }, `${m.providerName} — ${m.name}${m.vision ? " (vision)" : ""}`));
+    }
+    if (cur.provider === "local" && cur.model && !matched) {
+      const val = `local||${aiSettings?.local_provider?.kind || "ollama"}||${aiSettings?.local_provider?.base_url || "http://127.0.0.1:11434"}||${cur.model}`;
+      sel.append(h("option", { value: val, selected: true }, `Local — ${cur.model}`));
+      matched = true;
+    }
+    if (cur.provider === "cloud" && cur.model) {
+      sel.append(h("option", { value: `cloud||${cur.model}`, selected: true }, `Cloud — ${cur.model}`));
+    }
+    return sel;
+  };
+  const fastPicker = makeTierPicker("fast");
+  const smartPicker = makeTierPicker("smart");
+  const visionPicker = makeTierPicker("vision");
+  const aiOut = h("div");
+  const computeAiPayloadFromPickers = (overrideLocal) => {
+    const parseSel = (sel, manualModel) => {
+      const v = sel.value;
+      if (v === "off") return { provider: "off", model: "" };
+      if (v.startsWith("cloud||")) return { provider: "cloud", model: v.slice(7) };
+      const parts = v.split("||");
+      return { provider: "local", model: manualModel || parts[3] || "", kind: parts[1], baseUrl: parts[2] };
+    };
+    const f = parseSel(fastPicker);
+    const sm = parseSel(smartPicker);
+    const vi = parseSel(visionPicker);
+    const chosenLocal = [f, sm, vi].find((x) => x.provider === "local");
+    const hasLocal = Boolean(chosenLocal);
+    const hasCloud = [f, sm, vi].some((x) => x.provider === "cloud");
+    const mode = hasLocal && hasCloud ? "hybrid" : hasLocal ? "local" : hasCloud ? "cloud" : "off";
+    const payload = {
+      mode,
+      tiers: {
+        fast: { provider: f.provider, model: f.model },
+        smart: { provider: sm.provider, model: sm.model },
+        vision: { provider: vi.provider, model: vi.model },
+      },
+    };
+    if (overrideLocal) {
+      payload.local_provider = overrideLocal;
+    } else if (chosenLocal?.baseUrl) {
+      payload.local_provider = { kind: chosenLocal.kind || "ollama", base_url: chosenLocal.baseUrl };
+      localKindIn.value = payload.local_provider.kind;
+      localUrlIn.value = payload.local_provider.base_url;
+    } else if (localUrlIn.value.trim()) {
+      payload.local_provider = { kind: localKindIn.value, base_url: localUrlIn.value.trim() };
+    }
+    return payload;
+  };
+  const manualLocalModelIn = h("input", {
+    value: currentTiers.fast?.provider === "local" ? (currentTiers.fast.model || "") : "",
+    placeholder: "e.g. llama3.2",
+  });
   const stewardOut = h("div");
   const nameIn = h("input", { value: state.homestead.display_name || "" });
   const choice = (value, head, text) =>
@@ -1301,6 +3103,21 @@ async function settingsView() {
     const a = document.querySelector('input[name="access"]:checked');
     fdBox.hidden = !a || a.value !== "relay";
   };
+  const appearanceOut = h("div");
+  const settingsAppearance = appearancePicker({
+    initialEmblem: homesteadEmblem(state.homestead),
+    initialAccent: state.homestead.accent_color,
+    onChange: async ({ emblem, accent_color }) => {
+      appearanceOut.replaceChildren();
+      try {
+        state.homestead = await api("PATCH", "homestead", { emblem, accent_color });
+        applyTheme(state.homestead);
+        appearanceOut.replaceChildren(h("p", { class: "muted", style: "margin-bottom: 0" }, "Appearance updated."));
+      } catch (e) {
+        appearanceOut.replaceChildren(errorBox(e));
+      }
+    },
+  });
   show(
     h("h1", {}, "Settings"),
     h("div", { class: "card" },
@@ -1323,11 +3140,17 @@ async function settingsView() {
               : { relay: raw, name: fdName.value.trim(), fingerprint: fdFp.value.trim() };
           }
           state.homestead = await api("PATCH", "homestead", body);
-          $("#brand-name").textContent = state.homestead.display_name;
+          applyTheme(state.homestead);
+          document.title = state.homestead.display_name || "Your Homestead";
           saved.replaceChildren(h("p", {}, "Saved."));
         }),
       }, "Save")),
       saved),
+    h("h2", {}, "Appearance"),
+    h("div", { class: "card" },
+      h("p", { class: "muted", style: "margin-top: 0" }, "Choose the emblem and accent color used across your Homestead's console, Home Launcher, phone icon, and invite pages."),
+      settingsAppearance.el,
+      appearanceOut),
     h("h2", {}, "Email"),
     h("div", { class: "card" },
       h("p", { class: "muted" }, "Optional. With email set up, messages to people with an email address are sent for you."),
@@ -1345,6 +3168,22 @@ async function settingsView() {
       backupSettings.recovery_key_set
         ? h("p", {}, backupSettings.last_backup_time ? `Last backup: ${when(backupSettings.last_backup_time)}. ` : "No backups yet. ", "Your Homestead backs itself up every day, encrypted with your recovery key.")
         : h("p", { class: "banner warn" }, "Make a recovery key to turn on backups."),
+      suggestedBackupFolders.length
+        ? h("div", { style: "margin: 10px 0" },
+            h("p", { class: "muted", style: "margin: 0 0 6px" }, "Detected synced cloud folders (1-click off-site encrypted backups):"),
+            h("div", { class: "row", style: "margin-top: 0" },
+              ...suggestedBackupFolders.map((sf) => h("button", {
+                type: "button",
+                onclick: action(async () => {
+                  const res = await api("PATCH", "homestead/backup-settings", { folder: sf.path, enabled: true });
+                  folderIn.value = res.folder || sf.path;
+                  backupOut.replaceChildren(
+                    h("div", { class: "banner", style: "margin-top: 10px" },
+                      `Backups will now save to ${sf.name} (${res.folder || sf.path}).`),
+                  );
+                }),
+              }, `Use ${sf.name}`))))
+        : null,
       label("Backup folder", folderIn, "Any folder, such as an external drive or a synced folder. Backups are encrypted."),
       h("div", { class: "row" },
         h("button", { onclick: action(async (ev) => { await api("PATCH", "homestead/backup-settings", { folder: folderIn.value.trim() }); ev.currentTarget.textContent = "Saved"; }) }, "Save folder"),
@@ -1357,34 +3196,178 @@ async function settingsView() {
           }),
         }, backupSettings.recovery_key_set ? "Make a new recovery key" : "Make a recovery key")),
       backupOut,
+      h("div", { style: "margin-top: 14px; padding-top: 12px; border-top: 1px solid #EEF0EB" },
+        label("Test latest backup", verifyKeyIn, "Leave empty to check the latest encrypted backup file header, or paste your recovery key to test full decryption and database health without touching live data."),
+        h("div", { class: "row" },
+          h("button", {
+            type: "button",
+            onclick: action(async () => {
+              verifyOut.replaceChildren(h("p", { class: "muted" }, "Testing latest backup…"));
+              const key = verifyKeyIn.value.trim();
+              const r = await api("POST", "homestead:verifyBackup", key ? { recovery_key: key } : {});
+              const sizeNote = r.size_bytes ? ` (${(r.size_bytes / 1048576).toFixed(2)} MB)` : "";
+              const head = r.ok
+                ? (r.decrypted_ok ? "Backup check passed (decrypted & database healthy)" : "Backup file check passed")
+                : "Backup check failed";
+              verifyOut.replaceChildren(
+                h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px; display: block" },
+                  h("strong", {}, head),
+                  r.backup_name ? h("span", { class: "muted" }, ` · ${r.backup_name}${sizeNote}`) : null,
+                  r.detail ? h("p", { style: "margin: 4px 0 0" }, r.detail) : null),
+              );
+            }),
+          }, "Test latest backup")),
+        verifyOut),
       backups.results.length
-        ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...backups.results.slice(0, 10).map((b) => h("tr", {}, h("td", {}, when(b.create_time)), h("td", { class: "muted" }, `${(b.size_bytes / 1048576).toFixed(1)} MB`), h("td", {}, h("a", { href: `/v1/backups/${encodeURIComponent(b.name)}:download` }, "Download")))))))
+        ? h("div", { class: "table", style: "margin-top: 14px" }, h("table", {}, h("tbody", {}, ...backups.results.slice(0, 10).map((b) => h("tr", {}, h("td", {}, when(b.create_time)), h("td", { class: "muted" }, `${(b.size_bytes / 1048576).toFixed(1)} MB`), h("td", {}, h("a", { href: `/v1/backups/${encodeURIComponent(b.name)}:download` }, "Download")))))))
         : null),
     h("h2", {}, "What apps and guests used this week"),
     access.results.length
       ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", {}, "What"), h("th", {}, "Read"), h("th", {}, "Changed"))),
           h("tbody", {}, ...access.results.slice(0, 50).map((a) => h("tr", {}, h("td", {}, a.day), h("td", {}, a.principal), h("td", {}, title(a.collection)), h("td", {}, a.reads), h("td", {}, a.writes))))))
       : h("p", { class: "muted" }, "Nothing yet."),
-    h("h2", { id: "agents" }, "Agents and connected apps"),
+    h("h2", { id: "agents" }, "AI assistants"),
     await agentsCard(),
+    h("h2", {}, "Agent tasks"),
+    await agentTasksSection(),
     await phoneCard(),
+    h("h2", {}, "App registries"),
+    h("div", { class: "card" },
+      h("p", { class: "muted", style: "margin-top: 0" }, "GitHub repositories your Homestead reads when browsing apps. You can add a family or friend group's repository here."),
+      regListEl,
+      h("div", { class: "row" },
+        regIn,
+        h("button", {
+          onclick: action(async () => {
+            const next = regIn.value.trim();
+            if (!next) return;
+            try {
+              await saveRegistrySources([...regSources, next]);
+              regIn.value = "";
+            } catch (e) {
+              regOut.replaceChildren(errorBox(e));
+            }
+          }),
+        }, "Add registry")),
+      regOut),
+    h("h2", {}, "AI models"),
+    h("div", { class: "card" },
+      h("p", { class: "muted", style: "margin-top: 0" }, "Your connected AI assistants (like Claude or ChatGPT) work on their own without configuring anything here. This setting powers smart features inside apps on your Homestead — like sorting groceries or reading receipts — and helps the steward word merge suggestions."),
+      detectedLocalModels.length
+        ? h("div", { class: "steward-detected" },
+            h("p", { style: "margin: 0 0 8px" }, h("strong", {}, "Detected on this computer — no API key needed")),
+            h("div", { class: "row", style: "margin-bottom: 10px" },
+              h("button", {
+                type: "button",
+                onclick: () => {
+                  const first = detectedLocalModels[0];
+                  const firstVision = detectedLocalModels.find((m) => m.vision);
+                  if (first) {
+                    const v = `local||${first.kind}||${first.baseUrl}||${first.name}`;
+                    fastPicker.value = v;
+                    smartPicker.value = v;
+                  }
+                  if (firstVision) {
+                    visionPicker.value = `local||${firstVision.kind}||${firstVision.baseUrl}||${firstVision.name}`;
+                  }
+                },
+              }, "Auto-pick detected local models")))
+        : h("p", { class: "muted" }, "No local models detected on this computer (Ollama or LM Studio). Apps work normally without AI, or you can install Ollama for private in-app AI with no API key."),
+      label("Fast tier (tagging, sorting, steward wording)", fastPicker),
+      label("Smart tier (drafting, complex extraction)", smartPicker),
+      label("Vision tier (scanned receipts, photos, PDFs)", visionPicker),
+      h("div", { class: "row" },
+        h("button", {
+          class: "primary",
+          onclick: action(async (ev) => {
+            aiOut.replaceChildren();
+            const payload = computeAiPayloadFromPickers(null);
+            await api("PATCH", "homestead/ai-settings", payload);
+            ev.currentTarget.textContent = "Saved";
+            aiOut.replaceChildren(h("p", { class: "muted", style: "margin-bottom: 0" }, "AI model settings saved."));
+          }),
+        }, "Save AI models"),
+        h("button", {
+          type: "button",
+          onclick: action(async () => {
+            aiOut.replaceChildren(h("p", { class: "muted" }, "Testing configured AI model…"));
+            const testTier = fastPicker.value !== "off" ? "fast" : smartPicker.value !== "off" ? "smart" : "vision";
+            const r = await api("POST", "homestead/ai-settings:test", { tier: testTier });
+            aiOut.replaceChildren(
+              h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px; display: block" },
+                h("strong", {}, r.ok ? `AI test passed (${r.model || r.tier})` : "AI test failed"),
+                r.ok
+                  ? h("p", { style: "margin: 4px 0 0" }, `Tier: ${r.tier} · Provider: ${r.provider_kind} · ${r.latency_ms} ms`)
+                  : h("p", { style: "margin: 4px 0 0" }, r.error || "Could not reach the configured AI model.")),
+            );
+          }),
+        }, "Test")),
+      h("details", { style: "margin-top: 12px" },
+        h("summary", { class: "muted" }, "Manual local model address"),
+        label("Local runtime", localKindIn),
+        label("Model address (this computer or home network)", localUrlIn),
+        label("Model name for Fast tier", manualLocalModelIn),
+        h("div", { class: "row" },
+          h("button", {
+            type: "button",
+            onclick: action(async (ev) => {
+              const url = localUrlIn.value.trim();
+              const model = manualLocalModelIn.value.trim();
+              if (!url || !model) {
+                aiOut.replaceChildren(h("p", { class: "banner warn" }, "Enter both a local address and a model name."));
+                return;
+              }
+              await api("PATCH", "homestead/ai-settings", {
+                mode: aiSettings?.mode === "cloud" || aiSettings?.mode === "hybrid" ? "hybrid" : "local",
+                local_provider: { kind: localKindIn.value, base_url: url },
+                tiers: { fast: { provider: "local", model } },
+              });
+              ev.currentTarget.textContent = "Saved";
+              settingsView();
+            }),
+          }, "Save local address"))),
+      h("details", { style: "margin-top: 10px", open: (aiSettings?.mode === "cloud" || aiSettings?.mode === "hybrid") ? true : undefined },
+        h("summary", { class: "muted" }, "Advanced: use a cloud AI provider"),
+        h("p", { class: "muted" }, "Optional. Your API key stays only on this computer and is never included in backups or shared with apps."),
+        label("Cloud provider", cloudKindIn),
+        label("API key", cloudKeyIn, aiSettings?.cloud_provider?.has_api_key ? "A key is already saved. Leave blank to keep it." : "Write-only; never shown again after saving."),
+        label("Custom endpoint URL (optional)", cloudBaseUrlIn),
+        label("Fast tier cloud model (optional)", cloudFastModelIn),
+        label("Smart tier cloud model (optional)", cloudSmartModelIn),
+        label("Vision tier cloud model (optional)", cloudVisionModelIn),
+        h("div", { class: "row" },
+          h("button", {
+            type: "button",
+            onclick: action(async (ev) => {
+              const cloudProvider = { kind: cloudKindIn.value };
+              if (cloudBaseUrlIn.value.trim()) cloudProvider.base_url = cloudBaseUrlIn.value.trim();
+              if (cloudKeyIn.value.trim()) cloudProvider.api_key = cloudKeyIn.value.trim();
+              const tiers = {};
+              if (cloudFastModelIn.value.trim()) tiers.fast = { provider: "cloud", model: cloudFastModelIn.value.trim() };
+              if (cloudSmartModelIn.value.trim()) tiers.smart = { provider: "cloud", model: cloudSmartModelIn.value.trim() };
+              if (cloudVisionModelIn.value.trim()) tiers.vision = { provider: "cloud", model: cloudVisionModelIn.value.trim() };
+              const keepLocal = fastPicker.value.startsWith("local||") || smartPicker.value.startsWith("local||") || visionPicker.value.startsWith("local||");
+              await api("PATCH", "homestead/ai-settings", {
+                mode: keepLocal ? "hybrid" : "cloud",
+                cloud_provider: cloudProvider,
+                tiers,
+              });
+              ev.currentTarget.textContent = "Saved";
+              settingsView();
+            }),
+          }, "Save cloud provider"))),
+      aiOut),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },
-      h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
+      h("p", { class: "muted", style: "margin-top: 0" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. When a Fast AI model is configured above, it words suggestions in plain language; otherwise it uses rules only."),
       h("label", { class: "choice" }, stewardOn, h("span", {}, "Look for duplicates")),
-      label("Where its model runs", modelWhere),
-      label("Model address (this computer only)", modelUrl),
-      label("Model name", modelName),
-      label("API key (for Anthropic)", modelKey),
       h("div", { class: "row" },
         h("button", {
           onclick: action(async (ev) => {
-            const model = { where: modelWhere.value, url: modelUrl.value.trim(), name: modelName.value.trim() };
-            if (modelKey.value) model.api_key = modelKey.value;
-            await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+            await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked });
             ev.currentTarget.textContent = "Saved";
           }),
-        }, "Save"),
+        }, "Save steward settings"),
         h("button", {
           onclick: action(async () => {
             const r = await api("POST", "homestead:runSteward", {});
@@ -1396,6 +3379,10 @@ async function settingsView() {
     h("h2", {}, "Sign-ins and access changes"),
     h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...events.results.slice(0, 50).map((e) => h("tr", {}, h("td", { class: "muted" }, when(e.create_time)), h("td", {}, e.actor), h("td", {}, words(e.action.replace(".", " "))), h("td", {}, e.target)))))),
   );
+  if (query && new URLSearchParams(query).get("section") === "agents") {
+    const el = document.getElementById("agents");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 
 boot();
@@ -1484,7 +3471,11 @@ async function frontDoorView(query) {
           onclick: action(async () => {
             testOut.replaceChildren(h("p", { class: "muted" }, "Testing from the Internet…"));
             const r = await api("POST", "homestead/front-door:test", {});
-            testOut.replaceChildren(h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px" }, r.detail || (r.ok ? "Connected." : "Not reachable yet.")));
+            testOut.replaceChildren(
+              h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px; display: block" },
+                h("div", {}, r.detail || (r.ok ? "Connected." : "Not reachable yet.")),
+                !r.ok ? h("p", { style: "margin: 6px 0 0; font-size: 13px" }, "Waiting for DNS to finish propagating (usually 30–60 seconds)… Try testing again in a moment.") : null),
+            );
           }),
         }, "Test connection"),
         meId ? h("button", {
@@ -1692,6 +3683,12 @@ async function frontDoorView(query) {
         h("label", { class: "choice" }, agree, h("span", {}, "I understand this adds about $4 a month to my DigitalOcean bill.")),
       ]
     : [
+        h("div", { class: "checklist-box" },
+          h("strong", {}, "Create your Cloudflare API token in 3 steps"),
+          h("ol", {},
+            h("li", {}, "Open ", h("a", { href: "https://dash.cloudflare.com/profile/api-tokens", target: "_blank", rel: "noopener noreferrer" }, "Cloudflare API Tokens ↗"), " and click Create Token → Create Custom Token."),
+            h("li", {}, "Add two permissions: Zone → DNS → Edit and Account → Cloudflare Tunnel → Edit."),
+            h("li", {}, "Click Create Token, copy it, and paste it below."))),
         label("Cloudflare token", token, tokenHelp),
         h("div", { class: "row" }, checkTokenBtn),
         tokenCheckOut,
@@ -1727,24 +3724,188 @@ async function frontDoorView(query) {
   show(...parts);
 }
 
-// ---------- agents ----------
+// ---------- agents & agent tasks ----------
 
-/// Gives an agent such as Claude Code a token that can build in practice
-/// copies and suggest installs, never install or read real data.
+function promptForAgentTask(task) {
+  const id = task.id || "";
+  const titleText = task.title || "this task";
+  return `Please connect to my Homestead MCP server and call list_agent_tasks to inspect task ${id} ("${titleText}"). Claim it with claim_agent_task, review the schema and context, build or propose the right change in a sandbox, and finish by calling complete_agent_task linked to your proposal.`;
+}
+
+function taskKindLabel(kind) {
+  return ({
+    build_app: "Build app",
+    mesh_schemas: "Connect apps",
+    schema_migration: "Schema migration",
+    custom: "Request",
+  })[kind] || words(String(kind || "task"));
+}
+
+async function agentTasksSection({ allowList = true } = {}) {
+  const kindSel = h("select", {},
+    h("option", { value: "build_app" }, "Build a new app"),
+    h("option", { value: "mesh_schemas" }, "Connect two apps together"),
+    h("option", { value: "custom" }, "Something else"));
+  const titleIn = h("input", {
+    placeholder: 'e.g. "Build a family recipe book" or "Connect MealPlanner to GroceryGo"',
+  });
+  const detailIn = h("textarea", {
+    placeholder: "Optional details (what fields, pages, or connections you want)…",
+    style: "min-height: 76px; font-family: inherit",
+  });
+  const formOut = h("div");
+  const listWrap = h("div");
+
+  const loadList = async () => {
+    if (!allowList) return;
+    const res = await api("GET", "agent-tasks").catch(() => ({ agent_tasks: [] }));
+    const all = Array.isArray(res.agent_tasks) ? res.agent_tasks : (res.results || []);
+    const active = all.filter((t) => t.state === "open" || t.state === "claimed");
+    if (!active.length) {
+      listWrap.replaceChildren(
+        h("p", { class: "muted", style: "margin-bottom: 0" }, "No open tasks right now. Add a request above and hand it off to your AI assistant."),
+      );
+      return;
+    }
+    listWrap.replaceChildren(
+      ...active.map((t) => h("div", { class: "task-row" },
+        h("div", { class: "task-body" },
+          h("div", {},
+            h("span", { class: `pill ${t.kind === "schema_migration" ? "failed" : "open"}` }, taskKindLabel(t.kind)),
+            " ",
+            h("strong", {}, t.title)),
+          t.detail ? h("p", { class: "muted", style: "margin: 4px 0 0; white-space: pre-wrap" }, t.detail) : null,
+          h("div", { class: "task-meta" },
+            h("span", { class: "pill" }, t.state === "claimed" ? `In progress (${t.claimed_by || "assistant"})` : "Waiting"),
+            h("span", {}, `Asked by ${String(t.created_by || "").replace("people/", "")}`),
+            t.create_time ? h("span", {}, when(t.create_time)) : null)),
+        h("div", { class: "row", style: "margin-top: 0" },
+          h("button", {
+            type: "button",
+            class: "primary",
+            onclick: (e) => copy(promptForAgentTask(t), e.currentTarget),
+          }, "Copy prompt for your AI assistant"),
+          state.me?.role === "admin"
+            ? h("button", {
+                type: "button",
+                class: "danger",
+                onclick: action(async () => {
+                  await api("POST", `agent-tasks/${encodeURIComponent(t.id)}:dismiss`, {});
+                  await loadList();
+                }),
+              }, "Dismiss")
+            : null))),
+    );
+  };
+
+  if (allowList) await loadList();
+
+  return h("div", { class: "card" },
+    h("p", { class: "muted", style: "margin-top: 0" }, "Describe what you want in plain English, then copy the prompt into Claude, ChatGPT, or Cursor. No API key needed."),
+    label("What would you like help with?", kindSel),
+    label("Request", titleIn),
+    label("Extra details (optional)", detailIn),
+    h("div", { class: "row" },
+      h("button", {
+        type: "button",
+        class: "primary",
+        onclick: action(async () => {
+          const titleText = titleIn.value.trim();
+          if (!titleText) throw new Error("Type a short request first.");
+          const created = await api("POST", "agent-tasks", {
+            kind: kindSel.value,
+            title: titleText,
+            detail: detailIn.value.trim(),
+            context: {},
+          });
+          titleIn.value = "";
+          detailIn.value = "";
+          formOut.replaceChildren(
+            h("div", { class: "banner", style: "margin-top: 10px" },
+              h("span", {}, `Added "${created.title}" to your assistant's task queue.`),
+              h("button", {
+                type: "button",
+                onclick: (e) => copy(promptForAgentTask(created), e.currentTarget),
+              }, "Copy prompt for your AI assistant")),
+          );
+          if (allowList) await loadList();
+        }),
+      }, "Add task")),
+    formOut,
+    allowList ? h("div", { style: "margin-top: 14px" }, listWrap) : null);
+}
+
+/// Zero-API-key AI assistants onboarding card + connected assistants list.
 async function agentsCard() {
   const list = await api("GET", "agent-connections").catch(() => ({ results: [] }));
+  const mcpUrl = `${location.origin}/mcp`;
+  const cliCmd = `claude mcp add --transport http homestead ${mcpUrl}`;
   const rows = list.results.map((c) => h("tr", {},
     h("td", {}, c.client_name),
     h("td", { class: "muted" }, `by ${c.person.replace("people/", "")} · ${c.last_used_time ? `used ${when(c.last_used_time)}` : `connected ${when(c.create_time)}`}`),
     h("td", {}, c.kind === "app" ? ({ ready: "App · working", waiting: "App · waiting for you, under Apps", declined: "App · not allowed" })[c.access] : c.read_until && new Date(c.read_until) > new Date() ? `Can read ${c.read_scopes.map((s) => words(s.replace(":read", ""))).join(", ")} until ${when(c.read_until)}` : "Builds only"),
     h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); route(); }) }, "Disconnect"))));
+
+  const guideCard = (name, steps, copyLabel, copyValue) => h("div", { class: "assistant-card" },
+    h("div", {},
+      h("strong", {}, name),
+      h("ol", {}, ...steps.map((step) => h("li", {}, step)))),
+    h("div", { class: "row", style: "margin-top: 6px" },
+      h("button", {
+        type: "button",
+        onclick: (e) => copy(copyValue, e.currentTarget),
+      }, copyLabel)));
+
   return h("div", { class: "card" },
-    h("p", {}, "Connect Claude Code or another agent by adding your Homestead's address, then signing in when it asks:"),
-    h("pre", {}, `claude mcp add --transport http homestead ${location.origin}/mcp`),
-    h("p", { class: "muted" }, "Or install the Homestead plugin in Claude Code:"),
-    h("pre", {}, "/plugin marketplace add rambleraptor/homestead2\n/plugin install homestead@homestead"),
-    rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "No agents connected."),
-    h("details", {}, h("summary", {}, "For agents that can't sign in: make a token"), agentCard()));
+    h("p", { style: "margin-top: 0" }, "Connect the AI assistant you already use — no developer API key required. Your assistant signs in to your Homestead, works in a practice copy, and suggests changes you approve under Proposals."),
+    h("div", { class: "row", style: "margin-top: 0" },
+      h("code", {}, mcpUrl),
+      h("button", { type: "button", onclick: (e) => copy(mcpUrl, e.currentTarget) }, "Copy Homestead MCP address")),
+    h("div", { class: "assistant-grid" },
+      guideCard(
+        "Claude",
+        [
+          "Open Settings → Connectors in Claude.",
+          "Add a custom connector and paste your Homestead MCP address.",
+          "Click Connect and sign in to your Homestead when prompted.",
+        ],
+        "Copy MCP address",
+        mcpUrl,
+      ),
+      guideCard(
+        "ChatGPT",
+        [
+          "Open Settings → Connectors (or Apps) in ChatGPT.",
+          "Add a new MCP server using your Homestead MCP address.",
+          "Sign in to your Homestead when prompted to approve access.",
+        ],
+        "Copy MCP address",
+        mcpUrl,
+      ),
+      guideCard(
+        "Cursor",
+        [
+          "Open Cursor Settings → MCP Servers.",
+          "Add an HTTP server with your Homestead MCP address.",
+          "Approve sign-in in your browser when Cursor connects.",
+        ],
+        "Copy MCP address",
+        mcpUrl,
+      ),
+      guideCard(
+        "Claude Code / CLI",
+        [
+          "Paste the command below into your terminal.",
+          "Run Claude Code and sign in to your Homestead when prompted.",
+          "Ask it to check list_agent_tasks or build an app.",
+        ],
+        "Copy CLI command",
+        cliCmd,
+      ),
+    ),
+    h("p", { class: "muted", style: "margin-bottom: 6px" }, "Connected assistants and apps"),
+    rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "No AI assistants connected yet."),
+    h("details", { style: "margin-top: 10px" }, h("summary", {}, "For assistants that can't sign in: make a token"), agentCard()));
 }
 
 function agentCard() {
@@ -1828,14 +3989,33 @@ async function authorizeView(id) {
 async function connectAppView(id, req) {
   const admin = state.me.role === "admin";
   const out = h("div");
+  const reqScopes = String(req.scope || "").split(/\s+/).filter(Boolean);
+  const hasAiScope = Boolean(req.ai) || reqScopes.some((s) => s === "ai:use" || s === "ai:vision");
+  const aiSettings = hasAiScope && admin
+    ? await api("GET", "homestead/ai-settings").catch(() => ({ mode: "off" }))
+    : null;
+  const schemaPicker = collectionApprovalSection(
+    req.app_key || req.client_id,
+    req.collections,
+    req.overlap_suggestions,
+    admin && req.household !== "ready",
+  );
   const decide = (what) => action(async () => {
-    const r = await api("POST", `oauth-requests/${id}:${what}`, {});
+    const payload = {};
+    if (what === "approve") {
+      const collection_resolutions = schemaPicker.resolutions();
+      if (Object.keys(collection_resolutions).length) {
+        payload.collection_resolutions = collection_resolutions;
+      }
+    }
+    const r = await api("POST", `oauth-requests/${id}:${what}`, payload);
+    if (what === "approve") await refreshTypes();
     out.replaceChildren(h("p", {}, what === "approve" ? "Connected. You can go back to the app." : "Not connected."));
     location.href = r.redirect_uri;
   });
-  const who = req.verified
+  const who = req.publisher
     ? h("p", { class: "muted" }, `From ${req.publisher}`)
-    : h("p", { class: "banner warn" }, "Unverified app: it didn't say who publishes it. Only continue if you're testing an app you're building.");
+    : null;
   const household = {
     ready: null,
     pending: h("p", { class: "banner" }, "An admin hasn't allowed this app yet. You can connect now; it starts working once they do."),
@@ -1853,8 +4033,11 @@ async function connectAppView(id, req) {
     h("h1", {}, `Connect ${req.client_name}?`),
     h("div", { class: "card" },
       who,
+      h("p", { class: "banner" }, "This phone app runs outside your Homestead. Only share collections you're comfortable sending to it."),
+      aiSettings ? aiPrivacySection(req.ai || null, hasAiScope, aiSettings) : null,
       h("p", {}, h("strong", {}, req.client_name), " wants to use ", h("strong", {}, state.homestead.display_name || "your Homestead"), " as you. It will be able to:"),
       h("ul", {}, ...req.permissions.map((p) => h("li", {}, p))),
+      schemaPicker.el,
       h("p", { class: "muted" }, "It can never do more than you can."),
       household,
       h("p", { class: "muted" }, `Signing in finishes in ${req.redirect_host}.`),
@@ -1889,7 +4072,7 @@ async function memberView() {
   show(h("div", { class: "home-narrow" },
     h("div", { class: "home-head" },
       h("div", {},
-        h("h1", {}, state.homestead.display_name || "Your Homestead"),
+        h("h1", {}, homesteadTitle(state.homestead, "Your Homestead")),
         h("p", { class: "muted", style: "margin: 0" }, `Signed in as ${who}`)),
       h("div", { class: "row", style: "margin-top: 0" },
         h("button", {
@@ -1906,7 +4089,9 @@ async function memberView() {
       ? appLauncherGrid(apps)
       : h("div", { class: "card" }, h("p", { class: "muted", style: "margin: 0" }, "No apps are installed yet. Once an admin installs an app, it will show up here.")),
     shares.length ? [h("h2", {}, "Shared with you"), sharesGrid(shares)] : null,
-    h("h2", {}, "Connected phone apps and agents"),
+    h("h2", {}, "Ask an AI assistant"),
+    await agentTasksSection({ allowList: false }),
+    h("h2", {}, "Connected phone apps and assistants"),
     rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "None yet."),
     phone));
 }
@@ -1918,7 +4103,7 @@ async function guestView() {
   show(h("div", { class: "home-narrow" },
     h("div", { class: "home-head" },
       h("div", {},
-        h("h1", {}, state.homestead.display_name || "Your Homestead"),
+        h("h1", {}, homesteadTitle(state.homestead, "Your Homestead")),
         h("p", { class: "muted", style: "margin: 0" }, `Signed in as ${who}`)),
       h("button", { onclick: action(async () => { await api("POST", "sessions:signOut", {}); location.reload(); }) }, "Sign out")),
     installPwaBanner(() => guestView()),

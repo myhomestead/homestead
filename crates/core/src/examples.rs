@@ -23,6 +23,11 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../../../examples/grocery-list/style.css"),
     ),
     (
+        "grocery-list",
+        "handlers/categorize.js",
+        include_str!("../../../examples/grocery-list/handlers/categorize.js"),
+    ),
+    (
         "receipt-tagger",
         "app.js",
         include_str!("../../../examples/receipt-tagger/app.js"),

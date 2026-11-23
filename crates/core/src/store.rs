@@ -8,12 +8,13 @@
 //! - `links`: typed relationships between resources, such as
 //!   `receipts/rc1 —paid_by→ transactions/tx1`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::filter::{self, FieldMap};
@@ -133,10 +134,23 @@ pub struct ListResult {
     pub next_page_token: Option<String>,
 }
 
+/// Summary of a 1-click undo of an app's record changes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UndoReport {
+    pub restored: usize,
+    pub deleted: usize,
+    pub records: Vec<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// Folder holding uploaded files, by content hash.
     pub(crate) blob_dir: std::path::PathBuf,
+    /// Optional local `0o600` sidecar file (`<db>.ai-secrets`) holding cloud AI
+    /// API keys strictly outside SQLite and `blob_dir`.
+    pub(crate) ai_secret_path: Option<std::path::PathBuf>,
+    /// In-memory cache of the cloud AI API key (also used for `open_in_memory`).
+    pub(crate) ai_cloud_api_key: Mutex<Option<String>>,
 }
 
 struct Columns;
@@ -164,58 +178,335 @@ pub(crate) fn add_column(conn: &Connection, table: &str, column: &str, decl: &st
     Ok(())
 }
 
+/// Initializes all tables and runs idempotent schema migrations.
+/// Called on startup (`Store::init`) and immediately after `Store::restore_backup`.
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(crate::schema::SCHEMA)?;
+    conn.execute_batch(crate::bindings::SCHEMA)?;
+    conn.execute_batch(crate::auth::SCHEMA)?;
+    conn.execute_batch(crate::blob::SCHEMA)?;
+    conn.execute_batch(crate::app::SCHEMA)?;
+    conn.execute_batch(crate::app::RUNS_SCHEMA)?;
+    conn.execute_batch(crate::share::SCHEMA)?;
+    conn.execute_batch(crate::notify::SCHEMA)?;
+    conn.execute_batch(crate::proposal::SCHEMA)?;
+    conn.execute_batch(crate::agent_tasks::SCHEMA)?;
+    conn.execute_batch(crate::ai::SCHEMA)?;
+    conn.execute_batch(crate::feed::SCHEMA)?;
+    conn.execute_batch(crate::oauth::SCHEMA)?;
+    conn.execute_batch(crate::connect::SCHEMA)?;
+    for (table, column, decl) in [
+        ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("oauth_clients", "logo_uri", "TEXT"),
+        ("oauth_clients", "client_uri", "TEXT"),
+        ("oauth_clients", "permissions", "TEXT"),
+        ("oauth_clients", "extensions", "TEXT"),
+        ("oauth_clients", "fetch_time", "TEXT"),
+        ("oauth_clients", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("oauth_clients", "collections", "TEXT NOT NULL DEFAULT '[]'"),
+        ("oauth_clients", "ai", "TEXT"),
+        ("app_approvals", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("app_approvals", "collections", "TEXT NOT NULL DEFAULT '[]'"),
+        ("app_approvals", "ai", "TEXT"),
+        ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
+        ("agent_connections", "app_key", "TEXT"),
+        ("tokens", "connection", "TEXT"),
+    ] {
+        add_column(conn, table, column, decl)?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Opens the database at `path`. Uploaded files go in a `<path>.files`
-    /// folder beside it.
+    /// folder beside it, and local AI secrets go in `<path>.ai-secrets`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let mut dir = path.as_os_str().to_owned();
         dir.push(".files");
-        Self::init(Connection::open(path)?, dir.into())
+        let mut secret = path.as_os_str().to_owned();
+        secret.push(".ai-secrets");
+        Self::init(Connection::open(path)?, dir.into(), Some(secret.into()))
     }
 
     /// An in-memory database, with files in a fresh temporary folder.
     pub fn open_in_memory() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("homestead-{}", ids::random(12)));
-        Self::init(Connection::open_in_memory()?, dir)
+        Self::init(Connection::open_in_memory()?, dir, None)
     }
 
-    fn init(conn: Connection, blob_dir: std::path::PathBuf) -> Result<Self> {
+    fn init(
+        conn: Connection,
+        blob_dir: std::path::PathBuf,
+        ai_secret_path: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&blob_dir)
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(crate::auth::SCHEMA)?;
-        conn.execute_batch(crate::blob::SCHEMA)?;
-        conn.execute_batch(crate::app::SCHEMA)?;
-        conn.execute_batch(crate::app::RUNS_SCHEMA)?;
-        conn.execute_batch(crate::share::SCHEMA)?;
-        conn.execute_batch(crate::notify::SCHEMA)?;
-        conn.execute_batch(crate::proposal::SCHEMA)?;
-        conn.execute_batch(crate::feed::SCHEMA)?;
-        conn.execute_batch(crate::oauth::SCHEMA)?;
-        conn.execute_batch(crate::connect::SCHEMA)?;
-        for (table, column, decl) in [
-            ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
-            ("oauth_clients", "logo_uri", "TEXT"),
-            ("oauth_clients", "client_uri", "TEXT"),
-            ("oauth_clients", "permissions", "TEXT"),
-            ("oauth_clients", "extensions", "TEXT"),
-            ("oauth_clients", "fetch_time", "TEXT"),
-            ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
-            ("agent_connections", "app_key", "TEXT"),
-            ("tokens", "connection", "TEXT"),
-        ] {
-            add_column(&conn, table, column, decl)?;
-        }
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        ensure_schema(&conn)?;
+        let initial_key = ai_secret_path
+            .as_deref()
+            .and_then(crate::ai::read_secret_file);
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
+            ai_secret_path,
+            ai_cloud_api_key: Mutex::new(initial_key),
         })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("store lock poisoned")
+    }
+
+    /// Lists all collections: built-in `people` first, followed by registered
+    /// custom collections in alphabetical order.
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        let mut out = vec![schema::people_collection()];
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name, type_name, id_prefix, description, fields
+             FROM collections WHERE name != 'people' ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_collection)?;
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Looks up a collection by name (`people` or a registered custom collection).
+    pub fn collection(&self, name: &str) -> Result<Collection> {
+        if name == "people" {
+            return Ok(schema::people_collection());
+        }
+        get_collection_conn(&self.conn(), name)
+    }
+
+    /// Registers a single custom collection.
+    pub fn register_collection(&self, spec: &Collection, actor: &str) -> Result<Collection> {
+        let mut created = self.register_collections(std::slice::from_ref(spec), actor)?;
+        Ok(created.remove(0))
+    }
+
+    /// Transactionally validates and registers a batch of custom collections.
+    /// `Kind::Reference` targets may point to `"people"`, `"blobs"`, an already
+    /// registered collection, or another collection in the same batch.
+    pub fn register_collections(
+        &self,
+        specs: &[Collection],
+        actor: &str,
+    ) -> Result<Vec<Collection>> {
+        let mut normalized = Vec::with_capacity(specs.len());
+        let mut batch_names = HashSet::with_capacity(specs.len());
+        for spec in specs {
+            let coll = schema::normalize_collection_spec(spec)?;
+            if !batch_names.insert(coll.name.clone()) {
+                return Err(Error::AlreadyExists(format!(
+                    "collection \"{}\" is listed more than once",
+                    coll.name
+                )));
+            }
+            normalized.push(coll);
+        }
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for coll in &normalized {
+            if collection_exists_conn(&tx, &coll.name)? {
+                return Err(Error::AlreadyExists(format!(
+                    "collection \"{}\" already exists",
+                    coll.name
+                )));
+            }
+        }
+        for coll in &normalized {
+            for target in schema::reference_targets(coll) {
+                let ok = target == "people"
+                    || target == "blobs"
+                    || batch_names.contains(target)
+                    || collection_exists_conn(&tx, target)?;
+                if !ok {
+                    return Err(Error::invalid(format!(
+                        "collection \"{}\" references unknown collection \"{target}\"",
+                        coll.name
+                    )));
+                }
+            }
+        }
+
+        let now = timefmt::now();
+        for coll in &normalized {
+            let fields_json = serde_json::to_string(&coll.fields)
+                .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+            tx.execute(
+                "INSERT INTO collections (name, type_name, id_prefix, description, fields, created_by, create_time, update_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    coll.name,
+                    coll.type_name,
+                    coll.id_prefix,
+                    coll.description,
+                    fields_json,
+                    actor,
+                    now,
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(normalized)
+    }
+
+    /// Updates an existing custom collection's metadata and fields.
+    pub fn update_collection(&self, spec: &Collection, _actor: &str) -> Result<Collection> {
+        if spec.name == "people" {
+            return Err(Error::FailedPrecondition(
+                "the built-in \"people\" collection cannot be modified".into(),
+            ));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let existing = get_collection_conn(&tx, &spec.name)?;
+        let mut merged = spec.clone();
+        if merged.id_prefix.is_empty() {
+            merged.id_prefix = existing.id_prefix;
+        }
+        if merged.type_name.is_empty() {
+            merged.type_name = existing.type_name;
+        }
+        let updated = schema::normalize_collection_spec(&merged)?;
+        for target in schema::reference_targets(&updated) {
+            let ok = target == "people"
+                || target == "blobs"
+                || target == updated.name
+                || collection_exists_conn(&tx, target)?;
+            if !ok {
+                return Err(Error::invalid(format!(
+                    "collection \"{}\" references unknown collection \"{target}\"",
+                    updated.name
+                )));
+            }
+        }
+        let fields_json = serde_json::to_string(&updated.fields)
+            .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+        let now = timefmt::now();
+        tx.execute(
+            "UPDATE collections
+             SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, update_time = ?6
+             WHERE name = ?1",
+            params![
+                updated.name,
+                updated.type_name,
+                updated.id_prefix,
+                updated.description,
+                fields_json,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Deletes a custom collection when it has no live records.
+    pub fn delete_collection(&self, name: &str) -> Result<()> {
+        self.delete_collection_force(name, false)
+    }
+
+    /// Deletes a custom collection; refuses `"people"` even when `force` is true,
+    /// refuses collections still referenced by another collection (even when `force`
+    /// is true), and refuses collections with live records unless `force` is true.
+    pub fn delete_collection_force(&self, name: &str, force: bool) -> Result<()> {
+        if name == "people" {
+            return Err(Error::FailedPrecondition(
+                "the built-in \"people\" collection cannot be deleted".into(),
+            ));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !collection_exists_conn(&tx, name)? {
+            return Err(Error::NotFound(format!("no collection named \"{name}\"")));
+        }
+        let others: Vec<Collection> = {
+            let mut stmt = tx.prepare(
+                "SELECT name, type_name, id_prefix, description, fields
+                 FROM collections WHERE name != ?1 ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map(params![name], row_to_collection)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            out
+        };
+        for other in &others {
+            if schema::reference_targets(other).contains(&name) {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{name}\" is still referenced by \"{}\"",
+                    other.name
+                )));
+            }
+        }
+        if force {
+            let live_rows: Vec<Resource> = {
+                let mut stmt = tx.prepare(
+                    "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+                     FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map(params![name], row_to_resource)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row??);
+                }
+                out
+            };
+            let now = timefmt::now();
+            for mut rec in live_rows {
+                rec.revision += 1;
+                rec.update_time = now.clone();
+                rec.delete_time = Some(now.clone());
+                log_change(&tx, &rec, "delete", "system", None)?;
+            }
+        } else {
+            let live: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
+                params![name],
+                |r| r.get(0),
+            )?;
+            if live > 0 {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{name}\" still has {live} live record(s)"
+                )));
+            }
+            let bound: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM app_collection_bindings WHERE target_collection = ?1",
+                params![name],
+                |r| r.get(0),
+            )?;
+            if bound > 0 {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{name}\" still has {bound} active app binding(s)"
+                )));
+            }
+        }
+        if force {
+            tx.execute(
+                "DELETE FROM app_collection_bindings WHERE target_collection = ?1",
+                params![name],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM links
+             WHERE substr(from_path, 1, length(?1) + 1) = ?1 || '/'
+                OR substr(to_path, 1, length(?1) + 1) = ?1 || '/'",
+            params![name],
+        )?;
+        tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
+        tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Creates a resource. `id` is optional and caller-chosen (AEP-133).
@@ -226,18 +517,18 @@ impl Store {
         body: Value,
         actor: &str,
     ) -> Result<Resource> {
-        let coll = schema::collection(collection)?;
+        let coll = self.collection(collection)?;
         let id = match id {
             Some(id) => {
                 ids::validate(id)?;
                 id.to_string()
             }
-            None => ids::generate(coll.id_prefix),
+            None => ids::generate(&coll.id_prefix),
         };
         let (owner, data) = split_body(&coll, body, "household")?;
         let now = timefmt::now();
         let res = Resource {
-            collection: coll.name.to_string(),
+            collection: coll.name,
             id,
             owner,
             data,
@@ -282,12 +573,12 @@ impl Store {
     /// Gets a resource. Soft-deleted resources are still returned, with
     /// `delete_time` set, so they can be inspected and restored.
     pub fn get(&self, collection: &str, id: &str) -> Result<Resource> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         get_row(&self.conn(), collection, id)
     }
 
     pub fn list(&self, collection: &str, params: &ListParams) -> Result<ListResult> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         let page_size = match params.max_page_size {
             None | Some(0) => DEFAULT_PAGE_SIZE,
             Some(n) if n < 0 => return Err(Error::invalid("max_page_size must not be negative")),
@@ -360,7 +651,7 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
-        let coll = schema::collection(collection)?;
+        let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let current = get_row(&tx, collection, id)?;
@@ -449,7 +740,7 @@ impl Store {
         actor: &str,
         deleted: bool,
     ) -> Result<Resource> {
-        schema::collection(collection)?;
+        let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let current = get_row(&tx, collection, id)?;
@@ -468,19 +759,25 @@ impl Store {
         if deleted && collection == "people" && is_admin(&current) {
             keep_an_admin(&tx, id)?;
         }
+        let mut data = current.data.clone();
+        if !deleted {
+            coll.validate(&mut data)?;
+        }
         let now = timefmt::now();
         let updated = Resource {
+            data,
             revision: current.revision + 1,
             update_time: now.clone(),
             delete_time: deleted.then_some(now),
             ..current
         };
         tx.execute(
-            "UPDATE records SET revision = ?3, update_time = ?4, delete_time = ?5
+            "UPDATE records SET data = ?3, revision = ?4, update_time = ?5, delete_time = ?6
              WHERE collection = ?1 AND id = ?2",
             params![
                 updated.collection,
                 updated.id,
+                Value::Object(updated.data.clone()).to_string(),
                 updated.revision,
                 updated.update_time,
                 updated.delete_time
@@ -499,12 +796,17 @@ impl Store {
 
     /// Every revision of a resource, newest first.
     pub fn revisions(&self, collection: &str, id: &str) -> Result<Vec<Revision>> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         let conn = self.conn();
         get_row(&conn, collection, id)?;
         let mut stmt = conn.prepare(
             "SELECT revision, op, actor, snapshot, time FROM changes
-             WHERE collection = ?1 AND id = ?2 ORDER BY revision DESC",
+             WHERE collection = ?1 AND id = ?2
+               AND seq >= COALESCE(
+                   (SELECT MAX(seq) FROM changes WHERE collection = ?1 AND id = ?2 AND op = 'create'),
+                   0
+               )
+             ORDER BY revision DESC, seq DESC",
         )?;
         let rows = stmt.query_map(params![collection, id], |r| {
             let revision: i64 = r.get(0)?;
@@ -537,16 +839,284 @@ impl Store {
         Ok(())
     }
 
+    /// Removes a link between two resources, if present.
+    pub fn unlink(&self, from_path: &str, rel: &str, to_path: &str) -> Result<()> {
+        filter::check_path(rel)?;
+        split_path(from_path)?;
+        split_path(to_path)?;
+        self.conn().execute(
+            "DELETE FROM links WHERE from_path = ?1 AND rel = ?2 AND to_path = ?3",
+            params![from_path, rel, to_path],
+        )?;
+        Ok(())
+    }
+
     /// Links touching a resource, as (from, rel, to) triples.
     pub fn links(&self, path: &str) -> Result<Vec<(String, String, String)>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT from_path, rel, to_path FROM links WHERE from_path = ?1 OR to_path = ?1
-             ORDER BY create_time",
-        )?;
-        let rows = stmt.query_map(params![path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        self.links_filtered(path, None, None)
     }
+
+    /// Links touching `path`, optionally filtered by relationship name and
+    /// direction (`"from"`, `"to"`, or `"both"`, defaulting to `"both"`).
+    pub fn links_filtered(
+        &self,
+        path: &str,
+        rel: Option<&str>,
+        direction: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>> {
+        let dir = match direction.filter(|d| !d.is_empty()) {
+            None | Some("both") => "both",
+            Some("from") => "from",
+            Some("to") => "to",
+            Some(other) => {
+                return Err(Error::invalid(format!(
+                    "direction \"{other}\" must be \"from\", \"to\", or \"both\""
+                )));
+            }
+        };
+        let rel = rel.filter(|r| !r.is_empty());
+        if let Some(r) = rel {
+            filter::check_path(r)?;
+        }
+        let where_dir = match dir {
+            "from" => "from_path = ?1",
+            "to" => "to_path = ?1",
+            _ => "(from_path = ?1 OR to_path = ?1)",
+        };
+        let conn = self.conn();
+        match rel {
+            Some(r) => {
+                let sql = format!(
+                    "SELECT from_path, rel, to_path FROM links
+                     WHERE {where_dir} AND rel = ?2
+                     ORDER BY create_time, from_path, rel, to_path"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(params![path, r], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<std::result::Result<_, _>>()?)
+            }
+            None => {
+                let sql = format!(
+                    "SELECT from_path, rel, to_path FROM links
+                     WHERE {where_dir}
+                     ORDER BY create_time, from_path, rel, to_path"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<std::result::Result<_, _>>()?)
+            }
+        }
+    }
+
+    /// Reverts records created, modified, or deleted by `apps/{app_id}` (since
+    /// `since` when given). When `dry_run` is `true`, previews the affected
+    /// records without mutating the database. Every actual restoration or soft
+    /// delete goes through `Store` so it is audited in `changes` under `actor`.
+    pub fn undo_app_changes(
+        &self,
+        app_id: &str,
+        since: Option<&str>,
+        dry_run: bool,
+        actor: &str,
+    ) -> Result<UndoReport> {
+        ids::validate(app_id)?;
+        let since_canonical = match since {
+            Some(raw) => Some(timefmt::normalize(raw)?),
+            None => None,
+        };
+        let app_actor = format!("apps/{app_id}");
+
+        enum UndoAction {
+            Restore {
+                collection: String,
+                id: String,
+                undelete: bool,
+                patch: Option<Map<String, Value>>,
+            },
+            Delete {
+                collection: String,
+                id: String,
+            },
+        }
+
+        let actions = {
+            let conn = self.conn();
+            let affected: Vec<(String, String, i64)> = match &since_canonical {
+                Some(ts) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT collection, id, MIN(seq) AS min_seq
+                         FROM changes
+                         WHERE actor = ?1 AND time >= ?2
+                         GROUP BY collection, id
+                         ORDER BY MAX(seq) DESC, collection ASC, id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![app_actor, ts], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                    rows.collect::<std::result::Result<_, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT collection, id, MIN(seq) AS min_seq
+                         FROM changes
+                         WHERE actor = ?1
+                         GROUP BY collection, id
+                         ORDER BY MAX(seq) DESC, collection ASC, id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![app_actor], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                    rows.collect::<std::result::Result<_, _>>()?
+                }
+            };
+
+            let mut plan = Vec::new();
+            for (collection, id, min_seq) in affected {
+                if collection != "people" && !collection_exists_conn(&conn, &collection)? {
+                    continue;
+                }
+                let Some(current) = conn
+                    .query_row(
+                        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+                         FROM records WHERE collection = ?1 AND id = ?2",
+                        params![collection, id],
+                        row_to_resource,
+                    )
+                    .optional()?
+                    .transpose()?
+                else {
+                    continue;
+                };
+
+                let prior_raw: Option<String> = conn
+                    .query_row(
+                        "SELECT snapshot FROM changes
+                         WHERE collection = ?1 AND id = ?2 AND seq < ?3
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                        params![collection, id, min_seq],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                match prior_raw {
+                    Some(raw) => {
+                        let Value::Object(mut snap) = serde_json::from_str::<Value>(&raw)
+                            .map_err(|e| Error::Internal(format!("invalid snapshot JSON: {e}")))?
+                        else {
+                            return Err(Error::Internal(
+                                "stored change snapshot is not a JSON object".into(),
+                            ));
+                        };
+                        let prior_deleted = snap.get("delete_time").is_some_and(|v| !v.is_null());
+                        let prior_owner = snap
+                            .get("owner")
+                            .and_then(Value::as_str)
+                            .unwrap_or("household")
+                            .to_string();
+                        for key in OUTPUT_ONLY {
+                            snap.remove(*key);
+                        }
+                        snap.remove("owner");
+
+                        if prior_deleted {
+                            if current.delete_time.is_none() {
+                                plan.push(UndoAction::Delete { collection, id });
+                            }
+                        } else {
+                            let need_undelete = current.delete_time.is_some();
+                            let mut patch = diff_merge_patch(&current.data, &snap);
+                            if current.owner != prior_owner {
+                                patch.insert("owner".into(), Value::String(prior_owner));
+                            }
+                            if need_undelete || !patch.is_empty() {
+                                plan.push(UndoAction::Restore {
+                                    collection,
+                                    id,
+                                    undelete: need_undelete,
+                                    patch: (!patch.is_empty()).then_some(patch),
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        if current.delete_time.is_none() {
+                            plan.push(UndoAction::Delete { collection, id });
+                        }
+                    }
+                }
+            }
+            plan
+        };
+
+        let mut report = UndoReport {
+            restored: 0,
+            deleted: 0,
+            records: Vec::with_capacity(actions.len()),
+        };
+
+        for action in actions {
+            match action {
+                UndoAction::Restore {
+                    collection,
+                    id,
+                    undelete,
+                    patch,
+                } => {
+                    if !dry_run {
+                        if undelete {
+                            self.undelete(&collection, &id, None, actor)?;
+                        }
+                        if let Some(p) = patch {
+                            self.update(&collection, &id, Value::Object(p), None, actor)?;
+                        }
+                    }
+                    report.restored += 1;
+                    report.records.push(format!("{collection}/{id}"));
+                }
+                UndoAction::Delete { collection, id } => {
+                    if !dry_run {
+                        self.delete(&collection, &id, None, actor)?;
+                    }
+                    report.deleted += 1;
+                    report.records.push(format!("{collection}/{id}"));
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+/// Computes a JSON Merge Patch (RFC 7396) transforming `current` into `target`,
+/// explicitly nulling out keys that must be removed.
+fn diff_merge_patch(
+    current: &Map<String, Value>,
+    target: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut patch = Map::new();
+    for key in current.keys() {
+        if !target.contains_key(key) {
+            patch.insert(key.clone(), Value::Null);
+        }
+    }
+    for (key, target_val) in target {
+        match (current.get(key), target_val) {
+            (Some(cur_val), tgt_val) if cur_val == tgt_val => {}
+            (Some(Value::Object(cur_obj)), Value::Object(tgt_obj)) => {
+                let sub = diff_merge_patch(cur_obj, tgt_obj);
+                if !sub.is_empty() {
+                    patch.insert(key.clone(), Value::Object(sub));
+                }
+            }
+            (_, tgt_val) => {
+                patch.insert(key.clone(), tgt_val.clone());
+            }
+        }
+    }
+    patch
 }
 
 fn is_admin(person: &Resource) -> bool {
@@ -640,6 +1210,47 @@ fn decode_token(token: &str) -> Result<i64> {
         .ok_or_else(|| Error::invalid("page_token is not valid"))
 }
 
+fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collection>> {
+    let fields_raw: String = r.get(4)?;
+    let fields = match serde_json::from_str(&fields_raw) {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(Err(Error::Internal(format!(
+                "stored collection fields are invalid JSON: {e}"
+            ))))
+        }
+    };
+    Ok(Ok(Collection {
+        name: r.get(0)?,
+        type_name: r.get(1)?,
+        id_prefix: r.get(2)?,
+        description: r.get(3)?,
+        fields,
+    }))
+}
+
+pub(crate) fn collection_exists_conn(conn: &Connection, name: &str) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM collections WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+pub(crate) fn get_collection_conn(conn: &Connection, name: &str) -> Result<Collection> {
+    conn.query_row(
+        "SELECT name, type_name, id_prefix, description, fields
+         FROM collections WHERE name = ?1",
+        params![name],
+        row_to_collection,
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound(format!("no collection named \"{name}\"")))?
+}
+
 fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<Resource> {
     conn.query_row(
         "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
@@ -700,7 +1311,7 @@ fn log_change(
 impl Store {
     /// How many live records a collection holds.
     pub fn count(&self, collection: &str) -> Result<i64> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         Ok(self.conn().query_row(
             "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
             params![collection],
@@ -735,6 +1346,7 @@ mod tests {
     #[test]
     fn create_get_update_with_etags() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         let r = store
             .create(
                 "receipts",
@@ -761,6 +1373,7 @@ mod tests {
     #[test]
     fn rejects_duplicate_ids_and_bad_owners() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         let body = receipt("Target", 86.19, "2026-11-02T20:00:00Z");
         store
             .create("receipts", Some("party"), body.clone(), "a")
@@ -777,6 +1390,7 @@ mod tests {
     #[test]
     fn soft_delete_undelete_and_revisions() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         let r = store
             .create(
                 "receipts",
@@ -815,6 +1429,7 @@ mod tests {
     #[test]
     fn list_filters_orders_and_pages() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         for (i, (m, amt, t)) in [
             ("Costco", 214.37, "2026-11-14T18:00:00Z"),
             ("Costco", 412.88, "2026-10-09T17:30:00Z"),
@@ -880,6 +1495,7 @@ mod tests {
     #[test]
     fn links_need_existing_resources() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts", "transactions"]);
         store
             .create(
                 "receipts",
@@ -903,5 +1519,744 @@ mod tests {
         assert!(store
             .link("receipts/r1", "paid_by", "transactions/nope", "steward")
             .is_err());
+    }
+
+    #[test]
+    fn fresh_store_starts_with_only_people() {
+        let store = Store::open_in_memory().unwrap();
+        let colls = store.collections().unwrap();
+        assert_eq!(colls.len(), 1);
+        assert_eq!(colls[0].name, "people");
+        assert!(store.collection("people").is_ok());
+        assert!(matches!(
+            store.collection("receipts"),
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn dynamic_collection_crud_lifecycle() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Register a collection with unknown reference fails
+        let bad_ref: Collection = serde_json::from_value(json!({
+            "name": "meal_plans",
+            "type_name": "meal_plan",
+            "fields": [{"name": "recipe", "kind": "reference", "collection": "recipes"}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            store.register_collection(&bad_ref, "people/alex"),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Register custom `recipes` collection with nested Object, Array<Object>, Reference to people/blobs/self
+        let recipes_spec: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "description": "Family recipes",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "author", "kind": "reference", "collection": "people"},
+                {"name": "photo", "kind": "reference", "collection": "blobs"},
+                {"name": "parent_recipe", "kind": "reference", "collection": "recipes"},
+                {
+                    "name": "meta",
+                    "kind": "object",
+                    "fields": [
+                        {"name": "cost", "kind": "money"},
+                        {"name": "cooked_time", "kind": "timestamp"}
+                    ]
+                },
+                {
+                    "name": "ingredients",
+                    "kind": "array",
+                    "of": {
+                        "kind": "object",
+                        "fields": [
+                            {"name": "item", "kind": "string", "required": true},
+                            {"name": "qty", "kind": "string"}
+                        ]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let registered = store
+            .register_collection(&recipes_spec, "people/alex")
+            .unwrap();
+        assert_eq!(registered.id_prefix, "re");
+        assert_eq!(registered.description, "Family recipes");
+
+        // Duplicate registration fails with AlreadyExists
+        assert!(matches!(
+            store.register_collection(&recipes_spec, "people/alex"),
+            Err(Error::AlreadyExists(_))
+        ));
+
+        // Now meal_plans referencing recipes succeeds
+        store
+            .register_collection(&bad_ref, "people/alex")
+            .unwrap();
+        let names: Vec<String> = store
+            .collections()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["people", "meal_plans", "recipes"]);
+
+        // Full CRUD + CEL filter on nested object field + ETag + delete/undelete + revisions + changes
+        let created = store
+            .create(
+                "recipes",
+                None,
+                json!({
+                    "title": "Chili",
+                    "author": "people/alex",
+                    "photo": "blobs/b1",
+                    "meta": {
+                        "cost": {"amount": 22.5, "currency_code": "USD"},
+                        "cooked_time": "2026-10-09T10:30:00-07:00"
+                    },
+                    "ingredients": [{"item": "beans", "qty": "2 cans"}]
+                }),
+                "people/alex",
+            )
+            .unwrap();
+        assert!(created.id.starts_with("re"));
+        assert_eq!(
+            created.data["meta"]["cooked_time"],
+            "2026-10-09T17:30:00Z"
+        );
+
+        let filtered = store
+            .list(
+                "recipes",
+                &ListParams {
+                    filter: Some(r#"meta.cost.amount > 20"#.into()),
+                    order_by: Some("title".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered.results.len(), 1);
+        assert_eq!(filtered.results[0].id, created.id);
+
+        let updated = store
+            .update(
+                "recipes",
+                &created.id,
+                json!({"title": "Spicy Chili"}),
+                Some(&created.etag()),
+                "people/alex",
+            )
+            .unwrap();
+        assert_eq!(updated.data["title"], "Spicy Chili");
+        assert_eq!(updated.etag(), "\"r2\"");
+
+        store
+            .delete("recipes", &created.id, Some("\"r2\""), "people/alex")
+            .unwrap();
+        store
+            .undelete("recipes", &created.id, None, "people/alex")
+            .unwrap();
+        assert_eq!(store.revisions("recipes", &created.id).unwrap().len(), 4);
+        assert!(store.changes_after(0, 50).unwrap().len() >= 4);
+
+        // Update collection schema to add an optional field
+        let mut evolved = registered.clone();
+        evolved.description = "Updated recipes".into();
+        evolved.fields.push(schema::Field {
+            name: "servings".into(),
+            kind: schema::Kind::Number,
+            required: false,
+            description: "Number of servings".into(),
+        });
+        let evolved = store.update_collection(&evolved, "people/alex").unwrap();
+        assert_eq!(evolved.description, "Updated recipes");
+        assert_eq!(evolved.id_prefix, "re");
+        store
+            .update(
+                "recipes",
+                &created.id,
+                json!({"servings": 6}),
+                None,
+                "people/alex",
+            )
+            .unwrap();
+
+        // Refuses updating or deleting people
+        assert!(matches!(
+            store.update_collection(&schema::people_collection(), "people/alex"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            store.delete_collection("people"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            store.delete_collection_force("people", true),
+            Err(Error::FailedPrecondition(_))
+        ));
+
+        // Refuses deleting collection with live records or incoming references
+        assert!(matches!(
+            store.delete_collection("recipes"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        store
+            .delete("recipes", &created.id, None, "people/alex")
+            .unwrap();
+        // Still refused (even with force=true) while meal_plans references recipes
+        assert!(matches!(
+            store.delete_collection("recipes"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            store.delete_collection_force("recipes", true),
+            Err(Error::FailedPrecondition(_))
+        ));
+        // Deleting meal_plans first clears the incoming reference; self-reference on recipes does not block
+        store.delete_collection("meal_plans").unwrap();
+        store.delete_collection("recipes").unwrap();
+        assert!(matches!(
+            store.collection("recipes"),
+            Err(Error::NotFound(_))
+        ));
+
+        // Re-registering the same collection name with an incompatible schema
+        // succeeds cleanly because soft-deleted rows were purged on delete_collection.
+        let new_recipes: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [
+                {"name": "rating", "kind": "number", "required": true}
+            ]
+        }))
+        .unwrap();
+        store
+            .register_collection(&new_recipes, "people/alex")
+            .unwrap();
+        assert!(matches!(
+            store.undelete("recipes", &created.id, None, "people/alex"),
+            Err(Error::NotFound(_))
+        ));
+        let recreated = store
+            .create("recipes", Some(&created.id), json!({"rating": 5}), "people/alex")
+            .unwrap();
+        assert_eq!(recreated.id, created.id);
+        assert_eq!(recreated.data["rating"], 5);
+
+        // Undelete re-validates against the active schema (blocks resurrection after breaking update_collection)
+        store
+            .delete("recipes", &recreated.id, None, "people/alex")
+            .unwrap();
+        let stricter: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [
+                {"name": "rating", "kind": "number", "required": true},
+                {"name": "reviewer", "kind": "string", "required": true}
+            ]
+        }))
+        .unwrap();
+        store.update_collection(&stricter, "people/alex").unwrap();
+        assert!(matches!(
+            store.undelete("recipes", &recreated.id, None, "people/alex"),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn delete_collection_cleans_links_and_isolates_revisions() {
+        let store = Store::open_in_memory().unwrap();
+
+        let recipes_v1: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [{"name": "title", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        let recipes_extra: Collection = serde_json::from_value(json!({
+            "name": "recipes_extra",
+            "type_name": "recipe_extra",
+            "fields": [{"name": "note", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store
+            .register_collections(&[recipes_v1, recipes_extra], "people/alex")
+            .unwrap();
+
+        store
+            .create(
+                "people",
+                Some("alex"),
+                json!({"display_name": "Alex", "role": "admin"}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create("recipes", Some("r1"), json!({"title": "Pasta"}), "people/alex")
+            .unwrap();
+        store
+            .update(
+                "recipes",
+                "r1",
+                json!({"title": "Pesto"}),
+                None,
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "recipes_extra",
+                Some("x1"),
+                json!({"note": "Keep me"}),
+                "people/alex",
+            )
+            .unwrap();
+
+        // Links involving `recipes/r1` and unrelated `recipes_extra/x1` (shared prefix)
+        store
+            .link("recipes/r1", "made_by", "people/alex", "people/alex")
+            .unwrap();
+        store
+            .link("people/alex", "faves", "recipes/r1", "people/alex")
+            .unwrap();
+        store
+            .link("recipes/r1", "related", "recipes_extra/x1", "people/alex")
+            .unwrap();
+        store
+            .link("people/alex", "owns", "recipes_extra/x1", "people/alex")
+            .unwrap();
+        store
+            .link("recipes_extra/x1", "authored_by", "people/alex", "people/alex")
+            .unwrap();
+
+        store.delete("recipes", "r1", None, "people/alex").unwrap();
+        store.delete_collection("recipes").unwrap();
+
+        // Links touching `recipes/*` are gone; links on `recipes_extra/*` survive intact
+        assert!(store.links("recipes/r1").unwrap().is_empty());
+        let alex_links = store.links("people/alex").unwrap();
+        assert_eq!(alex_links.len(), 2);
+        assert!(alex_links.contains(&(
+            "people/alex".into(),
+            "owns".into(),
+            "recipes_extra/x1".into()
+        )));
+        assert!(alex_links.contains(&(
+            "recipes_extra/x1".into(),
+            "authored_by".into(),
+            "people/alex".into()
+        )));
+        assert_eq!(store.links("recipes_extra/x1").unwrap().len(), 2);
+
+        // Re-register `recipes` with a different schema and reuse ID `r1`
+        let recipes_v2: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [{"name": "rating", "kind": "number", "required": true}]
+        }))
+        .unwrap();
+        store
+            .register_collection(&recipes_v2, "people/alex")
+            .unwrap();
+        let recreated = store
+            .create("recipes", Some("r1"), json!({"rating": 5}), "people/alex")
+            .unwrap();
+        assert_eq!(recreated.revision, 1);
+        assert!(store.links("recipes/r1").unwrap().is_empty());
+
+        // Revisions and snapshot_at isolate the new lifecycle from prior deleted rows
+        let revs = store.revisions("recipes", "r1").unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revision_id, "1");
+        assert_eq!(revs[0].op, "create");
+        assert_eq!(revs[0].snapshot["rating"], 5);
+        assert!(revs[0].snapshot.get("title").is_none());
+
+        let snap1 = store.snapshot_at("recipes", "r1", 1).unwrap().unwrap();
+        assert_eq!(snap1["rating"], 5);
+        assert!(snap1.get("title").is_none());
+        assert!(store.snapshot_at("recipes", "r1", 2).unwrap().is_none());
+        assert!(store.snapshot_at("recipes", "r1", 3).unwrap().is_none());
+
+        // Updating the recreated record extends only the new lifecycle
+        store
+            .update("recipes", "r1", json!({"rating": 4}), None, "people/alex")
+            .unwrap();
+        let revs2 = store.revisions("recipes", "r1").unwrap();
+        let rev_ids: Vec<_> = revs2.iter().map(|r| r.revision_id.as_str()).collect();
+        assert_eq!(rev_ids, ["2", "1"]);
+        assert_eq!(
+            store.snapshot_at("recipes", "r1", 2).unwrap().unwrap()["rating"],
+            4
+        );
+        assert_eq!(
+            store.snapshot_at("recipes", "r1", 1).unwrap().unwrap()["rating"],
+            5
+        );
+    }
+
+    #[test]
+    fn delete_collection_force_logs_delete_changes_for_live_records() {
+        let store = Store::open_in_memory().unwrap();
+        let notes: Collection = serde_json::from_value(json!({
+            "name": "notes",
+            "type_name": "note",
+            "fields": [{"name": "body", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store.register_collection(&notes, "people/alex").unwrap();
+
+        store
+            .create("notes", Some("n2"), json!({"body": "two"}), "people/alex")
+            .unwrap();
+        store
+            .create("notes", Some("n1"), json!({"body": "one"}), "people/alex")
+            .unwrap();
+        store
+            .update(
+                "notes",
+                "n1",
+                json!({"body": "one updated"}),
+                None,
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create("notes", Some("n3"), json!({"body": "three"}), "people/alex")
+            .unwrap();
+        store.delete("notes", "n3", None, "people/alex").unwrap();
+        store
+            .link("notes/n1", "mentions", "notes/n2", "people/alex")
+            .unwrap();
+
+        let cursor = store.latest_change().unwrap();
+        store.delete_collection_force("notes", true).unwrap();
+
+        // Links purged even on force delete
+        assert!(store.links("notes/n1").unwrap().is_empty());
+        assert!(store.links("notes/n2").unwrap().is_empty());
+
+        // Exactly the two live records (n1, n2) received `delete` change entries (ordered by id ASC)
+        let logged = store.changes_after(cursor, 50).unwrap();
+        assert_eq!(logged.len(), 2);
+
+        assert_eq!(logged[0].collection, "notes");
+        assert_eq!(logged[0].id, "n1");
+        assert_eq!(logged[0].op, "delete");
+        assert_eq!(logged[0].revision, 3);
+        assert_eq!(logged[0].snapshot["etag"], "\"r3\"");
+        assert_eq!(logged[0].snapshot["body"], "one updated");
+        assert_eq!(logged[0].snapshot["delete_time"], logged[0].snapshot["update_time"]);
+        assert!(logged[0].snapshot["delete_time"].is_string());
+
+        assert_eq!(logged[1].collection, "notes");
+        assert_eq!(logged[1].id, "n2");
+        assert_eq!(logged[1].op, "delete");
+        assert_eq!(logged[1].revision, 2);
+        assert_eq!(logged[1].snapshot["etag"], "\"r2\"");
+        assert_eq!(logged[1].snapshot["body"], "two");
+        assert_eq!(logged[1].snapshot["delete_time"], logged[1].snapshot["update_time"]);
+        assert!(logged[1].snapshot["delete_time"].is_string());
+
+        // Actor on force-delete change rows is "system"
+        let actor: String = store
+            .conn()
+            .query_row(
+                "SELECT actor FROM changes WHERE seq = ?1",
+                params![logged[0].seq],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, "system");
+
+        // Re-registering and recreating `notes/n1` starts a clean isolated revision history
+        store.register_collection(&notes, "people/alex").unwrap();
+        store
+            .create("notes", Some("n1"), json!({"body": "fresh"}), "people/alex")
+            .unwrap();
+        let revs = store.revisions("notes", "n1").unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revision_id, "1");
+        assert_eq!(revs[0].snapshot["body"], "fresh");
+        assert_eq!(
+            store.snapshot_at("notes", "n1", 1).unwrap().unwrap()["body"],
+            "fresh"
+        );
+        assert!(store.snapshot_at("notes", "n1", 3).unwrap().is_none());
+    }
+
+    #[test]
+    fn link_links_filtered_and_unlink() {
+        let store = Store::open_in_memory().unwrap();
+        let meals: Collection = serde_json::from_value(json!({
+            "name": "meal_plans",
+            "type_name": "meal_plan",
+            "fields": [{"name": "title", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        let groceries: Collection = serde_json::from_value(json!({
+            "name": "grocery_items",
+            "type_name": "grocery_item",
+            "fields": [{"name": "name", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store
+            .register_collections(&[meals, groceries], "people/alex")
+            .unwrap();
+        store
+            .create("meal_plans", Some("m1"), json!({"title": "Tacos"}), "people/alex")
+            .unwrap();
+        store
+            .create("grocery_items", Some("g1"), json!({"name": "Salsa"}), "people/alex")
+            .unwrap();
+        store
+            .create("grocery_items", Some("g2"), json!({"name": "Tortillas"}), "people/alex")
+            .unwrap();
+
+        store
+            .link("meal_plans/m1", "generates", "grocery_items/g1", "apps/bridge")
+            .unwrap();
+        store
+            .link("meal_plans/m1", "optional", "grocery_items/g2", "apps/bridge")
+            .unwrap();
+        store
+            .link("grocery_items/g1", "belongs_to", "meal_plans/m1", "apps/bridge")
+            .unwrap();
+
+        assert_eq!(store.links("meal_plans/m1").unwrap().len(), 3);
+        assert_eq!(
+            store
+                .links_filtered("meal_plans/m1", None, Some("from"))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .links_filtered("meal_plans/m1", None, Some("to"))
+                .unwrap(),
+            vec![(
+                "grocery_items/g1".into(),
+                "belongs_to".into(),
+                "meal_plans/m1".into()
+            )]
+        );
+        assert_eq!(
+            store
+                .links_filtered("meal_plans/m1", Some("generates"), Some("from"))
+                .unwrap(),
+            vec![(
+                "meal_plans/m1".into(),
+                "generates".into(),
+                "grocery_items/g1".into()
+            )]
+        );
+        assert!(store
+            .links_filtered("meal_plans/m1", None, Some("sideways"))
+            .is_err());
+
+        store
+            .unlink("meal_plans/m1", "generates", "grocery_items/g1")
+            .unwrap();
+        // Idempotent repeat unlink succeeds.
+        store
+            .unlink("meal_plans/m1", "generates", "grocery_items/g1")
+            .unwrap();
+        assert!(store
+            .links_filtered("meal_plans/m1", Some("generates"), None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.links("meal_plans/m1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn undo_app_changes_restores_modified_deleted_and_soft_deletes_created() {
+        let store = Store::open_in_memory().unwrap();
+        let notes: Collection = serde_json::from_value(json!({
+            "name": "notes",
+            "type_name": "note",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "tag", "kind": "string"},
+                {"name": "pinned", "kind": "bool"}
+            ]
+        }))
+        .unwrap();
+        store.register_collection(&notes, "people/alex").unwrap();
+
+        // Household creates three records before the app runs.
+        store
+            .create(
+                "notes",
+                Some("n1"),
+                json!({"title": "Grocery list", "pinned": true}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "notes",
+                Some("n2"),
+                json!({"title": "Wi-Fi password", "tag": "home"}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "notes",
+                Some("n3"),
+                json!({"title": "Untouched"}),
+                "people/alex",
+            )
+            .unwrap();
+
+        // App modifies n1 (changing title, adding tag & ext), modifies and deletes n2, creates n4.
+        store
+            .update(
+                "notes",
+                "n1",
+                json!({"title": "Vandalized", "tag": "spam", "ext": {"rogue": {"junk": 1}}}),
+                None,
+                "apps/rogue",
+            )
+            .unwrap();
+        store
+            .update(
+                "notes",
+                "n2",
+                json!({"title": "Corrupted before delete"}),
+                None,
+                "apps/rogue",
+            )
+            .unwrap();
+        store
+            .delete("notes", "n2", None, "apps/rogue")
+            .unwrap();
+        store
+            .create(
+                "notes",
+                Some("n4"),
+                json!({"title": "Spam record"}),
+                "apps/rogue",
+            )
+            .unwrap();
+
+        // Malformed `since` is rejected.
+        assert!(store
+            .undo_app_changes("rogue", Some("not-a-timestamp"), true, "people/alex")
+            .is_err());
+
+        // Dry run previews exact counts without mutating DB or changes table.
+        let change_count_before: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        let preview = store
+            .undo_app_changes("rogue", None, true, "people/alex")
+            .unwrap();
+        assert_eq!(preview.restored, 2);
+        assert_eq!(preview.deleted, 1);
+        assert_eq!(preview.records.len(), 3);
+        assert!(preview.records.contains(&"notes/n1".to_string()));
+        assert!(preview.records.contains(&"notes/n2".to_string()));
+        assert!(preview.records.contains(&"notes/n4".to_string()));
+        let change_count_after_dry: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(change_count_before, change_count_after_dry);
+        assert_eq!(store.get("notes", "n1").unwrap().data["title"], "Vandalized");
+        assert!(store.get("notes", "n2").unwrap().delete_time.is_some());
+        assert!(store.get("notes", "n4").unwrap().delete_time.is_none());
+
+        // Execute undo.
+        let report = store
+            .undo_app_changes("rogue", None, false, "people/alex")
+            .unwrap();
+        assert_eq!(report, preview);
+
+        // n1 is restored to exact pre-app state (app-added `tag` and `ext` removed!).
+        let n1 = store.get("notes", "n1").unwrap();
+        assert!(n1.delete_time.is_none());
+        assert_eq!(n1.data["title"], "Grocery list");
+        assert_eq!(n1.data["pinned"], true);
+        assert!(!n1.data.contains_key("tag"), "app-added field should be removed: {:?}", n1.data);
+        assert!(!n1.data.contains_key("ext"), "app-added ext should be removed: {:?}", n1.data);
+
+        // n2 is undeleted and restored to exact pre-app state.
+        let n2 = store.get("notes", "n2").unwrap();
+        assert!(n2.delete_time.is_none());
+        assert_eq!(n2.data["title"], "Wi-Fi password");
+        assert_eq!(n2.data["tag"], "home");
+
+        // n3 untouched.
+        let n3 = store.get("notes", "n3").unwrap();
+        assert_eq!(n3.revision, 1);
+
+        // n4 soft-deleted.
+        let n4 = store.get("notes", "n4").unwrap();
+        assert!(n4.delete_time.is_some());
+
+        // Every undo mutation landed in `changes` under `people/alex`.
+        assert_eq!(store.revisions("notes", "n1").unwrap()[0].actor, "people/alex");
+        assert_eq!(store.revisions("notes", "n2").unwrap()[0].actor, "people/alex");
+        assert_eq!(store.revisions("notes", "n4").unwrap()[0].actor, "people/alex");
+
+        // Re-running undo is idempotent (nothing left to undo).
+        let second = store
+            .undo_app_changes("rogue", None, false, "people/alex")
+            .unwrap();
+        assert_eq!(second.restored, 0);
+        assert_eq!(second.deleted, 0);
+        assert!(second.records.is_empty());
+    }
+
+    #[test]
+    fn undo_app_changes_respects_since_window() {
+        let store = Store::open_in_memory().unwrap();
+        let notes: Collection = serde_json::from_value(json!({
+            "name": "notes",
+            "type_name": "note",
+            "fields": [{"name": "title", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store.register_collection(&notes, "people/alex").unwrap();
+
+        store
+            .create("notes", Some("early"), json!({"title": "Early"}), "apps/bot")
+            .unwrap();
+        store
+            .create("notes", Some("late"), json!({"title": "Late"}), "apps/bot")
+            .unwrap();
+
+        // Backdate `early` change so `since` cleanly splits the two writes.
+        store
+            .conn()
+            .execute(
+                "UPDATE changes SET time = '2026-01-01T00:00:00Z' WHERE id = 'early'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE changes SET time = '2026-06-01T00:00:00Z' WHERE id = 'late'",
+                [],
+            )
+            .unwrap();
+
+        let report = store
+            .undo_app_changes("bot", Some("2026-05-01T00:00:00Z"), false, "people/alex")
+            .unwrap();
+        assert_eq!(report.restored, 0);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.records, vec!["notes/late"]);
+        assert!(store.get("notes", "early").unwrap().delete_time.is_none());
+        assert!(store.get("notes", "late").unwrap().delete_time.is_some());
     }
 }

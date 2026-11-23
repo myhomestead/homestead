@@ -9,9 +9,12 @@
 //! like `receipts/rc8f3k2m9q`, lowercase IDs that start with a letter, JSON
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
+pub mod agent_tasks;
+pub mod ai;
 pub mod app;
 pub mod auth;
 pub mod backup;
+pub mod bindings;
 pub mod blob;
 pub mod connect;
 pub mod error;
@@ -23,6 +26,7 @@ pub mod merge;
 pub mod notify;
 pub mod oauth;
 pub mod proposal;
+pub mod registry;
 pub mod schema;
 pub mod seed;
 pub mod share;
@@ -30,8 +34,21 @@ pub mod steward;
 pub mod store;
 pub mod timefmt;
 
-pub use auth::{Access, App, AuthEvent, Device, Invite, Passkey, Principal, Role};
+pub use agent_tasks::AgentTask;
+pub use ai::{
+    AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, CloudProviderConfig, LocalProviderConfig,
+    TierAssignment, TierMap,
+};
+pub use auth::{
+    validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,
+    OnboardingEvents, OnboardingInvite, OnboardingSession, Passkey, Principal, Role,
+    ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR, DEFAULT_EMBLEM,
+};
+pub use bindings::{
+    AppSchemaRecord, Binding, CollectionResolution, EvolutionTier, NewBinding, SchemaChange,
+    SchemaDiff,
+};
 pub use blob::Blob;
 pub use error::{Error, Result};
-pub use schema::{collection, collections, Collection};
-pub use store::{ListParams, ListResult, Resource, Revision, Store};
+pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
+pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};

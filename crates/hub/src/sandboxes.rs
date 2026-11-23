@@ -38,6 +38,7 @@ struct Sandbox {
     /// The sandbox admin's token, for tools that act inside it.
     token: String,
     creator: String,
+    ai_mode: String,
     create_time: String,
     last_used: Instant,
 }
@@ -118,12 +119,29 @@ pub async fn create(
         .get("sample_data")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    ok_json(make(&hub, &who, copy_apps, sample)?)
+    let ai_mode = match body.get("ai_mode") {
+        None | Some(Value::Null) => "stub",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| ApiError(Error::invalid("ai_mode must be \"stub\" or \"live\"")))?,
+    };
+    ok_json(make(&hub, &who, copy_apps, sample, ai_mode)?)
 }
 
 /// Makes a sandbox for `who`. Shared by the API and the MCP tools.
-pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result<Value, ApiError> {
+pub fn make(
+    hub: &std::sync::Arc<Hub>,
+    who: &Principal,
+    copy_apps: bool,
+    sample: bool,
+    ai_mode: &str,
+) -> Result<Value, ApiError> {
     allowed(who)?;
+    if !matches!(ai_mode, "stub" | "live") {
+        return Err(ApiError(Error::invalid(format!(
+            "ai_mode must be \"stub\" or \"live\" (got \"{ai_mode}\")"
+        ))));
+    }
     {
         let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
         Sandboxes::prune(&mut map);
@@ -139,11 +157,15 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
     let token = store.complete_setup("Sandbox", "sandbox-admin", "Sandbox admin")?;
     let session = store.start_session("people/sandbox-admin", Some("sandbox"))?;
     store.revoke_token(&token.token)?;
-    let summary = if sample {
-        Some(seed::seed_sample_data(&store, "people/sandbox-admin")?)
-    } else {
-        None
-    };
+    let custom: Vec<_> = hub
+        .store
+        .collections()?
+        .into_iter()
+        .filter(|c| c.name != "people")
+        .collect();
+    if !custom.is_empty() {
+        store.register_collections(&custom, "people/sandbox-admin")?;
+    }
     let mut copied = Vec::new();
     if copy_apps {
         for app in hub
@@ -153,10 +175,39 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
             .filter(|a| a.version.is_some())
         {
             let files = hub.store.app_bundle(&app.id)?;
-            store.install_app(&files, "people/sandbox-admin")?;
+            let mut resolutions = std::collections::HashMap::new();
+            for b in hub.store.bindings(Some(&app.id), None)? {
+                resolutions.entry(b.app_collection).or_insert(
+                    homestead_core::bindings::CollectionResolution::BindExisting {
+                        target_collection: b.target_collection,
+                        filter: b.filter,
+                        defaults: b.defaults,
+                        field_map: b.field_map,
+                    },
+                );
+            }
+            store.install_app_with_resolutions(&files, "people/sandbox-admin", &resolutions)?;
+            let parent_policy = hub.store.app_ai_policy(&app.id)?;
+            if !parent_policy.update_time.is_empty()
+                || parent_policy.local_only
+                || parent_policy.daily_call_limit.is_some()
+                || parent_policy.daily_token_limit.is_some()
+            {
+                store.set_app_ai_policy(
+                    &app.id,
+                    Some(parent_policy.local_only),
+                    Some(parent_policy.daily_call_limit),
+                    Some(parent_policy.daily_token_limit),
+                )?;
+            }
             copied.push(app.path);
         }
     }
+    let summary = if sample {
+        Some(seed::seed_sample_data(&store, "people/sandbox-admin")?)
+    } else {
+        None
+    };
     let child = Hub::new(
         store,
         Config {
@@ -168,6 +219,16 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
     )
     .map_err(|e| ApiError(Error::Internal(e)))?;
     child.set_flat_app_hosts(hub.flat_app_hosts());
+    if ai_mode == "live" {
+        child.set_sandbox_ai_mode(crate::ai::SandboxAiMode::Live {
+            parent: std::sync::Arc::downgrade(hub),
+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                crate::ai::SANDBOX_LIVE_CALL_LIMIT,
+            )),
+        });
+    } else {
+        child.set_sandbox_ai_mode(crate::ai::SandboxAiMode::Stub);
+    }
     let child = std::sync::Arc::new(child);
     let router = crate::router_shared(child.clone());
     let create_time = homestead_core::timefmt::now();
@@ -178,6 +239,7 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
             hub: child,
             token: session.token.clone(),
             creator: who.path(),
+            ai_mode: ai_mode.to_string(),
             create_time: create_time.clone(),
             last_used: Instant::now(),
         },
@@ -191,6 +253,7 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
         "api_base": format!("{origin}/sandboxes/{id}/v1"),
         "token": session.token,
         "preview_origin": crate::hosts::app_origin(&origin, "<app>", Some(&id), hub.flat_app_hosts()),
+        "ai_mode": ai_mode,
         "sample_data": summary,
         "copied_apps": copied,
         "create_time": create_time,
@@ -204,7 +267,7 @@ pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     let results: Vec<Value> = map
         .iter()
         .filter(|(_, s)| who.is_admin() || s.creator == who.path())
-        .map(|(id, s)| json!({"path": format!("sandboxes/{id}"), "id": id, "creator": s.creator, "create_time": s.create_time}))
+        .map(|(id, s)| json!({"path": format!("sandboxes/{id}"), "id": id, "creator": s.creator, "ai_mode": s.ai_mode, "create_time": s.create_time}))
         .collect();
     ok_json(json!({"results": results}))
 }

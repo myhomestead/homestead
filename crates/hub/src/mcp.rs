@@ -27,12 +27,18 @@ const DOCS: &str = include_str!("../../../docs/apps.md");
 const GUIDE: &str = include_str!("../../../docs/building.md");
 
 const INSTRUCTIONS: &str = "This is a Homestead: a family's data and small apps, kept at home. \
-You build apps for them in a sandbox with sample data and propose installs; an admin approves. \
-Before building, call `read_docs` (the building guide: how to work, rules, patterns and a checklist) \
-and `describe_homestead`, and start from the closest `get_example`. The loop: `create_sandbox`, \
+Homestead has only `people` and `blobs` built in — apps declare their own schemas (`collections`) and \
+can be meshed together with declarative bindings (`list_schemas`, `suggest_bindings`, `propose_binding`) \
+or reactive Bridge apps (`triggers` + `homestead.links`). \
+Check `list_agent_tasks` first when asked to help with a queued household request, schema overlap, or \
+breaking schema migration: claim a task with `claim_agent_task`, build or propose the fix, and finish with \
+`complete_agent_task` linked to your proposal. \
+You build apps for them in a sandbox with sample data and propose installs or bindings; an admin approves. \
+Before building, call `read_docs` (the building guide: how to work, rules, patterns and a checklist), \
+`describe_homestead`, and `list_schemas`, and start from the closest `get_example`. The loop: `create_sandbox`, \
 `sandbox_install`, then prove it works with `sandbox_run_handler`, `sandbox_call` (also `as` a member \
 and a guest), `sandbox_preview` and `sandbox_open_share`; `validate_app` until the steward has no \
-warnings; show the person the preview link and what the app may do; then `propose_app` and \
+warnings; show the person the preview link and what the app may do; then `propose_app` (or `propose_binding`) and \
 `get_proposal`. Ask for the fewest permissions that work, and never install for real yourself.";
 
 fn tools() -> Value {
@@ -52,25 +58,48 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string", "enum": ["guide", "reference"]}}}},
         {"name": "get_example",
-         "description": "A complete, working example app to start from: grocery-list (a shared list page on tasks), weekly-digest (a scheduled handler that shares a page with guests and messages them), receipt-tagger (a trigger that adds the app's own fields, and a page that runs a handler). Without a name, lists them.",
+         "description": "A complete, working example app to start from: grocery-list, weekly-digest, or receipt-tagger. Without a name, lists them.",
          "inputSchema": {"type": "object", "properties": {
             "name": {"type": "string", "enum": ["grocery-list", "weekly-digest", "receipt-tagger"]}}}},
         {"name": "describe_homestead",
-         "description": "This Homestead's core types and their fields, and the installed apps with their permissions, extension namespaces, handlers and surfaces.",
+         "description": "This Homestead's registered collections (people plus app-defined schemas), active bindings, and installed apps with their permissions, extension namespaces, handlers and surfaces.",
          "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_schemas",
+         "description": "List all registered household collections, all saved app_schemas, and all active app-to-collection bindings.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "suggest_bindings",
+         "description": "Suggest candidate field_map bindings between an app's declared schema (or an existing household collection) and overlapping household collections.",
+         "inputSchema": {"type": "object", "properties": {
+            "app_id": {"type": "string", "description": "App id whose declared collections should be checked for overlaps."},
+            "source_collection": {"type": "string", "description": "Collection name to match against other household collections (standalone or narrowed within app_id)."},
+            "target_collection": {"type": "string", "description": "Optional target household collection to evaluate against."}}}},
+        {"name": "propose_binding",
+         "description": "Propose creating or updating an app collection binding (upsert_binding Proposal) with a dry-run projection preview of existing records for an admin to approve.",
+         "inputSchema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "Short proposal title (auto-generated if omitted)."},
+            "summary": {"type": "string", "description": "Plain-language explanation of the mapping for the admin."},
+            "binding": {"type": "object", "description": "NewBinding object ({app_id, app_collection, schema_version?, target_collection, filter?, defaults?, field_map?}). Flat top-level fields are also accepted."},
+            "app_id": {"type": "string"},
+            "app_collection": {"type": "string"},
+            "schema_version": {"type": "integer"},
+            "target_collection": {"type": "string"},
+            "filter": {"type": "string"},
+            "defaults": {"type": "object"},
+            "field_map": {"type": "object", "additionalProperties": {"type": "string"}}}}},
         {"name": "list_records",
          "description": "List real records your token may read (often none). Prefer sandbox_call for building.",
          "inputSchema": {"type": "object", "required": ["collection"], "properties": {
-            "collection": {"type": "string"}, "filter": {"type": "string", "description": "CEL, e.g. merchant == \"Costco\""},
+            "collection": {"type": "string"}, "filter": {"type": "string", "description": "CEL filter expression, e.g. title == \"Milk\""},
             "order_by": {"type": "string"}, "max_page_size": {"type": "integer"}}}},
         {"name": "validate_app",
-         "description": "Check a bundle against the real Homestead without changing anything. Returns the plain-language permission list an admin would see.",
+         "description": "Check a bundle against the real Homestead without changing anything. Returns the plain-language permission list, collection impact, and steward notes an admin would see.",
          "inputSchema": {"type": "object", "required": ["files"], "properties": {"files": files, "binary_files": binary}}},
         {"name": "create_sandbox",
-         "description": "Make a throwaway Homestead with sample data (4 people, events, receipts, transactions, photos, documents). Returns its id. Lasts 2 hours after last use.",
+         "description": "Make a throwaway Homestead with sample data for people and registered collections. Returns its id. Lasts 2 hours after last use.",
          "inputSchema": {"type": "object", "properties": {
             "copy_apps": {"type": "boolean", "description": "Install the real Homestead's apps (code only). Default true."},
-            "sample_data": {"type": "boolean", "description": "Default true."}}}},
+            "sample_data": {"type": "boolean", "description": "Default true."},
+            "ai_mode": {"type": "string", "enum": ["stub", "live"], "description": "AI mode inside the sandbox: \"stub\" (default, offline deterministic) or \"live\" (capped at 5 calls)."}}}},
         {"name": "sandbox_install",
          "description": "Install or upgrade an app in a sandbox. Bump the version for each new install.",
          "inputSchema": {"type": "object", "required": ["sandbox", "files"], "properties": {
@@ -81,13 +110,13 @@ fn tools() -> Value {
             "sandbox": {"type": "string"}, "app": {"type": "string"}, "handler": {"type": "string"},
             "input": {"description": "Passed as event.input."}}}},
         {"name": "sandbox_call",
-         "description": "Call the sandbox's HTTP API as its admin, e.g. GET receipts?filter=..., GET apps/{id}/runs, GET shares, GET notifications.",
+         "description": "Call the sandbox's HTTP API as its admin, e.g. GET types, GET people, GET apps/{id}/runs, GET shares, GET notifications.",
          "inputSchema": {"type": "object", "required": ["sandbox", "method", "path"], "properties": {
             "sandbox": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "DELETE"]},
-            "path": {"type": "string", "description": "After /v1/, e.g. receipts?order_by=-purchase_time"},
+            "path": {"type": "string", "description": "After /v1/, e.g. types or people?order_by=display_name"},
             "body": {},
             "as": {"type": "string", "description": "Act as one of the sandbox's people, e.g. people/sam (a member) or people/june (a guest). Default: the sandbox admin."},
-            "headers": {"type": "object", "description": "Extra headers, such as If-Match", "additionalProperties": {"type": "string"}}}}},
+            "headers": {"type": "object", "description": "Extra headers, such as If-Match or X-Homestead-Schema-Version", "additionalProperties": {"type": "string"}}}}},
         {"name": "sandbox_open_share",
          "description": "A link that opens a shared page in the sandbox as a guest would see it, signed in as that guest.",
          "inputSchema": {"type": "object", "required": ["sandbox", "share", "person"], "properties": {
@@ -108,7 +137,20 @@ fn tools() -> Value {
             "title": {"type": "string"}, "summary": {"type": "string"}, "changes": {"type": "array", "items": {"type": "object"}}}}},
         {"name": "get_proposal",
          "description": "See a proposal's state: open, applied, rejected (with the reason), failed or reverted.",
-         "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}}
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}},
+        {"name": "list_agent_tasks",
+         "description": "List queued agent tasks waiting for an AI assistant (app build requests, schema meshing handoffs, breaking schema migrations, or custom requests) with full structured context.",
+         "inputSchema": {"type": "object", "properties": {
+            "state": {"type": "string", "enum": ["open", "claimed", "done", "dismissed", "all"], "description": "Filter by task state. Defaults to \"open\"."}}}},
+        {"name": "claim_agent_task",
+         "description": "Claim an open agent task to mark it in-progress for the connected assistant.",
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string", "description": "Agent task id (e.g. at12345678 or agent-tasks/at12345678)."}}}},
+        {"name": "complete_agent_task",
+         "description": "Mark an agent task done after submitting a Proposal, optionally linking the submitted proposal path.",
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string", "description": "Agent task id (e.g. at12345678 or agent-tasks/at12345678)."},
+            "proposal": {"type": "string", "description": "Optional linked proposal path (e.g. proposals/pr12345678)."}}}}
     ])
 }
 
@@ -355,25 +397,149 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
         },
         "describe_homestead" => {
             require_scope(who, "schema:read")?;
+            let collections = hub.store.collections()?;
+            let bindings = hub.store.bindings(None, None)?;
             let apps: Vec<Value> = hub
                 .store
                 .installed_manifests()?
                 .into_iter()
                 .map(|m| {
                     json!({
-                        "id": m.id, "display_name": m.display_name, "version": m.version,
-                        "permissions": m.permissions, "extensions": m.namespaces(),
-                        "handlers": m.handlers, "surfaces": m.surfaces,
+                        "id": m.id,
+                        "display_name": m.display_name,
+                        "version": m.version,
+                        "schema_version": m.schema_version,
+                        "collections": m.collections,
+                        "permissions": m.permissions,
+                        "extensions": m.namespaces(),
+                        "handlers": m.handlers,
+                        "surfaces": m.surfaces,
                     })
                 })
                 .collect();
             Ok(json!({
                 "homestead": hub.store.setting("homestead_name")?,
-                "core_types": homestead_core::collections(),
+                "collections": collections,
+                "core_types": collections,
+                "bindings": bindings,
                 "service_scopes": homestead_core::auth::SERVICE_SCOPES,
                 "installed_apps": apps,
                 "you": who.path(),
             }))
+        }
+        "list_schemas" => {
+            require_scope(who, "schema:read")?;
+            Ok(json!({
+                "collections": hub.store.collections()?,
+                "app_schemas": hub.store.all_app_schemas()?,
+                "bindings": hub.store.bindings(None, None)?,
+            }))
+        }
+        "suggest_bindings" => {
+            require_scope(who, "schema:read")?;
+            let app_id = args
+                .get("app_id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let source_collection = args
+                .get("source_collection")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let target_collection = args
+                .get("target_collection")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+
+            let suggestions = match (app_id, source_collection) {
+                (Some(aid), src_opt) => {
+                    let declared_all = if let Some(schema) = hub.store.app_schema(aid, None)? {
+                        schema.collections
+                    } else if let Some(manifest) = hub.store.manifest(aid)? {
+                        manifest.collections
+                    } else {
+                        return Err(Error::NotFound(format!("no schema found for apps/{aid}")));
+                    };
+                    let declared = match src_opt {
+                        Some(src) => {
+                            let found: Vec<_> = declared_all
+                                .into_iter()
+                                .filter(|c| c.name == src)
+                                .collect();
+                            if !found.is_empty() {
+                                found
+                            } else {
+                                vec![hub.store.collection(src)?]
+                            }
+                        }
+                        None => declared_all,
+                    };
+                    let own_targets: Vec<String> = if target_collection.is_none() {
+                        hub.store
+                            .active_bindings_for_app(aid, None)?
+                            .into_iter()
+                            .map(|b| b.target_collection)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let exclude: Vec<&str> = own_targets.iter().map(String::as_str).collect();
+                    homestead_core::bindings::suggest_overlaps_for_collections(
+                        &hub.store,
+                        aid,
+                        &declared,
+                        &exclude,
+                        target_collection,
+                    )?
+                }
+                (None, Some(src)) => {
+                    let coll = hub.store.collection(src)?;
+                    homestead_core::bindings::suggest_overlaps_for_collections(
+                        &hub.store,
+                        src,
+                        &[coll],
+                        &[src],
+                        target_collection,
+                    )?
+                }
+                (None, None) => {
+                    return Err(Error::invalid("provide app_id or source_collection"));
+                }
+            };
+            Ok(json!({"suggestions": suggestions}))
+        }
+        "propose_binding" => {
+            let mut body = args
+                .as_object()
+                .cloned()
+                .ok_or_else(|| Error::invalid("arguments must be a JSON object"))?;
+            body.insert("kind".into(), "upsert_binding".into());
+            let has_title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty());
+            if !has_title {
+                let src = body
+                    .get("binding")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&body);
+                let app_id = src.get("app_id").and_then(Value::as_str).unwrap_or("app");
+                let app_coll = src
+                    .get("app_collection")
+                    .and_then(Value::as_str)
+                    .unwrap_or("collection");
+                let target_coll = src
+                    .get("target_collection")
+                    .and_then(Value::as_str)
+                    .unwrap_or("target");
+                body.insert(
+                    "title".into(),
+                    format!("Bind {app_id} {app_coll} to {target_coll}").into(),
+                );
+            }
+            if !body.contains_key("summary") {
+                body.insert("summary".into(), "".into());
+            }
+            crate::proposals::propose(hub, who, &Value::Object(body)).map_err(|e| e.0)
         }
         "list_records" => {
             let page = ops::list(
@@ -411,7 +577,13 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                 .get("sample_data")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let mut out = sandboxes::make(hub, who, copy, sample).map_err(|e| e.0)?;
+            let ai_mode = match args.get("ai_mode") {
+                None | Some(Value::Null) => "stub",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("ai_mode must be \"stub\" or \"live\""))?,
+            };
+            let mut out = sandboxes::make(hub, who, copy, sample, ai_mode).map_err(|e| e.0)?;
             if let Some(o) = out.as_object_mut() {
                 // Tools act in the sandbox for you; the token stays here.
                 o.remove("token");
@@ -569,7 +741,38 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             if !who.is_admin() && p.proposer != who.path() {
                 return Err(Error::NotFound(format!("proposals/{id} not found")));
             }
-            serde_json::to_value(p).map_err(|e| Error::Internal(e.to_string()))
+            serde_json::to_value(crate::proposals::view_proposal(hub, who, p))
+                .map_err(|e| Error::Internal(e.to_string()))
+        }
+        "list_agent_tasks" => {
+            require_scope(who, "proposals:write")?;
+            let state = match args.get("state").and_then(Value::as_str).map(str::trim) {
+                None | Some("") => Some("open"),
+                Some("all") => None,
+                Some(other) => Some(other),
+            };
+            let tasks = hub.store.agent_tasks(state)?;
+            Ok(json!({
+                "agent_tasks": tasks,
+                "results": tasks,
+            }))
+        }
+        "claim_agent_task" => {
+            require_scope(who, "proposals:write")?;
+            let id = s(args, "id")?;
+            let task = hub.store.claim_agent_task(id, &who.path())?;
+            hub.store
+                .log_auth(&who.path(), "agent_task.claim", &task.path)?;
+            serde_json::to_value(task).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "complete_agent_task" => {
+            require_scope(who, "proposals:write")?;
+            let id = s(args, "id")?;
+            let proposal = args.get("proposal").and_then(Value::as_str);
+            let task = hub.store.complete_agent_task(id, proposal, &who.path())?;
+            hub.store
+                .log_auth(&who.path(), "agent_task.complete", &task.path)?;
+            serde_json::to_value(task).map_err(|e| Error::Internal(e.to_string()))
         }
         other => {
             let _ = Access::Read;
@@ -658,6 +861,10 @@ fn prompts() -> Value {
          "arguments": [
             {"name": "app", "description": "The app's id", "required": true},
             {"name": "change", "description": "What should be different", "required": true}]},
+        {"name": "mesh_apps", "title": "Connect two Homestead apps",
+         "description": "Mesh overlapping app schemas via declarative bindings or build a reactive Bridge handler using triggers and homestead.links",
+         "arguments": [
+            {"name": "goal", "description": "How the apps should work together", "required": true}]},
     ])
 }
 
@@ -671,13 +878,17 @@ fn prompt(name: &str, args: &Value) -> Option<Value> {
     };
     let text = match name {
         "build_app" => format!(
-            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: look at describe_homestead, start from the closest example, build and test in a sandbox (as a member and a guest too), fix every steward warning, show me the preview link and the permission list in plain words, then propose it.",
+            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: inspect describe_homestead and list_schemas (apps declare their own collections in manifest.json; only people and blobs are built in), start from the closest example, build and test in a sandbox (as a member and a guest too), fix every steward warning, show me the preview link and the permission list in plain words, then propose it.",
             arg("idea")
         ),
         "change_app" => format!(
-            "Change the installed app \"{}\": {}\n\nFollow the building guide (read_docs): start from its current version in describe_homestead, raise the version, test the change in a sandbox, show me the preview and anything new it would be allowed to do, then propose the upgrade.",
+            "Change the installed app \"{}\": {}\n\nFollow the building guide (read_docs): inspect describe_homestead and list_schemas, raise the version, test the change in a sandbox, show me the preview and anything new it would be allowed to do, then propose the upgrade.",
             arg("app"),
             arg("change")
+        ),
+        "mesh_apps" => format!(
+            "Connect apps on our Homestead: {}\n\nCall list_schemas and suggest_bindings first. For 1-to-1 overlapping collections, use propose_binding (with field_map/filter/defaults) so an admin can review the projection preview and approve. For cross-domain workflows, build a small Bridge app with triggers and homestead.links in a sandbox and propose it with propose_app.",
+            arg("goal")
         ),
         _ => return None,
     };

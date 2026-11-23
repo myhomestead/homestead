@@ -134,16 +134,26 @@ pub struct Hub {
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
+    pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
     /// computer. Never set in a real Homestead.
     local_documents: std::sync::atomic::AtomicBool,
+    sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
 }
 
 impl Hub {
     pub fn new(store: Store, config: Config) -> Result<Hub, String> {
         let origin_state = build_origin_state(&config.origin)?;
         let local_origin = origin_state.origin.clone();
+        if let Err(e) = store.migrate_legacy_steward_ai() {
+            eprintln!("ai migration warning: {e}");
+        }
+        let default_sandbox_ai = if config.sandbox.is_some() {
+            crate::ai::SandboxAiMode::Stub
+        } else {
+            crate::ai::SandboxAiMode::None
+        };
         Ok(Hub {
             store,
             local_origin: Mutex::new(local_origin),
@@ -159,8 +169,10 @@ impl Hub {
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
+            registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),
+            sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
         })
     }
 
@@ -288,6 +300,19 @@ impl Hub {
     /// The shared handle, for spawning background work.
     pub fn shared(&self) -> Option<std::sync::Arc<Hub>> {
         self.me.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Configures how a sandbox hub handles AI calls (`Stub` or capped `Live`).
+    pub fn set_sandbox_ai_mode(&self, mode: crate::ai::SandboxAiMode) {
+        *self.sandbox_ai_mode.write().expect("sandbox ai mode lock") = mode;
+    }
+
+    /// Returns this hub's sandbox AI mode (`None` for a real Homestead).
+    pub fn sandbox_ai_mode(&self) -> crate::ai::SandboxAiMode {
+        self.sandbox_ai_mode
+            .read()
+            .expect("sandbox ai mode lock")
+            .clone()
     }
 
     pub fn origin(&self) -> String {
@@ -586,6 +611,8 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     let mut v = json!({
         "path": "homestead",
         "display_name": hub.store.setting("homestead_name")?,
+        "emblem": hub.store.homestead_emblem()?,
+        "accent_color": hub.store.homestead_accent_color()?,
         "setup_complete": !hub.store.needs_setup()?,
         "remote_access": hub.store.setting("remote_access")?.unwrap_or_else(|| "local".into()),
         "bundle_public_key": hub.store.bundle_public_key()?,
@@ -619,7 +646,7 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     Ok(v)
 }
 
-/// `PATCH /v1/homestead`: rename it or change who can reach it (admins).
+/// `PATCH /v1/homestead`: rename it, personalize emblem/accent color, or change who can reach it (admins).
 pub async fn update_homestead(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -627,15 +654,61 @@ pub async fn update_homestead(
 ) -> ApiResult {
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
-    if let Some(name) = body.get("display_name").and_then(Value::as_str) {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 80 {
-            return Err(ApiError(Error::invalid(
-                "display_name must be 1-80 characters",
-            )));
+
+    // Validate all supplied fields before writing so invalid requests never partially mutate settings.
+    let next_name = match body.get("display_name") {
+        None => None,
+        Some(v) => {
+            let name = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("display_name must be a string")))?
+                .trim();
+            if name.is_empty() || name.len() > 80 {
+                return Err(ApiError(Error::invalid(
+                    "display_name must be 1-80 characters",
+                )));
+            }
+            Some(name.to_string())
         }
-        hub.store.put_setting("homestead_name", name)?;
+    };
+    let next_emblem = match body.get("emblem") {
+        None => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("emblem must be a string")))?;
+            Some(homestead_core::validate_emblem(raw)?)
+        }
+    };
+    let next_accent = match body.get("accent_color") {
+        None => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("accent_color must be a string")))?;
+            Some(homestead_core::validate_accent_color(raw)?)
+        }
+    };
+
+    if let Some(name) = next_name {
+        hub.store.put_setting("homestead_name", &name)?;
     }
+    if let Some(emblem) = next_emblem {
+        hub.store.put_setting("homestead_emblem", emblem)?;
+    }
+    if let Some(accent) = next_accent {
+        hub.store.put_setting("homestead_accent_color", accent)?;
+    }
+    if next_emblem.is_some() || next_accent.is_some() {
+        let emblem = hub.store.homestead_emblem()?;
+        let accent = hub.store.homestead_accent_color()?;
+        hub.store.log_auth(
+            &who.path(),
+            "homestead.appearance.update",
+            &format!("{emblem} {accent}"),
+        )?;
+    }
+
     if let Some(fd) = body.get("front_door") {
         if fd.is_null() {
             hub.store.put_setting("front_door", "")?;
@@ -678,12 +751,18 @@ pub async fn update_homestead(
     ok_json(homestead_json(&hub)?)
 }
 
+/// `GET /v1/homestead/onboarding-events`: active sessions & invite claim status (admins).
+pub async fn onboarding_events(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    ok_json(hub.store.onboarding_events()?)
+}
+
 /// `GET /v1/homestead/stats`: counts for the overview (admins).
 pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
     let mut collections = serde_json::Map::new();
-    for c in homestead_core::collections() {
-        collections.insert(c.name.into(), hub.store.count(c.name)?.into());
+    for c in hub.store.collections()? {
+        collections.insert(c.name.clone(), hub.store.count(&c.name)?.into());
     }
     ok_json(json!({
         "collections": collections,
@@ -1113,6 +1192,17 @@ fn app_json(
         if let Some(u) = url {
             out["url"] = u.into();
         }
+        if let Some(schema) = hub.store.app_schema(&app.id, None)? {
+            out["schema_version"] = schema.schema_version.into();
+            out["collections"] = serde_json::to_value(&schema.collections)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+        } else if let Some(ref m) = manifest {
+            if !m.collections.is_empty() {
+                out["schema_version"] = m.schema_version.into();
+                out["collections"] = serde_json::to_value(&m.collections)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            }
+        }
         Ok(out)
     } else {
         let mut out = json!({
@@ -1259,8 +1349,22 @@ pub async fn install(
     body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
-    let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
-    let app = hub.store.install_app(&files, &who.path())?;
+    let body = crate::parse_json(&body)?;
+    let files = homestead_core::app::decode_files(&body)?;
+    let resolutions: std::collections::HashMap<
+        String,
+        homestead_core::bindings::CollectionResolution,
+    > = match body.get("collection_resolutions") {
+        None | Some(Value::Null) => Default::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            ApiError(Error::invalid(format!(
+                "collection_resolutions isn't valid: {e}"
+            )))
+        })?,
+    };
+    let app = hub
+        .store
+        .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
@@ -1268,6 +1372,57 @@ pub async fn install(
         &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
     )?;
     ok_json(app)
+}
+
+#[derive(Deserialize)]
+pub struct BindingsQuery {
+    app: Option<String>,
+    collection: Option<String>,
+}
+
+/// `GET /v1/bindings`: lists active app collection bindings (admins only).
+pub async fn list_bindings(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<BindingsQuery>,
+) -> ApiResult {
+    who.require_admin()?;
+    let app = q
+        .app
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("apps/").unwrap_or(s));
+    let collection = q.collection.as_deref().filter(|s| !s.is_empty());
+    ok_json(json!({"results": hub.store.bindings(app, collection)?}))
+}
+
+/// `POST /v1/bindings`: creates or updates an app collection binding (admins only).
+pub async fn upsert_binding(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    let input: homestead_core::bindings::NewBinding = serde_json::from_value(body)
+        .map_err(|e| ApiError(Error::invalid(format!("binding isn't valid: {e}"))))?;
+    let binding = hub.store.upsert_binding(input)?;
+    hub.store
+        .log_auth(&who.path(), "binding.upsert", &binding.path)?;
+    ok_json(binding)
+}
+
+/// `DELETE /v1/bindings/{id}`: deletes an app collection binding (admins only).
+pub async fn delete_binding(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    who.require_admin()?;
+    hub.store.delete_binding(&id)?;
+    hub.store
+        .log_auth(&who.path(), "binding.delete", &format!("bindings/{id}"))?;
+    ok_json(json!({}))
 }
 
 pub async fn delete_app(
@@ -1282,14 +1437,60 @@ pub async fn delete_app(
     ok_json(json!({}))
 }
 
+fn authorize_page_action(
+    hub: &Hub,
+    who: &Principal,
+    id: &str,
+    method: &str,
+) -> std::result::Result<(), ApiError> {
+    let Principal::App {
+        id: app,
+        scopes,
+        person: Some((_, role)),
+        ..
+    } = who
+    else {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "only an app's own page may call apps/{id}:{method}"
+        ))));
+    };
+    if app != id {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't call apps/{id}:{method}",
+            who.path()
+        ))));
+    }
+    if *role == Role::Guest {
+        return Err(ApiError(Error::PermissionDenied(
+            "guests can't use app pages".into(),
+        )));
+    }
+    hub.store.app(id)?;
+    if hub.store.manifest(id)?.is_none() {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{id} isn't an installed bundled app"
+        ))));
+    }
+    if !who.can(homestead_core::Access::Write, "notifications")
+        || !scopes.iter().any(|s| s == "notifications:write")
+    {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{id} needs the notifications:write permission"
+        ))));
+    }
+    Ok(())
+}
+
 pub async fn app_method(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path(id_method): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    // An app's own page may run its `from_pages` handlers for the person
-    // signed in; everything else here is for admins.
+    // An app's own page may run its `from_pages` handlers, publish declared
+    // surfaces, or send notifications (with `notifications:write`) for the
+    // person signed in; an app itself (or an admin) may sync its schema;
+    // everything else here is for admins.
     let page_person = match (&who, id_method.split_once(':')) {
         (
             Principal::App {
@@ -1299,6 +1500,18 @@ pub async fn app_method(
             },
             Some((id, "runHandler")),
         ) if app == id => Some(p.clone()),
+        (_, Some((id, "publishSurface"))) => {
+            authorize_page_action(&hub, &who, id, "publishSurface")?;
+            None
+        }
+        (_, Some((id, "notify"))) => {
+            authorize_page_action(&hub, &who, id, "notify")?;
+            None
+        }
+        (_, Some((id, "syncSchema"))) => {
+            authorize_sync_schema(&hub, &who, id)?;
+            None
+        }
         _ => {
             who.require_admin()?;
             None
@@ -1321,6 +1534,19 @@ pub async fn app_method(
             .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
             ok_json(run)
         }
+        Some((_, "publishSurface")) => {
+            let surface = field(&body, "surface")?;
+            ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)
+        }
+        Some((_, "notify")) => {
+            let people = body
+                .get("people")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| ApiError(Error::invalid("people is required")))?;
+            let message = field(&body, "message")?;
+            ok_json(crate::notify::send_from_app(&hub, &who, people, message, &body)?)
+        }
+        Some((id, "syncSchema")) => sync_schema(&hub, &who, id, &body),
         Some((id, "rollback")) => {
             let app = hub.store.rollback_app(id, field(&body, "version")?)?;
             hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
@@ -1348,9 +1574,328 @@ pub async fn app_method(
                 .log_auth(&who.path(), "app.token_issue", &format!("apps/{id}"))?;
             ok_json(token)
         }
+        Some((id, "undoChanges")) => {
+            let since = match body.get("since") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return Err(ApiError(Error::invalid(
+                        "since must be an RFC 3339 timestamp string",
+                    )));
+                }
+            };
+            let dry_run = match body.get("dry_run") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(ApiError(Error::invalid("dry_run must be a boolean")));
+                }
+            };
+            let report = hub
+                .store
+                .undo_app_changes(id, since, dry_run, &who.path())?;
+            if !dry_run {
+                hub.store
+                    .log_auth(&who.path(), "app.undo_changes", &format!("apps/{id}"))?;
+            }
+            ok_json(json!({
+                "restored": report.restored,
+                "deleted": report.deleted,
+                "records": report.records,
+                "dry_run": dry_run,
+            }))
+        }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at apps/{id_method}"
         )))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncSchemaRequest {
+    schema_version: u32,
+    #[serde(default)]
+    collections: Vec<homestead_core::Collection>,
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    let mut out = s[..end].to_string();
+    out.push_str(suffix);
+    out
+}
+
+fn authorize_sync_schema(
+    hub: &Hub,
+    who: &Principal,
+    id: &str,
+) -> std::result::Result<(), ApiError> {
+    if who.is_admin() {
+        return Ok(());
+    }
+    let Principal::App {
+        id: app,
+        scopes,
+        person,
+        ..
+    } = who
+    else {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't sync schema for apps/{id}",
+            who.path()
+        ))));
+    };
+    if app != id {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't sync schema for apps/{id}",
+            who.path()
+        ))));
+    }
+    if matches!(person, Some((_, homestead_core::Role::Guest))) {
+        return Err(ApiError(Error::PermissionDenied(
+            "guests can't sync app schemas".into(),
+        )));
+    }
+    if hub.store.is_agent_connection(app)? {
+        return Err(ApiError(Error::PermissionDenied(
+            "builder agents can't sync app schemas".into(),
+        )));
+    }
+    if let Some(approval) = hub.store.app_approval(app)? {
+        if approval.state != "approved"
+            || approval.approved_scopes.is_empty()
+            || scopes.is_empty()
+        {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "apps/{app} must be approved by an admin before syncing schemas"
+            ))));
+        }
+    } else if hub.store.manifest(app)?.is_none()
+        && scopes
+            .iter()
+            .all(|s| homestead_core::oauth::BUILD_SCOPES.contains(&s.as_str()))
+    {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{app} does not have approved app scopes to sync schemas"
+        ))));
+    }
+    Ok(())
+}
+
+fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult {
+    let req: SyncSchemaRequest = serde_json::from_value(body.clone())
+        .map_err(|e| ApiError(Error::invalid(format!("syncSchema body isn't valid: {e}"))))?;
+    if req.schema_version < 1 {
+        return Err(ApiError(Error::invalid(
+            "schema_version must be at least 1",
+        )));
+    }
+    let app = hub.store.app(id)?;
+    let existing_household = hub.store.collections()?;
+    let existing_names: std::collections::HashSet<&str> =
+        existing_household.iter().map(|c| c.name.as_str()).collect();
+
+    let mut normalized = Vec::with_capacity(req.collections.len());
+    let mut declared_names = std::collections::HashSet::with_capacity(req.collections.len());
+    for coll in &req.collections {
+        let spec = homestead_core::schema::normalize_collection_spec(coll)?;
+        if !declared_names.insert(spec.name.clone()) {
+            return Err(ApiError(Error::invalid(format!(
+                "collection \"{}\" is declared more than once",
+                spec.name
+            ))));
+        }
+        normalized.push(spec);
+    }
+    for coll in &normalized {
+        for target in homestead_core::schema::reference_targets(coll) {
+            let ok = target == "people"
+                || target == "blobs"
+                || declared_names.contains(target)
+                || existing_names.contains(target);
+            if !ok {
+                return Err(ApiError(Error::invalid(format!(
+                    "collection \"{}\" references unknown collection \"{target}\"",
+                    coll.name
+                ))));
+            }
+        }
+    }
+
+    let old_schema = hub.store.app_schema(id, None)?;
+    let current_version = old_schema.as_ref().map(|s| s.schema_version).unwrap_or(0);
+    let old_collections = old_schema
+        .as_ref()
+        .map(|s| s.collections.as_slice())
+        .unwrap_or(&[]);
+
+    if current_version > 0 && req.schema_version < current_version {
+        return Err(ApiError(Error::invalid(format!(
+            "cannot downgrade schema_version from {current_version} to {}",
+            req.schema_version
+        ))));
+    }
+
+    let diff = homestead_core::bindings::classify_schema_diff(
+        old_collections,
+        &normalized,
+        &existing_household,
+    );
+
+    match diff.tier {
+        homestead_core::EvolutionTier::Unchanged => {
+            let reported = if current_version > 0 {
+                current_version
+            } else {
+                req.schema_version
+            };
+            ok_json(json!({
+                "status": "unchanged",
+                "schema_version": reported,
+            }))
+        }
+        homestead_core::EvolutionTier::Additive => {
+            if current_version > 0 && req.schema_version <= current_version {
+                return Err(ApiError(Error::invalid(format!(
+                    "schema changed; increment schema_version above {current_version}"
+                ))));
+            }
+            let app_ns = crate::ops::app_namespace_for(&app.id, &app.extensions);
+            hub.store.apply_additive_schema_evolution(
+                id,
+                old_schema.as_ref(),
+                req.schema_version,
+                &normalized,
+                &app_ns,
+                &who.path(),
+            )?;
+            let summary: String = diff
+                .changes
+                .iter()
+                .map(|c| c.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            let detail = truncate_utf8(
+                &format!(
+                    "apps/{id} v{current_version}->v{}: {summary}",
+                    req.schema_version
+                ),
+                300,
+                "...",
+            );
+            hub.store
+                .log_auth(&who.path(), "schema.auto_evolve", &detail)?;
+            ok_json(json!({
+                "status": "applied",
+                "schema_version": req.schema_version,
+                "changes": diff.changes,
+            }))
+        }
+        homestead_core::EvolutionTier::Breaking => {
+            if current_version > 0 && req.schema_version <= current_version {
+                return Err(ApiError(Error::invalid(format!(
+                    "schema changed; increment schema_version above {current_version}"
+                ))));
+            }
+            let proposal = match hub
+                .store
+                .open_schema_migration_proposal(id, req.schema_version)?
+            {
+                Some(existing) => existing,
+                None => {
+                    let payload = homestead_core::proposal::SchemaMigrationPayload {
+                        app_id: id.to_string(),
+                        from_version: current_version,
+                        schema_version: req.schema_version,
+                        collections: normalized,
+                        changes: diff.changes.clone(),
+                        bindings: Vec::new(),
+                        collection_resolutions: std::collections::HashMap::new(),
+                    };
+                    let preview = hub.store.preview_schema_migration(&payload)?;
+                    let payload_val = serde_json::to_value(&payload)
+                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                    let title = truncate_utf8(
+                        &format!(
+                            "Update {} schema to v{}",
+                            app.display_name, req.schema_version
+                        ),
+                        200,
+                        "",
+                    );
+                    let bullet_lines: Vec<String> = diff
+                        .changes
+                        .iter()
+                        .map(|c| format!("- {}", c.summary))
+                        .collect();
+                    let summary = truncate_utf8(
+                        &format!(
+                            "{} wants to update its schema from v{current_version} to v{}:\n{}",
+                            app.display_name,
+                            req.schema_version,
+                            bullet_lines.join("\n")
+                        ),
+                        3900,
+                        "...",
+                    );
+                    let created = hub.store.create_proposal(
+                        "schema_migration",
+                        &title,
+                        &summary,
+                        &who.path(),
+                        &payload_val,
+                        &preview,
+                    )?;
+                    let task_title = truncate_utf8(
+                        &format!(
+                            "Help migrate {} schema to v{}",
+                            app.display_name, req.schema_version
+                        ),
+                        200,
+                        "",
+                    );
+                    let task_context = json!({
+                        "app_id": id,
+                        "app_display_name": app.display_name,
+                        "from_version": current_version,
+                        "schema_version": req.schema_version,
+                        "proposal": created.path,
+                        "changes": diff.changes,
+                    });
+                    hub.store.create_agent_task(
+                        "schema_migration",
+                        &task_title,
+                        &summary,
+                        task_context,
+                        &who.path(),
+                    )?;
+                    crate::proposals::tell_admins(
+                        hub,
+                        &format!(
+                            "{} requested a breaking schema update (v{}); review it in your Homestead",
+                            app.display_name, req.schema_version
+                        ),
+                    );
+                    created
+                }
+            };
+            ok_json(json!({
+                "status": "pending_approval",
+                "proposal": proposal.path,
+                "changes": diff.changes,
+            }))
+        }
     }
 }
 
@@ -1726,10 +2271,28 @@ fn authorize_page(
     ))
 }
 
-/// The app itself (its token, or a page acting for someone) or an admin.
-fn require_app_or_admin(who: &Principal, app_id: &str) -> Result<(), ApiError> {
+/// The app itself (its token, an approved native OAuth app, or a page acting
+/// for a non-guest person) or an admin.
+fn require_app_or_admin(hub: &Hub, who: &Principal, app_id: &str) -> Result<(), ApiError> {
+    if who.is_admin() {
+        return Ok(());
+    }
     match who {
-        Principal::App { id, .. } if id == app_id => Ok(()),
+        Principal::App { id, person, .. } if id == app_id => {
+            if matches!(person, Some((_, homestead_core::Role::Guest))) {
+                return Err(ApiError(Error::PermissionDenied(
+                    "guests can't access app state".into(),
+                )));
+            }
+            if let Some(approval) = hub.store.app_approval(id)? {
+                if approval.state != "approved" {
+                    return Err(ApiError(Error::PermissionDenied(format!(
+                        "apps/{id} must be approved by an admin before accessing app state"
+                    ))));
+                }
+            }
+            Ok(())
+        }
         _ => Ok(who.require_admin()?),
     }
 }
@@ -1740,7 +2303,7 @@ pub async fn get_app_state(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_app_or_admin(&who, &id)?;
+    require_app_or_admin(&hub, &who, &id)?;
     ok_json(hub.store.app_state(&id)?)
 }
 
@@ -1751,7 +2314,7 @@ pub async fn patch_app_state(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    require_app_or_admin(&who, &id)?;
+    require_app_or_admin(&hub, &who, &id)?;
     let body = crate::parse_json(&body)?;
     let patch = body.get("values").cloned().unwrap_or(Value::Null);
     ok_json(hub.store.patch_app_state(&id, &patch)?)

@@ -1,0 +1,92 @@
+{
+  "apps": [
+    {
+      "id": "grocery-list",
+      "kind": "bundle",
+      "display_name": "Grocery List",
+      "summary": "The family's shared grocery list. Add things, check them off at the store, and see updates live.",
+      "author": "homestead",
+      "category": "kitchen",
+      "tags": [
+        "groceries",
+        "shopping",
+        "kitchen"
+      ],
+      "version": "1.0.0",
+      "source": {
+        "github": "rambleraptor/homestead2",
+        "path": "examples/grocery-list"
+      },
+      "bundle_sha256": "eb1fe5f21cd199972917f6f7c940a1b9594ae46433e3f01d321a5ca19cbcb8b0",
+      "permissions": [
+        "grocery_items:write",
+        "ai:use"
+      ],
+      "collections": [
+        "grocery_items"
+      ],
+      "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/grocery-list"
+    },
+    {
+      "id": "receipt-tagger",
+      "kind": "bundle",
+      "display_name": "Receipt Tagger",
+      "summary": "Sorts new receipts into categories and shows this month's spending by category.",
+      "author": "homestead",
+      "category": "finance",
+      "tags": [
+        "receipts",
+        "spending",
+        "budget"
+      ],
+      "version": "1.0.0",
+      "source": {
+        "github": "rambleraptor/homestead2",
+        "path": "examples/receipt-tagger"
+      },
+      "bundle_sha256": "c6d2397dd723e46a3b809c6e659f048592549e5665212c0c5841de5d460b3b23",
+      "permissions": [
+        "receipts:extend"
+      ],
+      "collections": [
+        "receipts"
+      ],
+      "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/receipt-tagger"
+    },
+    {
+      "id": "weekly-digest",
+      "kind": "bundle",
+      "display_name": "Weekly Digest",
+      "summary": "Every Sunday, shares what's coming up, what got done, and recent photos with family you choose.",
+      "author": "homestead",
+      "category": "family",
+      "tags": [
+        "calendar",
+        "tasks",
+        "photos",
+        "digest"
+      ],
+      "version": "1.0.0",
+      "source": {
+        "github": "rambleraptor/homestead2",
+        "path": "examples/weekly-digest"
+      },
+      "bundle_sha256": "00b2640f6367cdc280af45ce6e0675f1430515985b7b43971c74a4b59e231cbf",
+      "permissions": [
+        "events:read",
+        "tasks:read",
+        "photos:read",
+        "blobs:read",
+        "people:read",
+        "notifications:write"
+      ],
+      "collections": [
+        "events",
+        "tasks",
+        "photos"
+      ],
+      "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/weekly-digest"
+    }
+  ],
+  "advisories": []
+}

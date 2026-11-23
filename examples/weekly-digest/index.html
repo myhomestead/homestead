@@ -4,16 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Weekly Digest</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main>
+  <main class="hs-page hs-stack">
     <h1>Weekly Digest</h1>
-    <p>Every Sunday at 5pm, the people you pick get a page with the week ahead and what got done.</p>
+    <p class="hs-muted">Every Sunday at 5pm, the people you pick get a page with the week ahead, what got done, and recent photos.</p>
     <h2>Send it to</h2>
-    <ul id="people"></ul>
-    <button id="send">Send it now</button>
-    <p id="status"></p>
+    <ul id="people" class="hs-list"></ul>
+    <div class="hs-row">
+      <button id="send" class="hs-btn hs-btn-primary" type="button">Send it now</button>
+      <span id="status" class="hs-muted"></span>
+    </div>
   </main>
   <script type="module" src="index.js"></script>
 </body>

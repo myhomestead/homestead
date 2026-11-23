@@ -7,12 +7,14 @@ Swift and Kotlin through generated bindings (UniFFI), or from Rust directly.
 
 | It handles | So the app doesn't |
 | --- | --- |
-| Turning a typed or scanned address into one form | Parse URLs |
-| Sign-in: discovery, PKCE, state and issuer checks, registering while in development | Write OAuth |
+| Turning a typed or scanned address into one form (preserving `http://` for Home Wi-Fi `.local` and loopback) | Parse URLs |
+| Sign-in: discovery, PKCE, state/issuer checks, and zero-website dynamic registration with your declared `collections` | Write OAuth or host a website |
+| Schema evolution: automatic `syncSchema()` when an app update changes `collectionsJson`, plus `X-Homestead-Schema-Version` headers | Write schema migrations |
 | Keeping the sign-in fresh, one renewal at a time, in the platform's secure storage | Handle expiry or token reuse |
 | Where the app stands: connected, waiting for an admin, declined, can't reach it, signed out | Interpret 401s and 403s |
-| A local SQLite copy of the collections it asked for, kept current from the change feed | Write sync |
-| Changes made offline, sent in order later; someone else's newer version is merged with the app's fields on top | Queue or resolve conflicts |
+| A local SQLite copy of the collections it asked for, kept current from the change feed (automatically translated through bindings) | Write sync |
+| Changes made offline, sent in order later; newer remote versions merge with the app's fields on top | Queue or resolve conflicts |
+| Blobs (`uploadBlob`, `downloadBlob`, `deleteBlob`), app state (`getState`, `updateState`), and server handlers (`runHandler`) | Hand-craft multipart/HTTP calls |
 | Watching in the background, with the Homestead holding requests open instead of polling | Write a poller |
 
 Calls block on the network: call them off the main thread.
@@ -22,46 +24,86 @@ Calls block on the network: call them off the main thread.
 ```swift
 import HomesteadClient
 
+let collectionsJson = """
+[
+  {
+    "name": "chores",
+    "type_name": "chore",
+    "id_prefix": "ch",
+    "fields": [
+      { "name": "title", "kind": "string", "required": true },
+      { "name": "done", "kind": "bool" }
+    ]
+  }
+]
+"""
+
 let homestead = try Homestead(
     config: AppConfig(
-        clientId: "https://chorely.app/homestead.json",   // "" while developing
+        clientId: "",                                     // "" needs zero web hosting!
         clientName: "Chorely",
-        redirectUri: "https://chorely.app/homestead/callback",
-        scopes: ["tasks:write"],
-        dataDir: appSupport.path),
-    secrets: KeychainStore())          // your SecureStore, backed by the Keychain
+        redirectUri: "app.chorely:/oauth",
+        scopes: ["chores:write", "blobs:write"],
+        dataDir: appSupport.path,
+        schemaVersion: 1,
+        collectionsJson: collectionsJson),
+    secrets: KeychainStore())                             // your SecureStore, backed by Keychain
 
 // Connecting: open the sign-in page in ASWebAuthenticationSession.
 let url = try homestead.startSignIn(address: typedOrScanned)
-let callback = try await webAuthSession(url)            // the redirect it lands on
+let callback = try await webAuthSession(url)              // the redirect it lands on
 switch try homestead.finishSignIn(callbackUrl: callback.absoluteString) {
-case .connected: showTasks()
-case .waitingForAdmin: showWaiting()   // starts working by itself once allowed
+case .connected: showChores()
+case .waitingForAdmin: showWaiting()                      // starts working once allowed
 default: break
 }
 
-// Using it: read the local copy, change it, and let the watcher sync.
-let tasks = try homestead.records(collection: "tasks")
-_ = try homestead.update(collection: "tasks", id: task.id, patch: #"{"done": true}"#)
-let watcher = homestead.watch(listener: self)  // ChangeListener: onSync, onStatus
+// Using it: read the local copy, change it, upload files, and let the watcher sync.
+let chores = try homestead.records(collection: "chores")
+_ = try homestead.update(collection: "chores", id: chore.id, patch: #"{"done": true}"#)
+let blob = try homestead.uploadBlob(data: photoData, contentType: "image/jpeg")
+let watcher = homestead.watch(listener: self)             // ChangeListener: onSync, onStatus
 ```
 
 ## Kotlin (Android)
 
 ```kotlin
+val collectionsJson = """
+[
+  {
+    "name": "chores",
+    "type_name": "chore",
+    "id_prefix": "ch",
+    "fields": [
+      { "name": "title", "kind": "string", "required": true },
+      { "name": "done", "kind": "bool" }
+    ]
+  }
+]
+""".trimIndent()
+
 val homestead = Homestead(
-    AppConfig("https://chorely.app/homestead.json", "Chorely",
-              "https://chorely.app/homestead/callback", listOf("tasks:write"), filesDir.path),
-    KeystoreStore(context))   // your SecureStore, e.g. EncryptedSharedPreferences
+    AppConfig(
+        clientId = "",                                    // no website required
+        clientName = "Chorely",
+        redirectUri = "app.chorely:/oauth",
+        scopes = listOf("chores:write", "blobs:write"),
+        dataDir = filesDir.path,
+        schemaVersion = 1u,
+        collectionsJson = collectionsJson,
+    ),
+    KeystoreStore(context),                               // your SecureStore
+)
 
 // Off the main thread (Dispatchers.IO):
 val url = homestead.startSignIn(address)
 CustomTabsIntent.Builder().build().launchUrl(context, Uri.parse(url))
-// In the activity that receives the App Link:
+// In the activity that receives the callback URI:
 val status = homestead.finishSignIn(intent.data.toString())
 
-val tasks = homestead.records("tasks")
-homestead.create("tasks", """{"title": "Feed the cat"}""")
+val chores = homestead.records("chores")
+homestead.create("chores", """{"title": "Feed the cat", "done": false}""")
+val stateJson = homestead.getState()
 val watcher = homestead.watch(listener)
 ```
 
@@ -69,23 +111,29 @@ val watcher = homestead.watch(listener)
 
 | Call | Does |
 | --- | --- |
-| `homesteadAddress(input)` | `ellis.example.com`, a scanned code or a pasted link → `https://ellis.example.com` |
-| `Homestead(config, secrets)` | Opens the local copy; no network |
-| `startSignIn(address)` → URL | Checks it's a Homestead, registers if `clientId` is empty, starts PKCE |
-| `finishSignIn(callbackUrl)` → `Status` | Checks `state` and `iss`, trades the code, saves the tokens |
+| `homesteadAddress(input)` | Normalizes addresses: `ellis.example.com` → `https://ellis.example.com`; Home Wi-Fi `.local` (e.g. `ellis.local:8787`), `localhost`, and `127.0.0.1` preserve `http://` |
+| `Homestead(config, secrets)` | Opens the local SQLite cache; no network |
+| `startSignIn(address)` → URL | Discovers the Homestead, registers with `schemaVersion` + `collectionsJson` when `clientId` is empty, starts PKCE |
+| `finishSignIn(callbackUrl)` → `Status` | Verifies `state` and `iss`, exchanges the code, saves tokens |
 | `status()` → `Status` | `Connected(homestead, person, scopes)`, `WaitingForAdmin`, `Declined`, `Unreachable`, `SignedOut` |
-| `sync()` → `SyncReport` | Sends queued changes, then updates the copy (`changed`, `sent`, `merged`, `refused`) |
-| `watch(listener)` → `Watcher` | Syncs on a background thread until `stop()`; tells the listener about syncs and status changes |
-| `records(collection)`, `record(collection, id)` | The local copy, as `Record(collection, id, path, etag, json)` |
-| `create(collection, json)`, `update(collection, id, patch)`, `delete(collection, id)` | Change the copy now; sent at once if possible, otherwise at the next sync |
-| `pendingChanges()` | Changes not sent yet |
-| `call(method, path, body)` | Any other API call, as JSON |
-| `signOut()` | Ends the connection on the Homestead, forgets tokens, clears the copy |
+| `syncSchema()` → `SchemaSyncResult` | Sends `POST /v1/apps/{id}:syncSchema`; returns `status` (`"unchanged"`, `"applied"`, `"pending_approval"`), optional `proposal`, and `schemaVersion`. Also triggered automatically on `sync()` when `collectionsJson` changes |
+| `sync()` → `SyncReport` | Syncs schema if changed, pushes queued offline changes, pulls `/v1/changes` (`changed`, `sent`, `merged`, `refused`) |
+| `watch(listener)` → `Watcher` | Syncs on a background thread until `stop()`; notifies the listener on syncs and status changes |
+| `records(collection)`, `record(collection, id)` | Local copy, as `Record(collection, id, path, etag, json)` |
+| `create(collection, json)`, `update(collection, id, patch)`, `delete(collection, id)` | Updates the local copy immediately; sends right away when online, otherwise queued for next sync |
+| `pendingChanges()` | Count of offline mutations not yet pushed |
+| `uploadBlob(data, contentType)` → `BlobInfo` | Uploads raw bytes to `POST /v1/blobs` (with automatic 401 refresh retry) |
+| `downloadBlob(path)` → `Bytes` | Downloads raw bytes from `GET /v1/blobs/{id}:download` |
+| `deleteBlob(path)` | Deletes a blob via `DELETE /v1/blobs/{id}` |
+| `getState()`, `updateState(patchJson)` | Reads and merge-patches the app's JSON state (`GET/PATCH /v1/apps/{id}/state`) |
+| `runHandler(handler, inputJson)` | Runs a `from_pages` handler via `POST /v1/apps/{id}:runHandler` |
+| `call(method, path, body)` | Any other `/v1/...` API call (automatically attaches `X-Homestead-Schema-Version` when `schemaVersion > 0`) |
+| `signOut()` | Ends the connection on the Homestead, forgets tokens, clears the local copy |
 
 Errors: `Unreachable`, `SignedOut`, `WaitingForAdmin`, `Refused(status, detail)`,
 `Invalid`. Their text is written for people.
 
-How changes are resolved:
+How offline conflicts are resolved:
 
 - A change the Homestead refuses (say, a field of the wrong type) is
   dropped, the record goes back to the Homestead's version, and the reason
@@ -112,13 +160,14 @@ clients/build-bindings.sh        # builds the library; writes clients/kotlin and
 
 ## Tested
 
-- **Rust:** `clients/homestead-client/tests/flow.rs` runs a whole phone
-  life against a real Homestead: waiting for an admin, offline changes,
-  syncing both ways, merging, refusal, token renewal, watching, an
-  unreachable Homestead, and signing out.
-- **Kotlin:** the bindings were run on the JVM against a real Homestead,
-  with a Kotlin `SecureStore` and `ChangeListener`:
-  - `clients/kotlin` runs it under Gradle;
-  - `clients/kotlin/run-check.sh` runs it without Gradle or Maven.
-- **Swift:** the bindings and a small test are generated, but haven't been
-  compiled yet. That needs a Mac with Xcode.
+- **Rust:** `clients/homestead-client/tests/flow.rs` runs a full phone life
+  against a real Homestead: zero-website schema registration, waiting for an
+  admin, overlap binding, additive & breaking `sync_schema()`, blobs, app
+  state, `run_handler`, offline changes, syncing both ways, merging, refusal,
+  token renewal, watching, `.local` HTTP addressing, an unreachable Homestead,
+  and signing out.
+- **Kotlin:** the bindings run on the JVM against a real Homestead, with a
+  Kotlin `SecureStore` and `ChangeListener` (`clients/kotlin`,
+  `clients/kotlin/run-check.sh`).
+- **Swift:** bindings and tests are generated via `clients/build-bindings.sh`
+  (compiled on macOS with Xcode).

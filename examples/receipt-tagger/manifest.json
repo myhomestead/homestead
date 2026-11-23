@@ -4,10 +4,26 @@
   "display_name": "Receipt Tagger",
   "version": "1.0.0",
   "description": "Sorts new receipts into categories and shows this month's spending by category.",
+  "schema_version": 1,
+  "collections": [
+    {
+      "name": "receipts",
+      "type_name": "receipt",
+      "id_prefix": "rc",
+      "description": "Purchase receipts for household spending",
+      "fields": [
+        { "name": "merchant", "kind": "string", "required": true, "description": "Store or merchant name" },
+        { "name": "purchase_time", "kind": "timestamp", "required": true, "description": "When the purchase happened" },
+        { "name": "total", "kind": "money", "required": true, "description": "Total amount paid" },
+        { "name": "tax", "kind": "money", "description": "Tax portion of the total" },
+        { "name": "attachment", "kind": "reference", "collection": "blobs", "description": "Scanned receipt image or PDF" }
+      ]
+    }
+  ],
   "permissions": ["receipts:extend"],
-  "pages": {"entry": "index.html"},
+  "pages": { "entry": "index.html" },
   "handlers": [
-    {"id": "tag", "file": "handlers/tag.js", "triggers": [{"collection": "receipts", "on": ["create"]}]},
-    {"id": "retag", "file": "handlers/retag.js", "from_pages": true}
+    { "id": "tag", "file": "handlers/tag.js", "triggers": [{ "collection": "receipts", "on": ["create"] }] },
+    { "id": "retag", "file": "handlers/retag.js", "from_pages": true }
   ]
 }

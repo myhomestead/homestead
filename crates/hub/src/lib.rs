@@ -15,6 +15,8 @@
 //! Sign-in, apps, invites and devices are in [`auth`]. Every route except
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
+pub mod agent_tasks;
+pub mod ai;
 pub mod auth;
 pub mod backups;
 pub mod blobs;
@@ -32,6 +34,7 @@ pub mod oauth;
 pub mod ops;
 pub mod pages;
 pub mod proposals;
+pub mod registry;
 pub mod runtime;
 pub mod sandboxes;
 pub mod serve;
@@ -48,7 +51,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use homestead_core::{collections, Access, Error, ListParams, Resource};
+use homestead_core::{Access, Collection, Error, ListParams, Resource};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -78,6 +81,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/homestead",
             get(auth::get_homestead).patch(auth::update_homestead),
+        )
+        .route(
+            "/v1/homestead/onboarding-events",
+            get(auth::onboarding_events),
         )
         .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/homestead:runSteward", post(steward::run_now))
@@ -112,6 +119,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             post(backups::create_recovery_key),
         )
         .route("/v1/homestead:backup", post(backups::backup_now))
+        .route("/v1/homestead:verifyBackup", post(backups::verify_backup))
         .route(
             "/v1/homestead:restore",
             post(backups::restore).layer(DefaultBodyLimit::disable()),
@@ -128,8 +136,29 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/steward-settings",
             get(steward::get_settings).patch(steward::set_settings),
         )
-        .route("/v1/types", get(list_types))
+        .route("/v1/homestead/steward-models", get(steward::list_models))
+        .route(
+            "/v1/homestead/ai-settings",
+            get(ai::get_settings).patch(ai::patch_settings),
+        )
+        .route("/v1/homestead/ai-models", get(ai::list_models))
+        .route("/v1/homestead/ai-settings:test", post(ai::test_settings))
+        .route("/v1/ai/capabilities", get(ai::get_capabilities))
+        .route("/v1/ai:generate", post(ai::post_generate))
+        .route("/v1/types", get(list_types).post(create_type))
+        .route("/v1/types:typescript", get(list_types_typescript))
+        .route(
+            "/v1/bindings",
+            get(auth::list_bindings).post(auth::upsert_binding),
+        )
+        .route("/v1/bindings/{id}", delete(auth::delete_binding))
         .route("/v1/examples", get(auth::list_examples))
+        .route("/v1/registry", get(registry::list))
+        .route("/v1/registry/{id}", post(registry::method))
+        .route(
+            "/v1/homestead/registry-settings",
+            get(registry::get_settings).patch(registry::set_settings),
+        )
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(
             "/v1/blobs",
@@ -183,6 +212,11 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             delete(oauth::delete_connection),
         )
         .route(
+            "/v1/agent-tasks",
+            get(agent_tasks::list).post(agent_tasks::create),
+        )
+        .route("/v1/agent-tasks/{id}", post(agent_tasks::method))
+        .route(
             "/mcp",
             post(mcp::handle).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
         )
@@ -221,6 +255,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/apps/{id}/state",
             get(auth::get_app_state).patch(auth::patch_app_state),
+        )
+        .route(
+            "/v1/apps/{id}/ai-policy",
+            get(ai::get_app_policy).patch(ai::patch_app_policy),
         )
         .route(
             "/v1/apps/{id}",
@@ -404,6 +442,33 @@ pub(crate) fn if_match(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn schema_version(headers: &HeaderMap) -> Result<Option<u32>, ApiError> {
+    let Some(raw) = headers.get("x-homestead-schema-version") else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| {
+            ApiError(Error::invalid(
+                "X-Homestead-Schema-Version must be a positive integer",
+            ))
+        })?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let ver: u32 = text
+        .parse()
+        .ok()
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            ApiError(Error::invalid(
+                "X-Homestead-Schema-Version must be a positive integer",
+            ))
+        })?;
+    Ok(Some(ver))
+}
+
 fn resource_response(res: &Resource) -> Response {
     let mut out = Json(res.to_json()).into_response();
     if let Ok(tag) = HeaderValue::from_str(&res.etag()) {
@@ -427,8 +492,44 @@ pub(crate) fn ok_json(value: impl serde::Serialize) -> ApiResult {
     Ok(Json(value).into_response())
 }
 
-async fn list_types(Auth(_): Auth) -> Json<Value> {
-    Json(json!({ "results": collections() }))
+async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {
+    ok_json(json!({ "results": hub.store.collections()? }))
+}
+
+async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    let collections = match &who {
+        homestead_core::Principal::App { id, .. } => {
+            pages::app_typescript_collections(&hub, id)?
+        }
+        _ => hub.store.collections()?,
+    };
+    let mut res = (StatusCode::OK, pages::sdk_typescript(&collections)).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(res)
+}
+
+async fn create_type(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = parse_json(&body)?;
+    let spec: Collection = serde_json::from_value(body)
+        .map_err(|e| ApiError(Error::invalid(format!("collection spec isn't valid: {e}"))))?;
+    let created = hub.store.register_collection(&spec, &who.path())?;
+    hub.store
+        .log_auth(&who.path(), "type.create", &format!("types/{}", created.name))?;
+    ok_json(created)
 }
 
 #[derive(Deserialize, Default)]
@@ -446,8 +547,10 @@ async fn list(
     Auth(who): Auth,
     Path(collection): Path<String>,
     Query(q): Query<ListQuery>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    let result = ops::list(
+    let schema_ver = schema_version(&headers)?;
+    let result = ops::list_with_version(
         &hub,
         &who,
         &collection,
@@ -459,6 +562,7 @@ async fn list(
             show_deleted: q.show_deleted,
             owners: None,
         },
+        schema_ver,
     )?;
     let mut body = json!({
         "results": result.results.iter().map(Resource::to_json).collect::<Vec<_>>(),
@@ -488,7 +592,8 @@ async fn create(
         return auth::collection_method(&hub, &headers, coll, method, body);
     }
     let who = auth::require(&hub, &headers)?;
-    let res = ops::create(&hub, &who, &collection, q.id.as_deref(), body)?;
+    let schema_ver = schema_version(&headers)?;
+    let res = ops::create_with_version(&hub, &who, &collection, q.id.as_deref(), body, schema_ver)?;
     Ok(resource_response(&res))
 }
 
@@ -496,13 +601,16 @@ async fn get_one(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path((collection, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    Ok(resource_response(&ops::visible(
+    let schema_ver = schema_version(&headers)?;
+    Ok(resource_response(&ops::visible_with_version(
         &hub,
         &who,
         &collection,
         &id,
         Access::Read,
+        schema_ver,
     )?))
 }
 
@@ -513,14 +621,16 @@ async fn update(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
+    let schema_ver = schema_version(&headers)?;
     let patch = parse_json(&body)?;
-    let res = ops::update(
+    let res = ops::update_with_version(
         &hub,
         &who,
         &collection,
         &id,
         patch,
         if_match(&headers).as_deref(),
+        schema_ver,
     )?;
     Ok(resource_response(&res))
 }
@@ -531,7 +641,15 @@ async fn delete_one(
     Path((collection, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let res = ops::delete(&hub, &who, &collection, &id, if_match(&headers).as_deref())?;
+    let schema_ver = schema_version(&headers)?;
+    let res = ops::delete_with_version(
+        &hub,
+        &who,
+        &collection,
+        &id,
+        if_match(&headers).as_deref(),
+        schema_ver,
+    )?;
     Ok(resource_response(&res))
 }
 
@@ -551,7 +669,15 @@ async fn custom_method(
     let body = parse_json(&body)?;
     match (collection.as_str(), method) {
         (_, "undelete") => {
-            let res = ops::undelete(&hub, &who, &collection, id, if_match(&headers).as_deref())?;
+            let schema_ver = schema_version(&headers)?;
+            let res = ops::undelete_with_version(
+                &hub,
+                &who,
+                &collection,
+                id,
+                if_match(&headers).as_deref(),
+                schema_ver,
+            )?;
             Ok(resource_response(&res))
         }
         ("people", m) => auth::person_method(&hub, &who, id, m, body),
@@ -565,8 +691,9 @@ async fn list_revisions(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path((collection, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    ops::visible(&hub, &who, &collection, &id, Access::Read)?;
-    let revisions = hub.store.revisions(&collection, &id)?;
+    let schema_ver = schema_version(&headers)?;
+    let revisions = ops::revisions_with_version(&hub, &who, &collection, &id, schema_ver)?;
     Ok(Json(json!({ "results": revisions })).into_response())
 }

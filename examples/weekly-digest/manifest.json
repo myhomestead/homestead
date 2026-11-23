@@ -3,14 +3,57 @@
   "id": "weekly-digest",
   "display_name": "Weekly Digest",
   "version": "1.0.0",
-  "description": "Every Sunday, shares what's coming up and what got done with family you choose.",
-  "permissions": ["events:read", "tasks:read", "people:read", "notifications:write"],
+  "description": "Every Sunday, shares what's coming up, what got done, and recent photos with family you choose.",
+  "schema_version": 1,
+  "collections": [
+    {
+      "name": "events",
+      "type_name": "event",
+      "id_prefix": "ev",
+      "description": "Family calendar events",
+      "fields": [
+        { "name": "title", "kind": "string", "required": true, "description": "Event name" },
+        { "name": "start_time", "kind": "timestamp", "required": true, "description": "When it starts" },
+        { "name": "end_time", "kind": "timestamp", "description": "When it ends" },
+        { "name": "attendees", "kind": "array", "of": { "kind": "reference", "collection": "people" }, "description": "Who is going" },
+        { "name": "notes", "kind": "string", "description": "Extra notes" }
+      ]
+    },
+    {
+      "name": "tasks",
+      "type_name": "task",
+      "id_prefix": "tk",
+      "description": "Family tasks and chores",
+      "fields": [
+        { "name": "title", "kind": "string", "required": true, "description": "Task name" },
+        { "name": "list", "kind": "string", "description": "List name such as Chores" },
+        { "name": "done", "kind": "bool", "description": "Whether it is finished" },
+        { "name": "due_time", "kind": "timestamp", "description": "When it is due" },
+        { "name": "complete_time", "kind": "timestamp", "description": "When it was completed" },
+        { "name": "assignees", "kind": "array", "of": { "kind": "reference", "collection": "people" }, "description": "Who is responsible" },
+        { "name": "notes", "kind": "string", "description": "Extra notes" }
+      ]
+    },
+    {
+      "name": "photos",
+      "type_name": "photo",
+      "id_prefix": "ph",
+      "description": "Family photos shared in the weekly digest",
+      "fields": [
+        { "name": "blob", "kind": "reference", "collection": "blobs", "required": true, "description": "Photo file" },
+        { "name": "capture_time", "kind": "timestamp", "description": "When the photo was taken" },
+        { "name": "caption", "kind": "string", "description": "Photo caption" },
+        { "name": "people", "kind": "array", "of": { "kind": "reference", "collection": "people" }, "description": "Who is in the photo" }
+      ]
+    }
+  ],
+  "permissions": ["events:read", "tasks:read", "photos:read", "blobs:read", "people:read", "notifications:write"],
   "extensions": [],
-  "pages": {"entry": "index.html"},
+  "pages": { "entry": "index.html" },
   "handlers": [
-    {"id": "send", "file": "handlers/send.js", "schedule": "0 17 * * SUN", "from_pages": true}
+    { "id": "send", "file": "handlers/send.js", "schedule": "0 17 * * SUN", "from_pages": true }
   ],
   "surfaces": [
-    {"id": "week", "display_name": "This week at home", "page": "week.html"}
+    { "id": "week", "display_name": "This week at home", "page": "week.html" }
   ]
 }

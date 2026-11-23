@@ -48,6 +48,9 @@ object Scenario {
 
     fun addressesAreTidied() {
         assertEquals("https://ellis.example.com", homesteadAddress("ellis.example.com/#/"))
+        assertEquals("http://ellis-homestead.local:8787", homesteadAddress("http://ellis-homestead.local:8787/"))
+        assertEquals("http://ellis-homestead.local:8787", homesteadAddress("ellis-homestead.local:8787"))
+        assertEquals("https://evil.local.attacker.com", homesteadAddress("http://evil.local.attacker.com"))
         assertFailsWith<HomesteadException.Invalid> { homesteadAddress("") }
     }
 
@@ -57,7 +60,18 @@ object Scenario {
         val member = System.getenv("HOMESTEAD_TEST_MEMBER")!!
         val dir = Files.createTempDirectory("hs-kotlin").toString()
         val secrets = MemoryStore()
-        val h = Homestead(AppConfig("", "Chorely (Kotlin)", "app.chorely.kt:/oauth", listOf("tasks:write"), dir), secrets)
+        val h = Homestead(
+            AppConfig(
+                clientId = "",
+                clientName = "Chorely (Kotlin)",
+                redirectUri = "app.chorely.kt:/oauth",
+                scopes = listOf("tasks:write", "blobs:write", "blobs:read"),
+                dataDir = dir,
+                schemaVersion = 0u,
+                collectionsJson = "[]",
+            ),
+            secrets,
+        )
         assertEquals(Status.SignedOut, h.status())
 
         // Sign in "in the browser" as the member, then come back.
@@ -76,10 +90,20 @@ object Scenario {
         val key = field(api(hub, admin, "GET", "v1/app-approvals"), "app_key")
         api(hub, admin, "POST", "v1/app-approvals/$key:approve")
         assertTrue(h.status() is Status.Connected)
+        assertEquals("unchanged", h.syncSchema().status)
         val report = h.sync()
         assertEquals(1u, report.sent)
         assertTrue(h.records("tasks").any { it.id == made.id && it.etag.isNotEmpty() })
         assertTrue(secrets.map.containsKey("homestead.session"), "tokens went to the app's secure store")
+
+        // App state & blobs round-trip cleanly.
+        val state = h.updateState("""{"sort": "due"}""")
+        assertTrue(state.contains("due"), state)
+        assertTrue(h.getState().contains("due"))
+        val blobBytes = byteArrayOf(1, 2, 3, 4)
+        val uploaded = h.uploadBlob(blobBytes, "application/octet-stream")
+        assertTrue(h.downloadBlob(uploaded.path).contentEquals(blobBytes))
+        h.deleteBlob(uploaded.path)
 
         // Watching: a change on the Homestead arrives through the listener.
         val heard = Heard()

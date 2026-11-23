@@ -4,14 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Spending by category</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main>
-    <h1>This month</h1>
-    <table><tbody id="totals"></tbody></table>
-    <button id="retag">Tag everything again</button>
-    <p id="status"></p>
+  <main class="hs-page hs-stack">
+    <h1>This month's spending</h1>
+    <p class="hs-muted">New receipts are tagged automatically by merchant.</p>
+    <div id="totals-card" class="hs-card" hidden>
+      <table class="totals-table"><tbody id="totals"></tbody></table>
+    </div>
+    <p id="empty" class="hs-empty" hidden>No receipts recorded this month yet.</p>
+    <div class="hs-row">
+      <button id="retag" class="hs-btn hs-btn-primary" type="button">Tag everything again</button>
+      <span id="status" class="hs-muted"></span>
+    </div>
   </main>
   <script type="module" src="app.js"></script>
 </body>

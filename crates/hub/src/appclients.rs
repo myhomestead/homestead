@@ -6,10 +6,12 @@
 //! when connecting, so a name can't be switched to a private address after
 //! the check), no redirects, five seconds, 16 KB.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
+use homestead_core::bindings::CollectionResolution;
 use homestead_core::{Error, Principal};
 use serde_json::{json, Value};
 
@@ -120,6 +122,7 @@ pub async fn decide(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path(key_method): Path<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
     let (key, approve) = match key_method.split_once(':') {
@@ -131,7 +134,24 @@ pub async fn decide(
             ))))
         }
     };
-    ok_json(hub.store.decide_app(key, approve, &who.path())?)
+    let body: Value = if body.is_empty() {
+        json!({})
+    } else {
+        crate::parse_json(&body)?
+    };
+    let resolutions: HashMap<String, CollectionResolution> =
+        match body.get("collection_resolutions") {
+            None | Some(Value::Null) => HashMap::new(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                ApiError(Error::invalid(format!(
+                    "invalid collection_resolutions: {e}"
+                )))
+            })?,
+        };
+    ok_json(
+        hub.store
+            .decide_app_with_resolutions(key, approve, &who.path(), &resolutions)?,
+    )
 }
 
 /// For `sessions/current`: a connected app's standing, so it can say it's

@@ -49,9 +49,10 @@ pub fn app_from_host(host: &str) -> Option<&str> {
 /// The page SDK, served on every app origin at `/_homestead/sdk.js`.
 pub const SDK_JS: &str = include_str!("../../../sdk/js/homestead.js");
 pub const SDK_TYPES: &str = include_str!("../../../sdk/js/homestead.d.ts");
+pub const SDK_UI_CSS: &str = include_str!("../../../sdk/js/ui.css");
 
-fn sdk_response(body: &'static str, content_type: &'static str) -> Response {
-    let mut res = (StatusCode::OK, body).into_response();
+fn sdk_response(body: impl Into<Body>, content_type: &'static str) -> Response {
+    let mut res = (StatusCode::OK, body.into()).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     h.insert(
@@ -62,11 +63,265 @@ fn sdk_response(body: &'static str, content_type: &'static str) -> Response {
     res
 }
 
+const RESERVED_TS_INTERFACES: &[&str] = &[
+    "Resource",
+    "Money",
+    "HomesteadInfo",
+    "FieldSchema",
+    "CollectionSchema",
+    "ListOptions",
+    "ListAllOptions",
+    "ListResult",
+    "ChangeEvent",
+    "WatchOptions",
+    "Blob",
+    "Link",
+    "LinkListOptions",
+    "PublishSurfaceOptions",
+    "NotifyOptions",
+    "Notification",
+    "Records",
+    "HomesteadError",
+    "ShareContent",
+    "PageClient",
+    "HandlerEvent",
+    "Share",
+    "HandlerAPI",
+    "CollectionRecordMap",
+    "AiCapabilities",
+    "AiUsage",
+    "AiGenerateRequest",
+    "AiGenerateResponse",
+    "AiClassifyRequest",
+    "AiClassifyResponse",
+    "AiExtractRequest",
+    "AiExtractResponse",
+    "PageAiClient",
+    "HandlerAiAPI",
+];
+
+fn to_pascal_case(raw: &str) -> String {
+    let mut out = String::new();
+    for part in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() || !out.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        format!("Collection{out}")
+    } else {
+        out
+    }
+}
+
+fn sanitize_jsdoc(s: &str) -> String {
+    s.replace("*/", "* /").replace(['\r', '\n'], " ")
+}
+
+fn ts_kind(kind: &homestead_core::Kind) -> String {
+    use homestead_core::Kind;
+    match kind {
+        Kind::String | Kind::Timestamp | Kind::Reference { .. } => "string".to_string(),
+        Kind::Enum { values } => {
+            if values.is_empty() {
+                "string".to_string()
+            } else {
+                values
+                    .iter()
+                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string()))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            }
+        }
+        Kind::Number => "number".to_string(),
+        Kind::Bool => "boolean".to_string(),
+        Kind::Money => "Money".to_string(),
+        Kind::Array { of } => {
+            let inner = ts_kind(of);
+            if matches!(of.as_ref(), Kind::Enum { values } if values.len() > 1) {
+                format!("({inner})[]")
+            } else {
+                format!("{inner}[]")
+            }
+        }
+        Kind::Object { fields } => {
+            if fields.is_empty() {
+                "Record<string, unknown>".to_string()
+            } else {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|f| {
+                        let opt = if f.required { "" } else { "?" };
+                        format!("{}{}: {}", f.name, opt, ts_kind(&f.kind))
+                    })
+                    .collect();
+                format!("{{ {}; }}", parts.join("; "))
+            }
+        }
+    }
+}
+
+/// Renders TypeScript interfaces for the given collections, intended to follow
+/// `SDK_TYPES` (which defines `Resource` and `Money`).
+pub fn typescript_for_collections(collections: &[homestead_core::Collection]) -> String {
+    use std::collections::HashSet;
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    out.push_str("// ---- Generated collection types -------------------------------------------\n");
+    let mut seen_ifaces: HashSet<String> = HashSet::new();
+    let mut map_entries: Vec<(String, String)> = Vec::new();
+
+    for coll in collections {
+        let base_name = if !coll.type_name.is_empty() {
+            &coll.type_name
+        } else {
+            &coll.name
+        };
+        let mut iface = to_pascal_case(base_name);
+        if RESERVED_TS_INTERFACES.contains(&iface.as_str()) || seen_ifaces.contains(&iface) {
+            iface.push_str("Record");
+        }
+        while seen_ifaces.contains(&iface) {
+            iface.push('_');
+        }
+        seen_ifaces.insert(iface.clone());
+        map_entries.push((coll.name.clone(), iface.clone()));
+
+        out.push('\n');
+        if !coll.description.trim().is_empty() {
+            let _ = writeln!(out, "/** {} */", sanitize_jsdoc(coll.description.trim()));
+        }
+        let _ = writeln!(out, "export interface {iface} extends Resource {{");
+        for f in &coll.fields {
+            if !f.description.trim().is_empty() {
+                let _ = writeln!(out, "  /** {} */", sanitize_jsdoc(f.description.trim()));
+            }
+            let opt = if f.required { "" } else { "?" };
+            let _ = writeln!(out, "  {}{}: {};", f.name, opt, ts_kind(&f.kind));
+        }
+        out.push_str("}\n");
+    }
+
+    if !map_entries.is_empty() {
+        out.push_str("\nexport interface CollectionRecordMap {\n");
+        for (coll_name, iface) in map_entries {
+            let _ = writeln!(out, "  {coll_name}: {iface};");
+        }
+        out.push_str("}\n");
+    }
+
+    out
+}
+
+/// Returns the complete `.d.ts` file (static SDK types + generated collection interfaces).
+pub fn sdk_typescript(collections: &[homestead_core::Collection]) -> String {
+    format!(
+        "{}\n\n{}",
+        SDK_TYPES.trim_end(),
+        typescript_for_collections(collections)
+    )
+}
+
+/// Collects the schemas visible to an app (its declared `app_schemas` / manifest
+/// collections, active bindings, scope-referenced collections, plus `people`).
+pub fn app_typescript_collections(
+    hub: &crate::Hub,
+    app_id: &str,
+) -> Result<Vec<homestead_core::Collection>, ApiError> {
+    use std::collections::HashSet;
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(schema_rec) = hub.store.app_schema(app_id, None)? {
+        for c in schema_rec.collections {
+            if seen.insert(c.name.clone()) {
+                out.push(c);
+            }
+        }
+    }
+
+    let manifest = hub.store.manifest(app_id)?;
+    if let Some(ref m) = manifest {
+        for c in &m.collections {
+            if seen.insert(c.name.clone()) {
+                out.push(c.clone());
+            }
+        }
+        for perm in &m.permissions {
+            if let Some((coll, _)) = perm.split_once(':') {
+                if coll != "*" && !seen.contains(coll) {
+                    if let Ok(c) = hub.store.collection(coll) {
+                        if seen.insert(c.name.clone()) {
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(bindings) = hub.store.active_bindings_for_app(app_id, None) {
+        for b in bindings {
+            if !seen.contains(&b.app_collection) {
+                if let Ok(mut target) = hub.store.collection(&b.target_collection) {
+                    if b.app_collection != b.target_collection {
+                        target.type_name = b.app_collection.clone();
+                    }
+                    target.name = b.app_collection.clone();
+                    if seen.insert(target.name.clone()) {
+                        out.push(target);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(app) = hub.store.app(app_id) {
+        for scope in &app.scopes {
+            if let Some((coll, _)) = scope.split_once(':') {
+                if coll == "*" {
+                    for c in hub.store.collections()? {
+                        if seen.insert(c.name.clone()) {
+                            out.push(c);
+                        }
+                    }
+                } else if !seen.contains(coll) {
+                    if let Ok(c) = hub.store.collection(coll) {
+                        if seen.insert(c.name.clone()) {
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if seen.insert("people".to_string()) {
+        out.push(homestead_core::schema::people_collection());
+    }
+
+    Ok(out)
+}
+
 /// Serves `path` from an app's installed version.
 pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
     match path {
         "/_homestead/sdk.js" => return Ok(sdk_response(SDK_JS, "text/javascript; charset=utf-8")),
-        "/_homestead/sdk.d.ts" => return Ok(sdk_response(SDK_TYPES, "text/plain; charset=utf-8")),
+        "/_homestead/sdk.d.ts" | "/_homestead/homestead.d.ts" => {
+            let collections = app_typescript_collections(hub, app_id)?;
+            return Ok(sdk_response(
+                sdk_typescript(&collections),
+                "text/plain; charset=utf-8",
+            ));
+        }
+        "/_homestead/ui.css" => return Ok(sdk_response(SDK_UI_CSS, "text/css; charset=utf-8")),
         _ => {}
     }
     let manifest = hub
@@ -90,13 +345,22 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
     let bytes = match hub.store.app_file(app_id, &path) {
         Ok(b) => b,
         Err(_) if path == "manifest.webmanifest" => {
+            let accent = hub
+                .store
+                .homestead_accent_color()
+                .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
             return Ok(pwa_manifest_response(
                 &manifest.display_name,
                 &manifest.description,
+                accent,
             ));
         }
         Err(_) if path == "icon.svg" => {
-            return Ok(icon_svg_response(&manifest.display_name));
+            let accent = hub
+                .store
+                .homestead_accent_color()
+                .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+            return Ok(icon_svg_response(&manifest.display_name, accent));
         }
         Err(e) => return Err(e.into()),
     };
@@ -134,7 +398,9 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
     Ok(res)
 }
 
-fn pwa_manifest_response(name: &str, description: &str) -> Response {
+fn pwa_manifest_response(name: &str, description: &str, accent_color: &str) -> Response {
+    let safe_accent = homestead_core::validate_accent_color(accent_color)
+        .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
     let short = if name.chars().count() > 14 {
         name.split_whitespace()
             .next()
@@ -151,7 +417,7 @@ fn pwa_manifest_response(name: &str, description: &str) -> Response {
         "start_url": "/",
         "display": "standalone",
         "background_color": "#F6F7F4",
-        "theme_color": "#1F6F5C",
+        "theme_color": safe_accent,
         "icons": [
             {
                 "src": "/icon.svg",
@@ -178,7 +444,9 @@ fn pwa_manifest_response(name: &str, description: &str) -> Response {
     res
 }
 
-fn icon_svg_response(label: &str) -> Response {
+fn icon_svg_response(label: &str, accent_color: &str) -> Response {
+    let safe_accent = homestead_core::validate_accent_color(accent_color)
+        .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
     let initial = label
         .chars()
         .find(|c| c.is_ascii_alphanumeric())
@@ -186,7 +454,7 @@ fn icon_svg_response(label: &str) -> Response {
         .unwrap_or('H');
     let svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#1F6F5C"/>
+  <rect width="512" height="512" rx="112" fill="{safe_accent}"/>
   <path d="M116 240 L256 120 L396 240" fill="none" stroke="#E4F1EC" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" opacity="0.35"/>
   <text x="256" y="328" text-anchor="middle" font-family="-apple-system, system-ui, sans-serif" font-size="224" font-weight="700" fill="#FFFFFF">{initial}</text>
 </svg>"##
@@ -244,7 +512,15 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
             .ok()
             .flatten()
             .unwrap_or_else(|| "Your Homestead".into());
-        return Some(pwa_manifest_response(&name, "Your family's Homestead"));
+        let accent = hub
+            .store
+            .homestead_accent_color()
+            .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+        return Some(pwa_manifest_response(
+            &name,
+            "Your family's Homestead",
+            accent,
+        ));
     }
     if path == "/icon.svg" {
         let name = hub
@@ -253,7 +529,11 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
             .ok()
             .flatten()
             .unwrap_or_else(|| "Homestead".into());
-        return Some(icon_svg_response(&name));
+        let accent = hub
+            .store
+            .homestead_accent_color()
+            .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+        return Some(icon_svg_response(&name, accent));
     }
     let (body, kind) = match path {
         "/" | "/index.html" => (CONSOLE_HTML, "text/html; charset=utf-8"),

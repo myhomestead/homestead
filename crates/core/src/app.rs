@@ -23,12 +23,54 @@
 //!   `schedule`, on `triggers` (record changes), or when called.
 //! - `surfaces` are pages the app can share with people by invite.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::auth::validate_scopes;
-use crate::{ids, schema, Error, Result};
+use crate::{bindings, ids, schema, Error, Result};
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AiManifestConfig {
+    #[serde(default)]
+    pub required: bool,
+    /// Logical capability tiers used by this app (subset of `"fast"`, `"smart"`, `"vision"`, `"embed"`).
+    #[serde(default)]
+    pub tiers: Vec<String>,
+    #[serde(default)]
+    pub default_local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AiManifestConfig {
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for tier in &self.tiers {
+            if !matches!(tier.as_str(), "fast" | "smart" | "vision" | "embed") {
+                return Err(Error::invalid(format!(
+                    "ai.tiers contains unknown tier \"{tier}\" (must be fast, smart, vision, or embed)"
+                )));
+            }
+            if !seen.insert(tier.as_str()) {
+                return Err(Error::invalid(format!(
+                    "ai.tiers lists \"{tier}\" more than once"
+                )));
+            }
+        }
+        if let Some(reason) = &self.reason {
+            if reason.chars().count() > 500 {
+                return Err(Error::invalid("ai.reason must be at most 500 characters"));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -39,8 +81,15 @@ pub struct Manifest {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub collections: Vec<schema::Collection>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Optional Homestead-brokered AI metadata (`required`, `tiers`, `default_local_only`, `reason`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiManifestConfig>,
     /// The `ext` namespaces it may write. Left out, the app gets one named
     /// after itself; `[]` means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,8 +225,24 @@ impl Manifest {
             return Err(Error::invalid("display_name must be 1-80 characters"));
         }
         check_semver(&self.version)?;
+        if self.schema_version < 1 {
+            return Err(Error::invalid("schema_version must be at least 1"));
+        }
+        let mut declared = BTreeSet::new();
+        for coll in &self.collections {
+            schema::validate_collection_spec(coll)?;
+            if !declared.insert(coll.name.as_str()) {
+                return Err(Error::invalid(format!(
+                    "collection \"{}\" is declared more than once",
+                    coll.name
+                )));
+            }
+        }
         if !self.permissions.is_empty() {
             validate_scopes(&self.permissions)?;
+        }
+        if let Some(ai) = &self.ai {
+            ai.validate()?;
         }
         for ns in self.extensions.iter().flatten() {
             let ok = ns.len() <= 40
@@ -227,7 +292,12 @@ impl Manifest {
                 parse_schedule(s)?;
             }
             for t in &h.triggers {
-                schema::collection(&t.collection)?;
+                if !schema::is_valid_collection_ref(&t.collection) {
+                    return Err(Error::invalid(format!(
+                        "handler {} trigger collection \"{}\" isn't a valid collection name",
+                        h.id, t.collection
+                    )));
+                }
                 if t.on.is_empty()
                     || t.on
                         .iter()
@@ -263,6 +333,28 @@ impl Manifest {
         Ok(())
     }
 
+    /// Validates that every `reference` target in `self.collections` points to
+    /// `"people"`, `"blobs"`, another collection in `self.collections`, or a
+    /// collection already registered on the Homestead.
+    pub fn validate_references(&self, existing: &HashSet<String>) -> Result<()> {
+        let declared: HashSet<&str> = self.collections.iter().map(|c| c.name.as_str()).collect();
+        for coll in &self.collections {
+            for target in schema::reference_targets(coll) {
+                let ok = target == "people"
+                    || target == "blobs"
+                    || declared.contains(target)
+                    || existing.contains(target);
+                if !ok {
+                    return Err(Error::invalid(format!(
+                        "collection \"{}\" references unknown collection \"{target}\"",
+                        coll.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// What the app asks for, in plain words, for the install screen.
     pub fn permission_summary(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -279,6 +371,10 @@ impl Manifest {
                 ("proposals", "write") => "Suggest changes for an admin to approve".to_string(),
                 ("proposals", _) => "See suggested changes".to_string(),
                 ("schema", _) => "See what kinds of records your Homestead keeps".to_string(),
+                ("ai", "use") => "Use your Homestead's AI model".to_string(),
+                ("ai", "vision") => {
+                    "Let your Homestead's AI look at files you share with it".to_string()
+                }
                 _ => {
                     let what = match coll {
                         "*" => "all your household's records".to_string(),
@@ -489,6 +585,24 @@ fn b64(bytes: &[u8]) -> String {
 /// An app's installed version, scopes, and whether it was uninstalled.
 type AppRow = (Option<String>, Vec<String>, bool);
 
+/// How a collection declared by an app relates to existing household collections.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CollectionPreview {
+    pub name: String,
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub fields: Vec<schema::Field>,
+    /// `"create"` when no household collection uses this name yet,
+    /// `"existing"` when this app is already bound to it, or
+    /// `"conflict"` when another household collection already uses this name.
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_collection: Option<String>,
+    /// Default target collection name if installed with `CreateDefault`.
+    pub default_target: String,
+}
+
 /// What the admin sees before approving an install.
 #[derive(Debug, Clone, Serialize)]
 pub struct InstallPreview {
@@ -497,10 +611,26 @@ pub struct InstallPreview {
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_version: Option<String>,
+    pub schema_version: u32,
     /// Everything the app may do, in plain words.
     pub permissions: Vec<String>,
     /// Scopes this version asks for that the installed one didn't.
     pub new_scopes: Vec<String>,
+    /// Collections declared by the app and how they relate to existing ones.
+    pub collections: Vec<CollectionPreview>,
+    /// Declared collection names that do not exist yet on the Homestead.
+    pub new_collections: Vec<String>,
+    /// Declared collection names that overlap with an existing household collection.
+    pub overlapping_collections: Vec<String>,
+    /// Collections newly declared or accessed in this version compared to the installed version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_collections: Vec<String>,
+    /// Classified schema diff when upgrading an already-installed app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_diff: Option<bindings::SchemaDiff>,
+    /// Optional AI metadata declared by the app manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiManifestConfig>,
     pub digest: String,
     /// The steward's notes on what the app asks for.
     pub review: Vec<crate::steward::Note>,
@@ -618,32 +748,174 @@ impl Store {
                 )));
             }
         }
-        let new_scopes = manifest
+        let existing_household = self.collections()?;
+        let existing_names: HashSet<String> = existing_household
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        manifest.validate_references(&existing_names)?;
+
+        let mut simulated_taken = existing_names.clone();
+        let mut collections = Vec::with_capacity(manifest.collections.len());
+        let mut new_collections = Vec::new();
+        let mut overlapping_collections = Vec::new();
+        for coll in &manifest.collections {
+            let norm = schema::normalize_collection_spec(coll)?;
+            if let Some(prev) = self.resolve_binding(&manifest.id, &norm.name, None)? {
+                if existing_names.contains(&prev.target_collection) {
+                    collections.push(CollectionPreview {
+                        name: norm.name,
+                        type_name: norm.type_name,
+                        description: norm.description,
+                        fields: norm.fields,
+                        status: "existing".into(),
+                        existing_collection: Some(prev.target_collection.clone()),
+                        default_target: prev.target_collection,
+                    });
+                    continue;
+                }
+            }
+            if existing_names.contains(&norm.name) {
+                let default_target =
+                    bindings::sanitized_prefixed_name(&manifest.id, &norm.name, &simulated_taken);
+                simulated_taken.insert(default_target.clone());
+                overlapping_collections.push(norm.name.clone());
+                collections.push(CollectionPreview {
+                    existing_collection: Some(norm.name.clone()),
+                    name: norm.name,
+                    type_name: norm.type_name,
+                    description: norm.description,
+                    fields: norm.fields,
+                    status: "conflict".into(),
+                    default_target,
+                });
+            } else {
+                simulated_taken.insert(norm.name.clone());
+                new_collections.push(norm.name.clone());
+                collections.push(CollectionPreview {
+                    default_target: norm.name.clone(),
+                    name: norm.name,
+                    type_name: norm.type_name,
+                    description: norm.description,
+                    fields: norm.fields,
+                    status: "create".into(),
+                    existing_collection: None,
+                });
+            }
+        }
+
+        let (schema_diff, added_collections) = if current_version.is_some() {
+            let old_schema = self.app_schema(&manifest.id, None)?;
+            let old_colls = old_schema
+                .as_ref()
+                .map(|s| s.collections.as_slice())
+                .unwrap_or(&[]);
+            let diff =
+                bindings::classify_schema_diff(old_colls, &manifest.collections, &existing_household);
+            let mut old_accessed: BTreeSet<String> = old_colls
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            for s in &old_scopes {
+                if let Some((coll, _)) = s.split_once(':') {
+                    if coll != "*" && coll != "ai" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
+                        old_accessed.insert(coll.to_string());
+                    }
+                }
+            }
+            let mut new_accessed: BTreeSet<String> = manifest
+                .collections
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            for s in &manifest.permissions {
+                if let Some((coll, _)) = s.split_once(':') {
+                    if coll != "*" && coll != "ai" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
+                        new_accessed.insert(coll.to_string());
+                    }
+                }
+            }
+            let added: Vec<String> = new_accessed
+                .difference(&old_accessed)
+                .cloned()
+                .collect();
+            (Some(diff), added)
+        } else {
+            (None, Vec::new())
+        };
+
+        let new_scopes: Vec<String> = manifest
             .permissions
             .iter()
             .filter(|p| !old_scopes.contains(p))
             .cloned()
             .collect();
+        let mut review = crate::steward::review_with_store(self, &manifest, files)?;
+        if current_version.is_some() {
+            if !new_scopes.is_empty() {
+                review.push(crate::steward::Note {
+                    level: "warning",
+                    message: format!(
+                        "This update asks for new permissions: {}.",
+                        new_scopes.join(", ")
+                    ),
+                });
+            }
+            if !added_collections.is_empty() {
+                review.push(crate::steward::Note {
+                    level: "warning",
+                    message: format!(
+                        "This update accesses additional collections: {}.",
+                        added_collections.join(", ")
+                    ),
+                });
+            }
+        }
         Ok(InstallPreview {
             app: format!("apps/{}", manifest.id),
             display_name: manifest.display_name.clone(),
             version: manifest.version.clone(),
             current_version,
+            schema_version: manifest.schema_version,
             permissions: manifest.permission_summary(),
             new_scopes,
+            collections,
+            new_collections,
+            overlapping_collections,
+            added_collections,
+            schema_diff,
+            ai: manifest.ai.clone(),
             digest: bundle_digest(files),
-            review: crate::steward::review(&manifest, files),
+            review,
         })
     }
 
-    /// Installs or upgrades an app from its bundle. The caller must be an
-    /// admin who has seen the preview.
+    /// Installs or upgrades an app from its bundle using default collection
+    /// resolutions. The caller must be an admin who has seen the preview.
     pub fn install_app(&self, files: &Files, installer: &str) -> Result<crate::App> {
-        self.preview_install(files)?;
+        self.install_app_with_resolutions(files, installer, &HashMap::new())
+    }
+
+    /// Installs or upgrades an app from its bundle, persisting `app_schemas`
+    /// and provisioning declared collections and bindings atomically.
+    pub fn install_app_with_resolutions(
+        &self,
+        files: &Files,
+        installer: &str,
+        resolutions: &HashMap<String, bindings::CollectionResolution>,
+    ) -> Result<crate::App> {
+        let preview = self.preview_install(files)?;
         let manifest = manifest_of(files)?;
+        let old_schema = self.app_schema(&manifest.id, None)?;
         let digest = bundle_digest(files);
         let signature = b64(&self.signing_key()?.sign(digest.as_bytes()).to_bytes());
         let now = timefmt::now();
+        let app_ns = manifest
+            .namespaces()
+            .into_iter()
+            .next()
+            .map(|ns| bindings::sanitize_namespace(&ns))
+            .unwrap_or_else(|| bindings::sanitize_namespace(&manifest.id));
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
@@ -680,6 +952,49 @@ impl Store {
                 now
             ],
         )?;
+        let use_additive_evolution = resolutions.is_empty()
+            && preview
+                .schema_diff
+                .as_ref()
+                .is_some_and(|d| d.tier == bindings::EvolutionTier::Additive)
+            && old_schema
+                .as_ref()
+                .is_some_and(|s| manifest.schema_version > s.schema_version);
+        if use_additive_evolution {
+            bindings::apply_additive_schema_evolution_conn(
+                &tx,
+                &manifest.id,
+                old_schema.as_ref(),
+                manifest.schema_version,
+                &manifest.collections,
+                &app_ns,
+                installer,
+            )?;
+        } else {
+            bindings::save_app_schema_conn(
+                &tx,
+                &manifest.id,
+                manifest.schema_version,
+                &manifest.collections,
+            )?;
+            bindings::provision_app_collections_conn(
+                &tx,
+                &manifest.id,
+                manifest.schema_version,
+                &manifest.collections,
+                resolutions,
+                installer,
+            )?;
+        }
+        if manifest.ai.is_some()
+            || manifest
+                .permissions
+                .iter()
+                .any(|p| p == "ai:use" || p == "ai:vision")
+        {
+            let default_local_only = manifest.ai.as_ref().is_some_and(|a| a.default_local_only);
+            crate::ai::init_app_ai_policy_if_absent_conn(&tx, &manifest.id, default_local_only)?;
+        }
         tx.commit()?;
         drop(conn);
         self.app(&manifest.id)
@@ -789,12 +1104,12 @@ impl Store {
     pub fn export_app_data(&self, app_id: &str) -> Result<Value> {
         let app = self.app(app_id)?;
         let mut records = Vec::new();
-        for coll in crate::schema::collections() {
+        for coll in self.collections()? {
             for ns in &app.extensions {
                 let mut token = None;
                 loop {
                     let page = self.list(
-                        coll.name,
+                        &coll.name,
                         &ListParams {
                             filter: Some(format!("ext.{ns} != null")),
                             max_page_size: Some(500),
@@ -825,11 +1140,11 @@ impl Store {
         let app = self.app(app_id)?;
         let mut stripped = 0;
         if delete_data {
-            for coll in crate::schema::collections() {
+            for coll in self.collections()? {
                 for ns in &app.extensions {
                     loop {
                         let page = self.list(
-                            coll.name,
+                            &coll.name,
                             &ListParams {
                                 filter: Some(format!("ext.{ns} != null")),
                                 max_page_size: Some(500),
@@ -840,7 +1155,13 @@ impl Store {
                             break;
                         }
                         for r in page.results {
-                            self.update(coll.name, &r.id, json!({"ext": {ns: null}}), None, actor)?;
+                            self.update(
+                                &coll.name,
+                                &r.id,
+                                json!({"ext": {ns: null}}),
+                                None,
+                                actor,
+                            )?;
                             stripped += 1;
                         }
                     }
@@ -919,6 +1240,7 @@ mod install_tests {
     #[test]
     fn uninstall_can_strip_the_apps_fields() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["events"]);
         store
             .install_app(&files("1.0.0", &["events:write"]), "people/alex")
             .unwrap();
@@ -953,6 +1275,170 @@ mod install_tests {
         let mut b = a.clone();
         b.insert("index.html".into(), b"changed".to_vec());
         assert_ne!(bundle_digest(&a), bundle_digest(&b));
+    }
+
+    #[test]
+    fn manifest_collections_validation_and_preview_overlap_reporting() {
+        let store = Store::open_in_memory().unwrap();
+
+        // schema_version: 0 rejected.
+        let bad_ver = Files::from([
+            (
+                "manifest.json".into(),
+                json!({
+                    "manifest_version": 1,
+                    "id": "bad-ver",
+                    "display_name": "Bad Ver",
+                    "version": "1.0.0",
+                    "schema_version": 0,
+                    "permissions": ["people:read"]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        ]);
+        assert!(store.preview_install(&bad_ver).is_err());
+
+        // Duplicate collection names in manifest rejected.
+        let dup_colls = Files::from([(
+            "manifest.json".into(),
+            json!({
+                "manifest_version": 1,
+                "id": "dup-app",
+                "display_name": "Dup",
+                "version": "1.0.0",
+                "permissions": ["recipes:write"],
+                "collections": [
+                    {"name": "recipes", "type_name": "recipe", "fields": [{"name": "title", "kind": "string", "required": true}]},
+                    {"name": "recipes", "type_name": "recipe", "fields": [{"name": "title", "kind": "string", "required": true}]}
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+        )]);
+        assert!(store.preview_install(&dup_colls).is_err());
+
+        // Dangling reference target rejected in preview_install.
+        let bad_ref = Files::from([(
+            "manifest.json".into(),
+            json!({
+                "manifest_version": 1,
+                "id": "bad-ref",
+                "display_name": "Bad Ref",
+                "version": "1.0.0",
+                "permissions": ["recipes:write"],
+                "collections": [
+                    {
+                        "name": "recipes",
+                        "type_name": "recipe",
+                        "fields": [
+                            {"name": "title", "kind": "string", "required": true},
+                            {"name": "book", "kind": "reference", "collection": "unknown_books"}
+                        ]
+                    }
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+        )]);
+        assert!(store.preview_install(&bad_ref).is_err());
+
+        // Valid app 1 declaring `recipes` (referencing `people` and `blobs`).
+        let app1 = Files::from([
+            (
+                "manifest.json".into(),
+                json!({
+                    "manifest_version": 1,
+                    "id": "recipe-book",
+                    "display_name": "Recipe Book",
+                    "version": "1.0.0",
+                    "permissions": ["recipes:write", "people:read", "blobs:read"],
+                    "collections": [
+                        {
+                            "name": "recipes",
+                            "type_name": "recipe",
+                            "fields": [
+                                {"name": "title", "kind": "string", "required": true},
+                                {"name": "author", "kind": "reference", "collection": "people"},
+                                {"name": "photo", "kind": "reference", "collection": "blobs"}
+                            ]
+                        }
+                    ],
+                    "handlers": [
+                        {"id": "on-recipe", "file": "h.js", "triggers": [{"collection": "recipes", "on": ["create"]}]}
+                    ]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            ("h.js".into(), b"export default () => {};".to_vec()),
+        ]);
+
+        let p1 = store.preview_install(&app1).unwrap();
+        assert_eq!(p1.schema_version, 1);
+        assert_eq!(p1.new_collections, ["recipes"]);
+        assert!(p1.overlapping_collections.is_empty());
+        assert_eq!(p1.collections[0].status, "create");
+        assert_eq!(p1.collections[0].default_target, "recipes");
+
+        store.install_app(&app1, "people/alex").unwrap();
+
+        // App 2 declaring `recipes` (overlaps!) and `meal_plans` (new, referencing `recipes`).
+        let app2 = Files::from([(
+            "manifest.json".into(),
+            json!({
+                "manifest_version": 1,
+                "id": "meal-planner",
+                "display_name": "Meal Planner",
+                "version": "1.0.0",
+                "permissions": ["recipes:write", "meal_plans:write"],
+                "collections": [
+                    {
+                        "name": "recipes",
+                        "type_name": "recipe",
+                        "fields": [{"name": "title", "kind": "string", "required": true}]
+                    },
+                    {
+                        "name": "meal_plans",
+                        "type_name": "meal_plan",
+                        "fields": [
+                            {"name": "day", "kind": "string", "required": true},
+                            {"name": "recipe", "kind": "reference", "collection": "recipes"}
+                        ]
+                    }
+                ]
+            })
+            .to_string()
+            .into_bytes(),
+        )]);
+
+        let p2 = store.preview_install(&app2).unwrap();
+        assert_eq!(p2.new_collections, ["meal_plans"]);
+        assert_eq!(p2.overlapping_collections, ["recipes"]);
+        assert_eq!(p2.collections[0].status, "conflict");
+        assert_eq!(
+            p2.collections[0].existing_collection.as_deref(),
+            Some("recipes")
+        );
+        assert_eq!(p2.collections[0].default_target, "meal_planner_recipes");
+        assert_eq!(p2.collections[1].status, "create");
+
+        // Invalid resolution rolls back the entire install atomically.
+        let bad_res = HashMap::from([(
+            "recipes".into(),
+            bindings::CollectionResolution::BindExisting {
+                target_collection: "recipes".into(),
+                filter: Some("bad ==".into()),
+                defaults: Default::default(),
+                field_map: Default::default(),
+            },
+        )]);
+        assert!(store
+            .install_app_with_resolutions(&app2, "people/alex", &bad_res)
+            .is_err());
+        assert!(store.app("meal-planner").is_err());
+        assert!(store.collection("meal_plans").is_err());
+        assert!(store.app_schema("meal-planner", None).unwrap().is_none());
     }
 }
 
@@ -1140,10 +1626,21 @@ impl Store {
 pub const MAX_STATE_BYTES: usize = 256 * 1024;
 
 impl Store {
+    fn app_exists_for_state(&self, app_id: &str) -> Result<bool> {
+        if self.app(app_id).is_ok() {
+            return Ok(true);
+        }
+        Ok(self
+            .app_approval(app_id)?
+            .is_some_and(|a| a.state == "approved"))
+    }
+
     /// An app's own state, `apps/{id}/state`: a small JSON object for
     /// settings and bookkeeping that isn't a household record.
     pub fn app_state(&self, app_id: &str) -> Result<Value> {
-        self.app(app_id)?;
+        if !self.app_exists_for_state(app_id)? {
+            return Err(Error::NotFound(format!("apps/{app_id} not found")));
+        }
         let row: Option<(String, String)> = self
             .conn()
             .query_row(

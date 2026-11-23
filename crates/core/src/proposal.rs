@@ -1,20 +1,26 @@
 //! Proposals: changes an agent (or a member) suggests and an admin approves.
 //!
-//! Two kinds for now:
+//! Supported kinds:
 //! - `app_install`: a bundle to install or upgrade, with its permission
 //!   preview.
 //! - `record_changes`: creates, updates (merge patches) and deletes, with a
 //!   dry run showing each record before and after.
+//! - `schema_migration`: a breaking app schema upgrade, with a structured diff
+//!   and optional compatibility bindings so older devices keep working.
+//! - `upsert_binding`: creates or updates an app collection binding, with a
+//!   projection preview of existing records.
 //!
 //! Applying and reverting happen in the hub, through the same checks as any
 //! write. This module stores proposals and computes previews.
+
+use std::collections::HashMap;
 
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::store::Store;
-use crate::{ids, merge, schema, timefmt, Error, Result};
+use crate::store::{ListParams, Store};
+use crate::{bindings, ids, merge, schema, timefmt, Error, Result};
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS proposals (
@@ -65,6 +71,29 @@ impl Change {
             Change::Update { path, .. } | Change::Delete { path } => path.clone(),
         }
     }
+}
+
+/// Payload for a `schema_migration` proposal (Tier 2 breaking schema evolution).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SchemaMigrationPayload {
+    pub app_id: String,
+    #[serde(default)]
+    pub from_version: u32,
+    pub schema_version: u32,
+    #[serde(default)]
+    pub collections: Vec<schema::Collection>,
+    #[serde(default)]
+    pub changes: Vec<bindings::SchemaChange>,
+    #[serde(default)]
+    pub bindings: Vec<bindings::NewBinding>,
+    #[serde(default)]
+    pub collection_resolutions: HashMap<String, bindings::CollectionResolution>,
+}
+
+/// Payload for an `upsert_binding` proposal (also used by agent meshing tools).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpsertBindingPayload {
+    pub binding: bindings::NewBinding,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,7 +177,7 @@ impl Store {
                 Change::Create {
                     collection, body, ..
                 } => {
-                    let coll = schema::collection(collection)?;
+                    let coll = self.collection(collection)?;
                     let mut data = body
                         .as_object()
                         .cloned()
@@ -170,7 +199,7 @@ impl Store {
                     if let Some(Value::String(o)) = &owner {
                         schema::validate_owner(o)?;
                     }
-                    schema::collection(coll)?.validate(&mut data)?;
+                    self.collection(coll)?.validate(&mut data)?;
                     json!({"op": "update", "path": path, "before": before, "after": after})
                 }
                 Change::Delete { path } => {
@@ -277,6 +306,188 @@ impl Store {
         )?;
         self.proposal(id)
     }
+
+    /// Finds an already-open `schema_migration` proposal for `(app_id, schema_version)`
+    /// so repeated `:syncSchema` calls reuse it instead of creating duplicates.
+    pub fn open_schema_migration_proposal(
+        &self,
+        app_id: &str,
+        schema_version: u32,
+    ) -> Result<Option<Proposal>> {
+        let rows: Vec<(String, String)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, payload FROM proposals
+                 WHERE kind = 'schema_migration' AND state = 'open'
+                 ORDER BY create_time DESC, rowid DESC",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, raw_payload) in rows {
+            if let Ok(payload) = serde_json::from_str::<SchemaMigrationPayload>(&raw_payload) {
+                if payload.app_id == app_id && payload.schema_version == schema_version {
+                    return Ok(Some(self.proposal(&id)?));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Validates a `SchemaMigrationPayload` and produces a human-readable preview.
+    pub fn preview_schema_migration(&self, payload: &SchemaMigrationPayload) -> Result<Value> {
+        ids::validate(&payload.app_id)?;
+        if payload.schema_version < 1 {
+            return Err(Error::invalid("schema_version must be at least 1"));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(payload.collections.len());
+        let mut normalized = Vec::with_capacity(payload.collections.len());
+        for coll in &payload.collections {
+            let spec = schema::normalize_collection_spec(coll)?;
+            if !seen.insert(spec.name.clone()) {
+                return Err(Error::invalid(format!(
+                    "collection \"{}\" is declared more than once",
+                    spec.name
+                )));
+            }
+            normalized.push(spec);
+        }
+        for nb in &payload.bindings {
+            if nb.app_id != payload.app_id {
+                return Err(Error::invalid(format!(
+                    "binding app_id \"{}\" does not match \"{}\"",
+                    nb.app_id, payload.app_id
+                )));
+            }
+            self.validate_new_binding(nb)?;
+        }
+
+        let changes = if payload.changes.is_empty() {
+            let old_schema = if payload.from_version > 0 {
+                self.app_schema(&payload.app_id, Some(payload.from_version))?
+            } else {
+                self.app_schema(&payload.app_id, None)?
+            };
+            let old_colls = old_schema
+                .as_ref()
+                .map(|s| s.collections.as_slice())
+                .unwrap_or(&[]);
+            let household = self.collections()?;
+            bindings::classify_schema_diff(old_colls, &normalized, &household).changes
+        } else {
+            payload.changes.clone()
+        };
+
+        let tier = if changes
+            .iter()
+            .any(|c| c.tier == bindings::EvolutionTier::Breaking)
+        {
+            bindings::EvolutionTier::Breaking
+        } else if changes
+            .iter()
+            .any(|c| c.tier == bindings::EvolutionTier::Additive)
+        {
+            bindings::EvolutionTier::Additive
+        } else {
+            bindings::EvolutionTier::Unchanged
+        };
+        let diff_summary: Vec<String> = changes.iter().map(|c| c.summary.clone()).collect();
+
+        Ok(json!({
+            "app": format!("apps/{}", payload.app_id),
+            "app_id": payload.app_id,
+            "from_version": payload.from_version,
+            "schema_version": payload.schema_version,
+            "tier": tier,
+            "changes": changes,
+            "diff_summary": diff_summary,
+            "collections": normalized,
+            "bindings": payload.bindings,
+        }))
+    }
+
+    /// Validates a `NewBinding` and produces a dry-run projection preview of
+    /// up to `sample_limit` existing records from its `target_collection`,
+    /// scoped to `owners` when provided (`None` means all owners).
+    pub fn preview_upsert_binding(
+        &self,
+        nb: &bindings::NewBinding,
+        sample_limit: usize,
+        owners: Option<&[String]>,
+    ) -> Result<Value> {
+        self.validate_new_binding(nb)?;
+        let replaces =
+            self.resolve_binding(&nb.app_id, &nb.app_collection, Some(nb.schema_version))?;
+        let samples = self.sample_upsert_binding_projections(nb, sample_limit, owners)?;
+
+        Ok(json!({
+            "binding": nb,
+            "target_collection": nb.target_collection,
+            "replaces_binding": replaces,
+            "sample_projections": samples,
+        }))
+    }
+
+    /// Produces up to `sample_limit` live projected records for a `NewBinding`,
+    /// strictly restricted to `owners` (`None` means all owners; `Some(&[])`
+    /// returns no records).
+    pub fn sample_upsert_binding_projections(
+        &self,
+        nb: &bindings::NewBinding,
+        sample_limit: usize,
+        owners: Option<&[String]>,
+    ) -> Result<Vec<Value>> {
+        if sample_limit == 0 {
+            return Ok(Vec::new());
+        }
+        let synthetic = bindings::Binding {
+            id: "preview".into(),
+            path: "bindings/preview".into(),
+            app_id: nb.app_id.clone(),
+            app_collection: nb.app_collection.clone(),
+            schema_version: nb.schema_version,
+            target_collection: nb.target_collection.clone(),
+            filter: nb
+                .filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            defaults: nb.defaults.clone(),
+            field_map: nb.field_map.clone(),
+            create_time: String::new(),
+            update_time: String::new(),
+        };
+        let app_ns = bindings::sanitize_namespace(&nb.app_id);
+        let app_coll_schema = self
+            .app_schema(&nb.app_id, Some(nb.schema_version))?
+            .and_then(|s| {
+                s.collections
+                    .into_iter()
+                    .find(|c| c.name == nb.app_collection)
+            });
+
+        let list = self.list(
+            &nb.target_collection,
+            &ListParams {
+                filter: synthetic.filter.clone(),
+                max_page_size: Some(sample_limit.min(50) as i64),
+                owners: owners.map(|o| o.to_vec()),
+                ..Default::default()
+            },
+        )?;
+        let mut samples = Vec::with_capacity(list.results.len());
+        for rec in list.results {
+            let source_path = rec.path();
+            let projected =
+                bindings::project_record(&synthetic, &app_ns, rec, app_coll_schema.as_ref());
+            samples.push(json!({
+                "source_path": source_path,
+                "projected": projected.to_json(),
+            }));
+        }
+        Ok(samples)
+    }
 }
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
@@ -316,6 +527,7 @@ mod tests {
     #[test]
     fn dry_runs_show_before_and_after_and_catch_bad_changes() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         store
             .create(
                 "receipts",
@@ -350,5 +562,95 @@ mod tests {
             .is_err());
         let r = store.get("receipts", "r1").unwrap();
         assert_eq!(r.data["merchant"], "Costco", "dry runs change nothing");
+    }
+
+    #[test]
+    fn preview_upsert_binding_respects_owners_and_sample_limit() {
+        let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["tasks"]);
+        for (id, title) in [
+            ("t1", "Household chore"),
+            ("t2", "Maya private task"),
+            ("t3", "Bob private task"),
+        ] {
+            store
+                .create(
+                    "tasks",
+                    Some(id),
+                    json!({"title": title, "done": false, "list": "Chores"}),
+                    "a",
+                )
+                .unwrap();
+        }
+        store
+            .conn()
+            .execute(
+                "UPDATE records SET owner = 'people/maya' WHERE collection = 'tasks' AND id = 't2'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE records SET owner = 'people/bob' WHERE collection = 'tasks' AND id = 't3'",
+                [],
+            )
+            .unwrap();
+
+        let nb = bindings::NewBinding {
+            app_id: "chores".into(),
+            app_collection: "chores".into(),
+            schema_version: 1,
+            target_collection: "tasks".into(),
+            filter: None,
+            defaults: serde_json::Map::new(),
+            field_map: [
+                ("label".into(), "title".into()),
+                ("completed".into(), "done".into()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        // sample_limit = 0 returns empty samples while still validating metadata.
+        let meta = store.preview_upsert_binding(&nb, 0, None).unwrap();
+        assert_eq!(meta["sample_projections"].as_array().unwrap().len(), 0);
+
+        // Empty owners slice returns zero samples.
+        let empty = store
+            .sample_upsert_binding_projections(&nb, 5, Some(&[]))
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Household-only owners excludes Maya and Bob.
+        let house_owners = vec!["household".to_string()];
+        let house = store
+            .sample_upsert_binding_projections(&nb, 5, Some(&house_owners))
+            .unwrap();
+        let house_paths: Vec<&str> = house
+            .iter()
+            .map(|s| s["source_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(house_paths, vec!["tasks/t1"]);
+
+        // Household + Maya includes t1 and t2, never t3.
+        let maya_owners = vec!["household".to_string(), "people/maya".to_string()];
+        let maya = store
+            .sample_upsert_binding_projections(&nb, 5, Some(&maya_owners))
+            .unwrap();
+        let maya_paths: Vec<&str> = maya
+            .iter()
+            .map(|s| s["source_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(maya_paths.len(), 2);
+        assert!(maya_paths.contains(&"tasks/t1"));
+        assert!(maya_paths.contains(&"tasks/t2"));
+        assert!(!maya_paths.contains(&"tasks/t3"));
+
+        // `None` owners (admin) sees all 3 records.
+        let all = store
+            .sample_upsert_binding_projections(&nb, 5, None)
+            .unwrap();
+        assert_eq!(all.len(), 3);
     }
 }

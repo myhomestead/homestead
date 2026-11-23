@@ -19,6 +19,7 @@
 //! Swift and Kotlin get the same API through UniFFI (see `docs/native-library.md`).
 
 mod cache;
+pub mod discovery;
 mod http;
 mod signin;
 mod sync;
@@ -26,6 +27,7 @@ mod sync;
 use std::sync::{Arc, Mutex};
 
 use cache::Cache;
+pub use discovery::{discover_local_homesteads, parse_mdns_response, DiscoveredHomestead};
 
 uniffi::setup_scaffolding!();
 
@@ -143,8 +145,8 @@ impl SecureStore for FileStore {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct AppConfig {
     /// The address of the app's published description, such as
-    /// `https://chorely.app/homestead.json`. Leave empty while developing:
-    /// the app then registers itself, and shows as unverified.
+    /// `https://chorely.app/homestead.json`. Leave empty to register directly
+    /// with the Homestead during sign-in (no website required).
     pub client_id: String,
     /// The app's name, used when it registers itself.
     pub client_name: String,
@@ -156,6 +158,30 @@ pub struct AppConfig {
     pub scopes: Vec<String>,
     /// A folder for the local copy.
     pub data_dir: String,
+    /// The app's schema version (e.g. `1`, or `0` if the app declares no schema).
+    pub schema_version: u32,
+    /// JSON array of collection specs declared by the app (`"[]"` or `""` if none).
+    pub collections_json: String,
+}
+
+/// Result of syncing the app's declared schema with the Homestead.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SchemaSyncResult {
+    /// `"unchanged"`, `"applied"`, or `"pending_approval"`.
+    pub status: String,
+    /// Proposal path (e.g. `"proposals/pr123"`) when `status == "pending_approval"`.
+    pub proposal: Option<String>,
+}
+
+/// Metadata for a stored file (blob).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct BlobInfo {
+    /// `blobs/{id}`.
+    pub path: String,
+    pub id: String,
+    pub content_type: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 /// Where the app stands with the Homestead.
@@ -206,6 +232,63 @@ pub struct SyncReport {
     pub refused: Vec<String>,
 }
 
+/// Which logical AI capability tiers are usable for this app right now.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiTiers {
+    pub fast: bool,
+    pub smart: bool,
+    pub vision: bool,
+}
+
+/// Live AI capabilities for this app on the connected Homestead.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiCapabilities {
+    pub available: bool,
+    pub tiers: AiTiers,
+    pub local_only: bool,
+    pub remaining_today: u32,
+}
+
+/// Token counts reported by an AI generation call.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiUsage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+/// Request payload for `ai_generate`, `ai_extract`, and `ai_generate_stream`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiGenerateRequest {
+    pub prompt: String,
+    pub system: Option<String>,
+    pub tier: Option<String>,
+    pub schema_json: Option<String>,
+    pub blobs: Vec<String>,
+    pub max_tokens: Option<u32>,
+}
+
+/// Response payload from `ai_generate`, `ai_extract`, and `ai_generate_stream`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiGenerateResponse {
+    pub text: Option<String>,
+    pub data_json: Option<String>,
+    pub tier: String,
+    pub provider_kind: String,
+    pub usage: AiUsage,
+}
+
+/// Incremental text delta delivered during `ai_generate_stream`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiStreamChunk {
+    pub text: String,
+}
+
+/// Receives live incremental text chunks during [`Homestead::ai_generate_stream`].
+#[uniffi::export(callback_interface)]
+pub trait AiStreamCallback: Send + Sync {
+    fn on_delta(&self, chunk: AiStreamChunk);
+}
+
 /// Told about changes while [`Homestead::watch`] runs, on its thread.
 #[uniffi::export(with_foreign)]
 pub trait ChangeListener: Send + Sync {
@@ -226,36 +309,157 @@ impl Watcher {
     }
 }
 
+fn split_host_only(host_port: &str, original: &str) -> Result<String> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err(invalid(format!("\"{original}\" isn't an address")));
+        };
+        if ipv6.is_empty() {
+            return Err(invalid(format!("\"{original}\" isn't an address")));
+        }
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return Err(invalid(format!("\"{original}\" isn't an address")));
+            };
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return Err(invalid(format!("\"{original}\" isn't an address")));
+            }
+        }
+        return Ok(ipv6.to_string());
+    }
+    if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.is_empty() || port.is_empty() || port.parse::<u16>().is_err() {
+            return Err(invalid(format!("\"{original}\" isn't an address")));
+        }
+        Ok(host.to_string())
+    } else {
+        Ok(host_port.to_string())
+    }
+}
+
+fn is_local_host(host_only: &str) -> bool {
+    if matches!(host_only, "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    if let Some(prefix) = host_only.strip_suffix(".local") {
+        return !prefix.is_empty()
+            && !prefix.starts_with('.')
+            && !prefix.ends_with('.')
+            && prefix.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+    }
+    false
+}
+
 /// Turns what someone typed or scanned into a Homestead address:
 /// `ellis.example.com` and `https://ellis.example.com/#/` both become
-/// `https://ellis.example.com`. Plain `http` is kept only for this computer.
+/// `https://ellis.example.com`. Plain `http` is kept for Home Wi-Fi `.local`
+/// addresses as well as `localhost` and `127.0.0.1`.
 #[uniffi::export]
 pub fn homestead_address(input: String) -> Result<String> {
     let s = input.trim();
     if s.is_empty() {
         return Err(invalid("type your Homestead's address, or scan its code"));
     }
-    let with_scheme = if s.contains("://") {
-        s.to_string()
-    } else {
-        format!("https://{s}")
+    let (scheme, rest) = match s.split_once("://") {
+        Some((sc, r)) => (sc.to_lowercase(), r),
+        None => (String::new(), s),
     };
-    let (scheme, rest) = with_scheme.split_once("://").expect("has scheme");
-    let host = rest
+    let host_port = rest
         .split(['/', '?', '#'])
         .next()
         .unwrap_or("")
         .to_lowercase();
-    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('@') {
+    if host_port.is_empty() || host_port.contains(char::is_whitespace) || host_port.contains('@') {
         return Err(invalid(format!("\"{s}\" isn't an address")));
     }
-    let local = host.starts_with("localhost") || host.starts_with("127.0.0.1");
-    match scheme.to_lowercase().as_str() {
-        "https" => Ok(format!("https://{host}")),
-        "http" if local => Ok(format!("http://{host}")),
-        "http" => Ok(format!("https://{host}")),
+    let host_only = split_host_only(&host_port, s)?;
+    if host_only.starts_with('.') || host_only.ends_with('.') {
+        return Err(invalid(format!("\"{s}\" isn't an address")));
+    }
+    let local = is_local_host(&host_only);
+    match scheme.as_str() {
+        "" if local => Ok(format!("http://{host_port}")),
+        "" => Ok(format!("https://{host_port}")),
+        "https" => Ok(format!("https://{host_port}")),
+        "http" if local => Ok(format!("http://{host_port}")),
+        "http" => Ok(format!("https://{host_port}")),
         other => Err(invalid(format!("\"{other}\" addresses aren't supported"))),
     }
+}
+
+/// Parses and validates `AppConfig::collections_json`.
+pub(crate) fn parse_collections(collections_json: &str) -> Result<Vec<serde_json::Value>> {
+    let trimmed = collections_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| invalid(format!("collections_json isn't valid JSON: {e}")))?;
+    let serde_json::Value::Array(items) = parsed else {
+        return Err(invalid("collections_json must be a JSON array"));
+    };
+    if !items.iter().all(|v| v.is_object()) {
+        return Err(invalid(
+            "each collection in collections_json must be a JSON object",
+        ));
+    }
+    Ok(items)
+}
+
+fn canonicalize_json(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut sorted = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                sorted.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn schema_hash(schema_version: u32, collections: &[serde_json::Value]) -> String {
+    use sha2::Digest;
+    let canonical = canonicalize_json(&serde_json::Value::Array(collections.to_vec()));
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(schema_version.to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(canonical.to_string().as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn validate_blob_path(path: &str) -> Result<String> {
+    let trimmed = path.trim().trim_start_matches('/');
+    let Some(id) = trimmed.strip_prefix("blobs/") else {
+        return Err(invalid("blob path must look like \"blobs/{id}\""));
+    };
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('?')
+        || id.contains('#')
+        || id.contains(':')
+        || id.contains(char::is_whitespace)
+    {
+        return Err(invalid(format!("invalid blob path \"{path}\"")));
+    }
+    Ok(format!("blobs/{id}"))
 }
 
 /// The collections an app's scopes let it read: what its local copy keeps.
@@ -286,6 +490,43 @@ pub struct Homestead {
     carried: Mutex<SyncReport>,
 }
 
+impl Homestead {
+    pub(crate) fn has_declared_schema(&self) -> bool {
+        if self.config.schema_version > 0 {
+            return true;
+        }
+        parse_collections(&self.config.collections_json)
+            .map(|c| !c.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Resolves and caches this connected app's `app_id` from
+    /// `GET /v1/sessions/current` (`principal: "apps/{app_id}"`).
+    fn app_id(&self) -> Result<String> {
+        let session = self
+            .http
+            .session()
+            .ok_or_else(|| http::signed_out("not signed in"))?;
+        if self.cache.meta("app_id_hub")?.as_deref() == Some(session.hub.as_str()) {
+            if let Some(id) = self.cache.meta("app_id")? {
+                if !id.is_empty() {
+                    return Ok(id);
+                }
+            }
+        }
+        let v = self.http.call("GET", "v1/sessions/current", None, &[])?;
+        let app_id = v["principal"]
+            .as_str()
+            .and_then(|p| p.strip_prefix("apps/"))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| invalid("this sign-in isn't an app connection"))?
+            .to_string();
+        self.cache.set_meta("app_id", &app_id)?;
+        self.cache.set_meta("app_id_hub", &session.hub)?;
+        Ok(app_id)
+    }
+}
+
 #[uniffi::export]
 impl Homestead {
     /// Opens (or makes) the local copy. Doesn't touch the network.
@@ -294,9 +535,11 @@ impl Homestead {
         if config.scopes.is_empty() {
             return Err(invalid("the app needs to ask for at least one permission"));
         }
+        parse_collections(&config.collections_json)?;
         let cache = Cache::open(&config.data_dir)?;
+        let schema_version = config.schema_version;
         Ok(Arc::new(Homestead {
-            http: http::Http::new(secrets),
+            http: http::Http::new(secrets, schema_version),
             config,
             cache,
             sync_lock: Mutex::new(()),
@@ -326,6 +569,63 @@ impl Homestead {
     /// reached), forgets the tokens and clears the local copy.
     pub fn sign_out(&self) {
         signin::sign_out(self);
+    }
+
+    /// Syncs this app's declared schema (`AppConfig.schema_version` &
+    /// `collections_json`) with the Homestead via `POST /v1/apps/{id}:syncSchema`.
+    /// Skips the network call if this exact schema hash is already synced.
+    pub fn sync_schema(&self) -> Result<SchemaSyncResult> {
+        let collections = parse_collections(&self.config.collections_json)?;
+        if self.config.schema_version == 0 && collections.is_empty() {
+            return Ok(SchemaSyncResult {
+                status: "unchanged".into(),
+                proposal: None,
+            });
+        }
+        let session = self
+            .http
+            .session()
+            .ok_or_else(|| http::signed_out("not signed in"))?;
+        let effective_version = self.config.schema_version.max(1);
+        let hash = schema_hash(effective_version, &collections);
+        if self.cache.meta("synced_schema_hub")?.as_deref() == Some(session.hub.as_str())
+            && self.cache.meta("synced_schema_hash")?.as_deref() == Some(hash.as_str())
+        {
+            return Ok(SchemaSyncResult {
+                status: "unchanged".into(),
+                proposal: None,
+            });
+        }
+        let app_id = self.app_id()?;
+        let body = serde_json::json!({
+            "schema_version": effective_version,
+            "collections": collections,
+        });
+        let res = match self.http.call(
+            "POST",
+            &format!("v1/apps/{app_id}:syncSchema"),
+            Some(&body),
+            &[],
+        ) {
+            Ok(v) => v,
+            Err(HomesteadError::Refused {
+                status: 403,
+                detail,
+            }) => {
+                return Err(sync::waiting(self).unwrap_or(HomesteadError::Refused {
+                    status: 403,
+                    detail,
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        let status = res["status"].as_str().unwrap_or("unchanged").to_string();
+        let proposal = res["proposal"].as_str().map(str::to_string);
+        if status == "unchanged" || status == "applied" {
+            self.cache.set_meta("synced_schema_hash", &hash)?;
+            self.cache.set_meta("synced_schema_hub", &session.hub)?;
+        }
+        Ok(SchemaSyncResult { status, proposal })
     }
 
     /// Sends queued changes, then brings the local copy up to date.
@@ -369,6 +669,192 @@ impl Homestead {
         self.cache.outbox_len()
     }
 
+    /// Uploads raw bytes as a blob (`POST /v1/blobs`).
+    pub fn upload_blob(&self, data: Vec<u8>, content_type: String) -> Result<BlobInfo> {
+        if data.is_empty() {
+            return Err(invalid("the upload is empty"));
+        }
+        let ct = content_type.trim();
+        if ct.is_empty() || ct.contains('\r') || ct.contains('\n') {
+            return Err(invalid("content_type is required"));
+        }
+        let v = self.http.upload_bytes("v1/blobs", ct, &data)?;
+        let path = v["path"]
+            .as_str()
+            .ok_or_else(|| invalid("blob upload came back without a path"))?
+            .to_string();
+        let id = v["id"]
+            .as_str()
+            .ok_or_else(|| invalid("blob upload came back without an id"))?
+            .to_string();
+        let content_type = v["content_type"].as_str().unwrap_or(ct).to_string();
+        let size = v["size_bytes"]
+            .as_u64()
+            .or_else(|| v["size"].as_u64())
+            .unwrap_or(data.len() as u64);
+        let sha256 = v["sha256"].as_str().unwrap_or_default().to_string();
+        Ok(BlobInfo {
+            path,
+            id,
+            content_type,
+            size,
+            sha256,
+        })
+    }
+
+    /// Downloads raw bytes for a blob (`GET /v1/{path}:download`).
+    pub fn download_blob(&self, path: String) -> Result<Vec<u8>> {
+        let p = validate_blob_path(&path)?;
+        self.http.download_bytes(&format!("v1/{p}:download"))
+    }
+
+    /// Deletes a blob (`DELETE /v1/{path}`).
+    pub fn delete_blob(&self, path: String) -> Result<()> {
+        let p = validate_blob_path(&path)?;
+        self.http.call("DELETE", &format!("v1/{p}"), None, &[])?;
+        Ok(())
+    }
+
+    /// Reads this app's small JSON state (`GET /v1/apps/{app_id}/state`).
+    pub fn get_state(&self) -> Result<String> {
+        let app_id = self.app_id()?;
+        let v = self
+            .http
+            .call("GET", &format!("v1/apps/{app_id}/state"), None, &[])?;
+        Ok(v.to_string())
+    }
+
+    /// Applies a JSON merge patch to this app's state
+    /// (`PATCH /v1/apps/{app_id}/state`).
+    pub fn update_state(&self, patch_json: String) -> Result<String> {
+        let patch: serde_json::Value = serde_json::from_str(&patch_json)
+            .map_err(|e| invalid(format!("patch_json isn't valid JSON: {e}")))?;
+        if !patch.is_object() {
+            return Err(invalid("patch_json must be a JSON object"));
+        }
+        let app_id = self.app_id()?;
+        let body = serde_json::json!({ "values": patch });
+        let v = self.http.call(
+            "PATCH",
+            &format!("v1/apps/{app_id}/state"),
+            Some(&body),
+            &[],
+        )?;
+        Ok(v.to_string())
+    }
+
+    /// Runs one of this app's server handlers (`POST /v1/apps/{app_id}:runHandler`).
+    pub fn run_handler(&self, handler: String, input_json: Option<String>) -> Result<String> {
+        let handler = handler.trim();
+        if handler.is_empty() {
+            return Err(invalid("handler name is required"));
+        }
+        let input = match input_json {
+            Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|e| invalid(format!("input_json isn't valid JSON: {e}")))?,
+            _ => serde_json::json!({}),
+        };
+        let app_id = self.app_id()?;
+        let body = serde_json::json!({ "handler": handler, "input": input });
+        let v = self.http.call(
+            "POST",
+            &format!("v1/apps/{app_id}:runHandler"),
+            Some(&body),
+            &[],
+        )?;
+        Ok(v.to_string())
+    }
+
+    /// Checks live AI capabilities for this app (`GET /v1/ai/capabilities`).
+    pub fn ai_capabilities(&self) -> Result<AiCapabilities> {
+        let v = self.http.call("GET", "v1/ai/capabilities", None, &[])?;
+        Ok(AiCapabilities {
+            available: v["available"].as_bool().unwrap_or(false),
+            tiers: AiTiers {
+                fast: v["tiers"]["fast"].as_bool().unwrap_or(false),
+                smart: v["tiers"]["smart"].as_bool().unwrap_or(false),
+                vision: v["tiers"]["vision"].as_bool().unwrap_or(false),
+            },
+            local_only: v["local_only"].as_bool().unwrap_or(false),
+            remaining_today: v["remaining_today"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+        })
+    }
+
+    /// Runs a non-streaming AI generation call (`POST /v1/ai:generate`).
+    pub fn ai_generate(&self, req: AiGenerateRequest) -> Result<AiGenerateResponse> {
+        let body = build_ai_request_body(&req, false)?;
+        let v = self
+            .http
+            .call_with("POST", "v1/ai:generate", Some(&body), &[], true)?;
+        parse_ai_response(&v)
+    }
+
+    /// Runs structured JSON extraction (`POST /v1/ai:generate` with required `schema_json`).
+    pub fn ai_extract(&self, mut req: AiGenerateRequest) -> Result<AiGenerateResponse> {
+        let has_schema = req
+            .schema_json
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_schema {
+            return Err(invalid("ai_extract requires schema_json"));
+        }
+        if req.prompt.trim().is_empty() && !req.blobs.is_empty() {
+            req.prompt = "Extract the requested structured data according to the schema.".into();
+        }
+        self.ai_generate(req)
+    }
+
+    /// Runs a streaming AI generation call (`POST /v1/ai:generate` with `stream: true`),
+    /// invoking `callback.on_delta` for each incremental chunk and returning the final payload.
+    pub fn ai_generate_stream(
+        &self,
+        req: AiGenerateRequest,
+        callback: Box<dyn AiStreamCallback>,
+    ) -> Result<AiGenerateResponse> {
+        let body = build_ai_request_body(&req, true)?;
+        let mut final_resp: Option<AiGenerateResponse> = None;
+        self.http
+            .post_sse_long("v1/ai:generate", &body, &mut |event, data| match event {
+                "delta" => {
+                    let v: serde_json::Value = serde_json::from_str(data)
+                        .map_err(|e| invalid(format!("malformed AI delta event: {e}")))?;
+                    if let Some(text) = v["text"].as_str() {
+                        callback.on_delta(AiStreamChunk {
+                            text: text.to_string(),
+                        });
+                    }
+                    Ok(())
+                }
+                "done" => {
+                    let v: serde_json::Value = serde_json::from_str(data)
+                        .map_err(|e| invalid(format!("malformed AI done event: {e}")))?;
+                    final_resp = Some(parse_ai_response(&v)?);
+                    Ok(())
+                }
+                "error" => {
+                    let v: serde_json::Value =
+                        serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+                    let detail = v["message"]
+                        .as_str()
+                        .or_else(|| v["code"].as_str())
+                        .unwrap_or("AI stream error")
+                        .to_string();
+                    Err(HomesteadError::Refused {
+                        status: 502,
+                        detail,
+                    })
+                }
+                _ => Ok(()),
+            })?;
+        final_resp.ok_or_else(|| HomesteadError::Refused {
+            status: 502,
+            detail: "AI stream ended before completing".into(),
+        })
+    }
+
     /// A direct API call, for anything else (`GET`, `v1/types`). Returns
     /// the JSON body.
     pub fn call(&self, method: String, path: String, body: Option<String>) -> Result<String> {
@@ -377,5 +863,146 @@ impl Homestead {
             .transpose()?;
         let v = self.http.call(&method, &path, body.as_ref(), &[])?;
         Ok(v.to_string())
+    }
+}
+
+fn build_ai_request_body(req: &AiGenerateRequest, stream: bool) -> Result<serde_json::Value> {
+    if req.prompt.trim().is_empty() && req.blobs.is_empty() {
+        return Err(invalid("prompt or blobs must be provided"));
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("prompt".into(), req.prompt.clone().into());
+    map.insert("stream".into(), stream.into());
+    if let Some(sys) = &req.system {
+        if !sys.trim().is_empty() {
+            map.insert("system".into(), sys.clone().into());
+        }
+    }
+    if let Some(tier) = &req.tier {
+        if !tier.trim().is_empty() {
+            map.insert("tier".into(), tier.clone().into());
+        }
+    }
+    if let Some(schema_raw) = &req.schema_json {
+        if !schema_raw.trim().is_empty() {
+            let schema_val: serde_json::Value = serde_json::from_str(schema_raw)
+                .map_err(|e| invalid(format!("schema_json isn't valid JSON: {e}")))?;
+            if !schema_val.is_object() {
+                return Err(invalid("schema_json must be a JSON object"));
+            }
+            map.insert("schema".into(), schema_val);
+        }
+    }
+    if !req.blobs.is_empty() {
+        map.insert("blobs".into(), serde_json::json!(req.blobs));
+    }
+    if let Some(max_tokens) = req.max_tokens {
+        map.insert("max_tokens".into(), max_tokens.into());
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+fn parse_ai_response(v: &serde_json::Value) -> Result<AiGenerateResponse> {
+    let text = v["text"].as_str().map(str::to_string);
+    let data_json = v
+        .get("data")
+        .filter(|d| !d.is_null())
+        .map(|d| d.to_string());
+    let tier = v["tier"].as_str().unwrap_or("fast").to_string();
+    let provider_kind = v["provider_kind"].as_str().unwrap_or("local").to_string();
+    let usage = AiUsage {
+        input_tokens: v["usage"]["input_tokens"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+        output_tokens: v["usage"]["output_tokens"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+    };
+    Ok(AiGenerateResponse {
+        text,
+        data_json,
+        tier,
+        provider_kind,
+        usage,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn homestead_address_handles_local_wifi_and_blocks_spoofing() {
+        assert_eq!(
+            homestead_address("http://ellis-homestead.local:8787/".into()).unwrap(),
+            "http://ellis-homestead.local:8787"
+        );
+        assert_eq!(
+            homestead_address("http://ellis-homestead.local:8787".into()).unwrap(),
+            "http://ellis-homestead.local:8787"
+        );
+        assert_eq!(
+            homestead_address("ellis-homestead.local:8787".into()).unwrap(),
+            "http://ellis-homestead.local:8787"
+        );
+        assert_eq!(
+            homestead_address("https://ellis-homestead.local:8787/".into()).unwrap(),
+            "https://ellis-homestead.local:8787"
+        );
+        assert_eq!(
+            homestead_address("http://localhost:8787/".into()).unwrap(),
+            "http://localhost:8787"
+        );
+        assert_eq!(
+            homestead_address("http://127.0.0.1:8787".into()).unwrap(),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            homestead_address("http://localhost.evil.com".into()).unwrap(),
+            "https://localhost.evil.com"
+        );
+        assert_eq!(
+            homestead_address("http://evil.local.attacker.com".into()).unwrap(),
+            "https://evil.local.attacker.com"
+        );
+        assert_eq!(
+            homestead_address("https://home.example.com/".into()).unwrap(),
+            "https://home.example.com"
+        );
+        assert_eq!(
+            homestead_address("Ellis.Example.com/#/x".into()).unwrap(),
+            "https://ellis.example.com"
+        );
+        assert!(homestead_address("http://.local".into()).is_err());
+        assert!(homestead_address("http://..local".into()).is_err());
+        assert!(homestead_address("ftp://ellis.local".into()).is_err());
+        assert!(homestead_address("".into()).is_err());
+    }
+
+    #[test]
+    fn collections_json_validation_and_hashing() {
+        assert!(parse_collections("").unwrap().is_empty());
+        assert!(parse_collections("[]").unwrap().is_empty());
+        assert!(parse_collections("not json").is_err());
+        assert!(parse_collections("{}").is_err());
+        assert!(parse_collections("[123]").is_err());
+
+        let a = parse_collections(r#"[{"name":"grocery_items","fields":[{"name":"item","kind":"string"}]}]"#).unwrap();
+        let b = parse_collections(r#"[{"fields":[{"kind":"string","name":"item"}],"name":"grocery_items"}]"#).unwrap();
+        assert_eq!(schema_hash(1, &a), schema_hash(1, &b));
+        assert_ne!(schema_hash(1, &a), schema_hash(2, &a));
+    }
+
+    #[test]
+    fn blob_path_validation_rejects_traversal() {
+        assert_eq!(validate_blob_path("blobs/bl123").unwrap(), "blobs/bl123");
+        assert_eq!(validate_blob_path("/blobs/bl123").unwrap(), "blobs/bl123");
+        assert!(validate_blob_path("tasks/tk1").is_err());
+        assert!(validate_blob_path("blobs/").is_err());
+        assert!(validate_blob_path("blobs/../secrets").is_err());
+        assert!(validate_blob_path("blobs/bl1?foo=bar").is_err());
+        assert!(validate_blob_path("blobs/bl1:download").is_err());
     }
 }

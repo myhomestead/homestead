@@ -19,17 +19,35 @@ function run(event) {
     filter: `done == true && complete_time >= timestamp("${weekAgo.toISOString()}")`,
     max_page_size: 100,
   }).results;
+  const photos = homestead.records.list("photos", {
+    filter: `capture_time >= timestamp("${weekAgo.toISOString()}")`,
+    order_by: "-capture_time",
+    max_page_size: 12,
+  }).results;
 
+  const files = [...new Set(photos.map((p) => p.blob).filter(Boolean))];
   const share = homestead.surfaces.publish("week", {
     people,
     data: {
       week_of: now.toISOString().slice(0, 10),
       coming_up: events.map((e) => ({ title: e.title, start_time: e.start_time })),
       done: done.map((t) => t.title),
+      photos: photos.map((p) => ({
+        blob: p.blob,
+        caption: p.caption || "",
+        capture_time: p.capture_time || null,
+      })),
     },
+    files,
     share: settings.share || undefined,
   });
   homestead.state.update({ share: share.path, last_sent: now.toISOString() });
   homestead.notify(people, "This week at home is ready", { share: share.path });
-  return { sent: true, events: events.length, done: done.length, to: people };
+  return {
+    sent: true,
+    events: events.length,
+    done: done.length,
+    photos: photos.length,
+    to: people,
+  };
 }

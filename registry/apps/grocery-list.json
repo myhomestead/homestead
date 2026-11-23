@@ -1,0 +1,27 @@
+{
+  "id": "grocery-list",
+  "kind": "bundle",
+  "display_name": "Grocery List",
+  "summary": "The family's shared grocery list. Add things, check them off at the store, and see updates live.",
+  "author": "homestead",
+  "category": "kitchen",
+  "tags": [
+    "groceries",
+    "shopping",
+    "kitchen"
+  ],
+  "version": "1.0.0",
+  "source": {
+    "github": "rambleraptor/homestead2",
+    "path": "examples/grocery-list"
+  },
+  "bundle_sha256": "eb1fe5f21cd199972917f6f7c940a1b9594ae46433e3f01d321a5ca19cbcb8b0",
+  "permissions": [
+    "grocery_items:write",
+    "ai:use"
+  ],
+  "collections": [
+    "grocery_items"
+  ],
+  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/grocery-list"
+}

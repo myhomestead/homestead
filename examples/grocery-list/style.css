@@ -1,7 +1,50 @@
-body { font: 18px/1.5 system-ui, sans-serif; margin: 0; background: #f7f6f2; }
-main { max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
-form { display: flex; gap: .5rem; }
-input[type=text], #item { flex: 1; font: inherit; padding: .5rem; }
-button { font: inherit; padding: .5rem 1rem; }
-ul { list-style: none; padding: 0; }
-li { padding: .6rem 0; border-bottom: 1px solid #ddd; }
+.header-row {
+  justify-content: space-between;
+}
+
+.form-row {
+  align-items: flex-end;
+}
+
+.item-field {
+  flex: 2 1 220px;
+}
+
+.small-field {
+  flex: 1 1 120px;
+}
+
+.item-label {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.item-check {
+  width: 22px;
+  height: 22px;
+  accent-color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.item-name {
+  font-weight: 500;
+}
+
+.item-name.is-checked {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+.item-meta {
+  gap: 6px;
+}
+
+.remove-btn {
+  padding: 0 12px;
+  font-size: 0.875rem;
+}

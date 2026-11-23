@@ -4,17 +4,46 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Groceries</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main>
-    <h1>Groceries</h1>
-    <form id="add">
-      <input id="item" placeholder="Add something" autocomplete="off" required>
-      <button>Add</button>
+  <main class="hs-page hs-stack">
+    <div class="hs-row header-row">
+      <h1>Groceries</h1>
+      <span id="live-status" class="hs-pill">Live sync on</span>
+    </div>
+    <form id="add" class="hs-card hs-stack">
+      <div class="hs-row form-row">
+        <label class="hs-field item-field">
+          Item
+          <input id="item" placeholder="Milk, apples, sourdough…" autocomplete="off" required>
+        </label>
+        <label class="hs-field small-field">
+          Quantity
+          <input id="quantity" placeholder="e.g. 2 gal" autocomplete="off">
+        </label>
+        <label class="hs-field small-field">
+          Aisle
+          <input id="aisle" placeholder="e.g. Dairy" autocomplete="off">
+        </label>
+      </div>
+      <div class="hs-row">
+        <button class="hs-btn hs-btn-primary" type="submit">Add to list</button>
+        <span id="error" class="hs-muted" role="alert"></span>
+      </div>
     </form>
-    <ul id="list"></ul>
-    <p id="empty" hidden>Nothing on the list.</p>
+
+    <ul id="list" class="hs-list" hidden></ul>
+    <p id="empty" class="hs-empty" hidden>Nothing on the list yet. Add your first item above.</p>
+
+    <section id="checked-section" class="hs-stack" hidden>
+      <div class="hs-row header-row">
+        <h2 id="checked-heading">In the cart</h2>
+        <button id="clear-checked" class="hs-btn hs-btn-danger" type="button">Clear checked</button>
+      </div>
+      <ul id="checked-list" class="hs-list"></ul>
+    </section>
   </main>
   <script type="module" src="app.js"></script>
 </body>

@@ -218,6 +218,9 @@ impl Store {
             std::env::temp_dir().join(format!("homestead-snapshot-{}.db", crate::ids::random(12)));
         self.conn()
             .execute("VACUUM INTO ?1", [snapshot.to_string_lossy()])?;
+        if let Ok(snap_conn) = rusqlite::Connection::open(&snapshot) {
+            let _ = crate::ai::scrub_legacy_steward_key_conn(&snap_conn);
+        }
         let result = (|| {
             let mut prefix = [0u8; 16];
             rand::thread_rng().fill_bytes(&mut prefix);
@@ -274,11 +277,16 @@ impl Store {
             if !db.exists() {
                 return Err(Error::invalid("this backup has no database"));
             }
-            self.conn().restore(
-                rusqlite::DatabaseName::Main,
-                &db,
-                None::<fn(rusqlite::backup::Progress)>,
-            )?;
+            {
+                let mut conn = self.conn();
+                conn.restore(
+                    rusqlite::DatabaseName::Main,
+                    &db,
+                    None::<fn(rusqlite::backup::Progress)>,
+                )?;
+                crate::store::ensure_schema(&conn)?;
+            }
+            self.clear_ai_secret_after_restore();
             for (rel, path) in walk(&tmp.join("files"))? {
                 let dest = self.blob_dir.join(&rel);
                 if let Some(parent) = dest.parent() {
@@ -314,6 +322,66 @@ pub fn read_header(input: &mut impl Read) -> Result<Header> {
     let mut bytes = vec![0u8; len];
     input.read_exact(&mut bytes).map_err(io)?;
     serde_json::from_slice(&bytes).map_err(|_| Error::invalid("this backup's header is damaged"))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Decrypts a backup into an isolated temporary directory and runs SQLite's
+/// `PRAGMA integrity_check` on the unpacked database without touching any live
+/// store. The temporary directory is always removed before returning.
+pub fn verify_backup(input: &mut impl Read, recovery: &str) -> Result<BackupInfo> {
+    let tmp = TempDirGuard(
+        std::env::temp_dir().join(format!("homestead-verify-{}", crate::ids::random(12))),
+    );
+    std::fs::create_dir_all(&tmp.0).map_err(io)?;
+    let (header, files, bytes) = unpack(input, recovery, &tmp.0)?;
+    let db = tmp.0.join("homestead.db");
+    if !db.exists() {
+        return Err(Error::invalid("this backup has no database"));
+    }
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| Error::invalid(format!("database could not be opened: {e}")))?;
+        let mut stmt = conn
+            .prepare("PRAGMA integrity_check")
+            .map_err(|e| Error::invalid(format!("database integrity check failed: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| Error::invalid(format!("database integrity check failed: {e}")))?;
+        let mut problems = Vec::new();
+        let mut saw_row = false;
+        for row in rows {
+            saw_row = true;
+            let val = row
+                .map_err(|e| Error::invalid(format!("database integrity check failed: {e}")))?;
+            if val != "ok" {
+                problems.push(val);
+            }
+        }
+        if !saw_row || !problems.is_empty() {
+            let msg = if problems.is_empty() {
+                "database integrity check returned no result".to_string()
+            } else {
+                format!("database integrity check failed: {}", problems.join("; "))
+            };
+            return Err(Error::invalid(msg));
+        }
+    }
+    Ok(BackupInfo {
+        create_time: header.create_time,
+        homestead: header.homestead,
+        files,
+        bytes,
+    })
 }
 
 fn unpack(input: &mut impl Read, recovery: &str, dir: &Path) -> Result<(Header, usize, u64)> {
@@ -577,6 +645,7 @@ mod tests {
     #[test]
     fn back_up_and_restore_elsewhere_with_the_recovery_key() {
         let store = Store::open_in_memory().unwrap();
+        crate::schema::test_schemas::register(&store, &["receipts"]);
         store
             .complete_setup("Ellis Homestead", "alex", "Alex")
             .unwrap();
@@ -629,6 +698,7 @@ mod tests {
         let info = fresh.restore_backup(&mut out.as_slice(), &key).unwrap();
         assert_eq!(info.homestead.as_deref(), Some("Ellis Homestead"));
         assert!(!fresh.needs_setup().unwrap());
+        assert!(fresh.collection("receipts").is_ok());
         assert_eq!(
             fresh.get("receipts", "r1").unwrap().data["merchant"],
             "Costco"
@@ -638,5 +708,121 @@ mod tests {
             fresh.check_recovery_key(&key).unwrap(),
             "the same key still works"
         );
+    }
+
+    #[test]
+    fn dynamic_collection_survives_backup_and_restore() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .unwrap();
+        let recipes_spec: crate::Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "description": "Family recipes",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {
+                    "name": "ingredients",
+                    "kind": "array",
+                    "of": {
+                        "kind": "object",
+                        "fields": [
+                            {"name": "item", "kind": "string", "required": true},
+                            {"name": "qty", "kind": "string"}
+                        ]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let registered = store
+            .register_collection(&recipes_spec, "people/alex")
+            .unwrap();
+        store
+            .create(
+                "recipes",
+                Some("chili"),
+                json!({
+                    "title": "Chili",
+                    "ingredients": [{"item": "beans", "qty": "2 cans"}]
+                }),
+                "people/alex",
+            )
+            .unwrap();
+
+        let key = store.create_recovery_key().unwrap();
+        let mut out = Vec::new();
+        store.write_backup(&mut out).unwrap();
+
+        let fresh = Store::open_in_memory().unwrap();
+        fresh.restore_backup(&mut out.as_slice(), &key).unwrap();
+
+        assert_eq!(fresh.collection("recipes").unwrap(), registered);
+        assert_eq!(
+            fresh.get("recipes", "chili").unwrap().data["title"],
+            "Chili"
+        );
+        // Validation uses the restored dynamic schema
+        assert!(fresh
+            .create("recipes", None, json!({"title": "Soup", "bad_field": 1}), "people/alex")
+            .is_err());
+        fresh
+            .create(
+                "recipes",
+                Some("soup"),
+                json!({"title": "Soup", "ingredients": [{"item": "broth"}]}),
+                "people/alex",
+            )
+            .unwrap();
+
+        // Also verify restoring a legacy backup missing the `collections` table re-initializes it cleanly
+        let legacy = Store::open_in_memory().unwrap();
+        legacy
+            .complete_setup("Legacy Homestead", "alex", "Alex")
+            .unwrap();
+        legacy
+            .conn()
+            .execute_batch("DROP TABLE collections;")
+            .unwrap();
+        let legacy_key = legacy.create_recovery_key().unwrap();
+        let mut legacy_out = Vec::new();
+        legacy.write_backup(&mut legacy_out).unwrap();
+
+        let restored_legacy = Store::open_in_memory().unwrap();
+        restored_legacy
+            .restore_backup(&mut legacy_out.as_slice(), &legacy_key)
+            .unwrap();
+        let colls = restored_legacy.collections().unwrap();
+        assert_eq!(colls.len(), 1);
+        assert_eq!(colls[0].name, "people");
+    }
+
+    #[test]
+    fn verify_backup_checks_decryption_and_integrity() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .unwrap();
+        let key = store.create_recovery_key().unwrap();
+        let mut out = Vec::new();
+        store.write_backup(&mut out).unwrap();
+
+        let info = verify_backup(&mut out.as_slice(), &key).unwrap();
+        assert_eq!(info.homestead.as_deref(), Some("Ellis Homestead"));
+
+        // Wrong key fails cleanly.
+        assert!(verify_backup(&mut out.as_slice(), "AAAA-BBBB-CCCC-DDDD").is_err());
+
+        // Truncated backup fails cleanly.
+        let mut cut = out.clone();
+        cut.truncate(out.len().saturating_sub(16));
+        assert!(verify_backup(&mut cut.as_slice(), &key).is_err());
+
+        // Tampered ciphertext fails cleanly.
+        let mut flipped = out.clone();
+        let idx = flipped.len() / 2;
+        flipped[idx] ^= 0x01;
+        assert!(verify_backup(&mut flipped.as_slice(), &key).is_err());
     }
 }

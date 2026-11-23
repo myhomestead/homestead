@@ -23,7 +23,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use homestead_core::bindings::CollectionResolution;
 use homestead_core::oauth::OAuthError;
+use homestead_core::schema::Collection;
 use homestead_core::{Error, Principal};
 use serde_json::{json, Value};
 
@@ -108,7 +110,18 @@ pub async fn register(State(hub): State<AppState>, body: axum::body::Bytes) -> R
     if let Err(e) = hub.limiter_check("oauth-register", 30, Duration::from_secs(3600)) {
         return e.into_response();
     }
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let body: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                OAuthError {
+                    error: "invalid_client_metadata",
+                    description: "registration body must be a JSON object".into(),
+                },
+            )
+        }
+    };
     let name = body["client_name"].as_str().unwrap_or("");
     let uris: Vec<String> = body["redirect_uris"]
         .as_array()
@@ -116,20 +129,103 @@ pub async fn register(State(hub): State<AppState>, body: axum::body::Bytes) -> R
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    match hub.store.register_client(name, &uris) {
-        Ok(c) => (
-            StatusCode::CREATED,
-            Json(json!({
+    let schema_version: u32 = match body.get("schema_version") {
+        None | Some(Value::Null) => 1,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(ver) => ver,
+            None => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    OAuthError {
+                        error: "invalid_client_metadata",
+                        description: "schema_version must be a positive integer".into(),
+                    },
+                )
+            }
+        },
+    };
+    let collections: Vec<Collection> = match body.get("collections") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(colls) => colls,
+            Err(e) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    OAuthError {
+                        error: "invalid_client_metadata",
+                        description: format!("invalid collections: {e}"),
+                    },
+                )
+            }
+        },
+    };
+    let scopes: Vec<String> = match (body.get("scopes"), body.get("scope")) {
+        (Some(v), _) if !v.is_null() => match serde_json::from_value::<Vec<String>>(v.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    OAuthError {
+                        error: "invalid_scope",
+                        description: format!("scopes must be an array of strings: {e}"),
+                    },
+                )
+            }
+        },
+        (_, Some(v)) if !v.is_null() => match v.as_str() {
+            Some(s) => s.split_whitespace().map(str::to_string).collect(),
+            None => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    OAuthError {
+                        error: "invalid_scope",
+                        description: "scope must be a string".into(),
+                    },
+                )
+            }
+        },
+        _ => Vec::new(),
+    };
+    let ai: Option<homestead_core::app::AiManifestConfig> = match body.get("ai") {
+        None | Some(Value::Null) => None,
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    OAuthError {
+                        error: "invalid_client_metadata",
+                        description: format!("invalid ai config: {e}"),
+                    },
+                )
+            }
+        },
+    };
+    match hub.store.register_client_with_metadata(
+        name,
+        &uris,
+        schema_version,
+        &collections,
+        &scopes,
+        ai.as_ref(),
+    ) {
+        Ok(c) => {
+            let mut resp = json!({
                 "client_id": c.client_id,
                 "client_name": c.client_name,
                 "redirect_uris": c.redirect_uris,
+                "schema_version": c.schema_version,
+                "collections": c.collections,
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
                 "token_endpoint_auth_method": "none",
                 "client_id_issued_at": chrono::Utc::now().timestamp(),
-            })),
-        )
-            .into_response(),
+            });
+            if let Some(ai_cfg) = &c.ai {
+                resp["ai"] = serde_json::to_value(ai_cfg).unwrap_or(Value::Null);
+            }
+            (StatusCode::CREATED, Json(resp)).into_response()
+        }
         Err(e) => oauth_error(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -363,10 +459,23 @@ pub async fn decide(
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
             let seconds = body["read_seconds"].as_i64().unwrap_or(3600);
+            let resolutions: HashMap<String, CollectionResolution> =
+                match body.get("collection_resolutions") {
+                    None | Some(Value::Null) => HashMap::new(),
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                        ApiError(Error::invalid(format!("invalid collection_resolutions: {e}")))
+                    })?,
+                };
             let req = hub.store.authorization_request(id)?;
-            let to = hub
-                .store
-                .approve_authorization(id, &person, role, &read, seconds, &issuer)?;
+            let to = hub.store.approve_authorization_with_resolutions(
+                id,
+                &person,
+                role,
+                &read,
+                seconds,
+                &issuer,
+                &resolutions,
+            )?;
             // A member connected an app the household hasn't allowed (yet):
             // the admins hear about it.
             if role != homestead_core::Role::Admin

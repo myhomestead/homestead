@@ -103,10 +103,16 @@ impl Cache {
         if self.meta("hub")?.as_deref() == Some(hub) {
             return Ok(());
         }
+        self.clear_all()?;
+        self.set_meta("hub", hub)
+    }
+
+    /// Empties all cached records, metadata (including `app_id` and
+    /// `synced_schema_hash`), and queued changes.
+    pub fn clear_all(&self) -> Result<()> {
         self.conn()
             .execute_batch("DELETE FROM records; DELETE FROM meta; DELETE FROM outbox;")
-            .map_err(db)?;
-        self.set_meta("hub", hub)
+            .map_err(db)
     }
 
     pub fn list(&self, collection: &str) -> Result<Vec<Record>> {

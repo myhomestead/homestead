@@ -1,0 +1,248 @@
+/* Homestead Shared Optional UI Kit — served at /_homestead/ui.css
+ * Zero external dependencies. Uses Homestead's exact visual tokens. */
+
+:root {
+  --ground: #F6F7F4;
+  --card: #FFFFFF;
+  --accent: #1F6F5C;
+  --accent-ink: #16503F;
+  --accent-soft: #E4F1EC;
+  --line: #E2E5DF;
+  --ink: #1C2328;
+  --muted: #5A6470;
+  --danger: #9B2C20;
+  --danger-line: #E2B4AE;
+  --danger-soft: #FDECEB;
+  --radius: 12px;
+  --radius-sm: 10px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--accent);
+}
+
+a:hover {
+  color: var(--accent-ink);
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+h1 {
+  font-size: 1.625rem;
+}
+
+h2 {
+  font-size: 1.125rem;
+}
+
+p {
+  margin: 0;
+}
+
+main,
+.hs-page {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 20px 16px 40px;
+}
+
+.hs-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hs-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.hs-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+}
+
+.hs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid #C9CEC6;
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.hs-btn:hover:not(:disabled) {
+  background: #F1F3EF;
+}
+
+.hs-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.hs-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.hs-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+}
+
+.hs-btn-primary:hover:not(:disabled) {
+  background: var(--accent-ink);
+  border-color: var(--accent-ink);
+  color: #FFFFFF;
+}
+
+.hs-btn-danger {
+  background: var(--card);
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.hs-btn-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+.hs-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.hs-field input,
+.hs-field select,
+.hs-field textarea,
+input.hs-field,
+select.hs-field,
+textarea.hs-field {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid #C9CEC6;
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  color: var(--ink);
+  font: 1rem/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font-weight: 400;
+}
+
+.hs-field textarea,
+textarea.hs-field {
+  min-height: 96px;
+  resize: vertical;
+}
+
+.hs-field input:focus-visible,
+.hs-field select:focus-visible,
+.hs-field textarea:focus-visible,
+input.hs-field:focus-visible,
+select.hs-field:focus-visible,
+textarea.hs-field:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.hs-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.hs-list > * {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #EEF0EB;
+}
+
+.hs-list > *:last-child {
+  border-bottom: 0;
+}
+
+.hs-empty {
+  padding: 28px 18px;
+  text-align: center;
+  color: var(--muted);
+  background: var(--card);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+}
+
+.hs-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.hs-muted {
+  color: var(--muted);
+}
+
+@media (max-width: 600px) {
+  main,
+  .hs-page {
+    padding: 16px 12px 32px;
+  }
+
+  .hs-card {
+    padding: 14px;
+  }
+}

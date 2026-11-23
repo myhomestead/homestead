@@ -103,22 +103,27 @@ pub(crate) fn start(h: &Homestead, address: &str) -> Result<String> {
     Ok(url)
 }
 
-/// Apps in development register themselves, once per Homestead.
+/// Apps register themselves dynamically with the Homestead (no website needed),
+/// once per Homestead, including their declared schema.
 fn register(h: &Homestead, hub: &str, endpoint: Option<&str>) -> Result<String> {
     let key = format!("homestead.client.{hub}");
     if let Some(id) = h.http.secrets().get(key.clone()) {
         return Ok(id);
     }
     let endpoint = endpoint.ok_or_else(|| invalid("this Homestead doesn't let apps register"))?;
-    let v = h.http.post_public(
-        endpoint,
-        &json!({
-            "client_name": h.config.client_name,
-            "redirect_uris": [h.config.redirect_uri],
-            "grant_types": ["authorization_code", "refresh_token"],
-            "token_endpoint_auth_method": "none",
-        }),
-    )?;
+    let collections = crate::parse_collections(&h.config.collections_json)?;
+    let mut body = json!({
+        "client_name": h.config.client_name,
+        "redirect_uris": [h.config.redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_method": "none",
+        "scopes": h.config.scopes,
+    });
+    if h.config.schema_version > 0 || !collections.is_empty() {
+        body["schema_version"] = json!(h.config.schema_version.max(1));
+        body["collections"] = serde_json::Value::Array(collections);
+    }
+    let v = h.http.post_public(endpoint, &body)?;
     let id = v["client_id"]
         .as_str()
         .ok_or_else(|| invalid("registering came back without a client id"))?
@@ -200,6 +205,14 @@ pub(crate) fn status(h: &Homestead) -> Status {
         Err(HomesteadError::SignedOut { .. }) => return Status::SignedOut,
         Err(_) => return Status::Unreachable { homestead: s.hub },
     };
+    if let Some(app_id) = v["principal"]
+        .as_str()
+        .and_then(|p| p.strip_prefix("apps/"))
+        .filter(|id| !id.is_empty())
+    {
+        let _ = h.cache.set_meta("app_id", app_id);
+        let _ = h.cache.set_meta("app_id_hub", &s.hub);
+    }
     let person = v["acting_for"].as_str().unwrap_or_default().to_string();
     let scopes: Vec<String> = v["scopes"]
         .as_array()
@@ -237,5 +250,5 @@ pub(crate) fn sign_out(h: &Homestead) {
     }
     h.http.clear();
     h.http.secrets().remove(PENDING_KEY.into());
-    let _ = h.cache.reset_for("");
+    let _ = h.cache.clear_all();
 }

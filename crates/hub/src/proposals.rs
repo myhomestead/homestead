@@ -25,9 +25,16 @@
 //! marked `failed`. Reverting undoes an applied proposal, refusing records
 //! someone changed since.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use homestead_core::app::decode_files;
-use homestead_core::proposal::{diff, editable, Change};
+use homestead_core::bindings::{
+    self, Binding, CollectionResolution, NewBinding, SchemaMigrationResult,
+};
+use homestead_core::proposal::{
+    diff, editable, Change, Proposal, SchemaMigrationPayload, UpsertBindingPayload,
+};
 use homestead_core::{Access, Error, Principal, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -62,6 +69,33 @@ fn may_propose(who: &Principal, kind: &str) -> std::result::Result<(), ApiError>
 fn changes_of(payload: &Value) -> Result<Vec<Change>> {
     serde_json::from_value(payload.get("changes").cloned().unwrap_or(Value::Null))
         .map_err(|e| Error::invalid(format!("changes aren't valid: {e}")))
+}
+
+/// Applies caller-scoped view rules to a proposal before returning it.
+///
+/// For `upsert_binding` proposals, `preview.sample_projections` is computed
+/// dynamically strictly within `who`'s read permissions and `visible_owners()`,
+/// and cleared to `[]` whenever `who` cannot read `target_collection`.
+pub(crate) fn view_proposal(hub: &Hub, who: &Principal, mut p: Proposal) -> Proposal {
+    if p.kind == "upsert_binding" {
+        let samples = p
+            .preview
+            .get("binding")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<NewBinding>(v).ok())
+            .filter(|nb| who.can(Access::Read, &nb.target_collection))
+            .and_then(|nb| {
+                let owners = who.visible_owners();
+                hub.store
+                    .sample_upsert_binding_projections(&nb, 5, owners.as_deref())
+                    .ok()
+            })
+            .unwrap_or_default();
+        if let Some(obj) = p.preview.as_object_mut() {
+            obj.insert("sample_projections".into(), Value::Array(samples));
+        }
+    }
+    p
 }
 
 pub async fn create(
@@ -112,9 +146,43 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
                 json!({"count": previews.len(), "changes": previews}),
             )
         }
+        "schema_migration" => {
+            let mut payload: SchemaMigrationPayload =
+                serde_json::from_value(body.clone()).map_err(|e| {
+                    ApiError(Error::invalid(format!(
+                        "schema_migration payload isn't valid: {e}"
+                    )))
+                })?;
+            // Ensure app exists before proposing a migration for it.
+            hub.store.app(&payload.app_id)?;
+            let preview = hub.store.preview_schema_migration(&payload)?;
+            if payload.changes.is_empty() {
+                if let Ok(changes) = serde_json::from_value(preview["changes"].clone()) {
+                    payload.changes = changes;
+                }
+            }
+            (
+                serde_json::to_value(&payload)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
+                preview,
+            )
+        }
+        "upsert_binding" => {
+            let nb = parse_upsert_binding_input(body)?;
+            // Validate binding metadata without persisting raw record samples
+            // in the database; `view_proposal` populates caller-scoped live
+            // `sample_projections` on every response.
+            let preview = hub.store.preview_upsert_binding(&nb, 0, None)?;
+            let payload = UpsertBindingPayload { binding: nb };
+            (
+                serde_json::to_value(&payload)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
+                preview,
+            )
+        }
         _ => {
             return Err(ApiError(Error::invalid(
-                "kind must be app_install or record_changes",
+                "kind must be app_install, record_changes, schema_migration, or upsert_binding",
             )))
         }
     };
@@ -125,7 +193,8 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
         hub,
         &format!("New proposal from {}: {}", who.path(), proposal.title),
     );
-    serde_json::to_value(proposal).map_err(|e| ApiError(Error::Internal(e.to_string())))
+    serde_json::to_value(view_proposal(hub, who, proposal))
+        .map_err(|e| ApiError(Error::Internal(e.to_string())))
 }
 
 /// Puts a note in each admin's feed. Best effort.
@@ -164,7 +233,13 @@ pub async fn list(
     } else {
         Some(who.path())
     };
-    ok_json(json!({"results": hub.store.proposals(q.state.as_deref(), proposer.as_deref())?}))
+    let results: Vec<Proposal> = hub
+        .store
+        .proposals(q.state.as_deref(), proposer.as_deref())?
+        .into_iter()
+        .map(|p| view_proposal(&hub, &who, p))
+        .collect();
+    ok_json(json!({"results": results}))
 }
 
 pub async fn get(
@@ -178,7 +253,7 @@ pub async fn get(
             "proposals/{id} not found"
         ))));
     }
-    ok_json(p)
+    ok_json(view_proposal(&hub, &who, p))
 }
 
 pub async fn method(
@@ -204,8 +279,27 @@ pub async fn method(
                 ))));
             }
             let payload = hub.store.proposal_payload(id)?;
+            // Pre-validate approve-body overrides for `schema_migration` so typos
+            // return 400 Bad Request and leave the proposal open for retry.
+            let migration_args = if p.kind == "schema_migration" {
+                Some(parse_migration_approve_args(&hub, &payload, &body)?)
+            } else {
+                None
+            };
             let outcome = match p.kind.as_str() {
                 "app_install" => apply_install(&hub, &who, &payload),
+                "schema_migration" => {
+                    let (mig_payload, explicit_bindings, resolutions) =
+                        migration_args.expect("parsed migration args");
+                    apply_schema_migration(
+                        &hub,
+                        &who,
+                        &mig_payload,
+                        &explicit_bindings,
+                        &resolutions,
+                    )
+                }
+                "upsert_binding" => apply_upsert_binding(&hub, &payload),
                 _ => apply_changes(&hub, &who, &payload),
             };
             let decided = match outcome {
@@ -231,7 +325,7 @@ pub async fn method(
                 &format!("proposal.{}", decided.state),
                 &decided.path,
             )?;
-            ok_json(decided)
+            ok_json(view_proposal(&hub, &who, decided))
         }
         "reject" => {
             let p = hub.store.proposal(id)?;
@@ -241,14 +335,15 @@ pub async fn method(
                 )));
             }
             let reason = body.get("reason").and_then(Value::as_str);
-            ok_json(hub.store.decide_proposal(
+            let rejected = hub.store.decide_proposal(
                 id,
                 &["open"],
                 "rejected",
                 &who.path(),
                 None,
                 reason,
-            )?)
+            )?;
+            ok_json(view_proposal(&hub, &who, rejected))
         }
         "revert" => {
             who.require_admin()?;
@@ -262,6 +357,8 @@ pub async fn method(
             let result = p.result.clone().unwrap_or(Value::Null);
             match p.kind.as_str() {
                 "app_install" => revert_install(&hub, &who, &result)?,
+                "schema_migration" => revert_schema_migration(&hub, &result)?,
+                "upsert_binding" => revert_upsert_binding(&hub, &result)?,
                 _ => revert_changes(&hub, &who, &result)?,
             }
             let done =
@@ -269,7 +366,7 @@ pub async fn method(
                     .decide_proposal(id, &["applied"], "reverted", &who.path(), None, None)?;
             hub.store
                 .log_auth(&who.path(), "proposal.revert", &done.path)?;
-            ok_json(done)
+            ok_json(view_proposal(&hub, &who, done))
         }
         other => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
@@ -294,6 +391,142 @@ fn revert_install(hub: &Hub, who: &Principal, result: &Value) -> Result<()> {
         Some(v) => hub.store.rollback_app(id, v).map(|_| ()),
         None => hub.store.uninstall_app(id, false, &who.path()).map(|_| ()),
     }
+}
+
+fn parse_upsert_binding_input(body: &Value) -> Result<NewBinding> {
+    let raw = match body.get("binding") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => body.clone(),
+    };
+    serde_json::from_value(raw)
+        .map_err(|e| Error::invalid(format!("binding payload isn't valid: {e}")))
+}
+
+fn parse_migration_approve_args(
+    hub: &Hub,
+    payload: &Value,
+    approve_body: &Value,
+) -> Result<(
+    SchemaMigrationPayload,
+    Vec<NewBinding>,
+    HashMap<String, CollectionResolution>,
+)> {
+    let mig: SchemaMigrationPayload = serde_json::from_value(payload.clone())
+        .map_err(|e| Error::Internal(format!("stored schema_migration payload is invalid: {e}")))?;
+
+    let bindings = match approve_body.get("bindings") {
+        None | Some(Value::Null) => mig.bindings.clone(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let mut obj = item.as_object().cloned().ok_or_else(|| {
+                    Error::invalid("each entry in bindings must be a JSON object")
+                })?;
+                if !obj.contains_key("app_id") {
+                    obj.insert("app_id".into(), Value::String(mig.app_id.clone()));
+                }
+                if !obj.contains_key("schema_version") {
+                    obj.insert("schema_version".into(), json!(mig.schema_version));
+                }
+                let nb: NewBinding = serde_json::from_value(Value::Object(obj))
+                    .map_err(|e| Error::invalid(format!("bindings entry isn't valid: {e}")))?;
+                if nb.app_id != mig.app_id {
+                    return Err(Error::invalid(format!(
+                        "binding app_id \"{}\" does not match \"{}\"",
+                        nb.app_id, mig.app_id
+                    )));
+                }
+                hub.store.validate_new_binding(&nb)?;
+                out.push(nb);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(Error::invalid("bindings must be a JSON array of bindings"));
+        }
+    };
+
+    let mut resolutions = mig.collection_resolutions.clone();
+    match approve_body.get("collection_resolutions") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let overrides: HashMap<String, CollectionResolution> =
+                serde_json::from_value(v.clone()).map_err(|e| {
+                    Error::invalid(format!("collection_resolutions isn't valid: {e}"))
+                })?;
+            resolutions.extend(overrides);
+        }
+    }
+
+    Ok((mig, bindings, resolutions))
+}
+
+fn apply_schema_migration(
+    hub: &Hub,
+    who: &Principal,
+    payload: &SchemaMigrationPayload,
+    explicit_bindings: &[NewBinding],
+    resolutions: &HashMap<String, CollectionResolution>,
+) -> Result<Value> {
+    let app_ns = match hub.store.app(&payload.app_id) {
+        Ok(app) => ops::app_namespace_for(&app.id, &app.extensions),
+        Err(_) => bindings::sanitize_namespace(&payload.app_id),
+    };
+    let result = hub.store.apply_schema_migration(
+        &payload.app_id,
+        payload.from_version,
+        payload.schema_version,
+        &payload.collections,
+        explicit_bindings,
+        resolutions,
+        &app_ns,
+        &who.path(),
+    )?;
+    serde_json::to_value(result).map_err(|e| Error::Internal(e.to_string()))
+}
+
+fn revert_schema_migration(hub: &Hub, result: &Value) -> Result<()> {
+    let parsed: SchemaMigrationResult = serde_json::from_value(result.clone())
+        .map_err(|e| Error::Internal(format!("stored schema_migration result is invalid: {e}")))?;
+    hub.store.revert_schema_migration(&parsed)
+}
+
+fn apply_upsert_binding(hub: &Hub, payload: &Value) -> Result<Value> {
+    let parsed: UpsertBindingPayload = serde_json::from_value(payload.clone())
+        .map_err(|e| Error::Internal(format!("stored upsert_binding payload is invalid: {e}")))?;
+    let nb = parsed.binding;
+    let previous =
+        hub.store
+            .resolve_binding(&nb.app_id, &nb.app_collection, Some(nb.schema_version))?;
+    let binding = hub.store.upsert_binding(nb)?;
+    Ok(json!({
+        "binding": binding,
+        "previous_binding": previous,
+    }))
+}
+
+fn revert_upsert_binding(hub: &Hub, result: &Value) -> Result<()> {
+    let binding: Binding = serde_json::from_value(result["binding"].clone())
+        .map_err(|e| Error::Internal(format!("stored upsert_binding result is invalid: {e}")))?;
+    let previous: Option<Binding> =
+        serde_json::from_value(result["previous_binding"].clone()).unwrap_or(None);
+    match previous {
+        Some(prev) => {
+            hub.store.upsert_binding(NewBinding {
+                app_id: prev.app_id,
+                app_collection: prev.app_collection,
+                schema_version: prev.schema_version,
+                target_collection: prev.target_collection,
+                filter: prev.filter,
+                defaults: prev.defaults,
+                field_map: prev.field_map,
+            })?;
+        }
+        None => {
+            hub.store.delete_binding(&binding.id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Applies changes in order. On failure, undoes the ones already applied.

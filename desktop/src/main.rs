@@ -10,7 +10,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use homestead_hub::serve::{self, Running};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -20,6 +21,192 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 const LISTEN_LAN: &str = "0.0.0.0:8787";
 const LISTEN_LOOPBACK: &str = "127.0.0.1:8787";
 const ORIGIN: &str = "http://localhost:8787";
+const PREFS_FILENAME: &str = "desktop-prefs.json";
+
+/// Persisted desktop preferences stored in `<app_data_dir>/desktop-prefs.json`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct DesktopPrefs {
+    keep_awake: bool,
+}
+
+impl DesktopPrefs {
+    fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        Self::parse_json(&raw)
+    }
+
+    fn parse_json(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            return Self::default();
+        }
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find("\"keep_awake\"") {
+            let after_key = rest[idx + "\"keep_awake\"".len()..].trim_start();
+            if let Some(after_colon) = after_key.strip_prefix(':') {
+                let val = after_colon.trim_start();
+                if val.starts_with("true")
+                    && val["true".len()..]
+                        .chars()
+                        .next()
+                        .map_or(true, |c| c.is_ascii_whitespace() || c == ',' || c == '}')
+                {
+                    return Self { keep_awake: true };
+                }
+                if val.starts_with("false")
+                    && val["false".len()..]
+                        .chars()
+                        .next()
+                        .map_or(true, |c| c.is_ascii_whitespace() || c == ',' || c == '}')
+                {
+                    return Self { keep_awake: false };
+                }
+            }
+            rest = &rest[idx + "\"keep_awake\"".len()..];
+        }
+        Self::default()
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = format!("{{\"keep_awake\":{}}}\n", self.keep_awake);
+        std::fs::write(path, body)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_awake {
+    pub const ES_CONTINUOUS: u32 = 0x8000_0000;
+    pub const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_inhibitor() -> Option<std::process::Child> {
+    // `-s` prevents system idle sleep only while on AC power; `-w <pid>` exits
+    // automatically if the parent Homestead process terminates.
+    std::process::Command::new("/usr/bin/caffeinate")
+        .args(["-s", "-w", &std::process::id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_inhibitor() -> Option<std::process::Child> {
+    std::process::Command::new("systemd-inhibit")
+        .args([
+            "--what=idle",
+            "--who=Homestead",
+            "--why=Running your family's Homestead",
+            "--mode=block",
+            "sleep",
+            "infinity",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Manages OS idle-sleep inhibition while enabled and cleans up on disable,
+/// Quit, or drop so no child inhibitor process is ever leaked.
+struct StayAwake {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    child: Mutex<Option<std::process::Child>>,
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    active: Mutex<bool>,
+}
+
+impl StayAwake {
+    fn new() -> Self {
+        Self {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            child: Mutex::new(None),
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            active: Mutex::new(false),
+        }
+    }
+
+    fn set_enabled(&self, enable: bool) {
+        if enable {
+            self.start();
+        } else {
+            self.stop();
+        }
+    }
+
+    fn start(&self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(child) = guard.as_mut() {
+                if child.try_wait().ok().flatten().is_none() {
+                    return;
+                }
+            }
+            *guard = spawn_inhibitor();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if !*active {
+                unsafe {
+                    win_awake::SetThreadExecutionState(
+                        win_awake::ES_CONTINUOUS | win_awake::ES_SYSTEM_REQUIRED,
+                    );
+                }
+                *active = true;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            *self.active.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        }
+    }
+
+    fn stop(&self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if *active {
+                unsafe {
+                    win_awake::SetThreadExecutionState(win_awake::ES_CONTINUOUS);
+                }
+                *active = false;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+    }
+}
+
+impl Drop for StayAwake {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 /// What the window opens.
 enum Target {
@@ -67,7 +254,7 @@ fn start_hub(app: &AppHandle) -> Target {
             },
             Err(_) => match std::fs::read_to_string(format!("{db}.local-key")) {
                 Ok(key) => Target::Existing(format!("{ORIGIN}/#local={}", key.trim())),
-                Err(_) => Target::Failed(format!("something else is using port 8787")),
+                Err(_) => Target::Failed("something else is using port 8787".to_string()),
             },
         }
     })
@@ -183,6 +370,21 @@ fn main() {
                 Target::Failed(why) => format!("Not running: {why}"),
             };
 
+            let prefs_path = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .map(|dir| dir.join(PREFS_FILENAME));
+            let initial_prefs = prefs_path
+                .as_deref()
+                .map(DesktopPrefs::load)
+                .unwrap_or_default();
+            let stay_awake = Arc::new(StayAwake::new());
+            if initial_prefs.keep_awake {
+                stay_awake.start();
+            }
+            let prefs_state = Arc::new(Mutex::new(initial_prefs));
+
             let menu = Menu::new(app)?;
             let state = MenuItem::with_id(app, "status", &status, false, None::<&str>)?;
             let open = MenuItem::with_id(app, "open", "Open Homestead", true, None::<&str>)?;
@@ -202,6 +404,15 @@ fn main() {
             }
 
             menu.append(&PredefinedMenuItem::separator(app)?)?;
+            let keep_awake_item = CheckMenuItem::with_id(
+                app,
+                "keep_awake",
+                "Keep awake while plugged in",
+                true,
+                initial_prefs.keep_awake,
+                None::<&str>,
+            )?;
+            menu.append(&keep_awake_item)?;
             let autostart_item = if autostart_path().is_some() {
                 let item = CheckMenuItem::with_id(
                     app,
@@ -221,12 +432,27 @@ fn main() {
 
             let open_url = url.clone();
             let click_url = url.clone();
+            let stay_awake_menu = Arc::clone(&stay_awake);
             let mut tray = TrayIconBuilder::with_id("homestead")
                 .tooltip(&status)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "open" => show_window(app, &open_url),
+                    "keep_awake" => {
+                        let next = {
+                            let mut prefs = prefs_state.lock().unwrap_or_else(|e| e.into_inner());
+                            prefs.keep_awake = !prefs.keep_awake;
+                            if let Some(path) = &prefs_path {
+                                if let Err(e) = prefs.save(path) {
+                                    eprintln!("could not save desktop preferences: {e}");
+                                }
+                            }
+                            prefs.keep_awake
+                        };
+                        stay_awake_menu.set_enabled(next);
+                        let _ = keep_awake_item.set_checked(next);
+                    }
                     "autostart" => {
                         let next = !autostart_enabled();
                         if set_autostart(next).is_ok() {
@@ -235,7 +461,10 @@ fn main() {
                             }
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        stay_awake_menu.stop();
+                        app.exit(0);
+                    }
                     other => {
                         if let Some(target_url) = app_urls.get(other) {
                             open_in_browser(target_url);
@@ -258,6 +487,7 @@ fn main() {
             tray.build(app)?;
 
             show_window(&handle, &url);
+            app.manage(stay_awake);
             app.manage(target);
             Ok(())
         })
@@ -270,12 +500,20 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Homestead")
-        .run(|_app, event| {
-            // Keep running with no windows open, until Quit.
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                if code.is_none() {
-                    api.prevent_exit();
+        .run(|app, event| {
+            match event {
+                // Keep running with no windows open, until Quit.
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    if code.is_none() {
+                        api.prevent_exit();
+                    }
                 }
+                tauri::RunEvent::Exit => {
+                    if let Some(stay_awake) = app.try_state::<Arc<StayAwake>>() {
+                        stay_awake.stop();
+                    }
+                }
+                _ => {}
             }
         });
 }

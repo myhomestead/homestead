@@ -37,15 +37,11 @@ fn strings(v: &Value, name: &str) -> Result<Vec<String>> {
 
 /// `homestead.surfaces.publish(surface, {people, data, files, expire_time, share})`
 pub fn publish_from_app(hub: &Hub, who: &Principal, surface: &str, opts: &Value) -> Result<Value> {
-    let Principal::App { id, scopes, .. } = who else {
+    let Principal::App { id, .. } = who else {
         return Err(Error::PermissionDenied("only apps publish shares".into()));
     };
     let files = strings(opts, "files")?;
-    if !files.is_empty()
-        && !scopes
-            .iter()
-            .any(|s| s.starts_with("blobs:") || s.starts_with("*:"))
-    {
+    if !files.is_empty() && !who.can(homestead_core::Access::Read, "blobs") {
         return Err(Error::PermissionDenied(format!(
             "apps/{id} needs a blobs scope to share files"
         )));
@@ -194,8 +190,12 @@ pub async fn get(
         None => {
             let who = require_read(&hub, &headers)?;
             let share = hub.store.share(&id_method)?;
-            let owner_app =
-                matches!(&who, Principal::App { id, .. } if share.app == format!("apps/{id}"));
+            let owner_app = matches!(
+                &who,
+                Principal::App { id, person, .. }
+                    if share.app == format!("apps/{id}")
+                        && !matches!(person, Some((_, homestead_core::Role::Guest)))
+            );
             if !who.is_admin() && !owner_app {
                 return Err(ApiError(Error::NotFound(format!(
                     "shares/{id_method} not found"
@@ -203,6 +203,7 @@ pub async fn get(
             }
             let mut out = serde_json::to_value(&share)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            out["open_link"] = format!("{}/v1/{}:open", hub.origin(), share.path).into();
             out["responses"] = serde_json::to_value(hub.store.share_responses(&id_method)?)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             ok_json(out)
@@ -365,13 +366,13 @@ const LANDING: &str = r#"<!doctype html>
   main { max-width: 28rem; margin: 18vh auto; padding: 0 1.5rem; text-align: center; }
   h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
   p { color: #4A535C; margin: 0 0 2rem; }
-  button { font: inherit; font-weight: 600; color: #fff; background: #1F6F5C; border: 0; border-radius: 12px; padding: 1rem 2.5rem; min-height: 56px; cursor: pointer; }
+  button { font: inherit; font-weight: 600; color: #fff; background: __ACCENT__; border: 0; border-radius: 12px; padding: 1rem 2.5rem; min-height: 56px; cursor: pointer; }
   #msg { margin-top: 1.5rem; min-height: 1.5em; }
 </style>
 </head>
 <body>
 <main>
-  <h1>__HOMESTEAD__ invited you</h1>
+  <h1>__EMBLEM__ __HOMESTEAD__ invited you</h1>
   <p>Tap the button to open it on this device. You won't need a password.</p>
   <button id="open" type="button">Open</button>
   <div id="msg" role="status"></div>
@@ -426,7 +427,17 @@ pub async fn landing(
             c => c.to_string(),
         })
         .collect();
+    let emblem = hub
+        .store
+        .homestead_emblem()
+        .unwrap_or(homestead_core::DEFAULT_EMBLEM);
+    let accent = hub
+        .store
+        .homestead_accent_color()
+        .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
     let html = LANDING
+        .replace("__EMBLEM__", emblem)
+        .replace("__ACCENT__", accent)
         .replace("__HOMESTEAD__", &escaped)
         .replace("__NONCE__", &nonce)
         .replace("__INVITE__", &invite);

@@ -14,6 +14,33 @@ async fn start_hub() -> (String, String) {
         .complete_setup("Test Homestead", "alex", "Alex")
         .unwrap()
         .token;
+    let test_types: Vec<homestead_core::Collection> = serde_json::from_value(json!([
+        {
+            "name": "places",
+            "type_name": "place",
+            "id_prefix": "pl",
+            "fields": [
+                {"name": "display_name", "kind": "string", "required": true},
+                {"name": "address", "kind": "string"}
+            ]
+        },
+        {
+            "name": "events",
+            "type_name": "event",
+            "id_prefix": "ev",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "start_time", "kind": "timestamp", "required": true},
+                {"name": "end_time", "kind": "timestamp"},
+                {"name": "place", "kind": "reference", "collection": "places"},
+                {"name": "attendees", "kind": "array", "of": {"kind": "reference", "collection": "people"}}
+            ]
+        }
+    ]))
+    .unwrap();
+    store
+        .register_collections(&test_types, "people/alex")
+        .unwrap();
     let hub = Hub::new(
         store,
         Config {
@@ -159,3 +186,227 @@ async fn login_signs_in_through_the_browser_and_renews() {
     .await
     .unwrap();
 }
+
+#[test]
+fn registry_validate_checks_repo_and_catches_tampering_policy_and_stale_index() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let repo_registry = repo_root.join("registry");
+
+    // 1. Live repository registry validates cleanly.
+    let report = homestead_cli::registry::validate_registry(&repo_registry).unwrap();
+    assert_eq!(report.apps_checked, 3);
+    assert_eq!(report.advisories_checked, 0);
+
+    // 2. Build a temporary sandbox registry to test failure paths cleanly.
+    let tmp = temp_dir();
+    let reg_dir = tmp.join("registry");
+    let apps_dir = reg_dir.join("apps");
+    let example_dir = tmp.join("examples").join("mini-list");
+    std::fs::create_dir_all(&apps_dir).unwrap();
+    std::fs::create_dir_all(&example_dir).unwrap();
+
+    let manifest_json = serde_json::to_string_pretty(&json!({
+        "manifest_version": 1,
+        "id": "mini-list",
+        "display_name": "Mini List",
+        "version": "1.0.0",
+        "description": "A tiny shared list.",
+        "schema_version": 1,
+        "collections": [{
+            "name": "mini_items",
+            "type_name": "mini_item",
+            "id_prefix": "mi",
+            "fields": [{"name": "title", "kind": "string", "required": true}]
+        }],
+        "permissions": ["mini_items:write"],
+        "pages": {"entry": "index.html"}
+    }))
+    .unwrap();
+    std::fs::write(example_dir.join("manifest.json"), &manifest_json).unwrap();
+    std::fs::write(example_dir.join("index.html"), "<h1>Mini List</h1>").unwrap();
+
+    let files = read_bundle(&example_dir).unwrap();
+    let exact_sha = homestead_core::steward::bundle_sha256(&files);
+
+    let valid_entry = json!({
+        "id": "mini-list",
+        "kind": "bundle",
+        "display_name": "Mini List",
+        "summary": "A tiny shared list.",
+        "author": "homestead",
+        "category": "household",
+        "tags": ["list"],
+        "version": "1.0.0",
+        "source": {
+            "github": "rambleraptor/homestead2",
+            "path": "examples/mini-list"
+        },
+        "bundle_sha256": exact_sha,
+        "permissions": ["mini_items:write"],
+        "collections": ["mini_items"]
+    });
+    std::fs::write(
+        apps_dir.join("mini-list.json"),
+        serde_json::to_string_pretty(&valid_entry).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(reg_dir.join("advisories.json"), "{\n  \"advisories\": []\n}\n").unwrap();
+
+    // Missing index.json fails.
+    assert!(homestead_cli::registry::validate_registry(&reg_dir).is_err());
+
+    // Building index makes validation pass.
+    homestead_cli::registry::build_registry_index(&reg_dir).unwrap();
+    let ok = homestead_cli::registry::validate_registry(&reg_dir).unwrap();
+    assert_eq!(ok.apps_checked, 1);
+
+    // Stale index.json fails.
+    std::fs::write(reg_dir.join("index.json"), "{\"apps\":[],\"advisories\":[]}\n").unwrap();
+    let stale_err = homestead_cli::registry::validate_registry(&reg_dir).unwrap_err();
+    assert!(stale_err.contains("out of date"), "{stale_err}");
+
+    // Tampered bundle_sha256 fails.
+    let mut bad_sha = valid_entry.clone();
+    bad_sha["bundle_sha256"] = json!("0000000000000000000000000000000000000000000000000000000000000000");
+    std::fs::write(
+        apps_dir.join("mini-list.json"),
+        serde_json::to_string_pretty(&bad_sha).unwrap(),
+    )
+    .unwrap();
+    let sha_err = homestead_cli::registry::validate_registry(&reg_dir).unwrap_err();
+    assert!(sha_err.contains("bundle_sha256 mismatch"), "{sha_err}");
+
+    // Forbidden trust/verified badge field fails.
+    let mut bad_badge = valid_entry.clone();
+    bad_badge["verified"] = json!(true);
+    std::fs::write(
+        apps_dir.join("mini-list.json"),
+        serde_json::to_string_pretty(&bad_badge).unwrap(),
+    )
+    .unwrap();
+    let badge_err = homestead_cli::registry::validate_registry(&reg_dir).unwrap_err();
+    assert!(badge_err.contains("verified"), "{badge_err}");
+
+    // Policy violation (`people:write`) fails even for external entries.
+    std::fs::write(
+        apps_dir.join("mini-list.json"),
+        serde_json::to_string_pretty(&valid_entry).unwrap(),
+    )
+    .unwrap();
+    let bad_policy = json!({
+        "id": "bad-policy",
+        "kind": "bundle",
+        "display_name": "Bad Policy",
+        "summary": "Requests forbidden scope.",
+        "author": "eve",
+        "category": "household",
+        "tags": [],
+        "version": "1.0.0",
+        "source": {
+            "github": "eve/bad-app",
+            "commit": "abcdef0123456789abcdef0123456789abcdef01",
+            "path": "."
+        },
+        "bundle_sha256": exact_sha,
+        "permissions": ["people:write"],
+        "collections": []
+    });
+    std::fs::write(
+        apps_dir.join("bad-policy.json"),
+        serde_json::to_string_pretty(&bad_policy).unwrap(),
+    )
+    .unwrap();
+    let policy_err = homestead_cli::registry::validate_registry(&reg_dir).unwrap_err();
+    assert!(policy_err.contains("people:write"), "{policy_err}");
+
+    // External bundle missing 40-char commit SHA fails.
+    let missing_commit = json!({
+        "id": "bad-policy",
+        "kind": "bundle",
+        "display_name": "Missing Commit",
+        "summary": "No commit SHA.",
+        "author": "eve",
+        "category": "household",
+        "tags": [],
+        "version": "1.0.0",
+        "source": {
+            "github": "eve/bad-app",
+            "path": "."
+        },
+        "bundle_sha256": exact_sha,
+        "permissions": ["notes:write"],
+        "collections": ["notes"]
+    });
+    std::fs::write(
+        apps_dir.join("bad-policy.json"),
+        serde_json::to_string_pretty(&missing_commit).unwrap(),
+    )
+    .unwrap();
+    let commit_err = homestead_cli::registry::validate_registry(&reg_dir).unwrap_err();
+    assert!(commit_err.contains("40-character commit SHA"), "{commit_err}");
+
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
+fn publish_generates_valid_registry_entry_with_exact_sha256() {
+    let dir = temp_dir();
+    let app_dir = new_from_example(&dir, "pantry-list", "grocery-list").unwrap();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let out = homestead_cli::registry::publish_bundle(
+        &app_dir,
+        &homestead_cli::registry::PublishOptions {
+            github: "alice/pantry-list".into(),
+            commit: commit.into(),
+            category: Some("kitchen".into()),
+            author: Some("alice".into()),
+            summary: None,
+            path: None,
+        },
+    )
+    .unwrap();
+
+    let files = read_bundle(&app_dir).unwrap();
+    let expected_sha = homestead_core::steward::bundle_sha256(&files);
+    assert_eq!(out.entry.id, "pantry-list");
+    assert_eq!(out.entry.kind, "bundle");
+    assert_eq!(out.entry.author, "alice");
+    assert_eq!(out.entry.category, "kitchen");
+    assert_eq!(out.entry.bundle_sha256.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(
+        out.entry.source.as_ref().unwrap().commit.as_deref(),
+        Some(commit)
+    );
+    homestead_core::registry::validate_entry(&out.entry).unwrap();
+    homestead_core::registry::validate_bundle_against_entry(&out.entry, &files).unwrap();
+
+    // Policy-violating bundle is rejected by publish.
+    let bad_manifest = std::fs::read_to_string(app_dir.join("manifest.json"))
+        .unwrap()
+        .replace(
+            "\"grocery_items:write\"",
+            "\"grocery_items:write\", \"people:write\"",
+        );
+    std::fs::write(app_dir.join("manifest.json"), bad_manifest).unwrap();
+    let err = homestead_cli::registry::publish_bundle(
+        &app_dir,
+        &homestead_cli::registry::PublishOptions {
+            github: "alice/pantry-list".into(),
+            commit: commit.into(),
+            category: None,
+            author: None,
+            summary: None,
+            path: None,
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("people:write"), "{err}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
