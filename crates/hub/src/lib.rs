@@ -288,7 +288,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/sandboxes",
             get(sandboxes::list).post(sandboxes::create),
         )
-        .route("/v1/sandboxes/{id}", delete(sandboxes::delete))
+        .route(
+            "/v1/sandboxes/{id}",
+            delete(sandboxes::delete).post(sandboxes::method),
+        )
         .route(
             "/v1/proposals",
             get(proposals::list)

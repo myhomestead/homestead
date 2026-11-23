@@ -197,7 +197,7 @@ fn offline_fallback_catalog() -> MergedCatalog {
     }
 }
 
-async fn load_catalog(hub: &Hub) -> Result<(Vec<String>, MergedCatalog), ApiError> {
+pub(crate) async fn load_catalog(hub: &Hub) -> Result<(Vec<String>, MergedCatalog), ApiError> {
     let sources = configured_sources(hub)?;
     let base_override = api_base_override(hub)?;
 
@@ -628,7 +628,7 @@ pub fn extract_github_tarball(gz_bytes: &[u8], rel_path: &str) -> Result<Files, 
     Ok(files)
 }
 
-async fn load_verified_bundle(
+pub(crate) async fn load_verified_bundle(
     hub: &Hub,
     id: &str,
 ) -> Result<(RegistryEntry, Files, Manifest), ApiError> {

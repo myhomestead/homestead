@@ -290,6 +290,43 @@ pub async fn delete(
     }
 }
 
+/// `POST /v1/sandboxes/{id}:previewUrl` — returns a signed preview URL for a
+/// sandbox app as a chosen sandbox person (default `people/sandbox-admin`).
+pub async fn method(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id_method): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    allowed(&who)?;
+    let Some((id, "previewUrl")) = id_method.split_once(':') else {
+        return Err(ApiError(Error::NotFound(format!(
+            "no method at sandboxes/{id_method}"
+        ))));
+    };
+    let body = crate::parse_json(&body)?;
+    let app = body
+        .get("app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("app is required")))?;
+    let path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let person = body.get("as").and_then(Value::as_str);
+    let url = crate::mcp::signed_preview_as(&hub, &who, id, app, &path, person)?;
+    ok_json(json!({ "url": url }))
+}
+
 async fn forward(router: Router, mut req: Request, path: &str, host: Option<String>) -> Response {
     // Drop the outer router's matched path, so the sandbox routes afresh,
     // while preserving front-door provenance markers.

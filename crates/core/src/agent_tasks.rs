@@ -28,7 +28,14 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
 CREATE INDEX IF NOT EXISTS agent_tasks_by_state ON agent_tasks (state, create_time);
 "#;
 
-pub const VALID_KINDS: &[&str] = &["mesh_schemas", "schema_migration", "build_app", "custom"];
+pub const VALID_KINDS: &[&str] = &[
+    "mesh_schemas",
+    "schema_migration",
+    "build_app",
+    "change_app",
+    "remix_app",
+    "custom",
+];
 pub const VALID_STATES: &[&str] = &["open", "claimed", "done", "dismissed"];
 
 const MAX_TITLE_CHARS: usize = 200;

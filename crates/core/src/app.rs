@@ -72,6 +72,36 @@ impl AiManifestConfig {
     }
 }
 
+/// Provenance metadata when an app was remixed from an installed or registry app.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RemixedFrom {
+    pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_source: Option<String>,
+}
+
+impl RemixedFrom {
+    pub fn validate(&self) -> Result<()> {
+        ids::validate(&self.app_id)?;
+        if let Some(ref v) = self.version {
+            if v.trim().is_empty() || v.len() > 64 {
+                return Err(Error::invalid("remixed_from.version must be 1-64 characters"));
+            }
+        }
+        if let Some(ref src) = self.registry_source {
+            if src.trim().is_empty() || src.len() > 160 {
+                return Err(Error::invalid(
+                    "remixed_from.registry_source must be 1-160 characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -90,6 +120,9 @@ pub struct Manifest {
     /// Optional Homestead-brokered AI metadata (`required`, `tiers`, `default_local_only`, `reason`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiManifestConfig>,
+    /// Optional provenance when this app was remixed from another app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remixed_from: Option<RemixedFrom>,
     /// The `ext` namespaces it may write. Left out, the app gets one named
     /// after itself; `[]` means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,6 +637,17 @@ pub struct CollectionPreview {
 }
 
 /// What the admin sees before approving an install.
+/// Summary of bundle file changes when upgrading an already-installed app.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct BundleFileDiff {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InstallPreview {
     pub app: String,
@@ -628,9 +672,15 @@ pub struct InstallPreview {
     /// Classified schema diff when upgrading an already-installed app.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_diff: Option<bindings::SchemaDiff>,
+    /// Bundle file changes compared to the currently installed version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_diff: Option<BundleFileDiff>,
     /// Optional AI metadata declared by the app manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiManifestConfig>,
+    /// Optional remix provenance declared by the app manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remixed_from: Option<RemixedFrom>,
     pub digest: String,
     /// The steward's notes on what the app asks for.
     pub review: Vec<crate::steward::Note>,
@@ -871,6 +921,26 @@ impl Store {
                 });
             }
         }
+        let file_diff = if current_version.is_some() {
+            self.app_bundle(&manifest.id).ok().map(|old_files| {
+                let mut diff = BundleFileDiff::default();
+                for (path, new_bytes) in files {
+                    match old_files.get(path) {
+                        None => diff.added.push(path.clone()),
+                        Some(old_bytes) if old_bytes != new_bytes => diff.modified.push(path.clone()),
+                        Some(_) => {}
+                    }
+                }
+                for path in old_files.keys() {
+                    if !files.contains_key(path) {
+                        diff.removed.push(path.clone());
+                    }
+                }
+                diff
+            })
+        } else {
+            None
+        };
         Ok(InstallPreview {
             app: format!("apps/{}", manifest.id),
             display_name: manifest.display_name.clone(),
@@ -884,7 +954,9 @@ impl Store {
             overlapping_collections,
             added_collections,
             schema_diff,
+            file_diff,
             ai: manifest.ai.clone(),
+            remixed_from: manifest.remixed_from.clone(),
             digest: bundle_digest(files),
             review,
         })

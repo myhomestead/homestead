@@ -1166,6 +1166,8 @@ const routes = [
   [/^\/people\/([a-z0-9-]+)$/, personView],
   [/^\/apps$/, appsView],
   [/^\/apps\/([a-z0-9-]+)$/, appView],
+  [/^\/studio(?:\?(.*))?$/, (q) => studioView(null, q)],
+  [/^\/studio\/([a-z0-9-]+)(?:\?(.*))?$/, (id, q) => studioView(id, q)],
   [/^\/proposals$/, proposalsView],
   [/^\/proposals\/([a-z0-9-]+)$/, proposalView],
   [/^\/outbox$/, outboxView],
@@ -3211,17 +3213,20 @@ async function appsView() {
               class: "primary",
               onclick: action(() => openRegistryPreview(entry.id)),
             }, `Preview update (${entry.version})`),
+            h("a", { class: "button", href: `#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}` }, "Remix"),
             h("a", { class: "button", href: `#/apps/${encodeURIComponent(entry.id)}` }, "Manage"));
         } else if (entry.installed_version) {
           actionsEl = h("div", { class: "row" },
             h("span", { class: "pill open" }, `Installed (${entry.installed_version})`),
+            h("a", { class: "button", href: `#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}` }, "Remix"),
             h("a", { class: "button", href: `#/apps/${encodeURIComponent(entry.id)}` }, "Manage"));
         } else {
           actionsEl = h("div", { class: "row" },
             h("button", {
               class: "primary",
               onclick: action(() => openRegistryPreview(entry.id)),
-            }, "Preview & Install"));
+            }, "Preview & Install"),
+            h("a", { class: "button", href: `#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}` }, "Remix"));
         }
         return h("div", { class: "app-card" },
           h("div", {},
@@ -3261,7 +3266,9 @@ async function appsView() {
   renderCatalog();
 
   show(
-    h("h1", {}, "Apps"),
+    h("div", { class: "row", style: "justify-content: space-between; align-items: center; margin-top: 0" },
+      h("h1", { style: "margin: 0" }, "Apps"),
+      h("a", { class: "button primary", href: "#/studio?mode=build" }, "Build an app with AI")),
     ...activeAdvisories.map(({ app, advisory }) =>
       h("div", { class: "banner warn", style: "margin-bottom: 12px" },
         h("div", {},
@@ -3315,22 +3322,27 @@ async function appsView() {
     installedApps.length
       ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "App"), h("th", {}, "Version"), h("th", {}, "Installed"), h("th", {}))), h("tbody", {}, ...installedApps.map((a) => {
           const reg = regById.get(a.id);
+          const isRemix = Boolean(a.remixed_from?.app_id);
           const adv = installedAppAdvisory(a, regById, registryAdvisories);
           return h("tr", {},
             h("td", {},
               h("a", { href: `#/apps/${a.id}` }, a.display_name),
+              isRemix ? [" ", h("span", { class: "pill" }, `Remixed from ${a.remixed_from.app_id}`)] : null,
               adv ? [" ", h("span", { class: "pill failed" }, "Notice")] : null,
               a.description ? h("div", { class: "muted" }, a.description) : null),
             h("td", {},
               a.version || "Token only",
-              reg?.update_available ? [" ", h("span", { class: "pill open" }, `Update available (${reg.version})`)] : null),
+              !isRemix && reg?.update_available ? [" ", h("span", { class: "pill open" }, `Update available (${reg.version})`)] : null),
             h("td", { class: "muted" }, when(a.create_time)),
             h("td", {},
               h("div", { class: "row", style: "margin-top: 0" },
-                reg?.update_available
+                !isRemix && reg?.update_available
                   ? h("button", {
                       onclick: action(() => openRegistryPreview(a.id)),
                     }, "Preview update")
+                  : null,
+                a.version
+                  ? h("a", { class: "button", href: `#/studio?mode=change&app=${encodeURIComponent(a.id)}` }, "Customize")
                   : null,
                 a.has_pages && a.url ? h("a", { class: "button primary", href: a.url, target: "_blank", rel: "noopener" }, "Open") : null)));
         }))))
@@ -3653,9 +3665,14 @@ async function appView(id) {
   show(
     h("p", {}, h("a", { href: "#/apps" }, "← Apps")),
     h("h1", {}, app.display_name),
-    h("p", { class: "muted" }, app.version ? `Version ${app.version}` : "Connected app"),
+    h("p", { class: "muted" },
+      app.version ? `Version ${app.version}` : "Connected app",
+      app.remixed_from?.app_id ? [" · ", h("span", { class: "pill" }, `Remixed from ${app.remixed_from.app_id}${app.remixed_from.version ? ` (${app.remixed_from.version})` : ""}`)] : null),
     app.description ? h("p", {}, app.description) : null,
-    app.has_pages && app.url ? h("div", { class: "row" }, h("a", { class: "button primary", href: app.url, target: "_blank", rel: "noopener" }, "Open")) : null,
+    h("div", { class: "row" },
+      app.has_pages && app.url ? h("a", { class: "button primary", href: app.url, target: "_blank", rel: "noopener" }, "Open") : null,
+      app.version ? h("a", { class: "button", href: `#/studio?mode=change&app=${encodeURIComponent(id)}` }, "Customize with AI") : null,
+      app.version ? h("a", { class: "button", href: `#/studio?mode=remix&source=installed&app=${encodeURIComponent(id)}` }, "Remix") : null),
     h("h2", {}, "It can"),
     h("ul", {}, ...app.scopes.map((s) => h("li", {}, h("code", {}, s)))),
     aiPolicyCard,
@@ -3698,7 +3715,24 @@ async function appView(id) {
       : null,
     h("h2", {}, "Recent runs"),
     runs.results.length
-      ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...runs.results.slice(0, 20).map((r) => h("tr", {}, h("td", {}, r.handler), h("td", {}, h("span", { class: `pill ${r.status === "failed" ? "failed" : ""}` }, r.status)), h("td", { class: "muted" }, `${words(r.event_type)} · ${when(r.start_time)}`), h("td", {}, h("details", {}, h("summary", {}, "Details"), h("pre", {}, [r.error, ...(r.logs || []), r.result !== undefined ? JSON.stringify(r.result, null, 2) : ""].filter(Boolean).join("\n")))))))))
+      ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...runs.results.slice(0, 20).map((r) => {
+          const fixPrompt = r.status === "failed"
+            ? `Fix the failing "${r.handler}" handler in ${id}.\nError: ${r.error || "unknown error"}${Array.isArray(r.logs) && r.logs.length ? `\nLogs:\n${r.logs.slice(0, 10).join("\n")}` : ""}`
+            : null;
+          return h("tr", {},
+            h("td", {}, r.handler),
+            h("td", {}, h("span", { class: `pill ${r.status === "failed" ? "failed" : ""}` }, r.status)),
+            h("td", { class: "muted" }, `${words(r.event_type)} · ${when(r.start_time)}`),
+            h("td", {},
+              h("div", { class: "row", style: "margin-top: 0; align-items: center" },
+                fixPrompt
+                  ? h("a", {
+                      class: "button",
+                      href: `#/studio?mode=change&app=${encodeURIComponent(id)}&prompt=${encodeURIComponent(fixPrompt)}`,
+                    }, "Fix with AI")
+                  : null,
+                h("details", {}, h("summary", {}, "Details"), h("pre", {}, [r.error, ...(r.logs || []), r.result !== undefined ? JSON.stringify(r.result, null, 2) : ""].filter(Boolean).join("\n"))))));
+        }))))
       : h("p", { class: "muted" }, "No runs yet."),
     isAdmin
       ? [
@@ -3840,17 +3874,41 @@ async function proposalView(id) {
     preview = renderUpsertBindingPreview(p.preview);
   } else if (p.kind === "app_install" && p.preview && p.preview.permissions) {
     const colls = Array.isArray(p.preview.collections) ? p.preview.collections : [];
+    const fd = p.preview.file_diff || null;
+    const hasFileDiff = fd && ((fd.added && fd.added.length) || (fd.modified && fd.modified.length) || (fd.removed && fd.removed.length));
+    const sbUrl = p.preview.sandbox_preview_url || null;
     preview = h("div", { class: "card" },
-      h("p", {}, `${p.preview.display_name} ${p.preview.version}${p.preview.current_version ? ` (now ${p.preview.current_version})` : ""} will be able to:`),
+      h("p", {},
+        `${p.preview.display_name} ${p.preview.version}${p.preview.current_version ? ` (now ${p.preview.current_version})` : ""} will be able to:`,
+        p.preview.remixed_from?.app_id ? [" ", h("span", { class: "pill" }, `Remixed from ${p.preview.remixed_from.app_id}`)] : null),
       h("ul", {}, ...p.preview.permissions.map((x) => h("li", {}, x))),
+      Array.isArray(p.preview.new_scopes) && p.preview.new_scopes.length
+        ? h("p", { class: "banner warn" }, `New permissions in this version: ${p.preview.new_scopes.join(", ")}`)
+        : null,
       colls.length
         ? [
             h("p", {}, "Collections it defines:"),
             h("ul", {}, ...colls.map((c) => h("li", {}, h("code", {}, c.name), c.description ? ` — ${c.description}` : ""))),
           ]
         : null,
+      hasFileDiff
+        ? [
+            h("p", { style: "margin-bottom: 4px" }, h("strong", {}, "Changed files")),
+            h("div", { class: "diff-list" },
+              ...(fd.added || []).map((f) => h("span", { class: "diff-pill added" }, `+ ${f}`)),
+              ...(fd.modified || []).map((f) => h("span", { class: "diff-pill modified" }, `~ ${f}`)),
+              ...(fd.removed || []).map((f) => h("span", { class: "diff-pill removed" }, `- ${f}`))),
+          ]
+        : null,
       (p.preview.review || []).length
-        ? h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...p.preview.review.map((n) => h("li", {}, n.message)))))
+        ? h("div", { class: "banner warn", style: "margin-top: 10px" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...p.preview.review.map((n) => h("li", {}, n.message)))))
+        : null,
+      sbUrl
+        ? h("details", { style: "margin-top: 12px" },
+            h("summary", { style: "cursor: pointer; font-weight: 600" }, "Try in sandbox"),
+            h("div", { class: "row", style: "margin: 8px 0 4px" },
+              h("a", { class: "button", href: sbUrl, target: "_blank", rel: "noopener noreferrer" }, "Open sandbox in new tab")),
+            h("iframe", { class: "proposal-iframe", src: sbUrl, title: `${p.preview.display_name} sandbox preview` }))
         : null);
   } else {
     const changes = Array.isArray(p.preview) ? p.preview : p.preview && Array.isArray(p.preview.changes) ? p.preview.changes : null;
@@ -3864,6 +3922,7 @@ async function proposalView(id) {
       preview = h("pre", {}, JSON.stringify(p.preview, null, 2));
     }
   }
+  const proposalAppId = p.preview?.app ? String(p.preview.app).replace(/^apps\//, "") : "";
   show(
     h("p", {}, h("a", { href: "#/proposals" }, "← Proposals")),
     h("h1", {}, p.title),
@@ -3876,8 +3935,19 @@ async function proposalView(id) {
       ? h("div", { class: "card" },
           h("div", { class: "row" },
             h("button", { class: "primary", onclick: action(async () => { await api("POST", `proposals/${id}:approve`, {}); await refreshTypes(); refreshBadges(); route(); }) }, "Approve"),
-            h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:reject`, { reason: reason.value }); refreshBadges(); route(); }) }, "Turn down")),
-          label("Why turn it down?", reason))
+            h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:reject`, { reason: reason.value }); refreshBadges(); route(); }) }, "Turn down"),
+            p.kind === "app_install"
+              ? h("button", {
+                  onclick: action(async () => {
+                    const feedback = reason.value.trim() || "Please revise this proposal.";
+                    await api("POST", `proposals/${id}:reject`, { reason: feedback });
+                    refreshBadges();
+                    const revisePrompt = `Revise proposal "${p.title}" (${p.path}) based on admin feedback: ${feedback}`;
+                    location.hash = `#/studio?mode=${proposalAppId ? "change" : "build"}${proposalAppId ? `&app=${encodeURIComponent(proposalAppId)}` : ""}&prompt=${encodeURIComponent(revisePrompt)}`;
+                  }),
+                }, "Turn down & send feedback to AI")
+              : null),
+          label("Feedback / why turn it down?", reason))
       : null,
     p.state === "applied" ? h("div", { class: "row" }, h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:revert`, {}); await refreshTypes(); refreshBadges(); route(); }) }, "Undo")) : null,
   );
@@ -5220,6 +5290,8 @@ function promptForAgentTask(task) {
 function taskKindLabel(kind) {
   return ({
     build_app: "Build app",
+    change_app: "Change app",
+    remix_app: "Remix app",
     mesh_schemas: "Connect apps",
     schema_migration: "Schema migration",
     custom: "Request",
@@ -5245,6 +5317,7 @@ function runStateLabel(st) {
   return ({
     starting: "Starting…",
     running: "Running…",
+    waiting: "Waiting for reply",
     succeeded: "Done",
     failed: "Failed",
     cancelled: "Cancelled",
@@ -5317,8 +5390,11 @@ function renderRunCard(initialRun, { onFinished } = {}) {
 
   const renderLinks = () => {
     const kids = [];
+    if (run.interactive) {
+      kids.push(h("a", { class: "button primary", href: `#/studio/${encodeURIComponent(run.id)}` }, "Open in Studio"));
+    }
     for (const p of run.proposals) {
-      kids.push(h("a", { class: "button primary", href: "#proposals" }, `Review ${p.replace("proposals/", "proposal ")}`));
+      kids.push(h("a", { class: "button primary", href: `#/${p}` }, `Review ${p.replace("proposals/", "proposal ")}`));
     }
     for (const u of run.preview_urls) {
       kids.push(h("a", { class: "button", href: u, target: "_blank", rel: "noopener noreferrer" }, "Open sandbox preview"));
@@ -5418,9 +5494,585 @@ function renderRunCard(initialRun, { onFinished } = {}) {
   return card;
 }
 
+function studioMilestoneForTool(toolName) {
+  const t = String(toolName || "").toLowerCase();
+  if (t.includes("describe_homestead") || t.includes("list_schemas")) return { key: "schemas", label: "Checked schemas" };
+  if (t.includes("get_app_files") || t.includes("get_registry_app_files") || t.includes("get_example")) return { key: "source", label: "Read app code" };
+  if (t.includes("create_sandbox")) return { key: "sandbox", label: "Created sandbox" };
+  if (t.includes("sandbox_install") || t.includes("sandbox_patch_files")) return { key: "install", label: "Updated sandbox" };
+  if (t.includes("sandbox_preview") || t.includes("sandbox_call")) return { key: "verify", label: "Tested in sandbox" };
+  if (t.includes("validate_app")) return { key: "validate", label: "Checked with steward" };
+  if (t.includes("propose_app") || t.includes("propose_binding")) return { key: "propose", label: "Submitted proposal" };
+  return null;
+}
+
+async function studioView(runId, queryStr) {
+  const params = new URLSearchParams(queryStr || "");
+  const isAdmin = state.me?.role === "admin";
+  const [appsRes, regRes, harnessInfo, runsRes] = await Promise.all([
+    api("GET", "apps").catch(() => ({ results: [] })),
+    isAdmin ? api("GET", "registry").catch(() => ({ apps: [] })) : Promise.resolve({ apps: [] }),
+    isAdmin ? api("GET", "homestead/agent-harnesses").catch(() => ({ via_front_door: false, harnesses: [] })) : Promise.resolve({ via_front_door: false, harnesses: [] }),
+    isAdmin ? api("GET", "agent-runs").catch(() => ({ agent_runs: [] })) : Promise.resolve({ agent_runs: [] }),
+  ]);
+  const installedApps = (appsRes.results || []).filter((a) => a.version);
+  const registryApps = (regRes.apps || []).filter((a) => a.kind !== "native");
+  const runnableHarnesses = (harnessInfo.harnesses || []).filter((x) => x.runnable && (x.id === "codex" || x.id === "gemini"));
+  const recentRuns = Array.isArray(runsRes.agent_runs) ? runsRes.agent_runs : (runsRes.results || []);
+
+  let activeRun = null;
+  if (runId) {
+    activeRun = await api("GET", `agent-runs/${encodeURIComponent(runId)}`).catch(() => null);
+  }
+
+  // --- Mode 1: Active interactive (or completed) Studio session ---
+  if (activeRun) {
+    const run = {
+      ...activeRun,
+      messages: Array.isArray(activeRun.messages) ? [...activeRun.messages] : [],
+      proposals: Array.isArray(activeRun.proposals) ? [...activeRun.proposals] : [],
+      preview_urls: Array.isArray(activeRun.preview_urls) ? [...activeRun.preview_urls] : [],
+    };
+    const statePill = h("span", { class: runStatePillClass(run.state) }, runStateLabel(run.state));
+    const milestonesRow = h("div", { class: "studio-milestones" });
+    const milestones = new Map();
+    const renderMilestones = () => {
+      milestonesRow.replaceChildren(
+        ...Array.from(milestones.values()).map((m) =>
+          h("span", { class: `studio-milestone ${m.done ? "done" : ""}` }, m.done ? `✓ ${m.label}` : `${m.label}…`)),
+      );
+    };
+    const markTool = (toolName, status) => {
+      const m = studioMilestoneForTool(toolName);
+      if (!m) return;
+      const done = status === "completed" || status === "allowed";
+      const prev = milestones.get(m.key);
+      milestones.set(m.key, { label: m.label, done: done || Boolean(prev?.done) });
+      renderMilestones();
+    };
+
+    const threadEl = h("div", { class: "studio-thread" });
+    let liveAssistantEl = null;
+    let liveAssistantText = "";
+
+    const renderMessages = () => {
+      threadEl.replaceChildren(
+        ...run.messages.map((m) => h("div", { class: `studio-msg ${m.role === "user" ? "user" : "assistant"}` }, m.text)),
+      );
+      if (liveAssistantText) {
+        liveAssistantEl = h("div", { class: "studio-msg assistant" }, liveAssistantText);
+        threadEl.append(liveAssistantEl);
+      } else {
+        liveAssistantEl = null;
+      }
+      threadEl.scrollTop = threadEl.scrollHeight;
+    };
+
+    const errBox = h("p", { class: "error", style: "margin: 0", hidden: !run.error }, run.error || "");
+    const proposalLinks = h("div", { class: "row", style: "margin-top: 0" });
+    const renderProposals = () => {
+      proposalLinks.replaceChildren(
+        ...run.proposals.map((p) =>
+          h("a", { class: "button primary", href: `#/${p}` }, `Review & Approve (${p.replace("proposals/", "")})`)),
+      );
+      proposalLinks.hidden = run.proposals.length === 0;
+    };
+
+    // Right pane: Live Sandbox Preview + Role Switcher
+    let currentPreviewUrl = run.preview_urls[run.preview_urls.length - 1] || "";
+    let currentRole = "people/sandbox-admin";
+    const previewIframe = h("iframe", {
+      class: "studio-iframe",
+      title: "Live sandbox preview",
+      hidden: !currentPreviewUrl,
+    });
+    if (currentPreviewUrl) previewIframe.src = currentPreviewUrl;
+    const previewPlaceholder = h("div", {
+      class: "muted",
+      style: "padding: 48px 16px; text-align: center; border: 1px dashed var(--line); border-radius: 10px",
+      hidden: Boolean(currentPreviewUrl),
+    }, "Your live sandbox preview will appear here as soon as the assistant installs the first draft.");
+    const openTabLink = h("a", {
+      class: "button",
+      href: currentPreviewUrl || "#",
+      target: "_blank",
+      rel: "noopener noreferrer",
+      hidden: !currentPreviewUrl,
+    }, "Open tab");
+    const previewStatus = h("span", { class: "muted", style: "font-size: 12px" }, "");
+
+    const setPreviewUrl = (url, forceReload = false) => {
+      if (!url) return;
+      const same = url === currentPreviewUrl;
+      currentPreviewUrl = url;
+      previewPlaceholder.hidden = true;
+      previewIframe.hidden = false;
+      openTabLink.hidden = false;
+      openTabLink.href = url;
+      if (!same || forceReload) {
+        previewIframe.src = "about:blank";
+        setTimeout(() => { previewIframe.src = url; }, 30);
+      }
+    };
+
+    const roles = [
+      { id: "people/sandbox-admin", label: "Admin" },
+      { id: "people/sam", label: "Member" },
+      { id: "people/june", label: "Guest" },
+    ];
+    const roleBtns = roles.map((r) => {
+      const btn = h("button", {
+        type: "button",
+        class: r.id === currentRole ? "active" : "",
+        onclick: action(async () => {
+          if (!run.sandbox_id || !run.preview_app_id) return;
+          currentRole = r.id;
+          for (const b of roleBtns) b.classList.toggle("active", b === btn);
+          previewStatus.textContent = `Switching to ${r.label}…`;
+          const res = await api("POST", `sandboxes/${encodeURIComponent(run.sandbox_id)}:previewUrl`, {
+            app: run.preview_app_id,
+            as: r.id,
+          });
+          previewStatus.textContent = `Viewing as ${r.label}`;
+          setPreviewUrl(res.url, true);
+        }),
+      }, r.label);
+      return btn;
+    });
+    const roleGroup = h("div", { class: "studio-role-group", hidden: !(run.sandbox_id && run.preview_app_id) }, ...roleBtns);
+
+    const refreshPreview = async () => {
+      if (run.sandbox_id && run.preview_app_id) {
+        const res = await api("POST", `sandboxes/${encodeURIComponent(run.sandbox_id)}:previewUrl`, {
+          app: run.preview_app_id,
+          as: currentRole,
+        }).catch(() => null);
+        if (res?.url) {
+          setPreviewUrl(res.url, true);
+          return;
+        }
+      }
+      if (currentPreviewUrl) setPreviewUrl(currentPreviewUrl, true);
+    };
+
+    // Reply composer (shown for interactive sessions)
+    const replyIn = h("textarea", {
+      placeholder: 'Ask for a tweak, e.g. "Make overdue items red" or "Add a filter by person"…',
+      style: "min-height: 64px; font-family: inherit",
+    });
+    const sendReply = async (text) => {
+      const prompt = text.trim();
+      if (!prompt) return;
+      replyIn.value = "";
+      await api("POST", `agent-runs/${encodeURIComponent(run.id)}:reply`, { prompt });
+    };
+    const sendBtn = h("button", {
+      type: "button",
+      class: "primary",
+      onclick: action(() => sendReply(replyIn.value)),
+    }, "Send follow-up");
+    const shipBtn = h("button", {
+      type: "button",
+      onclick: action(() => sendReply("Looks great! Please run validate_app, fix any steward warnings, and submit the final proposal with propose_app (passing sandbox_preview_url).")),
+    }, "Ship it (Propose)");
+    const closeBtn = h("button", {
+      type: "button",
+      onclick: action(async () => {
+        await api("POST", `agent-runs/${encodeURIComponent(run.id)}:close`, {});
+      }),
+    }, "Finish session");
+    const cancelBtn = h("button", {
+      type: "button",
+      class: "danger",
+      onclick: action(async () => {
+        await api("POST", `agent-runs/${encodeURIComponent(run.id)}:cancel`, {});
+      }),
+    }, "Cancel");
+
+    const composerBox = h("div", { style: "display: flex; flex-direction: column; gap: 8px" },
+      replyIn,
+      h("div", { class: "row", style: "margin-top: 0" }, sendBtn, shipBtn, closeBtn, cancelBtn));
+
+    const syncControls = () => {
+      const isTerminal = run.state === "succeeded" || run.state === "failed" || run.state === "cancelled";
+      statePill.className = runStatePillClass(run.state);
+      statePill.textContent = runStateLabel(run.state);
+      roleGroup.hidden = !(run.sandbox_id && run.preview_app_id);
+      composerBox.hidden = !run.interactive || isTerminal;
+      sendBtn.disabled = run.state !== "waiting";
+      shipBtn.disabled = run.state !== "waiting";
+      replyIn.disabled = run.state !== "waiting";
+      closeBtn.hidden = isTerminal || !run.interactive;
+      cancelBtn.hidden = isTerminal;
+    };
+
+    for (const ev of (activeRun.events || [])) {
+      if (ev.kind === "tool" && ev.tool) markTool(ev.tool, ev.status);
+    }
+    renderMessages();
+    renderProposals();
+    syncControls();
+
+    const isTerminal = (st) => st === "succeeded" || st === "failed" || st === "cancelled";
+    if (!isTerminal(run.state)) {
+      const ac = new AbortController();
+      const onHash = () => {
+        if (!location.hash.startsWith(`#/studio/${run.id}`)) {
+          ac.abort();
+          window.removeEventListener("hashchange", onHash);
+        }
+      };
+      window.addEventListener("hashchange", onHash);
+      let seenSeq = (activeRun.events || []).reduce((m, e) => Math.max(m, e.seq || 0), 0);
+      streamAgentRun(run.id, {
+        signal: ac.signal,
+        onEvent: (evKind, data) => {
+          if (data && typeof data === "object" && typeof data.seq === "number") {
+            if (data.seq <= seenSeq) return;
+            seenSeq = data.seq;
+          }
+          if (evKind === "user_message" && data?.text) {
+            run.messages.push({ role: "user", text: data.text });
+            liveAssistantText = "";
+            renderMessages();
+          } else if (evKind === "delta" && data?.text) {
+            liveAssistantText += data.text;
+            if (!liveAssistantEl) {
+              liveAssistantEl = h("div", { class: "studio-msg assistant" }, liveAssistantText);
+              threadEl.append(liveAssistantEl);
+            } else {
+              liveAssistantEl.textContent = liveAssistantText;
+            }
+            threadEl.scrollTop = threadEl.scrollHeight;
+          } else if (evKind === "tool" && data?.tool) {
+            markTool(data.tool, data.status);
+            const t = String(data.tool).toLowerCase();
+            if (data.status === "completed" && (t.includes("sandbox_install") || t.includes("sandbox_patch_files"))) {
+              api("GET", `agent-runs/${encodeURIComponent(run.id)}`).then((snap) => {
+                if (!snap) return;
+                run.sandbox_id = snap.sandbox_id || run.sandbox_id;
+                run.preview_app_id = snap.preview_app_id || run.preview_app_id;
+                const latest = (snap.preview_urls || []).slice(-1)[0];
+                if (latest) {
+                  if (!run.preview_urls.includes(latest)) run.preview_urls.push(latest);
+                  setPreviewUrl(latest, true);
+                } else {
+                  refreshPreview();
+                }
+                syncControls();
+              }).catch(() => {});
+            }
+          } else if (evKind === "status" && data?.status) {
+            run.state = data.status;
+            syncControls();
+          } else if (evKind === "turn_done" || evKind === "done" || evKind === "error" || evKind === "snapshot") {
+            if (liveAssistantText) {
+              run.messages.push({ role: "assistant", text: liveAssistantText });
+              liveAssistantText = "";
+              renderMessages();
+            }
+            const nextState = data?.detail?.state || data?.state || data?.status || (evKind === "error" ? "failed" : evKind === "turn_done" ? "waiting" : "succeeded");
+            run.state = nextState;
+            const errText = data?.detail?.error || data?.error || (evKind === "error" ? data?.text : null);
+            if (errText) {
+              errBox.hidden = false;
+              errBox.textContent = errText;
+            }
+            const detail = data?.detail || data || {};
+            if (detail.sandbox_id) run.sandbox_id = detail.sandbox_id;
+            if (detail.preview_app_id) run.preview_app_id = detail.preview_app_id;
+            for (const p of (detail.proposals || [])) if (!run.proposals.includes(p)) run.proposals.push(p);
+            for (const u of (detail.preview_urls || [])) if (!run.preview_urls.includes(u)) run.preview_urls.push(u);
+            if (run.preview_urls.length) {
+              setPreviewUrl(run.preview_urls[run.preview_urls.length - 1], evKind === "turn_done");
+            }
+            renderProposals();
+            syncControls();
+            if (evKind !== "turn_done") {
+              refreshBadges();
+            }
+          }
+        },
+      }).catch(() => {});
+    }
+
+    show(
+      h("div", { class: "row", style: "justify-content: space-between; align-items: center; margin-top: 0" },
+        h("div", {},
+          h("p", { style: "margin: 0 0 4px" }, h("a", { href: "#/studio" }, "← New Studio session")),
+          h("h1", { style: "margin: 0" },
+            "App Studio",
+            run.app_id ? ` · ${run.app_id}` : "",
+            " ",
+            statePill)),
+        h("span", { class: "muted" }, harnessDisplayName(run.harness))),
+      h("div", { class: "studio-layout" },
+        h("div", { class: "studio-pane" },
+          milestonesRow,
+          threadEl,
+          errBox,
+          proposalLinks,
+          composerBox),
+        h("div", { class: "studio-pane" },
+          h("div", { class: "studio-preview-bar" },
+            h("strong", {}, "Live sandbox preview"),
+            h("div", { class: "row", style: "margin-top: 0; align-items: center" },
+              roleGroup,
+              h("button", { type: "button", onclick: action(refreshPreview) }, "Reload"),
+              openTabLink)),
+          previewStatus,
+          previewPlaceholder,
+          previewIframe)),
+    );
+    return;
+  }
+
+  // --- Mode 2: Launcher (Build new / Change app / Remix app / Connect apps) ---
+  let mode = params.get("mode") || "build";
+  if (!["build", "change", "remix", "mesh"].includes(mode)) mode = "build";
+  const preApp = params.get("app") || "";
+  const preSource = params.get("source") || (installedApps.some((a) => a.id === preApp) ? "installed" : "registry");
+  const prePath = params.get("path") || "";
+  const prePrompt = params.get("prompt") || "";
+
+  const modeMeta = [
+    { id: "build", label: "Build a new app", placeholder: 'e.g. "A family recipe book with tags, prep time, and a weekly meal plan view"' },
+    { id: "change", label: "Change an existing app", placeholder: 'e.g. "Add a filter by person and highlight overdue items in red"' },
+    { id: "remix", label: "Remix an app", placeholder: 'e.g. "Turn this grocery list into a camping packing checklist with gear categories"' },
+    { id: "mesh", label: "Connect two apps", placeholder: 'e.g. "When I add a meal to Meal Planner, automatically add its ingredients to Grocery List"' },
+  ];
+
+  const promptIn = h("textarea", {
+    style: "min-height: 110px; font-family: inherit",
+    value: prePrompt || (prePath ? `On page ${prePath}: ` : ""),
+  });
+  const appSel = h("select");
+  const remixDataSel = h("select", {},
+    h("option", { value: "new_app" }, "Start fresh as a new app (fork with a new id)"),
+    h("option", { value: "keep_data" }, "Keep my existing data (share or bind to the existing collection)"));
+  const harnessSel = h("select", {},
+    ...runnableHarnesses.map((hr) => h("option", { value: hr.id }, harnessDisplayName(hr.id))));
+
+  const appPickerWrap = h("div");
+  const remixModeWrap = h("div", {}, label("How should the remix handle data?", remixDataSel));
+  const chipsWrap = h("div", { class: "studio-chips" });
+  const formOut = h("div");
+
+  const populateAppOptions = () => {
+    appSel.replaceChildren();
+    if (mode === "change") {
+      for (const a of installedApps) {
+        appSel.append(h("option", { value: `installed:${a.id}`, selected: a.id === preApp }, `${a.display_name} (${a.id} v${a.version})`));
+      }
+      if (!installedApps.length) appSel.append(h("option", { value: "" }, "No installed apps yet"));
+    } else if (mode === "remix") {
+      if (installedApps.length) {
+        const g1 = h("optgroup", { label: "Installed on your Homestead" });
+        for (const a of installedApps) {
+          g1.append(h("option", { value: `installed:${a.id}`, selected: preSource === "installed" && a.id === preApp }, `${a.display_name} (${a.id})`));
+        }
+        appSel.append(g1);
+      }
+      if (registryApps.length) {
+        const g2 = h("optgroup", { label: "App Registry" });
+        for (const r of registryApps) {
+          g2.append(h("option", { value: `registry:${r.id}`, selected: preSource === "registry" && r.id === preApp }, `${r.display_name} (${r.id})`));
+        }
+        appSel.append(g2);
+      }
+    }
+  };
+
+  const chipsByMode = {
+    build: [
+      "Track household chores with weekly rotation",
+      "Family recipe box with tags & servings",
+      "Reading list with ratings and notes",
+      "Use Homestead AI to summarize notes",
+    ],
+    change: [
+      "Add search and category filter",
+      "Make the layout cleaner on mobile phones",
+      "Add an export or print-friendly view",
+      "Fix a layout or data bug",
+    ],
+    remix: [
+      "Turn Grocery List into a Camping Packing List",
+      "Customize fields and categories for our family",
+      "Add a shared guest view for relatives",
+    ],
+    mesh: [
+      "Connect two apps that track similar items",
+      "Auto-create records in one app when another changes",
+    ],
+  };
+
+  const modeBtns = modeMeta.map((m) =>
+    h("button", {
+      type: "button",
+      class: `studio-mode-btn ${m.id === mode ? "active" : ""}`,
+      onclick: () => {
+        mode = m.id;
+        syncModeUI();
+      },
+    }, m.label));
+
+  const syncModeUI = () => {
+    modeBtns.forEach((b, i) => b.classList.toggle("active", modeMeta[i].id === mode));
+    const meta = modeMeta.find((m) => m.id === mode);
+    promptIn.placeholder = meta?.placeholder || "";
+    populateAppOptions();
+    appPickerWrap.replaceChildren(
+      mode === "change"
+        ? label("Which installed app?", appSel)
+        : mode === "remix"
+          ? label("Which app do you want to remix?", appSel)
+          : null,
+    );
+    remixModeWrap.hidden = mode !== "remix";
+    chipsWrap.replaceChildren(
+      ...(chipsByMode[mode] || []).map((text) =>
+        h("button", {
+          type: "button",
+          class: "studio-chip",
+          onclick: () => {
+            promptIn.value = text;
+            promptIn.focus();
+          },
+        }, text)),
+    );
+  };
+  syncModeUI();
+
+  const buildComposedPrompt = () => {
+    const idea = promptIn.value.trim();
+    if (!idea) throw new Error("Describe what you want first.");
+    const selVal = appSel.value || "";
+    const [srcKind, appId] = selVal.includes(":") ? selVal.split(":", 2) : ["installed", selVal];
+    if (mode === "change") {
+      if (!appId) throw new Error("Choose an installed app to change.");
+      return {
+        mode: "change",
+        appId,
+        taskKind: "change_app",
+        title: `Change ${appId}: ${idea.slice(0, 120)}`,
+        context: { app_id: appId, ...(prePath ? { path: prePath } : {}) },
+        prompt: `Change the installed app "${appId}": ${idea}`,
+      };
+    }
+    if (mode === "remix") {
+      if (!appId) throw new Error("Choose an app to remix.");
+      const rMode = remixDataSel.value;
+      const srcNote = srcKind === "registry"
+        ? `Fetch it from the App Registry using get_registry_app_files("${appId}").`
+        : `Read its current files using get_app_files("${appId}").`;
+      const dataNote = rMode === "keep_data"
+        ? "Keep our existing data accessible by reusing or binding to the existing collection."
+        : "Fork this as a separate new app with a fresh lowercase id and set manifest.remixed_from.";
+      return {
+        mode: "remix",
+        appId,
+        taskKind: "remix_app",
+        title: `Remix ${appId}: ${idea.slice(0, 120)}`,
+        context: { source_app: appId, source: srcKind, remix_mode: rMode },
+        prompt: `Remix the app "${appId}": ${idea}\n\n${srcNote} ${dataNote}`,
+      };
+    }
+    if (mode === "mesh") {
+      return {
+        mode: "mesh",
+        appId: null,
+        taskKind: "mesh_schemas",
+        title: idea.slice(0, 140),
+        context: {},
+        prompt: `Connect apps on our Homestead: ${idea}`,
+      };
+    }
+    return {
+      mode: "build",
+      appId: null,
+      taskKind: "build_app",
+      title: idea.slice(0, 140),
+      context: {},
+      prompt: `Build a new Homestead app: ${idea}`,
+    };
+  };
+
+  show(
+    h("h1", {}, "App Studio"),
+    h("p", { class: "muted" }, "Build new apps, customize installed ones, or remix community apps in a live sandbox before installing."),
+    h("div", { class: "card" },
+      h("div", { class: "studio-modes" }, ...modeBtns),
+      appPickerWrap,
+      remixModeWrap,
+      label("What would you like to do?", promptIn),
+      chipsWrap,
+      runnableHarnesses.length > 1 ? label("Local AI assistant", harnessSel) : null,
+      h("div", { class: "row" },
+        runnableHarnesses.length
+          ? h("button", {
+              type: "button",
+              class: "primary",
+              onclick: action(async () => {
+                const spec = buildComposedPrompt();
+                const harness = runnableHarnesses.length > 1 ? harnessSel.value : runnableHarnesses[0].id;
+                const started = await api("POST", "agent-runs", {
+                  harness,
+                  prompt: spec.prompt,
+                  interactive: true,
+                  mode: spec.mode,
+                  app_id: spec.appId || undefined,
+                });
+                location.hash = `#/studio/${encodeURIComponent(started.id)}`;
+              }),
+            }, `Open live session (${runnableHarnesses.length > 1 ? "selected assistant" : harnessDisplayName(runnableHarnesses[0].id)})`)
+          : null,
+        h("button", {
+          type: "button",
+          class: runnableHarnesses.length ? "" : "primary",
+          onclick: action(async () => {
+            const spec = buildComposedPrompt();
+            const created = await api("POST", "agent-tasks", {
+              kind: spec.taskKind,
+              title: spec.title,
+              detail: spec.prompt,
+              context: spec.context,
+            });
+            const copyText = promptForAgentTask(created);
+            formOut.replaceChildren(
+              h("div", { class: "banner", style: "margin-top: 10px" },
+                h("span", {}, `Queued "${created.title}" for your assistant.`),
+                h("button", { type: "button", class: "primary", onclick: (e) => copy(copyText, e.currentTarget) }, "Copy prompt (Claude / MCP)")),
+            );
+          }),
+        }, runnableHarnesses.length ? "Queue for Claude / MCP instead" : "Queue & copy prompt (Claude / MCP)")),
+      !runnableHarnesses.length && isAdmin
+        ? h("p", { class: "muted", style: "font-size: 13px; margin-bottom: 0" },
+            harnessInfo.via_front_door
+              ? "Live local sessions run on your home network or this computer. You can queue a request above and run it via Claude / MCP remotely."
+              : "Install Codex CLI (`codex`) or Gemini CLI (`gemini`) on this computer for live interactive sessions right here, or connect Claude over MCP in Settings.")
+        : null,
+      formOut),
+    recentRuns.length
+      ? [
+          h("h2", {}, "Recent Studio sessions"),
+          h("div", { class: "table" },
+            h("table", {},
+              h("tbody", {},
+                ...recentRuns.slice(0, 8).map((r) => h("tr", {},
+                  h("td", {}, h("a", { href: `#/studio/${encodeURIComponent(r.id)}` }, r.messages?.[0]?.text?.slice(0, 80) || r.id)),
+                  h("td", {}, h("span", { class: runStatePillClass(r.state) }, runStateLabel(r.state))),
+                  h("td", { class: "muted" }, `${harnessDisplayName(r.harness)} · ${when(r.create_time)}`)))))),
+        ]
+      : null,
+  );
+}
+
 async function agentTasksSection({ allowList = true } = {}) {
   const kindSel = h("select", {},
     h("option", { value: "build_app" }, "Build a new app"),
+    h("option", { value: "change_app" }, "Change an existing app"),
+    h("option", { value: "remix_app" }, "Remix an app"),
     h("option", { value: "mesh_schemas" }, "Connect two apps together"),
     h("option", { value: "custom" }, "Something else"));
   const titleIn = h("input", {
