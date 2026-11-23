@@ -1969,11 +1969,11 @@ describe('Task 09 — Examples, Console & Docs', () => {
     if (hub) await hub.stop();
   });
 
-  it('GET /v1/examples lists all 3 examples and installing grocery-list dynamically registers grocery_items', async () => {
+  it('GET /v1/examples lists all 2 examples and installing grocery-list dynamically registers grocery_items', async () => {
     const list = await hub.json('/v1/examples', { token: adminToken });
     assert.equal(list.status, 200, list.text);
     const ids = list.data.results.map((e) => e.id).sort();
-    assert.deepEqual(ids, ['grocery-list', 'receipt-tagger', 'weekly-digest']);
+    assert.deepEqual(ids, ['grocery-list', 'receipt-tagger']);
 
     const install = await hub.json('/v1/apps:installExample', {
       method: 'POST',
@@ -2028,32 +2028,9 @@ describe('Task 09 — Examples, Console & Docs', () => {
     assert.equal(retag.data.status, 'succeeded', retag.text);
   });
 
-  it('weekly-digest declares events, tasks, and photos, runs send handler cleanly, and all example JS passes node --check', async () => {
-    const wdManifest = JSON.parse(
-      fs.readFileSync(path.join(REPO_ROOT, 'examples/weekly-digest/manifest.json'), 'utf8'),
-    );
-    const declaredNames = (wdManifest.collections || []).map((c) => c.name);
-    assert.ok(declaredNames.includes('events'), 'weekly-digest must declare events');
-    assert.ok(declaredNames.includes('tasks'), 'weekly-digest must declare tasks');
-    assert.ok(declaredNames.includes('photos'), 'weekly-digest must declare photos');
-
-    const install = await hub.json('/v1/apps:installExample', {
-      method: 'POST',
-      token: adminToken,
-      body: { id: 'weekly-digest' },
-    });
-    assert.equal(install.status, 200, install.text);
-
-    const sendRun = await hub.json('/v1/apps/weekly-digest:runHandler', {
-      method: 'POST',
-      token: adminToken,
-      body: { handler: 'send' },
-    });
-    assert.equal(sendRun.status, 200, sendRun.text);
-    assert.equal(sendRun.data.status, 'succeeded', sendRun.text);
-
-    // Syntax check every JS file across all 3 examples
-    for (const app of ['grocery-list', 'receipt-tagger', 'weekly-digest']) {
+  it('all example JS passes node --check', async () => {
+    // Syntax check every JS file across all examples
+    for (const app of ['grocery-list', 'receipt-tagger']) {
       const files = readDirFiles(path.join(REPO_ROOT, 'examples', app));
       for (const rel of Object.keys(files)) {
         if (rel.endsWith('.js') || rel.endsWith('.mjs')) {
@@ -2164,8 +2141,8 @@ describe('Task 10 — App Security Hardening & 1-Click Undo', () => {
     if (hub) await hub.stop();
   });
 
-  it('all 3 bundled examples produce zero warnings in POST /v1/apps:previewInstall review', async () => {
-    for (const ex of ['grocery-list', 'receipt-tagger', 'weekly-digest']) {
+  it('all bundled examples produce zero warnings in POST /v1/apps:previewInstall review', async () => {
+    for (const ex of ['grocery-list', 'receipt-tagger']) {
       const files = readDirFiles(path.join(REPO_ROOT, 'examples', ex));
       const preview = await hub.previewApp(adminToken, files);
       assert.equal(preview.status, 200, `${ex}: ${preview.text}`);
@@ -2267,7 +2244,7 @@ describe('Task 11 — GitHub App Registry & CLI', () => {
     const ids = index.apps.map((a) => a.id);
     assert.deepEqual(ids, [...ids].sort(), 'registry/index.json apps must be sorted by id');
 
-    for (const ex of ['grocery-list', 'receipt-tagger', 'weekly-digest']) {
+    for (const ex of ['grocery-list', 'receipt-tagger']) {
       const entryPath = path.join(REPO_ROOT, `registry/apps/${ex}.json`);
       assert.ok(fs.existsSync(entryPath), `missing ${entryPath}`);
       const entry = JSON.parse(fs.readFileSync(entryPath, 'utf8'));

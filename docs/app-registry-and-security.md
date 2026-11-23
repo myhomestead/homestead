@@ -32,8 +32,7 @@ registry/
 ├── advisories.json         # Optional security/bug notices keyed by app id + version
 ├── apps/
 │   ├── grocery-list.json   # In-repo bundle (examples/grocery-list)
-│   ├── receipt-tagger.json # In-repo bundle (examples/receipt-tagger)
-│   └── weekly-digest.json  # In-repo bundle (examples/weekly-digest)
+│   └── receipt-tagger.json # In-repo bundle (examples/receipt-tagger)
 └── README.md               # How to submit or update an app via Pull Request
 ```
 

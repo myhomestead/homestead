@@ -3,7 +3,7 @@
   "id": "grocery-list",
   "display_name": "Grocery List",
   "version": "1.0.0",
-  "description": "The family's shared grocery list. Add things, check them off at the store, and see updates live.",
+  "description": "The family's shared grocery list with stores, walking-order sections, photo import, live sync, and household notifications.",
   "schema_version": 1,
   "collections": [
     {
@@ -15,16 +15,37 @@
         { "name": "item", "kind": "string", "required": true, "description": "What to buy" },
         { "name": "aisle", "kind": "string", "description": "Store section or aisle" },
         { "name": "quantity", "kind": "string", "description": "How much to get" },
+        { "name": "notes", "kind": "string", "description": "Extra details such as brand or ripeness" },
+        { "name": "store", "kind": "reference", "collection": "stores", "description": "Which store to buy this item at" },
         { "name": "checked", "kind": "bool", "description": "Whether it is in the cart" },
         { "name": "checked_time", "kind": "timestamp", "description": "When it was checked off" }
       ]
+    },
+    {
+      "name": "stores",
+      "type_name": "store",
+      "id_prefix": "st",
+      "description": "Grocery stores used to group shopping list items",
+      "fields": [
+        { "name": "name", "kind": "string", "required": true, "description": "Store name" },
+        { "name": "sort_order", "kind": "number", "description": "Display order for stores" }
+      ]
     }
   ],
-  "permissions": ["grocery_items:write", "ai:use"],
+  "permissions": [
+    "grocery_items:write",
+    "stores:write",
+    "blobs:write",
+    "blobs:read",
+    "people:read",
+    "notifications:write",
+    "ai:use",
+    "ai:vision"
+  ],
   "ai": {
     "required": false,
-    "tiers": ["fast"],
-    "reason": "Automatically suggests the grocery aisle when you add an item."
+    "tiers": ["fast", "vision"],
+    "reason": "Sorts grocery items into store sections and reads handwritten or printed grocery lists from photos."
   },
   "extensions": [],
   "pages": { "entry": "index.html" },

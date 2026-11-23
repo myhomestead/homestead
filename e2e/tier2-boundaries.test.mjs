@@ -1807,7 +1807,7 @@ describe('Task 09 Boundaries — Examples, Console & Docs', () => {
 
   it('examples/ files stay strictly synced with crates/core/src/examples.rs', () => {
     const examplesRs = fs.readFileSync(path.join(REPO_ROOT, 'crates/core/src/examples.rs'), 'utf8');
-    for (const ex of ['grocery-list', 'receipt-tagger', 'weekly-digest']) {
+    for (const ex of ['grocery-list', 'receipt-tagger']) {
       const files = readDirFiles(path.join(REPO_ROOT, 'examples', ex));
       for (const rel of Object.keys(files)) {
         const expectedInclude = `examples/${ex}/${rel}`;
@@ -2356,7 +2356,6 @@ describe('Task 11 Boundaries — GitHub App Registry & CLI', () => {
       const apps = res.data.apps || res.data.results || [];
       assert.ok(apps.some((a) => a.id === 'grocery-list'), `missing grocery-list in ${res.text}`);
       assert.ok(apps.some((a) => a.id === 'receipt-tagger'), `missing receipt-tagger in ${res.text}`);
-      assert.ok(apps.some((a) => a.id === 'weekly-digest'), `missing weekly-digest in ${res.text}`);
     } finally {
       if (offHub) await offHub.stop();
       if (tmpDir) cleanupDir(tmpDir);

@@ -30,9 +30,6 @@ patterns that fit most requests, and the mistakes agents make most.
      `/_homestead/ui.css`, `listAll()`, and live `watch()` across devices.
    - `receipt-tagger` — declares `receipts`, tags new records via a trigger
      handler using `receipts:extend`, and runs a handler from its page.
-   - `weekly-digest` — declares `events`, `tasks`, and `photos`, runs a
-     scheduled handler, publishes a guest surface with photos, and notifies
-     recipients.
 4. **Build in a sandbox.** `create_sandbox`, then `sandbox_install`. Each
    reinstall needs a higher `version`.
 5. **Prove it works on the sample data:**

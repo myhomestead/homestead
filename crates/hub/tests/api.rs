@@ -3239,9 +3239,9 @@ async fn the_example_apps_install_and_work_on_sample_data() {
         .collect();
     assert_eq!(initial_names, vec!["people"]);
 
-    // All three starter apps declare their own schemas and pass steward review
+    // Both starter apps declare their own schemas and pass steward review
     // cleanly with zero warnings on a fresh Homestead.
-    for name in ["grocery-list", "weekly-digest", "receipt-tagger"] {
+    for name in ["grocery-list", "receipt-tagger"] {
         let r = hub
             .call(
                 "POST",
@@ -3283,14 +3283,7 @@ async fn the_example_apps_install_and_work_on_sample_data() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    for expected in [
-        "people",
-        "grocery_items",
-        "receipts",
-        "events",
-        "tasks",
-        "photos",
-    ] {
+    for expected in ["people", "grocery_items", "receipts"] {
         assert!(
             type_names.contains(&expected),
             "expected dynamically registered collection {expected}, got {type_names:?}"
@@ -3370,64 +3363,6 @@ async fn the_example_apps_install_and_work_on_sample_data() {
         .await;
     assert_eq!(r.body["status"], "succeeded", "{}", r.body);
     assert!(r.body["result"]["changed"].as_u64().unwrap() > 0);
-
-    // Weekly Digest shares events, tasks, and recent photos with chosen people.
-    let r = hub
-        .call(
-            "POST",
-            &format!("{base}/apps/weekly-digest:runHandler"),
-            Some(&sb),
-            &[],
-            Some(json!({"handler": "send"})),
-        )
-        .await;
-    assert_eq!(
-        r.body["result"]["sent"], false,
-        "no one chosen yet: {}",
-        r.body
-    );
-    hub.call(
-        "PATCH",
-        &format!("{base}/apps/weekly-digest/state"),
-        Some(&sb),
-        &[],
-        Some(json!({"values": {"recipients": ["people/june"]}})),
-    )
-    .await;
-    let r = hub
-        .call(
-            "POST",
-            &format!("{base}/apps/weekly-digest:runHandler"),
-            Some(&sb),
-            &[],
-            Some(json!({"handler": "send"})),
-        )
-        .await;
-    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
-    assert_eq!(r.body["result"]["sent"], true, "{}", r.body);
-    assert!(
-        r.body["result"]["photos"].as_u64().unwrap_or(0) > 0,
-        "weekly-digest should include recent photos: {}",
-        r.body
-    );
-    let r = hub
-        .call(
-            "GET",
-            &format!("{base}/notifications?state=pending"),
-            Some(&sb),
-            &[],
-            None,
-        )
-        .await;
-    assert!(
-        r.body["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["person"] == "people/june"),
-        "{}",
-        r.body
-    );
 
     // Grocery List's page is served (using /_homestead/ui.css), and its
     // grocery_items records flow through CRUD and the /v1/changes live feed.
@@ -3520,20 +3455,20 @@ async fn agents_get_the_guide_examples_resources_and_prompts() {
     let (_, list) = tool(&hub, &agent, "get_example", json!({})).await;
     assert_eq!(
         list["examples"],
-        json!(["grocery-list", "receipt-tagger", "weekly-digest"])
+        json!(["grocery-list", "receipt-tagger"])
     );
     let (_, ex) = tool(
         &hub,
         &agent,
         "get_example",
-        json!({"name": "weekly-digest"}),
+        json!({"name": "receipt-tagger"}),
     )
     .await;
     assert!(ex["files"]["manifest.json"]
         .as_str()
         .unwrap()
-        .contains("\"weekly-digest\""));
-    assert!(ex["files"]["handlers/send.js"].is_string());
+        .contains("\"receipt-tagger\""));
+    assert!(ex["files"]["handlers/tag.js"].is_string());
 
     let res = mcp(&hub, &agent, "resources/list", json!({})).await;
     let uris: Vec<&str> = res["result"]["resources"]
@@ -4253,7 +4188,7 @@ async fn invites_include_qr_svg_and_starter_apps_install_in_one_click() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let examples = r.body["results"].as_array().unwrap();
-    assert!(examples.len() >= 3);
+    assert!(examples.len() >= 2);
     assert!(examples
         .iter()
         .any(|e| e["id"] == "grocery-list" && e["installed"] == false));
@@ -10780,7 +10715,6 @@ async fn registry_offline_fallback_serves_builtin_examples_when_unreachable() {
         .collect();
     assert!(ids.contains(&"grocery-list"), "{ids:?}");
     assert!(ids.contains(&"receipt-tagger"), "{ids:?}");
-    assert!(ids.contains(&"weekly-digest"), "{ids:?}");
 
     // Even offline, built-in in-repo apps preview and install cleanly with verified SHA-256.
     let prev = hub

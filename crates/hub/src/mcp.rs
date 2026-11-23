@@ -58,9 +58,9 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string", "enum": ["guide", "reference"]}}}},
         {"name": "get_example",
-         "description": "A complete, working example app to start from: grocery-list, weekly-digest, or receipt-tagger. Without a name, lists them.",
+         "description": "A complete, working example app to start from: grocery-list or receipt-tagger. Without a name, lists them.",
          "inputSchema": {"type": "object", "properties": {
-            "name": {"type": "string", "enum": ["grocery-list", "weekly-digest", "receipt-tagger"]}}}},
+            "name": {"type": "string", "enum": ["grocery-list", "receipt-tagger"]}}}},
         {"name": "describe_homestead",
          "description": "This Homestead's registered collections (people plus app-defined schemas), active bindings, and installed apps with their permissions, extension namespaces, handlers and surfaces.",
          "inputSchema": {"type": "object", "properties": {}}},

@@ -57,39 +57,4 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         "handlers/tag.js",
         include_str!("../../../examples/receipt-tagger/handlers/tag.js"),
     ),
-    (
-        "weekly-digest",
-        "index.html",
-        include_str!("../../../examples/weekly-digest/index.html"),
-    ),
-    (
-        "weekly-digest",
-        "index.js",
-        include_str!("../../../examples/weekly-digest/index.js"),
-    ),
-    (
-        "weekly-digest",
-        "manifest.json",
-        include_str!("../../../examples/weekly-digest/manifest.json"),
-    ),
-    (
-        "weekly-digest",
-        "style.css",
-        include_str!("../../../examples/weekly-digest/style.css"),
-    ),
-    (
-        "weekly-digest",
-        "week.html",
-        include_str!("../../../examples/weekly-digest/week.html"),
-    ),
-    (
-        "weekly-digest",
-        "week.js",
-        include_str!("../../../examples/weekly-digest/week.js"),
-    ),
-    (
-        "weekly-digest",
-        "handlers/send.js",
-        include_str!("../../../examples/weekly-digest/handlers/send.js"),
-    ),
 ];

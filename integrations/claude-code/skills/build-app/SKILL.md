@@ -13,8 +13,7 @@ approves it in their console. Never install for real yourself.
    It has the loop, the rules that get proposals approved, patterns, and a
    checklist. Re-read the rules part before proposing.
 2. Call `describe_homestead` to see the record types and installed apps.
-3. Start from the closest `get_example`: `grocery-list`, `weekly-digest` or
-   `receipt-tagger`.
+3. Start from the closest `get_example`: `grocery-list` or `receipt-tagger`.
 
 If the `homestead` tools aren't available, the connection isn't signed in
 or configured: ask the person to run `/mcp`, choose `homestead` and sign in

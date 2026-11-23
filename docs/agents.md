@@ -77,10 +77,9 @@ claude mcp add --transport http homestead http://localhost:8787/mcp \
   patterns, and a checklist. `topic: "reference"` returns `docs/apps.md`.
 - **`get_example`** returns a complete working app to start from:
   `grocery-list` (declares `grocery_items`, uses `/_homestead/ui.css`,
-  `listAll`, and live `watch`), `receipt-tagger` (declares `receipts`, trigger
-  handler with `receipts:extend`), or `weekly-digest` (declares `events`,
-  `tasks`, `photos`, scheduled handler, guest surface with photos). Automated
-  tests install all three on a fresh Homestead and verify zero steward warnings.
+  `listAll`, and live `watch`) or `receipt-tagger` (declares `receipts`, trigger
+  handler with `receipts:extend`). Automated
+  tests install both on a fresh Homestead and verify zero steward warnings.
 - **Resources:** the guide, the reference and every example file, for
   clients that let people @-mention them.
 - **Prompts:** `build_app {idea}`, `change_app {app, change}`, and

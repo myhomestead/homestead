@@ -1579,7 +1579,7 @@ if (location.href === '/home') {
             "expected 0 warnings on clean SVG/localhost/template/myFunction code, got: {warnings:?}"
         );
 
-        // Verify ALL 3 bundled examples/* produce ZERO warnings and pass registry policy!
+        // Verify ALL bundled examples/* produce ZERO warnings and pass registry policy!
         let mut by_app: BTreeMap<&str, Files> = BTreeMap::new();
         for &(app_id, path, content) in crate::examples::EXAMPLES {
             by_app
@@ -1587,7 +1587,7 @@ if (location.href === '/home') {
                 .or_default()
                 .insert(path.to_string(), content.as_bytes().to_vec());
         }
-        assert_eq!(by_app.len(), 3, "expected all 3 bundled examples");
+        assert_eq!(by_app.len(), 2, "expected all 2 bundled examples");
         for (app_id, files) in by_app {
             let manifest = Manifest::parse(files.get("manifest.json").unwrap()).unwrap();
             manifest.validate(&files).unwrap();

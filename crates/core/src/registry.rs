@@ -586,7 +586,6 @@ fn builtin_metadata(app_id: &str) -> (&'static str, &'static [&'static str]) {
     match app_id {
         "grocery-list" => ("kitchen", &["groceries", "shopping", "kitchen"]),
         "receipt-tagger" => ("finance", &["receipts", "spending", "budget"]),
-        "weekly-digest" => ("family", &["calendar", "tasks", "photos", "digest"]),
         _ => ("household", &[]),
     }
 }
