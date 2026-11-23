@@ -569,6 +569,8 @@ function pairingBarHost() {
   return bar;
 }
 
+let pairingDrafts = {};
+
 async function refreshPairings() {
   if (document.hidden || !state.me || state.me.role !== "admin") return;
   let data;
@@ -580,8 +582,13 @@ async function refreshPairings() {
   const pending = (data && data.results) || [];
   const bar = pairingBarHost();
   if (!pending.length) {
+    pairingDrafts = {};
     bar.replaceChildren();
     bar.hidden = true;
+    return;
+  }
+  // Avoid clobbering active typing while the admin is entering a 6-digit code.
+  if (document.activeElement && bar.contains(document.activeElement)) {
     return;
   }
   if (!pairingPeopleCache) {
@@ -594,7 +601,7 @@ async function refreshPairings() {
   }
   const myPrincipal = (state.me && state.me.principal) || "";
   const rows = pending.map((req) => {
-    const sel = h("select", { "aria-label": `Approve ${req.code} as` });
+    const sel = h("select", { "aria-label": `Approve ${req.device_name || "device"} as` });
     const people = pairingPeopleCache && pairingPeopleCache.length
       ? pairingPeopleCache
       : [{ path: myPrincipal, display_name: (state.me && state.me.display_name) || "Me" }];
@@ -604,21 +611,41 @@ async function refreshPairings() {
       if (pPath === myPrincipal) opt.selected = true;
       sel.append(opt);
     }
+    const codeIn = h("input", {
+      type: "text",
+      inputmode: "numeric",
+      autocomplete: "off",
+      placeholder: "6-digit code",
+      "aria-label": "Enter the 6-digit code shown on the device",
+      value: pairingDrafts[req.id] || "",
+      style: "width: 140px; min-height: 38px",
+      oninput: (ev) => { pairingDrafts[req.id] = ev.target.value; },
+    });
+    const errOut = h("div");
     return h(
       "div",
       { class: "pairing-bar-row" },
       h("div", { class: "row" },
-        h("strong", {}, "Device wants to sign in:"),
-        h("span", { class: "pairing-pill" }, req.code),
-        h("span", { class: "muted" }, `${req.device_name || "Browser"} · ${req.network || "Home Wi-Fi"}`)),
+        h("strong", {}, "Device on Home Wi-Fi wants to sign in:"),
+        h("span", { class: "muted" }, `${req.device_name || "Browser"} — enter the 6-digit code shown on its screen`)),
       h("div", { class: "row" },
+        codeIn,
         sel,
         h("button", {
           type: "button",
           class: "primary",
           onclick: action(async () => {
-            await api("POST", `device-pairings/${req.id}:approve`, { person: sel.value });
-            await refreshPairings();
+            errOut.replaceChildren();
+            try {
+              await api("POST", `device-pairings/${req.id}:approve`, {
+                code: codeIn.value.trim(),
+                person: sel.value,
+              });
+              delete pairingDrafts[req.id];
+              await refreshPairings();
+            } catch (e) {
+              errOut.replaceChildren(errorBox(e));
+            }
           }),
         }, "Approve"),
         h("button", {
@@ -626,9 +653,11 @@ async function refreshPairings() {
           class: "danger",
           onclick: action(async () => {
             await api("POST", `device-pairings/${req.id}:deny`, {});
+            delete pairingDrafts[req.id];
             await refreshPairings();
           }),
-        }, "Deny")),
+        }, "Deny"),
+        errOut),
     );
   });
   bar.replaceChildren(...rows);
@@ -1617,7 +1646,7 @@ function signInView() {
           } else if (typeof res.expires_in === "number") {
             const mins = Math.floor(res.expires_in / 60);
             const secs = String(res.expires_in % 60).padStart(2, "0");
-            statusEl.textContent = `Open your Homestead on your main computer and tap Approve (${mins}:${secs} left)…`;
+            statusEl.textContent = `Enter this code on your Homestead computer and tap Approve (${mins}:${secs} left)…`;
           }
         } catch (e) {
           if (e.status === 404) {
@@ -1633,10 +1662,10 @@ function signInView() {
   const pairingCard = h(
     "div",
     { class: "card" },
-    h("strong", {}, "Sign in with a 6-digit code"),
+    h("strong", {}, "Sign in with a 6-digit code (Home Wi-Fi)"),
     h("p", { class: "muted", style: "margin: 6px 0 12px" }, passkeysOk
-      ? "No passkey on this device yet? Get a 6-digit code and tap Approve on your Homestead computer."
-      : "On home Wi-Fi, get a 6-digit code and tap Approve on your Homestead computer—no passkey or password needed."),
+      ? "On Home Wi-Fi without a passkey on this device yet? Get a 6-digit code and enter it on your Homestead computer to approve."
+      : "On Home Wi-Fi, get a 6-digit code and enter it on your Homestead computer—no passkey or password needed."),
     h("div", { class: "row" }, h("button", {
       class: passkeysOk ? null : "primary",
       type: "button",

@@ -474,29 +474,40 @@ impl Hub {
         )
     }
 
-    /// Like [`app_origin`], but when a browser reaches the hub over a Home Wi-Fi
-    /// `.local` mDNS hostname (e.g. `ellis-homestead.local:8787`) or the active
-    /// LAN HTTPS hostname, returns the matching isolated app origin.
+    /// Like [`app_origin`], but when a browser reaches the hub over this
+    /// Homestead's own Home Wi-Fi `.local` mDNS hostname or the active LAN
+    /// HTTPS hostname, returns the matching isolated app origin.
     pub fn app_origin_for_host(&self, app_id: &str, request_host: Option<&str>) -> String {
         if let Some(raw_host) = request_host {
-            let host_only = raw_host.split(':').next().unwrap_or(raw_host);
+            let (host_only, validated_port) = match raw_host.split_once(':') {
+                Some((h, p)) => match p.parse::<u16>() {
+                    Ok(port) => (h, Some(port)),
+                    Err(_) => return self.app_origin(app_id),
+                },
+                None => (raw_host, None),
+            };
+            let canonical_host = match validated_port {
+                Some(port) => format!("{host_only}:{port}"),
+                None => host_only.to_string(),
+            };
             if let Some(lan_tls_host) = self.lan_https.active_host() {
                 if host_only.eq_ignore_ascii_case(&lan_tls_host)
-                    && matches!(crate::hosts::classify(raw_host), crate::hosts::Host::Hub)
+                    && matches!(crate::hosts::classify(&canonical_host), crate::hosts::Host::Hub)
                 {
                     return crate::hosts::app_origin(
-                        &format!("https://{raw_host}"),
+                        &format!("https://{canonical_host}"),
                         app_id,
                         self.sandbox.as_deref(),
                         false,
                     );
                 }
             }
-            if host_only.ends_with(".local")
-                && matches!(crate::hosts::classify(raw_host), crate::hosts::Host::Hub)
+            let expected_mdns = crate::lan::mdns_host(self);
+            if host_only.eq_ignore_ascii_case(&expected_mdns)
+                && matches!(crate::hosts::classify(&canonical_host), crate::hosts::Host::Hub)
             {
                 return crate::hosts::app_origin(
-                    &format!("http://{raw_host}"),
+                    &format!("http://{canonical_host}"),
                     app_id,
                     self.sandbox.as_deref(),
                     true,
@@ -504,6 +515,16 @@ impl Hub {
             }
         }
         self.app_origin(app_id)
+    }
+
+    /// Like [`app_origin_for_host`], but never rewrites to a `.local` or LAN
+    /// origin when the request arrived through the remote front door.
+    pub fn app_origin_for_headers(&self, app_id: &str, headers: &HeaderMap) -> String {
+        if headers.get("x-homestead-via-front-door").is_some() {
+            return self.app_origin(app_id);
+        }
+        let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        self.app_origin_for_host(app_id, req_host)
     }
 
     /// Whether app pages use flat names (`chores--ellis.example.com`), as
@@ -640,8 +661,35 @@ fn stored_passkeys(hub: &Hub, person: &str) -> Result<Vec<(String, WebauthnPassk
         .collect()
 }
 
-pub async fn get_homestead(State(hub): State<AppState>) -> ApiResult {
-    ok_json(homestead_json(&hub)?)
+pub async fn get_homestead(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let via_front_door = headers.get("x-homestead-via-front-door").is_some();
+    let is_admin = require_read(&hub, &headers)
+        .ok()
+        .is_some_and(|w| w.is_admin());
+    let mut v = homestead_json(&hub)?;
+    if via_front_door && !is_admin {
+        // Strip internal LAN/Tailscale/relay topology details from anonymous Internet callers.
+        v["local_sign_in"] = false.into();
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("lan_ip");
+            obj.remove("lan_origin");
+            obj.remove("lan_https_origin");
+            obj.remove("lan_https");
+            obj.remove("tailscale_origin");
+            if let Some(fd) = obj.get_mut("front_door").and_then(Value::as_object_mut) {
+                let origin = fd.get("origin").cloned().unwrap_or(Value::Null);
+                let state = fd
+                    .get("status")
+                    .and_then(|s| s.get("state"))
+                    .cloned()
+                    .unwrap_or_else(|| json!("off"));
+                *fd = serde_json::Map::new();
+                fd.insert("origin".into(), origin);
+                fd.insert("status".into(), json!({ "state": state }));
+            }
+        }
+    }
+    ok_json(v)
 }
 
 /// Who can reach this Homestead: `local` (home network only), `lan_https`
@@ -954,6 +1002,7 @@ pub(crate) fn collection_method(
     body: Value,
 ) -> ApiResult {
     let ip = client_ip(headers);
+    let via_front_door = headers.get("x-homestead-via-front-door").is_some();
     match (collection, method) {
         ("homestead", "setup") => setup(hub, ip, &body),
         ("sessions", "startPasskeySignIn") => {
@@ -968,11 +1017,23 @@ pub(crate) fn collection_method(
                     .check(&format!("signin:{ip}:{person}"), 10, TEN_MINUTES)?;
                 hub.limiter
                     .check(&format!("signin-global:{person}"), 200, TEN_MINUTES)?;
-                let passkeys: Vec<_> = stored_passkeys(hub, &person)?
-                    .into_iter()
-                    .map(|(_, pk)| pk)
-                    .collect();
+                let passkeys: Vec<_> = match stored_passkeys(hub, &person) {
+                    Ok(list) => list.into_iter().map(|(_, pk)| pk).collect(),
+                    Err(_) if via_front_door => {
+                        return Err(ApiError(Error::FailedPrecondition(
+                            "couldn't start passkey sign-in; tap Sign in with a passkey instead"
+                                .into(),
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                };
                 if passkeys.is_empty() {
+                    if via_front_door {
+                        return Err(ApiError(Error::FailedPrecondition(
+                            "couldn't start passkey sign-in; tap Sign in with a passkey instead"
+                                .into(),
+                        )));
+                    }
                     return Err(ApiError(Error::FailedPrecondition(format!(
                         "{person} has no passkey yet"
                     ))));
@@ -1080,7 +1141,7 @@ pub(crate) fn collection_method(
             }
             ok_json(session)
         }
-        ("sessions", "recover") => crate::backups::recover(hub, ip, &body),
+        ("sessions", "recover") => crate::backups::recover(hub, ip, via_front_door, &body),
         ("sessions", "localSignIn") => {
             let loopback = headers
                 .get("x-homestead-peer")
@@ -1231,7 +1292,7 @@ fn app_json(
     hub: &Hub,
     app: &App,
     admin: bool,
-    request_host: Option<&str>,
+    headers: &HeaderMap,
 ) -> Result<Value, ApiError> {
     let manifest = hub.store.manifest(&app.id)?;
     let has_pages = manifest.as_ref().and_then(|m| m.pages.as_ref()).is_some();
@@ -1239,7 +1300,7 @@ fn app_json(
         .as_ref()
         .map(|m| m.description.as_str())
         .unwrap_or("");
-    let url = has_pages.then(|| format!("{}/", hub.app_origin_for_host(&app.id, request_host)));
+    let url = has_pages.then(|| format!("{}/", hub.app_origin_for_headers(&app.id, headers)));
     if admin {
         let mut out =
             serde_json::to_value(app).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
@@ -1284,13 +1345,12 @@ pub async fn list_apps(
     Auth(who): Auth,
     headers: HeaderMap,
 ) -> ApiResult {
-    let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     if who.is_admin() {
         let results: Vec<Value> = hub
             .store
             .apps()?
             .iter()
-            .map(|a| app_json(&hub, a, true, req_host))
+            .map(|a| app_json(&hub, a, true, &headers))
             .collect::<Result<_, _>>()?;
         return ok_json(json!({"results": results}));
     }
@@ -1304,7 +1364,7 @@ pub async fn list_apps(
         let mut results = Vec::new();
         for a in hub.store.apps()? {
             if a.version.is_some() {
-                let v = app_json(&hub, &a, false, req_host)?;
+                let v = app_json(&hub, &a, false, &headers)?;
                 if v["has_pages"].as_bool().unwrap_or(false) {
                     results.push(v);
                 }
@@ -1351,7 +1411,6 @@ pub async fn get_app(
     Path(id): Path<String>,
     Query(q): Query<AuthorizeQuery>,
 ) -> ApiResult {
-    let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     if let Some((app_id, "authorizePage")) = id.split_once(':') {
         let who = match require_read(&hub, &headers) {
             Ok(who) => who,
@@ -1366,12 +1425,12 @@ pub async fn get_app(
             }
             Err(e) => return Err(e),
         };
-        return authorize_page(&hub, &who, app_id, q.return_to.as_deref(), req_host);
+        return authorize_page(&hub, &who, app_id, q.return_to.as_deref(), &headers);
     }
     let who = require_read(&hub, &headers)?;
     who.require_admin()?;
     match id.split_once(':') {
-        None => ok_json(app_json(&hub, &hub.store.app(&id)?, true, req_host)?),
+        None => ok_json(app_json(&hub, &hub.store.app(&id)?, true, &headers)?),
         Some((id, "exportData")) => ok_json(hub.store.export_app_data(id)?),
         Some((_, other)) => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
@@ -2301,7 +2360,7 @@ fn authorize_page(
     who: &Principal,
     app_id: &str,
     return_to: Option<&str>,
-    request_host: Option<&str>,
+    headers: &HeaderMap,
 ) -> ApiResult {
     let Principal::Person { id, role } = who else {
         return Err(ApiError(Error::PermissionDenied(
@@ -2324,7 +2383,7 @@ fn authorize_page(
         .issue_page_token(app_id, &format!("people/{id}"))?;
     redirect(&format!(
         "{}{path}#homestead_token={}",
-        hub.app_origin_for_host(app_id, request_host),
+        hub.app_origin_for_headers(app_id, headers),
         token.token
     ))
 }

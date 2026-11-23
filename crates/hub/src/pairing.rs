@@ -115,19 +115,26 @@ fn sanitize_device_name(raw: &str) -> String {
     }
 }
 
-fn detect_network(headers: &HeaderMap) -> &'static str {
-    if headers.get("x-homestead-via-front-door").is_some() {
-        return "Remote";
-    }
-    "Home Wi-Fi"
+fn is_via_front_door(headers: &HeaderMap) -> bool {
+    headers.get("x-homestead-via-front-door").is_some()
+}
+
+fn normalize_code_digits(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
 /// `POST /v1/device-pairings`: starts a short-lived 6-digit pairing ceremony.
+/// Restricted to local network / Home Wi-Fi only (blocked over the remote front door).
 pub async fn create(
     State(hub): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
+    if is_via_front_door(&headers) {
+        return Err(ApiError(Error::PermissionDenied(
+            "device pairing codes only work on your home Wi-Fi".into(),
+        )));
+    }
     if hub.store.needs_setup()? {
         return Err(ApiError(Error::FailedPrecondition(
             "finish setting up your Homestead first".into(),
@@ -153,7 +160,7 @@ pub async fn create(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| friendly_device_from_ua(ua));
     let device_name = sanitize_device_name(raw_name);
-    let network = detect_network(&headers).to_string();
+    let network = "Home Wi-Fi".to_string();
 
     let id = format!("dp_{}", ids::random(12));
     let poll_secret = ids::random(32);
@@ -208,7 +215,9 @@ pub async fn create(
     }))
 }
 
-/// `GET /v1/device-pairings` (admin only): lists pending pairing codes waiting for approval.
+/// `GET /v1/device-pairings` (admin only): lists pending pairing requests waiting for
+/// number-matching approval. Neither `code` nor `poll_secret` is returned so an admin
+/// must read the 6-digit code directly off the waiting device.
 pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
     let mut results = {
@@ -225,7 +234,6 @@ pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         .map(|e| {
             json!({
                 "id": e.id,
-                "code": e.code,
                 "device_name": e.device_name,
                 "network": e.network,
                 "create_time": e.create_time,
@@ -257,6 +265,20 @@ pub async fn method(
         "approve" => {
             let who = auth::require(&hub, &headers)?;
             who.require_admin()?;
+            let ip = auth::client_ip(&headers);
+            hub.limiter_check(&format!("pairing-approve:{ip}:{id}"), 10, TEN_MINUTES)?;
+
+            let provided_code = body
+                .get("code")
+                .and_then(Value::as_str)
+                .map(normalize_code_digits)
+                .filter(|s| s.len() == 6)
+                .ok_or_else(|| {
+                    ApiError(Error::invalid(
+                        "enter the 6-digit code shown on the waiting device",
+                    ))
+                })?;
+
             let target_person = match body.get("person").and_then(Value::as_str).map(str::trim) {
                 Some(p) if !p.is_empty() => p.to_string(),
                 _ => who.path(),
@@ -283,6 +305,12 @@ pub async fn method(
                 if !matches!(entry.state, PairingState::Pending) {
                     return Err(ApiError(Error::FailedPrecondition(
                         "that pairing code was already decided".into(),
+                    )));
+                }
+                let expected_digits = normalize_code_digits(&entry.code);
+                if hash_secret(&provided_code) != hash_secret(&expected_digits) {
+                    return Err(ApiError(Error::PermissionDenied(
+                        "that 6-digit code doesn't match the waiting device".into(),
                     )));
                 }
                 entry.state = PairingState::Approved {
@@ -330,6 +358,11 @@ pub async fn method(
             }))
         }
         "claim" => {
+            if is_via_front_door(&headers) {
+                return Err(ApiError(Error::PermissionDenied(
+                    "device pairing codes only work on your home Wi-Fi".into(),
+                )));
+            }
             let ip = auth::client_ip(&headers);
             hub.limiter_check(&format!("pairing-claim:{ip}"), 240, TEN_MINUTES)?;
             hub.limiter_check("pairing-claim-global", 1000, TEN_MINUTES)?;

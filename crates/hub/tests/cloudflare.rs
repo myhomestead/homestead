@@ -57,10 +57,18 @@ async fn fake_cloudflare(State(fake): State<Shared>, req: Request) -> axum::resp
             ok(json!({"id": "t1", "token": "tunnel-token"}))
         }
         ("PUT", "/accounts/a1/cfd_tunnel/t1/configurations") => {
-            assert!(body["config"]["ingress"][0]["service"]
+            let ingress = body["config"]["ingress"].as_array().expect("ingress array");
+            assert!(ingress.len() >= 2, "expected explicit hostname rule + catch-all: {body}");
+            assert!(ingress[0]["hostname"].as_str().is_some(), "expected hostname rule: {body}");
+            assert!(ingress[0]["service"]
                 .as_str()
                 .unwrap()
                 .starts_with("http://127.0.0.1:"));
+            assert_eq!(
+                ingress.last().unwrap()["service"],
+                "http_status:404",
+                "expected 404 catch-all at end of ingress: {body}"
+            );
             ok(json!({}))
         }
         ("GET", p) if p.starts_with("/zones/z1/dns_records") => ok(Value::Array(f.records.clone())),
@@ -301,6 +309,38 @@ async fn the_hub_sets_up_runs_and_removes_a_cloudflare_tunnel() {
     )
     .await;
     assert_eq!(status, 200, "{v}");
+    // Unexpected Host headers on the tunnel port are rejected with 421 Misdirected Request.
+    let (status, _) = http(
+        tunnel,
+        "GET",
+        "/v1/homestead",
+        "attacker.example.net",
+        None,
+        None,
+        &cf,
+    )
+    .await;
+    assert_eq!(status, 421, "unexpected Host must be refused on tunnel port");
+    // Cloudflare tokens live in the 0o600 sidecar, not SQLite settings.
+    {
+        let store = Store::open(&db).unwrap();
+        assert!(
+            store
+                .setting("cloudflare_api_token")
+                .unwrap()
+                .unwrap_or_default()
+                .is_empty(),
+            "cloudflare_api_token must not be stored in SQLite"
+        );
+        assert!(
+            store
+                .setting("cloudflare_tunnel_token")
+                .unwrap()
+                .unwrap_or_default()
+                .is_empty(),
+            "cloudflare_tunnel_token must not be stored in SQLite"
+        );
+    }
     let (status, v) = http(
         tunnel,
         "POST",

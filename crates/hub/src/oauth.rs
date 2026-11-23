@@ -106,8 +106,16 @@ fn oauth_error(status: StatusCode, e: OAuthError) -> Response {
     res
 }
 
-pub async fn register(State(hub): State<AppState>, body: axum::body::Bytes) -> Response {
-    if let Err(e) = hub.limiter_check("oauth-register", 30, Duration::from_secs(3600)) {
+pub async fn register(
+    State(hub): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let ip = crate::auth::client_ip(&headers);
+    if let Err(e) = hub.limiter_check(&format!("oauth-register:{ip}"), 10, Duration::from_secs(3600)) {
+        return e.into_response();
+    }
+    if let Err(e) = hub.limiter_check("oauth-register-global", 200, Duration::from_secs(3600)) {
         return e.into_response();
     }
     let body: Value = match serde_json::from_slice::<Value>(&body) {

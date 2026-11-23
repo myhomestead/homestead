@@ -206,6 +206,11 @@ systemctl enable --now homestead-relay
 if command -v ufw >/dev/null; then
   ufw default deny incoming; ufw allow 80/tcp; ufw allow 443/tcp; ufw allow {hub_port}/tcp; ufw --force enable
 fi
+if command -v apt-get >/dev/null; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unattended-upgrades >/dev/null 2>&1 || true
+  systemctl enable --now unattended-upgrades 2>/dev/null || true
+fi
 "#
     ))
 }
@@ -393,42 +398,44 @@ pub fn set_up(
     };
     if let Some(uri) = acme_uri {
         let value = crate::frontdoor::caa_value(&uri);
-        let id = if dns == "cloudflare" {
-            let r = cf
-                .call(
-                    "POST",
-                    &format!("/zones/{cf_zone}/dns_records"),
-                    Some(json!({
-                        "type": "CAA",
-                        "name": host,
-                        "data": {"flags": 0, "tag": "issue", "value": value},
-                        "ttl": 300,
-                        "comment": "Homestead front door certificate lock",
-                    })),
-                )
-                .map_err(undo)?;
-            r["result"]["id"].as_str().unwrap_or_default().to_string()
-        } else {
-            let r = api
-                .call(
-                    "POST",
-                    &format!("/domains/{domain}/records"),
-                    Some(json!({
-                        "type": "CAA",
-                        "name": name,
-                        "flags": 0,
-                        "tag": "issue",
-                        "data": value,
-                        "ttl": 300,
-                    })),
-                )
-                .map_err(undo)?;
-            r["domain_record"]["id"]
-                .as_u64()
-                .map(|i| i.to_string())
-                .unwrap_or_default()
-        };
-        records.push(id);
+        for (tag, val) in [("issue", value.as_str()), ("issuewild", ";")] {
+            let id = if dns == "cloudflare" {
+                let r = cf
+                    .call(
+                        "POST",
+                        &format!("/zones/{cf_zone}/dns_records"),
+                        Some(json!({
+                            "type": "CAA",
+                            "name": host,
+                            "data": {"flags": 0, "tag": tag, "value": val},
+                            "ttl": 300,
+                            "comment": "Homestead front door certificate lock",
+                        })),
+                    )
+                    .map_err(undo)?;
+                r["result"]["id"].as_str().unwrap_or_default().to_string()
+            } else {
+                let r = api
+                    .call(
+                        "POST",
+                        &format!("/domains/{domain}/records"),
+                        Some(json!({
+                            "type": "CAA",
+                            "name": name,
+                            "flags": 0,
+                            "tag": tag,
+                            "data": val,
+                            "ttl": 300,
+                        })),
+                    )
+                    .map_err(undo)?;
+                r["domain_record"]["id"]
+                    .as_u64()
+                    .map(|i| i.to_string())
+                    .unwrap_or_default()
+            };
+            records.push(id);
+        }
     }
 
     let state = State {
@@ -444,9 +451,9 @@ pub fn set_up(
         "digitalocean",
         &serde_json::to_string(&state).map_err(|e| Error::Internal(e.to_string()))?,
     )?;
-    hub.store.put_setting("digitalocean_api_token", &do_token)?;
+    crate::frontdoor::save_secret(hub, "digitalocean_api_token", &do_token)?;
     if dns == "cloudflare" {
-        hub.store.put_setting("cloudflare_dns_token", &cf_token)?;
+        crate::frontdoor::save_secret(hub, "cloudflare_dns_token", &cf_token)?;
     }
 
     progress("Waiting for the front door to answer");
@@ -535,10 +542,7 @@ pub fn remove(hub: &Hub, token: &str) -> Result<()> {
     let Some(state) = state(hub)? else {
         return Ok(());
     };
-    let stored = hub
-        .store
-        .setting("digitalocean_api_token")?
-        .unwrap_or_default();
+    let stored = crate::frontdoor::load_secret(hub, "digitalocean_api_token")?.unwrap_or_default();
     let token = if token.is_empty() {
         stored
     } else {
@@ -550,10 +554,7 @@ pub fn remove(hub: &Hub, token: &str) -> Result<()> {
         "DigitalOcean",
     );
     if state.dns == "cloudflare" {
-        let cf_token = hub
-            .store
-            .setting("cloudflare_dns_token")?
-            .unwrap_or_default();
+        let cf_token = crate::frontdoor::load_secret(hub, "cloudflare_dns_token")?.unwrap_or_default();
         let cf = Client::new(
             base(hub, "cloudflare_api_base", CF_API)?,
             &cf_token,
@@ -579,13 +580,9 @@ pub fn remove(hub: &Hub, token: &str) -> Result<()> {
         Ok(_) | Err(Error::NotFound(_)) => {}
         Err(e) => return Err(e),
     }
-    for key in [
-        "digitalocean",
-        "digitalocean_api_token",
-        "cloudflare_dns_token",
-    ] {
-        hub.store.put_setting(key, "")?;
-    }
+    hub.store.put_setting("digitalocean", "")?;
+    crate::frontdoor::delete_secret(hub, "digitalocean_api_token")?;
+    crate::frontdoor::delete_secret(hub, "cloudflare_dns_token")?;
     Ok(())
 }
 

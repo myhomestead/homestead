@@ -204,6 +204,8 @@ pub struct FrontDoor {
     certs: Mutex<Option<Arc<Certs>>>,
     /// ACME HTTP-01 answers, by token.
     challenges: Mutex<HashMap<String, String>>,
+    /// Sidecar-backed front-door secrets (cloud API tokens, ACME account, identity key).
+    secrets: Mutex<HashMap<String, String>>,
     /// A setup or removal running in the background, with its steps.
     pub(crate) job: Mutex<Value>,
     /// Poked when apps are installed or removed, so their names follow.
@@ -330,6 +332,11 @@ pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBu
 /// "not from this computer," whatever address the relay reports.
 #[derive(Debug, Clone)]
 pub struct FrontDoorClient(pub String);
+
+/// Negotiated TLS SNI hostname on a front-door visitor connection, used to
+/// reject mismatched HTTP `Host` headers (`421 Misdirected Request`).
+#[derive(Debug, Clone)]
+pub struct FrontDoorSni(pub String);
 
 #[derive(Clone)]
 struct Link {
@@ -517,10 +524,19 @@ impl Link {
         let tls = tokio::time::timeout(Duration::from_secs(15), self.tls.accept(conn))
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        let sni = tls
+            .get_ref()
+            .1
+            .server_name()
+            .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let router = self.router.clone();
         let svc = tower::ServiceBuilder::new()
             .map_request(move |mut req: axum::http::Request<hyper::body::Incoming>| {
                 req.extensions_mut().insert(client.clone());
+                if let Some(ref s) = sni {
+                    req.extensions_mut().insert(FrontDoorSni(s.clone()));
+                }
                 req
             })
             .service(router);
@@ -630,10 +646,89 @@ async fn serve_plain<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(())
 }
 
+fn sidecar_path(hub: &Hub) -> Option<PathBuf> {
+    hub.cert_dir().map(|d| d.join("frontdoor-secrets.json"))
+}
+
+fn read_sidecar_map(path: &std::path::Path) -> HashMap<String, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn write_sidecar_map(path: &std::path::Path, map: &HashMap<String, String>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::Internal(e.to_string()))?;
+    }
+    let bytes = serde_json::to_vec(map).map_err(|e| Error::Internal(e.to_string()))?;
+    write_secret_file(path, &bytes).map_err(|e| Error::Internal(e.to_string()))
+}
+
+/// Persists a front-door secret strictly in the `0o600` sidecar file (never in
+/// SQLite `settings`, so cloud API keys and ACME keys stay out of `.hsbackup`).
+pub(crate) fn save_secret(hub: &Hub, key: &str, value: &str) -> Result<()> {
+    {
+        let mut cache = hub.front_door.secrets.lock().expect("front door lock");
+        if let Some(path) = sidecar_path(hub) {
+            let mut disk = read_sidecar_map(&path);
+            if value.is_empty() {
+                disk.remove(key);
+                cache.remove(key);
+            } else {
+                disk.insert(key.to_string(), value.to_string());
+                cache.insert(key.to_string(), value.to_string());
+            }
+            write_sidecar_map(&path, &disk)?;
+        } else if value.is_empty() {
+            cache.remove(key);
+        } else {
+            cache.insert(key.to_string(), value.to_string());
+        }
+    }
+    // Scrub any legacy SQLite copy so backups never capture this secret.
+    if hub
+        .store
+        .setting(key)?
+        .is_some_and(|v| !v.is_empty())
+    {
+        let _ = hub.store.put_setting(key, "");
+    }
+    Ok(())
+}
+
+/// Loads a front-door secret from the `0o600` sidecar (migrating and clearing
+/// any legacy value left in SQLite `settings` from older versions).
+pub(crate) fn load_secret(hub: &Hub, key: &str) -> Result<Option<String>> {
+    {
+        let mut cache = hub.front_door.secrets.lock().expect("front door lock");
+        if let Some(v) = cache.get(key).filter(|s| !s.is_empty()) {
+            return Ok(Some(v.clone()));
+        }
+        if let Some(path) = sidecar_path(hub) {
+            let disk = read_sidecar_map(&path);
+            if let Some(v) = disk.get(key).filter(|s| !s.is_empty()) {
+                cache.insert(key.to_string(), v.clone());
+                return Ok(Some(v.clone()));
+            }
+        }
+    }
+    if let Some(legacy) = hub.store.setting(key)?.filter(|s| !s.is_empty()) {
+        let _ = save_secret(hub, key, &legacy);
+        return Ok(Some(legacy));
+    }
+    Ok(None)
+}
+
+/// Removes a front-door secret from memory, the `0o600` sidecar, and SQLite.
+pub(crate) fn delete_secret(hub: &Hub, key: &str) -> Result<()> {
+    save_secret(hub, key, "")
+}
+
 /// The key that proves this hub owns its front-door name.
 pub(crate) fn identity(hub: &Hub) -> Result<SigningKey> {
     let engine = base64::engine::general_purpose::STANDARD;
-    if let Some(stored) = hub.store.setting("front_door_key")? {
+    if let Some(stored) = load_secret(hub, "front_door_key")? {
         let bytes: [u8; 32] = engine
             .decode(stored)
             .ok()
@@ -642,8 +737,7 @@ pub(crate) fn identity(hub: &Hub) -> Result<SigningKey> {
         return Ok(SigningKey::from_bytes(&bytes));
     }
     let key = SigningKey::from_bytes(&rand::random::<[u8; 32]>());
-    hub.store
-        .put_setting("front_door_key", &engine.encode(key.to_bytes()))?;
+    save_secret(hub, "front_door_key", &engine.encode(key.to_bytes()))?;
     Ok(key)
 }
 
@@ -677,7 +771,7 @@ pub fn saved_acme_account_uri(hub: &Hub) -> Option<String> {
             return Some(uri);
         }
     }
-    let saved = hub.store.setting("acme_account").ok().flatten()?;
+    let saved = load_secret(hub, "acme_account").ok().flatten()?;
     let v: Value = serde_json::from_str(&saved).ok()?;
     v.get("id")
         .and_then(Value::as_str)
@@ -691,15 +785,16 @@ pub fn caa_record_for(hub: &Hub) -> Option<String> {
     Some(format!("0 issue \"{}\"", caa_value(&uri)))
 }
 
-/// Loads or creates the hub's Let's Encrypt ACME account, saving both its
-/// credentials and its account URI (used for DNS CAA `accounturi` pinning).
+/// Loads or creates the hub's Let's Encrypt ACME account, saving its
+/// credentials in the `0o600` sidecar and its public account URI in settings
+/// (used for DNS CAA `accounturi` pinning).
 pub(crate) async fn ensure_acme_account(
     hub: &Hub,
     mode: &str,
 ) -> std::result::Result<(instant_acme::Account, String), String> {
     use instant_acme::{Account, AccountCredentials, LetsEncrypt, NewAccount};
     let e = |e: instant_acme::Error| e.to_string();
-    let account = match hub.store.setting("acme_account").ok().flatten() {
+    let account = match load_secret(hub, "acme_account").ok().flatten() {
         Some(saved) => {
             let creds: AccountCredentials =
                 serde_json::from_str(&saved).map_err(|e| e.to_string())?;
@@ -729,9 +824,7 @@ pub(crate) async fn ensure_acme_account(
                 .await
                 .map_err(e)?;
             let saved = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-            hub.store
-                .put_setting("acme_account", &saved)
-                .map_err(|e| e.to_string())?;
+            save_secret(hub, "acme_account", &saved).map_err(|e| e.to_string())?;
             account
         }
     };

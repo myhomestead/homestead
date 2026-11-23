@@ -161,12 +161,6 @@ pub fn set_up(
         .setting("cloudflare_port")?
         .and_then(|p| p.parse().ok())
         .unwrap_or(DEFAULT_PORT);
-    api.call(
-        "PUT",
-        &format!("/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations"),
-        Some(json!({"config": {"ingress": [{"service": format!("http://127.0.0.1:{port}")}]}})),
-    )?;
-
     let state = State {
         zone_id,
         account_id,
@@ -181,9 +175,8 @@ pub fn set_up(
         "cloudflare",
         &serde_json::to_string(&state).map_err(|e| Error::Internal(e.to_string()))?,
     )?;
-    hub.store.put_setting("cloudflare_api_token", token)?;
-    hub.store
-        .put_setting("cloudflare_tunnel_token", &tunnel_token)?;
+    crate::frontdoor::save_secret(hub, "cloudflare_api_token", token)?;
+    crate::frontdoor::save_secret(hub, "cloudflare_tunnel_token", &tunnel_token)?;
     Ok(json!({"origin": format!("https://{host}"), "names": names}))
 }
 
@@ -197,6 +190,24 @@ fn wanted_names(hub: &Hub, host: &str) -> Result<Vec<String>> {
         }
     }
     Ok(names)
+}
+
+fn sync_ingress(api: &Api, state: &State, wanted: &[String]) -> Result<()> {
+    let service = format!("http://127.0.0.1:{}", state.port);
+    let mut ingress: Vec<Value> = wanted
+        .iter()
+        .map(|h| json!({"hostname": h, "service": service}))
+        .collect();
+    ingress.push(json!({"service": "http_status:404"}));
+    api.call(
+        "PUT",
+        &format!(
+            "/accounts/{}/cfd_tunnel/{}/configurations",
+            state.account_id, state.tunnel_id
+        ),
+        Some(json!({"config": {"ingress": ingress}})),
+    )?;
+    Ok(())
 }
 
 fn sync_names_with(api: &Api, hub: &Hub, state: &State, host: &str) -> Result<Vec<String>> {
@@ -222,6 +233,7 @@ fn sync_names_with(api: &Api, hub: &Hub, state: &State, host: &str) -> Result<Ve
         })
         .collect();
     let wanted = wanted_names(hub, host)?;
+    sync_ingress(api, state, &wanted)?;
     for name in &wanted {
         if !ours.iter().any(|(n, _)| n == name) {
             api.call(
@@ -247,7 +259,7 @@ fn sync_names_with(api: &Api, hub: &Hub, state: &State, host: &str) -> Result<Ve
 pub fn sync_names(hub: &Hub) -> Result<Vec<String>> {
     let (Some(state), Some(token), Some(fd)) = (
         state(hub)?,
-        hub.store.setting("cloudflare_api_token")?,
+        crate::frontdoor::load_secret(hub, "cloudflare_api_token")?,
         crate::frontdoor::Settings::load(hub)?,
     ) else {
         return Ok(vec![]);
@@ -258,7 +270,10 @@ pub fn sync_names(hub: &Hub) -> Result<Vec<String>> {
 
 /// Removes the names and the tunnel, and forgets the token.
 pub fn remove(hub: &Hub) -> Result<()> {
-    if let (Some(state), Some(token)) = (state(hub)?, hub.store.setting("cloudflare_api_token")?) {
+    if let (Some(state), Some(token)) = (
+        state(hub)?,
+        crate::frontdoor::load_secret(hub, "cloudflare_api_token")?,
+    ) {
         let api = Api::new(hub, &token)?;
         let target = format!("{}.cfargotunnel.com", state.tunnel_id);
         let existing = api.call(
@@ -289,13 +304,9 @@ pub fn remove(hub: &Hub) -> Result<()> {
             None,
         )?;
     }
-    for key in [
-        "cloudflare",
-        "cloudflare_api_token",
-        "cloudflare_tunnel_token",
-    ] {
-        hub.store.put_setting(key, "")?;
-    }
+    hub.store.put_setting("cloudflare", "")?;
+    crate::frontdoor::delete_secret(hub, "cloudflare_api_token")?;
+    crate::frontdoor::delete_secret(hub, "cloudflare_tunnel_token")?;
     Ok(())
 }
 
@@ -355,6 +366,27 @@ pub fn start(hub: Arc<Hub>, router: axum::Router) {
     });
 }
 
+fn allowed_tunnel_host(hub: &Hub, raw_host: &str) -> bool {
+    let bare = match raw_host.split_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
+        Some(_) => return false,
+        None => raw_host,
+    }
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+    let Ok(Some(fd)) = crate::frontdoor::Settings::load(hub) else {
+        return false;
+    };
+    let base = fd.host().to_ascii_lowercase();
+    if bare == base {
+        return true;
+    }
+    let Some(prefix) = bare.strip_suffix(&format!("--{base}")) else {
+        return false;
+    };
+    homestead_relay::valid_dns_label(prefix)
+}
+
 /// The port `cloudflared` delivers to. Everything here came through the
 /// front door, whatever address it claims.
 pub async fn serve_port(hub: Arc<Hub>, router: axum::Router, port: u16) {
@@ -375,17 +407,34 @@ async fn serve_port_with_stop(
             return;
         }
     };
-    let app = router.layer(axum::middleware::map_request(
-        |mut req: axum::extract::Request| async move {
-            let client = req
-                .headers()
-                .get("cf-connecting-ip")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            req.extensions_mut()
-                .insert(crate::frontdoor::FrontDoorClient(client));
-            req
+    let host_hub = hub.clone();
+    let app = router.layer(axum::middleware::from_fn(
+        move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            let h = host_hub.clone();
+            async move {
+                let raw_host = req
+                    .headers()
+                    .get(axum::http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !allowed_tunnel_host(&h, &raw_host) {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::MISDIRECTED_REQUEST,
+                        "unexpected Host header for this Homestead",
+                    ));
+                }
+                let client = req
+                    .headers()
+                    .get("cf-connecting-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                req.extensions_mut()
+                    .insert(crate::frontdoor::FrontDoorClient(client));
+                next.run(req).await
+            }
         },
     ));
     let _ = axum::serve(listener, app)
@@ -435,9 +484,7 @@ async fn run_cloudflared(weak: std::sync::Weak<Hub>, run: crate::frontdoor::RunC
         if run.is_stopping() {
             return;
         }
-        let token = hub
-            .store
-            .setting("cloudflare_tunnel_token")
+        let token = crate::frontdoor::load_secret(&hub, "cloudflare_tunnel_token")
             .ok()
             .flatten()
             .unwrap_or_default();
