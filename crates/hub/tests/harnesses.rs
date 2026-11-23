@@ -1086,3 +1086,305 @@ rl.on("line", (line) => {{
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn interactive_gemini_acp_session_supports_multi_turn_reply_and_close() {
+    let srv = start_live_server().await;
+    let tmp = std::env::temp_dir().join(format!("hs-interactive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Fake `gemini --acp` that handles multiple `session/prompt` turns in one session.
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-multi"}}), flush=True)
+    elif method == "session/prompt":
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        if "Turn 1" in prompt_text:
+            reply = "Draft ready at http://chores--sb123456.apps.localhost:8787/#homestead_token=tok1"
+        else:
+            reply = "Updated! Submitted proposals/pr99999999"
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
+"#;
+    let fake_gemini = write_executable_script(&tmp, "gemini", script);
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({ "gemini_bin": fake_gemini.to_string_lossy() })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Start an interactive session.
+    let (st, _, started) = call_json(
+        &srv.router,
+        Method::POST,
+        "/v1/agent-runs",
+        Some(&srv.admin_token),
+        Some(json!({
+            "harness": "gemini",
+            "prompt": "Turn 1: build chores",
+            "interactive": true,
+            "mode": "build"
+        })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    // Wait for turn 1 to finish and enter `waiting` state.
+    let mut after_t1 = Value::Null;
+    for _ in 0..80 {
+        let (st, _, snap) = call_json(
+            &srv.router,
+            Method::GET,
+            &format!("/v1/agent-runs/{run_id}"),
+            Some(&srv.admin_token),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if snap["state"] == "waiting" {
+            after_t1 = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(after_t1["state"], "waiting");
+    assert_eq!(after_t1["sandbox_id"], "sb123456");
+    assert_eq!(after_t1["preview_app_id"], "chores");
+    assert_eq!(after_t1["messages"].as_array().unwrap().len(), 2);
+
+    // Send a follow-up reply on the same live ACP session.
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::POST,
+        &format!("/v1/agent-runs/{run_id}:reply"),
+        Some(&srv.admin_token),
+        Some(json!({ "prompt": "Turn 2: ship it" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Wait for turn 2 to complete back into `waiting` with 4 messages & proposal link.
+    let mut after_t2 = Value::Null;
+    for _ in 0..80 {
+        let (st, _, snap) = call_json(
+            &srv.router,
+            Method::GET,
+            &format!("/v1/agent-runs/{run_id}"),
+            Some(&srv.admin_token),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if snap["state"] == "waiting" && snap["messages"].as_array().unwrap().len() >= 4 {
+            after_t2 = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(after_t2["state"], "waiting");
+    assert!(after_t2["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "proposals/pr99999999"));
+
+    // Close the interactive session cleanly.
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::POST,
+        &format!("/v1/agent-runs/{run_id}:close"),
+        Some(&srv.admin_token),
+        Some(json!({})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let final_run = wait_for_terminal_run(&srv, &run_id).await;
+    assert_eq!(final_run["state"], "succeeded");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn mcp_app_files_patch_registry_remix_and_sandbox_role_preview() {
+    let srv = start_live_server().await;
+
+    // 1. Create change_app and remix_app agent tasks (verifies new VALID_KINDS).
+    for (kind, title) in [
+        ("change_app", "Add dark mode to notes"),
+        ("remix_app", "Remix grocery-list into camping list"),
+    ] {
+        let (st, _, task) = call_json(
+            &srv.router,
+            Method::POST,
+            "/v1/agent-tasks",
+            Some(&srv.admin_token),
+            Some(json!({ "kind": kind, "title": title })),
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "creating {kind} task failed");
+        assert_eq!(task["kind"], kind);
+    }
+
+    // 2. Install a simple app v0.1.0 directly so we can test get_app_files, sandbox_patch_files, and file_diff.
+    let manifest_v1 = json!({
+        "manifest_version": 1,
+        "id": "notes",
+        "display_name": "Notes",
+        "version": "0.1.0",
+        "description": "Simple notes",
+        "pages": { "entry": "index.html" },
+        "collections": [{
+            "name": "notes",
+            "description": "Household notes",
+            "fields": [{ "name": "title", "kind": "string", "required": true }]
+        }],
+        "permissions": ["notes:write"]
+    });
+    let index_v1 = "<!doctype html><html><body><h1>Notes v1</h1></body></html>";
+    let encode_b64 = |s: &str| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+    };
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::POST,
+        "/v1/apps:install",
+        Some(&srv.admin_token),
+        Some(json!({
+            "files": {
+                "manifest.json": encode_b64(&manifest_v1.to_string()),
+                "index.html": encode_b64(index_v1)
+            }
+        })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Helper to call MCP tools as admin.
+    let mcp_call = |name: &str, args: Value| {
+        let router = srv.router.clone();
+        let tok = srv.admin_token.clone();
+        let name = name.to_string();
+        async move {
+            let (st, _, res) = call_json(
+                &router,
+                Method::POST,
+                "/mcp",
+                Some(&tok),
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                })),
+                false,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "MCP {name} HTTP failed: {res}");
+            let text = res["result"]["content"][0]["text"].as_str().unwrap_or("{}");
+            serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
+        }
+    };
+
+    // 3. get_app_files returns manifest + source files.
+    let app_files = mcp_call("get_app_files", json!({ "app": "notes" })).await;
+    assert_eq!(app_files["id"], "notes");
+    assert_eq!(app_files["files"]["index.html"], index_v1);
+
+    // 4. list_registry_apps & get_registry_app_files (offline built-in fallback).
+    let reg_list = mcp_call("list_registry_apps", json!({})).await;
+    assert!(reg_list["apps"].as_array().is_some_and(|a| !a.is_empty()));
+    let reg_bundle = mcp_call("get_registry_app_files", json!({ "id": "grocery-list" })).await;
+    assert!(reg_bundle["files"]["manifest.json"].as_str().is_some());
+
+    // 5. create_sandbox -> sandbox_patch_files (auto-bumps 0.1.0 -> 0.1.1) -> :previewUrl as Member.
+    let sb = mcp_call("create_sandbox", json!({ "copy_apps": true })).await;
+    let sb_id = sb["id"].as_str().unwrap();
+    let patched = mcp_call(
+        "sandbox_patch_files",
+        json!({
+            "sandbox": sb_id,
+            "app": "notes",
+            "files": {
+                "index.html": "<!doctype html><html><body><h1>Notes v2</h1></body></html>",
+                "extra.css": "h1 { color: green; }"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(patched["version"], "0.1.1");
+    let preview_url = patched["preview_url"].as_str().unwrap();
+    assert!(preview_url.contains("#homestead_token="));
+
+    let (st, _, role_preview) = call_json(
+        &srv.router,
+        Method::POST,
+        &format!("/v1/sandboxes/{sb_id}:previewUrl"),
+        Some(&srv.admin_token),
+        Some(json!({ "app": "notes", "as": "people/sam" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(role_preview["url"]
+        .as_str()
+        .unwrap()
+        .contains("#homestead_token="));
+
+    // 6. propose_app with sandbox_preview_url & remixed_from produces file_diff + sandbox_preview_url in preview.
+    let mut manifest_v2 = manifest_v1.clone();
+    manifest_v2["version"] = json!("0.1.1");
+    manifest_v2["remixed_from"] = json!({ "app_id": "grocery-list", "version": "0.1.0" });
+    let prop = mcp_call(
+        "propose_app",
+        json!({
+            "title": "Upgrade Notes to 0.1.1",
+            "summary": "Updated heading and added stylesheet",
+            "sandbox_preview_url": preview_url,
+            "files": {
+                "manifest.json": manifest_v2.to_string(),
+                "index.html": "<!doctype html><html><body><h1>Notes v2</h1></body></html>",
+                "extra.css": "h1 { color: green; }"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(prop["preview"]["sandbox_preview_url"], preview_url);
+    assert_eq!(prop["preview"]["remixed_from"]["app_id"], "grocery-list");
+    assert_eq!(prop["preview"]["file_diff"]["added"], json!(["extra.css"]));
+    assert!(prop["preview"]["file_diff"]["modified"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "index.html"));
+}
+

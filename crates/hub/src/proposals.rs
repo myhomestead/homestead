@@ -121,11 +121,23 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
         "app_install" => {
             let files = decode_files(body)?;
             let preview = hub.store.preview_install(&files)?;
-            (
-                json!({"files": body["files"]}),
-                serde_json::to_value(preview)
-                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
-            )
+            let mut preview_val = serde_json::to_value(preview)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            if let Some(url) = body
+                .get("sandbox_preview_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| {
+                    !u.is_empty()
+                        && u.len() <= 2048
+                        && (u.starts_with("http://") || u.starts_with("https://"))
+                        && u.contains("--sb")
+                        && u.contains(".apps.")
+                })
+            {
+                preview_val["sandbox_preview_url"] = json!(url);
+            }
+            (json!({"files": body["files"]}), preview_val)
         }
         "record_changes" => {
             let changes = changes_of(body)?;

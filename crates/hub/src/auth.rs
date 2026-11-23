@@ -1460,6 +1460,12 @@ fn app_json(
                     .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             }
         }
+        if let Some(ref m) = manifest {
+            if let Some(ref rf) = m.remixed_from {
+                out["remixed_from"] = serde_json::to_value(rf)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            }
+        }
         Ok(out)
     } else {
         let mut out = json!({

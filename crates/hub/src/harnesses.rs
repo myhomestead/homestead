@@ -50,6 +50,7 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_PROMPT_CHARS: usize = 16_000;
 const EPHEMERAL_TOKEN_TTL_SECS: i64 = 3600;
 const RUN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_GRACE: Duration = Duration::from_millis(1500);
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -168,12 +169,28 @@ pub struct RunEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RunMessage {
+    pub role: String,
+    pub text: String,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AgentRun {
     pub path: String,
     pub id: String,
     pub harness: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    pub interactive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_app_id: Option<String>,
     pub prompt: String,
     pub state: String,
     pub created_by: String,
@@ -184,6 +201,7 @@ pub struct AgentRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub output: String,
+    pub messages: Vec<RunMessage>,
     pub events: Vec<RunEvent>,
     pub proposals: Vec<String>,
     pub preview_urls: Vec<String>,
@@ -195,10 +213,16 @@ impl AgentRun {
     }
 }
 
+enum SessionCmd {
+    Reply(String),
+    Close,
+}
+
 struct RunEntry {
     run: AgentRun,
     tx: broadcast::Sender<RunEvent>,
     cancel: CancellationToken,
+    cmd_tx: Option<mpsc::Sender<SessionCmd>>,
     next_seq: u64,
 }
 
@@ -390,6 +414,23 @@ fn cli_mcp_commands(mcp_url: &str, token: Option<&str>) -> Value {
     }
 }
 
+fn homestead_ai_hint(hub: &Hub) -> String {
+    let Ok(cfg) = hub.store.ai_settings() else {
+        return String::new();
+    };
+    if cfg.mode == "off" {
+        return String::new();
+    }
+    if cfg.mode == "local" {
+        " Homestead AI is enabled in local-only mode; if the app benefits from AI, declare `ai` in manifest.json with `default_local_only: true` and use `homestead.ai`.".to_string()
+    } else {
+        format!(
+            " Homestead AI is enabled (mode: {}); if the app benefits from AI, declare `ai` in manifest.json and use `homestead.ai`.",
+            cfg.mode
+        )
+    }
+}
+
 pub fn prompt_for_task(task: &homestead_core::AgentTask, extra: Option<&str>) -> String {
     let mut prompt = format!(
         "Work on Homestead agent task {} ({}): \"{}\".",
@@ -414,13 +455,18 @@ pub fn prompt_for_task(task: &homestead_core::AgentTask, extra: Option<&str>) ->
         prompt.push_str("\n\nAdditional instructions:\n");
         prompt.push_str(extra);
     }
-    prompt.push_str(
+    let kind_guidance = match task.kind.as_str() {
+        "change_app" => " First call get_app_files for the target app to inspect its actual manifest and code, then create_sandbox (copy_apps: true) and iterate with sandbox_patch_files and sandbox_preview.",
+        "remix_app" => " First load the source bundle with get_app_files (if installed) or get_registry_app_files (if from the registry). If forking as a new app, choose a fresh lowercase app id and set manifest.remixed_from; if keeping existing data, reuse or bind to the existing collection (via propose_binding if needed).",
+        _ => "",
+    };
+    prompt.push_str(&format!(
         "\n\nUse ONLY the Homestead MCP server tools (do not modify local host files or run host shell commands). \
-         First call list_agent_tasks and claim_agent_task for this task, read_docs, describe_homestead, and list_schemas. \
-         Build and verify any app or binding in a sandbox (create_sandbox, sandbox_install, sandbox_call, sandbox_preview, validate_app), \
-         submit your proposal (propose_app or propose_binding), and call complete_agent_task with the proposal path. \
-         Include the proposal path and sandbox preview link in your final summary.",
-    );
+         First call list_agent_tasks and claim_agent_task for this task, read_docs, describe_homestead, and list_schemas.{kind_guidance} \
+         Build and verify any app or binding in a sandbox (create_sandbox, sandbox_install or sandbox_patch_files, sandbox_call, sandbox_preview, validate_app), \
+         submit your proposal (propose_app with sandbox_preview_url, or propose_binding), and call complete_agent_task with the proposal path. \
+         Include the proposal path and sandbox preview link in your final summary."
+    ));
     prompt
 }
 
@@ -579,6 +625,15 @@ pub async fn issue_task_mcp_grant(
     }))
 }
 
+struct StartRunOpts<'a> {
+    harness: &'a str,
+    task_id: Option<&'a str>,
+    extra_prompt: Option<&'a str>,
+    interactive: bool,
+    mode: Option<&'a str>,
+    app_id: Option<&'a str>,
+}
+
 /// `POST /v1/agent-runs`
 pub async fn start_run(
     State(hub): State<AppState>,
@@ -601,7 +656,34 @@ pub async fn start_run(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    start_run_inner(hub, who, headers, harness, task_id, extra_prompt).await
+    let interactive = body
+        .get("interactive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mode = body
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let app_id = body
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    start_run_inner(
+        hub,
+        who,
+        headers,
+        StartRunOpts {
+            harness,
+            task_id,
+            extra_prompt,
+            interactive,
+            mode,
+            app_id,
+        },
+    )
+    .await
 }
 
 /// `POST /v1/agent-tasks/{id}:run`
@@ -626,21 +708,36 @@ pub async fn start_task_run(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    start_run_inner(hub, who, headers, harness, Some(task_id), extra_prompt).await
+    let interactive = body
+        .get("interactive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    start_run_inner(
+        hub,
+        who,
+        headers,
+        StartRunOpts {
+            harness,
+            task_id: Some(task_id),
+            extra_prompt,
+            interactive,
+            mode: None,
+            app_id: None,
+        },
+    )
+    .await
 }
 
 async fn start_run_inner(
     hub: Arc<Hub>,
     who: Principal,
     headers: HeaderMap,
-    harness_raw: &str,
-    task_id: Option<&str>,
-    extra_prompt: Option<&str>,
+    opts: StartRunOpts<'_>,
 ) -> ApiResult {
     who.require_admin()?;
     require_not_front_door(&headers, "running local AI harnesses")?;
 
-    let kind = HarnessKind::parse(harness_raw)?;
+    let kind = HarnessKind::parse(opts.harness)?;
     let (Some(bin), _) = resolve_binary(&hub, kind) else {
         return Err(ApiError(Error::FailedPrecondition(format!(
             "{} (`{}`) was not found on this computer. Install it or configure its path in Assistants settings.",
@@ -649,25 +746,61 @@ async fn start_run_inner(
         ))));
     };
 
-    let (resolved_task_id, prompt) = if let Some(tid) = task_id {
-        let task = hub.store.agent_task(tid)?;
-        (Some(task.id.clone()), prompt_for_task(&task, extra_prompt))
+    let ai_hint = homestead_ai_hint(&hub);
+    let interactive_note = if opts.interactive {
+        " This is an interactive App Studio session: build and iterate in a single sandbox, share the sandbox_preview URL early so the admin can try it live while chatting with you, and only call propose_app when ready (passing sandbox_preview_url)."
     } else {
-        let raw = extra_prompt
-            .ok_or_else(|| ApiError(Error::invalid("either task_id or prompt is required")))?;
-        if raw.chars().count() > MAX_PROMPT_CHARS {
-            return Err(ApiError(Error::invalid(format!(
-                "prompt must be at most {MAX_PROMPT_CHARS} characters"
-            ))));
-        }
-        (
-            None,
-            format!(
-                "{raw}\n\nUse ONLY the Homestead MCP server tools (do not modify local host files or run host shell commands). \
-                 Work in a Homestead sandbox, validate the bundle, and submit a proposal for an admin to approve."
-            ),
-        )
+        ""
     };
+
+    let (resolved_task_id, resolved_mode, resolved_app_id, display_user_msg, prompt) =
+        if let Some(tid) = opts.task_id {
+            let task = hub.store.agent_task(tid)?;
+            let mut p = prompt_for_task(&task, opts.extra_prompt);
+            p.push_str(&ai_hint);
+            p.push_str(interactive_note);
+            let ctx_app = task
+                .context
+                .get("app_id")
+                .or_else(|| task.context.get("source_app"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            (
+                Some(task.id.clone()),
+                opts.mode.map(str::to_string).or_else(|| Some(task.kind.clone())),
+                opts.app_id.map(str::to_string).or(ctx_app),
+                task.title.clone(),
+                p,
+            )
+        } else {
+            let raw = opts
+                .extra_prompt
+                .ok_or_else(|| ApiError(Error::invalid("either task_id or prompt is required")))?;
+            if raw.chars().count() > MAX_PROMPT_CHARS {
+                return Err(ApiError(Error::invalid(format!(
+                    "prompt must be at most {MAX_PROMPT_CHARS} characters"
+                ))));
+            }
+            let mode_hint = match opts.mode {
+                Some("change") | Some("change_app") => {
+                    " First call get_app_files for the target app to inspect its manifest and code, then create_sandbox (copy_apps: true) and iterate with sandbox_patch_files and sandbox_preview."
+                }
+                Some("remix") | Some("remix_app") => {
+                    " First load the source bundle with get_app_files (if installed) or get_registry_app_files (if from the registry). If forking as a new app, choose a fresh lowercase app id and set manifest.remixed_from; if keeping existing data, reuse or bind to the existing collection."
+                }
+                _ => "",
+            };
+            (
+                None,
+                opts.mode.map(str::to_string),
+                opts.app_id.map(str::to_string),
+                raw.to_string(),
+                format!(
+                    "{raw}\n\nUse ONLY the Homestead MCP server tools (do not modify local host files or run host shell commands).{mode_hint}{ai_hint}{interactive_note} \
+                     Work in a Homestead sandbox, validate the bundle, and submit a proposal (passing sandbox_preview_url) for an admin to approve."
+                ),
+            )
+        };
 
     let run_id = ids::generate("ar");
     let now = timefmt::now();
@@ -702,20 +835,31 @@ async fn start_run_inner(
     }
 
     let (tx, _) = broadcast::channel(256);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCmd>(16);
     let cancel = CancellationToken::new();
     let run = AgentRun {
         path: format!("agent-runs/{run_id}"),
         id: run_id.clone(),
         harness: kind.id().to_string(),
         task_id: resolved_task_id.clone(),
+        interactive: opts.interactive,
+        mode: resolved_mode,
+        app_id: resolved_app_id,
+        sandbox_id: None,
+        preview_app_id: None,
         prompt: prompt.clone(),
         state: "starting".to_string(),
         created_by: who.path(),
         create_time: now.clone(),
-        update_time: now,
+        update_time: now.clone(),
         end_time: None,
         error: None,
         output: String::new(),
+        messages: vec![RunMessage {
+            role: "user".into(),
+            text: display_user_msg,
+            time: now,
+        }],
         events: Vec::new(),
         proposals: Vec::new(),
         preview_urls: Vec::new(),
@@ -724,6 +868,7 @@ async fn start_run_inner(
         run: run.clone(),
         tx,
         cancel: cancel.clone(),
+        cmd_tx: opts.interactive.then_some(cmd_tx),
         next_seq: 1,
     }));
 
@@ -745,6 +890,7 @@ async fn start_run_inner(
 
     let actor_path = who.path();
     let run_path = run.path.clone();
+    let interactive = opts.interactive;
     tokio::spawn(async move {
         execute_run(
             hub,
@@ -756,6 +902,8 @@ async fn start_run_inner(
             issued.token,
             prompt,
             resolved_task_id,
+            interactive,
+            cmd_rx,
             cancel,
             guard,
             actor_path,
@@ -792,12 +940,13 @@ pub async fn get_run(
     ok_json(snapshot)
 }
 
-/// `POST /v1/agent-runs/{id}:cancel`
+/// `POST /v1/agent-runs/{id}:cancel`, `:reply`, or `:close`
 pub async fn run_method(
     State(hub): State<AppState>,
     Auth(who): Auth,
     headers: HeaderMap,
     AxumPath(id_method): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
     match id_method.split_once(':') {
@@ -814,6 +963,66 @@ pub async fn run_method(
             };
             hub.store
                 .log_auth(&who.path(), "agent_run.cancel_requested", &snapshot.path)?;
+            ok_json(snapshot)
+        }
+        Some((id, "reply")) => {
+            require_not_front_door(&headers, "replying to local AI harness sessions")?;
+            let body = crate::parse_json(&body)?;
+            let prompt = body
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError(Error::invalid("prompt is required")))?;
+            if prompt.chars().count() > MAX_PROMPT_CHARS {
+                return Err(ApiError(Error::invalid(format!(
+                    "prompt must be at most {MAX_PROMPT_CHARS} characters"
+                ))));
+            }
+            let entry = hub
+                .harnesses
+                .get(id)
+                .ok_or_else(|| ApiError(Error::NotFound(format!("agent-runs/{id} not found"))))?;
+            let (tx, snapshot) = {
+                let guard = entry.lock().expect("run lock");
+                if !guard.run.interactive {
+                    return Err(ApiError(Error::FailedPrecondition(
+                        "this run is not an interactive session".into(),
+                    )));
+                }
+                if guard.run.state != "waiting" {
+                    return Err(ApiError(Error::FailedPrecondition(format!(
+                        "session is currently {}; wait for the current turn to finish before replying",
+                        guard.run.state
+                    ))));
+                }
+                let tx = guard.cmd_tx.clone().ok_or_else(|| {
+                    ApiError(Error::FailedPrecondition("session is already closed".into()))
+                })?;
+                (tx, guard.run.clone())
+            };
+            tx.send(SessionCmd::Reply(prompt.to_string()))
+                .await
+                .map_err(|_| ApiError(Error::FailedPrecondition("session is no longer active".into())))?;
+            hub.store
+                .log_auth(&who.path(), "agent_run.reply", &snapshot.path)?;
+            ok_json(snapshot)
+        }
+        Some((id, "close")) => {
+            require_not_front_door(&headers, "closing local AI harness sessions")?;
+            let entry = hub
+                .harnesses
+                .get(id)
+                .ok_or_else(|| ApiError(Error::NotFound(format!("agent-runs/{id} not found"))))?;
+            let (tx, snapshot) = {
+                let guard = entry.lock().expect("run lock");
+                (guard.cmd_tx.clone(), guard.run.clone())
+            };
+            if let Some(tx) = tx {
+                let _ = tx.send(SessionCmd::Close).await;
+            }
+            hub.store
+                .log_auth(&who.path(), "agent_run.close", &snapshot.path)?;
             ok_json(snapshot)
         }
         _ => Err(ApiError(Error::NotFound(format!(
@@ -971,6 +1180,12 @@ fn emit_event(
             extract_links_into(&serialized, &mut run.proposals, &mut run.preview_urls);
         }
     }
+    if let Some(last_preview) = run.preview_urls.last() {
+        if let Some((app, sb)) = parse_sandbox_preview_host(last_preview) {
+            run.preview_app_id = Some(app);
+            run.sandbox_id = Some(sb);
+        }
+    }
     let ev = RunEvent {
         seq,
         time: now,
@@ -987,6 +1202,62 @@ fn emit_event(
     let _ = guard.tx.send(ev);
 }
 
+fn parse_sandbox_preview_host(url: &str) -> Option<(String, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.split(':').next()?;
+    let sub = host.split(".apps.").next()?;
+    let (app, sb) = sub.rsplit_once("--")?;
+    if !app.is_empty() && sb.starts_with("sb") && sb.len() >= 4 {
+        Some((app.to_string(), sb.to_string()))
+    } else {
+        None
+    }
+}
+
+fn record_message(entry: &Arc<Mutex<RunEntry>>, role: &str, text: String) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let mut guard = entry.lock().expect("run lock");
+    let now = timefmt::now();
+    guard.run.messages.push(RunMessage {
+        role: role.to_string(),
+        text,
+        time: now,
+    });
+}
+
+fn emit_turn_done(entry: &Arc<Mutex<RunEntry>>, assistant_text: String) {
+    record_message(entry, "assistant", assistant_text);
+    set_state(entry, "waiting", None);
+    let (proposals, previews, sandbox_id, preview_app_id) = {
+        let g = entry.lock().expect("run lock");
+        (
+            g.run.proposals.clone(),
+            g.run.preview_urls.clone(),
+            g.run.sandbox_id.clone(),
+            g.run.preview_app_id.clone(),
+        )
+    };
+    emit_event(
+        entry,
+        "turn_done",
+        Some("Waiting for your next message".into()),
+        None,
+        Some("waiting".into()),
+        Some(json!({
+            "state": "waiting",
+            "proposals": proposals,
+            "preview_urls": previews,
+            "sandbox_id": sandbox_id,
+            "preview_app_id": preview_app_id,
+        })),
+    );
+}
+
 fn set_state(entry: &Arc<Mutex<RunEntry>>, state: &str, error: Option<String>) {
     let mut guard = entry.lock().expect("run lock");
     let now = timefmt::now();
@@ -995,8 +1266,11 @@ fn set_state(entry: &Arc<Mutex<RunEntry>>, state: &str, error: Option<String>) {
     if error.is_some() {
         guard.run.error = error;
     }
-    if guard.run.is_terminal() && guard.run.end_time.is_none() {
-        guard.run.end_time = Some(now);
+    if guard.run.is_terminal() {
+        guard.cmd_tx = None;
+        if guard.run.end_time.is_none() {
+            guard.run.end_time = Some(now);
+        }
     }
 }
 
@@ -1056,6 +1330,8 @@ async fn execute_run(
     ephemeral_token: String,
     prompt: String,
     task_id: Option<String>,
+    interactive: bool,
+    cmd_rx: mpsc::Receiver<SessionCmd>,
     cancel: CancellationToken,
     mut guard: RunCleanupGuard,
     actor_path: String,
@@ -1083,6 +1359,8 @@ async fn execute_run(
                     &mcp_url,
                     &ephemeral_token,
                     &prompt,
+                    interactive,
+                    cmd_rx,
                     &cancel,
                 )
                 .await
@@ -1096,6 +1374,8 @@ async fn execute_run(
                     &mcp_url,
                     &ephemeral_token,
                     &prompt,
+                    interactive,
+                    cmd_rx,
                     &cancel,
                 )
                 .await
@@ -1103,7 +1383,12 @@ async fn execute_run(
         }
     };
 
-    let outcome = tokio::time::timeout(RUN_TIMEOUT, fut).await;
+    let overall_timeout = if interactive {
+        Duration::from_secs(60 * 60)
+    } else {
+        RUN_TIMEOUT
+    };
+    let outcome = tokio::time::timeout(overall_timeout, fut).await;
 
     // Immediately revoke ephemeral MCP token & remove temp scratch dir BEFORE
     // publishing the final event so callers observing `done`/`error` see cleanup
@@ -1125,9 +1410,14 @@ async fn execute_run(
     match outcome {
         Ok(Ok(RunFinish::Succeeded)) => {
             set_state(&entry, "succeeded", None);
-            let (proposals, previews) = {
+            let (proposals, previews, sandbox_id, preview_app_id) = {
                 let g = entry.lock().expect("run lock");
-                (g.run.proposals.clone(), g.run.preview_urls.clone())
+                (
+                    g.run.proposals.clone(),
+                    g.run.preview_urls.clone(),
+                    g.run.sandbox_id.clone(),
+                    g.run.preview_app_id.clone(),
+                )
             };
             emit_event(
                 &entry,
@@ -1139,6 +1429,8 @@ async fn execute_run(
                     "state": "succeeded",
                     "proposals": proposals,
                     "preview_urls": previews,
+                    "sandbox_id": sandbox_id,
+                    "preview_app_id": preview_app_id,
                 })),
             );
             let _ = hub.store.log_auth(&actor_path, "agent_run.finish", &run_path);
@@ -1168,7 +1460,11 @@ async fn execute_run(
             let _ = hub.store.log_auth(&actor_path, "agent_run.fail", &run_path);
         }
         Err(_) => {
-            let msg = "local harness run timed out after 15 minutes".to_string();
+            let msg = if interactive {
+                "interactive session timed out after 60 minutes".to_string()
+            } else {
+                "local harness run timed out after 15 minutes".to_string()
+            };
             set_state(&entry, "failed", Some(msg.clone()));
             emit_event(
                 &entry,
@@ -1298,6 +1594,8 @@ async fn run_codex_app_server(
     mcp_url: &str,
     ephemeral_token: &str,
     prompt: &str,
+    interactive: bool,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
     cancel: &CancellationToken,
 ) -> Result<RunFinish, String> {
     let mut cmd = Command::new(bin);
@@ -1386,180 +1684,230 @@ async fn run_codex_app_server(
         .ok_or_else(|| "codex thread/start did not return a thread id".to_string())?
         .to_string();
 
-    // 4. turn/start
-    send_json_line(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "turn/start",
-            "params": {
-                "threadId": thread_id,
-                "input": [{ "type": "text", "text": prompt }]
-            }
-        }),
-    )
-    .await?;
-    let turn_res = read_rpc_response(&mut lines, 3, entry).await?;
-    let turn_id = turn_res
-        .pointer("/turn/id")
-        .or_else(|| turn_res.get("turnId"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let mut saw_delta = false;
+    let mut next_rpc_id: u64 = 3;
+    let mut current_prompt = prompt.to_string();
 
     loop {
+        let turn_rpc_id = next_rpc_id;
+        next_rpc_id += 1;
+
+        // 4. turn/start
+        send_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": turn_rpc_id,
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "input": [{ "type": "text", "text": current_prompt }]
+                }
+            }),
+        )
+        .await?;
+        let turn_res = read_rpc_response(&mut lines, turn_rpc_id, entry).await?;
+        let turn_id = turn_res
+            .pointer("/turn/id")
+            .or_else(|| turn_res.get("turnId"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let mut saw_delta = false;
+        let mut turn_output = String::new();
+
+        let turn_finished = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    let mut params = json!({ "threadId": thread_id });
+                    if let Some(ref tid) = turn_id {
+                        params["turnId"] = json!(tid);
+                    }
+                    let interrupt_id = next_rpc_id;
+                    let _ = send_json_line(&mut stdin, &json!({
+                        "jsonrpc": "2.0",
+                        "id": interrupt_id,
+                        "method": "turn/interrupt",
+                        "params": params
+                    })).await;
+                    let _ = tokio::time::timeout(CANCEL_GRACE, child.wait()).await;
+                    kill_child_cleanly(&mut child).await;
+                    return Ok(RunFinish::Cancelled);
+                }
+                next = lines.next_line() => {
+                    let Some(line) = next.map_err(|e| format!("read codex stdout: {e}"))? else {
+                        let status = child.wait().await.ok();
+                        if status.is_some_and(|s| s.success()) && saw_delta {
+                            record_message(entry, "assistant", turn_output);
+                            return Ok(RunFinish::Succeeded);
+                        }
+                        return Err("codex app-server exited before completing the turn".to_string());
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+
+                    // Server-initiated JSON-RPC request (has both `id` and `method`).
+                    if let (Some(req_id), Some(method)) = (msg.get("id").cloned(), msg.get("method").and_then(Value::as_str)) {
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+                        if method.contains("requestApproval") {
+                            let server_name = params
+                                .get("server")
+                                .or_else(|| params.get("serverName"))
+                                .or_else(|| params.pointer("/toolCall/server"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let tool_name = params
+                                .get("tool")
+                                .or_else(|| params.get("toolName"))
+                                .or_else(|| params.pointer("/toolCall/name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let is_mcp_homestead = method.to_ascii_lowercase().contains("mcp")
+                                && (server_name.eq_ignore_ascii_case("homestead")
+                                    || is_homestead_mcp_tool(tool_name));
+                            let decision = if is_mcp_homestead { "accept" } else { "decline" };
+                            emit_event(
+                                entry,
+                                "permission",
+                                Some(format!("{method}: {decision}")),
+                                if tool_name.is_empty() { None } else { Some(tool_name.to_string()) },
+                                Some(decision.into()),
+                                None,
+                            );
+                            let _ = send_json_line(&mut stdin, &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "decision": decision }
+                            })).await;
+                        } else {
+                            let _ = send_json_line(&mut stdin, &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32601, "message": format!("unsupported client method {method}") }
+                            })).await;
+                        }
+                        continue;
+                    }
+
+                    // Server notifications.
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+                        match method {
+                            "item/agentMessage/delta" | "agentMessage/delta" => {
+                                let delta = params
+                                    .get("delta")
+                                    .or_else(|| params.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if !delta.is_empty() {
+                                    saw_delta = true;
+                                    turn_output.push_str(delta);
+                                    emit_event(entry, "delta", Some(delta.to_string()), None, None, None);
+                                }
+                            }
+                            "item/started" | "item/completed" => {
+                                let item = params.get("item").unwrap_or(&params);
+                                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                                let status = if method == "item/started" { "in_progress" } else { "completed" };
+                                if item_type == "agentMessage" && method == "item/completed" {
+                                    if !saw_delta {
+                                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                                            if !text.is_empty() {
+                                                saw_delta = true;
+                                                turn_output.push_str(text);
+                                                emit_event(entry, "delta", Some(text.to_string()), None, None, None);
+                                            }
+                                        }
+                                    }
+                                } else if item_type.contains("mcp") || item_type.contains("Tool") || item_type.contains("tool") {
+                                    let tool_name = item
+                                        .get("tool")
+                                        .or_else(|| item.get("name"))
+                                        .or_else(|| item.get("toolName"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(item_type);
+                                    emit_event(
+                                        entry,
+                                        "tool",
+                                        None,
+                                        Some(tool_name.to_string()),
+                                        Some(status.to_string()),
+                                        item.get("result").cloned(),
+                                    );
+                                }
+                            }
+                            "turn/completed" => {
+                                let status = params
+                                    .pointer("/turn/status")
+                                    .or_else(|| params.get("status"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("completed");
+                                match status {
+                                    "interrupted" | "cancelled" => {
+                                        kill_child_cleanly(&mut child).await;
+                                        return Ok(RunFinish::Cancelled);
+                                    }
+                                    "failed" => {
+                                        let err = params
+                                            .pointer("/turn/error/message")
+                                            .or_else(|| params.pointer("/error/message"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("codex turn failed");
+                                        kill_child_cleanly(&mut child).await;
+                                        return Err(err.to_string());
+                                    }
+                                    _ => break true,
+                                }
+                            }
+                            "turn/failed" | "error" => {
+                                let err = params
+                                    .pointer("/error/message")
+                                    .or_else(|| params.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("codex turn failed");
+                                kill_child_cleanly(&mut child).await;
+                                return Err(err.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        };
+
+        if !turn_finished || !interactive {
+            record_message(entry, "assistant", turn_output);
+            kill_child_cleanly(&mut child).await;
+            return Ok(RunFinish::Succeeded);
+        }
+
+        emit_turn_done(entry, turn_output);
+
         tokio::select! {
             _ = cancel.cancelled() => {
-                let mut params = json!({ "threadId": thread_id });
-                if let Some(ref tid) = turn_id {
-                    params["turnId"] = json!(tid);
-                }
-                let _ = send_json_line(&mut stdin, &json!({
-                    "jsonrpc": "2.0",
-                    "id": 99,
-                    "method": "turn/interrupt",
-                    "params": params
-                })).await;
-                let _ = tokio::time::timeout(CANCEL_GRACE, child.wait()).await;
                 kill_child_cleanly(&mut child).await;
                 return Ok(RunFinish::Cancelled);
             }
-            next = lines.next_line() => {
-                let Some(line) = next.map_err(|e| format!("read codex stdout: {e}"))? else {
-                    let status = child.wait().await.ok();
-                    if status.is_some_and(|s| s.success()) && saw_delta {
+            _ = tokio::time::sleep(IDLE_SESSION_TIMEOUT) => {
+                kill_child_cleanly(&mut child).await;
+                return Ok(RunFinish::Succeeded);
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::Reply(next_prompt)) => {
+                        record_message(entry, "user", next_prompt.clone());
+                        emit_event(entry, "user_message", Some(next_prompt.clone()), None, None, None);
+                        set_state(entry, "running", None);
+                        emit_event(entry, "status", Some("Working on your follow-up…".into()), None, Some("running".into()), None);
+                        current_prompt = next_prompt;
+                    }
+                    Some(SessionCmd::Close) | None => {
+                        kill_child_cleanly(&mut child).await;
                         return Ok(RunFinish::Succeeded);
-                    }
-                    return Err("codex app-server exited before completing the turn".to_string());
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-
-                // Server-initiated JSON-RPC request (has both `id` and `method`).
-                if let (Some(req_id), Some(method)) = (msg.get("id").cloned(), msg.get("method").and_then(Value::as_str)) {
-                    let params = msg.get("params").cloned().unwrap_or(json!({}));
-                    if method.contains("requestApproval") {
-                        let server_name = params
-                            .get("server")
-                            .or_else(|| params.get("serverName"))
-                            .or_else(|| params.pointer("/toolCall/server"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let tool_name = params
-                            .get("tool")
-                            .or_else(|| params.get("toolName"))
-                            .or_else(|| params.pointer("/toolCall/name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        let is_mcp_homestead = method.to_ascii_lowercase().contains("mcp")
-                            && (server_name.eq_ignore_ascii_case("homestead")
-                                || is_homestead_mcp_tool(tool_name));
-                        let decision = if is_mcp_homestead { "accept" } else { "decline" };
-                        emit_event(
-                            entry,
-                            "permission",
-                            Some(format!("{method}: {decision}")),
-                            if tool_name.is_empty() { None } else { Some(tool_name.to_string()) },
-                            Some(decision.into()),
-                            None,
-                        );
-                        let _ = send_json_line(&mut stdin, &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": { "decision": decision }
-                        })).await;
-                    } else {
-                        let _ = send_json_line(&mut stdin, &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": { "code": -32601, "message": format!("unsupported client method {method}") }
-                        })).await;
-                    }
-                    continue;
-                }
-
-                // Server notifications.
-                if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                    let params = msg.get("params").cloned().unwrap_or(json!({}));
-                    match method {
-                        "item/agentMessage/delta" | "agentMessage/delta" => {
-                            let delta = params
-                                .get("delta")
-                                .or_else(|| params.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if !delta.is_empty() {
-                                saw_delta = true;
-                                emit_event(entry, "delta", Some(delta.to_string()), None, None, None);
-                            }
-                        }
-                        "item/started" | "item/completed" => {
-                            let item = params.get("item").unwrap_or(&params);
-                            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-                            let status = if method == "item/started" { "in_progress" } else { "completed" };
-                            if item_type == "agentMessage" && method == "item/completed" {
-                                if !saw_delta {
-                                    if let Some(text) = item.get("text").and_then(Value::as_str) {
-                                        if !text.is_empty() {
-                                            saw_delta = true;
-                                            emit_event(entry, "delta", Some(text.to_string()), None, None, None);
-                                        }
-                                    }
-                                }
-                            } else if item_type.contains("mcp") || item_type.contains("Tool") || item_type.contains("tool") {
-                                let tool_name = item
-                                    .get("tool")
-                                    .or_else(|| item.get("name"))
-                                    .or_else(|| item.get("toolName"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(item_type);
-                                emit_event(
-                                    entry,
-                                    "tool",
-                                    None,
-                                    Some(tool_name.to_string()),
-                                    Some(status.to_string()),
-                                    item.get("result").cloned(),
-                                );
-                            }
-                        }
-                        "turn/completed" => {
-                            let status = params
-                                .pointer("/turn/status")
-                                .or_else(|| params.get("status"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("completed");
-                            kill_child_cleanly(&mut child).await;
-                            return match status {
-                                "interrupted" | "cancelled" => Ok(RunFinish::Cancelled),
-                                "failed" => {
-                                    let err = params
-                                        .pointer("/turn/error/message")
-                                        .or_else(|| params.pointer("/error/message"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("codex turn failed");
-                                    Err(err.to_string())
-                                }
-                                _ => Ok(RunFinish::Succeeded),
-                            };
-                        }
-                        "turn/failed" | "error" => {
-                            let err = params
-                                .pointer("/error/message")
-                                .or_else(|| params.get("message"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("codex turn failed");
-                            kill_child_cleanly(&mut child).await;
-                            return Err(err.to_string());
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -1577,6 +1925,8 @@ async fn run_gemini_acp(
     mcp_url: &str,
     ephemeral_token: &str,
     prompt: &str,
+    interactive: bool,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
     cancel: &CancellationToken,
 ) -> Result<RunFinish, String> {
     let mut cmd = Command::new(bin);
@@ -1664,180 +2014,225 @@ async fn run_gemini_acp(
         .ok_or_else(|| "gemini session/new did not return a sessionId".to_string())?
         .to_string();
 
-    // 3. session/prompt
-    send_json_line(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": prompt }]
-            }
-        }),
-    )
-    .await?;
+    let mut next_rpc_id: u64 = 3;
+    let mut current_prompt = prompt.to_string();
 
     loop {
+        let prompt_rpc_id = next_rpc_id;
+        next_rpc_id += 1;
+
+        // 3. session/prompt
+        send_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": prompt_rpc_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": current_prompt }]
+                }
+            }),
+        )
+        .await?;
+
+        let mut turn_output = String::new();
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = send_json_line(&mut stdin, &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": session_id }
+                    })).await;
+                    let _ = tokio::time::timeout(CANCEL_GRACE, child.wait()).await;
+                    kill_child_cleanly(&mut child).await;
+                    return Ok(RunFinish::Cancelled);
+                }
+                next = lines.next_line() => {
+                    let Some(line) = next.map_err(|e| format!("read gemini stdout: {e}"))? else {
+                        return Err("gemini --acp exited before completing session/prompt".to_string());
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+
+                    // Distinguish server-initiated JSON-RPC requests (`method` + `id`)
+                    // from the response to our `session/prompt` (`id == prompt_rpc_id`, no `method`).
+                    if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+                        if let Some(req_id) = msg.get("id").cloned() {
+                            if method == "session/request_permission" {
+                                let tc = params.get("toolCall").cloned().unwrap_or(json!({}));
+                                let title = tc.get("title").and_then(Value::as_str).unwrap_or("");
+                                let tc_kind = tc.get("kind").and_then(Value::as_str).unwrap_or("");
+                                let options = params
+                                    .get("options")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+
+                                // Allow ONLY Homestead MCP tools; deny host shell/file mutations.
+                                let forbidden_host_kind = matches!(
+                                    tc_kind,
+                                    "execute" | "edit" | "delete" | "move"
+                                );
+                                let allowed = !forbidden_host_kind && is_homestead_mcp_tool(title);
+
+                                let outcome = if allowed {
+                                    let opt_id = options
+                                        .iter()
+                                        .find(|o| o.get("kind").and_then(Value::as_str) == Some("allow_once"))
+                                        .or_else(|| {
+                                            options.iter().find(|o| {
+                                                o.get("optionId")
+                                                    .and_then(Value::as_str)
+                                                    .is_some_and(|id| id.contains("proceed_once") || id.contains("allow"))
+                                            })
+                                        })
+                                        .and_then(|o| o.get("optionId").and_then(Value::as_str));
+                                    if let Some(id) = opt_id {
+                                        json!({ "outcome": "selected", "optionId": id })
+                                    } else {
+                                        json!({ "outcome": "cancelled" })
+                                    }
+                                } else {
+                                    let reject_id = options
+                                        .iter()
+                                        .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject_once"))
+                                        .and_then(|o| o.get("optionId").and_then(Value::as_str));
+                                    if let Some(id) = reject_id {
+                                        json!({ "outcome": "selected", "optionId": id })
+                                    } else {
+                                        json!({ "outcome": "cancelled" })
+                                    }
+                                };
+                                emit_event(
+                                    entry,
+                                    "permission",
+                                    Some(format!(
+                                        "{}: {}",
+                                        if title.is_empty() { "tool" } else { title },
+                                        if allowed { "allowed" } else { "denied" }
+                                    )),
+                                    if title.is_empty() { None } else { Some(title.to_string()) },
+                                    Some(if allowed { "allowed" } else { "denied" }.into()),
+                                    None,
+                                );
+                                let _ = send_json_line(&mut stdin, &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": { "outcome": outcome }
+                                })).await;
+                            } else {
+                                let _ = send_json_line(&mut stdin, &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": { "code": -32601, "message": format!("unsupported client method {method}") }
+                                })).await;
+                            }
+                        } else if method == "session/update" {
+                            let update = params.get("update").unwrap_or(&params);
+                            let kind_name = update
+                                .get("sessionUpdate")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            match kind_name {
+                                "agent_message_chunk" => {
+                                    let text = update
+                                        .pointer("/content/text")
+                                        .or_else(|| update.get("text"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !text.is_empty() {
+                                        turn_output.push_str(text);
+                                        emit_event(entry, "delta", Some(text.to_string()), None, None, None);
+                                    }
+                                }
+                                "tool_call" | "tool_call_update" => {
+                                    let title = update
+                                        .get("title")
+                                        .or_else(|| update.get("toolCallId"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool");
+                                    let status = update
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("in_progress");
+                                    emit_event(
+                                        entry,
+                                        "tool",
+                                        None,
+                                        Some(title.to_string()),
+                                        Some(status.to_string()),
+                                        update.get("content").cloned(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Response to `session/prompt` (id == prompt_rpc_id).
+                    if msg.get("id").and_then(Value::as_u64) == Some(prompt_rpc_id) {
+                        if let Some(err) = msg.get("error") {
+                            let detail = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("gemini session/prompt failed");
+                            kill_child_cleanly(&mut child).await;
+                            return Err(detail.to_string());
+                        }
+                        let stop = msg
+                            .pointer("/result/stopReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("end_turn");
+                        if stop == "cancelled" {
+                            kill_child_cleanly(&mut child).await;
+                            return Ok(RunFinish::Cancelled);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !interactive {
+            record_message(entry, "assistant", turn_output);
+            kill_child_cleanly(&mut child).await;
+            return Ok(RunFinish::Succeeded);
+        }
+
+        emit_turn_done(entry, turn_output);
+
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = send_json_line(&mut stdin, &json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": session_id }
-                })).await;
-                let _ = tokio::time::timeout(CANCEL_GRACE, child.wait()).await;
                 kill_child_cleanly(&mut child).await;
                 return Ok(RunFinish::Cancelled);
             }
-            next = lines.next_line() => {
-                let Some(line) = next.map_err(|e| format!("read gemini stdout: {e}"))? else {
-                    return Err("gemini --acp exited before completing session/prompt".to_string());
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-
-                // Distinguish server-initiated JSON-RPC requests (`method` + `id`)
-                // from the response to our `session/prompt` (`id == 3`, no `method`).
-                if let Some(method) = msg.get("method").and_then(Value::as_str) {
-                    let params = msg.get("params").cloned().unwrap_or(json!({}));
-                    if let Some(req_id) = msg.get("id").cloned() {
-                        if method == "session/request_permission" {
-                            let tc = params.get("toolCall").cloned().unwrap_or(json!({}));
-                            let title = tc.get("title").and_then(Value::as_str).unwrap_or("");
-                            let tc_kind = tc.get("kind").and_then(Value::as_str).unwrap_or("");
-                            let options = params
-                                .get("options")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default();
-
-                            // Allow ONLY Homestead MCP tools; deny host shell/file mutations.
-                            let forbidden_host_kind = matches!(
-                                tc_kind,
-                                "execute" | "edit" | "delete" | "move"
-                            );
-                            let allowed = !forbidden_host_kind && is_homestead_mcp_tool(title);
-
-                            let outcome = if allowed {
-                                let opt_id = options
-                                    .iter()
-                                    .find(|o| o.get("kind").and_then(Value::as_str) == Some("allow_once"))
-                                    .or_else(|| {
-                                        options.iter().find(|o| {
-                                            o.get("optionId")
-                                                .and_then(Value::as_str)
-                                                .is_some_and(|id| id.contains("proceed_once") || id.contains("allow"))
-                                        })
-                                    })
-                                    .and_then(|o| o.get("optionId").and_then(Value::as_str));
-                                if let Some(id) = opt_id {
-                                    json!({ "outcome": "selected", "optionId": id })
-                                } else {
-                                    json!({ "outcome": "cancelled" })
-                                }
-                            } else {
-                                let reject_id = options
-                                    .iter()
-                                    .find(|o| o.get("kind").and_then(Value::as_str) == Some("reject_once"))
-                                    .and_then(|o| o.get("optionId").and_then(Value::as_str));
-                                if let Some(id) = reject_id {
-                                    json!({ "outcome": "selected", "optionId": id })
-                                } else {
-                                    json!({ "outcome": "cancelled" })
-                                }
-                            };
-                            emit_event(
-                                entry,
-                                "permission",
-                                Some(format!(
-                                    "{}: {}",
-                                    if title.is_empty() { "tool" } else { title },
-                                    if allowed { "allowed" } else { "denied" }
-                                )),
-                                if title.is_empty() { None } else { Some(title.to_string()) },
-                                Some(if allowed { "allowed" } else { "denied" }.into()),
-                                None,
-                            );
-                            let _ = send_json_line(&mut stdin, &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": { "outcome": outcome }
-                            })).await;
-                        } else {
-                            let _ = send_json_line(&mut stdin, &json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": { "code": -32601, "message": format!("unsupported client method {method}") }
-                            })).await;
-                        }
-                    } else if method == "session/update" {
-                        let update = params.get("update").unwrap_or(&params);
-                        let kind_name = update
-                            .get("sessionUpdate")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        match kind_name {
-                            "agent_message_chunk" => {
-                                let text = update
-                                    .pointer("/content/text")
-                                    .or_else(|| update.get("text"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if !text.is_empty() {
-                                    emit_event(entry, "delta", Some(text.to_string()), None, None, None);
-                                }
-                            }
-                            "tool_call" | "tool_call_update" => {
-                                let title = update
-                                    .get("title")
-                                    .or_else(|| update.get("toolCallId"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool");
-                                let status = update
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("in_progress");
-                                emit_event(
-                                    entry,
-                                    "tool",
-                                    None,
-                                    Some(title.to_string()),
-                                    Some(status.to_string()),
-                                    update.get("content").cloned(),
-                                );
-                            }
-                            _ => {}
-                        }
+            _ = tokio::time::sleep(IDLE_SESSION_TIMEOUT) => {
+                kill_child_cleanly(&mut child).await;
+                return Ok(RunFinish::Succeeded);
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::Reply(next_prompt)) => {
+                        record_message(entry, "user", next_prompt.clone());
+                        emit_event(entry, "user_message", Some(next_prompt.clone()), None, None, None);
+                        set_state(entry, "running", None);
+                        emit_event(entry, "status", Some("Working on your follow-up…".into()), None, Some("running".into()), None);
+                        current_prompt = next_prompt;
                     }
-                    continue;
-                }
-
-                // Response to `session/prompt` (id == 3).
-                if msg.get("id").and_then(Value::as_u64) == Some(3) {
-                    kill_child_cleanly(&mut child).await;
-                    if let Some(err) = msg.get("error") {
-                        let detail = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("gemini session/prompt failed");
-                        return Err(detail.to_string());
+                    Some(SessionCmd::Close) | None => {
+                        kill_child_cleanly(&mut child).await;
+                        return Ok(RunFinish::Succeeded);
                     }
-                    let stop = msg
-                        .pointer("/result/stopReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("end_turn");
-                    return if stop == "cancelled" {
-                        Ok(RunFinish::Cancelled)
-                    } else {
-                        Ok(RunFinish::Succeeded)
-                    };
                 }
             }
         }

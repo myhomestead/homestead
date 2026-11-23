@@ -556,17 +556,17 @@ function mountHomeBar(doc, hub, doFetch, storage) {
     ":host{display:block;position:sticky;top:0;z-index:2147483647;font:14px/1.3 -apple-system,system-ui,sans-serif;--hs-bar-accent:#2f6f4e;}" +
     ".bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 14px;" +
     "background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);border-bottom:1px solid #E2E5DF;color:#1C2328;}" +
-    ".left{display:flex;align-items:center;gap:12px;min-width:0;}" +
+    ".left,.actions{display:flex;align-items:center;gap:10px;min-width:0;}" +
     "a{color:var(--hs-bar-accent);text-decoration:none;font-weight:600;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}" +
     "a:hover{opacity:0.82;}" +
-    ".apps-link{font-size:13px;font-weight:500;color:#5A6470;padding:3px 9px;border-radius:999px;background:#F1F3EF;}" +
-    ".apps-link:hover{color:#1C2328;opacity:1;}" +
+    ".apps-link,.tweak{font-size:13px;font-weight:500;color:#5A6470;padding:3px 9px;border-radius:999px;background:#F1F3EF;}" +
+    ".apps-link:hover,.tweak:hover{color:#1C2328;opacity:1;}" +
     "button{background:none;border:0;color:#5A6470;font:inherit;cursor:pointer;padding:2px 6px;border-radius:6px;}" +
     "button:hover{background:#F1F3EF;color:#1C2328;}" +
     "@media (prefers-color-scheme: dark){" +
     ".bar{background:rgba(28,34,31,0.92);border-bottom-color:#2C3530;color:#EEF2EE;}" +
-    ".apps-link{background:#242B27;color:#9BA6A0;}" +
-    ".apps-link:hover{color:#EEF2EE;}" +
+    ".apps-link,.tweak{background:#242B27;color:#9BA6A0;}" +
+    ".apps-link:hover,.tweak:hover{color:#EEF2EE;}" +
     "button{color:#9BA6A0;}" +
     "button:hover{background:#242B27;color:#EEF2EE;}" +
     "}";
@@ -581,6 +581,24 @@ function mountHomeBar(doc, hub, doFetch, storage) {
   appsLink.className = "apps-link";
   appsLink.href = `${hub}/#/apps`;
   appsLink.textContent = "Apps";
+  const actions = doc.createElement("div");
+  actions.className = "actions";
+  try {
+    const loc = doc.defaultView && doc.defaultView.location;
+    const host = (loc && loc.hostname) || "";
+    const sub = host.split(".apps.")[0] || "";
+    const isSandbox = sub.includes("--sb");
+    const isShare = Boolean(loc && new URLSearchParams(loc.search || "").get("share"));
+    if (sub && host.includes(".apps.") && !isSandbox && !isShare) {
+      const tweak = doc.createElement("a");
+      tweak.className = "tweak";
+      const curPath = (loc && loc.pathname) || "/";
+      tweak.href = `${hub}/#/studio?mode=change&app=${encodeURIComponent(sub)}&path=${encodeURIComponent(curPath)}`;
+      tweak.textContent = "Tweak";
+      tweak.title = "Customize or fix this app with AI";
+      actions.append(tweak);
+    }
+  } catch (_) { /* ignore */ }
   const close = doc.createElement("button");
   close.type = "button";
   close.title = "Hide bar";
@@ -591,7 +609,8 @@ function mountHomeBar(doc, hub, doFetch, storage) {
     host.remove();
   });
   left.append(link, appsLink);
-  bar.append(left, close);
+  actions.append(close);
+  bar.append(left, actions);
   root.append(style, bar);
   doc.body.prepend(host);
   // Fill in the household's real name, emblem, and accent asynchronously without blocking app render.

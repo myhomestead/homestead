@@ -100,10 +100,31 @@ fn tools() -> Value {
             "copy_apps": {"type": "boolean", "description": "Install the real Homestead's apps (code only). Default true."},
             "sample_data": {"type": "boolean", "description": "Default true."},
             "ai_mode": {"type": "string", "enum": ["stub", "live"], "description": "AI mode inside the sandbox: \"stub\" (default, offline deterministic) or \"live\" (capped at 5 calls)."}}}},
+        {"name": "get_app_files",
+         "description": "Read an installed app's manifest and bundle files (UTF-8 text files and base64 binary files). Pass sandbox to read an app from a sandbox instead of the real Homestead.",
+         "inputSchema": {"type": "object", "required": ["app"], "properties": {
+            "app": {"type": "string", "description": "App id (e.g. grocery-list or apps/grocery-list)."},
+            "sandbox": {"type": "string", "description": "Optional sandbox id to read the app bundle from instead of the real Homestead."}}}},
+        {"name": "list_registry_apps",
+         "description": "List apps available in the configured GitHub App Registries (with offline built-in fallback), including id, display_name, summary, category, collections, and version.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "get_registry_app_files",
+         "description": "Download and SHA-256 verify a web app bundle from the configured GitHub App Registry (or built-in fallback) so you can inspect or remix it.",
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string", "description": "Registry app id."}}}},
         {"name": "sandbox_install",
          "description": "Install or upgrade an app in a sandbox. Bump the version for each new install.",
          "inputSchema": {"type": "object", "required": ["sandbox", "files"], "properties": {
             "sandbox": {"type": "string"}, "files": files, "binary_files": binary}}},
+        {"name": "sandbox_patch_files",
+         "description": "Incrementally update or delete specific files of an app already installed in a sandbox, auto-bumping the patch version in manifest.json when needed, and reinstall it.",
+         "inputSchema": {"type": "object", "required": ["sandbox", "app"], "properties": {
+            "sandbox": {"type": "string"},
+            "app": {"type": "string", "description": "Installed app id inside the sandbox."},
+            "files": {"type": "object", "description": "Text files to add or replace by path.", "additionalProperties": {"type": "string"}},
+            "binary_files": binary,
+            "delete": {"type": "array", "items": {"type": "string"}, "description": "File paths to remove from the bundle."},
+            "bump_version": {"type": "boolean", "description": "Automatically bump the semver patch version in manifest.json if not already raised (default true)."}}}},
         {"name": "sandbox_run_handler",
          "description": "Run one of an installed app's handlers in a sandbox and get its result, logs or error.",
          "inputSchema": {"type": "object", "required": ["sandbox", "app", "handler"], "properties": {
@@ -125,12 +146,14 @@ fn tools() -> Value {
         {"name": "sandbox_preview",
          "description": "Fetch one of an app's pages from the sandbox (raw, no JavaScript run), plus a link that opens it in a browser already signed in, with the page's API calls going to the sandbox.",
          "inputSchema": {"type": "object", "required": ["sandbox", "app"], "properties": {
-            "sandbox": {"type": "string"}, "app": {"type": "string"}, "path": {"type": "string", "description": "Default: the entry page."}}}},
+            "sandbox": {"type": "string"}, "app": {"type": "string"}, "path": {"type": "string", "description": "Default: the entry page."},
+            "as": {"type": "string", "description": "Optional sandbox person for the signed preview link, e.g. people/sandbox-admin (default), people/sam (member), or people/june (guest)."}}}},
         {"name": "propose_app",
          "description": "Propose installing or upgrading the app on the real Homestead. An admin reviews and approves it.",
          "inputSchema": {"type": "object", "required": ["title", "files"], "properties": {
             "title": {"type": "string"}, "summary": {"type": "string", "description": "What it does and why, for the admin."},
-            "files": files, "binary_files": binary}}},
+            "files": files, "binary_files": binary,
+            "sandbox_preview_url": {"type": "string", "description": "Optional sandbox preview URL from sandbox_preview so the admin can try the app live while reviewing the proposal."}}}},
         {"name": "propose_changes",
          "description": "Propose record changes on the real Homestead: [{op: create, collection, id?, body} | {op: update, path, patch} | {op: delete, path}].",
          "inputSchema": {"type": "object", "required": ["title", "changes"], "properties": {
@@ -139,7 +162,7 @@ fn tools() -> Value {
          "description": "See a proposal's state: open, applied, rejected (with the reason), failed or reverted.",
          "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}},
         {"name": "list_agent_tasks",
-         "description": "List queued agent tasks waiting for an AI assistant (app build requests, schema meshing handoffs, breaking schema migrations, or custom requests) with full structured context.",
+         "description": "List queued agent tasks waiting for an AI assistant (app build requests, app changes, remixes, schema meshing handoffs, breaking schema migrations, or custom requests) with full structured context.",
          "inputSchema": {"type": "object", "properties": {
             "state": {"type": "string", "enum": ["open", "claimed", "done", "dismissed", "all"], "description": "Filter by task state. Defaults to \"open\"."}}}},
         {"name": "claim_agent_task",
@@ -165,8 +188,12 @@ pub const TOOL_NAMES: &[&str] = &[
     "propose_binding",
     "list_records",
     "validate_app",
+    "get_app_files",
+    "list_registry_apps",
+    "get_registry_app_files",
     "create_sandbox",
     "sandbox_install",
+    "sandbox_patch_files",
     "sandbox_run_handler",
     "sandbox_call",
     "sandbox_open_share",
@@ -692,6 +719,172 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             }
             Ok(out)
         }
+        "get_app_files" => {
+            require_scope(who, "schema:read")?;
+            let raw_app = s(args, "app")?;
+            let app_id = raw_app.strip_prefix("apps/").unwrap_or(raw_app).trim();
+            let (files, manifest) = if let Some(sb) = args
+                .get("sandbox")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let child = hub.sandboxes.hub_for(sb, who).map_err(|e| e.0)?;
+                (child.store.app_bundle(app_id)?, child.store.manifest(app_id)?)
+            } else {
+                (hub.store.app_bundle(app_id)?, hub.store.manifest(app_id)?)
+            };
+            let (text_files, binary_files) = encode_bundle_files(&files);
+            let mut out = json!({
+                "id": app_id,
+                "version": manifest.as_ref().map(|m| m.version.clone()),
+                "manifest": manifest,
+                "files": text_files,
+            });
+            if !binary_files.is_empty() {
+                out["binary_files"] = Value::Object(binary_files);
+            }
+            Ok(out)
+        }
+        "list_registry_apps" => {
+            require_scope(who, "schema:read")?;
+            let (sources, catalog) = crate::registry::load_catalog(hub)
+                .await
+                .map_err(|e| e.0)?;
+            let apps: Vec<Value> = catalog
+                .apps
+                .into_iter()
+                .map(|item| {
+                    let e = item.entry;
+                    json!({
+                        "id": e.id,
+                        "display_name": e.display_name,
+                        "kind": e.kind,
+                        "summary": e.summary,
+                        "category": e.category,
+                        "tags": e.tags,
+                        "collections": e.collections,
+                        "version": e.version,
+                        "author": e.author,
+                        "registry_source": item.registry_source,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "sources": sources,
+                "offline": catalog.offline,
+                "apps": apps,
+            }))
+        }
+        "get_registry_app_files" => {
+            require_scope(who, "schema:read")?;
+            let id = s(args, "id")?;
+            let (entry, files, manifest) = crate::registry::load_verified_bundle(hub, id)
+                .await
+                .map_err(|e| e.0)?;
+            let (text_files, binary_files) = encode_bundle_files(&files);
+            let mut out = json!({
+                "entry": entry,
+                "manifest": manifest,
+                "files": text_files,
+            });
+            if !binary_files.is_empty() {
+                out["binary_files"] = Value::Object(binary_files);
+            }
+            Ok(out)
+        }
+        "sandbox_patch_files" => {
+            let sandbox = s(args, "sandbox")?;
+            let raw_app = s(args, "app")?;
+            let app_id = raw_app.strip_prefix("apps/").unwrap_or(raw_app).trim();
+            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
+            let mut bundle = child.store.app_bundle(app_id)?;
+            let old_version = child
+                .store
+                .manifest(app_id)?
+                .map(|m| m.version)
+                .unwrap_or_else(|| "0.1.0".into());
+
+            if let Some(deletes) = args.get("delete").and_then(Value::as_array) {
+                for p in deletes {
+                    let path = p
+                        .as_str()
+                        .ok_or_else(|| Error::invalid("delete entries must be strings"))?;
+                    bundle.remove(path);
+                }
+            }
+            if let Some(map) = args.get("files").and_then(Value::as_object) {
+                for (k, v) in map {
+                    let text = v
+                        .as_str()
+                        .ok_or_else(|| Error::invalid(format!("files.{k} must be a string")))?;
+                    bundle.insert(k.clone(), text.as_bytes().to_vec());
+                }
+            }
+            if let Some(map) = args.get("binary_files").and_then(Value::as_object) {
+                for (k, v) in map {
+                    let b64 = v.as_str().ok_or_else(|| {
+                        Error::invalid(format!("binary_files.{k} must be base64"))
+                    })?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|_| {
+                            Error::invalid(format!("binary_files.{k} isn't valid base64"))
+                        })?;
+                    bundle.insert(k.clone(), bytes);
+                }
+            }
+
+            let bump = args
+                .get("bump_version")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if bump {
+                if let Some(manifest_bytes) = bundle.get("manifest.json") {
+                    if let Ok(mut manifest_json) = serde_json::from_slice::<Value>(manifest_bytes) {
+                        let new_ver = manifest_json
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&old_version);
+                        if homestead_core::app::version_key(new_ver)
+                            <= homestead_core::app::version_key(&old_version)
+                        {
+                            manifest_json["version"] = json!(bump_semver_patch(&old_version));
+                            let pretty = serde_json::to_vec_pretty(&manifest_json)
+                                .map_err(|e| Error::Internal(e.to_string()))?;
+                            bundle.insert("manifest.json".into(), pretty);
+                        }
+                    }
+                }
+            }
+
+            let mut encoded = serde_json::Map::new();
+            for (k, bytes) in &bundle {
+                encoded.insert(
+                    k.clone(),
+                    json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                );
+            }
+            let body = json!({ "files": encoded });
+            let (_, mut out) = sandbox_request(
+                hub,
+                who,
+                sandbox,
+                "POST",
+                "apps:install",
+                Some(body),
+            )
+            .await?;
+            let installed_id = out
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or(app_id)
+                .to_string();
+            if let Ok(url) = signed_preview_as(hub, who, sandbox, &installed_id, "/", None) {
+                out["preview_url"] = url.into();
+            }
+            Ok(out)
+        }
         "sandbox_run_handler" => {
             let sandbox = s(args, "sandbox")?;
             let body = json!({"handler": s(args, "handler")?, "input": args.get("input").cloned().unwrap_or(Value::Null)});
@@ -733,6 +926,7 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
         "sandbox_preview" => {
             let sandbox = s(args, "sandbox")?;
             let app = s(args, "app")?;
+            let as_person = args.get("as").and_then(Value::as_str);
             let (router, _) = hub.sandboxes.open_for(sandbox, who).map_err(|e| e.0)?;
             let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
             let path = if path.starts_with('/') {
@@ -767,7 +961,7 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                 "status": status,
                 "content_type": content_type,
                 "content": String::from_utf8_lossy(&bytes),
-                "url": signed_preview(hub, who, sandbox, app, &path)
+                "url": signed_preview_as(hub, who, sandbox, app, &path, as_person)
                     .unwrap_or_else(|_| format!("{}/", hub.origin())),
             }))
         }
@@ -785,6 +979,11 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             .into();
             body["title"] = s(args, "title")?.into();
             body["summary"] = args.get("summary").cloned().unwrap_or_else(|| "".into());
+            if name == "propose_app" {
+                if let Some(u) = args.get("sandbox_preview_url").and_then(Value::as_str) {
+                    body["sandbox_preview_url"] = json!(u);
+                }
+            }
             crate::proposals::propose(hub, who, &body).map_err(|e| e.0)
         }
         "sandbox_open_share" => {
@@ -859,8 +1058,34 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
     }
 }
 
-/// A preview link that signs the page in as the sandbox's admin, so it
-/// works in a browser straight away.
+fn encode_bundle_files(
+    files: &homestead_core::app::Files,
+) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    let mut text = serde_json::Map::new();
+    let mut bin = serde_json::Map::new();
+    for (path, bytes) in files {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                text.insert(path.clone(), Value::String(s.to_string()));
+            }
+            Err(_) => {
+                bin.insert(
+                    path.clone(),
+                    Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                );
+            }
+        }
+    }
+    (text, bin)
+}
+
+fn bump_semver_patch(v: &str) -> String {
+    let (maj, min, pat) = homestead_core::app::version_key(v);
+    format!("{maj}.{min}.{}", pat.saturating_add(1))
+}
+
+/// A preview link that signs the page in as the sandbox's admin (or a chosen
+/// sandbox person), so it works in a browser straight away.
 fn signed_preview(
     hub: &Hub,
     who: &Principal,
@@ -868,8 +1093,23 @@ fn signed_preview(
     app: &str,
     path: &str,
 ) -> Result<String> {
+    signed_preview_as(hub, who, sandbox, app, path, None)
+}
+
+pub(crate) fn signed_preview_as(
+    hub: &Hub,
+    who: &Principal,
+    sandbox: &str,
+    app: &str,
+    path: &str,
+    person: Option<&str>,
+) -> Result<String> {
     let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
-    let token = child.store.issue_page_token(app, "people/sandbox-admin")?;
+    let who_path = person
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("people/sandbox-admin");
+    let token = child.store.issue_page_token(app, who_path)?;
     Ok(format!(
         "{}{path}#homestead_token={}",
         child.app_origin(app),
@@ -940,6 +1180,12 @@ fn prompts() -> Value {
          "arguments": [
             {"name": "app", "description": "The app's id", "required": true},
             {"name": "change", "description": "What should be different", "required": true}]},
+        {"name": "remix_app", "title": "Remix a Homestead or registry app",
+         "description": "Clone an installed or registry app and customize it for your family",
+         "arguments": [
+            {"name": "source_app", "description": "The installed or registry app id to remix", "required": true},
+            {"name": "idea", "description": "How you want to customize or reshape it", "required": true},
+            {"name": "mode", "description": "Optional: \"new_app\" (default, fork with a new id) or \"keep_data\" (mesh with existing collections)", "required": false}]},
         {"name": "mesh_apps", "title": "Connect two Homestead apps",
          "description": "Mesh overlapping app schemas via declarative bindings or build a reactive Bridge handler using triggers and homestead.links",
          "arguments": [
@@ -957,14 +1203,28 @@ fn prompt(name: &str, args: &Value) -> Option<Value> {
     };
     let text = match name {
         "build_app" => format!(
-            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: inspect describe_homestead and list_schemas (apps declare their own collections in manifest.json; only people and blobs are built in), start from the closest example, build and test in a sandbox (as a member and a guest too), fix every steward warning, show me the preview link and the permission list in plain words, then propose it.",
+            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: inspect describe_homestead and list_schemas (apps declare their own collections in manifest.json; only people and blobs are built in), start from the closest example or registry app (get_example / list_registry_apps), build and test in a sandbox (as a member and a guest too), fix every steward warning, show me the preview link and the permission list in plain words, then propose it with propose_app (passing sandbox_preview_url).",
             arg("idea")
         ),
         "change_app" => format!(
-            "Change the installed app \"{}\": {}\n\nFollow the building guide (read_docs): inspect describe_homestead and list_schemas, raise the version, test the change in a sandbox, show me the preview and anything new it would be allowed to do, then propose the upgrade.",
+            "Change the installed app \"{}\": {}\n\nFirst call get_app_files for \"{}\" to inspect its actual manifest and source files, plus read_docs, describe_homestead, and list_schemas. Create a sandbox (copy_apps: true), iterate cleanly with sandbox_patch_files (which auto-bumps the patch version) and sandbox_preview, run validate_app until there are no unexpected steward warnings, show me the preview link and what changed, then propose the upgrade with propose_app (passing sandbox_preview_url).",
             arg("app"),
-            arg("change")
+            arg("change"),
+            arg("app")
         ),
+        "remix_app" => {
+            let source = arg("source_app");
+            let idea = arg("idea");
+            let mode = arg("mode");
+            let mode_note = if mode == "keep_data" {
+                "Keep the family's existing data accessible by reusing or binding to the existing collection (via propose_binding if needed)."
+            } else {
+                "Fork this as a separate app with a fresh lowercase id and set manifest.remixed_from to record its origin."
+            };
+            format!(
+                "Remix the app \"{source}\": {idea}\n\n{mode_note}\n\nFirst load its source bundle with get_app_files (if installed) or get_registry_app_files (if from the registry), plus read_docs, describe_homestead, and list_schemas. Build and verify the remixed app in a sandbox (create_sandbox, sandbox_install / sandbox_patch_files, sandbox_preview as admin/member/guest), run validate_app, show me the preview link and permissions, then propose it with propose_app (passing sandbox_preview_url)."
+            )
+        }
         "mesh_apps" => format!(
             "Connect apps on our Homestead: {}\n\nCall list_schemas and suggest_bindings first. For 1-to-1 overlapping collections, use propose_binding (with field_map/filter/defaults) so an admin can review the projection preview and approve. For cross-domain workflows, build a small Bridge app with triggers and homestead.links in a sandbox and propose it with propose_app.",
             arg("goal")
