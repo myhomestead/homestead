@@ -39,4 +39,4 @@ pub use bindings::{
 pub use blob::Blob;
 pub use error::{Error, Result};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
-pub use store::{ListParams, ListResult, Resource, Revision, Store};
+pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};

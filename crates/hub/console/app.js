@@ -1215,6 +1215,7 @@ async function appsView() {
         const originText = a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "connected app";
         return h("div", { class: "card" },
           h("p", {}, h("strong", {}, a.display_name), ` · ${originText} · asked by ${a.requested_by.replace("people/", "")}`),
+          h("p", { class: "banner" }, "This phone app runs outside your Homestead. Only share collections you're comfortable sending to it."),
           h("p", {}, "It wants to:"),
           h("ul", {}, ...a.permissions.map((p) => h("li", {}, p))),
           schemaPicker.el,
@@ -1316,10 +1317,25 @@ function bindingSummaryNode(appLabel, b) {
 
 function installCard(preview, files) {
   const colls = Array.isArray(preview.collections) ? preview.collections : [];
+  const isUpgrade = Boolean(preview.current_version);
+  const newScopes = Array.isArray(preview.new_scopes) ? preview.new_scopes : [];
+  const addedCollections = Array.isArray(preview.added_collections) ? preview.added_collections : [];
+  const reviewNotes = Array.isArray(preview.review) ? preview.review : [];
+  const reviewWarnings = reviewNotes.filter((n) => n.level === "warning");
+  const reviewInfos = reviewNotes.filter((n) => n.level !== "warning");
+  const hasUpgradeExpansion = isUpgrade && (newScopes.length > 0 || addedCollections.length > 0);
   return h(
     "div",
     { class: "card" },
-    h("h2", {}, preview.current_version ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
+    h("h2", {}, isUpgrade ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
+    h("p", { class: "banner" }, "Runs privately inside your Homestead. Its server code has no internet access, and its pages are restricted to your Homestead."),
+    hasUpgradeExpansion
+      ? h("div", { class: "banner warn", style: "margin-top: 10px" },
+          h("div", {},
+            h("strong", {}, "This update asks for more access"),
+            newScopes.length ? h("p", { style: "margin: 6px 0 0" }, `New permissions: ${newScopes.join(", ")}`) : null,
+            addedCollections.length ? h("p", { style: "margin: 4px 0 0" }, `Additional collections: ${addedCollections.join(", ")}`) : null))
+      : null,
     h("p", {}, "It will be able to:"),
     h("ul", {}, ...preview.permissions.map((p) => h("li", {}, p))),
     colls.length
@@ -1328,12 +1344,20 @@ function installCard(preview, files) {
           h("ul", {}, ...colls.map((c) => h("li", {},
             h("code", {}, c.name),
             c.description ? ` — ${c.description}` : "",
-            c.overlaps ? [" ", h("span", { class: "pill failed" }, "Overlaps existing")] : null))))
+            c.status === "conflict" || c.overlaps ? [" ", h("span", { class: "pill failed" }, "Overlaps existing")] : null))))
       : null,
-    (preview.review || []).length
-      ? h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...preview.review.map((n) => h("li", {}, n.message)))))
+    reviewWarnings.length
+      ? h("div", { class: "banner warn", style: "margin-top: 10px" },
+          h("div", {},
+            h("strong", {}, "The steward's warnings"),
+            h("ul", {}, ...reviewWarnings.map((n) => h("li", {}, n.message)))))
       : null,
-    preview.new_scopes.length && preview.current_version ? h("p", { class: "banner warn" }, `New in this version: ${preview.new_scopes.join(", ")}`) : null,
+    reviewInfos.length
+      ? h("div", { class: "banner", style: "margin-top: 10px" },
+          h("div", {},
+            h("strong", {}, "Review notes"),
+            h("ul", {}, ...reviewInfos.map((n) => h("li", {}, n.message)))))
+      : null,
     h("div", { class: "row" }, h("button", {
       class: "primary",
       onclick: action(async () => {
@@ -1341,7 +1365,7 @@ function installCard(preview, files) {
         await refreshTypes();
         location.hash = `#/apps/${app.id}`;
       }),
-    }, preview.current_version ? "Upgrade" : "Install")),
+    }, isUpgrade ? "Upgrade" : "Install")),
   );
 }
 
@@ -1354,6 +1378,58 @@ async function appView(id) {
   ]);
   const declared = Array.isArray(app.collections) ? app.collections : [];
   const bindings = Array.isArray(bindingsRes.results) ? bindingsRes.results : [];
+  const isAdmin = state.me?.role === "admin";
+  const undoOut = h("div");
+  const countLabel = (n, verb) => `${verb} ${n} ${n === 1 ? "record" : "records"}`;
+  const undoSummary = (res) => {
+    const parts = [];
+    if (res.restored) parts.push(countLabel(res.restored, "restore"));
+    if (res.deleted) parts.push(countLabel(res.deleted, "remove"));
+    return parts.join(" and ");
+  };
+  const startUndo = action(async () => {
+    undoOut.replaceChildren(h("p", { class: "muted" }, "Checking changes from this app…"));
+    const preview = await api("POST", `apps/${encodeURIComponent(id)}:undoChanges`, { dry_run: true });
+    const total = (preview.restored || 0) + (preview.deleted || 0);
+    if (!total) {
+      undoOut.replaceChildren(h("p", { class: "muted" }, "No changes from this app to undo."));
+      return;
+    }
+    const records = Array.isArray(preview.records) ? preview.records : [];
+    const shown = records.slice(0, 15);
+    const extra = records.length - shown.length;
+    undoOut.replaceChildren(
+      h("div", { class: "banner warn", style: "margin-top: 10px; display: block" },
+        h("strong", {}, `Ready to ${undoSummary(preview)}`),
+        h("p", { style: "margin: 6px 0" },
+          `This will ${undoSummary(preview)} touched by ${app.display_name}. Every undo step is saved in your Homestead's history.`),
+        shown.length
+          ? h("ul", { style: "margin: 6px 0" },
+              ...shown.map((rec) => h("li", {}, h("code", {}, rec))),
+              extra > 0 ? h("li", { class: "muted" }, `…and ${extra} more`) : null)
+          : null,
+        h("div", { class: "row" },
+          h("button", {
+            class: "danger",
+            onclick: action(async () => {
+              undoOut.replaceChildren(h("p", { class: "muted" }, "Undoing changes…"));
+              const result = await api("POST", `apps/${encodeURIComponent(id)}:undoChanges`, { dry_run: false });
+              await refreshTypes();
+              const doneParts = [];
+              if (result.restored) doneParts.push(`restored ${result.restored} ${result.restored === 1 ? "record" : "records"}`);
+              if (result.deleted) doneParts.push(`removed ${result.deleted} ${result.deleted === 1 ? "record" : "records"}`);
+              undoOut.replaceChildren(
+                h("p", { class: "banner", style: "margin-top: 10px" },
+                  doneParts.length
+                    ? `Done — ${doneParts.join(" and ")}.`
+                    : "No changes from this app to undo."));
+            }),
+          }, "Confirm undo"),
+          h("button", {
+            onclick: () => undoOut.replaceChildren(),
+          }, "Cancel"))),
+    );
+  });
   show(
     h("p", {}, h("a", { href: "#/apps" }, "← Apps")),
     h("h1", {}, app.display_name),
@@ -1403,6 +1479,16 @@ async function appView(id) {
     runs.results.length
       ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...runs.results.slice(0, 20).map((r) => h("tr", {}, h("td", {}, r.handler), h("td", {}, h("span", { class: `pill ${r.status === "failed" ? "failed" : ""}` }, r.status)), h("td", { class: "muted" }, `${words(r.event_type)} · ${when(r.start_time)}`), h("td", {}, h("details", {}, h("summary", {}, "Details"), h("pre", {}, [r.error, ...(r.logs || []), r.result !== undefined ? JSON.stringify(r.result, null, 2) : ""].filter(Boolean).join("\n")))))))))
       : h("p", { class: "muted" }, "No runs yet."),
+    isAdmin
+      ? [
+          h("h2", {}, "Undo changes"),
+          h("div", { class: "card" },
+            h("p", { style: "margin-top: 0" }, `Revert records created, edited, or deleted by ${app.display_name}. You'll see what will change before anything is undone.`),
+            h("div", { class: "row" },
+              h("button", { onclick: startUndo }, "Undo recent changes")),
+            undoOut),
+        ]
+      : null,
     h("h2", {}, "Remove"),
     h(
       "div",
@@ -2218,6 +2304,7 @@ async function connectAppView(id, req) {
     h("h1", {}, `Connect ${req.client_name}?`),
     h("div", { class: "card" },
       who,
+      h("p", { class: "banner" }, "This phone app runs outside your Homestead. Only share collections you're comfortable sending to it."),
       h("p", {}, h("strong", {}, req.client_name), " wants to use ", h("strong", {}, state.homestead.display_name || "your Homestead"), " as you. It will be able to:"),
       h("ul", {}, ...req.permissions.map((p) => h("li", {}, p))),
       schemaPicker.el,

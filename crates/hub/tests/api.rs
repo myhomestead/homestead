@@ -10016,3 +10016,310 @@ async fn native_oauth_app_state_access_control() {
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
 }
+
+#[tokio::test]
+async fn undo_app_changes_endpoint_lifecycle_and_permissions() {
+    let (hub, admin) = TestHub::set_up().await;
+    let member = hub.person(&admin, "maya", "member").await;
+
+    // Register a dynamic `notes` collection and install a bundled app with `notes:write`.
+    let notes_schema = json!({
+        "name": "notes",
+        "type_name": "note",
+        "id_prefix": "nt",
+        "fields": [
+            {"name": "title", "kind": "string", "required": true},
+            {"name": "tag", "kind": "string"}
+        ]
+    });
+    let app_bundle = bundle(
+        "note-helper",
+        "1.0.0",
+        json!({
+            "display_name": "Note Helper",
+            "schema_version": 1,
+            "collections": [notes_schema],
+            "permissions": ["notes:write"],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>Notes</h1>")],
+    );
+    let inst = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(app_bundle))
+        .await;
+    assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
+
+    let tok_res = hub
+        .call(
+            "POST",
+            "/v1/apps/note-helper:issueToken",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(tok_res.status, StatusCode::OK, "{}", tok_res.body);
+    let app_tok = tok_res.body["token"].as_str().unwrap().to_string();
+
+    // Household creates two original records.
+    let r1 = hub
+        .call(
+            "POST",
+            "/v1/notes?id=n1",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Original One"})),
+        )
+        .await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.body);
+    let r2 = hub
+        .call(
+            "POST",
+            "/v1/notes?id=n2",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Original Two", "tag": "keep"})),
+        )
+        .await;
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.body);
+
+    // App modifies n1 (changing title, adding tag & ext), deletes n2, and creates n3.
+    let upd = hub
+        .call(
+            "PATCH",
+            "/v1/notes/n1",
+            Some(&app_tok),
+            &[],
+            Some(json!({
+                "title": "Overwritten by app",
+                "tag": "added-by-app",
+                "ext": {"note_helper": {"score": 99}}
+            })),
+        )
+        .await;
+    assert_eq!(upd.status, StatusCode::OK, "{}", upd.body);
+    let del = hub
+        .call("DELETE", "/v1/notes/n2", Some(&app_tok), &[], None)
+        .await;
+    assert_eq!(del.status, StatusCode::OK, "{}", del.body);
+    let crt = hub
+        .call(
+            "POST",
+            "/v1/notes?id=n3",
+            Some(&app_tok),
+            &[],
+            Some(json!({"title": "Created by app"})),
+        )
+        .await;
+    assert_eq!(crt.status, StatusCode::OK, "{}", crt.body);
+
+    // Non-admin (member) and app token are forbidden (403).
+    let member_try = hub
+        .call(
+            "POST",
+            "/v1/apps/note-helper:undoChanges",
+            Some(&member),
+            &[],
+            Some(json!({"dry_run": true})),
+        )
+        .await;
+    assert_eq!(member_try.status, StatusCode::FORBIDDEN, "{}", member_try.body);
+    let app_try = hub
+        .call(
+            "POST",
+            "/v1/apps/note-helper:undoChanges",
+            Some(&app_tok),
+            &[],
+            Some(json!({"dry_run": true})),
+        )
+        .await;
+    assert_eq!(app_try.status, StatusCode::FORBIDDEN, "{}", app_try.body);
+
+    // Malformed `since` returns 400.
+    let bad_since = hub
+        .call(
+            "POST",
+            "/v1/apps/note-helper:undoChanges",
+            Some(&admin),
+            &[],
+            Some(json!({"since": "yesterday", "dry_run": true})),
+        )
+        .await;
+    assert_eq!(bad_since.status, StatusCode::BAD_REQUEST, "{}", bad_since.body);
+
+    // Dry-run previews affected records without mutating DB.
+    let dry = hub
+        .call(
+            "POST",
+            "/v1/apps/note-helper:undoChanges",
+            Some(&admin),
+            &[],
+            Some(json!({"dry_run": true})),
+        )
+        .await;
+    assert_eq!(dry.status, StatusCode::OK, "{}", dry.body);
+    assert_eq!(dry.body["dry_run"], true);
+    assert_eq!(dry.body["restored"], 2);
+    assert_eq!(dry.body["deleted"], 1);
+    let dry_records: Vec<&str> = dry.body["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(dry_records.contains(&"notes/n1"));
+    assert!(dry_records.contains(&"notes/n2"));
+    assert!(dry_records.contains(&"notes/n3"));
+
+    // Confirm nothing changed during dry-run.
+    let n1_still = hub.call("GET", "/v1/notes/n1", Some(&admin), &[], None).await;
+    assert_eq!(n1_still.body["title"], "Overwritten by app");
+    let n2_still = hub.call("GET", "/v1/notes/n2", Some(&admin), &[], None).await;
+    assert!(n2_still.body["delete_time"].is_string());
+    let n3_still = hub.call("GET", "/v1/notes/n3", Some(&admin), &[], None).await;
+    assert!(n3_still.body.get("delete_time").is_none());
+
+    // Execute undo with empty body (defaults to dry_run: false).
+    let exec = hub
+        .call(
+            "POST",
+            "/v1/apps/note-helper:undoChanges",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(exec.status, StatusCode::OK, "{}", exec.body);
+    assert_eq!(exec.body["dry_run"], false);
+    assert_eq!(exec.body["restored"], 2);
+    assert_eq!(exec.body["deleted"], 1);
+
+    // Verify n1 restored to exact pre-app state.
+    let n1 = hub.call("GET", "/v1/notes/n1", Some(&admin), &[], None).await;
+    assert_eq!(n1.status, StatusCode::OK);
+    assert_eq!(n1.body["title"], "Original One");
+    assert!(n1.body.get("tag").is_none(), "tag should be removed: {}", n1.body);
+    assert!(n1.body.get("ext").is_none(), "ext should be removed: {}", n1.body);
+
+    // Verify n2 undeleted and restored to exact pre-app state.
+    let n2 = hub.call("GET", "/v1/notes/n2", Some(&admin), &[], None).await;
+    assert_eq!(n2.status, StatusCode::OK);
+    assert!(n2.body.get("delete_time").is_none());
+    assert_eq!(n2.body["title"], "Original Two");
+    assert_eq!(n2.body["tag"], "keep");
+
+    // Verify n3 soft-deleted.
+    let n3 = hub.call("GET", "/v1/notes/n3", Some(&admin), &[], None).await;
+    assert_eq!(n3.status, StatusCode::OK);
+    assert!(n3.body["delete_time"].is_string());
+
+    // Verify undo mutations were recorded in `changes` (revisions) under admin actor.
+    for id in ["n1", "n2", "n3"] {
+        let revs = hub
+            .call(
+                "GET",
+                &format!("/v1/notes/{id}/revisions"),
+                Some(&admin),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(revs.status, StatusCode::OK, "{}", revs.body);
+        assert_eq!(revs.body["results"][0]["actor"], "people/alex");
+    }
+
+    // Future `since` window matches nothing.
+    let future = hub
+        .call(
+            "POST",
+            "/v1/apps/note-helper:undoChanges",
+            Some(&admin),
+            &[],
+            Some(json!({"since": "2099-01-01T00:00:00Z", "dry_run": true})),
+        )
+        .await;
+    assert_eq!(future.status, StatusCode::OK, "{}", future.body);
+    assert_eq!(future.body["restored"], 0);
+    assert_eq!(future.body["deleted"], 0);
+}
+
+#[tokio::test]
+async fn upgrade_preview_reports_added_permissions_and_collections() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let v1_bundle = bundle(
+        "planner",
+        "1.0.0",
+        json!({
+            "display_name": "Planner",
+            "schema_version": 1,
+            "collections": [{
+                "name": "meals",
+                "type_name": "meal",
+                "id_prefix": "ml",
+                "fields": [{"name": "title", "kind": "string", "required": true}]
+            }],
+            "permissions": ["meals:write"],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>v1</h1>")],
+    );
+    let inst = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(v1_bundle))
+        .await;
+    assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
+
+    // Upgrade adds a new collection `recipes` and new permissions `recipes:write`, `people:read`.
+    let v2_bundle = bundle(
+        "planner",
+        "1.1.0",
+        json!({
+            "display_name": "Planner",
+            "schema_version": 2,
+            "collections": [
+                {
+                    "name": "meals",
+                    "type_name": "meal",
+                    "id_prefix": "ml",
+                    "fields": [{"name": "title", "kind": "string", "required": true}]
+                },
+                {
+                    "name": "recipes",
+                    "type_name": "recipe",
+                    "id_prefix": "rp",
+                    "fields": [{"name": "title", "kind": "string", "required": true}]
+                }
+            ],
+            "permissions": ["meals:write", "recipes:write", "people:read"],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>v2</h1>")],
+    );
+    let prev = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(v2_bundle),
+        )
+        .await;
+    assert_eq!(prev.status, StatusCode::OK, "{}", prev.body);
+    assert_eq!(prev.body["current_version"], "1.0.0");
+    assert_eq!(prev.body["new_scopes"], json!(["recipes:write", "people:read"]));
+    assert_eq!(prev.body["added_collections"], json!(["people", "recipes"]));
+    let review = prev.body["review"].as_array().unwrap();
+    assert!(
+        review.iter().any(|n| n["level"] == "warning"
+            && n["message"].as_str().unwrap_or("").contains("new permissions")),
+        "expected upgrade new permissions warning: {review:?}"
+    );
+    assert!(
+        review.iter().any(|n| n["level"] == "warning"
+            && n["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("additional collections")),
+        "expected upgrade additional collections warning: {review:?}"
+    );
+}

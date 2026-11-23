@@ -1,6 +1,6 @@
 # Task 10: App Security Hardening & 1-Click Undo
 
-Status: Pending
+Status: Done
 Depends on: [Task 02](./02-app-schema-manifest-and-bindings.md), [Task 06](./06-agent-meshing-and-bridges.md)
 Design reference: [`docs/app-registry-and-security.md`](../app-registry-and-security.md#1-security-model-philosophy)
 

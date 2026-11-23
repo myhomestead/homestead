@@ -574,6 +574,9 @@ pub struct InstallPreview {
     pub new_collections: Vec<String>,
     /// Declared collection names that overlap with an existing household collection.
     pub overlapping_collections: Vec<String>,
+    /// Collections newly declared or accessed in this version compared to the installed version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_collections: Vec<String>,
     /// Classified schema diff when upgrading an already-installed app.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_diff: Option<bindings::SchemaDiff>,
@@ -750,27 +753,73 @@ impl Store {
             }
         }
 
-        let schema_diff = if current_version.is_some() {
+        let (schema_diff, added_collections) = if current_version.is_some() {
             let old_schema = self.app_schema(&manifest.id, None)?;
             let old_colls = old_schema
                 .as_ref()
                 .map(|s| s.collections.as_slice())
                 .unwrap_or(&[]);
-            Some(bindings::classify_schema_diff(
-                old_colls,
-                &manifest.collections,
-                &existing_household,
-            ))
+            let diff =
+                bindings::classify_schema_diff(old_colls, &manifest.collections, &existing_household);
+            let mut old_accessed: BTreeSet<String> = old_colls
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            for s in &old_scopes {
+                if let Some((coll, _)) = s.split_once(':') {
+                    if coll != "*" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
+                        old_accessed.insert(coll.to_string());
+                    }
+                }
+            }
+            let mut new_accessed: BTreeSet<String> = manifest
+                .collections
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            for s in &manifest.permissions {
+                if let Some((coll, _)) = s.split_once(':') {
+                    if coll != "*" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
+                        new_accessed.insert(coll.to_string());
+                    }
+                }
+            }
+            let added: Vec<String> = new_accessed
+                .difference(&old_accessed)
+                .cloned()
+                .collect();
+            (Some(diff), added)
         } else {
-            None
+            (None, Vec::new())
         };
 
-        let new_scopes = manifest
+        let new_scopes: Vec<String> = manifest
             .permissions
             .iter()
             .filter(|p| !old_scopes.contains(p))
             .cloned()
             .collect();
+        let mut review = crate::steward::review_with_store(self, &manifest, files)?;
+        if current_version.is_some() {
+            if !new_scopes.is_empty() {
+                review.push(crate::steward::Note {
+                    level: "warning",
+                    message: format!(
+                        "This update asks for new permissions: {}.",
+                        new_scopes.join(", ")
+                    ),
+                });
+            }
+            if !added_collections.is_empty() {
+                review.push(crate::steward::Note {
+                    level: "warning",
+                    message: format!(
+                        "This update accesses additional collections: {}.",
+                        added_collections.join(", ")
+                    ),
+                });
+            }
+        }
         Ok(InstallPreview {
             app: format!("apps/{}", manifest.id),
             display_name: manifest.display_name.clone(),
@@ -782,9 +831,10 @@ impl Store {
             collections,
             new_collections,
             overlapping_collections,
+            added_collections,
             schema_diff,
             digest: bundle_digest(files),
-            review: crate::steward::review_with_store(self, &manifest, files)?,
+            review,
         })
     }
 

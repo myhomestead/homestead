@@ -14,7 +14,7 @@ use std::sync::Mutex;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::filter::{self, FieldMap};
@@ -132,6 +132,14 @@ pub struct ListParams {
 pub struct ListResult {
     pub results: Vec<Resource>,
     pub next_page_token: Option<String>,
+}
+
+/// Summary of a 1-click undo of an app's record changes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UndoReport {
+    pub restored: usize,
+    pub deleted: usize,
+    pub records: Vec<String>,
 }
 
 pub struct Store {
@@ -881,6 +889,214 @@ impl Store {
             }
         }
     }
+
+    /// Reverts records created, modified, or deleted by `apps/{app_id}` (since
+    /// `since` when given). When `dry_run` is `true`, previews the affected
+    /// records without mutating the database. Every actual restoration or soft
+    /// delete goes through `Store` so it is audited in `changes` under `actor`.
+    pub fn undo_app_changes(
+        &self,
+        app_id: &str,
+        since: Option<&str>,
+        dry_run: bool,
+        actor: &str,
+    ) -> Result<UndoReport> {
+        ids::validate(app_id)?;
+        let since_canonical = match since {
+            Some(raw) => Some(timefmt::normalize(raw)?),
+            None => None,
+        };
+        let app_actor = format!("apps/{app_id}");
+
+        enum UndoAction {
+            Restore {
+                collection: String,
+                id: String,
+                undelete: bool,
+                patch: Option<Map<String, Value>>,
+            },
+            Delete {
+                collection: String,
+                id: String,
+            },
+        }
+
+        let actions = {
+            let conn = self.conn();
+            let affected: Vec<(String, String, i64)> = match &since_canonical {
+                Some(ts) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT collection, id, MIN(seq) AS min_seq
+                         FROM changes
+                         WHERE actor = ?1 AND time >= ?2
+                         GROUP BY collection, id
+                         ORDER BY MAX(seq) DESC, collection ASC, id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![app_actor, ts], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                    rows.collect::<std::result::Result<_, _>>()?
+                }
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT collection, id, MIN(seq) AS min_seq
+                         FROM changes
+                         WHERE actor = ?1
+                         GROUP BY collection, id
+                         ORDER BY MAX(seq) DESC, collection ASC, id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![app_actor], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                    rows.collect::<std::result::Result<_, _>>()?
+                }
+            };
+
+            let mut plan = Vec::new();
+            for (collection, id, min_seq) in affected {
+                if collection != "people" && !collection_exists_conn(&conn, &collection)? {
+                    continue;
+                }
+                let Some(current) = conn
+                    .query_row(
+                        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+                         FROM records WHERE collection = ?1 AND id = ?2",
+                        params![collection, id],
+                        row_to_resource,
+                    )
+                    .optional()?
+                    .transpose()?
+                else {
+                    continue;
+                };
+
+                let prior_raw: Option<String> = conn
+                    .query_row(
+                        "SELECT snapshot FROM changes
+                         WHERE collection = ?1 AND id = ?2 AND seq < ?3
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                        params![collection, id, min_seq],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                match prior_raw {
+                    Some(raw) => {
+                        let Value::Object(mut snap) = serde_json::from_str::<Value>(&raw)
+                            .map_err(|e| Error::Internal(format!("invalid snapshot JSON: {e}")))?
+                        else {
+                            return Err(Error::Internal(
+                                "stored change snapshot is not a JSON object".into(),
+                            ));
+                        };
+                        let prior_deleted = snap.get("delete_time").is_some_and(|v| !v.is_null());
+                        let prior_owner = snap
+                            .get("owner")
+                            .and_then(Value::as_str)
+                            .unwrap_or("household")
+                            .to_string();
+                        for key in OUTPUT_ONLY {
+                            snap.remove(*key);
+                        }
+                        snap.remove("owner");
+
+                        if prior_deleted {
+                            if current.delete_time.is_none() {
+                                plan.push(UndoAction::Delete { collection, id });
+                            }
+                        } else {
+                            let need_undelete = current.delete_time.is_some();
+                            let mut patch = diff_merge_patch(&current.data, &snap);
+                            if current.owner != prior_owner {
+                                patch.insert("owner".into(), Value::String(prior_owner));
+                            }
+                            if need_undelete || !patch.is_empty() {
+                                plan.push(UndoAction::Restore {
+                                    collection,
+                                    id,
+                                    undelete: need_undelete,
+                                    patch: (!patch.is_empty()).then_some(patch),
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        if current.delete_time.is_none() {
+                            plan.push(UndoAction::Delete { collection, id });
+                        }
+                    }
+                }
+            }
+            plan
+        };
+
+        let mut report = UndoReport {
+            restored: 0,
+            deleted: 0,
+            records: Vec::with_capacity(actions.len()),
+        };
+
+        for action in actions {
+            match action {
+                UndoAction::Restore {
+                    collection,
+                    id,
+                    undelete,
+                    patch,
+                } => {
+                    if !dry_run {
+                        if undelete {
+                            self.undelete(&collection, &id, None, actor)?;
+                        }
+                        if let Some(p) = patch {
+                            self.update(&collection, &id, Value::Object(p), None, actor)?;
+                        }
+                    }
+                    report.restored += 1;
+                    report.records.push(format!("{collection}/{id}"));
+                }
+                UndoAction::Delete { collection, id } => {
+                    if !dry_run {
+                        self.delete(&collection, &id, None, actor)?;
+                    }
+                    report.deleted += 1;
+                    report.records.push(format!("{collection}/{id}"));
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+/// Computes a JSON Merge Patch (RFC 7396) transforming `current` into `target`,
+/// explicitly nulling out keys that must be removed.
+fn diff_merge_patch(
+    current: &Map<String, Value>,
+    target: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut patch = Map::new();
+    for key in current.keys() {
+        if !target.contains_key(key) {
+            patch.insert(key.clone(), Value::Null);
+        }
+    }
+    for (key, target_val) in target {
+        match (current.get(key), target_val) {
+            (Some(cur_val), tgt_val) if cur_val == tgt_val => {}
+            (Some(Value::Object(cur_obj)), Value::Object(tgt_obj)) => {
+                let sub = diff_merge_patch(cur_obj, tgt_obj);
+                if !sub.is_empty() {
+                    patch.insert(key.clone(), Value::Object(sub));
+                }
+            }
+            (_, tgt_val) => {
+                patch.insert(key.clone(), tgt_val.clone());
+            }
+        }
+    }
+    patch
 }
 
 fn is_admin(person: &Resource) -> bool {
@@ -1836,5 +2052,191 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(store.links("meal_plans/m1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn undo_app_changes_restores_modified_deleted_and_soft_deletes_created() {
+        let store = Store::open_in_memory().unwrap();
+        let notes: Collection = serde_json::from_value(json!({
+            "name": "notes",
+            "type_name": "note",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "tag", "kind": "string"},
+                {"name": "pinned", "kind": "bool"}
+            ]
+        }))
+        .unwrap();
+        store.register_collection(&notes, "people/alex").unwrap();
+
+        // Household creates three records before the app runs.
+        store
+            .create(
+                "notes",
+                Some("n1"),
+                json!({"title": "Grocery list", "pinned": true}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "notes",
+                Some("n2"),
+                json!({"title": "Wi-Fi password", "tag": "home"}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "notes",
+                Some("n3"),
+                json!({"title": "Untouched"}),
+                "people/alex",
+            )
+            .unwrap();
+
+        // App modifies n1 (changing title, adding tag & ext), modifies and deletes n2, creates n4.
+        store
+            .update(
+                "notes",
+                "n1",
+                json!({"title": "Vandalized", "tag": "spam", "ext": {"rogue": {"junk": 1}}}),
+                None,
+                "apps/rogue",
+            )
+            .unwrap();
+        store
+            .update(
+                "notes",
+                "n2",
+                json!({"title": "Corrupted before delete"}),
+                None,
+                "apps/rogue",
+            )
+            .unwrap();
+        store
+            .delete("notes", "n2", None, "apps/rogue")
+            .unwrap();
+        store
+            .create(
+                "notes",
+                Some("n4"),
+                json!({"title": "Spam record"}),
+                "apps/rogue",
+            )
+            .unwrap();
+
+        // Malformed `since` is rejected.
+        assert!(store
+            .undo_app_changes("rogue", Some("not-a-timestamp"), true, "people/alex")
+            .is_err());
+
+        // Dry run previews exact counts without mutating DB or changes table.
+        let change_count_before: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        let preview = store
+            .undo_app_changes("rogue", None, true, "people/alex")
+            .unwrap();
+        assert_eq!(preview.restored, 2);
+        assert_eq!(preview.deleted, 1);
+        assert_eq!(preview.records.len(), 3);
+        assert!(preview.records.contains(&"notes/n1".to_string()));
+        assert!(preview.records.contains(&"notes/n2".to_string()));
+        assert!(preview.records.contains(&"notes/n4".to_string()));
+        let change_count_after_dry: i64 = store
+            .conn()
+            .query_row("SELECT COUNT(*) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(change_count_before, change_count_after_dry);
+        assert_eq!(store.get("notes", "n1").unwrap().data["title"], "Vandalized");
+        assert!(store.get("notes", "n2").unwrap().delete_time.is_some());
+        assert!(store.get("notes", "n4").unwrap().delete_time.is_none());
+
+        // Execute undo.
+        let report = store
+            .undo_app_changes("rogue", None, false, "people/alex")
+            .unwrap();
+        assert_eq!(report, preview);
+
+        // n1 is restored to exact pre-app state (app-added `tag` and `ext` removed!).
+        let n1 = store.get("notes", "n1").unwrap();
+        assert!(n1.delete_time.is_none());
+        assert_eq!(n1.data["title"], "Grocery list");
+        assert_eq!(n1.data["pinned"], true);
+        assert!(!n1.data.contains_key("tag"), "app-added field should be removed: {:?}", n1.data);
+        assert!(!n1.data.contains_key("ext"), "app-added ext should be removed: {:?}", n1.data);
+
+        // n2 is undeleted and restored to exact pre-app state.
+        let n2 = store.get("notes", "n2").unwrap();
+        assert!(n2.delete_time.is_none());
+        assert_eq!(n2.data["title"], "Wi-Fi password");
+        assert_eq!(n2.data["tag"], "home");
+
+        // n3 untouched.
+        let n3 = store.get("notes", "n3").unwrap();
+        assert_eq!(n3.revision, 1);
+
+        // n4 soft-deleted.
+        let n4 = store.get("notes", "n4").unwrap();
+        assert!(n4.delete_time.is_some());
+
+        // Every undo mutation landed in `changes` under `people/alex`.
+        assert_eq!(store.revisions("notes", "n1").unwrap()[0].actor, "people/alex");
+        assert_eq!(store.revisions("notes", "n2").unwrap()[0].actor, "people/alex");
+        assert_eq!(store.revisions("notes", "n4").unwrap()[0].actor, "people/alex");
+
+        // Re-running undo is idempotent (nothing left to undo).
+        let second = store
+            .undo_app_changes("rogue", None, false, "people/alex")
+            .unwrap();
+        assert_eq!(second.restored, 0);
+        assert_eq!(second.deleted, 0);
+        assert!(second.records.is_empty());
+    }
+
+    #[test]
+    fn undo_app_changes_respects_since_window() {
+        let store = Store::open_in_memory().unwrap();
+        let notes: Collection = serde_json::from_value(json!({
+            "name": "notes",
+            "type_name": "note",
+            "fields": [{"name": "title", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store.register_collection(&notes, "people/alex").unwrap();
+
+        store
+            .create("notes", Some("early"), json!({"title": "Early"}), "apps/bot")
+            .unwrap();
+        store
+            .create("notes", Some("late"), json!({"title": "Late"}), "apps/bot")
+            .unwrap();
+
+        // Backdate `early` change so `since` cleanly splits the two writes.
+        store
+            .conn()
+            .execute(
+                "UPDATE changes SET time = '2026-01-01T00:00:00Z' WHERE id = 'early'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE changes SET time = '2026-06-01T00:00:00Z' WHERE id = 'late'",
+                [],
+            )
+            .unwrap();
+
+        let report = store
+            .undo_app_changes("bot", Some("2026-05-01T00:00:00Z"), false, "people/alex")
+            .unwrap();
+        assert_eq!(report.restored, 0);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.records, vec!["notes/late"]);
+        assert!(store.get("notes", "early").unwrap().delete_time.is_none());
+        assert!(store.get("notes", "late").unwrap().delete_time.is_some());
     }
 }

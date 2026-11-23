@@ -1495,6 +1495,38 @@ pub async fn app_method(
                 .log_auth(&who.path(), "app.token_issue", &format!("apps/{id}"))?;
             ok_json(token)
         }
+        Some((id, "undoChanges")) => {
+            let since = match body.get("since") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return Err(ApiError(Error::invalid(
+                        "since must be an RFC 3339 timestamp string",
+                    )));
+                }
+            };
+            let dry_run = match body.get("dry_run") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(ApiError(Error::invalid("dry_run must be a boolean")));
+                }
+            };
+            let report = hub
+                .store
+                .undo_app_changes(id, since, dry_run, &who.path())?;
+            if !dry_run {
+                hub.store
+                    .log_auth(&who.path(), "app.undo_changes", &format!("apps/{id}"))?;
+            }
+            ok_json(json!({
+                "restored": report.restored,
+                "deleted": report.deleted,
+                "records": report.records,
+                "dry_run": dry_run,
+            }))
+        }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at apps/{id_method}"
         )))),
