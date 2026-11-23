@@ -36,5 +36,5 @@ axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "fs", "process"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-webauthn-rs = "0.5"
+webauthn-rs = { version = "0.5", features = ["conditional-ui"] }
 webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }

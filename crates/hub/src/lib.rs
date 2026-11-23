@@ -25,6 +25,7 @@ pub use homestead_core::examples;
 pub mod appclients;
 pub mod frontdoor_api;
 pub mod hosts;
+pub mod lan;
 pub mod mcp;
 pub mod notify;
 pub mod oauth;
@@ -37,6 +38,7 @@ pub mod serve;
 pub mod steward;
 pub mod surfaces;
 pub mod sync;
+pub mod tailscale;
 
 use std::sync::Arc;
 
@@ -95,6 +97,15 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/homestead/front-door:remove",
             post(frontdoor_api::remove),
+        )
+        .route("/v1/homestead/tailscale", get(tailscale::get))
+        .route(
+            "/v1/homestead/tailscale:enable",
+            post(tailscale::enable),
+        )
+        .route(
+            "/v1/homestead/tailscale:disable",
+            post(tailscale::disable),
         )
         .route(
             "/v1/homestead:createRecoveryKey",

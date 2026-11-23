@@ -4342,3 +4342,341 @@ async fn unauthenticated_app_and_share_links_redirect_to_signin() {
     assert!(body.contains("location.href = (base || \"\") + \"/\""), "{body}");
 }
 
+#[tokio::test]
+async fn usernameless_discoverable_passkey_sign_in_works() {
+    let (hub, setup_token) = TestHub::set_up().await;
+    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let origin = Url::parse(ORIGIN).unwrap();
+
+    // Register Alex's passkey.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people/alex:startPasskeyRegistration",
+            Some(&setup_token),
+            &[],
+            Some(json!({"display_name": "iPhone"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let options: CreationChallengeResponse =
+        serde_json::from_value(r.body["options"].clone()).unwrap();
+    let user_handle = options.public_key.user.id.clone();
+    let cred = authenticator
+        .do_registration(origin.clone(), options)
+        .unwrap();
+    let cred_id = cred.id.clone();
+    let r = hub
+        .call(
+            "POST",
+            "/v1/people/alex:finishPasskeyRegistration",
+            Some(&setup_token),
+            &[],
+            Some(json!({"ceremony_id": r.body["ceremony_id"], "credential": cred})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Start passkey sign-in WITHOUT providing a username / person field.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:startPasskeySignIn",
+            None,
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut options_json = r.body["options"].clone();
+    let initial: RequestChallengeResponse = serde_json::from_value(options_json.clone()).unwrap();
+    assert!(
+        initial.public_key.allow_credentials.is_empty(),
+        "discoverable sign-in must not require allowCredentials"
+    );
+    // SoftPasskey is a non-resident test mock: tell it which registered key
+    // to sign the real discoverable challenge with, and include user_handle
+    // just as a real browser/device passkey authenticator does.
+    options_json["publicKey"]["allowCredentials"] = json!([{"type": "public-key", "id": cred_id}]);
+    let options: RequestChallengeResponse = serde_json::from_value(options_json).unwrap();
+    let mut assertion = authenticator.do_authentication(origin, options).unwrap();
+    assertion.response.user_handle = Some(user_handle);
+    let r = hub
+        .call(
+            "POST",
+            "/v1/sessions:finishPasskeySignIn",
+            None,
+            &[],
+            Some(json!({
+                "ceremony_id": r.body["ceremony_id"],
+                "credential": assertion,
+                "device_name": "iPhone",
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let session = r.body["token"].as_str().unwrap().to_string();
+
+    let r = hub
+        .call("GET", "/v1/sessions/current", Some(&session), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["principal"], "people/alex");
+    assert_eq!(r.body["role"], "admin");
+}
+
+#[tokio::test]
+async fn pwa_manifests_icons_and_service_worker_are_served_for_console_and_apps() {
+    let (hub, admin) = TestHub::set_up().await;
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({
+                "display_name": "Chores",
+                "description": "Weekly chores",
+                "pages": {"entry": "index.html"},
+            }),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+
+    // Hub console PWA manifest, icon, and service worker.
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/manifest.webmanifest")
+            .header("host", "localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let manifest: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["name"], "Ellis Homestead");
+    assert_eq!(manifest["display"], "standalone");
+
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/icon.svg")
+            .header("host", "localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let icon = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(icon.contains("<svg") && icon.contains(">E<"), "{icon}");
+
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/sw.js")
+            .header("host", "localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Installed app origin gets auto-generated PWA manifest, icon, and SDK home bar.
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/manifest.webmanifest")
+            .header("host", "chores.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let app_manifest: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(app_manifest["name"], "Chores");
+    assert_eq!(app_manifest["description"], "Weekly chores");
+
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/icon.svg")
+            .header("host", "chores.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let app_icon = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(app_icon.contains(">C<"), "{app_icon}");
+
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/_homestead/sdk.js")
+            .header("host", "chores.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let sdk = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sdk.contains("homestead-nav-bar"));
+}
+
+#[tokio::test]
+async fn home_wifi_lan_mode_computes_mdns_urls_qr_codes_and_tailscale_is_admin_only() {
+    let hub_inner = Hub::new(
+        Store::open_in_memory().unwrap(),
+        Config {
+            origin: ORIGIN.into(),
+            setup_code: Some(SETUP_CODE.into()),
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    hub_inner.set_lan_info(std::net::Ipv4Addr::new(192, 168, 1, 42), 8787);
+    let hub = TestHub(homestead_hub::router(hub_inner));
+
+    let r = hub
+        .call(
+            "POST",
+            "/v1/homestead:setup",
+            None,
+            &[],
+            Some(json!({
+                "setup_code": SETUP_CODE,
+                "homestead_name": "Ellis Homestead",
+                "admin_id": "alex",
+                "display_name": "Alex",
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let admin = r.body["token"].as_str().unwrap().to_string();
+    let maya = hub.person(&admin, "maya", "member").await;
+
+    // GET /v1/homestead advertises Home Wi-Fi mDNS origin and LAN IP.
+    let r = hub.call("GET", "/v1/homestead", None, &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["lan_origin"], "http://ellis-homestead.local:8787");
+    assert_eq!(r.body["lan_ip"], "192.168.1.42");
+
+    // Invites and connectCode include scannable Home Wi-Fi QR codes.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({"person": "people/maya"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        r.body["lan_invite_link"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://ellis-homestead.local:8787/i/"),
+        "{}",
+        r.body
+    );
+    assert!(r.body["lan_qr_svg"].as_str().unwrap_or("").contains("<svg"));
+
+    let r = hub
+        .call("GET", "/v1/homestead:connectCode", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["lan_url"], "http://ellis-homestead.local:8787");
+    assert!(r.body["lan_svg"].as_str().unwrap_or("").contains("<svg"));
+
+    // Over Home Wi-Fi `.local` host, apps get single-label flat mDNS origins.
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "chores",
+            "1.0.0",
+            json!({
+                "display_name": "Chores",
+                "pages": {"entry": "index.html"},
+            }),
+            &[("index.html", "<h1>Chores</h1>")],
+        ),
+    )
+    .await;
+    let r = hub
+        .call(
+            "GET",
+            "/v1/apps",
+            Some(&maya),
+            &[("host", "ellis-homestead.local:8787")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.body["results"][0]["url"],
+        "http://chores--ellis-homestead.local:8787/"
+    );
+
+    let req = Request::builder()
+        .uri("/v1/apps/chores:authorizePage?return_to=/index.html")
+        .header("host", "ellis-homestead.local:8787")
+        .header("cookie", format!("hs_session={maya}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    assert!(
+        res.headers()["location"]
+            .to_str()
+            .unwrap()
+            .starts_with("http://chores--ellis-homestead.local:8787/index.html#homestead_token="),
+        "{:?}",
+        res.headers()["location"]
+    );
+
+    // Tailscale status endpoint is admin-only.
+    let r = hub
+        .call("GET", "/v1/homestead/tailscale", Some(&maya), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = hub
+        .call("GET", "/v1/homestead/tailscale", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.get("installed").and_then(Value::as_bool).is_some());
+}
+
+

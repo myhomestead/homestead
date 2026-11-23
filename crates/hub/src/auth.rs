@@ -30,8 +30,9 @@ use homestead_core::{ids, Error, Principal, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use webauthn_rs::prelude::{
-    Passkey as WebauthnPasskey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder,
+    DiscoverableAuthentication, DiscoverableKey, Passkey as WebauthnPasskey, PasskeyAuthentication,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Url, Uuid, Webauthn,
+    WebauthnBuilder,
 };
 
 use crate::{ok_json, ApiError, ApiResult, AppState};
@@ -61,6 +62,9 @@ enum Ceremony {
     SignIn {
         person: String,
         state: PasskeyAuthentication,
+    },
+    DiscoverableSignIn {
+        state: DiscoverableAuthentication,
     },
 }
 
@@ -125,6 +129,7 @@ pub struct Hub {
     pub runtime: crate::runtime::Runtime,
     limiter: Limiter,
     local_origin: Mutex<String>,
+    lan_info: Mutex<Option<(std::net::Ipv4Addr, u16)>>,
     origin_state: std::sync::RwLock<OriginState>,
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
@@ -142,6 +147,7 @@ impl Hub {
         Ok(Hub {
             store,
             local_origin: Mutex::new(local_origin),
+            lan_info: Mutex::new(None),
             origin_state: std::sync::RwLock::new(origin_state),
             setup_code: Mutex::new(config.setup_code),
             limiter: Limiter::default(),
@@ -322,6 +328,38 @@ impl Hub {
         self.runtime_handle.get().is_some()
     }
 
+    pub fn set_lan_info(&self, ip: std::net::Ipv4Addr, port: u16) {
+        *self.lan_info.lock().expect("lan info lock") = Some((ip, port));
+    }
+
+    pub fn lan_ip(&self) -> Option<String> {
+        self.lan_info
+            .lock()
+            .expect("lan info lock")
+            .map(|(ip, _)| ip.to_string())
+    }
+
+    /// Home Wi-Fi `.local` origin (e.g. `http://ellis-homestead.local:8787`),
+    /// set when the hub is listening on the local network.
+    pub fn lan_origin(&self) -> Option<String> {
+        let (_, port) = (*self.lan_info.lock().expect("lan info lock"))?;
+        let host = crate::lan::mdns_host(self);
+        if port == 80 {
+            Some(format!("http://{host}"))
+        } else {
+            Some(format!("http://{host}:{port}"))
+        }
+    }
+
+    /// The local HTTP port the hub is listening on, if known.
+    pub fn local_port(&self) -> Option<u16> {
+        if let Some((_, port)) = *self.lan_info.lock().expect("lan info lock") {
+            return Some(port);
+        }
+        let local = self.local_origin.lock().expect("local origin lock").clone();
+        Url::parse(&local).ok().and_then(|u| u.port())
+    }
+
     /// Applies the currently saved `remote_access` and `front_door` settings live,
     /// updating the hub's origin/WebAuthn and starting or stopping the front door
     /// without needing a restart.
@@ -355,8 +393,17 @@ impl Hub {
             self.front_door.stop();
             self.front_door.set(json!({"state": "off"}));
             self.set_flat_app_hosts(false);
-            let local = self.local_origin.lock().expect("local origin lock").clone();
-            self.set_origin(&local)?;
+            let ts = if remote_access == "tailscale" {
+                self.store
+                    .setting("tailscale_origin")
+                    .map_err(|e| e.to_string())?
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let target = ts
+                .unwrap_or_else(|| self.local_origin.lock().expect("local origin lock").clone());
+            self.set_origin(&target)?;
         }
         Ok(())
     }
@@ -371,6 +418,26 @@ impl Hub {
             self.sandbox.as_deref(),
             self.flat_app_hosts(),
         )
+    }
+
+    /// Like [`app_origin`], but when a browser reaches the hub over a Home Wi-Fi
+    /// `.local` mDNS hostname (e.g. `ellis-homestead.local:8787`), returns the
+    /// single-label flat mDNS app origin (`http://chores--ellis-homestead.local:8787`).
+    pub fn app_origin_for_host(&self, app_id: &str, request_host: Option<&str>) -> String {
+        if let Some(raw_host) = request_host {
+            let host_only = raw_host.split(':').next().unwrap_or(raw_host);
+            if host_only.ends_with(".local")
+                && matches!(crate::hosts::classify(raw_host), crate::hosts::Host::Hub)
+            {
+                return crate::hosts::app_origin(
+                    &format!("http://{raw_host}"),
+                    app_id,
+                    self.sandbox.as_deref(),
+                    true,
+                );
+            }
+        }
+        self.app_origin(app_id)
     }
 
     /// Whether app pages use flat names (`chores--ellis.example.com`), as
@@ -516,7 +583,7 @@ pub async fn get_homestead(State(hub): State<AppState>) -> ApiResult {
 pub const REMOTE_ACCESS: &[&str] = &["local", "tailscale", "relay"];
 
 fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
-    Ok(json!({
+    let mut v = json!({
         "path": "homestead",
         "display_name": hub.store.setting("homestead_name")?,
         "setup_complete": !hub.store.needs_setup()?,
@@ -535,7 +602,21 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
             }
             None => Value::Null,
         },
-    }))
+    });
+    if let Some(lan_origin) = hub.lan_origin() {
+        v["lan_origin"] = lan_origin.into();
+    }
+    if let Some(lan_ip) = hub.lan_ip() {
+        v["lan_ip"] = lan_ip.into();
+    }
+    if let Some(ts) = hub
+        .store
+        .setting("tailscale_origin")?
+        .filter(|s| !s.is_empty())
+    {
+        v["tailscale_origin"] = ts.into();
+    }
+    Ok(v)
 }
 
 /// `PATCH /v1/homestead`: rename it or change who can reach it (admins).
@@ -739,39 +820,106 @@ pub(crate) fn collection_method(
     match (collection, method) {
         ("homestead", "setup") => setup(hub, ip, &body),
         ("sessions", "startPasskeySignIn") => {
-            let person = field(&body, "person")?.to_string();
-            hub.limiter
-                .check(&format!("signin:{ip}:{person}"), 10, TEN_MINUTES)?;
-            hub.limiter
-                .check(&format!("signin-global:{person}"), 200, TEN_MINUTES)?;
-            let passkeys: Vec<_> = stored_passkeys(hub, &person)?
-                .into_iter()
-                .map(|(_, pk)| pk)
-                .collect();
-            if passkeys.is_empty() {
-                return Err(ApiError(Error::FailedPrecondition(format!(
-                    "{person} has no passkey yet"
-                ))));
+            let person = body
+                .get("person")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(person) = person {
+                hub.limiter
+                    .check(&format!("signin:{ip}:{person}"), 10, TEN_MINUTES)?;
+                hub.limiter
+                    .check(&format!("signin-global:{person}"), 200, TEN_MINUTES)?;
+                let passkeys: Vec<_> = stored_passkeys(hub, &person)?
+                    .into_iter()
+                    .map(|(_, pk)| pk)
+                    .collect();
+                if passkeys.is_empty() {
+                    return Err(ApiError(Error::FailedPrecondition(format!(
+                        "{person} has no passkey yet"
+                    ))));
+                }
+                let (options, state) = hub
+                    .webauthn()
+                    .start_passkey_authentication(&passkeys)
+                    .map_err(passkey_failed)?;
+                let ceremony_id = hub.start_ceremony(Ceremony::SignIn { person, state });
+                ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
+            } else {
+                hub.limiter
+                    .check(&format!("signin-discoverable:{ip}"), 20, TEN_MINUTES)?;
+                hub.limiter
+                    .check("signin-discoverable-global", 300, TEN_MINUTES)?;
+                let (options, state) = hub
+                    .webauthn()
+                    .start_discoverable_authentication()
+                    .map_err(passkey_failed)?;
+                let ceremony_id = hub.start_ceremony(Ceremony::DiscoverableSignIn { state });
+                ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
             }
-            let (options, state) = hub
-                .webauthn()
-                .start_passkey_authentication(&passkeys)
-                .map_err(passkey_failed)?;
-            let ceremony_id = hub.start_ceremony(Ceremony::SignIn { person, state });
-            ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
         }
         ("sessions", "finishPasskeySignIn") => {
-            let Ceremony::SignIn { person, state } =
-                hub.take_ceremony(field(&body, "ceremony_id")?)?
-            else {
-                return Err(ApiError(Error::invalid("that request wasn't a sign-in")));
-            };
+            let ceremony = hub.take_ceremony(field(&body, "ceremony_id")?)?;
             let cred: PublicKeyCredential = credential(&body)?;
-            let result = match hub.webauthn().finish_passkey_authentication(&cred, &state) {
-                Ok(r) => r,
-                Err(e) => {
-                    hub.store.log_auth(&person, "session.fail", &person)?;
-                    return Err(passkey_failed(e));
+            let (person, result) = match ceremony {
+                Ceremony::SignIn { person, state } => {
+                    let result = match hub.webauthn().finish_passkey_authentication(&cred, &state) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            hub.store.log_auth(&person, "session.fail", &person)?;
+                            return Err(passkey_failed(e));
+                        }
+                    };
+                    (person, result)
+                }
+                Ceremony::DiscoverableSignIn { state } => {
+                    let (user_unique_id, cred_id) = hub
+                        .webauthn()
+                        .identify_discoverable_authentication(&cred)
+                        .map_err(passkey_failed)?;
+                    let person = hub
+                        .store
+                        .all_passkey_users()?
+                        .into_iter()
+                        .find(|(_, handle)| {
+                            let hex = &hash_secret(handle)[..32];
+                            u128::from_str_radix(hex, 16)
+                                .ok()
+                                .map(Uuid::from_u128)
+                                == Some(user_unique_id)
+                        })
+                        .map(|(p, _)| p)
+                        .ok_or_else(|| {
+                            ApiError(Error::Unauthenticated(
+                                "that passkey isn't recognized by this Homestead".into(),
+                            ))
+                        })?;
+                    let keys: Vec<DiscoverableKey> = stored_passkeys(hub, &person)?
+                        .into_iter()
+                        .filter(|(_, pk)| pk.cred_id().as_slice() == cred_id)
+                        .map(|(_, pk)| DiscoverableKey::from(&pk))
+                        .collect();
+                    if keys.is_empty() {
+                        hub.store.log_auth(&person, "session.fail", &person)?;
+                        return Err(ApiError(Error::Unauthenticated(
+                            "that passkey is no longer registered".into(),
+                        )));
+                    }
+                    let result = match hub
+                        .webauthn()
+                        .finish_discoverable_authentication(&cred, state, &keys)
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            hub.store.log_auth(&person, "session.fail", &person)?;
+                            return Err(passkey_failed(e));
+                        }
+                    };
+                    (person, result)
+                }
+                Ceremony::Register { .. } => {
+                    return Err(ApiError(Error::invalid("that request wasn't a sign-in")));
                 }
             };
             for (id, mut pk) in stored_passkeys(hub, &person)? {
@@ -942,14 +1090,19 @@ pub(crate) fn person_method(
 
 // Apps
 
-fn app_json(hub: &Hub, app: &App, admin: bool) -> Result<Value, ApiError> {
+fn app_json(
+    hub: &Hub,
+    app: &App,
+    admin: bool,
+    request_host: Option<&str>,
+) -> Result<Value, ApiError> {
     let manifest = hub.store.manifest(&app.id)?;
     let has_pages = manifest.as_ref().and_then(|m| m.pages.as_ref()).is_some();
     let description = manifest
         .as_ref()
         .map(|m| m.description.as_str())
         .unwrap_or("");
-    let url = has_pages.then(|| format!("{}/", hub.app_origin(&app.id)));
+    let url = has_pages.then(|| format!("{}/", hub.app_origin_for_host(&app.id, request_host)));
     if admin {
         let mut out =
             serde_json::to_value(app).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
@@ -978,13 +1131,18 @@ fn app_json(hub: &Hub, app: &App, admin: bool) -> Result<Value, ApiError> {
     }
 }
 
-pub async fn list_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+pub async fn list_apps(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: HeaderMap,
+) -> ApiResult {
+    let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     if who.is_admin() {
         let results: Vec<Value> = hub
             .store
             .apps()?
             .iter()
-            .map(|a| app_json(&hub, a, true))
+            .map(|a| app_json(&hub, a, true, req_host))
             .collect::<Result<_, _>>()?;
         return ok_json(json!({"results": results}));
     }
@@ -998,7 +1156,7 @@ pub async fn list_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResul
         let mut results = Vec::new();
         for a in hub.store.apps()? {
             if a.version.is_some() {
-                let v = app_json(&hub, &a, false)?;
+                let v = app_json(&hub, &a, false, req_host)?;
                 if v["has_pages"].as_bool().unwrap_or(false) {
                     results.push(v);
                 }
@@ -1045,6 +1203,7 @@ pub async fn get_app(
     Path(id): Path<String>,
     Query(q): Query<AuthorizeQuery>,
 ) -> ApiResult {
+    let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     if let Some((app_id, "authorizePage")) = id.split_once(':') {
         let who = match require_read(&hub, &headers) {
             Ok(who) => who,
@@ -1059,12 +1218,12 @@ pub async fn get_app(
             }
             Err(e) => return Err(e),
         };
-        return authorize_page(&hub, &who, app_id, q.return_to.as_deref());
+        return authorize_page(&hub, &who, app_id, q.return_to.as_deref(), req_host);
     }
     let who = require_read(&hub, &headers)?;
     who.require_admin()?;
     match id.split_once(':') {
-        None => ok_json(app_json(&hub, &hub.store.app(&id)?, true)?),
+        None => ok_json(app_json(&hub, &hub.store.app(&id)?, true, req_host)?),
         Some((id, "exportData")) => ok_json(hub.store.export_app_data(id)?),
         Some((_, other)) => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
@@ -1244,6 +1403,19 @@ pub async fn create_invite(
     }
     out["phones_can_reach"] = origin.starts_with("https://").into();
     out["invite_link"] = link.into();
+    if let Some(lan_origin) = hub.lan_origin() {
+        let lan_link = format!("{lan_origin}/i/{}#{}", invite.id, secret);
+        out["lan_origin"] = lan_origin.into();
+        out["lan_invite_link"] = lan_link.clone().into();
+        if let Ok(code) = qrcode::QrCode::new(lan_link.as_bytes()) {
+            let svg = code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(200, 200)
+                .quiet_zone(true)
+                .build();
+            out["lan_qr_svg"] = svg.into();
+        }
+    }
     out["secret"] = secret.into();
     ok_json(out)
 }
@@ -1521,7 +1693,13 @@ pub(crate) fn sign_in_redirect(hub: &Hub, next_path: &str) -> ApiResult {
 /// `GET /v1/apps/{id}:authorizePage?return_to=/path`: an app page sends a
 /// signed-in household member here; the hub sends them back to the app's
 /// origin with a page token after `#`, acting as the app for that person.
-fn authorize_page(hub: &Hub, who: &Principal, app_id: &str, return_to: Option<&str>) -> ApiResult {
+fn authorize_page(
+    hub: &Hub,
+    who: &Principal,
+    app_id: &str,
+    return_to: Option<&str>,
+    request_host: Option<&str>,
+) -> ApiResult {
     let Principal::Person { id, role } = who else {
         return Err(ApiError(Error::PermissionDenied(
             "sign in to your Homestead first".into(),
@@ -1543,7 +1721,7 @@ fn authorize_page(hub: &Hub, who: &Principal, app_id: &str, return_to: Option<&s
         .issue_page_token(app_id, &format!("people/{id}"))?;
     redirect(&format!(
         "{}{path}#homestead_token={}",
-        hub.app_origin(app_id),
+        hub.app_origin_for_host(app_id, request_host),
         token.token
     ))
 }

@@ -182,5 +182,17 @@ pub async fn connect_code(State(hub): State<AppState>, Auth(who): Auth) -> ApiRe
         .min_dimensions(220, 220)
         .quiet_zone(true)
         .build();
-    ok_json(json!({"url": url, "phones_can_reach": reachable, "svg": svg}))
+    let mut out = json!({"url": url, "phones_can_reach": reachable, "svg": svg});
+    if let Some(lan_url) = hub.lan_origin() {
+        out["lan_url"] = lan_url.clone().into();
+        if let Ok(lan_code) = qrcode::QrCode::new(lan_url.as_bytes()) {
+            let lan_svg = lan_code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .quiet_zone(true)
+                .build();
+            out["lan_svg"] = lan_svg.into();
+        }
+    }
+    ok_json(out)
 }

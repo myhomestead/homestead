@@ -15,6 +15,10 @@ pub struct Running {
     pub origin: String,
     /// The address on this computer, `http://localhost:<port>`.
     pub local: String,
+    /// Home Wi-Fi `.local` address, when listening on the local network.
+    pub lan_origin: Option<String>,
+    /// Installed apps with pages: `(id, display_name, launch_url)`.
+    pub apps: Vec<(String, String, String)>,
     /// Set until the Homestead is set up.
     pub setup_code: Option<String>,
     /// Signs an admin in from this computer (`POST /v1/sessions:localSignIn`).
@@ -45,18 +49,35 @@ pub async fn start(
     let local_key = crate::local_key_for(db)
         .map_err(|e| format!("could not write the local sign-in key: {e}"))?;
     let setup_code = needs_setup.then(|| ids::random(12));
-    // With the front door on, the Homestead's address is the public one.
-    let front_door = match store.setting("remote_access").ok().flatten().as_deref() {
-        Some("relay") => store
+    let remote_access = store
+        .setting("remote_access")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "local".into());
+    // With the front door or Tailscale on, the Homestead's address is that origin.
+    let front_door = if remote_access == "relay" {
+        store
             .setting("front_door")
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str::<crate::frontdoor::Settings>(&s).ok()),
-        _ => None,
+            .and_then(|s| serde_json::from_str::<crate::frontdoor::Settings>(&s).ok())
+    } else {
+        None
+    };
+    let tailscale_origin = if remote_access == "tailscale" {
+        store
+            .setting("tailscale_origin")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+    } else {
+        None
     };
     let origin = front_door
         .as_ref()
-        .map_or_else(|| origin.to_string(), |s| s.origin());
+        .map(|s| s.origin())
+        .or(tailscale_origin)
+        .unwrap_or_else(|| origin.to_string());
     let hub = Hub::new(
         store,
         Config {
@@ -70,11 +91,37 @@ pub async fn start(
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let local = format!("http://localhost:{}", addr.port());
     let hub = std::sync::Arc::new(hub);
+    if !addr.ip().is_loopback() {
+        if let Some(ip) = crate::lan::local_ipv4() {
+            hub.set_lan_info(ip, addr.port());
+            crate::lan::spawn_mdns_responder(hub.clone(), ip);
+        }
+    }
     let router = crate::router_shared(hub.clone());
     hub.configure_front_door_runtime(router.clone(), format!("{db}.certs").into(), local.clone());
     if front_door.is_some() {
         hub.apply_front_door()?;
     }
+    let lan_origin = hub.lan_origin();
+    let apps = hub
+        .store
+        .apps()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| {
+            let has_pages = hub
+                .store
+                .manifest(&a.id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.pages)
+                .is_some();
+            has_pages.then(|| {
+                let url = format!("{}/", hub.app_origin(&a.id));
+                (a.id, a.display_name, url)
+            })
+        })
+        .collect();
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -84,6 +131,8 @@ pub async fn start(
     Ok(Running {
         addr,
         local,
+        lan_origin,
+        apps,
         origin,
         setup_code,
         local_key,
