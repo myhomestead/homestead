@@ -4871,8 +4871,17 @@ async fn fresh_homestead_types_only_lists_people_and_admin_registers_custom_coll
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // Reserved names are rejected with 400.
-    for reserved in ["people", "bindings", "apps", "blobs"] {
+    // Reserved names (including every SERVICE_SCOPES entry, notably "schema") are rejected with 400.
+    for reserved in [
+        "people",
+        "bindings",
+        "apps",
+        "blobs",
+        "sandboxes",
+        "proposals",
+        "schema",
+        "notifications",
+    ] {
         let r = hub
             .call(
                 "POST",
@@ -4884,6 +4893,30 @@ async fn fresh_homestead_types_only_lists_people_and_admin_registers_custom_coll
             .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{reserved}: {}", r.body);
     }
+
+    // Service scopes like "schema" cannot use the record-only `:extend` access level.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps",
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "Bad Scope", "scopes": ["schema:extend"]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+
+    // Unknown top-level keys (e.g. typo "feilds") are rejected with 400.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({"name": "notes", "feilds": [{"name": "body", "kind": "string"}]})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
 
     // Admin registers custom `recipes` collection; `id_prefix` auto-derived as "re".
     let r = hub

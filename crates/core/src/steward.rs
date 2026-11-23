@@ -172,79 +172,91 @@ fn day(r: &Resource, field: &str) -> String {
         .collect()
 }
 
-fn money(r: &Resource, field: &str) -> String {
-    let m = r.data.get(field);
-    format!(
-        "{:.2} {}",
-        m.and_then(|m| m.get("amount"))
-            .and_then(Value::as_f64)
-            .unwrap_or(f64::NAN),
-        m.and_then(|m| m.get("currency_code"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-    )
+fn money(r: &Resource, field: &str) -> Option<String> {
+    let m = r.data.get(field)?;
+    let amount = m.get("amount").and_then(Value::as_f64)?;
+    if !amount.is_finite() {
+        return None;
+    }
+    let currency = m
+        .get("currency_code")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())?;
+    Some(format!("{amount:.2} {currency}"))
 }
 
 /// What makes two records of a type the same thing, or `None` for types
 /// the steward leaves alone (people: merging them would merge sign-ins).
 fn identity(r: &Resource) -> Option<(String, &'static str)> {
     let key = match r.collection.as_str() {
-        "receipts" => (
-            format!(
-                "{}|{}|{}",
-                text(r, "merchant"),
-                day(r, "purchase_time"),
-                money(r, "total")
-            ),
-            "same store, day and total",
-        ),
-        "transactions" => (
-            format!(
-                "{}|{}|{}|{}",
-                text(r, "description"),
-                day(r, "post_time"),
-                money(r, "amount"),
-                text(r, "account")
-            ),
-            "same description, day, amount and account",
-        ),
-        "events" => (
-            format!(
-                "{}|{}",
-                text(r, "title"),
-                r.data
-                    .get("start_time")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            ),
-            "same title and start time",
-        ),
+        "receipts" => {
+            let merchant = text(r, "merchant");
+            let purchase_day = day(r, "purchase_time");
+            let total = money(r, "total")?;
+            if merchant.is_empty() || purchase_day.is_empty() {
+                return None;
+            }
+            (
+                format!("{merchant}|{purchase_day}|{total}"),
+                "same store, day and total",
+            )
+        }
+        "transactions" => {
+            let description = text(r, "description");
+            let post_day = day(r, "post_time");
+            let amount = money(r, "amount")?;
+            if description.is_empty() || post_day.is_empty() {
+                return None;
+            }
+            (
+                format!("{description}|{post_day}|{amount}|{}", text(r, "account")),
+                "same description, day, amount and account",
+            )
+        }
+        "events" => {
+            let title = text(r, "title");
+            let start = r
+                .data
+                .get("start_time")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if title.is_empty() || start.is_empty() {
+                return None;
+            }
+            (format!("{title}|{start}"), "same title and start time")
+        }
         "places" => {
+            let name = text(r, "display_name");
+            if name.is_empty() {
+                return None;
+            }
             let addr = text(r, "address");
             if addr.is_empty() {
-                (format!("{}|", text(r, "display_name")), "same name")
+                (format!("{name}|"), "same name")
             } else {
-                (
-                    format!("{}|{addr}", text(r, "display_name")),
-                    "same name and address",
-                )
+                (format!("{name}|{addr}"), "same name and address")
             }
         }
-        "photos" | "documents" => (
-            r.data
-                .get("blob")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            "same file",
-        ),
-        "tasks" if r.data.get("done").and_then(Value::as_bool) != Some(true) => (
-            format!("{}|{}", text(r, "title"), text(r, "list")),
-            "same open task on the same list",
-        ),
+        "photos" | "documents" => {
+            let blob = r.data.get("blob").and_then(Value::as_str).unwrap_or("");
+            if blob.is_empty() {
+                return None;
+            }
+            (blob.to_string(), "same file")
+        }
+        "tasks" if r.data.get("done").and_then(Value::as_bool) != Some(true) => {
+            let title = text(r, "title");
+            if title.is_empty() {
+                return None;
+            }
+            (
+                format!("{title}|{}", text(r, "list")),
+                "same open task on the same list",
+            )
+        }
         _ => return None,
     };
-    (!key.0.trim_matches('|').is_empty()).then_some(key)
+    Some(key)
 }
 
 /// Finds duplicate records across the steward's types. Only records with
@@ -587,6 +599,85 @@ mod tests {
                 patch: json!({"place": "places/p1"})
             }),
             "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn custom_receipts_and_transactions_without_money_fields_yield_zero_false_duplicates() {
+        let store = Store::open_in_memory().unwrap();
+        let custom_receipts: crate::Collection = serde_json::from_value(json!({
+            "name": "receipts",
+            "type_name": "receipt",
+            "fields": [
+                {"name": "label", "kind": "string", "required": true},
+                {"name": "store_code", "kind": "number"}
+            ]
+        }))
+        .unwrap();
+        let custom_transactions: crate::Collection = serde_json::from_value(json!({
+            "name": "transactions",
+            "type_name": "transaction",
+            "fields": [
+                {"name": "memo", "kind": "string", "required": true},
+                {"name": "account", "kind": "string"}
+            ]
+        }))
+        .unwrap();
+        let custom_tasks: crate::Collection = serde_json::from_value(json!({
+            "name": "tasks",
+            "type_name": "task",
+            "fields": [
+                {"name": "summary", "kind": "string", "required": true},
+                {"name": "list", "kind": "string"}
+            ]
+        }))
+        .unwrap();
+        store
+            .register_collections(
+                &[custom_receipts, custom_transactions, custom_tasks],
+                "people/alex",
+            )
+            .unwrap();
+
+        for (id, label, code) in [
+            ("r1", "Apple Store", 1),
+            ("r2", "Best Buy", 2),
+            ("r3", "Whole Foods", 3),
+        ] {
+            store
+                .create(
+                    "receipts",
+                    Some(id),
+                    json!({"label": label, "store_code": code}),
+                    "people/alex",
+                )
+                .unwrap();
+        }
+        for (id, memo) in [("t1", "Coffee"), ("t2", "Books"), ("t3", "Gas")] {
+            store
+                .create(
+                    "transactions",
+                    Some(id),
+                    json!({"memo": memo, "account": "Checking"}),
+                    "people/alex",
+                )
+                .unwrap();
+        }
+        for (id, summary) in [("k1", "Mow lawn"), ("k2", "Buy milk")] {
+            store
+                .create(
+                    "tasks",
+                    Some(id),
+                    json!({"summary": summary, "list": "Home"}),
+                    "people/alex",
+                )
+                .unwrap();
+        }
+
+        let dups = find_duplicates(&store, 20).unwrap();
+        assert!(
+            dups.is_empty(),
+            "custom schemas missing legacy identity fields must produce 0 duplicates, got: {dups:?}"
         );
     }
 }

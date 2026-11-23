@@ -94,7 +94,7 @@ pub fn seed_sample_data(store: &Store, actor: &str) -> Result<SeedSummary> {
     }
 
     if has("events") {
-        let include_place = has("places")
+        let include_place = s.places > 0
             && store
                 .collection("events")
                 .is_ok_and(|c| c.fields.iter().any(|f| f.name == "place"));
@@ -302,5 +302,25 @@ mod tests {
         assert_eq!(s.documents, 0);
         assert_eq!(s.tasks, 0);
         assert!(store.blobs(None, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn skips_event_place_refs_when_custom_places_schema_failed_to_seed() {
+        let store = Store::open_in_memory().unwrap();
+        let custom_places: crate::Collection = serde_json::from_value(json!({
+            "name": "places",
+            "type_name": "place",
+            "fields": [{"name": "label", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store
+            .register_collections(&[custom_places, crate::schema::test_schemas::events()], "test")
+            .unwrap();
+        store.complete_setup("Sandbox", "alex", "Alex").unwrap();
+        let s = seed_sample_data(&store, "seed").unwrap();
+        assert_eq!(s.places, 0);
+        assert!(s.events > 0);
+        let events = store.list("events", &ListParams::default()).unwrap().results;
+        assert!(events.iter().all(|e| e.data.get("place").is_none()));
     }
 }

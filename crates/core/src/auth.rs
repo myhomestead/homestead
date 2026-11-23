@@ -1375,4 +1375,29 @@ mod tests {
         store.delete_passkey("people/alex", &pk.id).unwrap();
         assert!(store.passkeys("people/alex").unwrap().is_empty());
     }
+
+    #[test]
+    fn service_scopes_cannot_use_extend_level() {
+        for &service in SERVICE_SCOPES {
+            assert!(
+                validate_scopes(&[format!("{service}:read")]).is_ok(),
+                "{service}:read should be valid"
+            );
+            assert!(
+                validate_scopes(&[format!("{service}:write")]).is_ok(),
+                "{service}:write should be valid"
+            );
+            assert!(
+                matches!(
+                    validate_scopes(&[format!("{service}:extend")]),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{service}:extend must be rejected"
+            );
+        }
+        assert!(matches!(
+            validate_scopes(&["schema:extend".into()]),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
 }

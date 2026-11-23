@@ -383,7 +383,8 @@ impl Store {
     }
 
     /// Deletes a custom collection; refuses `"people"` even when `force` is true,
-    /// and refuses collections with live records unless `force` is true.
+    /// refuses collections still referenced by another collection (even when `force`
+    /// is true), and refuses collections with live records unless `force` is true.
     pub fn delete_collection_force(&self, name: &str, force: bool) -> Result<()> {
         if name == "people" {
             return Err(Error::FailedPrecondition(
@@ -394,6 +395,26 @@ impl Store {
         let tx = conn.transaction()?;
         if !collection_exists_conn(&tx, name)? {
             return Err(Error::NotFound(format!("no collection named \"{name}\"")));
+        }
+        let others: Vec<Collection> = {
+            let mut stmt = tx.prepare(
+                "SELECT name, type_name, id_prefix, description, fields
+                 FROM collections WHERE name != ?1 ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map(params![name], row_to_collection)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            out
+        };
+        for other in &others {
+            if schema::reference_targets(other).contains(&name) {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{name}\" is still referenced by \"{}\"",
+                    other.name
+                )));
+            }
         }
         if !force {
             let live: i64 = tx.query_row(
@@ -407,6 +428,7 @@ impl Store {
                 )));
             }
         }
+        tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
         tx.commit()?;
         Ok(())
@@ -643,7 +665,7 @@ impl Store {
         actor: &str,
         deleted: bool,
     ) -> Result<Resource> {
-        self.collection(collection)?;
+        let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let current = get_row(&tx, collection, id)?;
@@ -662,19 +684,25 @@ impl Store {
         if deleted && collection == "people" && is_admin(&current) {
             keep_an_admin(&tx, id)?;
         }
+        let mut data = current.data.clone();
+        if !deleted {
+            coll.validate(&mut data)?;
+        }
         let now = timefmt::now();
         let updated = Resource {
+            data,
             revision: current.revision + 1,
             update_time: now.clone(),
             delete_time: deleted.then_some(now),
             ..current
         };
         tx.execute(
-            "UPDATE records SET revision = ?3, update_time = ?4, delete_time = ?5
+            "UPDATE records SET data = ?3, revision = ?4, update_time = ?5, delete_time = ?6
              WHERE collection = ?1 AND id = ?2",
             params![
                 updated.collection,
                 updated.id,
+                Value::Object(updated.data.clone()).to_string(),
                 updated.revision,
                 updated.update_time,
                 updated.delete_time
@@ -1324,7 +1352,7 @@ mod tests {
             Err(Error::FailedPrecondition(_))
         ));
 
-        // Refuses deleting collection with live records unless forced
+        // Refuses deleting collection with live records or incoming references
         assert!(matches!(
             store.delete_collection("recipes"),
             Err(Error::FailedPrecondition(_))
@@ -1332,10 +1360,63 @@ mod tests {
         store
             .delete("recipes", &created.id, None, "people/alex")
             .unwrap();
+        // Still refused (even with force=true) while meal_plans references recipes
+        assert!(matches!(
+            store.delete_collection("recipes"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            store.delete_collection_force("recipes", true),
+            Err(Error::FailedPrecondition(_))
+        ));
+        // Deleting meal_plans first clears the incoming reference; self-reference on recipes does not block
+        store.delete_collection("meal_plans").unwrap();
         store.delete_collection("recipes").unwrap();
         assert!(matches!(
             store.collection("recipes"),
             Err(Error::NotFound(_))
+        ));
+
+        // Re-registering the same collection name with an incompatible schema
+        // succeeds cleanly because soft-deleted rows were purged on delete_collection.
+        let new_recipes: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [
+                {"name": "rating", "kind": "number", "required": true}
+            ]
+        }))
+        .unwrap();
+        store
+            .register_collection(&new_recipes, "people/alex")
+            .unwrap();
+        assert!(matches!(
+            store.undelete("recipes", &created.id, None, "people/alex"),
+            Err(Error::NotFound(_))
+        ));
+        let recreated = store
+            .create("recipes", Some(&created.id), json!({"rating": 5}), "people/alex")
+            .unwrap();
+        assert_eq!(recreated.id, created.id);
+        assert_eq!(recreated.data["rating"], 5);
+
+        // Undelete re-validates against the active schema (blocks resurrection after breaking update_collection)
+        store
+            .delete("recipes", &recreated.id, None, "people/alex")
+            .unwrap();
+        let stricter: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [
+                {"name": "rating", "kind": "number", "required": true},
+                {"name": "reviewer", "kind": "string", "required": true}
+            ]
+        }))
+        .unwrap();
+        store.update_collection(&stricter, "people/alex").unwrap();
+        assert!(matches!(
+            store.undelete("recipes", &recreated.id, None, "people/alex"),
+            Err(Error::InvalidArgument(_))
         ));
     }
 }

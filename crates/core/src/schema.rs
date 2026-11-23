@@ -39,6 +39,7 @@ pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
     "notifications",
     "proposals",
     "sandboxes",
+    "schema",
     "backups",
     "changes",
     "types",
@@ -106,6 +107,7 @@ pub struct Field {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Collection {
     /// Plural collection identifier used in paths, such as `recipes`.
     pub name: String,
@@ -296,7 +298,7 @@ fn validate_kind(kind: &Kind, at: &str, depth: usize) -> Result<()> {
             Ok(())
         }
         Kind::Reference { collection } => {
-            if !is_identifier(collection) {
+            if collection != "blobs" && !is_valid_collection_ref(collection) {
                 return Err(Error::invalid(format!(
                     "reference field \"{at}\" target \"{collection}\" is not a valid collection identifier"
                 )));
@@ -784,11 +786,84 @@ mod tests {
                 "reserved name {reserved} should be rejected"
             );
         }
+        for &service in crate::auth::SERVICE_SCOPES {
+            assert!(
+                matches!(validate_collection_name(service), Err(Error::InvalidArgument(_))),
+                "service scope {service} must be rejected by validate_collection_name"
+            );
+            let spec = Collection {
+                name: service.into(),
+                type_name: "item".into(),
+                id_prefix: "it".into(),
+                description: String::new(),
+                fields: vec![],
+            };
+            assert!(
+                matches!(validate_collection_spec(&spec), Err(Error::InvalidArgument(_))),
+                "service scope {service} must be rejected by validate_collection_spec"
+            );
+            assert!(
+                !is_valid_collection_ref(service),
+                "service scope {service} must not be a valid collection ref"
+            );
+        }
         assert!(is_valid_collection_ref("people"));
         assert!(is_valid_collection_ref("recipes"));
         assert!(!is_valid_collection_ref("blobs"));
         assert!(!is_valid_collection_ref("apps"));
         assert!(!is_valid_collection_ref("bindings"));
+        assert!(!is_valid_collection_ref("schema"));
+    }
+
+    #[test]
+    fn validate_collection_spec_rejects_reserved_reference_targets_and_unknown_json_fields() {
+        for bad_target in ["apps", "invites", "schema", "bindings", "sandboxes", "Bad"] {
+            let spec = Collection {
+                name: "notes".into(),
+                type_name: "note".into(),
+                id_prefix: "nt".into(),
+                description: String::new(),
+                fields: vec![Field {
+                    name: "target".into(),
+                    kind: Kind::Reference {
+                        collection: bad_target.into(),
+                    },
+                    required: false,
+                    description: String::new(),
+                }],
+            };
+            assert!(
+                matches!(validate_collection_spec(&spec), Err(Error::InvalidArgument(_))),
+                "reference target {bad_target} should be rejected"
+            );
+        }
+
+        for good_target in ["people", "blobs", "recipes"] {
+            let spec = Collection {
+                name: "notes".into(),
+                type_name: "note".into(),
+                id_prefix: "nt".into(),
+                description: String::new(),
+                fields: vec![Field {
+                    name: "target".into(),
+                    kind: Kind::Reference {
+                        collection: good_target.into(),
+                    },
+                    required: false,
+                    description: String::new(),
+                }],
+            };
+            validate_collection_spec(&spec).unwrap_or_else(|e| {
+                panic!("reference target {good_target} should be accepted, got {e}")
+            });
+        }
+
+        // Unknown top-level key (e.g. typo "feilds") is rejected by deny_unknown_fields.
+        let typo = serde_json::from_value::<Collection>(json!({
+            "name": "notes",
+            "feilds": [{"name": "body", "kind": "string"}]
+        }));
+        assert!(typo.is_err(), "unknown top-level key on Collection must fail deserialization");
     }
 
     #[test]
