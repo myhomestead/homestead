@@ -1,6 +1,6 @@
 # Task 14: Zero-Typing Home Wi-Fi Discovery (`_homestead._tcp`) & Desktop Installers
 
-Status: Pending
+Status: Done
 Depends on: [Task 08](./08-native-client-parity.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md)
 

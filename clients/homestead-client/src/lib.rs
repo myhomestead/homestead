@@ -19,6 +19,7 @@
 //! Swift and Kotlin get the same API through UniFFI (see `docs/native-library.md`).
 
 mod cache;
+pub mod discovery;
 mod http;
 mod signin;
 mod sync;
@@ -26,6 +27,7 @@ mod sync;
 use std::sync::{Arc, Mutex};
 
 use cache::Cache;
+pub use discovery::{discover_local_homesteads, parse_mdns_response, DiscoveredHomestead};
 
 uniffi::setup_scaffolding!();
 
