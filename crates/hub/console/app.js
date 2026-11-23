@@ -98,6 +98,7 @@ async function copy(text, btn) {
   try {
     await navigator.clipboard.writeText(text);
     if (btn) btn.textContent = "Copied";
+    toast("Copied to clipboard", { tone: "ok", duration: 2200 });
   } catch {
     window.prompt("Copy this:", text);
   }
@@ -105,6 +106,110 @@ async function copy(text, btn) {
 
 function label(text, input, hint) {
   return h("label", {}, text, input, hint ? h("span", { class: "muted" }, hint) : null);
+}
+
+function toast(message, { tone = "", actionLabel = "", onAction = null, duration = 4000 } = {}) {
+  const region = $("#toast-region");
+  if (!region) return;
+  const item = h(
+    "div",
+    { class: `toast${tone ? ` ${tone}` : ""}`, role: "status" },
+    h("span", {}, message),
+    actionLabel && onAction
+      ? h("button", {
+        type: "button",
+        class: "toast-action",
+        onclick: async () => {
+          item.remove();
+          try { await onAction(); } catch (e) { alertMain(e); }
+        },
+      }, actionLabel)
+      : null,
+  );
+  region.append(item);
+  if (duration > 0) {
+    setTimeout(() => { item.remove(); }, duration);
+  }
+}
+
+function skeletonView() {
+  return h(
+    "div",
+    { class: "skeleton-wrap", "aria-busy": "true", "aria-label": "Loading" },
+    h("div", { class: "skeleton skeleton-title" }),
+    h("div", { class: "skeleton skeleton-line" }),
+    h("div", { class: "skeleton-grid" },
+      h("div", { class: "skeleton skeleton-card" }),
+      h("div", { class: "skeleton skeleton-card" }),
+      h("div", { class: "skeleton skeleton-card" }),
+    ),
+  );
+}
+
+function emptyState({ icon = "✨", title: heading, detail, cta = null }) {
+  return h(
+    "div",
+    { class: "empty-state" },
+    h("div", { class: "empty-state-icon", "aria-hidden": "true" }, icon),
+    h("h3", {}, heading),
+    detail ? h("p", { class: "muted" }, detail) : null,
+    cta ? h("div", { class: "row" }, cta) : null,
+  );
+}
+
+const COLLECTION_ICONS = {
+  photos: "🖼️",
+  receipts: "🧾",
+  documents: "📄",
+  events: "📅",
+  transactions: "💳",
+  places: "📍",
+  people: "👤",
+  groceries: "🛒",
+  grocery_items: "🛒",
+  chores: "✅",
+  recipes: "🍳",
+  notes: "📝",
+};
+
+function collectionIcon(name) {
+  const key = String(name || "").toLowerCase();
+  if (COLLECTION_ICONS[key]) return COLLECTION_ICONS[key];
+  if (key.includes("photo") || key.includes("image")) return "🖼️";
+  if (key.includes("receipt") || key.includes("expense")) return "🧾";
+  if (key.includes("doc") || key.includes("file")) return "📄";
+  if (key.includes("event") || key.includes("cal")) return "📅";
+  if (key.includes("grocer") || key.includes("shop")) return "🛒";
+  if (key.includes("place") || key.includes("map")) return "📍";
+  return "📦";
+}
+
+function appIconBadge(app) {
+  const name = (app && (app.display_name || app.id)) || "A";
+  const key = String(app && app.id ? app.id : name).toLowerCase();
+  let glyph = null;
+  if (key.includes("grocer")) glyph = "🛒";
+  else if (key.includes("receipt")) glyph = "🧾";
+  else if (key.includes("doc")) glyph = "📄";
+  else if (key.includes("photo")) glyph = "🖼️";
+  else if (key.includes("chore")) glyph = "✅";
+  else if (key.includes("recipe") || key.includes("meal")) glyph = "🍳";
+  else if (key.includes("cal") || key.includes("event")) glyph = "📅";
+  return h("span", { class: "app-icon", "aria-hidden": "true" }, glyph || name.trim().slice(0, 1).toUpperCase());
+}
+
+function personInitials(name) {
+  const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+function timeOfDayGreeting() {
+  const hr = new Date().getHours();
+  if (hr < 12) return "Good morning";
+  if (hr < 17) return "Good afternoon";
+  return "Good evening";
 }
 
 function prettyValue(v, depth = 0) {
@@ -297,13 +402,35 @@ const DEFAULT_EMBLEM = "🏡";
 const EMBLEM_OPTIONS = ["🏡", "🌲", "☀️", "🐝", "🌊", "🏔️", "🌻", "🦉"];
 const DEFAULT_ACCENT_COLOR = "#2f6f4e";
 const ACCENT_PALETTE = [
-  { id: "forest", label: "Forest", hex: "#2f6f4e", ink: "#1f4f36", soft: "#e4f1ea" },
-  { id: "terracotta", label: "Terracotta", hex: "#b85437", ink: "#893b24", soft: "#faeae5" },
-  { id: "ocean", label: "Ocean", hex: "#25638f", ink: "#194769", soft: "#e3eff7" },
-  { id: "plum", label: "Plum", hex: "#6d458a", ink: "#4f2f66", soft: "#f0e8f6" },
-  { id: "amber", label: "Amber", hex: "#a6631b", ink: "#78450f", soft: "#f9efe2" },
-  { id: "slate", label: "Slate", hex: "#3f556b", ink: "#2b3c4d", soft: "#e8edf2" },
+  { id: "forest", label: "Forest", hex: "#2f6f4e", ink: "#1f4f36", soft: "#e4f1ea", dark: "#52a87c", darkInk: "#7ec9a2", darkSoft: "#1a3025" },
+  { id: "terracotta", label: "Terracotta", hex: "#b85437", ink: "#893b24", soft: "#faeae5", dark: "#e07a5c", darkInk: "#f3a38b", darkSoft: "#3a221b" },
+  { id: "ocean", label: "Ocean", hex: "#25638f", ink: "#194769", soft: "#e3eff7", dark: "#5aa0d1", darkInk: "#8cc2e8", darkSoft: "#1a2e3d" },
+  { id: "plum", label: "Plum", hex: "#6d458a", ink: "#4f2f66", soft: "#f0e8f6", dark: "#a87ec7", darkInk: "#c7a8de", darkSoft: "#2d2038" },
+  { id: "amber", label: "Amber", hex: "#a6631b", ink: "#78450f", soft: "#f9efe2", dark: "#d99243", darkInk: "#ebb576", darkSoft: "#362614" },
+  { id: "slate", label: "Slate", hex: "#3f556b", ink: "#2b3c4d", soft: "#e8edf2", dark: "#7c9ab8", darkInk: "#a4bdd6", darkSoft: "#202b36" },
 ];
+
+function getColorScheme() {
+  try {
+    const v = localStorage.getItem("homestead.colorScheme");
+    return v === "light" || v === "dark" ? v : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function setColorScheme(mode) {
+  const clean = mode === "light" || mode === "dark" ? mode : "system";
+  try { localStorage.setItem("homestead.colorScheme", clean); } catch {}
+  applyTheme(state.homestead);
+}
+
+function isDarkActive() {
+  const mode = getColorScheme();
+  if (mode === "dark") return true;
+  if (mode === "light") return false;
+  return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+}
 
 function homesteadEmblem(hs = state.homestead) {
   const raw = hs && typeof hs.emblem === "string" ? hs.emblem.trim() : "";
@@ -323,20 +450,38 @@ function homesteadTitle(hs = state.homestead, fallback = "Your Homestead") {
 function applyTheme(hs = state.homestead) {
   const entry = accentEntry(hs && hs.accent_color);
   const root = document.documentElement;
-  root.style.setProperty("--accent", entry.hex);
-  root.style.setProperty("--accent-ink", entry.ink);
-  root.style.setProperty("--accent-soft", entry.soft);
+  const scheme = getColorScheme();
+  if (scheme === "light" || scheme === "dark") {
+    root.setAttribute("data-theme", scheme);
+  } else {
+    root.removeAttribute("data-theme");
+  }
+  const dark = isDarkActive();
+  root.style.setProperty("--accent", dark ? entry.dark : entry.hex);
+  root.style.setProperty("--accent-ink", dark ? entry.darkInk : entry.ink);
+  root.style.setProperty("--accent-soft", dark ? entry.darkSoft : entry.soft);
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", entry.hex);
+  if (meta) meta.setAttribute("content", dark ? "#141816" : entry.hex);
+  const titleText = homesteadTitle(hs, "Homestead");
   const brand = $("#brand-name");
-  if (brand && hs) brand.textContent = homesteadTitle(hs, "Homestead");
+  if (brand && hs) brand.textContent = titleText;
+  const mobileBrand = $("#mobile-brand-name");
+  if (mobileBrand && hs) mobileBrand.textContent = titleText;
 }
 
-function appearancePicker({ initialEmblem, initialAccent, onChange }) {
+if (window.matchMedia) {
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  const onChange = () => { if (getColorScheme() === "system") applyTheme(state.homestead); };
+  if (mq.addEventListener) mq.addEventListener("change", onChange);
+}
+
+function appearancePicker({ initialEmblem, initialAccent, onChange, showThemeMode = false }) {
   let selectedEmblem = EMBLEM_OPTIONS.includes(initialEmblem) ? initialEmblem : DEFAULT_EMBLEM;
   let selectedAccent = accentEntry(initialAccent).hex;
+  let selectedScheme = getColorScheme();
   const emblemRow = h("div", { class: "emblem-pills", role: "radiogroup", "aria-label": "Homestead emblem" });
   const colorRow = h("div", { class: "color-swatches", role: "radiogroup", "aria-label": "Accent color" });
+  const schemeRow = showThemeMode ? h("div", { class: "tabs", role: "radiogroup", "aria-label": "Color mode" }) : null;
 
   const render = () => {
     emblemRow.replaceChildren(
@@ -364,6 +509,20 @@ function appearancePicker({ initialEmblem, initialAccent, onChange }) {
         },
       }, h("span", { class: "swatch-dot", style: `background: ${c.hex}`, "aria-hidden": "true" }), c.label)),
     );
+    if (schemeRow) {
+      schemeRow.replaceChildren(
+        ...[["system", "Auto"], ["light", "Light"], ["dark", "Dark"]].map(([val, lbl]) => h("button", {
+          type: "button",
+          class: `tab-btn${selectedScheme === val ? " active" : ""}`,
+          "aria-pressed": selectedScheme === val ? "true" : "false",
+          onclick: () => {
+            selectedScheme = val;
+            setColorScheme(val);
+            render();
+          },
+        }, lbl)),
+      );
+    }
   };
   render();
 
@@ -372,7 +531,9 @@ function appearancePicker({ initialEmblem, initialAccent, onChange }) {
       h("p", { class: "muted", style: "margin: 8px 0 4px; font-weight: 600; font-size: 13px" }, "Home emblem"),
       emblemRow,
       h("p", { class: "muted", style: "margin: 8px 0 4px; font-weight: 600; font-size: 13px" }, "Accent color"),
-      colorRow),
+      colorRow,
+      schemeRow ? h("p", { class: "muted", style: "margin: 12px 0 4px; font-weight: 600; font-size: 13px" }, "Theme mode (this device)") : null,
+      schemeRow),
     value: () => ({ emblem: selectedEmblem, accent_color: selectedAccent }),
   };
 }
@@ -522,22 +683,31 @@ async function start() {
   }
   await refreshTypes();
   $("#brand-name").textContent = homesteadTitle(state.homestead, "Homestead");
+  const mobileBrand = $("#mobile-brand-name");
+  if (mobileBrand) mobileBrand.textContent = homesteadTitle(state.homestead, "Homestead");
   $("#nav").hidden = false;
+  const mobileBar = $("#mobile-bar");
+  if (mobileBar) mobileBar.hidden = false;
   $("#sign-out").onclick = action(async () => {
     stopOnboardingPoll();
     stopPairingPoll();
+    stopLiveSync();
     await api("POST", "sessions:signOut", {});
     location.reload();
   });
   if (!state.started) {
     state.started = true;
+    initMobileDrawer();
+    initCommandPalette();
     window.addEventListener("hashchange", () => {
       stopOnboardingPoll();
+      closeMobileDrawer();
       route();
     });
     refreshBadges();
     setInterval(refreshBadges, 30000);
     startPairingPoll();
+    startLiveSync();
   }
   if (wizardIsActive() && (!location.hash || location.hash === "#" || location.hash === "#/")) {
     location.hash = "#/welcome";
@@ -670,6 +840,239 @@ function startPairingPoll() {
   pairingPollTimer = setInterval(refreshPairings, 4000);
 }
 
+function closeMobileDrawer() {
+  const nav = $("#nav");
+  const backdrop = $("#nav-backdrop");
+  const toggle = $("#nav-toggle");
+  if (nav) nav.classList.remove("drawer-open");
+  if (backdrop) backdrop.hidden = true;
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+}
+
+function initMobileDrawer() {
+  const nav = $("#nav");
+  const backdrop = $("#nav-backdrop");
+  const toggle = $("#nav-toggle");
+  if (!nav || !toggle) return;
+  toggle.addEventListener("click", () => {
+    const open = nav.classList.toggle("drawer-open");
+    if (backdrop) backdrop.hidden = !open;
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  if (backdrop) backdrop.addEventListener("click", closeMobileDrawer);
+  nav.addEventListener("click", (ev) => {
+    if (ev.target && ev.target.closest("a")) closeMobileDrawer();
+  });
+}
+
+let liveSyncController = null;
+state.recentActivity = [];
+
+function stopLiveSync() {
+  if (liveSyncController) {
+    liveSyncController.abort();
+    liveSyncController = null;
+  }
+}
+
+function startLiveSync() {
+  stopLiveSync();
+  if (!state.me || state.me.role !== "admin") return;
+  const ctrl = new AbortController();
+  liveSyncController = ctrl;
+  (async () => {
+    let cursor = null;
+    try {
+      const init = await fetch("/v1/changes", {
+        credentials: "same-origin",
+        headers: { "X-Homestead-Request": "1" },
+        signal: ctrl.signal,
+      });
+      if (init.ok) {
+        const d = await init.json();
+        cursor = d && d.next_cursor ? d.next_cursor : null;
+      }
+    } catch {
+      return;
+    }
+    while (!ctrl.signal.aborted && cursor !== null) {
+      if (document.hidden) {
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      try {
+        const res = await fetch(`/v1/changes?since=${encodeURIComponent(cursor)}&wait=25`, {
+          credentials: "same-origin",
+          headers: { "X-Homestead-Request": "1" },
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          await new Promise((r) => setTimeout(r, 5000));
+          continue;
+        }
+        const page = await res.json();
+        if (page && page.next_cursor) cursor = page.next_cursor;
+        const changes = (page && page.results) || [];
+        if (changes.length) {
+          const dot = $("#status-dot");
+          if (dot) {
+            dot.classList.remove("live-pulse");
+            void dot.offsetWidth;
+            dot.classList.add("live-pulse");
+          }
+          for (const ch of changes) {
+            state.recentActivity.unshift({
+              collection: ch.collection || "",
+              id: ch.id || "",
+              kind: ch.remove ? "removed" : "updated",
+              time: new Date().toISOString(),
+            });
+          }
+          if (state.recentActivity.length > 12) state.recentActivity.length = 12;
+          refreshBadges();
+          const last = changes[changes.length - 1];
+          const collLabel = last && last.collection ? words(last.collection) : "data";
+          toast(
+            changes.length === 1
+              ? `Updated ${collLabel}`
+              : `${changes.length} household updates received`,
+            { duration: 2800 },
+          );
+        }
+      } catch {
+        if (ctrl.signal.aborted) break;
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+    }
+  })();
+}
+
+let cmdPaletteApps = [];
+
+async function openCommandPalette() {
+  const dlg = $("#cmd-palette");
+  const input = $("#cmd-input");
+  const list = $("#cmd-list");
+  if (!dlg || !input || !list) return;
+  closeMobileDrawer();
+  try {
+    const res = await api("GET", "apps").catch(() => ({ results: [] }));
+    cmdPaletteApps = (res.results || []).filter((a) => a.has_pages && a.url);
+  } catch {
+    cmdPaletteApps = [];
+  }
+  input.value = "";
+  let selectedIdx = 0;
+
+  const buildItems = (q) => {
+    const query = q.trim().toLowerCase();
+    const items = [];
+    for (const a of cmdPaletteApps) {
+      items.push({
+        label: a.display_name || a.id,
+        sub: "Open app",
+        icon: "🚀",
+        run: () => window.open(a.url, "_blank", "noopener"),
+      });
+    }
+    items.push(
+      { label: "Home", sub: "Dashboard", icon: "🏡", run: () => { location.hash = "#/"; } },
+      { label: "Apps & Catalog", sub: "Install or manage apps", icon: "🧩", run: () => { location.hash = "#/apps"; } },
+      { label: "Wish for an app", sub: "Ask your AI assistant to build an app", icon: "✨", run: () => { location.hash = "#/apps"; } },
+      { label: "People and sharing", sub: "Invite family or guests", icon: "👥", run: () => { location.hash = "#/people"; } },
+      { label: "Proposals", sub: "Review suggested changes", icon: "📥", run: () => { location.hash = "#/proposals"; } },
+      { label: "Messages to send", sub: "Outbox", icon: "✉️", run: () => { location.hash = "#/outbox"; } },
+      { label: "Settings", sub: "Appearance, backups, AI & security", icon: "⚙️", run: () => { location.hash = "#/settings"; } },
+      { label: "Front door & remote access", sub: "Reach your Homestead away from home", icon: "🚪", run: () => { location.hash = "#/front-door"; } },
+      {
+        label: isDarkActive() ? "Switch to Light Mode" : "Switch to Dark Mode",
+        sub: "Theme for this device",
+        icon: isDarkActive() ? "☀️" : "🌙",
+        run: () => {
+          setColorScheme(isDarkActive() ? "light" : "dark");
+          toast(isDarkActive() ? "Dark mode enabled" : "Light mode enabled", { duration: 2000 });
+        },
+      },
+    );
+    for (const t of state.types || []) {
+      items.push({
+        label: title(t.name),
+        sub: "Your data",
+        icon: collectionIcon(t.name),
+        run: () => { location.hash = `#/c/${t.name}`; },
+      });
+    }
+    if (!query) return items.slice(0, 14);
+    return items.filter((it) => `${it.label} ${it.sub}`.toLowerCase().includes(query)).slice(0, 14);
+  };
+
+  let current = buildItems("");
+  const renderList = () => {
+    if (selectedIdx >= current.length) selectedIdx = Math.max(0, current.length - 1);
+    if (!current.length) {
+      list.replaceChildren(h("p", { class: "muted", style: "padding: 14px 12px; margin: 0" }, "No matching apps, data, or actions."));
+      return;
+    }
+    list.replaceChildren(
+      ...current.map((it, idx) => h("button", {
+        type: "button",
+        class: `cmd-item${idx === selectedIdx ? " selected" : ""}`,
+        role: "option",
+        "aria-selected": idx === selectedIdx ? "true" : "false",
+        onclick: () => { dlg.close(); it.run(); },
+      },
+        h("span", { class: "nav-label" }, h("span", { "aria-hidden": "true" }, it.icon), h("span", {}, it.label)),
+        h("span", { class: "cmd-item-sub" }, it.sub))),
+    );
+  };
+
+  input.oninput = () => {
+    selectedIdx = 0;
+    current = buildItems(input.value);
+    renderList();
+  };
+  input.onkeydown = (ev) => {
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      selectedIdx = Math.min(current.length - 1, selectedIdx + 1);
+      renderList();
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      selectedIdx = Math.max(0, selectedIdx - 1);
+      renderList();
+    } else if (ev.key === "Enter" && current[selectedIdx]) {
+      ev.preventDefault();
+      const chosen = current[selectedIdx];
+      dlg.close();
+      chosen.run();
+    }
+  };
+  renderList();
+  if (!dlg.open) dlg.showModal();
+  input.focus();
+}
+
+function initCommandPalette() {
+  const trigger = $("#cmd-trigger");
+  const mobileBtn = $("#mobile-cmd-btn");
+  const dlg = $("#cmd-palette");
+  if (trigger) trigger.addEventListener("click", openCommandPalette);
+  if (mobileBtn) mobileBtn.addEventListener("click", openCommandPalette);
+  if (dlg) {
+    dlg.addEventListener("click", (ev) => {
+      if (ev.target === dlg) dlg.close();
+    });
+  }
+  window.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
+      if (!state.me || state.me.role !== "admin") return;
+      ev.preventDefault();
+      if (dlg && dlg.open) dlg.close();
+      else openCommandPalette();
+    }
+  });
+}
+
 function renderCollectionNav() {
   const nav = $("#nav-collections");
   if (!nav) return;
@@ -680,7 +1083,10 @@ function renderCollectionNav() {
       .map((t) => {
         const href = `#/c/${t.name}`;
         const active = path === `/c/${t.name}` || path.startsWith(`/c/${t.name}/`);
-        return h("a", { href, class: active ? "active" : null }, title(t.name));
+        return h("a", { href, class: active ? "active" : null },
+          h("span", { class: "nav-label" },
+            h("span", { "aria-hidden": "true" }, collectionIcon(t.name)),
+            h("span", {}, title(t.name))));
       }),
   );
 }
@@ -732,7 +1138,10 @@ async function route() {
   stopOnboardingPoll();
   const path = location.hash.slice(1) || "/";
   if (state.me && state.me.role === "admin") {
-    $("#nav").hidden = path === "/welcome";
+    const hideChrome = path === "/welcome";
+    $("#nav").hidden = hideChrome;
+    const mobileBar = $("#mobile-bar");
+    if (mobileBar) mobileBar.hidden = hideChrome;
   }
   for (const a of document.querySelectorAll(".side a")) {
     const href = a.getAttribute("href").slice(1);
@@ -741,7 +1150,7 @@ async function route() {
   for (const [re, view] of routes) {
     const m = path.match(re);
     if (m) {
-      show(h("p", { class: "muted" }, "Loading…"));
+      show(skeletonView());
       try {
         await view(...m.slice(1));
       } catch (e) {
@@ -1789,9 +2198,14 @@ function appLauncherGrid(apps, { manage = false } = {}) {
       { class: "app-card" },
       h(
         "div",
-        {},
-        h("span", { class: "app-title" }, a.display_name),
-        a.description ? h("p", { class: "muted" }, a.description) : null,
+        { class: "app-card-top" },
+        appIconBadge(a),
+        h(
+          "div",
+          { style: "min-width: 0" },
+          h("span", { class: "app-title" }, a.display_name),
+          a.description ? h("p", { class: "muted" }, a.description) : null,
+        ),
       ),
       h(
         "div",
@@ -1826,7 +2240,7 @@ function sharesGrid(shares) {
 }
 
 async function homeView() {
-  const [stats, proposals, outbox, backupSettings, examples, appsRes, tasksRes] = await Promise.all([
+  const [stats, proposals, outbox, backupSettings, examples, appsRes, tasksRes, peopleRes, runsRes] = await Promise.all([
     api("GET", "homestead/stats"),
     api("GET", "proposals?state=open"),
     api("GET", "notifications?state=pending"),
@@ -1834,8 +2248,14 @@ async function homeView() {
     api("GET", "examples").catch(() => ({ results: [] })),
     api("GET", "apps").catch(() => ({ results: [] })),
     api("GET", "agent-tasks?state=open").catch(() => ({ agent_tasks: [] })),
+    api("GET", "people?max_page_size=20").catch(() => ({ results: [] })),
+    api("GET", "agent-runs").catch(() => ({ agent_runs: [] })),
   ]);
   const openTasks = Array.isArray(tasksRes?.agent_tasks) ? tasksRes.agent_tasks : (tasksRes?.results || []);
+  const activeRuns = (Array.isArray(runsRes?.agent_runs) ? runsRes.agent_runs : (runsRes?.results || []))
+    .filter((r) => r.state === "running" || r.state === "queued")
+    .slice(0, 3);
+  const people = (peopleRes && peopleRes.results) || [];
   const banners = [];
   const pwaTip = installPwaBanner(() => route());
   if (pwaTip) banners.push(pwaTip);
@@ -1871,13 +2291,14 @@ async function homeView() {
         h("div", { class: "row", style: "margin-top: 0" },
           h("a", { class: "button", href: "#/welcome" }, "Open setup wizard"),
           h("button", { class: "link", onclick: () => { try { localStorage.setItem("homestead.checklist.dismissed", "1"); } catch {} route(); } }, "Hide"))),
-      checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings" }, "Backup settings")),
+      checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings?tab=backups" }, "Backup settings")),
       checkRow(hasRemote, "Reach from phones and anywhere", hasRemote ? `Open at ${(state.homestead.front_door && state.homestead.front_door.origin) || state.homestead.tailscale_origin || state.homestead.lan_https_origin || "Home Wi-Fi HTTPS"}.` : (state.homestead.lan_origin ? `On home Wi-Fi at ${state.homestead.lan_origin}. Turn on Home Wi-Fi HTTPS, Tailscale, or a front door for passkeys and away-from-home access.` : "Set up Home Wi-Fi HTTPS, Tailscale, or a front door so your family's phones and invited guests can connect."), h("a", { class: "button primary", href: "#/front-door" }, hasRemote ? "Manage" : "Set up remote access")),
       checkRow(hasFamily, "Add your family", hasFamily ? `${stats.collections.people} people added.` : "Add family members and scan a QR code on their phones to sign them in.", h("a", { class: "button", href: "#/people" }, "People")),
       checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI assistant.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
         onclick: action(async () => {
           await api("POST", "apps:installExample", { id: ex.id });
           await refreshTypes();
+          toast(`${ex.display_name} installed!`, { tone: "ok" });
           route();
         }),
       }, `Install ${ex.display_name}`))) : h("a", { class: "button", href: "#/apps" }, "Apps")),
@@ -1887,21 +2308,80 @@ async function homeView() {
   const reachText = state.homestead.remote_access === "local" && state.homestead.lan_origin
     ? `Reachable on home Wi-Fi at ${state.homestead.lan_origin}.`
     : `Reachable ${({ local: "on this network only", lan_https: `on home Wi-Fi over HTTPS${state.homestead.lan_https_origin ? ` (${state.homestead.lan_https_origin})` : ""}`, tailscale: `on this network and through Tailscale${state.homestead.tailscale_origin ? ` (${state.homestead.tailscale_origin})` : ""}`, relay: "anywhere, through the front door" })[state.homestead.remote_access] || ""}.`;
+  const whoName = (state.me && (state.me.display_name || (state.me.principal || "").replace("people/", ""))) || "";
+  const familyStrip = people.length
+    ? h(
+      "div",
+      { class: "family-strip", "aria-label": "Household members" },
+      ...people.slice(0, 8).map((p) => h(
+        "a",
+        { class: "family-chip", href: `#/people/${p.id}` },
+        h("span", { class: "avatar", "aria-hidden": "true" }, personInitials(p.display_name || p.id)),
+        p.display_name || p.id,
+      )),
+      h("a", { class: "family-chip", href: "#/people" }, "+ Invite"),
+    )
+    : null;
+  const activeRunsSection = activeRuns.length
+    ? [
+      h("h2", {}, "Your AI assistant is working"),
+      h("div", { class: "card" }, ...activeRuns.map((run) => renderRunCard(run, {
+        onFinished: () => {
+          toast("Your AI assistant finished! Check Apps or Proposals.", { tone: "ok" });
+          refreshTypes();
+          refreshBadges();
+        },
+      }))),
+    ]
+    : null;
+  const activityCard = state.recentActivity && state.recentActivity.length
+    ? [
+      h("h2", {}, "Recent activity"),
+      h("div", { class: "card activity-list" }, ...state.recentActivity.slice(0, 5).map((ev) => h(
+        "div",
+        { class: "activity-row" },
+        h("div", { class: "activity-main" },
+          h("span", { "aria-hidden": "true" }, collectionIcon(ev.collection)),
+          ev.kind === "removed"
+            ? h("span", {}, `Removed item in ${words(ev.collection || "data")}`)
+            : h("a", { href: ev.collection && ev.id ? `#/r/${ev.collection}/${ev.id}` : `#/c/${ev.collection}` }, `Updated ${words(ev.collection || "record")}`)),
+        h("span", { class: "muted", style: "font-size: 13px" }, when(ev.time)),
+      ))),
+    ]
+    : null;
   show(
-    h("h1", {}, homesteadTitle(state.homestead, "Your Homestead")),
-    h("p", { class: "muted" }, reachText),
+    h("div", { class: "hero-greeting" },
+      h("div", {},
+        whoName ? h("p", { class: "hero-sub" }, `${timeOfDayGreeting()}, ${whoName}`) : null,
+        h("h1", {}, homesteadTitle(state.homestead, "Your Homestead")),
+        h("p", { class: "muted", style: "margin: 4px 0 0" }, reachText)),
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", { type: "button", onclick: openCommandPalette }, "Quick jump ⌘K"),
+        h("a", { class: "button primary", href: "#/apps" }, "Browse apps"))),
+    familyStrip,
     ...banners,
+    activeRunsSection,
     checklist,
-    launchable.length ? [h("h2", {}, "Your apps"), appLauncherGrid(launchable, { manage: true })] : null,
+    launchable.length
+      ? [h("h2", {}, "Your apps"), appLauncherGrid(launchable, { manage: true })]
+      : [h("h2", {}, "Your apps"), emptyState({ icon: "🧩", title: "No apps installed yet", detail: "Install a ready-made app from the catalog or wish for a custom one.", cta: h("a", { class: "button primary", href: "#/apps" }, "Explore apps") })],
     h("h2", {}, "Your data"),
-    h("div", { class: "grid" }, ...state.types.map((t) => h("a", { class: "tile", href: `#/c/${t.name}` }, h("span", { class: "n" }, stats.collections[t.name] ?? 0), title(t.name)))),
+    h("div", { class: "grid" }, ...state.types.map((t) => h(
+      "a",
+      { class: "tile", href: `#/c/${t.name}` },
+      h("div", { class: "tile-head" },
+        h("span", { class: "n" }, stats.collections[t.name] ?? 0),
+        h("span", { class: "tile-icon", "aria-hidden": "true" }, collectionIcon(t.name))),
+      title(t.name),
+    ))),
+    activityCard,
     h("h2", {}, "Also here"),
     h(
       "div",
       { class: "grid" },
-      h("a", { class: "tile", href: "#/apps" }, h("span", { class: "n" }, stats.apps), "Apps"),
-      h("a", { class: "tile", href: "#/settings?section=agents" }, h("span", { class: "n" }, openTasks.length ? openTasks.length : "AI"), openTasks.length ? "AI assistant tasks" : "AI assistants"),
-      h("div", { class: "tile" }, h("span", { class: "n" }, stats.files), "Files"),
+      h("a", { class: "tile", href: "#/apps" }, h("div", { class: "tile-head" }, h("span", { class: "n" }, stats.apps), h("span", { class: "tile-icon", "aria-hidden": "true" }, "🧩")), "Apps"),
+      h("a", { class: "tile", href: "#/settings?section=agents" }, h("div", { class: "tile-head" }, h("span", { class: "n" }, openTasks.length ? openTasks.length : "AI"), h("span", { class: "tile-icon", "aria-hidden": "true" }, "✨")), openTasks.length ? "AI assistant tasks" : "AI assistants"),
+      h("div", { class: "tile" }, h("div", { class: "tile-head" }, h("span", { class: "n" }, stats.files), h("span", { class: "tile-icon", "aria-hidden": "true" }, "🗂️")), "Files"),
     ),
   );
 }
@@ -1912,6 +2392,22 @@ function typeOf(name) {
   return state.types.find((t) => t.name === name);
 }
 
+function looksLikeCel(q) {
+  return /[=<>!&|]|\b(?:in|has)\b|\.(?:contains|startsWith|endsWith)\(/.test(q);
+}
+
+function recordBlobId(record) {
+  if (!record || typeof record !== "object") return null;
+  for (const key of ["blob", "file", "image", "photo", "thumbnail"]) {
+    const v = record[key];
+    if (typeof v === "string" && v.startsWith("blobs/")) return v.slice("blobs/".length);
+  }
+  for (const v of Object.values(record)) {
+    if (typeof v === "string" && v.startsWith("blobs/")) return v.slice("blobs/".length);
+  }
+  return null;
+}
+
 async function collectionView(name, pageToken) {
   let type = typeOf(name);
   if (!type) {
@@ -1919,18 +2415,27 @@ async function collectionView(name, pageToken) {
     type = typeOf(name);
   }
   if (!type) throw new Error(`There's no ${name} here.`);
-  const filterIn = h("input", { placeholder: 'merchant == "Costco"', value: sessionStorage.getItem(`filter.${name}`) || "" });
+  const savedQuery = sessionStorage.getItem(`filter.${name}`) || "";
+  const searchIn = h("input", {
+    type: "search",
+    placeholder: `Search ${words(name)} or enter a CEL filter (e.g. merchant == "Costco")…`,
+    value: savedQuery,
+    style: "flex: 1 1 280px",
+  });
   const table = h("div");
   const cols = type.fields.slice(0, 4).map((f) => f.name);
+  const isMedia = name === "photos" || name === "documents";
+  let viewMode = name === "photos" ? "gallery" : "table";
   let token = pageToken || null;
   let rows = [];
 
   async function load(reset) {
     if (reset) { token = null; rows = []; }
+    const rawQ = searchIn.value.trim();
     const q = new URLSearchParams({ max_page_size: "50" });
-    if (filterIn.value.trim()) q.set("filter", filterIn.value.trim());
+    if (rawQ && looksLikeCel(rawQ)) q.set("filter", rawQ);
     if (token) q.set("page_token", token);
-    sessionStorage.setItem(`filter.${name}`, filterIn.value.trim());
+    sessionStorage.setItem(`filter.${name}`, rawQ);
     try {
       const page = await api("GET", `${name}?${q}`);
       rows = rows.concat(page.results);
@@ -1941,9 +2446,56 @@ async function collectionView(name, pageToken) {
     }
   }
 
+  function filteredRows() {
+    const rawQ = searchIn.value.trim();
+    if (!rawQ || looksLikeCel(rawQ)) return rows;
+    const needle = rawQ.toLowerCase();
+    return rows.filter((r) => {
+      for (const f of type.fields) {
+        const val = prettyValue(r[f.name]);
+        if (val && val.toLowerCase().includes(needle)) return true;
+      }
+      return (r.id || "").toLowerCase().includes(needle);
+    });
+  }
+
   function render() {
-    if (!rows.length) {
-      table.replaceChildren(h("p", { class: "muted" }, filterIn.value ? "Nothing matches." : `No ${words(name)} yet.`));
+    const visible = filteredRows();
+    if (!visible.length) {
+      const hasQuery = Boolean(searchIn.value.trim());
+      table.replaceChildren(emptyState({
+        icon: collectionIcon(name),
+        title: hasQuery ? "Nothing matches your search" : `No ${words(name)} yet`,
+        detail: hasQuery
+          ? "Try a different keyword or clear the search box."
+          : `Add your first ${words(type.type_name)} here, or let an app add them for you.`,
+        cta: hasQuery
+          ? h("button", { type: "button", onclick: () => { searchIn.value = ""; load(true); } }, "Clear search")
+          : h("a", { class: "button primary", href: `#/r/${name}/new` }, `Add ${words(type.type_name)}`),
+      }));
+      return;
+    }
+    if (viewMode === "gallery") {
+      table.replaceChildren(
+        h(
+          "div",
+          { class: "photo-grid" },
+          ...visible.map((r) => {
+            const blobId = recordBlobId(r);
+            const labelText = prettyValue(r[cols[0]]) || r.id;
+            const isImg = name === "photos" || (typeof r.media_type === "string" && r.media_type.startsWith("image/"));
+            return h(
+              "a",
+              { class: "photo-tile", href: `#/r/${name}/${r.id}` },
+              blobId && isImg
+                ? h("img", { class: "photo-thumb", src: `/v1/blobs/${encodeURIComponent(blobId)}:download`, alt: labelText, loading: "lazy" })
+                : h("div", { class: "photo-placeholder", "aria-hidden": "true" }, collectionIcon(name)),
+              h("div", { class: "photo-caption" }, labelText),
+            );
+          }),
+        ),
+        token ? h("div", { class: "row" }, h("button", { onclick: action(() => load(false)) }, "Show more")) : null,
+      );
       return;
     }
     table.replaceChildren(
@@ -1957,7 +2509,7 @@ async function collectionView(name, pageToken) {
           h(
             "tbody",
             {},
-            ...rows.map((r) =>
+            ...visible.map((r) =>
               h(
                 "tr",
                 {},
@@ -1973,14 +2525,36 @@ async function collectionView(name, pageToken) {
     );
   }
 
+  searchIn.addEventListener("input", () => {
+    if (!looksLikeCel(searchIn.value.trim())) render();
+  });
+
+  const viewToggle = isMedia
+    ? h("div", { class: "tabs", style: "margin: 0" },
+      ...[["gallery", "Gallery"], ["table", "Table"]].map(([mode, lbl]) => h("button", {
+        type: "button",
+        class: `tab-btn${viewMode === mode ? " active" : ""}`,
+        onclick: (ev) => {
+          viewMode = mode;
+          for (const b of ev.currentTarget.parentElement.querySelectorAll(".tab-btn")) {
+            b.classList.toggle("active", b === ev.currentTarget);
+          }
+          render();
+        },
+      }, lbl)))
+    : null;
+
   show(
-    h("h1", {}, title(name)),
+    h("div", { class: "home-head" },
+      h("h1", {}, `${collectionIcon(name)} ${title(name)}`),
+      h("div", { class: "row", style: "margin-top: 0" },
+        viewToggle,
+        h("a", { class: "button primary", href: `#/r/${name}/new` }, `+ Add ${words(type.type_name)}`))),
     h(
       "form",
-      { class: "row", onsubmit: (ev) => { ev.preventDefault(); load(true); } },
-      h("label", {}, "Filter", filterIn),
-      h("button", { type: "submit" }, "Apply"),
-      h("a", { class: "button", href: `#/r/${name}/new` }, `Add ${words(type.type_name)}`),
+      { class: "row", style: "margin-bottom: 14px", onsubmit: (ev) => { ev.preventDefault(); load(true); } },
+      searchIn,
+      h("button", { type: "submit" }, "Search"),
     ),
     table,
   );
@@ -2006,6 +2580,107 @@ function fieldHint(type) {
     .join("\n");
 }
 
+function toDatetimeLocal(iso) {
+  if (!iso || typeof iso !== "string") return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function buildSchemaForm(type, initialData) {
+  const formEl = h("div", { class: "schema-form" });
+  const getters = [];
+
+  for (const f of type.fields) {
+    const kind = typeof f.kind === "string" ? f.kind : (f.kind && f.kind.kind) || "string";
+    const val = initialData[f.name];
+    const reqMark = f.required ? " *" : "";
+
+    if (kind === "bool") {
+      const cb = h("input", { type: "checkbox", checked: Boolean(val) });
+      formEl.append(h("label", { class: "bool-field" }, cb, h("span", {}, `${title(f.name)}${reqMark}`)));
+      getters.push(() => [f.name, cb.checked]);
+    } else if (kind === "enum" && Array.isArray(f.values)) {
+      const sel = h("select", {},
+        !f.required ? h("option", { value: "" }, "—") : null,
+        ...f.values.map((opt) => h("option", { value: opt, selected: val === opt }, opt)));
+      formEl.append(label(`${title(f.name)}${reqMark}`, sel));
+      getters.push(() => [f.name, sel.value || undefined]);
+    } else if (kind === "number") {
+      const inp = h("input", { type: "number", step: "any", value: val !== undefined && val !== null ? String(val) : "" });
+      formEl.append(label(`${title(f.name)}${reqMark}`, inp));
+      getters.push(() => {
+        const s = inp.value.trim();
+        if (!s) return [f.name, undefined];
+        const num = Number(s);
+        if (Number.isNaN(num)) throw new Error(`${title(f.name)} must be a number.`);
+        return [f.name, num];
+      });
+    } else if (kind === "money") {
+      const amtIn = h("input", { type: "number", step: "0.01", placeholder: "0.00", value: val && val.amount !== undefined ? String(val.amount) : "" });
+      const curIn = h("input", { type: "text", placeholder: "USD", maxlength: "3", value: (val && val.currency_code) || "USD" });
+      formEl.append(h("label", {}, `${title(f.name)}${reqMark}`, h("div", { class: "money-inputs" }, amtIn, curIn)));
+      getters.push(() => {
+        const s = amtIn.value.trim();
+        if (!s) return [f.name, undefined];
+        const amount = Number(s);
+        if (Number.isNaN(amount)) throw new Error(`${title(f.name)} amount must be a number.`);
+        return [f.name, { amount, currency_code: (curIn.value.trim() || "USD").toUpperCase() }];
+      });
+    } else if (kind === "timestamp") {
+      const dtIn = h("input", { type: "datetime-local", value: toDatetimeLocal(val) });
+      formEl.append(label(`${title(f.name)}${reqMark}`, dtIn));
+      getters.push(() => {
+        const s = dtIn.value.trim();
+        if (!s) return [f.name, undefined];
+        const d = new Date(s);
+        return [f.name, Number.isNaN(d.getTime()) ? s : d.toISOString()];
+      });
+    } else if (kind === "array" || kind === "object") {
+      const ta = h("textarea", { rows: 3, spellcheck: "false", placeholder: kind === "array" ? '["item"]' : '{"key": "value"}' });
+      if (val !== undefined && val !== null) ta.value = JSON.stringify(val, null, 2);
+      const wrap = label(`${title(f.name)}${reqMark}`, ta, formatKind(f));
+      wrap.classList.add("full-span");
+      formEl.append(wrap);
+      getters.push(() => {
+        const s = ta.value.trim();
+        if (!s) return [f.name, undefined];
+        try {
+          return [f.name, JSON.parse(s)];
+        } catch (e) {
+          throw new Error(`${title(f.name)} isn't valid JSON: ${e.message}`);
+        }
+      });
+    } else {
+      const inp = h("input", {
+        type: "text",
+        value: val !== undefined && val !== null ? String(val) : "",
+        placeholder: kind === "reference" && f.collection ? `${f.collection}/id` : "",
+      });
+      formEl.append(label(`${title(f.name)}${reqMark}`, inp));
+      getters.push(() => {
+        const s = inp.value.trim();
+        return [f.name, s === "" ? undefined : s];
+      });
+    }
+  }
+
+  return {
+    el: formEl,
+    read(base) {
+      const next = {};
+      if (base && base.owner !== undefined) next.owner = base.owner;
+      if (base && base.ext !== undefined) next.ext = base.ext;
+      for (const get of getters) {
+        const [k, v] = get();
+        if (v !== undefined) next[k] = v;
+      }
+      return next;
+    },
+  };
+}
+
 async function recordView(name, id) {
   let type = typeOf(name);
   if (!type) {
@@ -2023,33 +2698,80 @@ async function recordView(name, id) {
   } else {
     for (const f of type.fields.filter((f) => f.required)) editable[f.name] = null;
   }
+
+  let editorMode = "form";
+  const schemaForm = buildSchemaForm(type, editable);
   const text = h("textarea", { rows: 14, spellcheck: "false" });
   text.value = JSON.stringify(editable, null, 2);
+  const jsonWrap = h("div", { hidden: true },
+    text,
+    h("details", { style: "margin-top: 8px" }, h("summary", { class: "muted" }, "Fields this type has"), h("pre", {}, fieldHint(type))));
   const out = h("div");
+
+  const modeTabs = h("div", { class: "tabs" },
+    ...[["form", "Form"], ["json", "Raw JSON"]].map(([mode, lbl]) => h("button", {
+      type: "button",
+      class: `tab-btn${editorMode === mode ? " active" : ""}`,
+      onclick: (ev) => {
+        if (mode === "json" && editorMode === "form") {
+          try {
+            text.value = JSON.stringify(schemaForm.read(editable), null, 2);
+          } catch {
+            // Keep existing JSON if a form field is mid-edit.
+          }
+        }
+        editorMode = mode;
+        schemaForm.el.hidden = mode !== "form";
+        jsonWrap.hidden = mode !== "json";
+        for (const b of ev.currentTarget.parentElement.querySelectorAll(".tab-btn")) {
+          b.classList.toggle("active", b === ev.currentTarget);
+        }
+      },
+    }, lbl)));
 
   const save = action(async () => {
     out.replaceChildren();
     let body;
-    try {
-      body = JSON.parse(text.value);
-    } catch (e) {
-      throw new Error(`That isn't valid JSON: ${e.message}`);
+    if (editorMode === "form") {
+      body = schemaForm.read(editable);
+    } else {
+      try {
+        body = JSON.parse(text.value);
+      } catch (e) {
+        throw new Error(`That isn't valid JSON: ${e.message}`);
+      }
     }
     if (isNew) {
       const made = await api("POST", name, body);
+      toast(`Added ${words(type.type_name)}`, { tone: "ok" });
       location.hash = `#/r/${name}/${made.id}`;
       return;
     }
     // A merge patch: fields left out are cleared.
     for (const k of Object.keys(editable)) if (!(k in body)) body[k] = null;
     await api("PATCH", `${name}/${id}`, body, { "If-Match": record.__etag || record.etag });
+    toast("Saved changes", { tone: "ok" });
     route();
   });
 
+  const recordHeading = isNew ? `New ${words(type.type_name)}` : prettyValue(record[type.fields[0].name]) || record.id;
   const parts = [
     h("p", {}, h("a", { href: `#/c/${name}` }, `← ${title(name)}`)),
-    h("h1", {}, isNew ? `New ${words(type.type_name)}` : prettyValue(record[type.fields[0].name]) || record.id),
+    h("h1", {}, recordHeading),
   ];
+
+  const blobId = record ? recordBlobId(record) : null;
+  if (blobId) {
+    const dlUrl = `/v1/blobs/${encodeURIComponent(blobId)}:download`;
+    const isImg = name === "photos" || (typeof record.media_type === "string" && record.media_type.startsWith("image/"));
+    parts.push(
+      h("div", { class: "card" },
+        isImg ? h("img", { class: "media-preview", src: dlUrl, alt: recordHeading }) : null,
+        h("div", { class: "row", style: "margin-top: 0" },
+          h("a", { class: "button", href: dlUrl, target: "_blank", rel: "noopener" }, isImg ? "Open full image" : "Open attached file"))),
+    );
+  }
+
   if (record) {
     parts.push(
       h(
@@ -2062,17 +2784,45 @@ async function recordView(name, id) {
     );
   }
   parts.push(
-    h("h2", {}, isNew ? "Fields" : "Edit"),
-    text,
-    h("details", {}, h("summary", { class: "muted" }, "Fields this type has"), h("pre", {}, fieldHint(type))),
-    h(
-      "div",
-      { class: "row" },
-      h("button", { class: "primary", onclick: save }, isNew ? "Add" : "Save"),
-      record && !record.delete_time ? h("button", { class: "danger", onclick: action(async () => { await api("DELETE", `${name}/${id}`); route(); }) }, "Delete") : null,
-      record && record.delete_time ? h("button", { onclick: action(async () => { await api("POST", `${name}/${id}:undelete`, {}); route(); }) }, "Restore") : null,
-    ),
-    out,
+    h("div", { class: "card" },
+      h("div", { class: "home-head", style: "margin-bottom: 6px" },
+        h("h2", { style: "margin: 0" }, isNew ? "Details" : "Edit"),
+        modeTabs),
+      schemaForm.el,
+      jsonWrap,
+      h(
+        "div",
+        { class: "row" },
+        h("button", { class: "primary", onclick: save }, isNew ? "Add" : "Save"),
+        record && !record.delete_time
+          ? h("button", {
+            class: "danger",
+            onclick: action(async () => {
+              await api("DELETE", `${name}/${id}`);
+              toast(`Deleted ${recordHeading}`, {
+                actionLabel: "Undo",
+                duration: 7000,
+                onAction: async () => {
+                  await api("POST", `${name}/${id}:undelete`, {});
+                  toast(`Restored ${recordHeading}`, { tone: "ok" });
+                  route();
+                },
+              });
+              location.hash = `#/c/${name}`;
+            }),
+          }, "Delete")
+          : null,
+        record && record.delete_time
+          ? h("button", {
+            onclick: action(async () => {
+              await api("POST", `${name}/${id}:undelete`, {});
+              toast(`Restored ${recordHeading}`, { tone: "ok" });
+              route();
+            }),
+          }, "Restore")
+          : null,
+      ),
+      out),
   );
   if (record) {
     const revs = await api("GET", `${name}/${id}/revisions`);
@@ -3328,19 +4078,25 @@ async function settingsView(query) {
   const settingsAppearance = appearancePicker({
     initialEmblem: homesteadEmblem(state.homestead),
     initialAccent: state.homestead.accent_color,
+    showThemeMode: true,
     onChange: async ({ emblem, accent_color }) => {
       appearanceOut.replaceChildren();
       try {
         state.homestead = await api("PATCH", "homestead", { emblem, accent_color });
         applyTheme(state.homestead);
+        toast("Appearance updated", { tone: "ok", duration: 2200 });
         appearanceOut.replaceChildren(h("p", { class: "muted", style: "margin-bottom: 0" }, "Appearance updated."));
       } catch (e) {
         appearanceOut.replaceChildren(errorBox(e));
       }
     },
   });
-  show(
-    h("h1", {}, "Settings"),
+
+  const qParams = new URLSearchParams(query || "");
+  let activeTab = qParams.get("tab") || (qParams.get("section") === "agents" ? "ai" : "general");
+  if (!["general", "backups", "ai", "security"].includes(activeTab)) activeTab = "general";
+
+  const generalPanel = h("div", { "data-settings-panel": "general", hidden: activeTab !== "general" },
     h("div", { class: "card" },
       label("Name", nameIn),
       h("p", { class: "muted" }, "Who can reach your Homestead"),
@@ -3363,15 +4119,36 @@ async function settingsView(query) {
           state.homestead = await api("PATCH", "homestead", body);
           applyTheme(state.homestead);
           document.title = state.homestead.display_name || "Your Homestead";
+          toast("Settings saved", { tone: "ok", duration: 2200 });
           saved.replaceChildren(h("p", {}, "Saved."));
         }),
       }, "Save")),
       saved),
     h("h2", {}, "Appearance"),
     h("div", { class: "card" },
-      h("p", { class: "muted", style: "margin-top: 0" }, "Choose the emblem and accent color used across your Homestead's console, Home Launcher, phone icon, and invite pages."),
+      h("p", { class: "muted", style: "margin-top: 0" }, "Choose the emblem and accent color used across your Homestead's console, Home Launcher, phone icon, apps, and invite pages."),
       settingsAppearance.el,
       appearanceOut),
+    await phoneCard(),
+    h("h2", {}, "App registries"),
+    h("div", { class: "card" },
+      h("p", { class: "muted", style: "margin-top: 0" }, "GitHub repositories your Homestead reads when browsing apps. You can add a family or friend group's repository here."),
+      regListEl,
+      h("div", { class: "row" },
+        regIn,
+        h("button", {
+          onclick: action(async () => {
+            const next = regIn.value.trim();
+            if (!next) return;
+            try {
+              await saveRegistrySources([...regSources, next]);
+              regIn.value = "";
+            } catch (e) {
+              regOut.replaceChildren(errorBox(e));
+            }
+          }),
+        }, "Add registry")),
+      regOut),
     h("h2", {}, "Email"),
     h("div", { class: "card" },
       h("p", { class: "muted" }, "Optional. With email set up, messages to people with an email address are sent for you."),
@@ -3382,9 +4159,13 @@ async function settingsView(query) {
           if (pass.value) body.password = pass.value;
           await api("PATCH", "homestead/email-settings", body);
           ev.currentTarget.textContent = "Saved";
+          toast("Email settings saved", { tone: "ok", duration: 2200 });
         }),
       }, "Save email settings"))),
-    h("h2", {}, "Backups"),
+  );
+
+  const backupsPanel = h("div", { "data-settings-panel": "backups", hidden: activeTab !== "backups" },
+    h("h2", { style: "margin-top: 4px" }, "Backups"),
     h("div", { class: "card" },
       backupSettings.recovery_key_set
         ? h("p", {}, backupSettings.last_backup_time ? `Last backup: ${when(backupSettings.last_backup_time)}. ` : "No backups yet. ", "Your Homestead backs itself up every day, encrypted with your recovery key.")
@@ -3407,8 +4188,8 @@ async function settingsView(query) {
         : null,
       label("Backup folder", folderIn, "Any folder, such as an external drive or a synced folder. Backups are encrypted."),
       h("div", { class: "row" },
-        h("button", { onclick: action(async (ev) => { await api("PATCH", "homestead/backup-settings", { folder: folderIn.value.trim() }); ev.currentTarget.textContent = "Saved"; }) }, "Save folder"),
-        backupSettings.recovery_key_set ? h("button", { class: "primary", onclick: action(async () => { await api("POST", "homestead:backup", {}); route(); }) }, "Back up now") : null,
+        h("button", { onclick: action(async (ev) => { await api("PATCH", "homestead/backup-settings", { folder: folderIn.value.trim() }); ev.currentTarget.textContent = "Saved"; toast("Backup folder saved", { tone: "ok" }); }) }, "Save folder"),
+        backupSettings.recovery_key_set ? h("button", { class: "primary", onclick: action(async () => { await api("POST", "homestead:backup", {}); toast("Backup created", { tone: "ok" }); route(); }) }, "Back up now") : null,
         h("button", {
           onclick: action(async () => {
             if (backupSettings.recovery_key_set && !confirm("Make a new recovery key? Backups made before this need the old key.")) return;
@@ -3417,7 +4198,7 @@ async function settingsView(query) {
           }),
         }, backupSettings.recovery_key_set ? "Make a new recovery key" : "Make a recovery key")),
       backupOut,
-      h("div", { style: "margin-top: 14px; padding-top: 12px; border-top: 1px solid #EEF0EB" },
+      h("div", { style: "margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line-soft)" },
         label("Test latest backup", verifyKeyIn, "Leave empty to check the latest encrypted backup file header, or paste your recovery key to test full decryption and database health without touching live data."),
         h("div", { class: "row" },
           h("button", {
@@ -3442,35 +4223,25 @@ async function settingsView(query) {
       backups.results.length
         ? h("div", { class: "table", style: "margin-top: 14px" }, h("table", {}, h("tbody", {}, ...backups.results.slice(0, 10).map((b) => h("tr", {}, h("td", {}, when(b.create_time)), h("td", { class: "muted" }, `${(b.size_bytes / 1048576).toFixed(1)} MB`), h("td", {}, h("a", { href: `/v1/backups/${encodeURIComponent(b.name)}:download` }, "Download")))))))
         : null),
-    h("h2", {}, "What apps and guests used this week"),
+  );
+
+  const securityPanel = h("div", { "data-settings-panel": "security", hidden: activeTab !== "security" },
+    h("h2", { style: "margin-top: 4px" }, "What apps and guests used this week"),
     access.results.length
       ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", {}, "What"), h("th", {}, "Read"), h("th", {}, "Changed"))),
           h("tbody", {}, ...access.results.slice(0, 50).map((a) => h("tr", {}, h("td", {}, a.day), h("td", {}, a.principal), h("td", {}, title(a.collection)), h("td", {}, a.reads), h("td", {}, a.writes))))))
-      : h("p", { class: "muted" }, "Nothing yet."),
-    h("h2", { id: "agents" }, "AI assistants"),
+      : emptyState({ icon: "📊", title: "No recent app activity", detail: "When family apps or guests read or change data, a 7-day summary will appear here." }),
+    h("h2", {}, "Sign-ins and access changes"),
+    events.results.length
+      ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...events.results.slice(0, 50).map((e) => h("tr", {}, h("td", { class: "muted" }, when(e.create_time)), h("td", {}, e.actor), h("td", {}, words(e.action.replace(".", " "))), h("td", {}, e.target))))))
+      : emptyState({ icon: "🔒", title: "No sign-in events yet", detail: "Sign-ins, passkey additions, and access changes are logged here." }),
+  );
+
+  const aiPanel = h("div", { "data-settings-panel": "ai", hidden: activeTab !== "ai" },
+    h("h2", { id: "agents", style: "margin-top: 4px" }, "AI assistants"),
     await agentsCard(),
     h("h2", {}, "Agent tasks"),
     await agentTasksSection(),
-    await phoneCard(),
-    h("h2", {}, "App registries"),
-    h("div", { class: "card" },
-      h("p", { class: "muted", style: "margin-top: 0" }, "GitHub repositories your Homestead reads when browsing apps. You can add a family or friend group's repository here."),
-      regListEl,
-      h("div", { class: "row" },
-        regIn,
-        h("button", {
-          onclick: action(async () => {
-            const next = regIn.value.trim();
-            if (!next) return;
-            try {
-              await saveRegistrySources([...regSources, next]);
-              regIn.value = "";
-            } catch (e) {
-              regOut.replaceChildren(errorBox(e));
-            }
-          }),
-        }, "Add registry")),
-      regOut),
     h("h2", {}, "AI models"),
     h("div", { class: "card" },
       h("p", { class: "muted", style: "margin-top: 0" }, "Your connected AI assistants (like Claude or ChatGPT) work on their own without configuring anything here. This setting powers smart features inside apps on your Homestead — like sorting groceries or reading receipts — and helps the steward word merge suggestions."),
@@ -3830,10 +4601,57 @@ async function settingsView(query) {
           }),
         }, "Look now")),
       stewardOut),
-    h("h2", {}, "Sign-ins and access changes"),
-    h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...events.results.slice(0, 50).map((e) => h("tr", {}, h("td", { class: "muted" }, when(e.create_time)), h("td", {}, e.actor), h("td", {}, words(e.action.replace(".", " "))), h("td", {}, e.target)))))),
   );
-  if (query && new URLSearchParams(query).get("section") === "agents") {
+
+  const panels = {
+    general: generalPanel,
+    backups: backupsPanel,
+    ai: aiPanel,
+    security: securityPanel,
+  };
+  const tabDefs = [
+    ["general", "General"],
+    ["backups", "Backups"],
+    ["ai", "AI & Assistants"],
+    ["security", "Security & Activity"],
+  ];
+  const tabButtons = {};
+  const selectTab = (tabId) => {
+    activeTab = tabId;
+    for (const [id, panel] of Object.entries(panels)) {
+      panel.hidden = id !== tabId;
+    }
+    for (const [id, btn] of Object.entries(tabButtons)) {
+      btn.classList.toggle("active", id === tabId);
+      btn.setAttribute("aria-selected", id === tabId ? "true" : "false");
+    }
+  };
+  const tabBar = h(
+    "div",
+    { class: "tabs", role: "tablist", "aria-label": "Settings sections" },
+    ...tabDefs.map(([id, lbl]) => {
+      const btn = h("button", {
+        type: "button",
+        class: `tab-btn${activeTab === id ? " active" : ""}`,
+        role: "tab",
+        "aria-selected": activeTab === id ? "true" : "false",
+        onclick: () => selectTab(id),
+      }, lbl);
+      tabButtons[id] = btn;
+      return btn;
+    }),
+  );
+
+  show(
+    h("h1", {}, "Settings"),
+    tabBar,
+    generalPanel,
+    backupsPanel,
+    aiPanel,
+    securityPanel,
+  );
+  if (qParams.get("section") === "agents") {
+    selectTab("ai");
     const el = document.getElementById("agents");
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
   }

@@ -13,23 +13,84 @@
   <link rel="stylesheet" href="/console/style.css">
 </head>
 <body>
+  <header class="mobile-bar" id="mobile-bar" hidden>
+    <button type="button" class="icon-btn" id="nav-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="nav">
+      <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+    <a class="mobile-brand" href="#/" id="mobile-brand-name">Homestead</a>
+    <button type="button" class="icon-btn" id="mobile-cmd-btn" aria-label="Quick jump">
+      <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    </button>
+  </header>
+  <div class="drawer-backdrop" id="nav-backdrop" hidden></div>
   <div class="shell">
     <nav class="side" aria-label="Main" id="nav" hidden>
-      <div class="brand"><span class="name" id="brand-name">Homestead</span><span class="sub">Your Homestead</span></div>
-      <a href="#/">Home</a>
+      <div class="brand">
+        <span class="name" id="brand-name">Homestead</span>
+        <span class="sub">Your Homestead</span>
+      </div>
+      <button type="button" class="cmd-trigger" id="cmd-trigger" aria-label="Quick jump">
+        <span class="cmd-trigger-left">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <span>Quick jump…</span>
+        </span>
+        <kbd>⌘K</kbd>
+      </button>
+      <a href="#/">
+        <span class="nav-label">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
+          <span>Home</span>
+        </span>
+      </a>
       <span class="group">Your data</span>
       <div id="nav-collections"></div>
       <span class="group">Manage</span>
-      <a href="#/apps">Apps</a>
-      <a href="#/people">People and sharing</a>
-      <a href="#/proposals">Proposals <span class="badge" id="nav-proposals" hidden></span></a>
-      <a href="#/outbox">Messages to send <span class="badge" id="nav-outbox" hidden></span></a>
-      <a href="#/settings">Settings</a>
-      <div class="status"><span class="dot" aria-hidden="true"></span><span id="status-text">Online</span></div>
+      <a href="#/apps">
+        <span class="nav-label">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>Apps</span>
+        </span>
+      </a>
+      <a href="#/people">
+        <span class="nav-label">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16.5 14.5a5 5 0 0 1 5 5.5"/></svg>
+          <span>People and sharing</span>
+        </span>
+      </a>
+      <a href="#/proposals">
+        <span class="nav-label">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/></svg>
+          <span>Proposals</span>
+        </span>
+        <span class="badge" id="nav-proposals" hidden></span>
+      </a>
+      <a href="#/outbox">
+        <span class="nav-label">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="m22 2-7 20-4-9-9-4 20-7Z"/></svg>
+          <span>Messages to send</span>
+        </span>
+        <span class="badge" id="nav-outbox" hidden></span>
+      </a>
+      <a href="#/settings">
+        <span class="nav-label">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span>Settings</span>
+        </span>
+      </a>
+      <div class="status"><span class="dot" id="status-dot" aria-hidden="true"></span><span id="status-text">Online</span></div>
       <button type="button" class="link" id="sign-out">Sign out</button>
     </nav>
     <main id="main" tabindex="-1"><p class="muted">Loading…</p></main>
   </div>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+  <dialog id="cmd-palette" class="cmd-dialog" aria-label="Quick jump">
+    <div class="cmd-head">
+      <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="cmd-input" type="search" placeholder="Jump to an app, data collection, or action…" autocomplete="off">
+      <kbd class="cmd-esc">Esc</kbd>
+    </div>
+    <div id="cmd-list" class="cmd-list" role="listbox"></div>
+  </dialog>
   <script type="module" src="/console/app.js"></script>
 </body>
 </html>
