@@ -5615,5 +5615,758 @@ async fn bindings_http_api_crud_validation_admin_auth_and_backup_round_trip() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
 }
 
+#[tokio::test]
+async fn binding_translation_crud_filters_etags_revisions_and_changes_feed() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // App A declares & owns household `tasks { title, done, list }`.
+    let app_a = bundle(
+        "app-a",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["tasks:write"],
+            "collections": [{
+                "name": "tasks",
+                "type_name": "task",
+                "id_prefix": "tk",
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "done", "kind": "bool"},
+                    {"name": "list", "kind": "string"}
+                ]
+            }]
+        }),
+        &[],
+    );
+    install(&hub, &admin, app_a).await;
+    let tok_a = hub
+        .call("POST", "/v1/apps/app-a:issueToken", Some(&admin), &[], None)
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // App B declares `chores { label, completed, points, notes }` bound to `tasks`
+    // (`points` mapped explicitly to `ext.app_b.points`; `notes` unmapped -> spills to `ext.app_b.notes`).
+    let mut app_b = bundle(
+        "app-b",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["chores:write", "people:read"],
+            "collections": [{
+                "name": "chores",
+                "type_name": "chore",
+                "id_prefix": "ch",
+                "fields": [
+                    {"name": "label", "kind": "string", "required": true},
+                    {"name": "completed", "kind": "bool"},
+                    {"name": "points", "kind": "number"},
+                    {"name": "notes", "kind": "string"}
+                ]
+            }]
+        }),
+        &[],
+    );
+    app_b["collection_resolutions"] = json!({
+        "chores": {
+            "mode": "bind_existing",
+            "target_collection": "tasks",
+            "filter": "list == \"Chores\"",
+            "defaults": {"list": "Chores"},
+            "field_map": {
+                "label": "title",
+                "completed": "done",
+                "points": "ext.app_b.points"
+            }
+        }
+    });
+    install(&hub, &admin, app_b).await;
+    let tok_b = hub
+        .call("POST", "/v1/apps/app-b:issueToken", Some(&admin), &[], None)
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Capture initial sync cursor for App B.
+    let init_feed = hub
+        .call("GET", "/v1/changes", Some(&tok_b), &[], None)
+        .await;
+    assert_eq!(init_feed.status, StatusCode::OK, "{}", init_feed.body);
+    let mut cursor_b = init_feed.body["next_cursor"].as_str().unwrap().to_string();
+
+    // 1. App B creates a chore -> App A sees a unified `tasks` record with default `list: "Chores"` and `ext.app_b`.
+    let created = hub
+        .call(
+            "POST",
+            "/v1/chores",
+            Some(&tok_b),
+            &[],
+            Some(json!({
+                "label": "Mow lawn",
+                "completed": false,
+                "points": 10,
+                "notes": "Back yard"
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let chore_id = created.body["id"].as_str().unwrap().to_string();
+    assert_eq!(created.body["path"], format!("chores/{chore_id}"));
+    assert_eq!(created.body["label"], "Mow lawn");
+    assert_eq!(created.body["completed"], false);
+    assert_eq!(created.body["points"], 10);
+    assert_eq!(created.body["notes"], "Back yard");
+    assert!(created.body.get("title").is_none());
+    assert!(created.body.get("list").is_none());
+    assert!(created.body.get("ext").is_none());
+    assert_eq!(created.etag.as_deref(), Some("\"r1\""));
+
+    let as_a = hub
+        .call(
+            "GET",
+            &format!("/v1/tasks/{chore_id}"),
+            Some(&tok_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(as_a.status, StatusCode::OK, "{}", as_a.body);
+    assert_eq!(as_a.body["path"], format!("tasks/{chore_id}"));
+    assert_eq!(as_a.body["title"], "Mow lawn");
+    assert_eq!(as_a.body["done"], false);
+    assert_eq!(as_a.body["list"], "Chores");
+    assert_eq!(as_a.body["ext"]["app_b"]["points"], 10);
+    assert_eq!(as_a.body["ext"]["app_b"]["notes"], "Back yard");
+
+    // Create a second chore (higher points) and an unrelated Groceries task via App A.
+    let chore2 = hub
+        .call(
+            "POST",
+            "/v1/chores",
+            Some(&tok_b),
+            &[],
+            Some(json!({"label": "Wash car", "completed": false, "points": 25})),
+        )
+        .await;
+    assert_eq!(chore2.status, StatusCode::OK, "{}", chore2.body);
+    let chore2_id = chore2.body["id"].as_str().unwrap().to_string();
+
+    let grocery = hub
+        .call(
+            "POST",
+            "/v1/tasks",
+            Some(&tok_a),
+            &[],
+            Some(json!({"title": "Buy milk", "done": true, "list": "Groceries"})),
+        )
+        .await;
+    assert_eq!(grocery.status, StatusCode::OK, "{}", grocery.body);
+    let grocery_id = grocery.body["id"].as_str().unwrap().to_string();
+
+    // 2. App A updates `done: true` on chore 1 -> App B sees it via filtered LIST, order_by, revisions, and /v1/changes.
+    let upd_a = hub
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{chore_id}"),
+            Some(&tok_a),
+            &[],
+            Some(json!({"done": true})),
+        )
+        .await;
+    assert_eq!(upd_a.status, StatusCode::OK, "{}", upd_a.body);
+    assert_eq!(upd_a.etag.as_deref(), Some("\"r2\""));
+
+    let list_done = hub
+        .call(
+            "GET",
+            "/v1/chores?filter=completed==true",
+            Some(&tok_b),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(list_done.status, StatusCode::OK, "{}", list_done.body);
+    let rows = list_done.body["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "Groceries task must be omitted: {rows:?}");
+    assert_eq!(rows[0]["path"], format!("chores/{chore_id}"));
+    assert_eq!(rows[0]["label"], "Mow lawn");
+    assert_eq!(rows[0]["completed"], true);
+    assert_eq!(rows[0]["points"], 10);
+    assert_eq!(rows[0]["notes"], "Back yard");
+
+    let list_ordered = hub
+        .call("GET", "/v1/chores?order_by=-points", Some(&tok_b), &[], None)
+        .await;
+    assert_eq!(list_ordered.status, StatusCode::OK, "{}", list_ordered.body);
+    let ordered = list_ordered.body["results"].as_array().unwrap();
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0]["label"], "Wash car");
+    assert_eq!(ordered[1]["label"], "Mow lawn");
+
+    let revs = hub
+        .call(
+            "GET",
+            &format!("/v1/chores/{chore_id}/revisions"),
+            Some(&tok_b),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(revs.status, StatusCode::OK, "{}", revs.body);
+    let rev_list = revs.body["results"].as_array().unwrap();
+    assert_eq!(rev_list.len(), 2);
+    assert_eq!(rev_list[0]["path"], format!("chores/{chore_id}/revisions/2"));
+    assert_eq!(rev_list[0]["snapshot"]["path"], format!("chores/{chore_id}"));
+    assert_eq!(rev_list[0]["snapshot"]["label"], "Mow lawn");
+    assert_eq!(rev_list[0]["snapshot"]["completed"], true);
+    assert_eq!(rev_list[0]["snapshot"]["points"], 10);
+
+    let feed1 = hub
+        .call(
+            "GET",
+            &format!("/v1/changes?since={cursor_b}"),
+            Some(&tok_b),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(feed1.status, StatusCode::OK, "{}", feed1.body);
+    let entries1 = feed1.body["results"].as_array().unwrap();
+    assert!(
+        entries1
+            .iter()
+            .all(|e| !e["path"].as_str().unwrap().contains(&grocery_id)),
+        "Groceries task must never appear in App B's /v1/changes: {entries1:?}"
+    );
+    let latest_mow = entries1
+        .iter()
+        .rfind(|e| e["path"] == format!("chores/{chore_id}"))
+        .expect("expected chore upsert in feed");
+    assert_eq!(latest_mow["op"], "upsert");
+    assert_eq!(latest_mow["record"]["label"], "Mow lawn");
+    assert_eq!(latest_mow["record"]["completed"], true);
+    assert_eq!(latest_mow["record"]["points"], 10);
+    cursor_b = feed1.body["next_cursor"].as_str().unwrap().to_string();
+
+    // 3. Groceries task is completely invisible to App B (404 on GET/PATCH/DELETE/:undelete/revisions).
+    for (method, path, body) in [
+        ("GET", format!("/v1/chores/{grocery_id}"), None),
+        (
+            "PATCH",
+            format!("/v1/chores/{grocery_id}"),
+            Some(json!({"completed": false})),
+        ),
+        ("DELETE", format!("/v1/chores/{grocery_id}"), None),
+        (
+            "POST",
+            format!("/v1/chores/{grocery_id}:undelete"),
+            Some(json!({})),
+        ),
+        ("GET", format!("/v1/chores/{grocery_id}/revisions"), None),
+    ] {
+        let r = hub.call(method, &path, Some(&tok_b), &[], body).await;
+        assert_eq!(
+            r.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path} should 404: {}",
+            r.body
+        );
+    }
+
+    // 4. JSON Merge Patch `null` deletion propagates through mapped & spilled ext fields.
+    let del_fields = hub
+        .call(
+            "PATCH",
+            &format!("/v1/chores/{chore_id}"),
+            Some(&tok_b),
+            &[("If-Match", "\"r2\"")],
+            Some(json!({"points": null, "notes": null})),
+        )
+        .await;
+    assert_eq!(del_fields.status, StatusCode::OK, "{}", del_fields.body);
+    assert!(del_fields.body.get("points").is_none());
+    assert!(del_fields.body.get("notes").is_none());
+    assert_eq!(del_fields.etag.as_deref(), Some("\"r3\""));
+
+    let as_a = hub
+        .call(
+            "GET",
+            &format!("/v1/tasks/{chore_id}"),
+            Some(&tok_a),
+            &[],
+            None,
+        )
+        .await;
+    assert!(as_a.body["ext"]["app_b"].get("points").is_none());
+    assert!(as_a.body["ext"]["app_b"].get("notes").is_none());
+
+    // 5. ETag If-Match conflict detection works across both apps on the same underlying record.
+    let bump_a = hub
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{chore_id}"),
+            Some(&tok_a),
+            &[("If-Match", "\"r3\"")],
+            Some(json!({"title": "Mow front lawn"})),
+        )
+        .await;
+    assert_eq!(bump_a.status, StatusCode::OK, "{}", bump_a.body);
+    assert_eq!(bump_a.etag.as_deref(), Some("\"r4\""));
+
+    let stale_b = hub
+        .call(
+            "PATCH",
+            &format!("/v1/chores/{chore_id}"),
+            Some(&tok_b),
+            &[("If-Match", "\"r3\"")],
+            Some(json!({"points": 15})),
+        )
+        .await;
+    assert_eq!(
+        stale_b.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale_b.body
+    );
+
+    let fresh_b = hub
+        .call(
+            "PATCH",
+            &format!("/v1/chores/{chore_id}"),
+            Some(&tok_b),
+            &[("If-Match", "\"r4\"")],
+            Some(json!({"points": 15})),
+        )
+        .await;
+    assert_eq!(fresh_b.status, StatusCode::OK, "{}", fresh_b.body);
+    assert_eq!(fresh_b.body["label"], "Mow front lawn");
+    assert_eq!(fresh_b.body["points"], 15);
+    assert_eq!(fresh_b.etag.as_deref(), Some("\"r5\""));
+
+    // 6. Sync feed transitions: moving Chores -> Groceries emits `remove`;
+    //    mutating/deleting Groceries emits nothing; moving back -> Chores emits `upsert`;
+    //    delete + undelete emits `remove` then `upsert`.
+    let drain = hub
+        .call(
+            "GET",
+            &format!("/v1/changes?since={cursor_b}"),
+            Some(&tok_b),
+            &[],
+            None,
+        )
+        .await;
+    cursor_b = drain.body["next_cursor"].as_str().unwrap().to_string();
+
+    // Move chore2 from Chores -> Groceries.
+    let r = hub
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{chore2_id}"),
+            Some(&tok_a),
+            &[],
+            Some(json!({"list": "Groceries"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Update chore2 while still in Groceries, and delete grocery_id (never matched Chores).
+    let r = hub
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{chore2_id}"),
+            Some(&tok_a),
+            &[],
+            Some(json!({"title": "Wash car soap"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = hub
+        .call(
+            "DELETE",
+            &format!("/v1/tasks/{grocery_id}"),
+            Some(&tok_a),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    let feed2 = hub
+        .call(
+            "GET",
+            &format!("/v1/changes?since={cursor_b}"),
+            Some(&tok_b),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(feed2.status, StatusCode::OK, "{}", feed2.body);
+    let entries2 = feed2.body["results"].as_array().unwrap();
+    assert_eq!(
+        entries2.len(),
+        1,
+        "only the Chores->Groceries removal should appear: {entries2:?}"
+    );
+    assert_eq!(entries2[0]["op"], "remove");
+    assert_eq!(entries2[0]["path"], format!("chores/{chore2_id}"));
+    cursor_b = feed2.body["next_cursor"].as_str().unwrap().to_string();
+
+    // Move chore2 back to Chores, then delete and undelete via App B.
+    let r = hub
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{chore2_id}"),
+            Some(&tok_a),
+            &[],
+            Some(json!({"list": "Chores"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let del_b = hub
+        .call(
+            "DELETE",
+            &format!("/v1/chores/{chore2_id}"),
+            Some(&tok_b),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(del_b.status, StatusCode::OK, "{}", del_b.body);
+    assert_eq!(del_b.body["path"], format!("chores/{chore2_id}"));
+    assert!(del_b.body["delete_time"].is_string());
+
+    let undel_b = hub
+        .call(
+            "POST",
+            &format!("/v1/chores/{chore2_id}:undelete"),
+            Some(&tok_b),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(undel_b.status, StatusCode::OK, "{}", undel_b.body);
+    assert_eq!(undel_b.body["path"], format!("chores/{chore2_id}"));
+    assert!(undel_b.body.get("delete_time").is_none());
+
+    let feed3 = hub
+        .call(
+            "GET",
+            &format!("/v1/changes?since={cursor_b}"),
+            Some(&tok_b),
+            &[],
+            None,
+        )
+        .await;
+    let ops3: Vec<&str> = feed3.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops3, vec!["upsert", "remove", "upsert"]);
+
+    // 7. Direct passthrough for unbound collection (`people:read`) still works.
+    let people = hub
+        .call("GET", "/v1/people", Some(&tok_b), &[], None)
+        .await;
+    assert_eq!(people.status, StatusCode::OK, "{}", people.body);
+    assert!(people.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "alex"));
+
+    // 8. `X-Homestead-Schema-Version` selects versioned bindings and rejects invalid values.
+    let v2_binding = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "app-b",
+                "app_collection": "chores",
+                "schema_version": 2,
+                "target_collection": "tasks",
+                "filter": "list == \"Chores\"",
+                "defaults": {"list": "Chores"},
+                "field_map": {
+                    "name": "title",
+                    "is_done": "done",
+                    "score": "ext.app_b.points"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(v2_binding.status, StatusCode::OK, "{}", v2_binding.body);
+
+    // Header 1 uses v1 binding (`label`, `completed`, `points`).
+    let v1_get = hub
+        .call(
+            "GET",
+            &format!("/v1/chores/{chore_id}"),
+            Some(&tok_b),
+            &[("X-Homestead-Schema-Version", "1")],
+            None,
+        )
+        .await;
+    assert_eq!(v1_get.status, StatusCode::OK, "{}", v1_get.body);
+    assert_eq!(v1_get.body["label"], "Mow front lawn");
+    assert_eq!(v1_get.body["completed"], true);
+    assert_eq!(v1_get.body["points"], 15);
+    assert!(v1_get.body.get("name").is_none());
+
+    // Header 2 uses v2 binding (`name`, `is_done`, `score`).
+    let v2_list = hub
+        .call(
+            "GET",
+            "/v1/chores?filter=is_done==true",
+            Some(&tok_b),
+            &[("X-Homestead-Schema-Version", "2")],
+            None,
+        )
+        .await;
+    assert_eq!(v2_list.status, StatusCode::OK, "{}", v2_list.body);
+    let v2_rows = v2_list.body["results"].as_array().unwrap();
+    assert_eq!(v2_rows.len(), 1);
+    assert_eq!(v2_rows[0]["name"], "Mow front lawn");
+    assert_eq!(v2_rows[0]["is_done"], true);
+    assert_eq!(v2_rows[0]["score"], 15);
+
+    // `/v1/changes` respects `X-Homestead-Schema-Version`.
+    let v2_feed = hub
+        .call(
+            "GET",
+            "/v1/changes?since=0",
+            Some(&tok_b),
+            &[("X-Homestead-Schema-Version", "2")],
+            None,
+        )
+        .await;
+    assert_eq!(v2_feed.status, StatusCode::OK, "{}", v2_feed.body);
+    assert!(v2_feed.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| {
+            e["path"] == format!("chores/{chore_id}") && e["record"]["name"] == "Mow front lawn"
+        }));
+
+    // Invalid or zero `X-Homestead-Schema-Version` returns 400.
+    for bad_ver in ["0", "abc", "-1"] {
+        let r = hub
+            .call(
+                "GET",
+                "/v1/chores",
+                Some(&tok_b),
+                &[("X-Homestead-Schema-Version", bad_ver)],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad_ver}: {}", r.body);
+        let r = hub
+            .call(
+                "GET",
+                "/v1/changes",
+                Some(&tok_b),
+                &[("X-Homestead-Schema-Version", bad_ver)],
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad_ver}: {}", r.body);
+    }
+}
+
+#[tokio::test]
+async fn binding_translation_in_quickjs_handlers_and_triggers() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Register `tasks { title, done, list }`.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "tasks",
+                "type_name": "task",
+                "id_prefix": "tk",
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "done", "kind": "bool"},
+                    {"name": "list", "kind": "string"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let trigger_js = r#"
+        function run(event) {
+          if (!event.path.startsWith("chores/")) {
+            throw new Error("expected projected chores path, got " + event.path);
+          }
+          if (typeof event.record.label !== "string") {
+            throw new Error("expected projected label field");
+          }
+          homestead.records.update(event.path, { points: event.record.label.length });
+          return { path: event.path, label: event.record.label };
+        }
+    "#;
+    let manage_js = r#"
+        function run() {
+          const created = homestead.records.create("chores", {
+            label: "Vacuum",
+            completed: false,
+            points: 7
+          });
+          const fetched = homestead.records.get(created.path);
+          const listed = homestead.records.list("chores", {
+            filter: "points >= 5",
+            order_by: "-points"
+          });
+          return { created, fetched, listed: listed.results };
+        }
+    "#;
+
+    let mut chore_bot = bundle(
+        "chore-bot",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["chores:write"],
+            "collections": [{
+                "name": "chores",
+                "type_name": "chore",
+                "id_prefix": "ch",
+                "fields": [
+                    {"name": "label", "kind": "string", "required": true},
+                    {"name": "completed", "kind": "bool"},
+                    {"name": "points", "kind": "number"}
+                ]
+            }],
+            "handlers": [
+                {
+                    "id": "auto-score",
+                    "file": "score.js",
+                    "triggers": [{"collection": "chores", "on": ["create"]}]
+                },
+                {
+                    "id": "manage",
+                    "file": "manage.js"
+                }
+            ]
+        }),
+        &[("score.js", trigger_js), ("manage.js", manage_js)],
+    );
+    chore_bot["collection_resolutions"] = json!({
+        "chores": {
+            "mode": "bind_existing",
+            "target_collection": "tasks",
+            "filter": "list == \"Chores\"",
+            "defaults": {"list": "Chores"},
+            "field_map": {
+                "label": "title",
+                "completed": "done",
+                "points": "ext.chore_bot.points"
+            }
+        }
+    });
+    install(&hub, &admin, chore_bot).await;
+
+    // Creating a Groceries task must NOT trigger `chore-bot`.
+    let groc = hub
+        .call(
+            "POST",
+            "/v1/tasks?id=groc1",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Eggs", "done": false, "list": "Groceries"})),
+        )
+        .await;
+    assert_eq!(groc.status, StatusCode::OK, "{}", groc.body);
+
+    // Creating a Chores task MUST trigger `auto-score` with a projected `chores/ch1` record.
+    let ch = hub
+        .call(
+            "POST",
+            "/v1/tasks?id=ch1",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Sweep", "done": false, "list": "Chores"})),
+        )
+        .await;
+    assert_eq!(ch.status, StatusCode::OK, "{}", ch.body);
+
+    let mut points = Value::Null;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let r = hub
+            .call("GET", "/v1/tasks/ch1", Some(&admin), &[], None)
+            .await;
+        if !r.body["ext"]["chore_bot"]["points"].is_null() {
+            points = r.body["ext"]["chore_bot"]["points"].clone();
+            break;
+        }
+    }
+    assert_eq!(points, json!(5), "auto-score should set points = len('Sweep')");
+
+    // Wait briefly and verify Groceries never triggered and self-update never re-triggered.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let runs = hub
+        .call("GET", "/v1/apps/chore-bot/runs", Some(&admin), &[], None)
+        .await;
+    assert_eq!(runs.status, StatusCode::OK, "{}", runs.body);
+    let run_list = runs.body["results"].as_array().unwrap();
+    assert_eq!(run_list.len(), 1, "expected exactly 1 trigger run: {run_list:?}");
+    assert_eq!(run_list[0]["status"], "succeeded");
+    assert_eq!(run_list[0]["result"]["path"], "chores/ch1");
+    assert_eq!(run_list[0]["result"]["label"], "Sweep");
+
+    // Verify Groceries record was untouched.
+    let groc_after = hub
+        .call("GET", "/v1/tasks/groc1", Some(&admin), &[], None)
+        .await;
+    assert!(groc_after.body.get("ext").is_none());
+
+    // Run on-demand `manage` handler exercising homestead.records.{create,get,list} via binding.
+    let run = hub
+        .call(
+            "POST",
+            "/v1/apps/chore-bot:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "manage"})),
+        )
+        .await;
+    assert_eq!(run.status, StatusCode::OK, "{}", run.body);
+    assert_eq!(run.body["status"], "succeeded", "{}", run.body);
+    let out = &run.body["result"];
+    let vac_path = out["created"]["path"].as_str().unwrap();
+    assert!(vac_path.starts_with("chores/"), "{vac_path}");
+    assert_eq!(out["fetched"]["label"], "Vacuum");
+    assert_eq!(out["fetched"]["points"], 7);
+    let listed = out["listed"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "must see Vacuum and Sweep, not Eggs: {listed:?}");
+    assert_eq!(listed[0]["label"], "Vacuum");
+    assert_eq!(listed[1]["label"], "Sweep");
+
+    // Verify `Vacuum` landed in household `tasks` with `list: "Chores"` and `ext.chore_bot.points: 7`.
+    let vac_id = out["created"]["id"].as_str().unwrap();
+    let raw_vac = hub
+        .call("GET", &format!("/v1/tasks/{vac_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(raw_vac.status, StatusCode::OK, "{}", raw_vac.body);
+    assert_eq!(raw_vac.body["title"], "Vacuum");
+    assert_eq!(raw_vac.body["list"], "Chores");
+    assert_eq!(raw_vac.body["ext"]["chore_bot"]["points"], 7);
+}
+
 
 

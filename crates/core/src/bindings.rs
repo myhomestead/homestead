@@ -169,14 +169,10 @@ fn validate_field_map(field_map: &BTreeMap<String, String>, target: &Collection)
     Ok(())
 }
 
-/// Produces a valid, collision-free collection name (`[a-z][a-z0-9_]*`, max 48
-/// chars, not reserved, not in `taken`) by prefixing `coll_name` with a
-/// sanitized version of `app_id`.
-pub(crate) fn sanitized_prefixed_name(
-    app_id: &str,
-    coll_name: &str,
-    taken: &HashSet<String>,
-) -> String {
+/// Sanitizes an app ID into a valid `ext.<namespace>` and collection prefix
+/// identifier (`[a-z][a-z0-9_]*`, matching `filter::check_path` and Task 02's
+/// `sanitized_prefixed_name`).
+pub fn sanitize_namespace(app_id: &str) -> String {
     let mut app_ns: String = app::default_namespace(app_id)
         .chars()
         .map(|c| {
@@ -195,6 +191,18 @@ pub(crate) fn sanitized_prefixed_name(
     {
         app_ns.insert(0, 'a');
     }
+    app_ns
+}
+
+/// Produces a valid, collision-free collection name (`[a-z][a-z0-9_]*`, max 48
+/// chars, not reserved, not in `taken`) by prefixing `coll_name` with a
+/// sanitized version of `app_id`.
+pub(crate) fn sanitized_prefixed_name(
+    app_id: &str,
+    coll_name: &str,
+    taken: &HashSet<String>,
+) -> String {
+    let app_ns = sanitize_namespace(app_id);
 
     let base = build_prefixed_base(&app_ns, coll_name, schema::MAX_IDENT_LEN);
     if !taken.contains(&base) && schema::validate_collection_name(&base).is_ok() {
@@ -838,6 +846,51 @@ impl store::Store {
         Ok(())
     }
 
+    /// Lists active bindings for an app at an exact `schema_version`, or the
+    /// highest `schema_version` per `app_collection` when `schema_version` is `None`.
+    pub fn active_bindings_for_app(
+        &self,
+        app_id: &str,
+        schema_version: Option<u32>,
+    ) -> Result<Vec<Binding>> {
+        let conn = self.conn();
+        let mut out = Vec::new();
+        match schema_version {
+            Some(ver) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, app_id, app_collection, schema_version, target_collection,
+                            filter, defaults, field_map, create_time, update_time
+                     FROM app_collection_bindings
+                     WHERE app_id = ?1 AND schema_version = ?2
+                     ORDER BY app_collection ASC",
+                )?;
+                let rows = stmt.query_map(params![app_id, ver], row_to_binding)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT b.id, b.app_id, b.app_collection, b.schema_version, b.target_collection,
+                            b.filter, b.defaults, b.field_map, b.create_time, b.update_time
+                     FROM app_collection_bindings b
+                     WHERE b.app_id = ?1
+                       AND b.schema_version = (
+                           SELECT MAX(b2.schema_version)
+                           FROM app_collection_bindings b2
+                           WHERE b2.app_id = b.app_id AND b2.app_collection = b.app_collection
+                       )
+                     ORDER BY b.app_collection ASC",
+                )?;
+                let rows = stmt.query_map(params![app_id], row_to_binding)?;
+                for row in rows {
+                    out.push(row??);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Transactionally provisions household collections and bindings for an app's declared schema.
     pub fn provision_app_collections(
         &self,
@@ -859,6 +912,435 @@ impl store::Store {
         )?;
         tx.commit()?;
         Ok(bindings)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Runtime Binding Translation Engine (Task 03)
+// ---------------------------------------------------------------------------
+
+const ENVELOPE_KEYS: &[&str] = &[
+    "path",
+    "id",
+    "owner",
+    "create_time",
+    "update_time",
+    "delete_time",
+    "etag",
+];
+
+fn is_envelope_key(key: &str) -> bool {
+    ENVELOPE_KEYS.contains(&key)
+}
+
+fn is_system_filter_root(seg: &str) -> bool {
+    matches!(
+        seg,
+        "id" | "owner" | "create_time" | "update_time" | "delete_time" | "ext"
+    )
+}
+
+fn get_dotted<'a>(map: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut cur = map.get(first)?;
+    for seg in parts {
+        cur = cur.as_object()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn set_dotted(root: &mut Map<String, Value>, path: &str, value: Value, only_if_missing: bool) {
+    let segments: Vec<&str> = path.split('.').collect();
+    if segments.is_empty() {
+        return;
+    }
+    let mut cur = root;
+    for seg in &segments[..segments.len() - 1] {
+        let entry = cur
+            .entry((*seg).to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(Map::new());
+        }
+        cur = entry.as_object_mut().expect("object");
+    }
+    let leaf = segments[segments.len() - 1];
+    if only_if_missing && cur.contains_key(leaf) {
+        return;
+    }
+    cur.insert(leaf.to_string(), value);
+}
+
+fn merge_nested_objects(dst: &mut Map<String, Value>, src: Map<String, Value>, overwrite: bool) {
+    for (k, v) in src {
+        match (dst.get_mut(&k), v) {
+            (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                merge_nested_objects(existing, incoming, overwrite);
+            }
+            (Some(_), _) if !overwrite => {}
+            (_, val) => {
+                dst.insert(k, val);
+            }
+        }
+    }
+}
+
+fn remove_dotted(map: &mut Map<String, Value>, segments: &[&str]) {
+    let Some((first, rest)) = segments.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        map.remove(*first);
+        return;
+    }
+    let mut empty_child = false;
+    if let Some(Value::Object(child)) = map.get_mut(*first) {
+        remove_dotted(child, rest);
+        empty_child = child.is_empty();
+    }
+    if empty_child {
+        map.remove(*first);
+    }
+}
+
+/// Translates an incoming app write payload (`POST` or `PATCH`) from the app's
+/// local schema into the target household collection's shape.
+///
+/// - Mapped fields follow `binding.field_map` (either top-level `"target_field"`
+///   or `"ext.<ns>.<k>"`).
+/// - Unmapped non-reserved fields not present on `target_schema` spill into
+///   `ext.<sanitized_app_namespace>.<field>`.
+/// - On `is_create == true`, missing keys are filled from `binding.defaults`.
+/// - On `is_create == false` (`PATCH`), `Value::Null` values (including inside
+///   `ext.<ns>.<k>`) are preserved so RFC 7396 JSON Merge Patch field deletion
+///   propagates cleanly.
+pub fn translate_write_body(
+    binding: &Binding,
+    app_namespace: &str,
+    body: Value,
+    is_create: bool,
+    target_schema: Option<&Collection>,
+) -> Result<Value> {
+    let mut input = match body {
+        Value::Object(m) => m,
+        _ => {
+            return Err(Error::invalid(if is_create {
+                "a resource must be a JSON object"
+            } else {
+                "an update must be a JSON object"
+            }))
+        }
+    };
+    let ns = sanitize_namespace(app_namespace);
+    let mut out = Map::new();
+
+    // Process explicit `ext` first so mapped/spilled `ext.*` keys merge cleanly with it.
+    if let Some(ext_val) = input.remove("ext") {
+        out.insert("ext".to_string(), ext_val);
+    }
+
+    for (key, value) in input {
+        if is_envelope_key(&key) {
+            out.insert(key, value);
+            continue;
+        }
+        if let Some(target_path) = binding.field_map.get(&key) {
+            if target_path.starts_with("ext.") {
+                if is_create && value.is_null() {
+                    continue;
+                }
+                set_dotted(&mut out, target_path, value, false);
+            } else {
+                out.insert(target_path.clone(), value);
+            }
+            continue;
+        }
+        let target_has_field = target_schema
+            .map(|t| t.fields.iter().any(|f| f.name == key))
+            .unwrap_or(true);
+        if target_has_field {
+            out.insert(key, value);
+        } else {
+            if is_create && value.is_null() {
+                continue;
+            }
+            let spill_path = format!("ext.{ns}.{key}");
+            set_dotted(&mut out, &spill_path, value, false);
+        }
+    }
+
+    if is_create {
+        for (def_key, def_val) in &binding.defaults {
+            if def_key.starts_with("ext.") && is_valid_ext_target(def_key) {
+                set_dotted(&mut out, def_key, def_val.clone(), true);
+            } else if def_key == "ext" {
+                if let Value::Object(def_ext) = def_val {
+                    match out.get_mut("ext") {
+                        Some(Value::Object(existing)) => {
+                            merge_nested_objects(existing, def_ext.clone(), false);
+                        }
+                        None => {
+                            out.insert("ext".to_string(), Value::Object(def_ext.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if !out.contains_key(def_key) {
+                out.insert(def_key.clone(), def_val.clone());
+            }
+        }
+    }
+
+    Ok(Value::Object(out))
+}
+
+fn project_data(
+    binding: &Binding,
+    app_namespace: &str,
+    data: &Map<String, Value>,
+    app_schema: Option<&Collection>,
+) -> Map<String, Value> {
+    let ns = sanitize_namespace(app_namespace);
+    let mut out = Map::new();
+    let mut consumed_top: HashSet<&str> = HashSet::new();
+    let mut consumed_ext: Vec<String> = Vec::new();
+
+    // 1. Inverse of `field_map`.
+    for (app_field, target_path) in &binding.field_map {
+        if target_path.starts_with("ext.") {
+            consumed_ext.push(target_path.clone());
+            if let Some(val) = get_dotted(data, target_path) {
+                out.insert(app_field.clone(), val.clone());
+            }
+        } else {
+            consumed_top.insert(target_path.as_str());
+            if let Some(val) = data.get(target_path) {
+                out.insert(app_field.clone(), val.clone());
+            }
+        }
+    }
+
+    // 2. Unmapped fields: either driven by the app's declared schema (including
+    //    lifting spilled `ext.<ns>.<field>` back to top-level) or preserving
+    //    unconsumed top-level fields when no app schema is stored.
+    if let Some(schema) = app_schema {
+        for field in &schema.fields {
+            if binding.field_map.contains_key(&field.name) || out.contains_key(&field.name) {
+                continue;
+            }
+            if !consumed_top.contains(field.name.as_str()) {
+                if let Some(val) = data.get(&field.name) {
+                    out.insert(field.name.clone(), val.clone());
+                    continue;
+                }
+            }
+            let spill_path = format!("ext.{ns}.{}", field.name);
+            if let Some(val) = get_dotted(data, &spill_path) {
+                out.insert(field.name.clone(), val.clone());
+                consumed_ext.push(spill_path);
+            }
+        }
+    } else {
+        for (k, v) in data {
+            if k == "ext" || consumed_top.contains(k.as_str()) || out.contains_key(k) {
+                continue;
+            }
+            out.insert(k.clone(), v.clone());
+        }
+    }
+
+    // 3. Preserve any unconsumed `ext` namespaces/keys, pruning empty objects.
+    if let Some(Value::Object(ext_map)) = data.get("ext") {
+        let mut remaining_ext = ext_map.clone();
+        for ext_path in &consumed_ext {
+            if let Some(rest) = ext_path.strip_prefix("ext.") {
+                let segments: Vec<&str> = rest.split('.').collect();
+                remove_dotted(&mut remaining_ext, &segments);
+            }
+        }
+        if !remaining_ext.is_empty() {
+            out.insert("ext".to_string(), Value::Object(remaining_ext));
+        }
+    }
+
+    out
+}
+
+/// Projects a household `Resource` back into the app's bound collection shape,
+/// rewriting `collection` (and therefore `path()`) while keeping `id`, `owner`,
+/// `revision`/`etag`, `create_time`, `update_time`, and `delete_time` intact.
+pub fn project_record(
+    binding: &Binding,
+    app_namespace: &str,
+    mut record: store::Resource,
+    app_schema: Option<&Collection>,
+) -> store::Resource {
+    record.data = project_data(binding, app_namespace, &record.data, app_schema);
+    record.collection = binding.app_collection.clone();
+    record
+}
+
+/// Projects a serialized record snapshot JSON object (from `changes` or
+/// `revisions`) into the app's bound collection shape, rewriting `path` to
+/// `{app_collection}/{id}` and preserving all envelope fields (`id`, `owner`,
+/// `create_time`, `update_time`, `delete_time`, `etag`).
+pub fn project_snapshot(
+    binding: &Binding,
+    app_namespace: &str,
+    snapshot: Value,
+    app_schema: Option<&Collection>,
+) -> Value {
+    let Value::Object(mut raw) = snapshot else {
+        return snapshot;
+    };
+    let mut envelope = Map::new();
+    for key in ENVELOPE_KEYS {
+        if let Some(val) = raw.remove(*key) {
+            envelope.insert((*key).to_string(), val);
+        }
+    }
+    let mut out = project_data(binding, app_namespace, &raw, app_schema);
+    if let Some(id) = envelope.get("id").and_then(Value::as_str) {
+        envelope.insert(
+            "path".to_string(),
+            Value::String(format!("{}/{id}", binding.app_collection)),
+        );
+    }
+    for (k, v) in envelope {
+        out.insert(k, v);
+    }
+    Value::Object(out)
+}
+
+fn translate_field_path(
+    binding: &Binding,
+    app_namespace: &str,
+    path: &str,
+    target_schema: Option<&Collection>,
+) -> String {
+    if let Some(mapped) = binding.field_map.get(path) {
+        return mapped.clone();
+    }
+    let (first, rest) = match path.split_once('.') {
+        Some((f, r)) => (f, Some(r)),
+        None => (path, None),
+    };
+    if let Some(mapped_first) = binding.field_map.get(first) {
+        return match rest {
+            Some(r) => format!("{mapped_first}.{r}"),
+            None => mapped_first.clone(),
+        };
+    }
+    if is_system_filter_root(first) {
+        return path.to_string();
+    }
+    if let Some(target) = target_schema {
+        if !target.fields.iter().any(|f| f.name == first) {
+            let ns = sanitize_namespace(app_namespace);
+            return format!("ext.{ns}.{path}");
+        }
+    }
+    path.to_string()
+}
+
+/// Rewrites an app's incoming CEL filter through `binding.field_map` (and
+/// unmapped app-only field spillover to `ext.<ns>.*`) using AST-aware CEL
+/// rewriting, then combines it with `binding.filter` via `&&`.
+pub fn translate_filter(
+    binding: &Binding,
+    app_namespace: &str,
+    app_filter: Option<&str>,
+    target_schema: Option<&Collection>,
+) -> Result<Option<String>> {
+    let binding_filter = binding
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let translated_app = match app_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(af) => {
+            let rewritten = filter::rewrite(af, |path| {
+                Ok(translate_field_path(
+                    binding,
+                    app_namespace,
+                    path,
+                    target_schema,
+                ))
+            })?;
+            if rewritten.is_empty() {
+                None
+            } else {
+                Some(rewritten)
+            }
+        }
+        None => None,
+    };
+    Ok(match (binding_filter, translated_app) {
+        (Some(bf), Some(af)) => Some(format!("({bf}) && ({af})")),
+        (Some(bf), None) => Some(bf.to_string()),
+        (None, Some(af)) => Some(af),
+        (None, None) => None,
+    })
+}
+
+/// Rewrites a comma-separated `order_by` clause (preserving `-` descending
+/// prefixes and system fields) through `binding.field_map` and unmapped
+/// `ext.<ns>.*` spillover.
+pub fn translate_order_by(
+    binding: &Binding,
+    app_namespace: &str,
+    order_by: Option<&str>,
+    target_schema: Option<&Collection>,
+) -> Option<String> {
+    let spec = order_by.map(str::trim).filter(|s| !s.is_empty())?;
+    let parts: Vec<String> = spec
+        .split(',')
+        .map(|raw| {
+            let item = raw.trim();
+            let (desc, field) = match item.strip_prefix('-') {
+                Some(f) => (true, f),
+                None => (false, item),
+            };
+            let mapped = if filter::check_path(field).is_ok() {
+                translate_field_path(binding, app_namespace, field, target_schema)
+            } else {
+                field.to_string()
+            };
+            if desc {
+                format!("-{mapped}")
+            } else {
+                mapped
+            }
+        })
+        .collect();
+    Some(parts.join(", "))
+}
+
+/// Evaluates `binding.filter` (if set) in-memory against a `Resource`.
+pub fn record_matches_binding(binding: &Binding, record: &store::Resource) -> Result<bool> {
+    match binding
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Ok(true),
+        Some(expr) => filter::eval_str(expr, record),
+    }
+}
+
+/// Evaluates `binding.filter` (if set) in-memory against a serialized JSON
+/// snapshot (e.g. from `changes` or `revisions`).
+pub fn snapshot_matches_binding(binding: &Binding, snapshot: &Value) -> Result<bool> {
+    match binding
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => Ok(true),
+        Some(expr) => filter::eval_str(expr, snapshot),
     }
 }
 
@@ -1391,5 +1873,343 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(restored_v2, custom_binding);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 03 pure binding translation unit tests
+    // -----------------------------------------------------------------------
+
+    fn tasks_schema() -> Collection {
+        Collection {
+            name: "tasks".into(),
+            type_name: "task".into(),
+            id_prefix: "tk".into(),
+            description: "Household tasks".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "done".into(),
+                    kind: Kind::Bool,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "list".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "due_time".into(),
+                    kind: Kind::Timestamp,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        }
+    }
+
+    fn chores_schema() -> Collection {
+        Collection {
+            name: "chores".into(),
+            type_name: "chore".into(),
+            id_prefix: "ch".into(),
+            description: "Household chores".into(),
+            fields: vec![
+                Field {
+                    name: "label".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "completed".into(),
+                    kind: Kind::Bool,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "points".into(),
+                    kind: Kind::Number,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "notes".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "due_time".into(),
+                    kind: Kind::Timestamp,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        }
+    }
+
+    fn chores_binding() -> Binding {
+        Binding {
+            id: "bd12345678".into(),
+            path: "bindings/bd12345678".into(),
+            app_id: "app-b".into(),
+            app_collection: "chores".into(),
+            schema_version: 1,
+            target_collection: "tasks".into(),
+            filter: Some(r#"list == "Chores""#.into()),
+            defaults: Map::from_iter([("list".into(), json!("Chores"))]),
+            field_map: BTreeMap::from([
+                ("label".into(), "title".into()),
+                ("completed".into(), "done".into()),
+                ("points".into(), "ext.app_b.points".into()),
+            ]),
+            create_time: "2026-01-01T00:00:00Z".into(),
+            update_time: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn translate_write_body_create_defaults_and_ext_spillover() {
+        let binding = chores_binding();
+        let target = tasks_schema();
+
+        let translated = translate_write_body(
+            &binding,
+            "app-b",
+            json!({
+                "label": "Mow lawn",
+                "completed": false,
+                "points": 10,
+                "notes": "Use electric mower",
+                "due_time": "2026-06-01T12:00:00Z",
+                "ext": { "app_b": { "color": "green" } }
+            }),
+            true,
+            Some(&target),
+        )
+        .unwrap();
+
+        assert_eq!(
+            translated,
+            json!({
+                "title": "Mow lawn",
+                "done": false,
+                "list": "Chores",
+                "due_time": "2026-06-01T12:00:00Z",
+                "ext": {
+                    "app_b": {
+                        "color": "green",
+                        "points": 10,
+                        "notes": "Use electric mower"
+                    }
+                }
+            })
+        );
+
+        // Explicit app-supplied value must NOT be overwritten by binding.defaults.
+        let explicit = translate_write_body(
+            &binding,
+            "app-b",
+            json!({"label": "Mow", "list": "Yard"}),
+            true,
+            Some(&target),
+        )
+        .unwrap();
+        assert_eq!(explicit["list"], "Yard");
+    }
+
+    #[test]
+    fn translate_write_body_patch_preserves_nulls_and_skips_defaults() {
+        let binding = chores_binding();
+        let target = tasks_schema();
+
+        let patch = translate_write_body(
+            &binding,
+            "app-b",
+            json!({
+                "completed": true,
+                "due_time": null,
+                "points": null,
+                "notes": null
+            }),
+            false,
+            Some(&target),
+        )
+        .unwrap();
+
+        // Defaults must NOT be applied on PATCH.
+        assert!(patch.get("list").is_none());
+        assert_eq!(patch["done"], json!(true));
+        // Top-level null preserved for RFC 7396 deletion.
+        assert_eq!(patch.get("due_time"), Some(&Value::Null));
+        // Mapped and spilled ext nulls preserved for RFC 7396 deletion.
+        assert_eq!(patch["ext"]["app_b"].get("points"), Some(&Value::Null));
+        assert_eq!(patch["ext"]["app_b"].get("notes"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn project_record_inverts_field_map_lifts_spilled_ext_and_keeps_envelope() {
+        let binding = chores_binding();
+        let app_coll = chores_schema();
+        let raw = store::Resource {
+            collection: "tasks".into(),
+            id: "tk42".into(),
+            owner: "household".into(),
+            data: serde_json::from_value(json!({
+                "title": "Mow lawn",
+                "done": true,
+                "list": "Chores",
+                "due_time": "2026-06-01T12:00:00Z",
+                "ext": {
+                    "app_b": {
+                        "points": 10,
+                        "notes": "Front and back",
+                        "extra_raw": "kept_in_ext"
+                    },
+                    "other_app": { "tag": "weekend" }
+                }
+            }))
+            .unwrap(),
+            revision: 3,
+            create_time: "2026-05-01T00:00:00Z".into(),
+            update_time: "2026-05-02T00:00:00Z".into(),
+            delete_time: None,
+        };
+
+        let projected = project_record(&binding, "app-b", raw, Some(&app_coll));
+        assert_eq!(projected.collection, "chores");
+        assert_eq!(projected.path(), "chores/tk42");
+        assert_eq!(projected.id, "tk42");
+        assert_eq!(projected.owner, "household");
+        assert_eq!(projected.etag(), "\"r3\"");
+        assert_eq!(projected.create_time, "2026-05-01T00:00:00Z");
+        assert_eq!(projected.update_time, "2026-05-02T00:00:00Z");
+        assert_eq!(projected.data["label"], "Mow lawn");
+        assert_eq!(projected.data["completed"], true);
+        assert_eq!(projected.data["points"], 10);
+        assert_eq!(projected.data["notes"], "Front and back");
+        assert_eq!(projected.data["due_time"], "2026-06-01T12:00:00Z");
+        // Target-only fields and renamed source keys are omitted.
+        assert!(projected.data.get("title").is_none());
+        assert!(projected.data.get("done").is_none());
+        assert!(projected.data.get("list").is_none());
+        // Undeclared explicit ext keys remain intact under `ext`.
+        assert_eq!(projected.data["ext"]["app_b"]["extra_raw"], "kept_in_ext");
+        assert!(projected.data["ext"]["app_b"].get("points").is_none());
+        assert!(projected.data["ext"]["app_b"].get("notes").is_none());
+        assert_eq!(projected.data["ext"]["other_app"]["tag"], "weekend");
+    }
+
+    #[test]
+    fn project_record_omits_empty_ext_when_all_keys_lifted() {
+        let binding = chores_binding();
+        let app_coll = chores_schema();
+        let raw = store::Resource {
+            collection: "tasks".into(),
+            id: "tk9".into(),
+            owner: "household".into(),
+            data: serde_json::from_value(json!({
+                "title": "Sweep porch",
+                "done": false,
+                "list": "Chores",
+                "ext": { "app_b": { "points": 5 } }
+            }))
+            .unwrap(),
+            revision: 1,
+            create_time: "2026-05-01T00:00:00Z".into(),
+            update_time: "2026-05-01T00:00:00Z".into(),
+            delete_time: None,
+        };
+        let projected = project_record(&binding, "app-b", raw, Some(&app_coll));
+        assert_eq!(projected.data["label"], "Sweep porch");
+        assert_eq!(projected.data["completed"], false);
+        assert_eq!(projected.data["points"], 5);
+        assert!(projected.data.get("ext").is_none());
+    }
+
+    #[test]
+    fn translate_filter_rewrites_fields_spills_unmapped_and_protects_literals() {
+        let binding = chores_binding();
+        let target = tasks_schema();
+
+        let combined = translate_filter(
+            &binding,
+            "app-b",
+            Some(r#"completed == false && points > 5 && notes == "completed && label" && id != null"#),
+            Some(&target),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(combined.starts_with(r#"(list == "Chores") && ("#));
+        assert!(combined.contains("done == false"));
+        assert!(combined.contains("ext.app_b.points > 5"));
+        assert!(combined.contains(r#"ext.app_b.notes == "completed && label""#));
+        assert!(combined.contains("id != null"));
+        validate_filter(&combined).unwrap();
+
+        // No app filter -> returns binding.filter directly.
+        assert_eq!(
+            translate_filter(&binding, "app-b", None, Some(&target)).unwrap(),
+            Some(r#"list == "Chores""#.into())
+        );
+
+        // Invalid CEL returns Err.
+        assert!(translate_filter(&binding, "app-b", Some("completed = true"), Some(&target)).is_err());
+    }
+
+    #[test]
+    fn translate_order_by_rewrites_mapped_spilled_and_preserves_direction_and_system() {
+        let binding = chores_binding();
+        let target = tasks_schema();
+
+        assert_eq!(
+            translate_order_by(
+                &binding,
+                "app-b",
+                Some("-completed, label, -points, notes, -create_time, id"),
+                Some(&target),
+            ),
+            Some("-done, title, -ext.app_b.points, ext.app_b.notes, -create_time, id".into())
+        );
+        assert_eq!(translate_order_by(&binding, "app-b", None, Some(&target)), None);
+        assert_eq!(
+            translate_order_by(&binding, "app-b", Some("   "), Some(&target)),
+            None
+        );
+    }
+
+    #[test]
+    fn record_matches_binding_scopes_in_memory() {
+        let binding = chores_binding();
+        let make = |list: Option<&str>| store::Resource {
+            collection: "tasks".into(),
+            id: "tk1".into(),
+            owner: "household".into(),
+            data: match list {
+                Some(l) => serde_json::from_value(json!({"title": "X", "list": l})).unwrap(),
+                None => serde_json::from_value(json!({"title": "X"})).unwrap(),
+            },
+            revision: 1,
+            create_time: "2026-01-01T00:00:00Z".into(),
+            update_time: "2026-01-01T00:00:00Z".into(),
+            delete_time: None,
+        };
+
+        assert!(record_matches_binding(&binding, &make(Some("Chores"))).unwrap());
+        assert!(!record_matches_binding(&binding, &make(Some("Groceries"))).unwrap());
+        assert!(!record_matches_binding(&binding, &make(None)).unwrap());
+
+        let mut unfiltered = binding.clone();
+        unfiltered.filter = None;
+        assert!(record_matches_binding(&unfiltered, &make(Some("Groceries"))).unwrap());
+        assert!(record_matches_binding(&unfiltered, &make(None)).unwrap());
     }
 }

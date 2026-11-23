@@ -1,6 +1,6 @@
 # Task 03: Runtime Binding Translation & Sync Feed Projection
 
-Status: Pending
+Status: Done
 Depends on: [Task 02](./02-app-schema-manifest-and-bindings.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#4-binding-resolution--api-boundary-translation)
 

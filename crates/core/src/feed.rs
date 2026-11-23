@@ -97,6 +97,40 @@ impl Store {
         Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
+    /// A record as it was at `revision`, strictly before `before_seq` in the
+    /// change log. Scopes to the incarnation starting at the latest `create`
+    /// at or before `before_seq`, so historical replay stays accurate across
+    /// delete/re-create/ID-reuse.
+    pub fn snapshot_at_before(
+        &self,
+        collection: &str,
+        id: &str,
+        revision: i64,
+        before_seq: i64,
+    ) -> Result<Option<Value>> {
+        use rusqlite::OptionalExtension;
+        if revision < 1 {
+            return Ok(None);
+        }
+        let s: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT snapshot FROM changes
+                 WHERE collection = ?1 AND id = ?2 AND revision = ?3
+                   AND seq < ?4
+                   AND seq >= COALESCE(
+                       (SELECT MAX(seq) FROM changes
+                        WHERE collection = ?1 AND id = ?2 AND op = 'create' AND seq <= ?4),
+                       0
+                   )
+                 ORDER BY seq DESC LIMIT 1",
+                params![collection, id, revision, before_seq],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
     /// Counts a read or write by an app or guest.
     pub fn log_access(&self, principal: &str, collection: &str, write: bool) -> Result<()> {
         let now = timefmt::now();
@@ -140,5 +174,102 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{Collection, Field, Kind};
+    use serde_json::json;
+
+    #[test]
+    fn snapshot_at_before_handles_recreate_id_reuse() {
+        let store = Store::open_in_memory().unwrap();
+        let tasks = Collection {
+            name: "tasks".into(),
+            type_name: "task".into(),
+            id_prefix: "tk".into(),
+            description: String::new(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "list".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        };
+        store.register_collection(&tasks, "test").unwrap();
+
+        // First incarnation of tasks/tk1.
+        store
+            .create(
+                "tasks",
+                Some("tk1"),
+                json!({"title": "Old", "list": "Chores"}),
+                "test",
+            )
+            .unwrap();
+        store
+            .update("tasks", "tk1", json!({"list": "Groceries"}), None, "test")
+            .unwrap();
+
+        // Force delete collection and recreate it + reuse ID tk1.
+        store.delete_collection_force("tasks", true).unwrap();
+        store.register_collection(&tasks, "test").unwrap();
+        store
+            .create(
+                "tasks",
+                Some("tk1"),
+                json!({"title": "New", "list": "Errands"}),
+                "test",
+            )
+            .unwrap();
+        store
+            .update("tasks", "tk1", json!({"list": "Chores"}), None, "test")
+            .unwrap();
+
+        let rows = store.changes_after(0, 50).unwrap();
+        let old_update = rows
+            .iter()
+            .find(|r| r.op == "update" && r.snapshot["title"] == "Old")
+            .unwrap();
+        let new_create = rows
+            .iter()
+            .find(|r| r.op == "create" && r.snapshot["title"] == "New")
+            .unwrap();
+        let new_update = rows
+            .iter()
+            .find(|r| r.op == "update" && r.snapshot["title"] == "New")
+            .unwrap();
+
+        // Replaying old_update still resolves old rev 1 even though a newer create exists!
+        let before_old = store
+            .snapshot_at_before("tasks", "tk1", old_update.revision - 1, old_update.seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before_old["title"], "Old");
+        assert_eq!(before_old["list"], "Chores");
+
+        // Replaying new_create has revision 1 -> revision - 1 == 0 -> None.
+        assert!(store
+            .snapshot_at_before("tasks", "tk1", new_create.revision - 1, new_create.seq)
+            .unwrap()
+            .is_none());
+
+        // Replaying new_update resolves new rev 1.
+        let before_new = store
+            .snapshot_at_before("tasks", "tk1", new_update.revision - 1, new_update.seq)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before_new["title"], "New");
+        assert_eq!(before_new["list"], "Errands");
     }
 }

@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use homestead_core::app::{parse_schedule, Run};
+use homestead_core::bindings;
 use homestead_core::{timefmt, Access, Error, ListParams, Principal, Resource, Result};
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime as JsRuntime, Value as JsValue};
 use serde_json::{json, Value};
@@ -124,7 +125,7 @@ impl Runtime {
     }
 
     /// Fires triggers for a record change. Apps don't see their own writes,
-    /// or records they couldn't read.
+    /// records they couldn't read, or records outside an active binding's filter.
     pub fn record_changed(&self, hub: &Hub, op: &str, res: &Resource, actor: &Principal) {
         if self.tx.lock().expect("runtime lock").is_none() {
             return;
@@ -140,24 +141,73 @@ impl Runtime {
                 continue;
             };
             let who = app_principal(hub, &app);
-            if !who.can(Access::Read, &res.collection) || !who.can_see_owner(&res.owner) {
+            if !who.can_see_owner(&res.owner) {
                 continue;
             }
+            let app_ns = ops::app_namespace_for(&app.id, &app.extensions);
             for h in &m.handlers {
-                let hit = h
-                    .triggers
-                    .iter()
-                    .any(|t| t.collection == res.collection && t.on.iter().any(|o| o == op));
-                if hit {
-                    self.enqueue(Job {
-                        app_id: m.id.clone(),
-                        handler: h.id.clone(),
-                        event: json!({
-                            "type": format!("record.{op}"),
-                            "path": res.path(),
-                            "record": res.to_json(),
-                        }),
-                    });
+                let mut fired_collections = std::collections::HashSet::new();
+                for t in &h.triggers {
+                    if !t.on.iter().any(|o| o == op) {
+                        continue;
+                    }
+                    if !fired_collections.insert(t.collection.as_str()) {
+                        continue;
+                    }
+                    let binding = hub
+                        .store
+                        .resolve_binding(&m.id, &t.collection, Some(m.schema_version))
+                        .ok()
+                        .flatten();
+                    match binding {
+                        Some(binding) => {
+                            if binding.target_collection != res.collection {
+                                continue;
+                            }
+                            if !who.can(Access::Read, &binding.app_collection) {
+                                continue;
+                            }
+                            if !bindings::record_matches_binding(&binding, res).unwrap_or(false) {
+                                continue;
+                            }
+                            let app_schema = m
+                                .collections
+                                .iter()
+                                .find(|c| c.name == binding.app_collection);
+                            let projected = bindings::project_record(
+                                &binding,
+                                &app_ns,
+                                res.clone(),
+                                app_schema,
+                            );
+                            self.enqueue(Job {
+                                app_id: m.id.clone(),
+                                handler: h.id.clone(),
+                                event: json!({
+                                    "type": format!("record.{op}"),
+                                    "path": projected.path(),
+                                    "record": projected.to_json(),
+                                }),
+                            });
+                        }
+                        None => {
+                            if t.collection != res.collection {
+                                continue;
+                            }
+                            if !who.can(Access::Read, &res.collection) {
+                                continue;
+                            }
+                            self.enqueue(Job {
+                                app_id: m.id.clone(),
+                                handler: h.id.clone(),
+                                event: json!({
+                                    "type": format!("record.{op}"),
+                                    "path": res.path(),
+                                    "record": res.to_json(),
+                                }),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -320,7 +370,14 @@ pub fn run_handler_as(
     if let Principal::App { person: p, .. } = &mut principal {
         *p = person;
     }
-    let (logs, outcome) = execute(hub.clone(), principal, &source, &event, TIME_LIMIT);
+    let (logs, outcome) = execute(
+        hub.clone(),
+        principal,
+        Some(manifest.schema_version),
+        &source,
+        &event,
+        TIME_LIMIT,
+    );
     hub.store
         .record_run(app_id, handler, &event_type, &start, &logs, outcome)
 }
@@ -347,6 +404,7 @@ type Outcome = std::result::Result<Option<Value>, String>;
 fn execute(
     hub: Arc<Hub>,
     who: Principal,
+    schema_version: Option<u32>,
     source: &str,
     event: &Value,
     time_limit: Duration,
@@ -381,7 +439,7 @@ fn execute(
                         "too many homestead calls in one run",
                     ));
                 }
-                match host_call(&call_hub, &call_who, &method, &args) {
+                match host_call_with_version(&call_hub, &call_who, &method, &args, schema_version) {
                     Ok(v) => Ok(v.to_string()),
                     Err(e) => Err(Exception::throw_message(&ctx, &e.to_string())),
                 }
@@ -508,6 +566,16 @@ fn list_params(opts: &Value) -> ListParams {
 
 /// Every `homestead.*` call from a handler lands here.
 pub fn host_call(hub: &Hub, who: &Principal, method: &str, args: &str) -> Result<Value> {
+    host_call_with_version(hub, who, method, args, None)
+}
+
+pub fn host_call_with_version(
+    hub: &Hub,
+    who: &Principal,
+    method: &str,
+    args: &str,
+    schema_version: Option<u32>,
+) -> Result<Value> {
     let args: Vec<Value> =
         serde_json::from_str(args).map_err(|e| Error::invalid(format!("bad arguments: {e}")))?;
     let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
@@ -519,7 +587,13 @@ pub fn host_call(hub: &Hub, who: &Principal, method: &str, args: &str) -> Result
     };
     match method {
         "records.list" => {
-            let page = ops::list(hub, who, &text(0, "a collection")?, list_params(&arg(1)))?;
+            let page = ops::list_with_version(
+                hub,
+                who,
+                &text(0, "a collection")?,
+                list_params(&arg(1)),
+                schema_version,
+            )?;
             let mut out =
                 json!({"results": page.results.iter().map(Resource::to_json).collect::<Vec<_>>()});
             if let Some(t) = page.next_page_token {
@@ -530,24 +604,37 @@ pub fn host_call(hub: &Hub, who: &Principal, method: &str, args: &str) -> Result
         "records.get" => {
             let path = text(0, "a record path")?;
             let (c, id) = ops::split_path(&path)?;
-            Ok(ops::visible(hub, who, c, id, Access::Read)?.to_json())
+            Ok(ops::visible_with_version(hub, who, c, id, Access::Read, schema_version)?.to_json())
         }
         "records.create" => {
             let opts = arg(2);
             let id = opts.get("id").and_then(Value::as_str);
-            Ok(ops::create(hub, who, &text(0, "a collection")?, id, arg(1))?.to_json())
+            Ok(
+                ops::create_with_version(
+                    hub,
+                    who,
+                    &text(0, "a collection")?,
+                    id,
+                    arg(1),
+                    schema_version,
+                )?
+                .to_json(),
+            )
         }
         "records.update" => {
             let path = text(0, "a record path")?;
             let (c, id) = ops::split_path(&path)?;
             let opts = arg(2);
             let etag = opts.get("etag").and_then(Value::as_str);
-            Ok(ops::update(hub, who, c, id, arg(1), etag)?.to_json())
+            Ok(
+                ops::update_with_version(hub, who, c, id, arg(1), etag, schema_version)?
+                    .to_json(),
+            )
         }
         "records.delete" => {
             let path = text(0, "a record path")?;
             let (c, id) = ops::split_path(&path)?;
-            Ok(ops::delete(hub, who, c, id, None)?.to_json())
+            Ok(ops::delete_with_version(hub, who, c, id, None, schema_version)?.to_json())
         }
         "blobs.get" | "blobs.readText" => {
             let path = text(0, "a file path")?;
@@ -640,6 +727,7 @@ mod tests {
         execute(
             hub(),
             app_who(),
+            None,
             src,
             &json!({"type": "call"}),
             Duration::from_millis(limit_ms),

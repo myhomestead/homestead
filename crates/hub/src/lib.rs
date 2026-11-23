@@ -409,6 +409,33 @@ pub(crate) fn if_match(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn schema_version(headers: &HeaderMap) -> Result<Option<u32>, ApiError> {
+    let Some(raw) = headers.get("x-homestead-schema-version") else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| {
+            ApiError(Error::invalid(
+                "X-Homestead-Schema-Version must be a positive integer",
+            ))
+        })?
+        .trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let ver: u32 = text
+        .parse()
+        .ok()
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| {
+            ApiError(Error::invalid(
+                "X-Homestead-Schema-Version must be a positive integer",
+            ))
+        })?;
+    Ok(Some(ver))
+}
+
 fn resource_response(res: &Resource) -> Response {
     let mut out = Json(res.to_json()).into_response();
     if let Ok(tag) = HeaderValue::from_str(&res.etag()) {
@@ -466,8 +493,10 @@ async fn list(
     Auth(who): Auth,
     Path(collection): Path<String>,
     Query(q): Query<ListQuery>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    let result = ops::list(
+    let schema_ver = schema_version(&headers)?;
+    let result = ops::list_with_version(
         &hub,
         &who,
         &collection,
@@ -479,6 +508,7 @@ async fn list(
             show_deleted: q.show_deleted,
             owners: None,
         },
+        schema_ver,
     )?;
     let mut body = json!({
         "results": result.results.iter().map(Resource::to_json).collect::<Vec<_>>(),
@@ -508,7 +538,8 @@ async fn create(
         return auth::collection_method(&hub, &headers, coll, method, body);
     }
     let who = auth::require(&hub, &headers)?;
-    let res = ops::create(&hub, &who, &collection, q.id.as_deref(), body)?;
+    let schema_ver = schema_version(&headers)?;
+    let res = ops::create_with_version(&hub, &who, &collection, q.id.as_deref(), body, schema_ver)?;
     Ok(resource_response(&res))
 }
 
@@ -516,13 +547,16 @@ async fn get_one(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path((collection, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    Ok(resource_response(&ops::visible(
+    let schema_ver = schema_version(&headers)?;
+    Ok(resource_response(&ops::visible_with_version(
         &hub,
         &who,
         &collection,
         &id,
         Access::Read,
+        schema_ver,
     )?))
 }
 
@@ -533,14 +567,16 @@ async fn update(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
+    let schema_ver = schema_version(&headers)?;
     let patch = parse_json(&body)?;
-    let res = ops::update(
+    let res = ops::update_with_version(
         &hub,
         &who,
         &collection,
         &id,
         patch,
         if_match(&headers).as_deref(),
+        schema_ver,
     )?;
     Ok(resource_response(&res))
 }
@@ -551,7 +587,15 @@ async fn delete_one(
     Path((collection, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let res = ops::delete(&hub, &who, &collection, &id, if_match(&headers).as_deref())?;
+    let schema_ver = schema_version(&headers)?;
+    let res = ops::delete_with_version(
+        &hub,
+        &who,
+        &collection,
+        &id,
+        if_match(&headers).as_deref(),
+        schema_ver,
+    )?;
     Ok(resource_response(&res))
 }
 
@@ -571,7 +615,15 @@ async fn custom_method(
     let body = parse_json(&body)?;
     match (collection.as_str(), method) {
         (_, "undelete") => {
-            let res = ops::undelete(&hub, &who, &collection, id, if_match(&headers).as_deref())?;
+            let schema_ver = schema_version(&headers)?;
+            let res = ops::undelete_with_version(
+                &hub,
+                &who,
+                &collection,
+                id,
+                if_match(&headers).as_deref(),
+                schema_ver,
+            )?;
             Ok(resource_response(&res))
         }
         ("people", m) => auth::person_method(&hub, &who, id, m, body),
@@ -585,8 +637,9 @@ async fn list_revisions(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path((collection, id)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> ApiResult {
-    ops::visible(&hub, &who, &collection, &id, Access::Read)?;
-    let revisions = hub.store.revisions(&collection, &id)?;
+    let schema_ver = schema_version(&headers)?;
+    let revisions = ops::revisions_with_version(&hub, &who, &collection, &id, schema_ver)?;
     Ok(Json(json!({ "results": revisions })).into_response())
 }
