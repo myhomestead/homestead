@@ -1587,7 +1587,7 @@ if (location.href === '/home') {
                 .or_default()
                 .insert(path.to_string(), content.as_bytes().to_vec());
         }
-        assert_eq!(by_app.len(), 2, "expected all 2 bundled examples");
+        assert_eq!(by_app.len(), 4, "expected all 4 bundled examples");
         for (app_id, files) in by_app {
             let manifest = Manifest::parse(files.get("manifest.json").unwrap()).unwrap();
             manifest.validate(&files).unwrap();

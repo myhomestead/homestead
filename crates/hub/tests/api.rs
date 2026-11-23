@@ -3455,7 +3455,7 @@ async fn agents_get_the_guide_examples_resources_and_prompts() {
     let (_, list) = tool(&hub, &agent, "get_example", json!({})).await;
     assert_eq!(
         list["examples"],
-        json!(["grocery-list", "receipt-tagger"])
+        json!(["documents", "grocery-list", "receipt-tagger", "receipts"])
     );
     let (_, ex) = tool(
         &hub,
@@ -14498,6 +14498,234 @@ async fn app_origin_for_host_rejects_spoofed_local_and_userinfo_hosts() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn documents_and_receipts_work_alone_and_together() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // 1. Install `receipts` alone — works with zero warnings even without `documents`.
+    let preview = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(example("receipts")),
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    let warnings: Vec<&Value> = preview.body["review"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["level"] == "warning")
+        .collect();
+    assert!(warnings.is_empty(), "receipts warnings: {warnings:?}");
+
+    let inst = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&admin),
+            &[],
+            Some(example("receipts")),
+        )
+        .await;
+    assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
+
+    // Manual HSA receipt works standalone.
+    let manual = hub
+        .call(
+            "POST",
+            "/v1/hsa_receipts",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "merchant": "CVS Pharmacy",
+                "service_date": "2026-05-01T12:00:00Z",
+                "amount": 42.50,
+                "category": "Rx",
+                "status": "Stored"
+            })),
+        )
+        .await;
+    assert_eq!(manual.status, StatusCode::OK, "{}", manual.body);
+
+    // sync-documents degrades gracefully when `documents` is not installed yet.
+    let sync_before = hub
+        .call(
+            "POST",
+            "/v1/apps/receipts:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "sync-documents"})),
+        )
+        .await;
+    assert_eq!(sync_before.status, StatusCode::OK, "{}", sync_before.body);
+    assert_eq!(sync_before.body["status"], "succeeded", "{}", sync_before.body);
+    assert_eq!(sync_before.body["result"]["available"], false);
+
+    // 2. Now install `documents` alongside `receipts` — zero warnings, zero overlap conflicts.
+    let doc_preview = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(example("documents")),
+        )
+        .await;
+    assert_eq!(doc_preview.status, StatusCode::OK, "{}", doc_preview.body);
+    let doc_warnings: Vec<&Value> = doc_preview.body["review"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["level"] == "warning")
+        .collect();
+    assert!(doc_warnings.is_empty(), "documents warnings: {doc_warnings:?}");
+
+    let doc_inst = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&admin),
+            &[],
+            Some(example("documents")),
+        )
+        .await;
+    assert_eq!(doc_inst.status, StatusCode::OK, "{}", doc_inst.body);
+
+    // Upload a dummy blob for the document file reference.
+    let blob_req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/pdf")
+        .body(Body::from(b"%PDF-1.4 dummy receipt".to_vec()))
+        .unwrap();
+    let blob_res = raw(&hub, blob_req).await;
+    assert_eq!(blob_res.status(), StatusCode::OK);
+    let blob_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blob_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let blob_path = blob_json["path"].as_str().unwrap().to_string();
+
+    // 3. Creating a medical-receipt document automatically triggers `receipts/from-document`.
+    let med_doc = hub
+        .call(
+            "POST",
+            "/v1/documents",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Valley Dental Visit",
+                "file": blob_path,
+                "mime_type": "application/pdf",
+                "doc_type": "medical-receipt",
+                "parse_status": "parsed",
+                "merchant_or_org": "Valley Dental",
+                "document_date": "2026-06-15T12:00:00Z",
+                "amount": 185.00,
+                "category": "Dental"
+            })),
+        )
+        .await;
+    assert_eq!(med_doc.status, StatusCode::OK, "{}", med_doc.body);
+    let med_doc_path = med_doc.body["path"].as_str().unwrap().to_string();
+
+    // Wait for `receipts/from-document` trigger to stamp ext.receipts.linked_resource.
+    let mut linked = Value::Null;
+    for _ in 0..60 {
+        let g = hub
+            .call("GET", &format!("/v1/{med_doc_path}"), Some(&admin), &[], None)
+            .await;
+        linked = g.body["ext"]["receipts"]["linked_resource"].clone();
+        if linked.is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let linked_path = linked
+        .as_str()
+        .expect("from-document should link hsa_receipts record");
+    assert!(
+        linked_path.starts_with("hsa_receipts/"),
+        "expected hsa_receipts/..., got {linked_path}"
+    );
+
+    let mirrored = hub
+        .call("GET", &format!("/v1/{linked_path}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(mirrored.status, StatusCode::OK, "{}", mirrored.body);
+    assert_eq!(mirrored.body["merchant"], "Valley Dental");
+    assert_eq!(mirrored.body["category"], "Dental");
+    assert_eq!(mirrored.body["amount"], 185.0);
+    assert_eq!(mirrored.body["source_document"], med_doc_path);
+    assert_eq!(mirrored.body["receipt_file"], blob_path);
+
+    // 4. Creating a charitable-donation-receipt document automatically mirrors into charitable_receipts.
+    let char_doc = hub
+        .call(
+            "POST",
+            "/v1/documents",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Red Cross Donation",
+                "file": blob_path,
+                "mime_type": "application/pdf",
+                "doc_type": "charitable-donation-receipt",
+                "parse_status": "parsed",
+                "merchant_or_org": "American Red Cross",
+                "document_date": "2026-07-04T12:00:00Z",
+                "amount": 300.00,
+                "tax_year": 2026,
+                "organization_ein": "53-0196605",
+                "goods_or_services": "No goods or services were provided."
+            })),
+        )
+        .await;
+    assert_eq!(char_doc.status, StatusCode::OK, "{}", char_doc.body);
+    let char_doc_path = char_doc.body["path"].as_str().unwrap().to_string();
+
+    let mut char_linked = Value::Null;
+    for _ in 0..60 {
+        let g = hub
+            .call("GET", &format!("/v1/{char_doc_path}"), Some(&admin), &[], None)
+            .await;
+        char_linked = g.body["ext"]["receipts"]["linked_resource"].clone();
+        if char_linked.is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let char_linked_path = char_linked
+        .as_str()
+        .expect("from-document should link charitable_receipts record");
+    assert!(
+        char_linked_path.starts_with("charitable_receipts/"),
+        "expected charitable_receipts/..., got {char_linked_path}"
+    );
+
+    let char_mirrored = hub
+        .call(
+            "GET",
+            &format!("/v1/{char_linked_path}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(char_mirrored.status, StatusCode::OK, "{}", char_mirrored.body);
+    assert_eq!(char_mirrored.body["organization"], "American Red Cross");
+    assert_eq!(char_mirrored.body["amount"], 300.0);
+    assert_eq!(char_mirrored.body["gift_type"], "Cash");
+    assert_eq!(char_mirrored.body["source"], "Self");
+    assert_eq!(char_mirrored.body["source_document"], char_doc_path);
 }
 
 

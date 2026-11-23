@@ -1022,7 +1022,7 @@ function run(event) {
       const alexToken = (await hub.setup({ homestead_name: 'Security Undo Home' })).token;
 
       // Install receipt-tagger so household has `receipts`, and verify all examples have 0 Steward warnings
-      for (const ex of ['grocery-list', 'receipt-tagger']) {
+      for (const ex of ['documents', 'grocery-list', 'receipt-tagger', 'receipts']) {
         const exFiles = readDirFiles(path.join(REPO_ROOT, 'examples', ex));
         const exPrev = await hub.previewApp(alexToken, exFiles);
         assert.equal(exPrev.status, 200, `${ex}: ${exPrev.text}`);

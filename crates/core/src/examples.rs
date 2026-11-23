@@ -53,8 +53,63 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../../../examples/receipt-tagger/handlers/retag.js"),
     ),
     (
+        "documents",
+        "app.js",
+        include_str!("../../../examples/documents/app.js"),
+    ),
+    (
+        "documents",
+        "index.html",
+        include_str!("../../../examples/documents/index.html"),
+    ),
+    (
+        "documents",
+        "manifest.json",
+        include_str!("../../../examples/documents/manifest.json"),
+    ),
+    (
+        "documents",
+        "style.css",
+        include_str!("../../../examples/documents/style.css"),
+    ),
+    (
+        "documents",
+        "handlers/classify.js",
+        include_str!("../../../examples/documents/handlers/classify.js"),
+    ),
+    (
         "receipt-tagger",
         "handlers/tag.js",
         include_str!("../../../examples/receipt-tagger/handlers/tag.js"),
+    ),
+    (
+        "receipts",
+        "app.js",
+        include_str!("../../../examples/receipts/app.js"),
+    ),
+    (
+        "receipts",
+        "index.html",
+        include_str!("../../../examples/receipts/index.html"),
+    ),
+    (
+        "receipts",
+        "manifest.json",
+        include_str!("../../../examples/receipts/manifest.json"),
+    ),
+    (
+        "receipts",
+        "style.css",
+        include_str!("../../../examples/receipts/style.css"),
+    ),
+    (
+        "receipts",
+        "handlers/from-document.js",
+        include_str!("../../../examples/receipts/handlers/from-document.js"),
+    ),
+    (
+        "receipts",
+        "handlers/sync-documents.js",
+        include_str!("../../../examples/receipts/handlers/sync-documents.js"),
     ),
 ];
