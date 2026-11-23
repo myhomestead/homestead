@@ -33,7 +33,7 @@ use homestead_core::bindings::{
     self, Binding, CollectionResolution, NewBinding, SchemaMigrationResult,
 };
 use homestead_core::proposal::{
-    diff, editable, Change, SchemaMigrationPayload, UpsertBindingPayload,
+    diff, editable, Change, Proposal, SchemaMigrationPayload, UpsertBindingPayload,
 };
 use homestead_core::{Access, Error, Principal, Result};
 use serde::Deserialize;
@@ -69,6 +69,33 @@ fn may_propose(who: &Principal, kind: &str) -> std::result::Result<(), ApiError>
 fn changes_of(payload: &Value) -> Result<Vec<Change>> {
     serde_json::from_value(payload.get("changes").cloned().unwrap_or(Value::Null))
         .map_err(|e| Error::invalid(format!("changes aren't valid: {e}")))
+}
+
+/// Applies caller-scoped view rules to a proposal before returning it.
+///
+/// For `upsert_binding` proposals, `preview.sample_projections` is computed
+/// dynamically strictly within `who`'s read permissions and `visible_owners()`,
+/// and cleared to `[]` whenever `who` cannot read `target_collection`.
+pub(crate) fn view_proposal(hub: &Hub, who: &Principal, mut p: Proposal) -> Proposal {
+    if p.kind == "upsert_binding" {
+        let samples = p
+            .preview
+            .get("binding")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<NewBinding>(v).ok())
+            .filter(|nb| who.can(Access::Read, &nb.target_collection))
+            .and_then(|nb| {
+                let owners = who.visible_owners();
+                hub.store
+                    .sample_upsert_binding_projections(&nb, 5, owners.as_deref())
+                    .ok()
+            })
+            .unwrap_or_default();
+        if let Some(obj) = p.preview.as_object_mut() {
+            obj.insert("sample_projections".into(), Value::Array(samples));
+        }
+    }
+    p
 }
 
 pub async fn create(
@@ -142,7 +169,10 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
         }
         "upsert_binding" => {
             let nb = parse_upsert_binding_input(body)?;
-            let preview = hub.store.preview_upsert_binding(&nb, 5)?;
+            // Validate binding metadata without persisting raw record samples
+            // in the database; `view_proposal` populates caller-scoped live
+            // `sample_projections` on every response.
+            let preview = hub.store.preview_upsert_binding(&nb, 0, None)?;
             let payload = UpsertBindingPayload { binding: nb };
             (
                 serde_json::to_value(&payload)
@@ -163,7 +193,8 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
         hub,
         &format!("New proposal from {}: {}", who.path(), proposal.title),
     );
-    serde_json::to_value(proposal).map_err(|e| ApiError(Error::Internal(e.to_string())))
+    serde_json::to_value(view_proposal(hub, who, proposal))
+        .map_err(|e| ApiError(Error::Internal(e.to_string())))
 }
 
 /// Puts a note in each admin's feed. Best effort.
@@ -202,7 +233,13 @@ pub async fn list(
     } else {
         Some(who.path())
     };
-    ok_json(json!({"results": hub.store.proposals(q.state.as_deref(), proposer.as_deref())?}))
+    let results: Vec<Proposal> = hub
+        .store
+        .proposals(q.state.as_deref(), proposer.as_deref())?
+        .into_iter()
+        .map(|p| view_proposal(&hub, &who, p))
+        .collect();
+    ok_json(json!({"results": results}))
 }
 
 pub async fn get(
@@ -216,7 +253,7 @@ pub async fn get(
             "proposals/{id} not found"
         ))));
     }
-    ok_json(p)
+    ok_json(view_proposal(&hub, &who, p))
 }
 
 pub async fn method(
@@ -288,7 +325,7 @@ pub async fn method(
                 &format!("proposal.{}", decided.state),
                 &decided.path,
             )?;
-            ok_json(decided)
+            ok_json(view_proposal(&hub, &who, decided))
         }
         "reject" => {
             let p = hub.store.proposal(id)?;
@@ -298,14 +335,15 @@ pub async fn method(
                 )));
             }
             let reason = body.get("reason").and_then(Value::as_str);
-            ok_json(hub.store.decide_proposal(
+            let rejected = hub.store.decide_proposal(
                 id,
                 &["open"],
                 "rejected",
                 &who.path(),
                 None,
                 reason,
-            )?)
+            )?;
+            ok_json(view_proposal(&hub, &who, rejected))
         }
         "revert" => {
             who.require_admin()?;
@@ -328,7 +366,7 @@ pub async fn method(
                     .decide_proposal(id, &["applied"], "reverted", &who.path(), None, None)?;
             hub.store
                 .log_auth(&who.path(), "proposal.revert", &done.path)?;
-            ok_json(done)
+            ok_json(view_proposal(&hub, &who, done))
         }
         other => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""

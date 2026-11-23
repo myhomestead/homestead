@@ -718,7 +718,8 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             if !who.is_admin() && p.proposer != who.path() {
                 return Err(Error::NotFound(format!("proposals/{id} not found")));
             }
-            serde_json::to_value(p).map_err(|e| Error::Internal(e.to_string()))
+            serde_json::to_value(crate::proposals::view_proposal(hub, who, p))
+                .map_err(|e| Error::Internal(e.to_string()))
         }
         other => {
             let _ = Access::Read;

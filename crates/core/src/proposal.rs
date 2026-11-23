@@ -407,15 +407,39 @@ impl Store {
     }
 
     /// Validates a `NewBinding` and produces a dry-run projection preview of
-    /// up to `sample_limit` existing records from its `target_collection`.
+    /// up to `sample_limit` existing records from its `target_collection`,
+    /// scoped to `owners` when provided (`None` means all owners).
     pub fn preview_upsert_binding(
         &self,
         nb: &bindings::NewBinding,
         sample_limit: usize,
+        owners: Option<&[String]>,
     ) -> Result<Value> {
         self.validate_new_binding(nb)?;
         let replaces =
             self.resolve_binding(&nb.app_id, &nb.app_collection, Some(nb.schema_version))?;
+        let samples = self.sample_upsert_binding_projections(nb, sample_limit, owners)?;
+
+        Ok(json!({
+            "binding": nb,
+            "target_collection": nb.target_collection,
+            "replaces_binding": replaces,
+            "sample_projections": samples,
+        }))
+    }
+
+    /// Produces up to `sample_limit` live projected records for a `NewBinding`,
+    /// strictly restricted to `owners` (`None` means all owners; `Some(&[])`
+    /// returns no records).
+    pub fn sample_upsert_binding_projections(
+        &self,
+        nb: &bindings::NewBinding,
+        sample_limit: usize,
+        owners: Option<&[String]>,
+    ) -> Result<Vec<Value>> {
+        if sample_limit == 0 {
+            return Ok(Vec::new());
+        }
         let synthetic = bindings::Binding {
             id: "preview".into(),
             path: "bindings/preview".into(),
@@ -443,33 +467,26 @@ impl Store {
                     .find(|c| c.name == nb.app_collection)
             });
 
-        let mut samples = Vec::new();
-        if sample_limit > 0 {
-            let list = self.list(
-                &nb.target_collection,
-                &ListParams {
-                    filter: synthetic.filter.clone(),
-                    max_page_size: Some(sample_limit.min(50) as i64),
-                    ..Default::default()
-                },
-            )?;
-            for rec in list.results {
-                let source_path = rec.path();
-                let projected =
-                    bindings::project_record(&synthetic, &app_ns, rec, app_coll_schema.as_ref());
-                samples.push(json!({
-                    "source_path": source_path,
-                    "projected": projected.to_json(),
-                }));
-            }
+        let list = self.list(
+            &nb.target_collection,
+            &ListParams {
+                filter: synthetic.filter.clone(),
+                max_page_size: Some(sample_limit.min(50) as i64),
+                owners: owners.map(|o| o.to_vec()),
+                ..Default::default()
+            },
+        )?;
+        let mut samples = Vec::with_capacity(list.results.len());
+        for rec in list.results {
+            let source_path = rec.path();
+            let projected =
+                bindings::project_record(&synthetic, &app_ns, rec, app_coll_schema.as_ref());
+            samples.push(json!({
+                "source_path": source_path,
+                "projected": projected.to_json(),
+            }));
         }
-
-        Ok(json!({
-            "binding": nb,
-            "target_collection": nb.target_collection,
-            "replaces_binding": replaces,
-            "sample_projections": samples,
-        }))
+        Ok(samples)
     }
 }
 
@@ -545,5 +562,95 @@ mod tests {
             .is_err());
         let r = store.get("receipts", "r1").unwrap();
         assert_eq!(r.data["merchant"], "Costco", "dry runs change nothing");
+    }
+
+    #[test]
+    fn preview_upsert_binding_respects_owners_and_sample_limit() {
+        let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["tasks"]);
+        for (id, title) in [
+            ("t1", "Household chore"),
+            ("t2", "Maya private task"),
+            ("t3", "Bob private task"),
+        ] {
+            store
+                .create(
+                    "tasks",
+                    Some(id),
+                    json!({"title": title, "done": false, "list": "Chores"}),
+                    "a",
+                )
+                .unwrap();
+        }
+        store
+            .conn()
+            .execute(
+                "UPDATE records SET owner = 'people/maya' WHERE collection = 'tasks' AND id = 't2'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE records SET owner = 'people/bob' WHERE collection = 'tasks' AND id = 't3'",
+                [],
+            )
+            .unwrap();
+
+        let nb = bindings::NewBinding {
+            app_id: "chores".into(),
+            app_collection: "chores".into(),
+            schema_version: 1,
+            target_collection: "tasks".into(),
+            filter: None,
+            defaults: serde_json::Map::new(),
+            field_map: [
+                ("label".into(), "title".into()),
+                ("completed".into(), "done".into()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        // sample_limit = 0 returns empty samples while still validating metadata.
+        let meta = store.preview_upsert_binding(&nb, 0, None).unwrap();
+        assert_eq!(meta["sample_projections"].as_array().unwrap().len(), 0);
+
+        // Empty owners slice returns zero samples.
+        let empty = store
+            .sample_upsert_binding_projections(&nb, 5, Some(&[]))
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Household-only owners excludes Maya and Bob.
+        let house_owners = vec!["household".to_string()];
+        let house = store
+            .sample_upsert_binding_projections(&nb, 5, Some(&house_owners))
+            .unwrap();
+        let house_paths: Vec<&str> = house
+            .iter()
+            .map(|s| s["source_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(house_paths, vec!["tasks/t1"]);
+
+        // Household + Maya includes t1 and t2, never t3.
+        let maya_owners = vec!["household".to_string(), "people/maya".to_string()];
+        let maya = store
+            .sample_upsert_binding_projections(&nb, 5, Some(&maya_owners))
+            .unwrap();
+        let maya_paths: Vec<&str> = maya
+            .iter()
+            .map(|s| s["source_path"].as_str().unwrap())
+            .collect();
+        assert_eq!(maya_paths.len(), 2);
+        assert!(maya_paths.contains(&"tasks/t1"));
+        assert!(maya_paths.contains(&"tasks/t2"));
+        assert!(!maya_paths.contains(&"tasks/t3"));
+
+        // `None` owners (admin) sees all 3 records.
+        let all = store
+            .sample_upsert_binding_projections(&nb, 5, None)
+            .unwrap();
+        assert_eq!(all.len(), 3);
     }
 }

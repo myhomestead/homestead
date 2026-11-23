@@ -1069,6 +1069,16 @@ impl Store {
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("agent-connections/{id} not found")))
     }
+
+    /// True if `app_id` belongs to an OAuth builder agent connection (`kind = 'agent'`).
+    pub fn is_agent_connection(&self, app_id: &str) -> Result<bool> {
+        let found: i64 = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_connections WHERE app_id = ?1 AND kind = 'agent')",
+            params![app_id],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
+    }
 }
 
 /// Read scopes an agent has right now, from an unexpired approval.
@@ -1422,5 +1432,94 @@ mod tests {
         assert_eq!(r_approval.schema_version, 2);
         assert_eq!(r_approval.collections.len(), 2);
         assert_eq!(r_approval.state, "pending");
+    }
+
+    #[test]
+    fn is_agent_connection_distinguishes_agents_from_connected_apps() {
+        let store = Store::open_in_memory().unwrap();
+        let verifier = "v".repeat(50);
+        let challenge = s256(&verifier);
+
+        // 1. OAuth builder agent (`kind = 'agent'`).
+        let agent_client = store
+            .register_client("Builder", &["http://127.0.0.1:8888/cb".into()])
+            .unwrap();
+        let agent_req = store
+            .start_authorization(
+                &agent_client,
+                "http://127.0.0.1:8888/cb",
+                &challenge,
+                "S256",
+                None,
+                Some(SCOPE),
+            )
+            .unwrap();
+        let agent_redirect = store
+            .approve_authorization(&agent_req, "people/alex", Role::Admin, &[], 0, "https://h")
+            .unwrap();
+        let agent_code = agent_redirect
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        store
+            .exchange_code(
+                agent_code,
+                &agent_client.client_id,
+                "http://127.0.0.1:8888/cb",
+                &verifier,
+            )
+            .unwrap();
+        let agent_app_id = store.agent_connections(None).unwrap()[0]
+            .app
+            .strip_prefix("apps/")
+            .unwrap()
+            .to_string();
+        assert!(store.is_agent_connection(&agent_app_id).unwrap());
+
+        // 2. Connected native app (`kind = 'app'`) is NOT an agent connection.
+        let notes_coll: crate::Collection = serde_json::from_value(json!({
+            "name": "notes",
+            "type_name": "note",
+            "id_prefix": "nt",
+            "fields": [{"name": "body", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        let app_client = store
+            .register_client_with_schema(
+                "Notes App",
+                &["app.notes:/oauth".into()],
+                1,
+                &[notes_coll],
+                &["notes:write".into()],
+            )
+            .unwrap();
+        let app_req = store
+            .start_authorization(
+                &app_client,
+                "app.notes:/oauth",
+                &challenge,
+                "S256",
+                None,
+                Some("notes:write"),
+            )
+            .unwrap();
+        let app_key = store
+            .authorization_request(&app_req)
+            .unwrap()
+            .app_key
+            .unwrap();
+        store
+            .approve_authorization(&app_req, "people/alex", Role::Admin, &[], 0, "https://h")
+            .unwrap();
+        assert!(!store.is_agent_connection(&app_key).unwrap());
+
+        // 3. Regular app created directly is NOT an agent connection.
+        store
+            .create_app(Some("regular-app"), "Regular", vec!["tasks:read".into()])
+            .unwrap();
+        assert!(!store.is_agent_connection("regular-app").unwrap());
     }
 }

@@ -1365,7 +1365,10 @@ pub async fn app_method(
             },
             Some((id, "runHandler")),
         ) if app == id => Some(p.clone()),
-        (Principal::App { id: app, .. }, Some((id, "syncSchema"))) if app == id => None,
+        (_, Some((id, "syncSchema"))) => {
+            authorize_sync_schema(&hub, &who, id)?;
+            None
+        }
         _ => {
             who.require_admin()?;
             None
@@ -1444,6 +1447,63 @@ fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
     let mut out = s[..end].to_string();
     out.push_str(suffix);
     out
+}
+
+fn authorize_sync_schema(
+    hub: &Hub,
+    who: &Principal,
+    id: &str,
+) -> std::result::Result<(), ApiError> {
+    if who.is_admin() {
+        return Ok(());
+    }
+    let Principal::App {
+        id: app,
+        scopes,
+        person,
+        ..
+    } = who
+    else {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't sync schema for apps/{id}",
+            who.path()
+        ))));
+    };
+    if app != id {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't sync schema for apps/{id}",
+            who.path()
+        ))));
+    }
+    if matches!(person, Some((_, homestead_core::Role::Guest))) {
+        return Err(ApiError(Error::PermissionDenied(
+            "guests can't sync app schemas".into(),
+        )));
+    }
+    if hub.store.is_agent_connection(app)? {
+        return Err(ApiError(Error::PermissionDenied(
+            "builder agents can't sync app schemas".into(),
+        )));
+    }
+    if let Some(approval) = hub.store.app_approval(app)? {
+        if approval.state != "approved"
+            || approval.approved_scopes.is_empty()
+            || scopes.is_empty()
+        {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "apps/{app} must be approved by an admin before syncing schemas"
+            ))));
+        }
+    } else if hub.store.manifest(app)?.is_none()
+        && scopes
+            .iter()
+            .all(|s| homestead_core::oauth::BUILD_SCOPES.contains(&s.as_str()))
+    {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{app} does not have approved app scopes to sync schemas"
+        ))));
+    }
+    Ok(())
 }
 
 fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult {

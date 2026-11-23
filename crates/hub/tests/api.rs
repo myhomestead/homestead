@@ -8363,7 +8363,8 @@ async fn mcp_meshing_tools_list_suggest_propose_approve_and_permissions() {
         "tasks"
     );
 
-    // 3. `propose_binding` -> returns Proposal with dry-run `preview.sample_projections`.
+    // 3. `propose_binding` -> zero-read agent (`schema:read` + `proposals:write`
+    //    only) MUST NOT see real household record samples in `preview.sample_projections`.
     let (err, prop) = tool(
         &hub,
         &agent,
@@ -8386,18 +8387,69 @@ async fn mcp_meshing_tools_list_suggest_propose_approve_and_permissions() {
     assert!(!err, "{prop}");
     assert_eq!(prop["kind"], "upsert_binding");
     assert_eq!(prop["state"], "open");
-    let samples = prop["preview"]["sample_projections"].as_array().unwrap();
+    assert_eq!(
+        prop["preview"]["sample_projections"].as_array().unwrap().len(),
+        0,
+        "zero-read agent must not receive household records in sample_projections: {prop}"
+    );
+
+    let prop_id = prop["id"].as_str().unwrap();
+    // Re-fetching the proposal as the zero-read proposer (REST and MCP) also returns [].
+    let agent_get = hub
+        .call(
+            "GET",
+            &format!("/v1/proposals/{prop_id}"),
+            Some(&agent),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(agent_get.status, StatusCode::OK, "{}", agent_get.body);
+    assert_eq!(
+        agent_get.body["preview"]["sample_projections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "zero-read agent GET /v1/proposals/{{id}} must not leak samples: {}",
+        agent_get.body
+    );
+    let (err, agent_mcp_get) =
+        tool(&hub, &agent, "get_proposal", json!({"id": prop_id})).await;
+    assert!(!err, "{agent_mcp_get}");
+    assert_eq!(
+        agent_mcp_get["preview"]["sample_projections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "zero-read agent MCP get_proposal must not leak samples: {agent_mcp_get}"
+    );
+
+    // Admin reviewing `GET /v1/proposals/{prop_id}` sees live projected `sample_projections`.
+    let admin_get = hub
+        .call(
+            "GET",
+            &format!("/v1/proposals/{prop_id}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(admin_get.status, StatusCode::OK, "{}", admin_get.body);
+    let samples = admin_get.body["preview"]["sample_projections"]
+        .as_array()
+        .unwrap();
     assert_eq!(
         samples.len(),
         1,
-        "only Chores task should appear in sample_projections: {samples:?}"
+        "only Chores task should appear in admin sample_projections: {samples:?}"
     );
     assert_eq!(samples[0]["source_path"], "tasks/t1");
     assert_eq!(samples[0]["projected"]["label"], "Take out trash");
     assert_eq!(samples[0]["projected"]["completed"], false);
 
     // 4. Admin approves Proposal -> binding activates immediately!
-    let prop_id = prop["id"].as_str().unwrap();
     let approve = hub
         .call(
             "POST",
@@ -8469,3 +8521,733 @@ async fn mcp_meshing_tools_list_suggest_propose_approve_and_permissions() {
     .await;
     assert!(err, "propose_binding must require proposals:write: {msg}");
 }
+
+#[tokio::test]
+async fn upsert_binding_preview_enforces_read_and_owner_isolation() {
+    use std::sync::Arc;
+
+    let db_path = std::env::temp_dir().join(format!(
+        "homestead-preview-isolation-{}.db",
+        rand::random::<u64>()
+    ));
+    let raw_hub = Arc::new(
+        Hub::new(
+            Store::open(&db_path).unwrap(),
+            Config {
+                origin: ORIGIN.into(),
+                setup_code: Some(SETUP_CODE.into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let hub = TestHub(homestead_hub::router_shared(raw_hub.clone()));
+    let setup = hub
+        .call(
+            "POST",
+            "/v1/homestead:setup",
+            None,
+            &[],
+            Some(json!({
+                "setup_code": SETUP_CODE,
+                "homestead_name": "Ellis Homestead",
+                "admin_id": "alex",
+                "display_name": "Alex"
+            })),
+        )
+        .await;
+    assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
+    let admin = setup.body["token"].as_str().unwrap().to_string();
+    let _maya = hub.person(&admin, "maya", "member").await;
+    let _bob = hub.person(&admin, "bob", "member").await;
+
+    hub.register_types(&admin, &["tasks"]).await;
+
+    // Seed one household task and two private personal tasks (Maya's and Bob's).
+    for (id, title) in [
+        ("t-house", "Shared chore"),
+        ("t-maya", "Maya private diary task"),
+        ("t-bob", "Bob secret medical note"),
+    ] {
+        let r = hub
+            .call(
+                "POST",
+                &format!("/v1/tasks?id={id}"),
+                Some(&admin),
+                &[],
+                Some(json!({
+                    "title": title,
+                    "done": false,
+                    "list": "Chores"
+                })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE records SET owner = 'people/maya' WHERE collection = 'tasks' AND id = 't-maya'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE records SET owner = 'people/bob' WHERE collection = 'tasks' AND id = 't-bob'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Install target app `chores-lite` kept separate from `tasks`.
+    let mut chores_bundle = bundle(
+        "chores-lite",
+        "1.0.0",
+        json!({
+            "display_name": "Chores Lite",
+            "schema_version": 1,
+            "collections": [{
+                "name": "chores",
+                "type_name": "chore",
+                "id_prefix": "ch",
+                "fields": [
+                    {"name": "label", "kind": "string", "required": true},
+                    {"name": "completed", "kind": "bool", "required": true}
+                ]
+            }],
+            "permissions": ["chores:write"],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>Chores</h1>")],
+    );
+    chores_bundle["collection_resolutions"] = json!({
+        "chores": {"mode": "create_separate", "target_name": "chores_lite_chores"}
+    });
+    install(&hub, &admin, chores_bundle).await;
+
+    // 1. Zero-read agent (`schema:read` + `proposals:write`): must NEVER see
+    //    household tasks, private personal tasks, or `people` via `propose_binding`,
+    //    `POST /v1/proposals`, `GET /v1/proposals`, `GET /v1/proposals/{id}`, or MCP `get_proposal`.
+    let zero_read = hub
+        .app(&admin, "zero-read", &["schema:read", "proposals:write"])
+        .await;
+
+    let (err, tasks_prop) = tool(
+        &hub,
+        &zero_read,
+        "propose_binding",
+        json!({
+            "title": "Bind chores to all tasks",
+            "binding": {
+                "app_id": "chores-lite",
+                "app_collection": "chores",
+                "schema_version": 1,
+                "target_collection": "tasks",
+                "field_map": {"label": "title", "completed": "done"}
+            }
+        }),
+    )
+    .await;
+    assert!(!err, "{tasks_prop}");
+    assert_eq!(
+        tasks_prop["preview"]["sample_projections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "zero-read propose_binding leaked tasks: {tasks_prop}"
+    );
+    let tasks_pid = tasks_prop["id"].as_str().unwrap();
+
+    // Also attempt targeting `people` directly via REST `POST /v1/proposals`.
+    let people_prop = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&zero_read),
+            &[],
+            Some(json!({
+                "kind": "upsert_binding",
+                "title": "Probe people",
+                "binding": {
+                    "app_id": "chores-lite",
+                    "app_collection": "chores",
+                    "schema_version": 1,
+                    "target_collection": "people",
+                    "field_map": {"label": "display_name"}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(people_prop.status, StatusCode::OK, "{}", people_prop.body);
+    assert_eq!(
+        people_prop.body["preview"]["sample_projections"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "zero-read POST /v1/proposals leaked people: {}",
+        people_prop.body
+    );
+    let people_pid = people_prop.body["id"].as_str().unwrap();
+
+    // Verify GET /v1/proposals/{id}, GET /v1/proposals, and MCP get_proposal
+    // all return empty `sample_projections` for the zero-read agent.
+    for pid in [tasks_pid, people_pid] {
+        let got = hub
+            .call(
+                "GET",
+                &format!("/v1/proposals/{pid}"),
+                Some(&zero_read),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+        assert_eq!(
+            got.body["preview"]["sample_projections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "zero-read GET /v1/proposals/{pid} leaked data: {}",
+            got.body
+        );
+        let (err, mcp_got) = tool(&hub, &zero_read, "get_proposal", json!({"id": pid})).await;
+        assert!(!err, "{mcp_got}");
+        assert_eq!(
+            mcp_got["preview"]["sample_projections"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0,
+            "zero-read MCP get_proposal({pid}) leaked data: {mcp_got}"
+        );
+    }
+    let listed = hub
+        .call("GET", "/v1/proposals", Some(&zero_read), &[], None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    for p in listed.body["results"].as_array().unwrap() {
+        assert_eq!(
+            p["preview"]["sample_projections"].as_array().unwrap().len(),
+            0,
+            "zero-read GET /v1/proposals leaked data: {p}"
+        );
+    }
+
+    // Admin sees full live samples for both proposals (all 3 tasks + household people).
+    let admin_tasks = hub
+        .call(
+            "GET",
+            &format!("/v1/proposals/{tasks_pid}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(admin_tasks.status, StatusCode::OK, "{}", admin_tasks.body);
+    let admin_task_paths: Vec<&str> = admin_tasks.body["preview"]["sample_projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["source_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(admin_task_paths.len(), 3, "{admin_task_paths:?}");
+    assert!(admin_task_paths.contains(&"tasks/t-house"));
+    assert!(admin_task_paths.contains(&"tasks/t-maya"));
+    assert!(admin_task_paths.contains(&"tasks/t-bob"));
+
+    let admin_people = hub
+        .call(
+            "GET",
+            &format!("/v1/proposals/{people_pid}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(admin_people.status, StatusCode::OK, "{}", admin_people.body);
+    assert!(
+        !admin_people.body["preview"]["sample_projections"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "admin should see people samples: {}",
+        admin_people.body
+    );
+
+    // 2. Read-scoped non-admin app (`tasks:read` + `proposals:write`, NO personal grants):
+    //    `visible_owners()` is `["household"]` -> sees ONLY `tasks/t-house`,
+    //    NEVER `tasks/t-maya` or `tasks/t-bob`!
+    let household_reader = hub
+        .app(&admin, "reader-house", &["tasks:read", "proposals:write"])
+        .await;
+    let r_house = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&household_reader),
+            &[],
+            Some(json!({
+                "kind": "upsert_binding",
+                "title": "Household-scoped binding preview",
+                "binding": {
+                    "app_id": "chores-lite",
+                    "app_collection": "chores",
+                    "schema_version": 1,
+                    "target_collection": "tasks",
+                    "field_map": {"label": "title", "completed": "done"}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(r_house.status, StatusCode::OK, "{}", r_house.body);
+    let house_paths: Vec<&str> = r_house.body["preview"]["sample_projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["source_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        house_paths,
+        vec!["tasks/t-house"],
+        "household-only reader must not see personal tasks: {house_paths:?}"
+    );
+
+    // 3. Read-scoped non-admin app granted personal access to Maya ONLY:
+    //    `visible_owners()` is `["household", "people/maya"]` -> sees `t-house`
+    //    and `t-maya`, NEVER `t-bob`!
+    let maya_reader = hub
+        .app(&admin, "reader-maya", &["tasks:read", "proposals:write"])
+        .await;
+    raw_hub.store.grant_app("maya", "reader-maya").unwrap();
+
+    let r_maya = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&maya_reader),
+            &[],
+            Some(json!({
+                "kind": "upsert_binding",
+                "title": "Maya-granted binding preview",
+                "binding": {
+                    "app_id": "chores-lite",
+                    "app_collection": "chores",
+                    "schema_version": 1,
+                    "target_collection": "tasks",
+                    "field_map": {"label": "title", "completed": "done"}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(r_maya.status, StatusCode::OK, "{}", r_maya.body);
+    let maya_pid = r_maya.body["id"].as_str().unwrap();
+    let maya_paths: Vec<&str> = r_maya.body["preview"]["sample_projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["source_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(maya_paths.len(), 2, "{maya_paths:?}");
+    assert!(maya_paths.contains(&"tasks/t-house"));
+    assert!(maya_paths.contains(&"tasks/t-maya"));
+    assert!(
+        !maya_paths.contains(&"tasks/t-bob"),
+        "Maya-granted reader must never see Bob's private task: {maya_paths:?}"
+    );
+
+    // Re-fetching via GET /v1/proposals/{id} enforces the exact same owner filter.
+    let r_maya_get = hub
+        .call(
+            "GET",
+            &format!("/v1/proposals/{maya_pid}"),
+            Some(&maya_reader),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r_maya_get.status, StatusCode::OK, "{}", r_maya_get.body);
+    let maya_get_paths: Vec<&str> = r_maya_get.body["preview"]["sample_projections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["source_path"].as_str().unwrap())
+        .collect();
+    assert_eq!(maya_get_paths.len(), 2, "{maya_get_paths:?}");
+    assert!(!maya_get_paths.contains(&"tasks/t-bob"));
+
+    drop(hub);
+    drop(raw_hub);
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn sync_schema_blocks_unapproved_declined_agents_and_guests() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+
+    let rogue_collection = json!({
+        "name": "rogue_items",
+        "type_name": "rogue_item",
+        "id_prefix": "rg",
+        "fields": [
+            {"name": "secret", "kind": "string", "required": true}
+        ]
+    });
+    let rogue_sync = json!({
+        "schema_version": 1,
+        "collections": [rogue_collection]
+    });
+
+    // Helper: assert `rogue_items` is absent from `/v1/types` and no
+    // `schema_migration` proposals exist.
+    let assert_clean = |types_body: &Value, props_body: &Value| {
+        assert!(
+            !types_body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "rogue_items"),
+            "rogue_items must not be registered: {types_body}"
+        );
+        assert!(
+            !props_body["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["kind"] == "schema_migration"),
+            "unauthorized syncSchema must not create proposals: {props_body}"
+        );
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. Pending connected OAuth app -> 403 Forbidden
+    // -----------------------------------------------------------------------
+    let pending_reg = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Pending Native App",
+                "redirect_uris": ["app.pending:/oauth"],
+                "schema_version": 1,
+                "scopes": ["notes:write"],
+                "collections": [{
+                    "name": "notes",
+                    "type_name": "note",
+                    "id_prefix": "nt",
+                    "fields": [{"name": "body", "kind": "string", "required": true}]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(pending_reg.status, StatusCode::CREATED, "{}", pending_reg.body);
+    let pending_cid = pending_reg.body["client_id"].as_str().unwrap().to_string();
+
+    let (_req, pending_tokens) = connect_app_with_payload(
+        &hub,
+        &pending_cid,
+        "app.pending:/oauth",
+        "notes:write",
+        &maya,
+        json!({}),
+    )
+    .await;
+    let pending_token = pending_tokens["access_token"].as_str().unwrap().to_string();
+
+    let approvals = hub
+        .call("GET", "/v1/app-approvals", Some(&admin), &[], None)
+        .await;
+    let pending_approval = approvals.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["client_id"] == pending_cid)
+        .unwrap();
+    assert_eq!(pending_approval["state"], "pending");
+    let pending_key = pending_approval["app_key"].as_str().unwrap().to_string();
+
+    let r_pending = hub
+        .call(
+            "POST",
+            &format!("/v1/apps/{pending_key}:syncSchema"),
+            Some(&pending_token),
+            &[],
+            Some(rogue_sync.clone()),
+        )
+        .await;
+    assert_eq!(
+        r_pending.status,
+        StatusCode::FORBIDDEN,
+        "pending connected app must not syncSchema: {}",
+        r_pending.body
+    );
+    let types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    let props = hub
+        .call("GET", "/v1/proposals", Some(&admin), &[], None)
+        .await;
+    assert_clean(&types.body, &props.body);
+
+    // -----------------------------------------------------------------------
+    // 2. Declined connected OAuth app -> 403 Forbidden
+    // -----------------------------------------------------------------------
+    let decline = hub
+        .call(
+            "POST",
+            &format!("/v1/app-approvals/{pending_key}:decline"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(decline.status, StatusCode::OK, "{}", decline.body);
+    assert_eq!(decline.body["state"], "declined");
+
+    let r_declined = hub
+        .call(
+            "POST",
+            &format!("/v1/apps/{pending_key}:syncSchema"),
+            Some(&pending_token),
+            &[],
+            Some(rogue_sync.clone()),
+        )
+        .await;
+    assert_eq!(
+        r_declined.status,
+        StatusCode::FORBIDDEN,
+        "declined connected app must not syncSchema: {}",
+        r_declined.body
+    );
+    let types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    let props = hub
+        .call("GET", "/v1/proposals", Some(&admin), &[], None)
+        .await;
+    assert_clean(&types.body, &props.body);
+
+    // -----------------------------------------------------------------------
+    // 3. OAuth builder agent (`build` scope, `ag...`) -> 403 Forbidden
+    // -----------------------------------------------------------------------
+    let agent_reg = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "OAuth Builder Agent",
+                "redirect_uris": ["http://127.0.0.1:9999/cb"]
+            })),
+        )
+        .await;
+    assert_eq!(agent_reg.status, StatusCode::CREATED, "{}", agent_reg.body);
+    let agent_cid = agent_reg.body["client_id"].as_str().unwrap().to_string();
+
+    let (_agent_req, agent_tokens) = connect_app_with_payload(
+        &hub,
+        &agent_cid,
+        "http://127.0.0.1:9999/cb",
+        "build",
+        &admin,
+        json!({}),
+    )
+    .await;
+    let agent_token = agent_tokens["access_token"].as_str().unwrap().to_string();
+
+    let conns = hub
+        .call("GET", "/v1/agent-connections", Some(&admin), &[], None)
+        .await;
+    assert_eq!(conns.status, StatusCode::OK, "{}", conns.body);
+    let agent_app_path = conns.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["client_name"] == "OAuth Builder Agent")
+        .unwrap()["app"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agent_app_id = agent_app_path.strip_prefix("apps/").unwrap();
+    assert!(agent_app_id.starts_with("ag"), "{agent_app_id}");
+
+    let r_agent = hub
+        .call(
+            "POST",
+            &format!("/v1/apps/{agent_app_id}:syncSchema"),
+            Some(&agent_token),
+            &[],
+            Some(rogue_sync.clone()),
+        )
+        .await;
+    assert_eq!(
+        r_agent.status,
+        StatusCode::FORBIDDEN,
+        "OAuth builder agent must not syncSchema: {}",
+        r_agent.body
+    );
+    let types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    let props = hub
+        .call("GET", "/v1/proposals", Some(&admin), &[], None)
+        .await;
+    assert_clean(&types.body, &props.body);
+
+    // -----------------------------------------------------------------------
+    // 4. Approved connected native app works for Member, then returns 403 once
+    //    delegated person is demoted to Guest
+    // -----------------------------------------------------------------------
+    let bookmarks_v1 = json!({
+        "name": "bookmarks",
+        "type_name": "bookmark",
+        "id_prefix": "bm",
+        "fields": [
+            {"name": "url", "kind": "string", "required": true}
+        ]
+    });
+    let bookmarks_v2 = json!({
+        "name": "bookmarks",
+        "type_name": "bookmark",
+        "id_prefix": "bm",
+        "fields": [
+            {"name": "url", "kind": "string", "required": true},
+            {"name": "note", "kind": "string", "required": false}
+        ]
+    });
+    let bookmarks_v3 = json!({
+        "name": "bookmarks",
+        "type_name": "bookmark",
+        "id_prefix": "bm",
+        "fields": [
+            {"name": "url", "kind": "string", "required": true},
+            {"name": "note", "kind": "string", "required": false},
+            {"name": "pinned", "kind": "bool", "required": false}
+        ]
+    });
+
+    let legit_reg = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Bookmark Companion",
+                "redirect_uris": ["app.bookmarks:/oauth"],
+                "schema_version": 1,
+                "scopes": ["bookmarks:write"],
+                "collections": [bookmarks_v1]
+            })),
+        )
+        .await;
+    assert_eq!(legit_reg.status, StatusCode::CREATED, "{}", legit_reg.body);
+    let legit_cid = legit_reg.body["client_id"].as_str().unwrap().to_string();
+
+    let (_legit_req, legit_tokens) = connect_app_with_payload(
+        &hub,
+        &legit_cid,
+        "app.bookmarks:/oauth",
+        "bookmarks:write",
+        &maya,
+        json!({}),
+    )
+    .await;
+    let legit_token = legit_tokens["access_token"].as_str().unwrap().to_string();
+
+    let approvals = hub
+        .call("GET", "/v1/app-approvals", Some(&admin), &[], None)
+        .await;
+    let legit_key = approvals.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["client_id"] == legit_cid)
+        .unwrap()["app_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Admin approves `Bookmark Companion`.
+    let approve = hub
+        .call(
+            "POST",
+            &format!("/v1/app-approvals/{legit_key}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
+
+    // Positive control: approved connected native app for non-Guest Member CAN sync additive v2!
+    let r_legit = hub
+        .call(
+            "POST",
+            &format!("/v1/apps/{legit_key}:syncSchema"),
+            Some(&legit_token),
+            &[],
+            Some(json!({
+                "schema_version": 2,
+                "collections": [bookmarks_v2]
+            })),
+        )
+        .await;
+    assert_eq!(r_legit.status, StatusCode::OK, "{}", r_legit.body);
+    assert_eq!(r_legit.body["status"], "applied");
+    assert_eq!(r_legit.body["schema_version"], 2);
+
+    // Now demote Maya to `Role::Guest` -> guest-delegated connected app token gets 403!
+    let demote = hub
+        .call(
+            "PATCH",
+            "/v1/people/maya",
+            Some(&admin),
+            &[],
+            Some(json!({"role": "guest"})),
+        )
+        .await;
+    assert_eq!(demote.status, StatusCode::OK, "{}", demote.body);
+
+    let r_guest = hub
+        .call(
+            "POST",
+            &format!("/v1/apps/{legit_key}:syncSchema"),
+            Some(&legit_token),
+            &[],
+            Some(json!({
+                "schema_version": 3,
+                "collections": [bookmarks_v3, rogue_collection]
+            })),
+        )
+        .await;
+    assert_eq!(
+        r_guest.status,
+        StatusCode::FORBIDDEN,
+        "guest-delegated connected app must not syncSchema: {}",
+        r_guest.body
+    );
+
+    let types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    let props = hub
+        .call("GET", "/v1/proposals", Some(&admin), &[], None)
+        .await;
+    assert_clean(&types.body, &props.body);
+    let bm_type = types.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "bookmarks")
+        .unwrap();
+    assert!(
+        !bm_type["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "pinned"),
+        "guest-delegated syncSchema must not mutate bookmarks schema: {bm_type}"
+    );
+}
+
