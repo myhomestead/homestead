@@ -83,7 +83,13 @@ impl Store {
         let s: Option<String> = self
             .conn()
             .query_row(
-                "SELECT snapshot FROM changes WHERE collection = ?1 AND id = ?2 AND revision = ?3",
+                "SELECT snapshot FROM changes
+                 WHERE collection = ?1 AND id = ?2 AND revision = ?3
+                   AND seq >= COALESCE(
+                       (SELECT MAX(seq) FROM changes WHERE collection = ?1 AND id = ?2 AND op = 'create'),
+                       0
+                   )
+                 ORDER BY seq DESC LIMIT 1",
                 params![collection, id, revision],
                 |r| r.get(0),
             )

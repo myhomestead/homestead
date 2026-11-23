@@ -416,7 +416,27 @@ impl Store {
                 )));
             }
         }
-        if !force {
+        if force {
+            let live_rows: Vec<Resource> = {
+                let mut stmt = tx.prepare(
+                    "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+                     FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map(params![name], row_to_resource)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row??);
+                }
+                out
+            };
+            let now = timefmt::now();
+            for mut rec in live_rows {
+                rec.revision += 1;
+                rec.update_time = now.clone();
+                rec.delete_time = Some(now.clone());
+                log_change(&tx, &rec, "delete", "system", None)?;
+            }
+        } else {
             let live: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
                 params![name],
@@ -428,6 +448,12 @@ impl Store {
                 )));
             }
         }
+        tx.execute(
+            "DELETE FROM links
+             WHERE substr(from_path, 1, length(?1) + 1) = ?1 || '/'
+                OR substr(to_path, 1, length(?1) + 1) = ?1 || '/'",
+            params![name],
+        )?;
         tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
         tx.commit()?;
@@ -726,7 +752,12 @@ impl Store {
         get_row(&conn, collection, id)?;
         let mut stmt = conn.prepare(
             "SELECT revision, op, actor, snapshot, time FROM changes
-             WHERE collection = ?1 AND id = ?2 ORDER BY revision DESC",
+             WHERE collection = ?1 AND id = ?2
+               AND seq >= COALESCE(
+                   (SELECT MAX(seq) FROM changes WHERE collection = ?1 AND id = ?2 AND op = 'create'),
+                   0
+               )
+             ORDER BY revision DESC, seq DESC",
         )?;
         let rows = stmt.query_map(params![collection, id], |r| {
             let revision: i64 = r.get(0)?;
@@ -1418,5 +1449,227 @@ mod tests {
             store.undelete("recipes", &recreated.id, None, "people/alex"),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn delete_collection_cleans_links_and_isolates_revisions() {
+        let store = Store::open_in_memory().unwrap();
+
+        let recipes_v1: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [{"name": "title", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        let recipes_extra: Collection = serde_json::from_value(json!({
+            "name": "recipes_extra",
+            "type_name": "recipe_extra",
+            "fields": [{"name": "note", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store
+            .register_collections(&[recipes_v1, recipes_extra], "people/alex")
+            .unwrap();
+
+        store
+            .create(
+                "people",
+                Some("alex"),
+                json!({"display_name": "Alex", "role": "admin"}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create("recipes", Some("r1"), json!({"title": "Pasta"}), "people/alex")
+            .unwrap();
+        store
+            .update(
+                "recipes",
+                "r1",
+                json!({"title": "Pesto"}),
+                None,
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "recipes_extra",
+                Some("x1"),
+                json!({"note": "Keep me"}),
+                "people/alex",
+            )
+            .unwrap();
+
+        // Links involving `recipes/r1` and unrelated `recipes_extra/x1` (shared prefix)
+        store
+            .link("recipes/r1", "made_by", "people/alex", "people/alex")
+            .unwrap();
+        store
+            .link("people/alex", "faves", "recipes/r1", "people/alex")
+            .unwrap();
+        store
+            .link("recipes/r1", "related", "recipes_extra/x1", "people/alex")
+            .unwrap();
+        store
+            .link("people/alex", "owns", "recipes_extra/x1", "people/alex")
+            .unwrap();
+        store
+            .link("recipes_extra/x1", "authored_by", "people/alex", "people/alex")
+            .unwrap();
+
+        store.delete("recipes", "r1", None, "people/alex").unwrap();
+        store.delete_collection("recipes").unwrap();
+
+        // Links touching `recipes/*` are gone; links on `recipes_extra/*` survive intact
+        assert!(store.links("recipes/r1").unwrap().is_empty());
+        let alex_links = store.links("people/alex").unwrap();
+        assert_eq!(alex_links.len(), 2);
+        assert!(alex_links.contains(&(
+            "people/alex".into(),
+            "owns".into(),
+            "recipes_extra/x1".into()
+        )));
+        assert!(alex_links.contains(&(
+            "recipes_extra/x1".into(),
+            "authored_by".into(),
+            "people/alex".into()
+        )));
+        assert_eq!(store.links("recipes_extra/x1").unwrap().len(), 2);
+
+        // Re-register `recipes` with a different schema and reuse ID `r1`
+        let recipes_v2: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [{"name": "rating", "kind": "number", "required": true}]
+        }))
+        .unwrap();
+        store
+            .register_collection(&recipes_v2, "people/alex")
+            .unwrap();
+        let recreated = store
+            .create("recipes", Some("r1"), json!({"rating": 5}), "people/alex")
+            .unwrap();
+        assert_eq!(recreated.revision, 1);
+        assert!(store.links("recipes/r1").unwrap().is_empty());
+
+        // Revisions and snapshot_at isolate the new lifecycle from prior deleted rows
+        let revs = store.revisions("recipes", "r1").unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revision_id, "1");
+        assert_eq!(revs[0].op, "create");
+        assert_eq!(revs[0].snapshot["rating"], 5);
+        assert!(revs[0].snapshot.get("title").is_none());
+
+        let snap1 = store.snapshot_at("recipes", "r1", 1).unwrap().unwrap();
+        assert_eq!(snap1["rating"], 5);
+        assert!(snap1.get("title").is_none());
+        assert!(store.snapshot_at("recipes", "r1", 2).unwrap().is_none());
+        assert!(store.snapshot_at("recipes", "r1", 3).unwrap().is_none());
+
+        // Updating the recreated record extends only the new lifecycle
+        store
+            .update("recipes", "r1", json!({"rating": 4}), None, "people/alex")
+            .unwrap();
+        let revs2 = store.revisions("recipes", "r1").unwrap();
+        let rev_ids: Vec<_> = revs2.iter().map(|r| r.revision_id.as_str()).collect();
+        assert_eq!(rev_ids, ["2", "1"]);
+        assert_eq!(
+            store.snapshot_at("recipes", "r1", 2).unwrap().unwrap()["rating"],
+            4
+        );
+        assert_eq!(
+            store.snapshot_at("recipes", "r1", 1).unwrap().unwrap()["rating"],
+            5
+        );
+    }
+
+    #[test]
+    fn delete_collection_force_logs_delete_changes_for_live_records() {
+        let store = Store::open_in_memory().unwrap();
+        let notes: Collection = serde_json::from_value(json!({
+            "name": "notes",
+            "type_name": "note",
+            "fields": [{"name": "body", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store.register_collection(&notes, "people/alex").unwrap();
+
+        store
+            .create("notes", Some("n2"), json!({"body": "two"}), "people/alex")
+            .unwrap();
+        store
+            .create("notes", Some("n1"), json!({"body": "one"}), "people/alex")
+            .unwrap();
+        store
+            .update(
+                "notes",
+                "n1",
+                json!({"body": "one updated"}),
+                None,
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create("notes", Some("n3"), json!({"body": "three"}), "people/alex")
+            .unwrap();
+        store.delete("notes", "n3", None, "people/alex").unwrap();
+        store
+            .link("notes/n1", "mentions", "notes/n2", "people/alex")
+            .unwrap();
+
+        let cursor = store.latest_change().unwrap();
+        store.delete_collection_force("notes", true).unwrap();
+
+        // Links purged even on force delete
+        assert!(store.links("notes/n1").unwrap().is_empty());
+        assert!(store.links("notes/n2").unwrap().is_empty());
+
+        // Exactly the two live records (n1, n2) received `delete` change entries (ordered by id ASC)
+        let logged = store.changes_after(cursor, 50).unwrap();
+        assert_eq!(logged.len(), 2);
+
+        assert_eq!(logged[0].collection, "notes");
+        assert_eq!(logged[0].id, "n1");
+        assert_eq!(logged[0].op, "delete");
+        assert_eq!(logged[0].revision, 3);
+        assert_eq!(logged[0].snapshot["etag"], "\"r3\"");
+        assert_eq!(logged[0].snapshot["body"], "one updated");
+        assert_eq!(logged[0].snapshot["delete_time"], logged[0].snapshot["update_time"]);
+        assert!(logged[0].snapshot["delete_time"].is_string());
+
+        assert_eq!(logged[1].collection, "notes");
+        assert_eq!(logged[1].id, "n2");
+        assert_eq!(logged[1].op, "delete");
+        assert_eq!(logged[1].revision, 2);
+        assert_eq!(logged[1].snapshot["etag"], "\"r2\"");
+        assert_eq!(logged[1].snapshot["body"], "two");
+        assert_eq!(logged[1].snapshot["delete_time"], logged[1].snapshot["update_time"]);
+        assert!(logged[1].snapshot["delete_time"].is_string());
+
+        // Actor on force-delete change rows is "system"
+        let actor: String = store
+            .conn()
+            .query_row(
+                "SELECT actor FROM changes WHERE seq = ?1",
+                params![logged[0].seq],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(actor, "system");
+
+        // Re-registering and recreating `notes/n1` starts a clean isolated revision history
+        store.register_collection(&notes, "people/alex").unwrap();
+        store
+            .create("notes", Some("n1"), json!({"body": "fresh"}), "people/alex")
+            .unwrap();
+        let revs = store.revisions("notes", "n1").unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revision_id, "1");
+        assert_eq!(revs[0].snapshot["body"], "fresh");
+        assert_eq!(
+            store.snapshot_at("notes", "n1", 1).unwrap().unwrap()["body"],
+            "fresh"
+        );
+        assert!(store.snapshot_at("notes", "n1", 3).unwrap().is_none());
     }
 }
