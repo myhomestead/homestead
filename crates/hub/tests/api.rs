@@ -9726,4 +9726,180 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
     }
 }
 
+#[tokio::test]
+async fn native_oauth_app_state_access_control() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
 
+    let register_native = |name: &str, uri: &str, coll: &str| {
+        json!({
+            "client_name": name,
+            "redirect_uris": [uri],
+            "schema_version": 1,
+            "scopes": [format!("{coll}:write")],
+            "collections": [{
+                "name": coll,
+                "type_name": format!("{coll}_item"),
+                "fields": [{"name": "title", "kind": "string", "required": true}]
+            }]
+        })
+    };
+
+    // Register two native OAuth apps (App A and App B) for Maya.
+    let reg_a = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(register_native("Native Alpha", "app.alpha:/oauth", "alpha_notes")),
+        )
+        .await;
+    assert_eq!(reg_a.status, StatusCode::CREATED, "{}", reg_a.body);
+    let cid_a = reg_a.body["client_id"].as_str().unwrap().to_string();
+    let (_, tok_a_json) = connect_app_with_payload(
+        &hub,
+        &cid_a,
+        "app.alpha:/oauth",
+        "alpha_notes:write",
+        &maya,
+        json!({}),
+    )
+    .await;
+    let tok_a = tok_a_json["access_token"].as_str().unwrap().to_string();
+
+    let reg_b = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(register_native("Native Beta", "app.beta:/oauth", "beta_notes")),
+        )
+        .await;
+    assert_eq!(reg_b.status, StatusCode::CREATED, "{}", reg_b.body);
+    let cid_b = reg_b.body["client_id"].as_str().unwrap().to_string();
+    let (_, tok_b_json) = connect_app_with_payload(
+        &hub,
+        &cid_b,
+        "app.beta:/oauth",
+        "beta_notes:write",
+        &maya,
+        json!({}),
+    )
+    .await;
+    let tok_b = tok_b_json["access_token"].as_str().unwrap().to_string();
+
+    let approvals = hub
+        .call("GET", "/v1/app-approvals", Some(&admin), &[], None)
+        .await;
+    let key_for = |cid: &str| {
+        approvals.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["client_id"] == cid)
+            .unwrap()["app_key"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let key_a = key_for(&cid_a);
+    let key_b = key_for(&cid_b);
+
+    // 1. Pending (unapproved) native app cannot read or write its own state (403).
+    let pending_get = hub
+        .call("GET", &format!("/v1/apps/{key_a}/state"), Some(&tok_a), &[], None)
+        .await;
+    assert_eq!(pending_get.status, StatusCode::FORBIDDEN, "{}", pending_get.body);
+    let pending_patch = hub
+        .call(
+            "PATCH",
+            &format!("/v1/apps/{key_a}/state"),
+            Some(&tok_a),
+            &[],
+            Some(json!({"values": {"x": 1}})),
+        )
+        .await;
+    assert_eq!(pending_patch.status, StatusCode::FORBIDDEN, "{}", pending_patch.body);
+
+    // 2. Approve both apps: App A can read and merge-patch its own state.
+    for key in [&key_a, &key_b] {
+        let r = hub
+            .call(
+                "POST",
+                &format!("/v1/app-approvals/{key}:approve"),
+                Some(&admin),
+                &[],
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    let get_a = hub
+        .call("GET", &format!("/v1/apps/{key_a}/state"), Some(&tok_a), &[], None)
+        .await;
+    assert_eq!(get_a.status, StatusCode::OK, "{}", get_a.body);
+    assert_eq!(get_a.body["values"], json!({}));
+
+    let patch_a = hub
+        .call(
+            "PATCH",
+            &format!("/v1/apps/{key_a}/state"),
+            Some(&tok_a),
+            &[],
+            Some(json!({"values": {"theme": "forest", "count": 2}})),
+        )
+        .await;
+    assert_eq!(patch_a.status, StatusCode::OK, "{}", patch_a.body);
+    assert_eq!(patch_a.body["values"], json!({"theme": "forest", "count": 2}));
+
+    // 3. Cross-app access (App B -> App A's state) is rejected with 403.
+    let cross_get = hub
+        .call("GET", &format!("/v1/apps/{key_a}/state"), Some(&tok_b), &[], None)
+        .await;
+    assert_eq!(cross_get.status, StatusCode::FORBIDDEN, "{}", cross_get.body);
+    let cross_patch = hub
+        .call(
+            "PATCH",
+            &format!("/v1/apps/{key_a}/state"),
+            Some(&tok_b),
+            &[],
+            Some(json!({"values": {"pwned": true}})),
+        )
+        .await;
+    assert_eq!(cross_patch.status, StatusCode::FORBIDDEN, "{}", cross_patch.body);
+
+    // 4. Demoting Maya to Guest blocks her native app token from reading/writing state (403).
+    let demote = hub
+        .call(
+            "PATCH",
+            "/v1/people/maya",
+            Some(&admin),
+            &[],
+            Some(json!({"role": "guest"})),
+        )
+        .await;
+    assert_eq!(demote.status, StatusCode::OK, "{}", demote.body);
+    let guest_get = hub
+        .call("GET", &format!("/v1/apps/{key_a}/state"), Some(&tok_a), &[], None)
+        .await;
+    assert_eq!(guest_get.status, StatusCode::FORBIDDEN, "{}", guest_get.body);
+    let guest_patch = hub
+        .call(
+            "PATCH",
+            &format!("/v1/apps/{key_a}/state"),
+            Some(&tok_a),
+            &[],
+            Some(json!({"values": {"guest_edit": true}})),
+        )
+        .await;
+    assert_eq!(guest_patch.status, StatusCode::FORBIDDEN, "{}", guest_patch.body);
+
+    // 5. Admin querying a nonexistent app's state still gets 404.
+    let missing = hub
+        .call("GET", "/v1/apps/nonexistent-app/state", Some(&admin), &[], None)
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+}

@@ -1,5 +1,6 @@
 //! Calls to the Homestead, with the sign-in kept fresh.
 
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ pub(crate) struct Http {
     agent: ureq::Agent,
     long: ureq::Agent,
     secrets: Arc<dyn SecureStore>,
+    schema_version: u32,
     /// Held while refreshing: two refreshes at once would look like a
     /// stolen token, and end the connection.
     refreshing: Mutex<()>,
@@ -71,7 +73,7 @@ pub(crate) fn form(pairs: &[(&str, &str)]) -> String {
 }
 
 impl Http {
-    pub fn new(secrets: Arc<dyn SecureStore>) -> Http {
+    pub fn new(secrets: Arc<dyn SecureStore>, schema_version: u32) -> Http {
         Http {
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(30))
@@ -82,7 +84,16 @@ impl Http {
                 .redirects(0)
                 .build(),
             secrets,
+            schema_version,
             refreshing: Mutex::new(()),
+        }
+    }
+
+    fn with_schema_header(&self, req: ureq::Request) -> ureq::Request {
+        if self.schema_version > 0 {
+            req.set("X-Homestead-Schema-Version", &self.schema_version.to_string())
+        } else {
+            req
         }
     }
 
@@ -204,9 +215,11 @@ impl Http {
         for attempt in 0..2 {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
             let agent = if long { &self.long } else { &self.agent };
-            let mut req = agent
-                .request(method, &url)
-                .set("authorization", &format!("Bearer {}", s.access));
+            let mut req = self.with_schema_header(
+                agent
+                    .request(method, &url)
+                    .set("authorization", &format!("Bearer {}", s.access)),
+            );
             for (k, v) in headers {
                 req = req.set(k, v);
             }
@@ -244,5 +257,79 @@ impl Http {
         headers: &[(&str, &str)],
     ) -> Result<Value> {
         self.call_with(method, path, body, headers, false)
+    }
+
+    /// Uploads raw bytes to `{hub}/{path}` with `Content-Type` and returns the
+    /// JSON response. Renews the access token once on a 401.
+    pub fn upload_bytes(&self, path: &str, content_type: &str, data: &[u8]) -> Result<Value> {
+        let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
+        for attempt in 0..2 {
+            let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
+            let req = self
+                .with_schema_header(
+                    self.agent
+                        .post(&url)
+                        .set("authorization", &format!("Bearer {}", s.access)),
+                )
+                .set("content-type", content_type);
+            match req.send_bytes(data) {
+                Ok(r) => return r.into_json().map_err(|e| unreachable(&s.hub, e)),
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    s = self.refresh(&s.access)?;
+                }
+                Err(ureq::Error::Status(401, _)) => {
+                    self.clear();
+                    return Err(signed_out("signed out: the Homestead ended this sign-in"));
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let v: Value = r.into_json().unwrap_or(Value::Null);
+                    return Err(HomesteadError::Refused {
+                        status: code,
+                        detail: detail_of(&v),
+                    });
+                }
+                Err(e) => return Err(unreachable(&s.hub, e)),
+            }
+        }
+        unreachable!("returns within two attempts")
+    }
+
+    /// Downloads raw bytes from `{hub}/{path}`. Renews the access token once on
+    /// a 401.
+    pub fn download_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
+        for attempt in 0..2 {
+            let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
+            let req = self.with_schema_header(
+                self.agent
+                    .get(&url)
+                    .set("authorization", &format!("Bearer {}", s.access)),
+            );
+            match req.call() {
+                Ok(r) => {
+                    let mut buf = Vec::new();
+                    r.into_reader()
+                        .read_to_end(&mut buf)
+                        .map_err(|e| unreachable(&s.hub, e))?;
+                    return Ok(buf);
+                }
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    s = self.refresh(&s.access)?;
+                }
+                Err(ureq::Error::Status(401, _)) => {
+                    self.clear();
+                    return Err(signed_out("signed out: the Homestead ended this sign-in"));
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let v: Value = r.into_json().unwrap_or(Value::Null);
+                    return Err(HomesteadError::Refused {
+                        status: code,
+                        detail: detail_of(&v),
+                    });
+                }
+                Err(e) => return Err(unreachable(&s.hub, e)),
+            }
+        }
+        unreachable!("returns within two attempts")
     }
 }

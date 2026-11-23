@@ -2126,10 +2126,28 @@ fn authorize_page(
     ))
 }
 
-/// The app itself (its token, or a page acting for someone) or an admin.
-fn require_app_or_admin(who: &Principal, app_id: &str) -> Result<(), ApiError> {
+/// The app itself (its token, an approved native OAuth app, or a page acting
+/// for a non-guest person) or an admin.
+fn require_app_or_admin(hub: &Hub, who: &Principal, app_id: &str) -> Result<(), ApiError> {
+    if who.is_admin() {
+        return Ok(());
+    }
     match who {
-        Principal::App { id, .. } if id == app_id => Ok(()),
+        Principal::App { id, person, .. } if id == app_id => {
+            if matches!(person, Some((_, homestead_core::Role::Guest))) {
+                return Err(ApiError(Error::PermissionDenied(
+                    "guests can't access app state".into(),
+                )));
+            }
+            if let Some(approval) = hub.store.app_approval(id)? {
+                if approval.state != "approved" {
+                    return Err(ApiError(Error::PermissionDenied(format!(
+                        "apps/{id} must be approved by an admin before accessing app state"
+                    ))));
+                }
+            }
+            Ok(())
+        }
         _ => Ok(who.require_admin()?),
     }
 }
@@ -2140,7 +2158,7 @@ pub async fn get_app_state(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    require_app_or_admin(&who, &id)?;
+    require_app_or_admin(&hub, &who, &id)?;
     ok_json(hub.store.app_state(&id)?)
 }
 
@@ -2151,7 +2169,7 @@ pub async fn patch_app_state(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    require_app_or_admin(&who, &id)?;
+    require_app_or_admin(&hub, &who, &id)?;
     let body = crate::parse_json(&body)?;
     let patch = body.get("values").cloned().unwrap_or(Value::Null);
     ok_json(hub.store.patch_app_state(&id, &patch)?)

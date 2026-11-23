@@ -16,7 +16,7 @@ Design references:
 | 05 | [Two-Tier Schema Evolution (Additive Auto / Breaking Proposal)](./05-two-tier-schema-evolution.md) | `homestead-core`, `homestead-hub` | Done |
 | 06 | [Agent Meshing Tools, Generic Steward & Reactive Bridges](./06-agent-meshing-and-bridges.md) | `homestead-core`, `homestead-hub` | Done |
 | 07 | [Unified Web SDK, Dynamic `.d.ts` & Shared UI Kit](./07-web-sdk-and-ui-kit.md) | `sdk/js`, `homestead-hub` | Done |
-| 08 | [Native Client (`homestead-client`) Schema Handshake & Parity](./08-native-client-parity.md) | `clients/homestead-client` | Pending |
+| 08 | [Native Client (`homestead-client`) Schema Handshake & Parity](./08-native-client-parity.md) | `clients/homestead-client` | Done |
 | 09 | [Migrate Starter Examples, Console UI & Docs](./09-migrate-examples-console-and-docs.md) | `examples`, console, `docs` | Pending |
 | 10 | [App Security Hardening & 1-Click Undo](./10-app-security-and-undo.md) | `homestead-core`, `homestead-hub`, console | Pending |
 | 11 | [GitHub App Registry, CI Validator & Browse UI](./11-github-app-registry.md) | `registry`, `.github`, `homestead-hub`, `homestead-cli`, console | Pending |

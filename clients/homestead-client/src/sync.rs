@@ -51,7 +51,7 @@ fn object(json: &str) -> Result<serde_json::Map<String, Value>> {
 
 /// When a call is refused with 403, it may be because the family hasn't
 /// allowed the app yet. That isn't the change's fault: keep it.
-fn waiting(h: &Homestead) -> Option<HomesteadError> {
+pub(crate) fn waiting(h: &Homestead) -> Option<HomesteadError> {
     match h.status() {
         Status::WaitingForAdmin { .. } | Status::Declined { .. } => {
             Some(HomesteadError::WaitingForAdmin {
@@ -108,6 +108,9 @@ pub(crate) fn delete(h: &Homestead, collection: &str, id: &str) -> Result<()> {
 /// sending), it waits for the next sync.
 fn send_soon(h: &Homestead) {
     if let Ok(_g) = h.sync_lock.try_lock() {
+        if h.has_declared_schema() {
+            let _ = h.sync_schema();
+        }
         // What happened is told at the next sync.
         let mut carried = h.carried.lock().unwrap_or_else(|e| e.into_inner());
         let _ = push(h, &mut carried);
@@ -317,6 +320,9 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
 
 pub(crate) fn sync(h: &Homestead, wait: u32) -> Result<SyncReport> {
     let _g = h.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if h.has_declared_schema() {
+        h.sync_schema()?;
+    }
     let mut report = std::mem::take(&mut *h.carried.lock().unwrap_or_else(|e| e.into_inner()));
     push(h, &mut report)?;
     pull(h, wait, &mut report)?;

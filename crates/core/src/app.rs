@@ -1515,10 +1515,21 @@ impl Store {
 pub const MAX_STATE_BYTES: usize = 256 * 1024;
 
 impl Store {
+    fn app_exists_for_state(&self, app_id: &str) -> Result<bool> {
+        if self.app(app_id).is_ok() {
+            return Ok(true);
+        }
+        Ok(self
+            .app_approval(app_id)?
+            .is_some_and(|a| a.state == "approved"))
+    }
+
     /// An app's own state, `apps/{id}/state`: a small JSON object for
     /// settings and bookkeeping that isn't a household record.
     pub fn app_state(&self, app_id: &str) -> Result<Value> {
-        self.app(app_id)?;
+        if !self.app_exists_for_state(app_id)? {
+            return Err(Error::NotFound(format!("apps/{app_id} not found")));
+        }
         let row: Option<(String, String)> = self
             .conn()
             .query_row(

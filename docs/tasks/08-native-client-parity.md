@@ -1,6 +1,6 @@
 # Task 08: Native Client (`homestead-client`) Schema Handshake & Parity
 
-Status: Pending
+Status: Done
 Depends on: [Task 04](./04-native-signin-schema-handshake.md), [Task 05](./05-two-tier-schema-evolution.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#7-unified-app-client-library-contract)
 

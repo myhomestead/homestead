@@ -120,6 +120,8 @@ fn app(dir: &std::path::Path) -> Arc<Homestead> {
             redirect_uri: "app.chorely.test:/oauth".into(),
             scopes: vec!["tasks:write".into()],
             data_dir: dir.join("copy").to_string_lossy().into(),
+            schema_version: 0,
+            collections_json: "[]".into(),
         },
         FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
     )
@@ -273,6 +275,414 @@ async fn a_phone_app_connects_syncs_and_works_offline() {
         assert!(h.records("tasks".into()).unwrap().is_empty());
         let conns = api(&hub, &admin, "GET", "v1/agent-connections", None);
         assert_eq!(conns["results"].as_array().unwrap().len(), 0, "{conns}");
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_app_schema_handshake_binding_blobs_state_and_evolution() {
+    let (hub, admin) = start_hub().await;
+    let dir = std::env::temp_dir().join(format!("hs-client-native-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    tokio::task::spawn_blocking(move || {
+        let maya = person(&hub, &admin, "maya");
+        // Seed one matching grocery task and one non-grocery task on the Homestead.
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/tasks?id=apples",
+            Some(json!({"title": "Apples", "list": "Groceries", "done": false})),
+        );
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/tasks?id=rent",
+            Some(json!({"title": "Pay rent", "list": "Bills", "done": false})),
+        );
+
+        let v1_schema = json!([
+            {
+                "name": "grocery_items",
+                "type_name": "grocery_item",
+                "description": "Items on the family grocery list",
+                "fields": [
+                    {"name": "item", "kind": "string", "required": true},
+                    {"name": "bought", "kind": "bool"},
+                    {"name": "aisle", "kind": "string"}
+                ]
+            }
+        ]);
+        let make_client = |schema_version: u32, schema: &Value| {
+            Homestead::new(
+                AppConfig {
+                    client_id: String::new(),
+                    client_name: "GroceryGo".into(),
+                    redirect_uri: "app.grocerygo.test:/oauth".into(),
+                    scopes: vec![
+                        "grocery_items:write".into(),
+                        "blobs:write".into(),
+                        "blobs:read".into(),
+                    ],
+                    data_dir: dir.join("copy").to_string_lossy().into(),
+                    schema_version,
+                    collections_json: schema.to_string(),
+                },
+                FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
+            )
+            .unwrap()
+        };
+
+        let h1 = make_client(1, &v1_schema);
+
+        // Zero-website dynamic registration sends schema_version & collections during start_sign_in.
+        let url = h1.start_sign_in(hub.clone()).unwrap();
+        let back = approve_in_browser(&hub, &url, &maya);
+        let status = h1.finish_sign_in(back).unwrap();
+        assert_eq!(
+            status,
+            Status::WaitingForAdmin {
+                homestead: hub.clone(),
+                person: "people/maya".into()
+            }
+        );
+
+        // Before admin approval: sync reports WaitingForAdmin and app state is refused (403).
+        assert!(matches!(h1.sync(), Err(HomesteadError::WaitingForAdmin { .. })));
+        assert!(matches!(
+            h1.get_state(),
+            Err(HomesteadError::Refused { status: 403, .. })
+        ));
+
+        // Offline write while waiting for approval.
+        let queued = h1
+            .create(
+                "grocery_items".into(),
+                json!({"item": "Oat milk", "aisle": "Dairy", "bought": false}).to_string(),
+            )
+            .unwrap();
+        assert_eq!(h1.pending_changes().unwrap(), 1);
+
+        // Admin inspects the approval request: declared collections arrived via /oauth/register.
+        let approvals = api(&hub, &admin, "GET", "v1/app-approvals", None);
+        let approval = &approvals["results"][0];
+        let app_key = approval["app_key"].as_str().unwrap().to_string();
+        assert_eq!(approval["schema_version"], 1);
+        assert_eq!(approval["collections"][0]["name"], "grocery_items");
+
+        // Admin approves with a field-mapped binding onto the existing `tasks` collection.
+        api(
+            &hub,
+            &admin,
+            "POST",
+            &format!("v1/app-approvals/{app_key}:approve"),
+            Some(json!({
+                "collection_resolutions": {
+                    "grocery_items": {
+                        "mode": "bind_existing",
+                        "target_collection": "tasks",
+                        "field_map": {
+                            "item": "title",
+                            "bought": "done"
+                        },
+                        "filter": "list == \"Groceries\"",
+                        "defaults": {
+                            "list": "Groceries"
+                        }
+                    }
+                }
+            })),
+        );
+        assert!(matches!(h1.status(), Status::Connected { .. }));
+
+        // Sync pushes queued item through the binding and pulls only Groceries tasks.
+        let report = h1.sync().unwrap();
+        assert_eq!(report.sent, 1, "{report:?}");
+        assert_eq!(h1.pending_changes().unwrap(), 0);
+        let local = h1.records("grocery_items".into()).unwrap();
+        let mut names: Vec<String> = local
+            .iter()
+            .map(|r| {
+                serde_json::from_str::<Value>(&r.json).unwrap()["item"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Apples", "Oat milk"], "non-grocery tasks stay filtered out");
+
+        // Verify the underlying household task has mapped fields + ext spillover.
+        let on_hub = api(&hub, &admin, "GET", &format!("v1/tasks/{}", queued.id), None);
+        assert_eq!(on_hub["title"], "Oat milk");
+        assert_eq!(on_hub["list"], "Groceries");
+        assert_eq!(on_hub["done"], false);
+        let ext_obj = on_hub["ext"].as_object().expect("ext spillover");
+        assert!(
+            ext_obj.values().any(|ns| ns["aisle"] == "Dairy"),
+            "unmapped field aisle should spill into ext: {on_hub}"
+        );
+
+        // Update via native client maps `bought` -> `done` on household task.
+        h1.update(
+            "grocery_items".into(),
+            "apples".into(),
+            json!({"bought": true}).to_string(),
+        )
+        .unwrap();
+        h1.sync().unwrap();
+        let apples = api(&hub, &admin, "GET", "v1/tasks/apples", None);
+        assert_eq!(apples["done"], true);
+
+        // Blob upload, download (byte-for-byte), 401 refresh retry, and delete.
+        let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let info = h1
+            .upload_blob(png_bytes.clone(), "image/png".into())
+            .unwrap();
+        assert!(info.path.starts_with("blobs/"), "{info:?}");
+        assert_eq!(info.size, png_bytes.len() as u64);
+        assert_eq!(info.content_type, "image/png");
+        assert!(!info.sha256.is_empty());
+
+        let downloaded = h1.download_blob(info.path.clone()).unwrap();
+        assert_eq!(downloaded, png_bytes);
+
+        // Force an expired access token and verify download_blob refreshes on 401.
+        let secrets_path = dir.join("secrets.json");
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&secrets_path).unwrap()).unwrap();
+        let mut sess: Value = serde_json::from_str(saved["homestead.session"].as_str().unwrap()).unwrap();
+        sess["access"] = "hso_expired_blob".into();
+        saved["homestead.session"] = sess.to_string().into();
+        std::fs::write(&secrets_path, saved.to_string()).unwrap();
+        let downloaded_after_refresh = h1.download_blob(info.path.clone()).unwrap();
+        assert_eq!(downloaded_after_refresh, png_bytes);
+
+        h1.delete_blob(info.path.clone()).unwrap();
+        assert!(matches!(
+            h1.download_blob(info.path),
+            Err(HomesteadError::Refused { status: 404, .. })
+        ));
+
+        // App state get & merge-patch update for a native OAuth app.
+        let initial_state: Value = serde_json::from_str(&h1.get_state().unwrap()).unwrap();
+        assert_eq!(initial_state["values"], json!({}));
+        let updated_state: Value = serde_json::from_str(
+            &h1.update_state(json!({"sort": "aisle", "compact": true}).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated_state["values"],
+            json!({"sort": "aisle", "compact": true})
+        );
+        let patched_state: Value = serde_json::from_str(
+            &h1.update_state(json!({"compact": null, "theme": "sage"}).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            patched_state["values"],
+            json!({"sort": "aisle", "theme": "sage"})
+        );
+        assert!(matches!(
+            h1.update_state("[1, 2]".into()),
+            Err(HomesteadError::Invalid { .. })
+        ));
+
+        // run_handler validates input and reaches POST /v1/apps/{id}:runHandler.
+        assert!(matches!(
+            h1.run_handler("".into(), None),
+            Err(HomesteadError::Invalid { .. })
+        ));
+        assert!(matches!(
+            h1.run_handler("sync".into(), Some("{bad".into())),
+            Err(HomesteadError::Invalid { .. })
+        ));
+        assert!(matches!(
+            h1.run_handler("missing".into(), Some(json!({"x": 1}).to_string())),
+            Err(HomesteadError::Refused { status: 412, .. })
+        ));
+
+        // Positive run_handler check against an installed app with a callable handler.
+        let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+        let helper_manifest = json!({
+            "manifest_version": 1,
+            "id": "echoer",
+            "display_name": "Echoer",
+            "version": "1.0.0",
+            "permissions": ["people:read"],
+            "pages": {"entry": "pages/index.html"},
+            "handlers": [{
+                "id": "echo",
+                "file": "handlers/echo.js",
+                "from_pages": true
+            }]
+        })
+        .to_string();
+        let helper_bundle = json!({
+            "manifest.json": b64(&helper_manifest),
+            "pages/index.html": b64("<!doctype html><html><body>ok</body></html>"),
+            "handlers/echo.js": b64("function run(event) { return { echoed: event.input.msg }; }"),
+        });
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/apps:install",
+            Some(json!({"files": helper_bundle})),
+        );
+        let echo_dir = dir.join("echo");
+        let echo_secrets = FileStore::new(echo_dir.join("secrets.json").to_string_lossy().into());
+        // Issue a page token for admin so runHandler's `from_pages` check succeeds.
+        let echo_open = ureq::AgentBuilder::new()
+            .redirects(0)
+            .build()
+            .get(&format!("{hub}/v1/apps/echoer:authorizePage?return_to=/index.html"))
+            .set("cookie", &format!("hs_session={admin}"))
+            .call()
+            .unwrap();
+        let echo_loc = echo_open.header("location").unwrap();
+        let echo_page_token = echo_loc
+            .split_once("#homestead_token=")
+            .map(|(_, t)| t.to_string())
+            .expect("page token in redirect fragment");
+        echo_secrets.set(
+            "homestead.session".into(),
+            json!({
+                "hub": hub,
+                "client_id": "echoer",
+                "access": echo_page_token,
+                "refresh": "unused"
+            })
+            .to_string(),
+        );
+        let echo_client = Homestead::new(
+            AppConfig {
+                client_id: "echoer".into(),
+                client_name: "Echoer".into(),
+                redirect_uri: "app.echoer.test:/oauth".into(),
+                scopes: vec!["people:read".into()],
+                data_dir: echo_dir.join("copy").to_string_lossy().into(),
+                schema_version: 0,
+                collections_json: "[]".into(),
+            },
+            echo_secrets,
+        )
+        .unwrap();
+        let run_out: Value = serde_json::from_str(
+            &echo_client
+                .run_handler("echo".into(), Some(json!({"msg": "hello"}).to_string()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(run_out["result"]["echoed"], "hello", "{run_out}");
+
+        // Schema evolution v1 -> v2 (additive optional field): explicit sync_schema().
+        let v2_schema = json!([
+            {
+                "name": "grocery_items",
+                "type_name": "grocery_item",
+                "description": "Items on the family grocery list",
+                "fields": [
+                    {"name": "item", "kind": "string", "required": true},
+                    {"name": "bought", "kind": "bool"},
+                    {"name": "aisle", "kind": "string"},
+                    {"name": "quantity", "kind": "string"}
+                ]
+            }
+        ]);
+        let h2 = make_client(2, &v2_schema);
+        let evo = h2.sync_schema().unwrap();
+        assert_eq!(
+            evo,
+            SchemaSyncResult {
+                status: "applied".into(),
+                proposal: None
+            }
+        );
+        // Cached schema hash makes the next sync_schema() a fast "unchanged" no-op.
+        assert_eq!(
+            h2.sync_schema().unwrap(),
+            SchemaSyncResult {
+                status: "unchanged".into(),
+                proposal: None
+            }
+        );
+        // v2 client can immediately write and read the new field via X-Homestead-Schema-Version: 2.
+        let eggs = h2
+            .create(
+                "grocery_items".into(),
+                json!({"item": "Eggs", "quantity": "1 dozen", "bought": false}).to_string(),
+            )
+            .unwrap();
+        h2.sync().unwrap();
+        let eggs_local = h2.record("grocery_items".into(), eggs.id.clone()).unwrap().unwrap();
+        let eggs_json: Value = serde_json::from_str(&eggs_local.json).unwrap();
+        assert_eq!(eggs_json["quantity"], "1 dozen");
+
+        // Schema evolution v2 -> v3: auto-triggered at the start of sync() without calling sync_schema()!
+        let v3_schema = json!([
+            {
+                "name": "grocery_items",
+                "type_name": "grocery_item",
+                "description": "Items on the family grocery list",
+                "fields": [
+                    {"name": "item", "kind": "string", "required": true},
+                    {"name": "bought", "kind": "bool"},
+                    {"name": "aisle", "kind": "string"},
+                    {"name": "quantity", "kind": "string"},
+                    {"name": "brand", "kind": "string"}
+                ]
+            }
+        ]);
+        let h3 = make_client(3, &v3_schema);
+        h3.sync().unwrap();
+        let butter = h3
+            .create(
+                "grocery_items".into(),
+                json!({"item": "Butter", "brand": "Kerrygold", "bought": false}).to_string(),
+            )
+            .unwrap();
+        h3.sync().unwrap();
+        let butter_local = h3.record("grocery_items".into(), butter.id).unwrap().unwrap();
+        let butter_json: Value = serde_json::from_str(&butter_local.json).unwrap();
+        assert_eq!(butter_json["brand"], "Kerrygold");
+
+        // Breaking schema evolution v3 -> v4 (field kind change): returns pending_approval + proposal
+        // and does NOT cache the schema hash.
+        let v4_breaking = json!([
+            {
+                "name": "grocery_items",
+                "type_name": "grocery_item",
+                "description": "Items on the family grocery list",
+                "fields": [
+                    {"name": "item", "kind": "string", "required": true},
+                    {"name": "bought", "kind": "bool"},
+                    {"name": "aisle", "kind": "string"},
+                    {"name": "quantity", "kind": "number"},
+                    {"name": "brand", "kind": "string"}
+                ]
+            }
+        ]);
+        let h4 = make_client(4, &v4_breaking);
+        let pending1 = h4.sync_schema().unwrap();
+        assert_eq!(pending1.status, "pending_approval");
+        assert!(
+            pending1
+                .proposal
+                .as_deref()
+                .is_some_and(|p| p.starts_with("proposals/")),
+            "{pending1:?}"
+        );
+        // Calling sync_schema() again must still report pending_approval (not cached as unchanged).
+        let pending2 = h4.sync_schema().unwrap();
+        assert_eq!(pending2, pending1);
+
+        h3.sign_out();
+        assert_eq!(h3.status(), Status::SignedOut);
         let _ = std::fs::remove_dir_all(&dir);
     })
     .await
