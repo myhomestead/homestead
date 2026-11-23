@@ -128,7 +128,7 @@ describe('Tier 4 — Real-World Family Household E2E Scenarios', () => {
       const recoveryKey = rk.data.recovery_key;
       assert.ok(recoveryKey.length >= 20);
 
-      // 4. Install `grocery-list` & `weekly-digest` from Hub Registry API
+      // 4. Install `grocery-list` & `receipt-tagger` from Hub Registry API
       const glInst = await hub1.json('/v1/registry/grocery-list:install', {
         method: 'POST',
         token: alexToken,
@@ -136,20 +136,20 @@ describe('Tier 4 — Real-World Family Household E2E Scenarios', () => {
       });
       assert.equal(glInst.status, 200, glInst.text);
 
-      const wdInst = await hub1.json('/v1/registry/weekly-digest:install', {
+      const rtInst = await hub1.json('/v1/registry/receipt-tagger:install', {
         method: 'POST',
         token: alexToken,
         body: {},
       });
-      assert.equal(wdInst.status, 200, wdInst.text);
+      assert.equal(rtInst.status, 200, rtInst.text);
 
       const postInstallTypes = await hub1.json('/v1/types', { token: alexToken });
       const typeNames = postInstallTypes.data.results.map((c) => c.name);
-      for (const expected of ['people', 'grocery_items', 'events', 'tasks', 'photos']) {
+      for (const expected of ['people', 'grocery_items', 'receipts']) {
         assert.ok(typeNames.includes(expected), `missing ${expected} in ${JSON.stringify(typeNames)}`);
       }
 
-      // 5. Add family records & run weekly-digest `send` handler
+      // 5. Add family records & run receipt-tagger `retag` handler
       const milk = await hub1.json('/v1/grocery_items', {
         method: 'POST',
         token: maya.token,
@@ -157,40 +157,24 @@ describe('Tier 4 — Real-World Family Household E2E Scenarios', () => {
       });
       assert.equal(milk.status, 200, milk.text);
 
-      const tomorrowIso = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-      const hourAgoIso = new Date(Date.now() - 3600 * 1000).toISOString();
-
-      const ev = await hub1.json('/v1/events', {
+      const receipt = await hub1.json('/v1/receipts', {
         method: 'POST',
         token: alexToken,
-        body: { title: 'Family Picnic', start_time: tomorrowIso },
+        body: {
+          merchant: 'Costco Wholesale',
+          purchase_time: new Date().toISOString(),
+          total: { amount: 84.5, currency_code: 'USD' },
+        },
       });
-      assert.equal(ev.status, 200, ev.text);
+      assert.equal(receipt.status, 200, receipt.text);
 
-      const task = await hub1.json('/v1/tasks', {
+      const runRetag = await hub1.json('/v1/apps/receipt-tagger:runHandler', {
         method: 'POST',
         token: alexToken,
-        body: { title: 'Pack picnic blanket', done: true, complete_time: hourAgoIso },
+        body: { handler: 'retag' },
       });
-      assert.equal(task.status, 200, task.text);
-
-      const wdState = await hub1.json('/v1/apps/weekly-digest/state', {
-        method: 'PATCH',
-        token: alexToken,
-        body: { values: { recipients: ['people/maya'] } },
-      });
-      assert.equal(wdState.status, 200, wdState.text);
-
-      const runDigest = await hub1.json('/v1/apps/weekly-digest:runHandler', {
-        method: 'POST',
-        token: alexToken,
-        body: { handler: 'send' },
-      });
-      assert.equal(runDigest.status, 200, runDigest.text);
-      assert.equal(runDigest.data.status, 'succeeded', runDigest.text);
-      assert.equal(runDigest.data.result.sent, true);
-      assert.equal(runDigest.data.result.events, 1);
-      assert.equal(runDigest.data.result.done, 1);
+      assert.equal(runRetag.status, 200, runRetag.text);
+      assert.equal(runRetag.data.status, 'succeeded', runRetag.text);
 
       // 6. Create encrypted backup in mocked Dropbox & verify both header-only and full decrypted
       const bk = await hub1.json('/v1/homestead:backup', {
@@ -252,21 +236,19 @@ describe('Tier 4 — Real-World Family Household E2E Scenarios', () => {
       assert.deepEqual(personIds, ['alex', 'maya']);
 
       const types2 = await hub2.json('/v1/types', { token: token2 });
-      for (const expected of ['people', 'grocery_items', 'events', 'tasks', 'photos']) {
+      for (const expected of ['people', 'grocery_items', 'receipts']) {
         assert.ok(types2.data.results.some((c) => c.name === expected));
       }
 
       const apps2 = await hub2.json('/v1/apps', { token: token2 });
       const appIds2 = apps2.data.results.map((a) => a.id);
       assert.ok(appIds2.includes('grocery-list'));
-      assert.ok(appIds2.includes('weekly-digest'));
+      assert.ok(appIds2.includes('receipt-tagger'));
 
       const groceries2 = await hub2.json('/v1/grocery_items', { token: token2 });
       assert.ok(groceries2.data.results.some((g) => g.item === 'Oat Milk'));
-      const events2 = await hub2.json('/v1/events', { token: token2 });
-      assert.ok(events2.data.results.some((e) => e.title === 'Family Picnic'));
-      const tasks2 = await hub2.json('/v1/tasks', { token: token2 });
-      assert.ok(tasks2.data.results.some((t) => t.title === 'Pack picnic blanket'));
+      const receipts2 = await hub2.json('/v1/receipts', { token: token2 });
+      assert.ok(receipts2.data.results.some((r) => r.merchant === 'Costco Wholesale'));
     } finally {
       if (hub2) await hub2.stop();
       if (hub1) await hub1.stop();
@@ -1039,8 +1021,8 @@ function run(event) {
     try {
       const alexToken = (await hub.setup({ homestead_name: 'Security Undo Home' })).token;
 
-      // Install receipt-tagger so household has `receipts`, and verify all 3 examples have 0 Steward warnings
-      for (const ex of ['grocery-list', 'receipt-tagger', 'weekly-digest']) {
+      // Install receipt-tagger so household has `receipts`, and verify all examples have 0 Steward warnings
+      for (const ex of ['grocery-list', 'receipt-tagger']) {
         const exFiles = readDirFiles(path.join(REPO_ROOT, 'examples', ex));
         const exPrev = await hub.previewApp(alexToken, exFiles);
         assert.equal(exPrev.status, 200, `${ex}: ${exPrev.text}`);

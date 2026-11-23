@@ -1,15 +1,20 @@
-// Suggests a store aisle for newly added grocery items when AI is available on
-// your Homestead. Degrades gracefully with zero errors when AI is off.
+// Suggests a store section for newly added grocery items when AI is available
+// on your Homestead. Degrades gracefully with zero errors when AI is off.
 
 const AISLES = [
   "Produce",
-  "Dairy",
   "Bakery",
+  "Deli",
   "Meat & Seafood",
-  "Pantry",
+  "Dairy & Eggs",
   "Frozen",
+  "Pantry",
+  "Snacks",
   "Beverages",
   "Household",
+  "Personal Care",
+  "Baby",
+  "Pets",
   "Other",
 ];
 
@@ -27,7 +32,7 @@ function run(event) {
   const result = homestead.ai.classify({
     text: record.item.trim(),
     labels: AISLES,
-    context: "Choose the most likely grocery store aisle for this shopping list item.",
+    context: "Choose the most likely grocery store section for this shopping list item.",
     tier: "fast",
   });
   if (!result || typeof result.label !== "string" || !result.label.trim()) {

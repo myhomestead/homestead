@@ -199,7 +199,7 @@ fn registry_validate_checks_repo_and_catches_tampering_policy_and_stale_index() 
 
     // 1. Live repository registry validates cleanly.
     let report = homestead_cli::registry::validate_registry(&repo_registry).unwrap();
-    assert_eq!(report.apps_checked, 3);
+    assert_eq!(report.apps_checked, 2);
     assert_eq!(report.advisories_checked, 0);
 
     // 2. Build a temporary sandbox registry to test failure paths cleanly.
