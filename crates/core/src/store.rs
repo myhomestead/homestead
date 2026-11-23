@@ -8,6 +8,7 @@
 //! - `links`: typed relationships between resources, such as
 //!   `receipts/rc1 —paid_by→ transactions/tx1`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -164,6 +165,38 @@ pub(crate) fn add_column(conn: &Connection, table: &str, column: &str, decl: &st
     Ok(())
 }
 
+/// Initializes all tables and runs idempotent schema migrations.
+/// Called on startup (`Store::init`) and immediately after `Store::restore_backup`.
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(crate::schema::SCHEMA)?;
+    conn.execute_batch(crate::auth::SCHEMA)?;
+    conn.execute_batch(crate::blob::SCHEMA)?;
+    conn.execute_batch(crate::app::SCHEMA)?;
+    conn.execute_batch(crate::app::RUNS_SCHEMA)?;
+    conn.execute_batch(crate::share::SCHEMA)?;
+    conn.execute_batch(crate::notify::SCHEMA)?;
+    conn.execute_batch(crate::proposal::SCHEMA)?;
+    conn.execute_batch(crate::feed::SCHEMA)?;
+    conn.execute_batch(crate::oauth::SCHEMA)?;
+    conn.execute_batch(crate::connect::SCHEMA)?;
+    for (table, column, decl) in [
+        ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("oauth_clients", "logo_uri", "TEXT"),
+        ("oauth_clients", "client_uri", "TEXT"),
+        ("oauth_clients", "permissions", "TEXT"),
+        ("oauth_clients", "extensions", "TEXT"),
+        ("oauth_clients", "fetch_time", "TEXT"),
+        ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
+        ("agent_connections", "app_key", "TEXT"),
+        ("tokens", "connection", "TEXT"),
+    ] {
+        add_column(conn, table, column, decl)?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Opens the database at `path`. Uploaded files go in a `<path>.files`
     /// folder beside it.
@@ -183,31 +216,8 @@ impl Store {
     fn init(conn: Connection, blob_dir: std::path::PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&blob_dir)
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(crate::auth::SCHEMA)?;
-        conn.execute_batch(crate::blob::SCHEMA)?;
-        conn.execute_batch(crate::app::SCHEMA)?;
-        conn.execute_batch(crate::app::RUNS_SCHEMA)?;
-        conn.execute_batch(crate::share::SCHEMA)?;
-        conn.execute_batch(crate::notify::SCHEMA)?;
-        conn.execute_batch(crate::proposal::SCHEMA)?;
-        conn.execute_batch(crate::feed::SCHEMA)?;
-        conn.execute_batch(crate::oauth::SCHEMA)?;
-        conn.execute_batch(crate::connect::SCHEMA)?;
-        for (table, column, decl) in [
-            ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
-            ("oauth_clients", "logo_uri", "TEXT"),
-            ("oauth_clients", "client_uri", "TEXT"),
-            ("oauth_clients", "permissions", "TEXT"),
-            ("oauth_clients", "extensions", "TEXT"),
-            ("oauth_clients", "fetch_time", "TEXT"),
-            ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
-            ("agent_connections", "app_key", "TEXT"),
-            ("tokens", "connection", "TEXT"),
-        ] {
-            add_column(&conn, table, column, decl)?;
-        }
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        ensure_schema(&conn)?;
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
@@ -218,6 +228,190 @@ impl Store {
         self.conn.lock().expect("store lock poisoned")
     }
 
+    /// Lists all collections: built-in `people` first, followed by registered
+    /// custom collections in alphabetical order.
+    pub fn collections(&self) -> Result<Vec<Collection>> {
+        let mut out = vec![schema::people_collection()];
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name, type_name, id_prefix, description, fields
+             FROM collections WHERE name != 'people' ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_collection)?;
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Looks up a collection by name (`people` or a registered custom collection).
+    pub fn collection(&self, name: &str) -> Result<Collection> {
+        if name == "people" {
+            return Ok(schema::people_collection());
+        }
+        get_collection_conn(&self.conn(), name)
+    }
+
+    /// Registers a single custom collection.
+    pub fn register_collection(&self, spec: &Collection, actor: &str) -> Result<Collection> {
+        let mut created = self.register_collections(std::slice::from_ref(spec), actor)?;
+        Ok(created.remove(0))
+    }
+
+    /// Transactionally validates and registers a batch of custom collections.
+    /// `Kind::Reference` targets may point to `"people"`, `"blobs"`, an already
+    /// registered collection, or another collection in the same batch.
+    pub fn register_collections(
+        &self,
+        specs: &[Collection],
+        actor: &str,
+    ) -> Result<Vec<Collection>> {
+        let mut normalized = Vec::with_capacity(specs.len());
+        let mut batch_names = HashSet::with_capacity(specs.len());
+        for spec in specs {
+            let coll = schema::normalize_collection_spec(spec)?;
+            if !batch_names.insert(coll.name.clone()) {
+                return Err(Error::AlreadyExists(format!(
+                    "collection \"{}\" is listed more than once",
+                    coll.name
+                )));
+            }
+            normalized.push(coll);
+        }
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for coll in &normalized {
+            if collection_exists_conn(&tx, &coll.name)? {
+                return Err(Error::AlreadyExists(format!(
+                    "collection \"{}\" already exists",
+                    coll.name
+                )));
+            }
+        }
+        for coll in &normalized {
+            for target in schema::reference_targets(coll) {
+                let ok = target == "people"
+                    || target == "blobs"
+                    || batch_names.contains(target)
+                    || collection_exists_conn(&tx, target)?;
+                if !ok {
+                    return Err(Error::invalid(format!(
+                        "collection \"{}\" references unknown collection \"{target}\"",
+                        coll.name
+                    )));
+                }
+            }
+        }
+
+        let now = timefmt::now();
+        for coll in &normalized {
+            let fields_json = serde_json::to_string(&coll.fields)
+                .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+            tx.execute(
+                "INSERT INTO collections (name, type_name, id_prefix, description, fields, created_by, create_time, update_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    coll.name,
+                    coll.type_name,
+                    coll.id_prefix,
+                    coll.description,
+                    fields_json,
+                    actor,
+                    now,
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(normalized)
+    }
+
+    /// Updates an existing custom collection's metadata and fields.
+    pub fn update_collection(&self, spec: &Collection, _actor: &str) -> Result<Collection> {
+        if spec.name == "people" {
+            return Err(Error::FailedPrecondition(
+                "the built-in \"people\" collection cannot be modified".into(),
+            ));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let existing = get_collection_conn(&tx, &spec.name)?;
+        let mut merged = spec.clone();
+        if merged.id_prefix.is_empty() {
+            merged.id_prefix = existing.id_prefix;
+        }
+        if merged.type_name.is_empty() {
+            merged.type_name = existing.type_name;
+        }
+        let updated = schema::normalize_collection_spec(&merged)?;
+        for target in schema::reference_targets(&updated) {
+            let ok = target == "people"
+                || target == "blobs"
+                || target == updated.name
+                || collection_exists_conn(&tx, target)?;
+            if !ok {
+                return Err(Error::invalid(format!(
+                    "collection \"{}\" references unknown collection \"{target}\"",
+                    updated.name
+                )));
+            }
+        }
+        let fields_json = serde_json::to_string(&updated.fields)
+            .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+        let now = timefmt::now();
+        tx.execute(
+            "UPDATE collections
+             SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, update_time = ?6
+             WHERE name = ?1",
+            params![
+                updated.name,
+                updated.type_name,
+                updated.id_prefix,
+                updated.description,
+                fields_json,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Deletes a custom collection when it has no live records.
+    pub fn delete_collection(&self, name: &str) -> Result<()> {
+        self.delete_collection_force(name, false)
+    }
+
+    /// Deletes a custom collection; refuses `"people"` even when `force` is true,
+    /// and refuses collections with live records unless `force` is true.
+    pub fn delete_collection_force(&self, name: &str, force: bool) -> Result<()> {
+        if name == "people" {
+            return Err(Error::FailedPrecondition(
+                "the built-in \"people\" collection cannot be deleted".into(),
+            ));
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if !collection_exists_conn(&tx, name)? {
+            return Err(Error::NotFound(format!("no collection named \"{name}\"")));
+        }
+        if !force {
+            let live: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
+                params![name],
+                |r| r.get(0),
+            )?;
+            if live > 0 {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{name}\" still has {live} live record(s)"
+                )));
+            }
+        }
+        tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Creates a resource. `id` is optional and caller-chosen (AEP-133).
     pub fn create(
         &self,
@@ -226,18 +420,18 @@ impl Store {
         body: Value,
         actor: &str,
     ) -> Result<Resource> {
-        let coll = schema::collection(collection)?;
+        let coll = self.collection(collection)?;
         let id = match id {
             Some(id) => {
                 ids::validate(id)?;
                 id.to_string()
             }
-            None => ids::generate(coll.id_prefix),
+            None => ids::generate(&coll.id_prefix),
         };
         let (owner, data) = split_body(&coll, body, "household")?;
         let now = timefmt::now();
         let res = Resource {
-            collection: coll.name.to_string(),
+            collection: coll.name,
             id,
             owner,
             data,
@@ -282,12 +476,12 @@ impl Store {
     /// Gets a resource. Soft-deleted resources are still returned, with
     /// `delete_time` set, so they can be inspected and restored.
     pub fn get(&self, collection: &str, id: &str) -> Result<Resource> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         get_row(&self.conn(), collection, id)
     }
 
     pub fn list(&self, collection: &str, params: &ListParams) -> Result<ListResult> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         let page_size = match params.max_page_size {
             None | Some(0) => DEFAULT_PAGE_SIZE,
             Some(n) if n < 0 => return Err(Error::invalid("max_page_size must not be negative")),
@@ -360,7 +554,7 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
-        let coll = schema::collection(collection)?;
+        let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let current = get_row(&tx, collection, id)?;
@@ -449,7 +643,7 @@ impl Store {
         actor: &str,
         deleted: bool,
     ) -> Result<Resource> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let current = get_row(&tx, collection, id)?;
@@ -499,7 +693,7 @@ impl Store {
 
     /// Every revision of a resource, newest first.
     pub fn revisions(&self, collection: &str, id: &str) -> Result<Vec<Revision>> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         let conn = self.conn();
         get_row(&conn, collection, id)?;
         let mut stmt = conn.prepare(
@@ -640,6 +834,47 @@ fn decode_token(token: &str) -> Result<i64> {
         .ok_or_else(|| Error::invalid("page_token is not valid"))
 }
 
+fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collection>> {
+    let fields_raw: String = r.get(4)?;
+    let fields = match serde_json::from_str(&fields_raw) {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(Err(Error::Internal(format!(
+                "stored collection fields are invalid JSON: {e}"
+            ))))
+        }
+    };
+    Ok(Ok(Collection {
+        name: r.get(0)?,
+        type_name: r.get(1)?,
+        id_prefix: r.get(2)?,
+        description: r.get(3)?,
+        fields,
+    }))
+}
+
+fn collection_exists_conn(conn: &Connection, name: &str) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM collections WHERE name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn get_collection_conn(conn: &Connection, name: &str) -> Result<Collection> {
+    conn.query_row(
+        "SELECT name, type_name, id_prefix, description, fields
+         FROM collections WHERE name = ?1",
+        params![name],
+        row_to_collection,
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound(format!("no collection named \"{name}\"")))?
+}
+
 fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<Resource> {
     conn.query_row(
         "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
@@ -700,7 +935,7 @@ fn log_change(
 impl Store {
     /// How many live records a collection holds.
     pub fn count(&self, collection: &str) -> Result<i64> {
-        schema::collection(collection)?;
+        self.collection(collection)?;
         Ok(self.conn().query_row(
             "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
             params![collection],
@@ -735,6 +970,7 @@ mod tests {
     #[test]
     fn create_get_update_with_etags() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         let r = store
             .create(
                 "receipts",
@@ -761,6 +997,7 @@ mod tests {
     #[test]
     fn rejects_duplicate_ids_and_bad_owners() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         let body = receipt("Target", 86.19, "2026-11-02T20:00:00Z");
         store
             .create("receipts", Some("party"), body.clone(), "a")
@@ -777,6 +1014,7 @@ mod tests {
     #[test]
     fn soft_delete_undelete_and_revisions() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         let r = store
             .create(
                 "receipts",
@@ -815,6 +1053,7 @@ mod tests {
     #[test]
     fn list_filters_orders_and_pages() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         for (i, (m, amt, t)) in [
             ("Costco", 214.37, "2026-11-14T18:00:00Z"),
             ("Costco", 412.88, "2026-10-09T17:30:00Z"),
@@ -880,6 +1119,7 @@ mod tests {
     #[test]
     fn links_need_existing_resources() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts", "transactions"]);
         store
             .create(
                 "receipts",
@@ -903,5 +1143,199 @@ mod tests {
         assert!(store
             .link("receipts/r1", "paid_by", "transactions/nope", "steward")
             .is_err());
+    }
+
+    #[test]
+    fn fresh_store_starts_with_only_people() {
+        let store = Store::open_in_memory().unwrap();
+        let colls = store.collections().unwrap();
+        assert_eq!(colls.len(), 1);
+        assert_eq!(colls[0].name, "people");
+        assert!(store.collection("people").is_ok());
+        assert!(matches!(
+            store.collection("receipts"),
+            Err(Error::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn dynamic_collection_crud_lifecycle() {
+        let store = Store::open_in_memory().unwrap();
+
+        // Register a collection with unknown reference fails
+        let bad_ref: Collection = serde_json::from_value(json!({
+            "name": "meal_plans",
+            "type_name": "meal_plan",
+            "fields": [{"name": "recipe", "kind": "reference", "collection": "recipes"}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            store.register_collection(&bad_ref, "people/alex"),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Register custom `recipes` collection with nested Object, Array<Object>, Reference to people/blobs/self
+        let recipes_spec: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "description": "Family recipes",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "author", "kind": "reference", "collection": "people"},
+                {"name": "photo", "kind": "reference", "collection": "blobs"},
+                {"name": "parent_recipe", "kind": "reference", "collection": "recipes"},
+                {
+                    "name": "meta",
+                    "kind": "object",
+                    "fields": [
+                        {"name": "cost", "kind": "money"},
+                        {"name": "cooked_time", "kind": "timestamp"}
+                    ]
+                },
+                {
+                    "name": "ingredients",
+                    "kind": "array",
+                    "of": {
+                        "kind": "object",
+                        "fields": [
+                            {"name": "item", "kind": "string", "required": true},
+                            {"name": "qty", "kind": "string"}
+                        ]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let registered = store
+            .register_collection(&recipes_spec, "people/alex")
+            .unwrap();
+        assert_eq!(registered.id_prefix, "re");
+        assert_eq!(registered.description, "Family recipes");
+
+        // Duplicate registration fails with AlreadyExists
+        assert!(matches!(
+            store.register_collection(&recipes_spec, "people/alex"),
+            Err(Error::AlreadyExists(_))
+        ));
+
+        // Now meal_plans referencing recipes succeeds
+        store
+            .register_collection(&bad_ref, "people/alex")
+            .unwrap();
+        let names: Vec<String> = store
+            .collections()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["people", "meal_plans", "recipes"]);
+
+        // Full CRUD + CEL filter on nested object field + ETag + delete/undelete + revisions + changes
+        let created = store
+            .create(
+                "recipes",
+                None,
+                json!({
+                    "title": "Chili",
+                    "author": "people/alex",
+                    "photo": "blobs/b1",
+                    "meta": {
+                        "cost": {"amount": 22.5, "currency_code": "USD"},
+                        "cooked_time": "2026-10-09T10:30:00-07:00"
+                    },
+                    "ingredients": [{"item": "beans", "qty": "2 cans"}]
+                }),
+                "people/alex",
+            )
+            .unwrap();
+        assert!(created.id.starts_with("re"));
+        assert_eq!(
+            created.data["meta"]["cooked_time"],
+            "2026-10-09T17:30:00Z"
+        );
+
+        let filtered = store
+            .list(
+                "recipes",
+                &ListParams {
+                    filter: Some(r#"meta.cost.amount > 20"#.into()),
+                    order_by: Some("title".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered.results.len(), 1);
+        assert_eq!(filtered.results[0].id, created.id);
+
+        let updated = store
+            .update(
+                "recipes",
+                &created.id,
+                json!({"title": "Spicy Chili"}),
+                Some(&created.etag()),
+                "people/alex",
+            )
+            .unwrap();
+        assert_eq!(updated.data["title"], "Spicy Chili");
+        assert_eq!(updated.etag(), "\"r2\"");
+
+        store
+            .delete("recipes", &created.id, Some("\"r2\""), "people/alex")
+            .unwrap();
+        store
+            .undelete("recipes", &created.id, None, "people/alex")
+            .unwrap();
+        assert_eq!(store.revisions("recipes", &created.id).unwrap().len(), 4);
+        assert!(store.changes_after(0, 50).unwrap().len() >= 4);
+
+        // Update collection schema to add an optional field
+        let mut evolved = registered.clone();
+        evolved.description = "Updated recipes".into();
+        evolved.fields.push(schema::Field {
+            name: "servings".into(),
+            kind: schema::Kind::Number,
+            required: false,
+            description: "Number of servings".into(),
+        });
+        let evolved = store.update_collection(&evolved, "people/alex").unwrap();
+        assert_eq!(evolved.description, "Updated recipes");
+        assert_eq!(evolved.id_prefix, "re");
+        store
+            .update(
+                "recipes",
+                &created.id,
+                json!({"servings": 6}),
+                None,
+                "people/alex",
+            )
+            .unwrap();
+
+        // Refuses updating or deleting people
+        assert!(matches!(
+            store.update_collection(&schema::people_collection(), "people/alex"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            store.delete_collection("people"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        assert!(matches!(
+            store.delete_collection_force("people", true),
+            Err(Error::FailedPrecondition(_))
+        ));
+
+        // Refuses deleting collection with live records unless forced
+        assert!(matches!(
+            store.delete_collection("recipes"),
+            Err(Error::FailedPrecondition(_))
+        ));
+        store
+            .delete("recipes", &created.id, None, "people/alex")
+            .unwrap();
+        store.delete_collection("recipes").unwrap();
+        assert!(matches!(
+            store.collection("recipes"),
+            Err(Error::NotFound(_))
+        ));
     }
 }

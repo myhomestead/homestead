@@ -139,11 +139,15 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
     let token = store.complete_setup("Sandbox", "sandbox-admin", "Sandbox admin")?;
     let session = store.start_session("people/sandbox-admin", Some("sandbox"))?;
     store.revoke_token(&token.token)?;
-    let summary = if sample {
-        Some(seed::seed_sample_data(&store, "people/sandbox-admin")?)
-    } else {
-        None
-    };
+    let custom: Vec<_> = hub
+        .store
+        .collections()?
+        .into_iter()
+        .filter(|c| c.name != "people")
+        .collect();
+    if !custom.is_empty() {
+        store.register_collections(&custom, "people/sandbox-admin")?;
+    }
     let mut copied = Vec::new();
     if copy_apps {
         for app in hub
@@ -157,6 +161,11 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
             copied.push(app.path);
         }
     }
+    let summary = if sample {
+        Some(seed::seed_sample_data(&store, "people/sandbox-admin")?)
+    } else {
+        None
+    };
     let child = Hub::new(
         store,
         Config {

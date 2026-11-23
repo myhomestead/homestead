@@ -598,9 +598,23 @@ mod tests {
     use homestead_core::Store;
 
     fn hub() -> Arc<Hub> {
+        let store = Store::open_in_memory().unwrap();
+        let events: homestead_core::Collection = serde_json::from_value(json!({
+            "name": "events",
+            "type_name": "event",
+            "id_prefix": "ev",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "start_time", "kind": "timestamp", "required": true},
+                {"name": "end_time", "kind": "timestamp"},
+                {"name": "attendees", "kind": "array", "of": {"kind": "reference", "collection": "people"}}
+            ]
+        }))
+        .unwrap();
+        store.register_collection(&events, "test").unwrap();
         Arc::new(
             Hub::new(
-                Store::open_in_memory().unwrap(),
+                store,
                 Config {
                     origin: "http://localhost:8787".into(),
                     setup_code: None,

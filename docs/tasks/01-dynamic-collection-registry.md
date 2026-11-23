@@ -1,6 +1,6 @@
 # Task 01: Dynamic Collection Registry
 
-Status: Pending
+Status: Done
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#2-schema-format)
 
 ## Goal

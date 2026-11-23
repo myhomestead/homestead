@@ -158,6 +158,127 @@ impl TestHub {
             .await;
         r.body["token"].as_str().unwrap().to_string()
     }
+
+    /// Registers one or more test-only collections via `POST /v1/types`.
+    /// Auto-registers `"places"` first if `"events"` or `"photos"` is requested.
+    async fn register_types(&self, admin: &str, names: &[&str]) {
+        let mut order: Vec<&str> = Vec::new();
+        let needs_places = names.iter().any(|n| *n == "events" || *n == "photos");
+        if needs_places {
+            order.push("places");
+        }
+        for &name in names {
+            if !order.contains(&name) {
+                order.push(name);
+            }
+        }
+        for name in order {
+            let r = self
+                .call(
+                    "POST",
+                    "/v1/types",
+                    Some(admin),
+                    &[],
+                    Some(test_collection_json(name)),
+                )
+                .await;
+            assert!(
+                r.status == StatusCode::OK || r.status == StatusCode::CONFLICT,
+                "register {name}: {} {}",
+                r.status,
+                r.body
+            );
+        }
+    }
+}
+
+fn test_collection_json(name: &str) -> Value {
+    match name {
+        "places" => json!({
+            "name": "places",
+            "type_name": "place",
+            "id_prefix": "pl",
+            "fields": [
+                {"name": "display_name", "kind": "string", "required": true},
+                {"name": "address", "kind": "string"},
+                {"name": "latitude", "kind": "number"},
+                {"name": "longitude", "kind": "number"}
+            ]
+        }),
+        "photos" => json!({
+            "name": "photos",
+            "type_name": "photo",
+            "id_prefix": "ph",
+            "fields": [
+                {"name": "blob", "kind": "reference", "collection": "blobs", "required": true},
+                {"name": "capture_time", "kind": "timestamp"},
+                {"name": "caption", "kind": "string"},
+                {"name": "people", "kind": "array", "of": {"kind": "reference", "collection": "people"}},
+                {"name": "place", "kind": "reference", "collection": "places"}
+            ]
+        }),
+        "events" => json!({
+            "name": "events",
+            "type_name": "event",
+            "id_prefix": "ev",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "start_time", "kind": "timestamp", "required": true},
+                {"name": "end_time", "kind": "timestamp"},
+                {"name": "place", "kind": "reference", "collection": "places"},
+                {"name": "attendees", "kind": "array", "of": {"kind": "reference", "collection": "people"}}
+            ]
+        }),
+        "receipts" => json!({
+            "name": "receipts",
+            "type_name": "receipt",
+            "id_prefix": "rc",
+            "fields": [
+                {"name": "merchant", "kind": "string", "required": true},
+                {"name": "purchase_time", "kind": "timestamp", "required": true},
+                {"name": "total", "kind": "money", "required": true},
+                {"name": "tax", "kind": "money"},
+                {"name": "line_item_count", "kind": "number"},
+                {"name": "attachment", "kind": "reference", "collection": "blobs"}
+            ]
+        }),
+        "transactions" => json!({
+            "name": "transactions",
+            "type_name": "transaction",
+            "id_prefix": "tx",
+            "fields": [
+                {"name": "description", "kind": "string", "required": true},
+                {"name": "post_time", "kind": "timestamp", "required": true},
+                {"name": "amount", "kind": "money", "required": true},
+                {"name": "account", "kind": "string"}
+            ]
+        }),
+        "tasks" => json!({
+            "name": "tasks",
+            "type_name": "task",
+            "id_prefix": "tk",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "list", "kind": "string"},
+                {"name": "done", "kind": "bool"},
+                {"name": "due_time", "kind": "timestamp"},
+                {"name": "complete_time", "kind": "timestamp"},
+                {"name": "assignees", "kind": "array", "of": {"kind": "reference", "collection": "people"}},
+                {"name": "notes", "kind": "string"}
+            ]
+        }),
+        "documents" => json!({
+            "name": "documents",
+            "type_name": "document",
+            "id_prefix": "dc",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "blob", "kind": "reference", "collection": "blobs"},
+                {"name": "kind", "kind": "string"}
+            ]
+        }),
+        other => panic!("unknown test collection: {other}"),
+    }
 }
 
 fn costco() -> Value {
@@ -312,6 +433,7 @@ async fn passkey_registration_and_sign_in() {
 #[tokio::test]
 async fn records_need_sign_in_and_record_who_changed_them() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts", "transactions"]).await;
     let r = hub.call("GET", "/v1/receipts", None, &[], None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 
@@ -402,6 +524,7 @@ async fn records_need_sign_in_and_record_who_changed_them() {
 #[tokio::test]
 async fn apps_only_touch_what_their_scopes_allow() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let reader = hub.app(&admin, "budget", &["receipts:read"]).await;
     hub.call(
         "POST",
@@ -524,6 +647,7 @@ async fn guests_claim_invites_on_a_few_devices() {
 #[tokio::test]
 async fn members_share_one_set_of_records() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let maya = hub.person(&admin, "maya", "member").await;
     hub.call(
         "POST",
@@ -578,6 +702,7 @@ async fn members_share_one_set_of_records() {
 #[tokio::test]
 async fn list_with_cel_filter_and_paging() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     for (amount, when) in [
         (214.37, "2026-11-14T18:00:00Z"),
         (412.88, "2026-10-09T17:30:00Z"),
@@ -611,6 +736,7 @@ async fn list_with_cel_filter_and_paging() {
 #[tokio::test]
 async fn errors_are_problem_details() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let r = hub
         .call("GET", "/v1/receipts/nope", Some(&admin), &[], None)
         .await;
@@ -709,6 +835,7 @@ async fn access_changes_are_logged_and_attempts_are_limited() {
 #[tokio::test]
 async fn files_upload_and_download() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["photos"]).await;
     let photos = hub
         .app(&admin, "photos", &["blobs:write", "photos:write"])
         .await;
@@ -786,6 +913,7 @@ async fn files_upload_and_download() {
 #[tokio::test]
 async fn apps_only_write_their_own_extension_fields() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let shopping = hub.app(&admin, "shopping", &["receipts:write"]).await;
     let finance = hub.app(&admin, "finance", &["receipts:write"]).await;
     let r = hub
@@ -966,6 +1094,7 @@ async fn install(hub: &TestHub, admin: &str, bundle: Value) {
 #[tokio::test]
 async fn handlers_run_on_demand_with_the_apps_permissions() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts", "events"]).await;
     let handler = r#"
         function run(event) {
           const { results } = homestead.records.list("receipts", { filter: "total.amount > 100" });
@@ -1027,6 +1156,7 @@ async fn handlers_run_on_demand_with_the_apps_permissions() {
 #[tokio::test]
 async fn triggers_fire_when_records_change() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let handler = r#"
         function run(event) {
           homestead.records.update(event.path, { ext: { tagger: { big: event.record.total.amount > 100 } } });
@@ -1380,6 +1510,7 @@ async fn guests_go_from_invite_link_to_a_shared_page() {
 #[tokio::test]
 async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     install(
         &hub,
         &admin,
@@ -1544,6 +1675,7 @@ async fn apps_notify_people_through_the_outbox() {
 #[tokio::test]
 async fn sandboxes_are_separate_homesteads_with_sample_data() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["events", "receipts"]).await;
     install(
         &hub,
         &admin,
@@ -1644,6 +1776,7 @@ async fn sandboxes_are_separate_homesteads_with_sample_data() {
 #[tokio::test]
 async fn agents_propose_changes_and_admins_approve_or_undo_them() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let steward = hub
         .app(&admin, "steward", &["receipts:read", "proposals:write"])
         .await;
@@ -1767,6 +1900,7 @@ async fn agents_propose_changes_and_admins_approve_or_undo_them() {
 #[tokio::test]
 async fn a_failed_proposal_changes_nothing() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     hub.call(
         "POST",
         "/v1/receipts?id=r1",
@@ -1913,6 +2047,7 @@ async fn tool(hub: &TestHub, token: &str, name: &str, args: Value) -> (bool, Val
 #[tokio::test]
 async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let agent = hub
         .app(
             &admin,
@@ -2183,6 +2318,7 @@ async fn the_desktop_app_signs_in_locally_and_manages_the_homestead() {
     let body: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let admin = body["token"].as_str().unwrap().to_string();
+    hub.register_types(&admin, &["receipts"]).await;
 
     let r = hub
         .call(
@@ -2284,6 +2420,7 @@ async fn page_token(hub: &TestHub, app: &str, session: &str) -> String {
 #[tokio::test]
 async fn apps_get_tasks_state_and_page_runs() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["tasks"]).await;
     let handler = r#"
         function run(event) {
           const n = (homestead.state.get().runs || 0) + 1;
@@ -2462,6 +2599,7 @@ async fn apps_get_tasks_state_and_page_runs() {
 #[tokio::test]
 async fn failing_triggers_retry_once_then_tell_admins() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     install(
         &hub,
         &admin,
@@ -2549,6 +2687,7 @@ async fn the_console_is_served_at_the_root_but_not_on_app_origins() {
 #[tokio::test]
 async fn the_steward_reviews_installs_and_proposes_merges() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts", "places", "events"]).await;
 
     // Install reviews.
     let tagger = bundle(
@@ -2755,6 +2894,7 @@ async fn the_steward_reviews_installs_and_proposes_merges() {
 #[tokio::test]
 async fn recovery_keys_backups_and_moving_to_a_new_computer() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     hub.call(
         "POST",
         "/v1/receipts?id=r1",
@@ -2886,6 +3026,7 @@ async fn recovery_keys_backups_and_moving_to_a_new_computer() {
 #[tokio::test]
 async fn native_apps_sync_from_the_change_feed() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts", "places"]).await;
     let app = hub.app(&admin, "phone", &["receipts:read"]).await;
     let start = hub.call("GET", "/v1/changes", Some(&app), &[], None).await;
     let cursor = start.body["next_cursor"].as_str().unwrap().to_string();
@@ -3086,6 +3227,8 @@ fn example(name: &str) -> Value {
 #[tokio::test]
 async fn the_example_apps_install_and_work_on_sample_data() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["places", "events", "receipts", "tasks", "photos"])
+        .await;
     let r = hub
         .call("POST", "/v1/sandboxes", Some(&admin), &[], Some(json!({})))
         .await;
@@ -3395,6 +3538,7 @@ async fn agents_connect_by_signing_in_with_oauth() {
     use base64::Engine;
     use sha2::Digest;
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["receipts"]).await;
     let maya = hub.person(&admin, "maya", "member").await;
     let june = hub.person(&admin, "june", "guest").await;
     let get = |path: &str, host: &str| {
@@ -3766,6 +3910,7 @@ async fn connect_app(
 #[tokio::test]
 async fn phone_apps_connect_and_an_admin_allows_each_app_once() {
     let (hub, admin) = TestHub::set_up().await;
+    hub.register_types(&admin, &["tasks"]).await;
     let maya = hub.person(&admin, "maya", "member").await;
     let sam = hub.person(&admin, "sam", "member").await;
     let client = publish_app(json!(["tasks:write", "notifications:write"])).await;
@@ -4678,5 +4823,272 @@ async fn home_wifi_lan_mode_computes_mdns_urls_qr_codes_and_tailscale_is_admin_o
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(r.body.get("installed").and_then(Value::as_bool).is_some());
 }
+
+#[tokio::test]
+async fn fresh_homestead_types_only_lists_people_and_admin_registers_custom_collection() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+
+    // Fresh Homestead starts with ONLY `people` in /v1/types.
+    let r = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let types = r.body["results"].as_array().unwrap();
+    assert_eq!(types.len(), 1, "{types:?}");
+    assert_eq!(types[0]["name"], "people");
+
+    // Non-admin cannot register types.
+    let recipe_spec = json!({
+        "name": "recipes",
+        "type_name": "recipe",
+        "description": "Family recipes",
+        "fields": [
+            {"name": "title", "kind": "string", "required": true},
+            {"name": "author", "kind": "reference", "collection": "people"},
+            {"name": "photo", "kind": "reference", "collection": "blobs"},
+            {
+                "name": "meta",
+                "kind": "object",
+                "fields": [
+                    {"name": "cooked_time", "kind": "timestamp"},
+                    {"name": "cost", "kind": "money"}
+                ]
+            },
+            {
+                "name": "ingredients",
+                "kind": "array",
+                "of": {
+                    "kind": "object",
+                    "fields": [
+                        {"name": "item", "kind": "string", "required": true},
+                        {"name": "quantity", "kind": "string"}
+                    ]
+                }
+            }
+        ]
+    });
+    let r = hub
+        .call("POST", "/v1/types", Some(&maya), &[], Some(recipe_spec.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+
+    // Reserved names are rejected with 400.
+    for reserved in ["people", "bindings", "apps", "blobs"] {
+        let r = hub
+            .call(
+                "POST",
+                "/v1/types",
+                Some(&admin),
+                &[],
+                Some(json!({"name": reserved, "type_name": "x", "fields": []})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{reserved}: {}", r.body);
+    }
+
+    // Admin registers custom `recipes` collection; `id_prefix` auto-derived as "re".
+    let r = hub
+        .call("POST", "/v1/types", Some(&admin), &[], Some(recipe_spec.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["name"], "recipes");
+    assert_eq!(r.body["id_prefix"], "re");
+    assert_eq!(r.body["description"], "Family recipes");
+
+    // Duplicate registration returns 409 Conflict.
+    let r = hub
+        .call("POST", "/v1/types", Some(&admin), &[], Some(recipe_spec))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+
+    // GET /v1/types now returns `people` and `recipes`.
+    let r = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let names: Vec<&str> = r.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["people", "recipes"]);
+
+    // Full HTTP CRUD + nested timestamp normalization + CEL filter + ETag + delete/undelete + revisions + changes + stats.
+    let blob_path = upload(&hub, &admin, b"chili-photo").await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Chili",
+                "author": "people/alex",
+                "photo": blob_path,
+                "meta": {
+                    "cooked_time": "2026-10-09T10:30:00-07:00",
+                    "cost": {"amount": 24.50, "currency_code": "USD"}
+                },
+                "ingredients": [
+                    {"item": "beans", "quantity": "2 cans"},
+                    {"item": "tomatoes"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let recipe_id = r.body["id"].as_str().unwrap().to_string();
+    assert!(recipe_id.starts_with("re"));
+    assert_eq!(r.etag.as_deref(), Some("\"r1\""));
+    assert_eq!(r.body["meta"]["cooked_time"], "2026-10-09T17:30:00Z");
+
+    let r = hub
+        .call(
+            "GET",
+            "/v1/recipes?filter=meta.cost.amount%20%3E%2020",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
+
+    let r = hub
+        .call(
+            "PATCH",
+            &format!("/v1/recipes/{recipe_id}"),
+            Some(&admin),
+            &[("if-match", "\"r1\"")],
+            Some(json!({"title": "Spicy Chili"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["title"], "Spicy Chili");
+    assert_eq!(r.etag.as_deref(), Some("\"r2\""));
+
+    let r = hub
+        .call(
+            "DELETE",
+            &format!("/v1/recipes/{recipe_id}"),
+            Some(&admin),
+            &[("if-match", "\"r2\"")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/recipes/{recipe_id}:undelete"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    let r = hub
+        .call(
+            "GET",
+            &format!("/v1/recipes/{recipe_id}/revisions"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["results"].as_array().unwrap().len(), 4);
+
+    let r = hub
+        .call("GET", "/v1/changes?since=0", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let expected_path = format!("recipes/{recipe_id}");
+    assert!(
+        r.body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["path"] == expected_path),
+        "{}",
+        r.body
+    );
+
+    let r = hub
+        .call("GET", "/v1/homestead/stats", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["collections"]["recipes"], 1);
+
+    // Backup & restore preserves dynamic `recipes` schema and record.
+    let key = hub
+        .call(
+            "POST",
+            "/v1/homestead:createRecoveryKey",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await
+        .body["recovery_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let backup_info = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], None)
+        .await;
+    assert_eq!(backup_info.status, StatusCode::OK, "{}", backup_info.body);
+    let backup_name = backup_info.body["name"].as_str().unwrap();
+    let backup_res = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/backups/{backup_name}:download"))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(backup_res.status(), StatusCode::OK);
+    let backup_bytes = backup_res.into_body().collect().await.unwrap().to_bytes();
+
+    let fresh = TestHub::new();
+    let restore_res = raw(
+        &fresh,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/homestead:restore")
+            .header("x-setup-code", SETUP_CODE)
+            .header("x-recovery-key", &key)
+            .body(Body::from(backup_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(restore_res.status(), StatusCode::OK);
+
+    let r = fresh
+        .call("GET", "/v1/types", Some(&admin), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let restored_names: Vec<&str> = r.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(restored_names, ["people", "recipes"]);
+
+    let r = fresh
+        .call(
+            "GET",
+            &format!("/v1/recipes/{recipe_id}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["title"], "Spicy Chili");
+}
+
 
 

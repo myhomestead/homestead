@@ -48,7 +48,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use homestead_core::{collections, Access, Error, ListParams, Resource};
+use homestead_core::{Access, Collection, Error, ListParams, Resource};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -128,7 +128,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/steward-settings",
             get(steward::get_settings).patch(steward::set_settings),
         )
-        .route("/v1/types", get(list_types))
+        .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/examples", get(auth::list_examples))
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(
@@ -427,8 +427,23 @@ pub(crate) fn ok_json(value: impl serde::Serialize) -> ApiResult {
     Ok(Json(value).into_response())
 }
 
-async fn list_types(Auth(_): Auth) -> Json<Value> {
-    Json(json!({ "results": collections() }))
+async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {
+    ok_json(json!({ "results": hub.store.collections()? }))
+}
+
+async fn create_type(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = parse_json(&body)?;
+    let spec: Collection = serde_json::from_value(body)
+        .map_err(|e| ApiError(Error::invalid(format!("collection spec isn't valid: {e}"))))?;
+    let created = hub.store.register_collection(&spec, &who.path())?;
+    hub.store
+        .log_auth(&who.path(), "type.create", &format!("types/{}", created.name))?;
+    ok_json(created)
 }
 
 #[derive(Deserialize, Default)]

@@ -17,6 +17,22 @@ async fn start_hub() -> (String, String) {
         .complete_setup("Test Homestead", "alex", "Alex")
         .unwrap()
         .token;
+    let tasks: homestead_core::Collection = serde_json::from_value(json!({
+        "name": "tasks",
+        "type_name": "task",
+        "id_prefix": "tk",
+        "fields": [
+            {"name": "title", "kind": "string", "required": true},
+            {"name": "list", "kind": "string"},
+            {"name": "done", "kind": "bool"},
+            {"name": "due_time", "kind": "timestamp"},
+            {"name": "complete_time", "kind": "timestamp"},
+            {"name": "assignees", "kind": "array", "of": {"kind": "reference", "collection": "people"}},
+            {"name": "notes", "kind": "string"}
+        ]
+    }))
+    .unwrap();
+    store.register_collection(&tasks, "people/alex").unwrap();
     let hub = Hub::new(
         store,
         Config {

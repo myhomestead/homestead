@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::app::{Files, Manifest};
 use crate::proposal::Change;
-use crate::schema::{self, Kind};
+use crate::schema::Kind;
 use crate::store::{ListParams, Resource, Store};
 use crate::Result;
 
@@ -251,7 +251,7 @@ fn identity(r: &Resource) -> Option<(String, &'static str)> {
 /// the same owner are paired; the older record is kept.
 pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
     let mut out = Vec::new();
-    for coll in schema::collections() {
+    for coll in store.collections()? {
         if coll.name == "people" {
             continue;
         }
@@ -259,7 +259,7 @@ pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
         let mut token = None;
         loop {
             let page = store.list(
-                coll.name,
+                &coll.name,
                 &ListParams {
                     max_page_size: Some(500),
                     page_token: token.take(),
@@ -300,13 +300,13 @@ pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
 /// join lists, carry over apps' fields, point other records at `keep`, and
 /// delete `drop` (softly, so it can be restored).
 pub fn merge_changes(store: &Store, d: &Duplicate) -> Result<Vec<Change>> {
-    let coll = schema::collection(&d.keep.collection)?;
+    let coll = store.collection(&d.keep.collection)?;
     let mut patch = Map::new();
     for f in &coll.fields {
-        let (k, v) = (d.keep.data.get(f.name), d.drop.data.get(f.name));
+        let (k, v) = (d.keep.data.get(&f.name), d.drop.data.get(&f.name));
         match (k, v) {
             (None | Some(Value::Null), Some(v)) if !v.is_null() => {
-                patch.insert(f.name.into(), v.clone());
+                patch.insert(f.name.clone(), v.clone());
             }
             (Some(Value::Array(a)), Some(Value::Array(b))) => {
                 let mut joined = a.clone();
@@ -316,7 +316,7 @@ pub fn merge_changes(store: &Store, d: &Duplicate) -> Result<Vec<Change>> {
                     }
                 }
                 if joined.len() != a.len() {
-                    patch.insert(f.name.into(), Value::Array(joined));
+                    patch.insert(f.name.clone(), Value::Array(joined));
                 }
             }
             _ => {}
@@ -362,14 +362,18 @@ pub fn merge_changes(store: &Store, d: &Duplicate) -> Result<Vec<Change>> {
 fn repoint(store: &Store, from: &str, to: &str) -> Result<Vec<Change>> {
     let target = from.split('/').next().unwrap_or("");
     let mut out = Vec::new();
-    for coll in schema::collections() {
+    for coll in store.collections()? {
         let fields: Vec<(&str, bool)> = coll
             .fields
             .iter()
             .filter_map(|f| match &f.kind {
-                Kind::Reference { collection } if *collection == target => Some((f.name, false)),
+                Kind::Reference { collection } if collection == target => {
+                    Some((f.name.as_str(), false))
+                }
                 Kind::Array { of } => match of.as_ref() {
-                    Kind::Reference { collection } if *collection == target => Some((f.name, true)),
+                    Kind::Reference { collection } if collection == target => {
+                        Some((f.name.as_str(), true))
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -382,7 +386,7 @@ fn repoint(store: &Store, from: &str, to: &str) -> Result<Vec<Change>> {
                 format!("{field} == \"{from}\"")
             };
             let page = store.list(
-                coll.name,
+                &coll.name,
                 &ListParams {
                     filter: Some(filter),
                     max_page_size: Some(500),
@@ -395,7 +399,7 @@ fn repoint(store: &Store, from: &str, to: &str) -> Result<Vec<Change>> {
                 Err(_) => {
                     store
                         .list(
-                            coll.name,
+                            &coll.name,
                             &ListParams {
                                 max_page_size: Some(500),
                                 ..Default::default()
@@ -434,10 +438,11 @@ fn repoint(store: &Store, from: &str, to: &str) -> Result<Vec<Change>> {
 }
 
 /// A short title and summary for a merge, without a model.
-pub fn describe(d: &Duplicate) -> (String, String) {
-    let kind = schema::collection(&d.keep.collection)
+pub fn describe(store: &Store, d: &Duplicate) -> (String, String) {
+    let kind = store
+        .collection(&d.keep.collection)
         .map(|c| c.type_name)
-        .unwrap_or("record");
+        .unwrap_or_else(|_| "record".into());
     let label = |r: &Resource| -> String {
         [
             "merchant",
@@ -504,6 +509,7 @@ mod tests {
     #[test]
     fn finds_and_merges_duplicate_receipts() {
         let store = Store::open_in_memory().unwrap();
+        crate::schema::test_schemas::register(&store, &["receipts", "transactions"]);
         let receipt = |amount: f64, note: Option<&str>| {
             let mut v = json!({"merchant": "Costco", "purchase_time": "2026-11-12T18:00:00Z", "total": {"amount": amount, "currency_code": "USD"}});
             if let Some(n) = note {
@@ -552,6 +558,7 @@ mod tests {
     #[test]
     fn merges_repoint_references() {
         let store = Store::open_in_memory().unwrap();
+        crate::schema::test_schemas::register(&store, &["places", "events"]);
         store
             .create(
                 "places",

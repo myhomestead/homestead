@@ -227,7 +227,12 @@ impl Manifest {
                 parse_schedule(s)?;
             }
             for t in &h.triggers {
-                schema::collection(&t.collection)?;
+                if !schema::is_valid_collection_ref(&t.collection) {
+                    return Err(Error::invalid(format!(
+                        "handler {} trigger collection \"{}\" isn't a valid collection name",
+                        h.id, t.collection
+                    )));
+                }
                 if t.on.is_empty()
                     || t.on
                         .iter()
@@ -789,12 +794,12 @@ impl Store {
     pub fn export_app_data(&self, app_id: &str) -> Result<Value> {
         let app = self.app(app_id)?;
         let mut records = Vec::new();
-        for coll in crate::schema::collections() {
+        for coll in self.collections()? {
             for ns in &app.extensions {
                 let mut token = None;
                 loop {
                     let page = self.list(
-                        coll.name,
+                        &coll.name,
                         &ListParams {
                             filter: Some(format!("ext.{ns} != null")),
                             max_page_size: Some(500),
@@ -825,11 +830,11 @@ impl Store {
         let app = self.app(app_id)?;
         let mut stripped = 0;
         if delete_data {
-            for coll in crate::schema::collections() {
+            for coll in self.collections()? {
                 for ns in &app.extensions {
                     loop {
                         let page = self.list(
-                            coll.name,
+                            &coll.name,
                             &ListParams {
                                 filter: Some(format!("ext.{ns} != null")),
                                 max_page_size: Some(500),
@@ -840,7 +845,13 @@ impl Store {
                             break;
                         }
                         for r in page.results {
-                            self.update(coll.name, &r.id, json!({"ext": {ns: null}}), None, actor)?;
+                            self.update(
+                                &coll.name,
+                                &r.id,
+                                json!({"ext": {ns: null}}),
+                                None,
+                                actor,
+                            )?;
                             stripped += 1;
                         }
                     }
@@ -919,6 +930,7 @@ mod install_tests {
     #[test]
     fn uninstall_can_strip_the_apps_fields() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["events"]);
         store
             .install_app(&files("1.0.0", &["events:write"]), "people/alex")
             .unwrap();

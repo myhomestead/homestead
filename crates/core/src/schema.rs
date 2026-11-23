@@ -1,21 +1,79 @@
-//! The v1 core types: the shared shapes every app agrees on.
+//! Dynamic collection schemas and the sole built-in record collection (`people`).
 //!
-//! Each collection holds one type. A record's top level may only hold that
-//! type's fields; anything app-specific goes under `ext.<app namespace>`.
-//! The fields here are a first draft to refine with real apps.
+//! Each collection holds one schema. A record's top level may only hold that
+//! collection's fields; anything app-specific goes under `ext.<app namespace>`.
+//! Custom collections are persisted in SQLite (`collections` table) and
+//! registered dynamically via [`crate::Store::register_collection`].
 
-use serde::Serialize;
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{ids, timefmt, Error, Result};
 
-#[derive(Debug, Clone, Serialize)]
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS collections (
+    name         TEXT PRIMARY KEY,
+    type_name    TEXT NOT NULL,
+    id_prefix    TEXT NOT NULL,
+    description  TEXT NOT NULL DEFAULT '',
+    fields       TEXT NOT NULL,
+    created_by   TEXT NOT NULL,
+    create_time  TEXT NOT NULL,
+    update_time  TEXT NOT NULL
+);
+"#;
+
+pub const MAX_IDENT_LEN: usize = 48;
+const MAX_KIND_DEPTH: usize = 16;
+
+/// System/API route prefixes that cannot be registered as custom collections.
+pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
+    "people",
+    "blobs",
+    "apps",
+    "invites",
+    "sessions",
+    "shares",
+    "notifications",
+    "proposals",
+    "sandboxes",
+    "backups",
+    "changes",
+    "types",
+    "examples",
+    "bindings",
+    "homestead",
+    "oauth",
+    "registry",
+    "auth-events",
+    "access-log",
+    "app-approvals",
+    "agent-connections",
+    "oauth-requests",
+    "agent-tasks",
+];
+
+/// Top-level record envelope keys managed by `Store` / `Resource::to_json`.
+pub const RESERVED_FIELD_NAMES: &[&str] = &[
+    "path",
+    "id",
+    "owner",
+    "create_time",
+    "update_time",
+    "delete_time",
+    "etag",
+    "ext",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Kind {
     String,
     /// A string limited to a fixed set of values.
     Enum {
-        values: &'static [&'static str],
+        values: Vec<String>,
     },
     Number,
     Bool,
@@ -25,188 +83,262 @@ pub enum Kind {
     Money,
     /// A resource path into the named collection, such as `people/june`.
     Reference {
-        collection: &'static str,
+        collection: String,
     },
     Array {
         of: Box<Kind>,
     },
+    /// A nested structured object with its own typed fields.
+    Object {
+        fields: Vec<Field>,
+    },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Field {
-    pub name: &'static str,
+    pub name: String,
     #[serde(flatten)]
     pub kind: Kind,
+    #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub description: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Collection {
-    /// Plural collection identifier used in paths, such as `receipts`.
-    pub name: &'static str,
-    /// Singular type name, such as `receipt`.
-    pub type_name: &'static str,
-    /// Two-letter prefix for generated IDs.
-    pub id_prefix: &'static str,
+    /// Plural collection identifier used in paths, such as `recipes`.
+    pub name: String,
+    /// Singular type name, such as `recipe`. Defaults to `name` when omitted.
+    #[serde(default)]
+    pub type_name: String,
+    /// Two-letter prefix for generated IDs (derived from `name` if empty).
+    #[serde(default)]
+    pub id_prefix: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
     pub fields: Vec<Field>,
 }
 
-const fn f(name: &'static str, kind: Kind, required: bool) -> Field {
-    Field {
-        name,
-        kind,
-        required,
+/// The sole built-in record collection (platform primitive for identity,
+/// roles, passkeys, invites, and sharing).
+pub fn people_collection() -> Collection {
+    Collection {
+        name: "people".into(),
+        type_name: "person".into(),
+        id_prefix: "pe".into(),
+        description: "Household members and guests".into(),
+        fields: vec![
+            Field {
+                name: "display_name".into(),
+                kind: Kind::String,
+                required: true,
+                description: String::new(),
+            },
+            Field {
+                name: "role".into(),
+                kind: Kind::Enum {
+                    values: vec!["admin".into(), "member".into(), "guest".into()],
+                },
+                required: true,
+                description: String::new(),
+            },
+            Field {
+                name: "email".into(),
+                kind: Kind::String,
+                required: false,
+                description: String::new(),
+            },
+            Field {
+                name: "phone".into(),
+                kind: Kind::String,
+                required: false,
+                description: String::new(),
+            },
+        ],
     }
 }
 
-fn reference_array(collection: &'static str) -> Kind {
-    Kind::Array {
-        of: Box::new(Kind::Reference { collection }),
+/// Checks AEP-122 snake_case identifier syntax: 1..=48 lowercase ASCII
+/// letters, digits, or underscores, starting with a lowercase ASCII letter.
+pub fn is_identifier(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_IDENT_LEN
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Validates a custom collection name (AEP-122 syntax and not reserved).
+pub fn validate_collection_name(name: &str) -> Result<()> {
+    if RESERVED_COLLECTION_NAMES.contains(&name) {
+        return Err(Error::invalid(format!(
+            "collection name \"{name}\" is reserved"
+        )));
+    }
+    if !is_identifier(name) {
+        return Err(Error::invalid(format!(
+            "collection name \"{name}\" must be 1-{MAX_IDENT_LEN} lowercase letters, digits, or underscores starting with a letter"
+        )));
+    }
+    Ok(())
+}
+
+/// True if `name` is a valid record collection name for scopes or triggers:
+/// either built-in `"people"` or a valid non-reserved custom collection name.
+pub fn is_valid_collection_ref(name: &str) -> bool {
+    name == "people" || validate_collection_name(name).is_ok()
+}
+
+/// Derives a valid 2-letter lowercase ASCII `id_prefix` from a collection name.
+pub fn derive_id_prefix(name: &str) -> String {
+    let mut letters: String = name
+        .chars()
+        .filter(|c| c.is_ascii_lowercase())
+        .take(2)
+        .collect();
+    while letters.len() < 2 {
+        letters.push('x');
+    }
+    letters
+}
+
+/// Validates a custom collection specification before registration or update.
+pub fn validate_collection_spec(spec: &Collection) -> Result<()> {
+    validate_collection_name(&spec.name)?;
+    if !spec.type_name.is_empty() && !is_identifier(&spec.type_name) {
+        return Err(Error::invalid(format!(
+            "type_name \"{}\" must be 1-{MAX_IDENT_LEN} lowercase letters, digits, or underscores starting with a letter",
+            spec.type_name
+        )));
+    }
+    if !spec.id_prefix.is_empty()
+        && !(spec.id_prefix.len() == 2
+            && spec.id_prefix.bytes().all(|b| b.is_ascii_lowercase()))
+    {
+        return Err(Error::invalid(format!(
+            "id_prefix \"{}\" must be 2 lowercase ASCII letters",
+            spec.id_prefix
+        )));
+    }
+    validate_fields(&spec.fields, true, 0)
+}
+
+/// Validates a collection spec and fills in derived defaults (`id_prefix`, `type_name`).
+pub fn normalize_collection_spec(spec: &Collection) -> Result<Collection> {
+    validate_collection_spec(spec)?;
+    let mut out = spec.clone();
+    if out.type_name.is_empty() {
+        out.type_name = out.name.clone();
+    }
+    if out.id_prefix.is_empty() {
+        out.id_prefix = derive_id_prefix(&out.name);
+    }
+    Ok(out)
+}
+
+fn validate_fields(fields: &[Field], top_level: bool, depth: usize) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for field in fields {
+        if !is_identifier(&field.name) {
+            return Err(Error::invalid(format!(
+                "field name \"{}\" must be 1-{MAX_IDENT_LEN} lowercase letters, digits, or underscores starting with a letter",
+                field.name
+            )));
+        }
+        if top_level && RESERVED_FIELD_NAMES.contains(&field.name.as_str()) {
+            return Err(Error::invalid(format!(
+                "field name \"{}\" is reserved",
+                field.name
+            )));
+        }
+        if !seen.insert(field.name.as_str()) {
+            return Err(Error::invalid(format!(
+                "duplicate field name \"{}\"",
+                field.name
+            )));
+        }
+        validate_kind(&field.kind, &field.name, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn validate_kind(kind: &Kind, at: &str, depth: usize) -> Result<()> {
+    if depth > MAX_KIND_DEPTH {
+        return Err(Error::invalid(format!(
+            "field \"{at}\" nesting exceeds maximum depth of {MAX_KIND_DEPTH}"
+        )));
+    }
+    match kind {
+        Kind::String | Kind::Number | Kind::Bool | Kind::Timestamp | Kind::Money => Ok(()),
+        Kind::Enum { values } => {
+            if values.is_empty() {
+                return Err(Error::invalid(format!(
+                    "enum field \"{at}\" must list at least one value"
+                )));
+            }
+            let mut seen: HashSet<&str> = HashSet::new();
+            for v in values {
+                if v.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "enum field \"{at}\" cannot contain an empty value"
+                    )));
+                }
+                if !seen.insert(v.as_str()) {
+                    return Err(Error::invalid(format!(
+                        "enum field \"{at}\" has duplicate value \"{v}\""
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Kind::Reference { collection } => {
+            if !is_identifier(collection) {
+                return Err(Error::invalid(format!(
+                    "reference field \"{at}\" target \"{collection}\" is not a valid collection identifier"
+                )));
+            }
+            Ok(())
+        }
+        Kind::Array { of } => validate_kind(of, at, depth + 1),
+        Kind::Object { fields } => {
+            if fields.is_empty() {
+                return Err(Error::invalid(format!(
+                    "object field \"{at}\" must define at least one subfield"
+                )));
+            }
+            validate_fields(fields, false, depth + 1)
+        }
     }
 }
 
-pub fn collections() -> Vec<Collection> {
-    use Kind::*;
-    vec![
-        Collection {
-            name: "people",
-            type_name: "person",
-            id_prefix: "pe",
-            fields: vec![
-                f("display_name", String, true),
-                f(
-                    "role",
-                    Enum {
-                        values: &["admin", "member", "guest"],
-                    },
-                    true,
-                ),
-                f("email", String, false),
-                f("phone", String, false),
-            ],
-        },
-        Collection {
-            name: "photos",
-            type_name: "photo",
-            id_prefix: "ph",
-            fields: vec![
-                f(
-                    "blob",
-                    Reference {
-                        collection: "blobs",
-                    },
-                    true,
-                ),
-                f("capture_time", Timestamp, false),
-                f("caption", String, false),
-                f("people", reference_array("people"), false),
-                f(
-                    "place",
-                    Reference {
-                        collection: "places",
-                    },
-                    false,
-                ),
-            ],
-        },
-        Collection {
-            name: "events",
-            type_name: "event",
-            id_prefix: "ev",
-            fields: vec![
-                f("title", String, true),
-                f("start_time", Timestamp, true),
-                f("end_time", Timestamp, false),
-                f(
-                    "place",
-                    Reference {
-                        collection: "places",
-                    },
-                    false,
-                ),
-                f("attendees", reference_array("people"), false),
-            ],
-        },
-        Collection {
-            name: "receipts",
-            type_name: "receipt",
-            id_prefix: "rc",
-            fields: vec![
-                f("merchant", String, true),
-                f("purchase_time", Timestamp, true),
-                f("total", Money, true),
-                f("tax", Money, false),
-                f("line_item_count", Number, false),
-                f(
-                    "attachment",
-                    Reference {
-                        collection: "blobs",
-                    },
-                    false,
-                ),
-            ],
-        },
-        Collection {
-            name: "transactions",
-            type_name: "transaction",
-            id_prefix: "tx",
-            fields: vec![
-                f("description", String, true),
-                f("post_time", Timestamp, true),
-                f("amount", Money, true),
-                f("account", String, false),
-            ],
-        },
-        Collection {
-            name: "places",
-            type_name: "place",
-            id_prefix: "pl",
-            fields: vec![
-                f("display_name", String, true),
-                f("address", String, false),
-                f("latitude", Number, false),
-                f("longitude", Number, false),
-            ],
-        },
-        Collection {
-            name: "tasks",
-            type_name: "task",
-            id_prefix: "tk",
-            fields: vec![
-                f("title", String, true),
-                // Which list it's on, such as "Groceries" or "Chores".
-                f("list", String, false),
-                f("done", Bool, false),
-                f("due_time", Timestamp, false),
-                f("complete_time", Timestamp, false),
-                f("assignees", reference_array("people"), false),
-                f("notes", String, false),
-            ],
-        },
-        Collection {
-            name: "documents",
-            type_name: "document",
-            id_prefix: "dc",
-            fields: vec![
-                f("title", String, true),
-                f(
-                    "blob",
-                    Reference {
-                        collection: "blobs",
-                    },
-                    false,
-                ),
-                f("kind", String, false),
-            ],
-        },
-    ]
-}
-
-pub fn collection(name: &str) -> Result<Collection> {
-    collections()
-        .into_iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| Error::NotFound(format!("no collection named \"{name}\"")))
+/// Collects every `Kind::Reference` target collection name recursively from a collection.
+pub fn reference_targets(coll: &Collection) -> Vec<&str> {
+    fn walk_kind<'a>(kind: &'a Kind, out: &mut Vec<&'a str>) {
+        match kind {
+            Kind::Reference { collection } => out.push(collection.as_str()),
+            Kind::Array { of } => walk_kind(of, out),
+            Kind::Object { fields } => {
+                for f in fields {
+                    walk_kind(&f.kind, out);
+                }
+            }
+            Kind::String
+            | Kind::Enum { .. }
+            | Kind::Number
+            | Kind::Bool
+            | Kind::Timestamp
+            | Kind::Money => {}
+        }
+    }
+    let mut out = Vec::new();
+    for f in &coll.fields {
+        walk_kind(&f.kind, &mut out);
+    }
+    out
 }
 
 /// For now there's one set of data: every record belongs to the whole
@@ -231,7 +363,7 @@ impl Collection {
     /// Checks a record's fields and normalizes timestamps in place.
     pub fn validate(&self, data: &mut Map<String, Value>) -> Result<()> {
         for key in data.keys() {
-            if key != "ext" && !self.fields.iter().any(|f| f.name == key) {
+            if key != "ext" && !self.fields.iter().any(|f| f.name == *key) {
                 return Err(Error::invalid(format!(
                     "{} has no field \"{key}\"; put app-specific fields under ext.<app>",
                     self.type_name
@@ -239,7 +371,7 @@ impl Collection {
             }
         }
         for field in &self.fields {
-            match data.get_mut(field.name) {
+            match data.get_mut(&field.name) {
                 None | Some(Value::Null) => {
                     if field.required {
                         return Err(Error::invalid(format!(
@@ -247,7 +379,7 @@ impl Collection {
                             self.type_name, field.name
                         )));
                     }
-                    data.remove(field.name);
+                    data.remove(&field.name);
                 }
                 Some(value) => check(
                     &field.kind,
@@ -280,7 +412,7 @@ fn check(kind: &Kind, value: &mut Value, at: &str) -> Result<()> {
             .then_some(())
             .ok_or_else(|| bad("a string")),
         Kind::Enum { values } => match value.as_str() {
-            Some(s) if values.contains(&s) => Ok(()),
+            Some(s) if values.iter().any(|v| v == s) => Ok(()),
             _ => Err(bad(&format!("one of {}", values.join(", ")))),
         },
         Kind::Number => value
@@ -313,7 +445,10 @@ fn check(kind: &Kind, value: &mut Value, at: &str) -> Result<()> {
         }
         Kind::Reference { collection } => {
             let s = value.as_str().ok_or_else(|| bad("a resource path"))?;
-            match s.strip_prefix(collection).and_then(|r| r.strip_prefix('/')) {
+            match s
+                .strip_prefix(collection.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+            {
                 Some(id) if ids::validate(id).is_ok() => Ok(()),
                 _ => Err(bad(&format!("a path like \"{collection}/<id>\""))),
             }
@@ -325,6 +460,240 @@ fn check(kind: &Kind, value: &mut Value, at: &str) -> Result<()> {
             }
             Ok(())
         }
+        Kind::Object { fields } => {
+            let obj = value.as_object_mut().ok_or_else(|| bad("an object"))?;
+            for key in obj.keys() {
+                if !fields.iter().any(|f| f.name == *key) {
+                    return Err(Error::invalid(format!("{at} has no field \"{key}\"")));
+                }
+            }
+            for field in fields {
+                let field_at = format!("{at}.{}", field.name);
+                match obj.get_mut(&field.name) {
+                    None | Some(Value::Null) => {
+                        if field.required {
+                            return Err(Error::invalid(format!("{field_at} is required")));
+                        }
+                        obj.remove(&field.name);
+                    }
+                    Some(v) => check(&field.kind, v, &field_at)?,
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_schemas {
+    use super::*;
+    use crate::Store;
+
+    fn f(name: &str, kind: Kind, required: bool) -> Field {
+        Field {
+            name: name.into(),
+            kind,
+            required,
+            description: String::new(),
+        }
+    }
+
+    fn ref_array(collection: &str) -> Kind {
+        Kind::Array {
+            of: Box::new(Kind::Reference {
+                collection: collection.into(),
+            }),
+        }
+    }
+
+    pub(crate) fn places() -> Collection {
+        Collection {
+            name: "places".into(),
+            type_name: "place".into(),
+            id_prefix: "pl".into(),
+            description: String::new(),
+            fields: vec![
+                f("display_name", Kind::String, true),
+                f("address", Kind::String, false),
+                f("latitude", Kind::Number, false),
+                f("longitude", Kind::Number, false),
+            ],
+        }
+    }
+
+    pub(crate) fn photos() -> Collection {
+        Collection {
+            name: "photos".into(),
+            type_name: "photo".into(),
+            id_prefix: "ph".into(),
+            description: String::new(),
+            fields: vec![
+                f(
+                    "blob",
+                    Kind::Reference {
+                        collection: "blobs".into(),
+                    },
+                    true,
+                ),
+                f("capture_time", Kind::Timestamp, false),
+                f("caption", Kind::String, false),
+                f("people", ref_array("people"), false),
+                f(
+                    "place",
+                    Kind::Reference {
+                        collection: "places".into(),
+                    },
+                    false,
+                ),
+            ],
+        }
+    }
+
+    pub(crate) fn events() -> Collection {
+        Collection {
+            name: "events".into(),
+            type_name: "event".into(),
+            id_prefix: "ev".into(),
+            description: String::new(),
+            fields: vec![
+                f("title", Kind::String, true),
+                f("start_time", Kind::Timestamp, true),
+                f("end_time", Kind::Timestamp, false),
+                f(
+                    "place",
+                    Kind::Reference {
+                        collection: "places".into(),
+                    },
+                    false,
+                ),
+                f("attendees", ref_array("people"), false),
+            ],
+        }
+    }
+
+    pub(crate) fn receipts() -> Collection {
+        Collection {
+            name: "receipts".into(),
+            type_name: "receipt".into(),
+            id_prefix: "rc".into(),
+            description: String::new(),
+            fields: vec![
+                f("merchant", Kind::String, true),
+                f("purchase_time", Kind::Timestamp, true),
+                f("total", Kind::Money, true),
+                f("tax", Kind::Money, false),
+                f("line_item_count", Kind::Number, false),
+                f(
+                    "attachment",
+                    Kind::Reference {
+                        collection: "blobs".into(),
+                    },
+                    false,
+                ),
+            ],
+        }
+    }
+
+    pub(crate) fn transactions() -> Collection {
+        Collection {
+            name: "transactions".into(),
+            type_name: "transaction".into(),
+            id_prefix: "tx".into(),
+            description: String::new(),
+            fields: vec![
+                f("description", Kind::String, true),
+                f("post_time", Kind::Timestamp, true),
+                f("amount", Kind::Money, true),
+                f("account", Kind::String, false),
+            ],
+        }
+    }
+
+    pub(crate) fn tasks() -> Collection {
+        Collection {
+            name: "tasks".into(),
+            type_name: "task".into(),
+            id_prefix: "tk".into(),
+            description: String::new(),
+            fields: vec![
+                f("title", Kind::String, true),
+                f("list", Kind::String, false),
+                f("done", Kind::Bool, false),
+                f("due_time", Kind::Timestamp, false),
+                f("complete_time", Kind::Timestamp, false),
+                f("assignees", ref_array("people"), false),
+                f("notes", Kind::String, false),
+            ],
+        }
+    }
+
+    pub(crate) fn documents() -> Collection {
+        Collection {
+            name: "documents".into(),
+            type_name: "document".into(),
+            id_prefix: "dc".into(),
+            description: String::new(),
+            fields: vec![
+                f("title", Kind::String, true),
+                f(
+                    "blob",
+                    Kind::Reference {
+                        collection: "blobs".into(),
+                    },
+                    false,
+                ),
+                f("kind", Kind::String, false),
+            ],
+        }
+    }
+
+    pub(crate) fn by_name(name: &str) -> Collection {
+        match name {
+            "places" => places(),
+            "photos" => photos(),
+            "events" => events(),
+            "receipts" => receipts(),
+            "transactions" => transactions(),
+            "tasks" => tasks(),
+            "documents" => documents(),
+            other => panic!("unknown test schema: {other}"),
+        }
+    }
+
+    /// Registers the requested test collections on `store` (auto-including
+    /// `"places"` first if `"events"` or `"photos"` is requested).
+    pub(crate) fn register(store: &Store, names: &[&str]) {
+        let mut specs = Vec::new();
+        let needs_places = names.iter().any(|n| *n == "events" || *n == "photos");
+        if needs_places && store.collection("places").is_err() {
+            specs.push(places());
+        }
+        for &name in names {
+            if name == "places" && needs_places {
+                continue;
+            }
+            if store.collection(name).is_err() {
+                specs.push(by_name(name));
+            }
+        }
+        if !specs.is_empty() {
+            store.register_collections(&specs, "test").unwrap();
+        }
+    }
+
+    pub(crate) fn register_all(store: &Store) {
+        register(
+            store,
+            &[
+                "places",
+                "events",
+                "receipts",
+                "transactions",
+                "photos",
+                "tasks",
+                "documents",
+            ],
+        );
     }
 }
 
@@ -335,8 +704,18 @@ mod tests {
 
     fn receipt(v: Value) -> Result<Map<String, Value>> {
         let mut data = v.as_object().unwrap().clone();
-        collection("receipts")?.validate(&mut data)?;
+        test_schemas::receipts().validate(&mut data)?;
         Ok(data)
+    }
+
+    #[test]
+    fn fresh_schema_only_has_people_builtin() {
+        let p = people_collection();
+        assert_eq!(p.name, "people");
+        assert_eq!(p.type_name, "person");
+        assert_eq!(p.id_prefix, "pe");
+        let names: Vec<&str> = p.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["display_name", "role", "email", "phone"]);
     }
 
     #[test]
@@ -380,7 +759,7 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        assert!(collection("photos").unwrap().validate(&mut photo).is_err());
+        assert!(test_schemas::photos().validate(&mut photo).is_err());
     }
 
     #[test]
@@ -388,5 +767,284 @@ mod tests {
         validate_owner("household").unwrap();
         assert!(validate_owner("people/june").is_err());
         assert!(validate_owner("june").is_err());
+    }
+
+    #[test]
+    fn validate_collection_spec_rejects_reserved_names() {
+        for &reserved in RESERVED_COLLECTION_NAMES {
+            let spec = Collection {
+                name: reserved.into(),
+                type_name: "item".into(),
+                id_prefix: "it".into(),
+                description: String::new(),
+                fields: vec![],
+            };
+            assert!(
+                matches!(validate_collection_spec(&spec), Err(Error::InvalidArgument(_))),
+                "reserved name {reserved} should be rejected"
+            );
+        }
+        assert!(is_valid_collection_ref("people"));
+        assert!(is_valid_collection_ref("recipes"));
+        assert!(!is_valid_collection_ref("blobs"));
+        assert!(!is_valid_collection_ref("apps"));
+        assert!(!is_valid_collection_ref("bindings"));
+    }
+
+    #[test]
+    fn validate_collection_spec_checks_identifier_prefix_and_fields() {
+        // Invalid collection names
+        for bad in ["", "Recipes", "1recipes", "my-recipes", &"a".repeat(49)] {
+            let spec = Collection {
+                name: bad.into(),
+                type_name: "item".into(),
+                id_prefix: "it".into(),
+                description: String::new(),
+                fields: vec![],
+            };
+            assert!(
+                validate_collection_spec(&spec).is_err(),
+                "bad name {bad:?} should be rejected"
+            );
+        }
+
+        // id_prefix derivation edge cases
+        assert_eq!(derive_id_prefix("recipes"), "re");
+        assert_eq!(derive_id_prefix("a1_items"), "ai");
+        assert_eq!(derive_id_prefix("a_b"), "ab");
+        assert_eq!(derive_id_prefix("x"), "xx");
+        assert_eq!(derive_id_prefix("x1"), "xx");
+
+        let normalized = normalize_collection_spec(&Collection {
+            name: "a1_items".into(),
+            type_name: String::new(),
+            id_prefix: String::new(),
+            description: String::new(),
+            fields: vec![],
+        })
+        .unwrap();
+        assert_eq!(normalized.id_prefix, "ai");
+        assert_eq!(normalized.type_name, "a1_items");
+        assert!(ids::validate(&ids::generate(&normalized.id_prefix)).is_ok());
+
+        // Invalid explicit id_prefix
+        for bad_prefix in ["1a", "R1", "abc", "a", "a_"] {
+            let spec = Collection {
+                name: "recipes".into(),
+                type_name: "recipe".into(),
+                id_prefix: bad_prefix.into(),
+                description: String::new(),
+                fields: vec![],
+            };
+            assert!(
+                validate_collection_spec(&spec).is_err(),
+                "bad prefix {bad_prefix:?} should be rejected"
+            );
+        }
+
+        // Reserved top-level field names
+        for &reserved in RESERVED_FIELD_NAMES {
+            let spec = Collection {
+                name: "recipes".into(),
+                type_name: "recipe".into(),
+                id_prefix: "rp".into(),
+                description: String::new(),
+                fields: vec![Field {
+                    name: reserved.into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                }],
+            };
+            assert!(
+                validate_collection_spec(&spec).is_err(),
+                "reserved field {reserved} should be rejected"
+            );
+        }
+
+        // Duplicate top-level fields
+        let dup_top = Collection {
+            name: "recipes".into(),
+            type_name: "recipe".into(),
+            id_prefix: "rp".into(),
+            description: String::new(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        };
+        assert!(validate_collection_spec(&dup_top).is_err());
+
+        // Duplicate nested fields
+        let dup_nested = Collection {
+            name: "recipes".into(),
+            type_name: "recipe".into(),
+            id_prefix: "rp".into(),
+            description: String::new(),
+            fields: vec![Field {
+                name: "meta".into(),
+                kind: Kind::Object {
+                    fields: vec![
+                        Field {
+                            name: "note".into(),
+                            kind: Kind::String,
+                            required: false,
+                            description: String::new(),
+                        },
+                        Field {
+                            name: "note".into(),
+                            kind: Kind::Number,
+                            required: false,
+                            description: String::new(),
+                        },
+                    ],
+                },
+                required: false,
+                description: String::new(),
+            }],
+        };
+        assert!(validate_collection_spec(&dup_nested).is_err());
+
+        // Empty enum & empty object rejected
+        let empty_enum = Collection {
+            name: "recipes".into(),
+            type_name: "recipe".into(),
+            id_prefix: "rp".into(),
+            description: String::new(),
+            fields: vec![Field {
+                name: "meal".into(),
+                kind: Kind::Enum { values: vec![] },
+                required: false,
+                description: String::new(),
+            }],
+        };
+        assert!(validate_collection_spec(&empty_enum).is_err());
+
+        let empty_obj = Collection {
+            name: "recipes".into(),
+            type_name: "recipe".into(),
+            id_prefix: "rp".into(),
+            description: String::new(),
+            fields: vec![Field {
+                name: "meta".into(),
+                kind: Kind::Object { fields: vec![] },
+                required: false,
+                description: String::new(),
+            }],
+        };
+        assert!(validate_collection_spec(&empty_obj).is_err());
+    }
+
+    #[test]
+    fn validates_and_normalizes_nested_objects_and_arrays() {
+        let spec: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "description": "Family recipes",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {
+                    "name": "meta",
+                    "kind": "object",
+                    "required": true,
+                    "fields": [
+                        {"name": "cooked_time", "kind": "timestamp", "required": true},
+                        {"name": "cost", "kind": "money"},
+                        {"name": "chef", "kind": "reference", "collection": "people"},
+                        {"name": "notes", "kind": "string"}
+                    ]
+                },
+                {
+                    "name": "ingredients",
+                    "kind": "array",
+                    "of": {
+                        "kind": "object",
+                        "fields": [
+                            {"name": "item", "kind": "string", "required": true},
+                            {"name": "quantity", "kind": "string"}
+                        ]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let spec = normalize_collection_spec(&spec).unwrap();
+        assert_eq!(spec.id_prefix, "re");
+        assert_eq!(reference_targets(&spec), vec!["people"]);
+
+        let mut data = json!({
+            "title": "Chili",
+            "meta": {
+                "cooked_time": "2026-10-09T10:30:00-07:00",
+                "cost": {"amount": 18.5, "currency_code": "USD"},
+                "chef": "people/june",
+                "notes": null
+            },
+            "ingredients": [
+                {"item": "beans", "quantity": "2 cans"},
+                {"item": "salt", "quantity": null}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        spec.validate(&mut data).unwrap();
+        assert_eq!(data["meta"]["cooked_time"], "2026-10-09T17:30:00Z");
+        assert!(data["meta"].get("notes").is_none());
+        assert!(data["ingredients"][1].get("quantity").is_none());
+
+        // Rejects unknown nested field
+        let mut unknown = json!({
+            "title": "Chili",
+            "meta": {"cooked_time": "2026-10-09T17:30:00Z", "extra": 1}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(spec.validate(&mut unknown).is_err());
+
+        // Rejects missing required nested field
+        let mut missing_req = json!({
+            "title": "Chili",
+            "meta": {"notes": "spicy"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(spec.validate(&mut missing_req).is_err());
+
+        // Rejects invalid nested money
+        let mut bad_money = json!({
+            "title": "Chili",
+            "meta": {
+                "cooked_time": "2026-10-09T17:30:00Z",
+                "cost": {"amount": 18.5, "currency_code": "usd"}
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(spec.validate(&mut bad_money).is_err());
+
+        // Rejects missing required field inside array of objects
+        let mut bad_arr = json!({
+            "title": "Chili",
+            "meta": {"cooked_time": "2026-10-09T17:30:00Z"},
+            "ingredients": [{"quantity": "1 cup"}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(spec.validate(&mut bad_arr).is_err());
     }
 }

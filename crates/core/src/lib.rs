@@ -33,5 +33,5 @@ pub mod timefmt;
 pub use auth::{Access, App, AuthEvent, Device, Invite, Passkey, Principal, Role};
 pub use blob::Blob;
 pub use error::{Error, Result};
-pub use schema::{collection, collections, Collection};
+pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use store::{ListParams, ListResult, Resource, Revision, Store};

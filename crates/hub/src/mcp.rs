@@ -369,7 +369,7 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                 .collect();
             Ok(json!({
                 "homestead": hub.store.setting("homestead_name")?,
-                "core_types": homestead_core::collections(),
+                "core_types": hub.store.collections()?,
                 "service_scopes": homestead_core::auth::SERVICE_SCOPES,
                 "installed_apps": apps,
                 "you": who.path(),

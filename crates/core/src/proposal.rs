@@ -148,7 +148,7 @@ impl Store {
                 Change::Create {
                     collection, body, ..
                 } => {
-                    let coll = schema::collection(collection)?;
+                    let coll = self.collection(collection)?;
                     let mut data = body
                         .as_object()
                         .cloned()
@@ -170,7 +170,7 @@ impl Store {
                     if let Some(Value::String(o)) = &owner {
                         schema::validate_owner(o)?;
                     }
-                    schema::collection(coll)?.validate(&mut data)?;
+                    self.collection(coll)?.validate(&mut data)?;
                     json!({"op": "update", "path": path, "before": before, "after": after})
                 }
                 Change::Delete { path } => {
@@ -316,6 +316,7 @@ mod tests {
     #[test]
     fn dry_runs_show_before_and_after_and_catch_bad_changes() {
         let store = Store::open_in_memory().unwrap();
+        schema::test_schemas::register(&store, &["receipts"]);
         store
             .create(
                 "receipts",

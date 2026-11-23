@@ -682,8 +682,8 @@ pub async fn update_homestead(
 pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
     let mut collections = serde_json::Map::new();
-    for c in homestead_core::collections() {
-        collections.insert(c.name.into(), hub.store.count(c.name)?.into());
+    for c in hub.store.collections()? {
+        collections.insert(c.name.clone(), hub.store.count(&c.name)?.into());
     }
     ok_json(json!({
         "collections": collections,

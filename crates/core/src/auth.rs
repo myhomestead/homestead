@@ -309,7 +309,7 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     }
     for scope in scopes {
         let ok = scope.split_once(':').is_some_and(|(coll, level)| {
-            let record = coll == "*" || schema::collection(coll).is_ok();
+            let record = coll == "*" || schema::is_valid_collection_ref(coll);
             (record || SERVICE_SCOPES.contains(&coll))
                 && (matches!(level, "read" | "write") || (level == "extend" && record))
         });

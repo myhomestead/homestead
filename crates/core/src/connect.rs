@@ -55,7 +55,11 @@ pub fn check_app_scopes(scopes: &[String]) -> Result<()> {
                 return Err(Error::invalid(format!("apps can't ask for {s}")))
             }
             (c, "read" | "extend" | "write") => {
-                crate::schema::collection(c)?;
+                if !crate::schema::is_valid_collection_ref(c) {
+                    return Err(Error::invalid(format!(
+                        "\"{c}\" isn't a valid collection name"
+                    )));
+                }
             }
             _ => return Err(Error::invalid(format!("\"{s}\" isn't a permission"))),
         }

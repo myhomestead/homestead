@@ -131,7 +131,7 @@ pub fn run(hub: &Hub) -> Result<Value> {
         }
         let changes = steward::merge_changes(&hub.store, d)?;
         let previews = hub.store.dry_run(&changes)?;
-        let (title, mut summary) = steward::describe(d);
+        let (title, mut summary) = steward::describe(&hub.store, d);
         if let Some(worded) = word(&cfg.model, d) {
             summary = format!("{worded}\n\n{summary}");
         }

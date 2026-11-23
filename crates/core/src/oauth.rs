@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::{hash_secret, Role};
 use crate::store::Store;
-use crate::{ids, schema, timefmt, Error, Result};
+use crate::{ids, timefmt, Error, Result};
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -502,7 +502,7 @@ impl Store {
             return self.approve_app(&req, person, role, issuer);
         }
         for c in read {
-            let coll = schema::collection(c)?;
+            let coll = self.collection(c)?;
             if coll.name == "people" && role != Role::Admin {
                 return Err(Error::PermissionDenied(
                     "only admins can let an agent read people".into(),
@@ -957,6 +957,7 @@ mod tests {
     #[test]
     fn the_whole_flow_with_rotation_and_reuse_detection() {
         let store = Store::open_in_memory().unwrap();
+        crate::schema::test_schemas::register(&store, &["receipts"]);
         store.complete_setup("Ellis", "alex", "Alex").unwrap();
         let client = store
             .register_client("Claude Code", &["http://localhost:5555/callback".into()])

@@ -14,6 +14,33 @@ async fn start_hub() -> (String, String) {
         .complete_setup("Test Homestead", "alex", "Alex")
         .unwrap()
         .token;
+    let test_types: Vec<homestead_core::Collection> = serde_json::from_value(json!([
+        {
+            "name": "places",
+            "type_name": "place",
+            "id_prefix": "pl",
+            "fields": [
+                {"name": "display_name", "kind": "string", "required": true},
+                {"name": "address", "kind": "string"}
+            ]
+        },
+        {
+            "name": "events",
+            "type_name": "event",
+            "id_prefix": "ev",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "start_time", "kind": "timestamp", "required": true},
+                {"name": "end_time", "kind": "timestamp"},
+                {"name": "place", "kind": "reference", "collection": "places"},
+                {"name": "attendees", "kind": "array", "of": {"kind": "reference", "collection": "people"}}
+            ]
+        }
+    ]))
+    .unwrap();
+    store
+        .register_collections(&test_types, "people/alex")
+        .unwrap();
     let hub = Hub::new(
         store,
         Config {
