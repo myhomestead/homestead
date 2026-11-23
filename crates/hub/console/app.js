@@ -124,7 +124,7 @@ function prettyValue(v, depth = 0) {
   if (typeof v === "object") {
     const entries = Object.entries(v).filter(([, val]) => val !== null && val !== undefined && val !== "");
     if (!entries.length) return "";
-    if (depth >= 3) return `${entries.length} ${entries.length === 1 ? "field" : "fields"}`;
+    if (depth >= 5) return `${entries.length} ${entries.length === 1 ? "field" : "fields"}`;
     return entries.map(([k, val]) => `${title(k)}: ${prettyValue(val, depth + 1)}`).join(", ");
   }
   if (typeof v === "boolean") return v ? "Yes" : "No";
@@ -138,7 +138,7 @@ function isPlainObject(v) {
 
 function prettyNode(v, depth = 0) {
   if (v === null || v === undefined || v === "") return "";
-  if (depth >= 4) return prettyValue(v, depth);
+  if (depth >= 5) return prettyValue(v, depth);
   if (Array.isArray(v)) {
     if (!v.length) return h("span", { class: "muted" }, "None");
     const hasNested = v.some((item) => isPlainObject(item) || Array.isArray(item));

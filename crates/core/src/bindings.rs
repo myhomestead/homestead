@@ -2447,6 +2447,100 @@ pub(crate) fn merge_additive_into_target(
     target_changed
 }
 
+/// Applies an admin-approved Tier 2 `schema_migration` onto `target` when no
+/// explicit compatibility binding was supplied to redirect the breaking change.
+/// Built-in `"people"` remains immutable (incompatible/new fields spill to
+/// `ext.<app_ns>`). Returns `true` if `target` was modified and needs saving.
+pub(crate) fn apply_migration_into_target(
+    old_coll: Option<&Collection>,
+    new_coll: &Collection,
+    target: &mut Collection,
+    new_field_map: &mut BTreeMap<String, String>,
+    app_ns: &str,
+    local_to_target: &HashMap<String, String>,
+) -> bool {
+    if target.name == "people" {
+        for nf in &new_coll.fields {
+            if new_field_map.contains_key(&nf.name) {
+                continue;
+            }
+            if !target.fields.iter().any(|tf| tf.name == nf.name) {
+                new_field_map.insert(nf.name.clone(), format!("ext.{app_ns}.{}", nf.name));
+            }
+        }
+        return false;
+    }
+
+    let mut target_changed = false;
+    if let Some(oc) = old_coll {
+        if oc.description != new_coll.description && target.name == new_coll.name {
+            target.description = new_coll.description.clone();
+            target_changed = true;
+        }
+    }
+
+    let new_names: HashSet<&str> = new_coll.fields.iter().map(|f| f.name.as_str()).collect();
+    if let Some(oc) = old_coll {
+        for of in &oc.fields {
+            if new_names.contains(of.name.as_str()) {
+                continue;
+            }
+            let target_field_name = match new_field_map.get(&of.name) {
+                Some(mapped) if mapped.starts_with("ext.") => continue,
+                Some(mapped) => mapped.as_str(),
+                None => of.name.as_str(),
+            };
+            if let Some(tf) = target
+                .fields
+                .iter_mut()
+                .find(|f| f.name == target_field_name)
+            {
+                if tf.required {
+                    tf.required = false;
+                    target_changed = true;
+                }
+            }
+        }
+    }
+
+    for nf in &new_coll.fields {
+        let mut rewritten = nf.clone();
+        rewrite_kind_refs(&mut rewritten.kind, local_to_target);
+
+        let target_field_name = match new_field_map.get(&nf.name) {
+            Some(mapped) if mapped.starts_with("ext.") => continue,
+            Some(mapped) => mapped.clone(),
+            None => nf.name.clone(),
+        };
+
+        if let Some(tf) = target
+            .fields
+            .iter_mut()
+            .find(|f| f.name == target_field_name)
+        {
+            if tf.kind != rewritten.kind {
+                tf.kind = rewritten.kind;
+                target_changed = true;
+            }
+            if tf.required != nf.required {
+                tf.required = nf.required;
+                target_changed = true;
+            }
+            if !nf.description.is_empty() && tf.description != nf.description {
+                tf.description = nf.description.clone();
+                target_changed = true;
+            }
+        } else {
+            let mut added = rewritten;
+            added.name = target_field_name;
+            target.fields.push(added);
+            target_changed = true;
+        }
+    }
+
+    target_changed
+}
+
 fn update_collection_row_conn(
     conn: &Connection,
     spec: &Collection,
@@ -3045,7 +3139,7 @@ impl store::Store {
                     };
                     let before_snapshot = target_coll.clone();
                     let old_coll = old_by_name.get(spec.name.as_str()).copied();
-                    let changed = merge_additive_into_target(
+                    let changed = apply_migration_into_target(
                         old_coll,
                         spec,
                         &mut target_coll,
@@ -4802,5 +4896,110 @@ mod tests {
             .unwrap();
         assert_eq!(v1_binding.schema_version, 1);
         assert!(!v1_binding.field_map.contains_key("priority"));
+    }
+
+    #[test]
+    fn apply_schema_migration_updates_breaking_field_kind_and_reverts_cleanly() {
+        let store = Store::open_in_memory().unwrap();
+        let v1_dishes = Collection {
+            name: "dishes".into(),
+            type_name: "dish".into(),
+            id_prefix: "di".into(),
+            description: "Family dishes".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "prep_minutes".into(),
+                    kind: Kind::Number,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        };
+        store
+            .provision_app_collections(
+                "recipe-app",
+                1,
+                std::slice::from_ref(&v1_dishes),
+                &HashMap::new(),
+                "people/alex",
+            )
+            .unwrap();
+
+        let v2_dishes = Collection {
+            name: "dishes".into(),
+            type_name: "dish".into(),
+            id_prefix: "di".into(),
+            description: "Family dishes".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "prep_minutes".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "difficulty".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+            ],
+        };
+
+        let result = store
+            .apply_schema_migration(
+                "recipe-app",
+                1,
+                2,
+                &[v2_dishes],
+                &[],
+                &HashMap::new(),
+                "recipe_app",
+                "people/alex",
+            )
+            .unwrap();
+
+        let migrated = store.collection("dishes").unwrap();
+        assert_eq!(
+            migrated
+                .fields
+                .iter()
+                .find(|f| f.name == "prep_minutes")
+                .unwrap()
+                .kind,
+            Kind::String
+        );
+        let diff_field = migrated
+            .fields
+            .iter()
+            .find(|f| f.name == "difficulty")
+            .unwrap();
+        assert!(diff_field.required);
+
+        // Reverting restores the exact pre-migration schema.
+        store.revert_schema_migration(&result).unwrap();
+        let reverted = store.collection("dishes").unwrap();
+        assert_eq!(
+            reverted
+                .fields
+                .iter()
+                .find(|f| f.name == "prep_minutes")
+                .unwrap()
+                .kind,
+            Kind::Number
+        );
+        assert!(!reverted.fields.iter().any(|f| f.name == "difficulty"));
     }
 }
