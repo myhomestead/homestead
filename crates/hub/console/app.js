@@ -525,6 +525,7 @@ async function start() {
   $("#nav").hidden = false;
   $("#sign-out").onclick = action(async () => {
     stopOnboardingPoll();
+    stopPairingPoll();
     await api("POST", "sessions:signOut", {});
     location.reload();
   });
@@ -536,11 +537,108 @@ async function start() {
     });
     refreshBadges();
     setInterval(refreshBadges, 30000);
+    startPairingPoll();
   }
   if (wizardIsActive() && (!location.hash || location.hash === "#" || location.hash === "#/")) {
     location.hash = "#/welcome";
   }
   route();
+}
+
+let pairingPollTimer = null;
+let pairingPeopleCache = null;
+
+function stopPairingPoll() {
+  if (pairingPollTimer) {
+    clearInterval(pairingPollTimer);
+    pairingPollTimer = null;
+  }
+  const bar = document.getElementById("pairing-bar");
+  if (bar) {
+    bar.replaceChildren();
+    bar.hidden = true;
+  }
+}
+
+function pairingBarHost() {
+  let bar = document.getElementById("pairing-bar");
+  if (!bar) {
+    bar = h("div", { id: "pairing-bar", class: "pairing-bar", role: "region", "aria-label": "Device sign-in requests", hidden: true });
+    document.body.prepend(bar);
+  }
+  return bar;
+}
+
+async function refreshPairings() {
+  if (document.hidden || !state.me || state.me.role !== "admin") return;
+  let data;
+  try {
+    data = await api("GET", "device-pairings");
+  } catch {
+    return;
+  }
+  const pending = (data && data.results) || [];
+  const bar = pairingBarHost();
+  if (!pending.length) {
+    bar.replaceChildren();
+    bar.hidden = true;
+    return;
+  }
+  if (!pairingPeopleCache) {
+    try {
+      const p = await api("GET", "people");
+      pairingPeopleCache = (p && p.results) || [];
+    } catch {
+      pairingPeopleCache = [];
+    }
+  }
+  const myPrincipal = (state.me && state.me.principal) || "";
+  const rows = pending.map((req) => {
+    const sel = h("select", { "aria-label": `Approve ${req.code} as` });
+    const people = pairingPeopleCache && pairingPeopleCache.length
+      ? pairingPeopleCache
+      : [{ path: myPrincipal, display_name: (state.me && state.me.display_name) || "Me" }];
+    for (const person of people) {
+      const pPath = person.path || `people/${person.id}`;
+      const opt = h("option", { value: pPath }, person.display_name || pPath);
+      if (pPath === myPrincipal) opt.selected = true;
+      sel.append(opt);
+    }
+    return h(
+      "div",
+      { class: "pairing-bar-row" },
+      h("div", { class: "row" },
+        h("strong", {}, "Device wants to sign in:"),
+        h("span", { class: "pairing-pill" }, req.code),
+        h("span", { class: "muted" }, `${req.device_name || "Browser"} · ${req.network || "Home Wi-Fi"}`)),
+      h("div", { class: "row" },
+        sel,
+        h("button", {
+          type: "button",
+          class: "primary",
+          onclick: action(async () => {
+            await api("POST", `device-pairings/${req.id}:approve`, { person: sel.value });
+            await refreshPairings();
+          }),
+        }, "Approve"),
+        h("button", {
+          type: "button",
+          class: "danger",
+          onclick: action(async () => {
+            await api("POST", `device-pairings/${req.id}:deny`, {});
+            await refreshPairings();
+          }),
+        }, "Deny")),
+    );
+  });
+  bar.replaceChildren(...rows);
+  bar.hidden = false;
+}
+
+function startPairingPoll() {
+  stopPairingPoll();
+  refreshPairings();
+  pairingPollTimer = setInterval(refreshPairings, 4000);
 }
 
 function renderCollectionNav() {
@@ -1455,14 +1553,18 @@ async function wizardStepSafetyNet(goToStep) {
 function signInView() {
   $("#nav").hidden = true;
   const saved = (() => { try { return localStorage.getItem("homestead.person") || ""; } catch { return ""; } })();
+  const passkeysOk = Boolean(window.isSecureContext && window.PublicKeyCredential);
   const out = h("div");
   const oneTapCard = h(
     "div",
     { class: "card" },
-    h("p", { style: "margin-top: 0" }, "Tap below to sign in with Face ID, Touch ID, or a passkey saved on this device."),
+    h("p", { style: "margin-top: 0" }, passkeysOk
+      ? "Tap below to sign in with Face ID, Touch ID, or a passkey saved on this device."
+      : "Passkeys need HTTPS. Turn on Home Wi-Fi HTTPS in Settings, or sign in right now with a 6-digit code above."),
     h("div", { class: "row" }, h("button", {
-      class: "primary",
+      class: passkeysOk ? "primary" : null,
       type: "button",
+      disabled: !passkeysOk,
       onclick: async () => {
         out.replaceChildren();
         try {
@@ -1475,6 +1577,74 @@ function signInView() {
     }, "Sign in with a passkey")),
     out,
   );
+
+  // 6-digit Home Wi-Fi device pairing card (works over plain HTTP .local too!).
+  let claimTimer = null;
+  const pairOut = h("div");
+  const stopClaim = () => {
+    if (claimTimer) {
+      clearInterval(claimTimer);
+      claimTimer = null;
+    }
+  };
+  const startPairing = async () => {
+    stopClaim();
+    pairOut.replaceChildren(h("p", { class: "muted" }, "Getting a 6-digit code…"));
+    try {
+      const started = await api("POST", "device-pairings", {});
+      const statusEl = h("p", { class: "muted" }, "Waiting for approval on your Homestead computer…");
+      pairOut.replaceChildren(
+        h("div", { class: "pairing-code", "aria-live": "polite" }, started.code),
+        statusEl,
+        h("div", { class: "row" }, h("button", {
+          type: "button",
+          onclick: () => { stopClaim(); startPairing(); },
+        }, "Get a new code")),
+      );
+      claimTimer = setInterval(async () => {
+        try {
+          const res = await api("POST", `device-pairings/${started.id}:claim`, {
+            poll_secret: started.poll_secret,
+            set_cookie: true,
+          });
+          if (res.state === "approved") {
+            stopClaim();
+            statusEl.textContent = "Approved! Signing you in…";
+            location.reload();
+          } else if (res.state === "denied") {
+            stopClaim();
+            pairOut.replaceChildren(h("p", { class: "error" }, "That sign-in request was declined. You can request a fresh code below."));
+          } else if (typeof res.expires_in === "number") {
+            const mins = Math.floor(res.expires_in / 60);
+            const secs = String(res.expires_in % 60).padStart(2, "0");
+            statusEl.textContent = `Open your Homestead on your main computer and tap Approve (${mins}:${secs} left)…`;
+          }
+        } catch (e) {
+          if (e.status === 404) {
+            stopClaim();
+            pairOut.replaceChildren(h("p", { class: "muted" }, "That code expired. Tap below to get a new 6-digit code."));
+          }
+        }
+      }, 2000);
+    } catch (e) {
+      pairOut.replaceChildren(errorBox(e));
+    }
+  };
+  const pairingCard = h(
+    "div",
+    { class: "card" },
+    h("strong", {}, "Sign in with a 6-digit code"),
+    h("p", { class: "muted", style: "margin: 6px 0 12px" }, passkeysOk
+      ? "No passkey on this device yet? Get a 6-digit code and tap Approve on your Homestead computer."
+      : "On home Wi-Fi, get a 6-digit code and tap Approve on your Homestead computer—no passkey or password needed."),
+    h("div", { class: "row" }, h("button", {
+      class: passkeysOk ? null : "primary",
+      type: "button",
+      onclick: startPairing,
+    }, "Get a 6-digit code")),
+    pairOut,
+  );
+
   const who = h("input", { value: saved, placeholder: "alex", autocomplete: "username", required: true });
   const namedOut = h("div");
   const namedForm = h(
@@ -1510,7 +1680,8 @@ function signInView() {
       { class: "center" },
       h("h1", {}, `Sign in to ${homesteadTitle(state.homestead, "your Homestead")}`),
       hint,
-      oneTapCard,
+      passkeysOk ? oneTapCard : pairingCard,
+      passkeysOk ? pairingCard : oneTapCard,
       state.homestead.local_sign_in ? h("p", { class: "muted" }, "On the computer that runs your Homestead, open it from the Homestead app to sign in without a passkey.") : null,
       h("details", { style: "margin-bottom: 10px" },
         h("summary", {}, "Sign in by name instead"),
@@ -1672,7 +1843,7 @@ async function homeView() {
           h("a", { class: "button", href: "#/welcome" }, "Open setup wizard"),
           h("button", { class: "link", onclick: () => { try { localStorage.setItem("homestead.checklist.dismissed", "1"); } catch {} route(); } }, "Hide"))),
       checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings" }, "Backup settings")),
-      checkRow(hasRemote, "Reach from phones and anywhere", hasRemote ? `Open at ${(state.homestead.front_door && state.homestead.front_door.origin) || state.homestead.tailscale_origin || "Tailscale"}.` : (state.homestead.lan_origin ? `On home Wi-Fi at ${state.homestead.lan_origin}. Open a front door or Tailscale to connect away from home too.` : "Set up a front door or Tailscale so your family's phones and invited guests can connect."), h("a", { class: "button primary", href: "#/front-door" }, hasRemote ? "Manage" : "Set up remote access")),
+      checkRow(hasRemote, "Reach from phones and anywhere", hasRemote ? `Open at ${(state.homestead.front_door && state.homestead.front_door.origin) || state.homestead.tailscale_origin || state.homestead.lan_https_origin || "Home Wi-Fi HTTPS"}.` : (state.homestead.lan_origin ? `On home Wi-Fi at ${state.homestead.lan_origin}. Turn on Home Wi-Fi HTTPS, Tailscale, or a front door for passkeys and away-from-home access.` : "Set up Home Wi-Fi HTTPS, Tailscale, or a front door so your family's phones and invited guests can connect."), h("a", { class: "button primary", href: "#/front-door" }, hasRemote ? "Manage" : "Set up remote access")),
       checkRow(hasFamily, "Add your family", hasFamily ? `${stats.collections.people} people added.` : "Add family members and scan a QR code on their phones to sign them in.", h("a", { class: "button", href: "#/people" }, "People")),
       checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI assistant.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
         onclick: action(async () => {
@@ -1686,7 +1857,7 @@ async function homeView() {
   const launchable = (appsRes.results || []).filter((a) => a.has_pages && a.url);
   const reachText = state.homestead.remote_access === "local" && state.homestead.lan_origin
     ? `Reachable on home Wi-Fi at ${state.homestead.lan_origin}.`
-    : `Reachable ${({ local: "on this network only", tailscale: `on this network and through Tailscale${state.homestead.tailscale_origin ? ` (${state.homestead.tailscale_origin})` : ""}`, relay: "anywhere, through the front door" })[state.homestead.remote_access] || ""}.`;
+    : `Reachable ${({ local: "on this network only", lan_https: `on home Wi-Fi over HTTPS${state.homestead.lan_https_origin ? ` (${state.homestead.lan_https_origin})` : ""}`, tailscale: `on this network and through Tailscale${state.homestead.tailscale_origin ? ` (${state.homestead.tailscale_origin})` : ""}`, relay: "anywhere, through the front door" })[state.homestead.remote_access] || ""}.`;
   show(
     h("h1", {}, homesteadTitle(state.homestead, "Your Homestead")),
     h("p", { class: "muted" }, reachText),
@@ -3398,18 +3569,58 @@ async function frontDoorView(query) {
     state.fdProvider = "shared";
     state.fdPrefillUri = deepRelay;
   }
-  const [fd, ts] = await Promise.all([
+  const [fd, ts, lanHttps] = await Promise.all([
     api("GET", "homestead/front-door"),
     api("GET", "homestead/tailscale").catch(() => null),
+    api("GET", "homestead/lan-https").catch(() => null),
   ]);
   const job = fd.job || {};
   const parts = [h("p", {}, h("a", { href: "#/settings" }, "← Settings")), h("h1", {}, "Remote access & front door")];
   parts.push(h("p", { class: "muted" }, "Choose how family and guests reach your Homestead—at home on Wi-Fi, over Tailscale, or from anywhere through a front door."));
 
-  if (state.homestead.lan_origin) {
+  if (lanHttps && lanHttps.enabled) {
+    const modeLabel = lanHttps.mode === "cloudflare"
+      ? "Cloudflare DNS-only (private Wi-Fi IP, zero relay traffic)"
+      : lanHttps.mode === "dns_helper"
+        ? "LAN DNS helper (private Wi-Fi IP, zero relay traffic)"
+        : "Self-signed local Homestead CA (offline)";
+    const testOut = h("div");
+    const phoneOut = h("div");
+    const meId = (state.me && state.me.principal || "").replace("people/", "");
+    parts.push(h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Home Wi-Fi HTTPS is active"),
+      h("p", {}, "Your Homestead answers over trusted local HTTPS at ", h("strong", {}, lanHttps.origin || ""), "."),
+      h("p", { class: "muted", style: "margin: 4px 0 10px" }, `${modeLabel}. 100% of app traffic stays inside your home Wi-Fi—enabling Face ID / Touch ID passkeys, service workers, and installable web apps on phones.`),
+      h("div", { class: "row" },
+        h("button", {
+          class: "primary",
+          onclick: action(async () => {
+            testOut.replaceChildren(h("p", { class: "muted" }, "Testing Home Wi-Fi HTTPS…"));
+            const r = await api("POST", "homestead/lan-https:test", {});
+            testOut.replaceChildren(h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px" }, r.detail || (r.ok ? "Verified." : "Check failed.")));
+          }),
+        }, "Test HTTPS"),
+        lanHttps.ca_cert_url ? h("a", { class: "button", href: lanHttps.ca_cert_url }, "Download Local CA (.crt)") : null,
+        meId ? h("button", {
+          onclick: action(async () => {
+            const inv = await api("POST", "invites", { person: `people/${meId}` });
+            phoneOut.replaceChildren(h("h2", {}, "Sign in on your phone"), inviteCard(inv));
+          }),
+        }, "Sign in on your phone (QR)") : null,
+        h("button", {
+          class: "danger",
+          onclick: action(async () => {
+            await api("POST", "homestead/lan-https:disable", {});
+            state.homestead = await api("GET", "homestead");
+            route();
+          }),
+        }, "Turn off Home Wi-Fi HTTPS")),
+      testOut,
+      phoneOut));
+  } else if (state.homestead.lan_origin) {
     parts.push(h("div", { class: "card" },
       h("strong", {}, "Home Wi-Fi is already ready"),
-      h("p", { class: "muted", style: "margin: 6px 0 0" }, "Phones on the same Wi-Fi can open ", h("code", {}, state.homestead.lan_origin), " with zero setup. Use People to scan a QR code right now.")));
+      h("p", { class: "muted", style: "margin: 6px 0 0" }, "Phones on the same Wi-Fi can open ", h("code", {}, state.homestead.lan_origin), " with zero setup (and sign in using a 6-digit code). Turn on Home Wi-Fi HTTPS below for Face ID passkeys and installable PWAs on Wi-Fi.")));
   }
 
   if (job.state === "running") {
@@ -3510,8 +3721,11 @@ async function frontDoorView(query) {
       : (ts && ts.detail) || "Private HTTPS for family on Tailscale, with no relay or domain.";
     parts.push(
       h("div", { class: "grid" },
+        h("button", { class: "tile choice-card", onclick: () => pick("lan_https") },
+          h("strong", {}, "Home Wi-Fi HTTPS (local only)"), h("span", {}, "Trusted HTTPS strictly on your local Wi-Fi—enables Face ID passkeys and installable PWAs on phones."),
+          h("span", { class: "good" }, "100% of traffic stays inside your home network. Zero cloud relay.")),
         h("button", { class: "tile choice-card", onclick: () => pick("shared") },
-          h("strong", {}, "Shared front door (easiest)"), h("span", {}, "Paste a single homestead-relay:// link from a friend or family member."),
+          h("strong", {}, "Shared front door (easiest remote)"), h("span", {}, "Paste a single homestead-relay:// link from a friend or family member."),
           h("span", { class: "good" }, "No domain or cloud account needed. Still end-to-end encrypted.")),
         h("button", { class: "tile choice-card", onclick: () => pick("tailscale") },
           h("strong", {}, "Tailscale (no relay)"), h("span", {}, tsDetail),
@@ -3531,6 +3745,89 @@ async function frontDoorView(query) {
   const defaultName = idFromName(state.homestead.display_name || "home").replace(/^the-/, "").replace(/-homestead$/, "").slice(0, 30);
   const name = h("input", { value: defaultName, required: true });
   const out = h("div");
+
+  // Home Wi-Fi HTTPS (private LAN IP + wildcard HTTPS, zero relay traffic).
+  if (provider === "lan_https") {
+    let lanMode = state.lanHttpsMode || "cloudflare";
+    const modeSelect = h("select", {
+      onchange: (ev) => { state.lanHttpsMode = ev.target.value; route(); },
+    },
+      h("option", { value: "cloudflare", selected: lanMode === "cloudflare" }, "Cloudflare DNS-only (trusted Let's Encrypt cert, zero relay)"),
+      h("option", { value: "dns_helper", selected: lanMode === "dns_helper" }, "LAN DNS helper (zero-domain wildcard DNS, Plex-style)"),
+      h("option", { value: "self_signed", selected: lanMode === "self_signed" }, "Instant self-signed local CA (offline, no account)"));
+    const portIn = h("input", { type: "number", value: String((lanHttps && lanHttps.port) || 8788), min: "1", max: "65535" });
+    const cfTokenIn = h("input", { type: "password", autocomplete: "off", placeholder: "Cloudflare API token (Zone DNS Edit)" });
+    const domainIn = h("input", { placeholder: "example.com", autocomplete: "off" });
+    const cfCheckOut = h("div");
+    const helperUrlIn = h("input", { placeholder: "https://lan-dns.homestead.app", autocomplete: "off" });
+
+    const modeFields = lanMode === "cloudflare"
+      ? [
+          h("p", { class: "muted" }, "Points ", h("code", {}, `${defaultName}.your-domain`), " and ", h("code", {}, `*.apps.${defaultName}.your-domain`), " directly to your computer's private Wi-Fi IP (", h("code", {}, (lanHttps && lanHttps.lan_ip) || "local IP"), ") with Cloudflare proxying turned OFF, then gets a browser-trusted Let's Encrypt wildcard certificate over DNS-01."),
+          label("Cloudflare API token (Zone DNS Edit)", cfTokenIn),
+          h("div", { class: "row" }, h("button", {
+            type: "button",
+            onclick: action(async () => {
+              cfCheckOut.replaceChildren(h("p", { class: "muted" }, "Checking token…"));
+              const r = await api("POST", "homestead/front-door:checkToken", { provider: "cloudflare", api_token: cfTokenIn.value.trim() });
+              if (r.domains && r.domains.length) {
+                domainIn.value = r.domains[0];
+                cfCheckOut.replaceChildren(h("p", { class: "check-done" }, `✓ Found domains: ${r.domains.join(", ")}`));
+              } else {
+                cfCheckOut.replaceChildren(h("p", { class: "muted" }, "Token accepted. Enter your domain below."));
+              }
+            }),
+          }, "Check token & load domains")),
+          cfCheckOut,
+          label("Domain", domainIn),
+        ]
+      : lanMode === "dns_helper"
+        ? [
+            h("p", { class: "muted" }, "Connects to a lightweight LAN DNS helper that maps your private Wi-Fi IP to a wildcard domain and solves DNS-01 challenges while your private key stays strictly on this computer."),
+            label("LAN DNS helper URL", helperUrlIn),
+          ]
+        : [
+            h("p", { class: "muted" }, "Creates a local Homestead certificate authority right on this computer with zero external accounts. Download the Local CA certificate on phones to trust it cleanly."),
+          ];
+
+    parts.push(h("form", {
+      class: "card",
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        out.replaceChildren(h("p", { class: "muted" }, "Setting up Home Wi-Fi HTTPS…"));
+        try {
+          const payload = {
+            mode: lanMode,
+            name: name.value.trim(),
+            port: Number(portIn.value) || 8788,
+          };
+          if (lanMode === "cloudflare") {
+            payload.api_token = cfTokenIn.value.trim();
+            payload.domain = domainIn.value.trim();
+          } else if (lanMode === "dns_helper") {
+            payload.helper_url = helperUrlIn.value.trim();
+          }
+          await api("POST", "homestead/lan-https:setUp", payload);
+          state.homestead = await api("GET", "homestead");
+          state.fdProvider = null;
+          route();
+        } catch (e) {
+          out.replaceChildren(errorBox(e));
+        }
+      },
+    },
+      h("h2", { style: "margin-top: 0" }, "Turn on Home Wi-Fi HTTPS"),
+      label("Certificate mode", modeSelect),
+      label("Short name for your Homestead", name),
+      ...modeFields,
+      label("Local HTTPS port", portIn),
+      h("div", { class: "row" },
+        h("button", { type: "submit", class: "primary" }, "Turn on Home Wi-Fi HTTPS"),
+        h("button", { type: "button", onclick: () => pick(null) }, "Back")),
+      out));
+    show(...parts);
+    return;
+  }
 
   // Tailscale: one-click HTTPS with no relay.
   if (provider === "tailscale") {

@@ -13969,4 +13969,524 @@ async fn sandbox_live_ai_preserves_and_enforces_parent_local_only_policy() {
     assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn device_pairing_six_digit_approve_claim_deny_and_single_use() {
+    let (hub, admin) = TestHub::set_up().await;
+    let sam = hub.person(&admin, "sam", "member").await;
+
+    // 1. Phone requests a 6-digit pairing code (unauthenticated).
+    let start = hub
+        .call(
+            "POST",
+            "/v1/device-pairings",
+            None,
+            &[("user-agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.body);
+    let id = start.body["id"].as_str().unwrap().to_string();
+    let code = start.body["code"].as_str().unwrap().to_string();
+    let poll_secret = start.body["poll_secret"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 7);
+    assert_eq!(&code[3..4], "-");
+    assert_eq!(start.body["device_name"], "iPhone");
+    assert_eq!(start.body["network"], "Home Wi-Fi");
+
+    // 2. Non-admin member cannot list or approve pairings.
+    let member_list = hub
+        .call("GET", "/v1/device-pairings", Some(&sam), &[], None)
+        .await;
+    assert_eq!(member_list.status, StatusCode::FORBIDDEN);
+    let member_approve = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id}:approve"),
+            Some(&sam),
+            &[],
+            Some(json!({ "person": "people/sam" })),
+        )
+        .await;
+    assert_eq!(member_approve.status, StatusCode::FORBIDDEN);
+
+    // 3. Admin lists pending pairings and never sees poll_secret.
+    let list = hub
+        .call("GET", "/v1/device-pairings", Some(&admin), &[], None)
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let items = list.body["results"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], id);
+    assert_eq!(items[0]["code"], code);
+    assert!(items[0].get("poll_secret").is_none());
+
+    // 4. Wrong poll_secret is rejected; valid poll_secret sees pending.
+    let bad_claim = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id}:claim"),
+            None,
+            &[],
+            Some(json!({ "poll_secret": "wrong-secret" })),
+        )
+        .await;
+    assert_eq!(bad_claim.status, StatusCode::FORBIDDEN);
+
+    let pending_claim = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id}:claim"),
+            None,
+            &[],
+            Some(json!({ "poll_secret": poll_secret })),
+        )
+        .await;
+    assert_eq!(pending_claim.status, StatusCode::OK, "{}", pending_claim.body);
+    assert_eq!(pending_claim.body["state"], "pending");
+
+    // 5. Admin approves for people/sam; phone claims once with cookie + usable token.
+    let approve = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({ "person": "people/sam" })),
+        )
+        .await;
+    assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
+    assert_eq!(approve.body["state"], "approved");
+
+    let claim_req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/device-pairings/{id}:claim"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "poll_secret": poll_secret, "set_cookie": true }).to_string(),
+        ))
+        .unwrap();
+    let claim_res = hub.0.clone().oneshot(claim_req).await.unwrap();
+    assert_eq!(claim_res.status(), StatusCode::OK);
+    let set_cookie = claim_res
+        .headers()
+        .get(axum::http::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(set_cookie.contains("hs_session="), "cookie={set_cookie}");
+    let claim_bytes = claim_res.into_body().collect().await.unwrap().to_bytes();
+    let claim_body: Value = serde_json::from_slice(&claim_bytes).unwrap();
+    assert_eq!(claim_body["state"], "approved");
+    let new_token = claim_body["session"]["token"].as_str().unwrap();
+
+    let me = hub
+        .call("GET", "/v1/sessions/current", Some(new_token), &[], None)
+        .await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(me.body["principal"], "people/sam");
+
+    // 6. Single-use: claiming again returns 404.
+    let replay = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id}:claim"),
+            None,
+            &[],
+            Some(json!({ "poll_secret": poll_secret })),
+        )
+        .await;
+    assert_eq!(replay.status, StatusCode::NOT_FOUND);
+
+    // 7. Deny path clears the pairing cleanly.
+    let start2 = hub
+        .call("POST", "/v1/device-pairings", None, &[], Some(json!({ "device_name": "Tablet" })))
+        .await;
+    let id2 = start2.body["id"].as_str().unwrap().to_string();
+    let sec2 = start2.body["poll_secret"].as_str().unwrap().to_string();
+    let deny = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id2}:deny"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(deny.status, StatusCode::OK, "{}", deny.body);
+    let denied_claim = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id2}:claim"),
+            None,
+            &[],
+            Some(json!({ "poll_secret": sec2 })),
+        )
+        .await;
+    assert_eq!(denied_claim.status, StatusCode::OK, "{}", denied_claim.body);
+    assert_eq!(denied_claim.body["state"], "denied");
+    let gone = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id2}:claim"),
+            None,
+            &[],
+            Some(json!({ "poll_secret": sec2 })),
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn lan_https_self_signed_live_tls_ca_download_and_disable() {
+    let dir = std::env::temp_dir().join(format!(
+        "hs-lan-https-live-{}",
+        homestead_core::ids::random(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("home.db").to_string_lossy().into_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+        .await
+        .unwrap();
+    let base = format!("http://127.0.0.1:{}", running.addr.port());
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+
+    // Set up the Homestead over HTTP.
+    let setup_code = running.setup_code.clone().unwrap();
+    let setup_url = format!("{base}/v1/homestead:setup");
+    let a = agent.clone();
+    let setup_res: Value = tokio::task::spawn_blocking(move || {
+        a.post(&setup_url)
+            .send_json(json!({
+                "setup_code": setup_code,
+                "homestead_name": "Ellis Homestead",
+                "admin_id": "alex",
+                "display_name": "Alex"
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let admin = setup_res["token"].as_str().unwrap().to_string();
+
+    // Turn on self-signed LAN HTTPS on an ephemeral port (port: 0).
+    let setup_lan_url = format!("{base}/v1/homestead/lan-https:setUp");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let lan_res: Value = tokio::task::spawn_blocking(move || {
+        a.post(&setup_lan_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .send_json(json!({
+                "mode": "self_signed",
+                "name": "ellis-home",
+                "port": 0
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(lan_res["ok"], true, "{lan_res}");
+    assert_eq!(lan_res["mode"], "self_signed");
+    assert_eq!(lan_res["host"], "ellis-home.local");
+    let tls_port = lan_res["port"].as_u64().unwrap();
+    assert!(tls_port > 0);
+    assert_eq!(lan_res["has_ca_cert"], true);
+    assert_eq!(lan_res["origin"], format!("https://ellis-home.local:{tls_port}"));
+
+    // Download public CA cert and confirm no private key is leaked.
+    let ca_url = format!("{base}/v1/homestead/lan-https/ca.crt");
+    let a = agent.clone();
+    let ca_pem: String = tokio::task::spawn_blocking(move || {
+        a.get(&ca_url).call().unwrap().into_string().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(ca_pem.contains("BEGIN CERTIFICATE"));
+    assert!(!ca_pem.contains("PRIVATE KEY"));
+
+    // Run live TLS handshake verification via :test!
+    let test_url = format!("{base}/v1/homestead/lan-https:test");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let test_res: Value = tokio::task::spawn_blocking(move || {
+        a.post(&test_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(test_res["ok"], true, "{test_res}");
+
+    // GET /v1/homestead reflects active lan_https origin.
+    let hs_url = format!("{base}/v1/homestead");
+    let a = agent.clone();
+    let hs: Value = tokio::task::spawn_blocking(move || {
+        a.get(&hs_url).call().unwrap().into_json().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(hs["remote_access"], "lan_https");
+    assert_eq!(hs["lan_https_origin"], format!("https://ellis-home.local:{tls_port}"));
+
+    // Disable cleanly reverts remote_access to local.
+    let disable_url = format!("{base}/v1/homestead/lan-https:disable");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let dis_res: Value = tokio::task::spawn_blocking(move || {
+        a.post(&disable_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(dis_res["ok"], true, "{dis_res}");
+    assert_eq!(dis_res["status"]["state"], "off");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lan_https_cloudflare_dns_only_and_dns_helper_mock_flows() {
+    use std::sync::{Arc, Mutex};
+
+    let created_records: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let deleted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let cf_created = created_records.clone();
+    let cf_deleted = deleted_ids.clone();
+    let mock_cf = axum::Router::new()
+        .route(
+            "/zones",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "success": true,
+                    "result": [{ "id": "zone_lan_1", "account": { "id": "acc_1" } }]
+                }))
+            }),
+        )
+        .route(
+            "/zones/zone_lan_1/dns_records",
+            axum::routing::get({
+                let rec = cf_created.clone();
+                move || {
+                    let rec = rec.clone();
+                    async move {
+                        let list = rec.lock().unwrap().clone();
+                        axum::Json(json!({ "success": true, "result": list }))
+                    }
+                }
+            })
+            .post({
+                let rec = cf_created.clone();
+                move |axum::Json(mut body): axum::Json<Value>| {
+                    let rec = rec.clone();
+                    async move {
+                        let mut g = rec.lock().unwrap();
+                        let id = format!("rec_{}", g.len() + 1);
+                        body["id"] = id.clone().into();
+                        g.push(body.clone());
+                        axum::Json(json!({ "success": true, "result": body }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/zones/zone_lan_1/dns_records/{id}",
+            axum::routing::delete({
+                let del = cf_deleted.clone();
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let del = del.clone();
+                    async move {
+                        del.lock().unwrap().push(id);
+                        axum::Json(json!({ "success": true, "result": {} }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/lan-dns/register",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                let name = body["name"].as_str().unwrap_or("home");
+                axum::Json(json!({
+                    "host": format!("192-168-1-42.{name}.lan.homestead.app"),
+                    "token": "hlp_tok_secret_999"
+                }))
+            }),
+        );
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_base = format!("http://127.0.0.1:{mock_port}");
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_cf).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "hs-lan-https-cf-{}",
+        homestead_core::ids::random(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("home.db").to_string_lossy().into_owned();
+    let store = Store::open(&db).unwrap();
+    store.put_setting("cloudflare_api_base", &mock_base).unwrap();
+    drop(store);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+        .await
+        .unwrap();
+    let base = format!("http://127.0.0.1:{}", running.addr.port());
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build();
+
+    let setup_code = running.setup_code.clone().unwrap();
+    let setup_url = format!("{base}/v1/homestead:setup");
+    let a = agent.clone();
+    let setup_res: Value = tokio::task::spawn_blocking(move || {
+        a.post(&setup_url)
+            .send_json(json!({
+                "setup_code": setup_code,
+                "homestead_name": "Ellis Homestead",
+                "admin_id": "alex",
+                "display_name": "Alex"
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let admin = setup_res["token"].as_str().unwrap().to_string();
+
+    // 1. Cloudflare DNS-only mode (proxied: false, self-signed cert for offline test).
+    let lan_setup_url = format!("{base}/v1/homestead/lan-https:setUp");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let cf_res: Value = tokio::task::spawn_blocking(move || {
+        a.post(&lan_setup_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .send_json(json!({
+                "mode": "cloudflare",
+                "name": "ellis",
+                "domain": "example.com",
+                "api_token": "cf_super_secret_token",
+                "certificates": "self-signed",
+                "port": 0
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cf_res["ok"], true, "{cf_res}");
+    assert_eq!(cf_res["host"], "ellis.example.com");
+
+    // Verify BOTH A records were created with proxied = false!
+    {
+        let recs = created_records.lock().unwrap();
+        assert_eq!(recs.len(), 2, "expected host + *.apps.host A records: {recs:?}");
+        for r in recs.iter() {
+            assert_eq!(r["type"], "A");
+            assert_eq!(r["proxied"], false, "LAN HTTPS must never proxy through Cloudflare");
+        }
+        assert!(recs.iter().any(|r| r["name"] == "ellis.example.com"));
+        assert!(recs.iter().any(|r| r["name"] == "*.apps.ellis.example.com"));
+    }
+
+    // Verify GET redacts the Cloudflare API token cleanly.
+    let get_url = format!("{base}/v1/homestead/lan-https");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let status_text: String = tokio::task::spawn_blocking(move || {
+        a.get(&get_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!status_text.contains("cf_super_secret_token"));
+    let status_json: Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(status_json["has_token"], true);
+
+    // Disable cleans up both Cloudflare DNS A records.
+    let dis_url = format!("{base}/v1/homestead/lan-https:disable");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let _: Value = tokio::task::spawn_blocking(move || {
+        a.post(&dis_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(deleted_ids.lock().unwrap().len(), 2);
+
+    // 2. Plex-style LAN DNS helper mode dynamically assigns hostname and redacts helper token.
+    let lan_setup_url = format!("{base}/v1/homestead/lan-https:setUp");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let helper_url = mock_base.clone();
+    let helper_res: Value = tokio::task::spawn_blocking(move || {
+        a.post(&lan_setup_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .send_json(json!({
+                "mode": "dns_helper",
+                "name": "ellis",
+                "helper_url": helper_url,
+                "certificates": "self-signed",
+                "port": 0
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(helper_res["ok"], true, "{helper_res}");
+    assert_eq!(helper_res["host"], "192-168-1-42.ellis.lan.homestead.app");
+    let helper_port = helper_res["port"].as_u64().unwrap();
+    assert_eq!(
+        helper_res["origin"],
+        format!("https://192-168-1-42.ellis.lan.homestead.app:{helper_port}")
+    );
+
+    let get_url = format!("{base}/v1/homestead/lan-https");
+    let a = agent.clone();
+    let tok = admin.clone();
+    let helper_status: String = tokio::task::spawn_blocking(move || {
+        a.get(&get_url)
+            .set("authorization", &format!("Bearer {tok}"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!helper_status.contains("hlp_tok_secret_999"));
+    assert!(helper_status.contains("\"has_token\":true"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
 

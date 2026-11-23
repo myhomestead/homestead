@@ -28,11 +28,13 @@ pub mod appclients;
 pub mod frontdoor_api;
 pub mod hosts;
 pub mod lan;
+pub mod lan_https;
 pub mod mcp;
 pub mod notify;
 pub mod oauth;
 pub mod ops;
 pub mod pages;
+pub mod pairing;
 pub mod proposals;
 pub mod registry;
 pub mod runtime;
@@ -114,6 +116,22 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/tailscale:disable",
             post(tailscale::disable),
         )
+        .route("/v1/homestead/lan-https", get(lan_https::get))
+        .route("/v1/homestead/lan-https:setUp", post(lan_https::set_up))
+        .route(
+            "/v1/homestead/lan-https:test",
+            post(lan_https::test_connection),
+        )
+        .route(
+            "/v1/homestead/lan-https:disable",
+            post(lan_https::disable),
+        )
+        .route("/v1/homestead/lan-https/ca.crt", get(lan_https::ca_cert))
+        .route(
+            "/v1/device-pairings",
+            get(pairing::list).post(pairing::create),
+        )
+        .route("/v1/device-pairings/{id}", post(pairing::method))
         .route(
             "/v1/homestead:createRecoveryKey",
             post(backups::create_recovery_key),
@@ -343,16 +361,27 @@ fn client_ip_bucket(raw: &str) -> Option<String> {
 async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     req.headers_mut().remove("x-homestead-peer");
     req.headers_mut().remove("x-homestead-client-ip");
+    req.headers_mut().remove("x-homestead-via-front-door");
     // Through the front door is never "this computer", whatever the relay says.
     let front_door_ip = req
         .extensions()
         .get::<frontdoor::FrontDoorClient>()
         .map(|c| c.0.clone());
     let via_front_door = front_door_ip.is_some();
-    let connect_ip = req
+    if via_front_door {
+        req.headers_mut()
+            .insert("x-homestead-via-front-door", HeaderValue::from_static("1"));
+    }
+    let lan_https_peer = req
         .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .get::<lan_https::LanHttpsClient>()
         .map(|c| c.0);
+    let via_lan_https = lan_https_peer.is_some();
+    let connect_ip = lan_https_peer.or_else(|| {
+        req.extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0)
+    });
     let loopback = !via_front_door && connect_ip.is_some_and(|c| c.ip().is_loopback());
     if loopback {
         req.headers_mut()
@@ -368,7 +397,7 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
         }
     }
     let mut res = next.run(req).await;
-    if via_front_door {
+    if via_front_door || via_lan_https {
         res.headers_mut().insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
