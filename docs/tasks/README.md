@@ -21,7 +21,7 @@ Design references:
 | 10 | [App Security Hardening & 1-Click Undo](./10-app-security-and-undo.md) | `homestead-core`, `homestead-hub`, console | Done |
 | 11 | [GitHub App Registry, CI Validator & Browse UI](./11-github-app-registry.md) | `registry`, `.github`, `homestead-hub`, `homestead-cli`, console | Done |
 | 12 | [Zero-API-Key Agent Onboarding, Local Model Detection & Agent Task Queue](./12-zero-api-key-agent-onboarding.md) | `homestead-core`, `homestead-hub`, console | Done |
-| 13 | [Guided First-Run Wizard, Auto-Detected Cloud Backups & Verification](./13-guided-setup-wizard-and-cloud-backups.md) | `homestead-hub`, console | Pending |
+| 13 | [Guided First-Run Wizard, Auto-Detected Cloud Backups & Verification](./13-guided-setup-wizard-and-cloud-backups.md) | `homestead-hub`, console | Done |
 | 14 | [Zero-Typing Home Wi-Fi Discovery (`_homestead._tcp`) & Desktop Installers](./14-wifi-discovery-and-desktop-installers.md) | `homestead-hub`, `homestead-client`, `desktop`, `.github` | Pending |
 | 15 | [Homestead-Wide AI Service, Capability Tiers, Privacy Locks & Quotas](./15-homestead-ai-service.md) | `homestead-core`, `homestead-hub`, console | Pending |
 | 16 | [App AI Runtime (`homestead.ai`), Streaming HTTP/SDK/Native APIs & Example Integration](./16-app-ai-sdk-streaming-and-runtime.md) | `homestead-hub`, `sdk/js`, `clients/homestead-client`, `examples`, `docs` | Pending |

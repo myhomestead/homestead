@@ -114,6 +114,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             post(backups::create_recovery_key),
         )
         .route("/v1/homestead:backup", post(backups::backup_now))
+        .route("/v1/homestead:verifyBackup", post(backups::verify_backup))
         .route(
             "/v1/homestead:restore",
             post(backups::restore).layer(DefaultBodyLimit::disable()),

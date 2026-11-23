@@ -373,9 +373,15 @@ async function start() {
     await api("POST", "sessions:signOut", {});
     location.reload();
   });
-  window.addEventListener("hashchange", route);
-  refreshBadges();
-  setInterval(refreshBadges, 30000);
+  if (!state.started) {
+    state.started = true;
+    window.addEventListener("hashchange", route);
+    refreshBadges();
+    setInterval(refreshBadges, 30000);
+  }
+  if (wizardIsActive() && (!location.hash || location.hash === "#" || location.hash === "#/")) {
+    location.hash = "#/welcome";
+  }
   route();
 }
 
@@ -423,6 +429,7 @@ function badge(sel, n) {
 
 const routes = [
   [/^\/$/, homeView],
+  [/^\/welcome$/, welcomeView],
   [/^\/c\/([a-z_-]+)$/, collectionView],
   [/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/, recordView],
   [/^\/people$/, peopleView],
@@ -438,6 +445,9 @@ const routes = [
 
 async function route() {
   const path = location.hash.slice(1) || "/";
+  if (state.me && state.me.role === "admin") {
+    $("#nav").hidden = path === "/welcome";
+  }
   for (const a of document.querySelectorAll(".side a")) {
     const href = a.getAttribute("href").slice(1);
     a.classList.toggle("active", href === path || (href !== "/" && path.startsWith(href + "/")));
@@ -482,7 +492,10 @@ function setupView(code) {
           });
           state.homestead = await api("GET", "homestead");
           state.me = await api("GET", "sessions/current");
-          welcomeView();
+          wizardSetDone(false);
+          wizardSetStep(1);
+          location.hash = "#/welcome";
+          await start();
         } catch (e) {
           out.append(errorBox(e));
         }
@@ -539,53 +552,461 @@ function restoreView(code) {
     out)));
 }
 
-async function welcomeView() {
-  const person = state.me.principal.replace("people/", "");
-  const out = h("div");
-  let recovery = null;
+const WIZARD_STEP_KEY = "homestead.wizard.step";
+const WIZARD_DONE_KEY = "homestead.wizard.done";
+const WIZARD_STEPS = [
+  { n: 1, label: "Recovery key" },
+  { n: 2, label: "Backups" },
+  { n: 3, label: "First apps" },
+  { n: 4, label: "Family & phones" },
+];
+const wizardState = { recoveryKey: null, recoveryConfirmed: false };
+
+function wizardIsActive() {
   try {
-    recovery = (await api("POST", "homestead:createRecoveryKey", {})).recovery_key;
+    return localStorage.getItem(WIZARD_DONE_KEY) === "0";
   } catch {
-    // Shown later in Settings.
+    return false;
   }
-  const savedCheck = h("input", { type: "checkbox" });
-  const contBtn = h("button", {
+}
+
+function wizardGetStep() {
+  try {
+    const raw = Number(localStorage.getItem(WIZARD_STEP_KEY) || "1");
+    if (Number.isInteger(raw) && raw >= 1 && raw <= WIZARD_STEPS.length) return raw;
+  } catch { /* ignore */ }
+  return 1;
+}
+
+function wizardSetStep(step) {
+  const clamped = Math.max(1, Math.min(WIZARD_STEPS.length, Number(step) || 1));
+  try { localStorage.setItem(WIZARD_STEP_KEY, String(clamped)); } catch { /* ignore */ }
+  return clamped;
+}
+
+function wizardSetDone(done) {
+  try {
+    localStorage.setItem(WIZARD_DONE_KEY, done ? "1" : "0");
+    if (done) localStorage.removeItem(WIZARD_STEP_KEY);
+  } catch { /* ignore */ }
+}
+
+function wizardFinish() {
+  wizardSetDone(true);
+  wizardState.recoveryKey = null;
+  wizardState.recoveryConfirmed = false;
+  if (state.me && state.me.role === "admin") $("#nav").hidden = false;
+  location.hash = "#/";
+  if (state.started) route();
+  else start();
+}
+
+async function welcomeView() {
+  $("#nav").hidden = true;
+  const step = wizardGetStep();
+  const goToStep = (next) => {
+    wizardSetStep(next);
+    welcomeView();
+  };
+  const skipBtn = () => h("button", {
+    type: "button",
+    class: "link no-print",
+    onclick: () => wizardFinish(),
+  }, "Skip to Home");
+
+  const header = h(
+    "div",
+    { class: "wizard-head no-print" },
+    h("div", {},
+      h("h1", {}, `Welcome to ${state.homestead.display_name || "your Homestead"}`),
+      h("p", { class: "muted", style: "margin: 0" }, `Step ${step} of ${WIZARD_STEPS.length} — everything here is optional and can be changed anytime.`)),
+    skipBtn(),
+  );
+
+  const stepper = h(
+    "div",
+    { class: "wizard-steps no-print" },
+    ...WIZARD_STEPS.map((s) => h("button", {
+      type: "button",
+      class: `wizard-step${s.n === step ? " active" : s.n < step ? " done" : ""}`,
+      onclick: () => goToStep(s.n),
+    }, `${s.n}. ${s.label}`)),
+  );
+
+  let body;
+  if (step === 1) {
+    body = await wizardStepRecovery(goToStep);
+  } else if (step === 2) {
+    body = await wizardStepBackups(goToStep);
+  } else if (step === 3) {
+    body = await wizardStepApps(goToStep);
+  } else {
+    body = await wizardStepFamily(goToStep);
+  }
+
+  show(h("div", { class: "wizard-wrap" }, header, stepper, body));
+}
+
+async function wizardStepRecovery(goToStep) {
+  const person = (state.me?.principal || "").replace("people/", "");
+  const backupSettings = await api("GET", "homestead/backup-settings").catch(() => ({}));
+  if (!wizardState.recoveryKey && !backupSettings.recovery_key_set) {
+    try {
+      wizardState.recoveryKey = (await api("POST", "homestead:createRecoveryKey", {})).recovery_key;
+    } catch {
+      // Can be created later in Settings.
+    }
+  }
+  const recovery = wizardState.recoveryKey;
+  const passkeyOut = h("div");
+  const savedCheck = h("input", { type: "checkbox", checked: wizardState.recoveryConfirmed });
+  const nextBtn = h("button", {
+    type: "button",
     class: "primary",
-    disabled: Boolean(recovery),
-    onclick: () => { location.hash = "#/"; start(); },
-  }, "Continue");
+    disabled: Boolean(recovery) && !wizardState.recoveryConfirmed,
+    onclick: () => goToStep(2),
+  }, "Next: Automatic backups");
   if (recovery) {
-    savedCheck.addEventListener("change", () => { contBtn.disabled = !savedCheck.checked; });
+    savedCheck.addEventListener("change", () => {
+      wizardState.recoveryConfirmed = savedCheck.checked;
+      nextBtn.disabled = !savedCheck.checked;
+    });
   }
   const onLocalhost = location.protocol === "http:";
-  show(
-    h(
-      "div",
-      { class: "center" },
-      h("h1", {}, "You're set up"),
-      recovery ? h("div", { class: "card" },
-        h("h2", {}, `${state.homestead.display_name || "Your Homestead"} — Emergency recovery key`),
-        h("p", {}, "Write this down or print this page and keep it somewhere safe, like with your passports. It's shown only now. It gets you back in if you lose every device, and it's the only way to open your backups."),
-        h("pre", { class: "key" }, recovery),
-        h("div", { class: "row no-print" },
-          h("button", { onclick: (e) => copy(recovery, e.currentTarget) }, "Copy key"),
-          h("button", { onclick: () => window.print() }, "Print emergency sheet")),
-        h("label", { class: "choice no-print" }, savedCheck, h("span", {}, "I've saved or printed my recovery key."))) : null,
-      h("div", { class: "card no-print" },
-        h("h2", {}, "Signing in"),
-        h("p", { class: "muted" }, onLocalhost
-          ? "On this computer you're already signed in. If you plan to open a front door so phones can connect, wait and add your passkey at that address—otherwise you can add one here now."
-          : "Add a passkey so you can sign in from this browser later, and from your phone."),
+
+  return h(
+    "div",
+    {},
+    recovery
+      ? h("div", { class: "card" },
+          h("h2", { style: "margin-top: 0" }, `${state.homestead.display_name || "Your Homestead"} — Emergency recovery key`),
+          h("p", {}, "Write this down or print this page and keep it somewhere safe, like with your passports. It's shown only now. It gets you back in if you lose every device, and it's the only way to open your backups."),
+          h("pre", { class: "key" }, recovery),
+          h("div", { class: "row no-print" },
+            h("button", { type: "button", onclick: (e) => copy(recovery, e.currentTarget) }, "Copy key"),
+            h("button", { type: "button", onclick: () => window.print() }, "Print emergency sheet")),
+          h("label", { class: "choice no-print" }, savedCheck, h("span", {}, "I've saved or printed my recovery key.")))
+      : h("div", { class: "card" },
+          h("h2", { style: "margin-top: 0" }, "Emergency recovery key"),
+          h("p", {}, backupSettings.recovery_key_set
+            ? "Your emergency recovery key is already set. Keep the copy you saved somewhere safe."
+            : "Create an emergency recovery key to turn on encrypted backups and protect your Homestead if you lose every device."),
+          h("div", { class: "row no-print" },
+            h("button", {
+              type: "button",
+              onclick: action(async () => {
+                if (backupSettings.recovery_key_set && !confirm("Make a new recovery key? Backups made before this need the old key.")) return;
+                const r = await api("POST", "homestead:createRecoveryKey", {});
+                wizardState.recoveryKey = r.recovery_key;
+                wizardState.recoveryConfirmed = false;
+                welcomeView();
+              }),
+            }, backupSettings.recovery_key_set ? "Make a new recovery key" : "Create recovery key"))),
+    h("div", { class: "card no-print" },
+      h("h2", { style: "margin-top: 0" }, "Signing in on this device"),
+      h("p", { class: "muted" }, onLocalhost
+        ? "On this computer you're already signed in. If you plan to open a front door so phones can connect, wait and add your passkey at that address—otherwise you can add one here now."
+        : "Add a passkey so you can sign in from this browser later, and from your phone."),
+      h("div", { class: "row" },
+        h("button", {
+          type: "button",
+          onclick: action(async () => {
+            await registerPasskey(person);
+            passkeyOut.replaceChildren(h("p", { class: "check-done" }, "✓ Passkey saved on this device."));
+          }),
+        }, "Add a passkey now")),
+      passkeyOut),
+    h("div", { class: "wizard-footer no-print" },
+      h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home"),
+      h("div", { class: "row", style: "margin-top: 0" }, nextBtn)),
+  );
+}
+
+async function wizardStepBackups(goToStep) {
+  const backupSettings = await api("GET", "homestead/backup-settings").catch(() => ({
+    enabled: true,
+    folder: "",
+    recovery_key_set: false,
+    suggested_folders: [],
+  }));
+  const suggested = Array.isArray(backupSettings.suggested_folders) ? backupSettings.suggested_folders : [];
+  const statusOut = h("div");
+  const customIn = h("input", { value: backupSettings.folder || "", placeholder: "/path/to/backup/folder" });
+
+  const chooseFolder = async (folderPath, labelName) => {
+    statusOut.replaceChildren(h("p", { class: "muted" }, `Saving ${labelName} and running your first encrypted backup…`));
+    const updated = await api("PATCH", "homestead/backup-settings", { folder: folderPath, enabled: true });
+    customIn.value = updated.folder || folderPath;
+    if (updated.recovery_key_set) {
+      await api("POST", "homestead:backup", {});
+      statusOut.replaceChildren(
+        h("div", { class: "banner", style: "margin-top: 10px" },
+          `✓ Backups are saving to ${labelName} (${updated.folder}) and your first encrypted backup is complete.`),
+      );
+    } else {
+      statusOut.replaceChildren(
+        h("div", { class: "banner", style: "margin-top: 10px" },
+          `✓ Backup folder saved to ${labelName} (${updated.folder}). Create a recovery key in Step 1 or Settings to start daily backups.`),
+      );
+    }
+  };
+
+  return h(
+    "div",
+    {},
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Automatic off-site backups"),
+      h("p", { class: "muted" }, "Your Homestead backs up every day, encrypted with your recovery key before leaving this computer. Saving copies into a cloud-synced folder protects your family's data even if this computer dies."),
+      suggested.length
+        ? h("div", { class: "cloud-grid" },
+            ...suggested.map((sf) => h("div", { class: "cloud-card" },
+              h("div", {},
+                h("strong", {}, sf.name),
+                h("p", { class: "muted", style: "margin: 4px 0 0; font-size: 13px; word-break: break-word" }, sf.path)),
+              h("button", {
+                type: "button",
+                class: "primary",
+                onclick: action(() => chooseFolder(sf.path, sf.name)),
+              }, `Back up to ${sf.name}`))))
+        : h("p", { class: "muted" }, "No synced cloud folder (iCloud Drive, Dropbox, Google Drive, or OneDrive) was found automatically on this computer."),
+      h("div", { class: "row" },
+        h("button", {
+          type: "button",
+          onclick: action(async () => {
+            statusOut.replaceChildren(h("p", { class: "muted" }, "Enabling local backups…"));
+            const updated = await api("PATCH", "homestead/backup-settings", { enabled: true });
+            if (updated.recovery_key_set) {
+              await api("POST", "homestead:backup", {});
+              statusOut.replaceChildren(h("div", { class: "banner", style: "margin-top: 10px" }, `✓ Keeping encrypted backups on this computer (${updated.folder}). Your first backup is done.`));
+            } else {
+              statusOut.replaceChildren(h("div", { class: "banner", style: "margin-top: 10px" }, "✓ Keeping backups on this computer for now. You can pick a cloud folder anytime in Settings."));
+            }
+          }),
+        }, "Keep backups on this computer for now")),
+      h("details", { style: "margin-top: 12px" },
+        h("summary", { class: "muted" }, "Or choose a custom folder"),
+        label("Backup folder path", customIn, "Any existing folder, such as an external drive or synced folder."),
         h("div", { class: "row" },
           h("button", {
+            type: "button",
             onclick: action(async () => {
-              await registerPasskey(person);
-              out.replaceChildren(h("p", {}, "Passkey saved."));
+              const p = customIn.value.trim();
+              if (!p) throw new Error("Enter a full folder path first.");
+              await chooseFolder(p, "custom folder");
             }),
-          }, "Add a passkey now"),
-          contBtn),
-        out),
-    ),
+          }, "Save custom folder"))),
+      statusOut),
+    h("div", { class: "wizard-footer no-print" },
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", { type: "button", onclick: () => goToStep(1) }, "← Back"),
+        h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home")),
+      h("button", { type: "button", class: "primary", onclick: () => goToStep(3) }, "Next: Pick your first apps")),
+  );
+}
+
+async function wizardStepApps(goToStep) {
+  const [registryRes, examplesRes, appsRes] = await Promise.all([
+    api("GET", "registry").catch(() => null),
+    api("GET", "examples").catch(() => ({ results: [] })),
+    api("GET", "apps").catch(() => ({ results: [] })),
+  ]);
+  const installedById = new Map((appsRes.results || []).map((a) => [a.id, a]));
+  const offline = !registryRes || Boolean(registryRes.offline);
+  let catalog = Array.isArray(registryRes?.apps) && registryRes.apps.length
+    ? registryRes.apps
+    : (examplesRes.results || []).map((ex) => ({
+        id: ex.id,
+        kind: "bundle",
+        display_name: ex.display_name,
+        summary: ex.description || "",
+        collections: ex.collections || [],
+        _fallbackExample: true,
+      }));
+  if (!catalog.length) catalog = [];
+
+  const statusOut = h("div");
+  const grid = h("div", { class: "app-grid" });
+
+  const renderCards = () => {
+    grid.replaceChildren(
+      ...catalog.map((item) => {
+        const installed = installedById.get(item.id);
+        const isNative = item.kind === "native";
+        const colls = Array.isArray(item.collections) ? item.collections : [];
+        let cta;
+        if (isNative) {
+          const href = item.links?.homepage || item.links?.ios || item.links?.android || "";
+          cta = href
+            ? h("a", { class: "button", href, target: "_blank", rel: "noopener noreferrer" }, "Get phone app ↗")
+            : h("span", { class: "muted" }, "Phone app");
+        } else if (installed) {
+          cta = h("div", { class: "row", style: "margin-top: 0" },
+            h("span", { class: "check-done" }, "✓ Installed"),
+            installed.has_pages && installed.url
+              ? h("a", { class: "button", href: installed.url, target: "_blank", rel: "noopener" }, "Open")
+              : null);
+        } else {
+          cta = h("button", {
+            type: "button",
+            class: "primary",
+            onclick: action(async () => {
+              statusOut.replaceChildren();
+              let installedApp;
+              if (item._fallbackExample) {
+                installedApp = await api("POST", "apps:installExample", { id: item.id });
+              } else {
+                installedApp = await api("POST", `registry/${encodeURIComponent(item.id)}:install`, {});
+              }
+              await refreshTypes();
+              installedById.set(item.id, installedApp || { id: item.id });
+              renderCards();
+            }),
+          }, "Install");
+        }
+        return h("div", { class: "app-card" },
+          h("div", {},
+            h("div", { class: "app-card-head" },
+              h("span", { class: "app-title" }, item.display_name || item.id),
+              h("span", { class: "pill" }, isNative ? "Phone app" : "Web app")),
+            item.summary ? h("p", { class: "muted", style: "margin-top: 4px" }, item.summary) : null,
+            colls.length ? h("p", { class: "muted", style: "margin-top: 6px; font-size: 13px" }, `Data: ${colls.join(", ")}`) : null),
+          cta);
+      }),
+    );
+  };
+  renderCards();
+
+  return h(
+    "div",
+    {},
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Pick your first apps"),
+      h("p", { class: "muted" }, "Install a couple of useful apps so your Homestead feels ready the moment your family joins. You can add or remove apps anytime."),
+      offline ? h("p", { class: "banner", style: "margin-bottom: 12px" }, "Showing built-in apps you can install offline right now.") : null,
+      catalog.length ? grid : h("p", { class: "muted" }, "No apps available right now — you can browse or install apps anytime under Apps."),
+      statusOut),
+    h("div", { class: "wizard-footer no-print" },
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", { type: "button", onclick: () => goToStep(2) }, "← Back"),
+        h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home")),
+      h("button", { type: "button", class: "primary", onclick: () => goToStep(4) }, "Next: Connect phones & invite family")),
+  );
+}
+
+async function wizardStepFamily(goToStep) {
+  const [freshHome, ts, peopleRes] = await Promise.all([
+    api("GET", "homestead").catch(() => state.homestead),
+    api("GET", "homestead/tailscale").catch(() => null),
+    api("GET", "people?max_page_size=200").catch(() => ({ results: [] })),
+  ]);
+  if (freshHome) state.homestead = freshHome;
+
+  const accessOut = h("div");
+  const tsActive = Boolean(state.homestead.tailscale_origin || (ts && ts.active));
+  const tsReady = Boolean(ts && ts.running && ts.origin && !tsActive);
+  const relayUriIn = h("input", { placeholder: "homestead-relay://front.example:7835?fp=…", autocomplete: "off" });
+  const defaultSlug = idFromName(state.homestead.display_name || "home").replace(/^the-/, "").replace(/-homestead$/, "").slice(0, 30) || "home";
+  const relayNameIn = h("input", { value: defaultSlug });
+
+  let peopleList = Array.isArray(peopleRes.results) ? [...peopleRes.results] : [];
+  const peopleWrap = h("div");
+  const renderPeople = () => {
+    peopleWrap.replaceChildren(
+      peopleList.length
+        ? h("p", { class: "muted", style: "margin-bottom: 0" }, `In your Homestead: ${peopleList.map((p) => p.display_name).join(", ")}.`)
+        : null,
+    );
+  };
+  renderPeople();
+
+  const personNameIn = h("input", { placeholder: "June", required: true });
+  const personRoleIn = h("select", {},
+    h("option", { value: "member" }, "Family member (lives here)"),
+    h("option", { value: "admin" }, "Admin (runs your Homestead)"),
+    h("option", { value: "guest" }, "Guest (sees only what's shared)"));
+  const inviteOut = h("div");
+
+  return h(
+    "div",
+    {},
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Connect phones"),
+      state.homestead.lan_origin
+        ? h("p", {}, h("span", { class: "check-done" }, "✓ Home Wi-Fi is ready: "), h("code", {}, state.homestead.lan_origin), " — phones at home can connect right now.")
+        : h("p", { class: "muted" }, "Phones on your home Wi-Fi can connect as soon as your Homestead is reachable on your local network."),
+      tsActive
+        ? h("p", {}, h("span", { class: "check-done" }, "✓ Tailscale is active: "), h("code", {}, state.homestead.tailscale_origin || ts.origin))
+        : (tsReady
+            ? h("div", { class: "row" },
+                h("button", {
+                  type: "button",
+                  class: "primary",
+                  onclick: action(async () => {
+                    accessOut.replaceChildren(h("p", { class: "muted" }, "Turning on Tailscale HTTPS…"));
+                    await api("POST", "homestead/tailscale:enable", {});
+                    state.homestead = await api("GET", "homestead");
+                    welcomeView();
+                  }),
+                }, `Turn on Tailscale (${ts.origin})`))
+            : null),
+      h("details", { style: "margin-top: 10px" },
+        h("summary", {}, "Have a friend's front door link (homestead-relay://…)?"),
+        label("Front door link", relayUriIn),
+        label("Your Homestead's name on that front door", relayNameIn),
+        h("div", { class: "row" },
+          h("button", {
+            type: "button",
+            onclick: action(async () => {
+              const uri = relayUriIn.value.trim();
+              if (!uri) throw new Error("Paste a homestead-relay:// link first.");
+              await api("POST", "homestead/front-door:setUp", {
+                provider: "shared",
+                connect_uri: uri,
+                name: relayNameIn.value.trim() || defaultSlug,
+              });
+              state.homestead = await api("GET", "homestead");
+              accessOut.replaceChildren(h("div", { class: "banner", style: "margin-top: 10px" }, "✓ Front door connected! You can check its status under Front door anytime."));
+            }),
+          }, "Connect front door"))),
+      h("p", { class: "muted", style: "margin-bottom: 0" }, "Want your own domain or Cloudflare Tunnel? You can set that up anytime under ", h("a", { href: "#/front-door", onclick: () => wizardSetDone(true) }, "Front door"), "."),
+      accessOut),
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Add a family member"),
+      h("p", { class: "muted" }, "Add someone now and scan the QR code on their phone to sign them in immediately."),
+      h("form", {
+        onsubmit: async (ev) => {
+          ev.preventDefault();
+          const displayName = personNameIn.value.trim();
+          if (!displayName) return;
+          inviteOut.replaceChildren(h("p", { class: "muted" }, `Creating invite for ${displayName}…`));
+          try {
+            const created = await api("POST", `people?id=${encodeURIComponent(idFromName(displayName))}`, {
+              display_name: displayName,
+              role: personRoleIn.value,
+            });
+            peopleList.push(created);
+            renderPeople();
+            const inv = await api("POST", "invites", { person: `people/${created.id}` });
+            personNameIn.value = "";
+            inviteOut.replaceChildren(
+              h("p", { class: "check-done", style: "margin-bottom: 6px" }, `✓ ${created.display_name} added — scan this QR code on their phone:`),
+              inviteCard(inv),
+            );
+          } catch (e) {
+            inviteOut.replaceChildren(errorBox(e));
+          }
+        },
+      },
+        label("Name", personNameIn),
+        label("Role", personRoleIn),
+        h("div", { class: "row" }, h("button", { type: "submit", class: "primary" }, "Add & show QR code"))),
+      peopleWrap,
+      inviteOut),
+    h("div", { class: "wizard-footer no-print" },
+      h("div", { class: "row", style: "margin-top: 0" },
+        h("button", { type: "button", onclick: () => goToStep(3) }, "← Back"),
+        h("button", { type: "button", class: "link", onclick: () => wizardFinish() }, "Skip to Home")),
+      h("button", { type: "button", class: "primary", onclick: () => wizardFinish() }, "Finish and go to Home")),
   );
 }
 
@@ -799,8 +1220,10 @@ async function homeView() {
       { class: "card" },
       h("div", { class: "row", style: "justify-content: space-between; margin-top: 0" },
         h("h2", { style: "margin: 0" }, "Get started"),
-        h("button", { class: "link", onclick: () => { try { localStorage.setItem("homestead.checklist.dismissed", "1"); } catch {} route(); } }, "Hide")),
-      checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.effective_folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings" }, "Backup settings")),
+        h("div", { class: "row", style: "margin-top: 0" },
+          h("a", { class: "button", href: "#/welcome" }, "Open setup wizard"),
+          h("button", { class: "link", onclick: () => { try { localStorage.setItem("homestead.checklist.dismissed", "1"); } catch {} route(); } }, "Hide"))),
+      checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings" }, "Backup settings")),
       checkRow(hasRemote, "Reach from phones and anywhere", hasRemote ? `Open at ${(state.homestead.front_door && state.homestead.front_door.origin) || state.homestead.tailscale_origin || "Tailscale"}.` : (state.homestead.lan_origin ? `On home Wi-Fi at ${state.homestead.lan_origin}. Open a front door or Tailscale to connect away from home too.` : "Set up a front door or Tailscale so your family's phones and invited guests can connect."), h("a", { class: "button primary", href: "#/front-door" }, hasRemote ? "Manage" : "Set up remote access")),
       checkRow(hasFamily, "Add your family", hasFamily ? `${stats.collections.people} people added.` : "Add family members and scan a QR code on their phones to sign them in.", h("a", { class: "button", href: "#/people" }, "People")),
       checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI assistant.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
@@ -1984,6 +2407,15 @@ async function settingsView(query) {
   renderRegSources();
   const folderIn = h("input", { value: backupSettings.folder || "" });
   const backupOut = h("div");
+  const verifyKeyIn = h("input", {
+    type: "password",
+    autocomplete: "off",
+    placeholder: "Optional: paste recovery key to also test full decryption",
+  });
+  const verifyOut = h("div");
+  const suggestedBackupFolders = Array.isArray(backupSettings.suggested_folders)
+    ? backupSettings.suggested_folders
+    : [];
   const stewardOn = h("input", { type: "checkbox", checked: steward.enabled });
   const detectedProviders = Array.isArray(stewardModels?.providers) ? stewardModels.providers : [];
   const detectedOptions = detectedProviders.flatMap((p) =>
@@ -2084,6 +2516,22 @@ async function settingsView(query) {
       backupSettings.recovery_key_set
         ? h("p", {}, backupSettings.last_backup_time ? `Last backup: ${when(backupSettings.last_backup_time)}. ` : "No backups yet. ", "Your Homestead backs itself up every day, encrypted with your recovery key.")
         : h("p", { class: "banner warn" }, "Make a recovery key to turn on backups."),
+      suggestedBackupFolders.length
+        ? h("div", { style: "margin: 10px 0" },
+            h("p", { class: "muted", style: "margin: 0 0 6px" }, "Detected synced cloud folders (1-click off-site encrypted backups):"),
+            h("div", { class: "row", style: "margin-top: 0" },
+              ...suggestedBackupFolders.map((sf) => h("button", {
+                type: "button",
+                onclick: action(async () => {
+                  const res = await api("PATCH", "homestead/backup-settings", { folder: sf.path, enabled: true });
+                  folderIn.value = res.folder || sf.path;
+                  backupOut.replaceChildren(
+                    h("div", { class: "banner", style: "margin-top: 10px" },
+                      `Backups will now save to ${sf.name} (${res.folder || sf.path}).`),
+                  );
+                }),
+              }, `Use ${sf.name}`))))
+        : null,
       label("Backup folder", folderIn, "Any folder, such as an external drive or a synced folder. Backups are encrypted."),
       h("div", { class: "row" },
         h("button", { onclick: action(async (ev) => { await api("PATCH", "homestead/backup-settings", { folder: folderIn.value.trim() }); ev.currentTarget.textContent = "Saved"; }) }, "Save folder"),
@@ -2096,8 +2544,30 @@ async function settingsView(query) {
           }),
         }, backupSettings.recovery_key_set ? "Make a new recovery key" : "Make a recovery key")),
       backupOut,
+      h("div", { style: "margin-top: 14px; padding-top: 12px; border-top: 1px solid #EEF0EB" },
+        label("Test latest backup", verifyKeyIn, "Leave empty to check the latest encrypted backup file header, or paste your recovery key to test full decryption and database health without touching live data."),
+        h("div", { class: "row" },
+          h("button", {
+            type: "button",
+            onclick: action(async () => {
+              verifyOut.replaceChildren(h("p", { class: "muted" }, "Testing latest backup…"));
+              const key = verifyKeyIn.value.trim();
+              const r = await api("POST", "homestead:verifyBackup", key ? { recovery_key: key } : {});
+              const sizeNote = r.size_bytes ? ` (${(r.size_bytes / 1048576).toFixed(2)} MB)` : "";
+              const head = r.ok
+                ? (r.decrypted_ok ? "Backup check passed (decrypted & database healthy)" : "Backup file check passed")
+                : "Backup check failed";
+              verifyOut.replaceChildren(
+                h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px; display: block" },
+                  h("strong", {}, head),
+                  r.backup_name ? h("span", { class: "muted" }, ` · ${r.backup_name}${sizeNote}`) : null,
+                  r.detail ? h("p", { style: "margin: 4px 0 0" }, r.detail) : null),
+              );
+            }),
+          }, "Test latest backup")),
+        verifyOut),
       backups.results.length
-        ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...backups.results.slice(0, 10).map((b) => h("tr", {}, h("td", {}, when(b.create_time)), h("td", { class: "muted" }, `${(b.size_bytes / 1048576).toFixed(1)} MB`), h("td", {}, h("a", { href: `/v1/backups/${encodeURIComponent(b.name)}:download` }, "Download")))))))
+        ? h("div", { class: "table", style: "margin-top: 14px" }, h("table", {}, h("tbody", {}, ...backups.results.slice(0, 10).map((b) => h("tr", {}, h("td", {}, when(b.create_time)), h("td", { class: "muted" }, `${(b.size_bytes / 1048576).toFixed(1)} MB`), h("td", {}, h("a", { href: `/v1/backups/${encodeURIComponent(b.name)}:download` }, "Download")))))))
         : null),
     h("h2", {}, "What apps and guests used this week"),
     access.results.length
@@ -2299,7 +2769,11 @@ async function frontDoorView(query) {
           onclick: action(async () => {
             testOut.replaceChildren(h("p", { class: "muted" }, "Testing from the Internet…"));
             const r = await api("POST", "homestead/front-door:test", {});
-            testOut.replaceChildren(h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px" }, r.detail || (r.ok ? "Connected." : "Not reachable yet.")));
+            testOut.replaceChildren(
+              h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px; display: block" },
+                h("div", {}, r.detail || (r.ok ? "Connected." : "Not reachable yet.")),
+                !r.ok ? h("p", { style: "margin: 6px 0 0; font-size: 13px" }, "Waiting for DNS to finish propagating (usually 30–60 seconds)… Try testing again in a moment.") : null),
+            );
           }),
         }, "Test connection"),
         meId ? h("button", {
@@ -2507,6 +2981,12 @@ async function frontDoorView(query) {
         h("label", { class: "choice" }, agree, h("span", {}, "I understand this adds about $4 a month to my DigitalOcean bill.")),
       ]
     : [
+        h("div", { class: "checklist-box" },
+          h("strong", {}, "Create your Cloudflare API token in 3 steps"),
+          h("ol", {},
+            h("li", {}, "Open ", h("a", { href: "https://dash.cloudflare.com/profile/api-tokens", target: "_blank", rel: "noopener noreferrer" }, "Cloudflare API Tokens ↗"), " and click Create Token → Create Custom Token."),
+            h("li", {}, "Add two permissions: Zone → DNS → Edit and Account → Cloudflare Tunnel → Edit."),
+            h("li", {}, "Click Create Token, copy it, and paste it below."))),
         label("Cloudflare token", token, tokenHelp),
         h("div", { class: "row" }, checkTokenBtn),
         tokenCheckOut,

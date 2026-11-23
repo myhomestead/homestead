@@ -11307,4 +11307,256 @@ async fn steward_models_detects_local_ollama_and_lmstudio_and_handles_offline_an
     assert_eq!(empty.body, json!({"providers": []}));
 }
 
+#[tokio::test]
+async fn backup_settings_suggested_folders_leaf_dir_creation_and_keep_validation() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
 
+    // Auth boundaries on backup-settings.
+    assert_eq!(
+        hub.call("GET", "/v1/homestead/backup-settings", None, &[], None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        hub.call("GET", "/v1/homestead/backup-settings", Some(&maya), &[], None)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // GET /v1/homestead/backup-settings returns suggested_folders array.
+    let res = hub
+        .call("GET", "/v1/homestead/backup-settings", Some(&admin), &[], None)
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(
+        res.body["suggested_folders"].is_array(),
+        "suggested_folders must be an array: {}",
+        res.body
+    );
+
+    // PATCH with non-existent leaf dir whose parent exists creates the leaf dir.
+    let parent = std::env::temp_dir().join(format!(
+        "homestead-cloud-parent-{}",
+        homestead_core::ids::random(10)
+    ));
+    std::fs::create_dir_all(&parent).unwrap();
+    let leaf = parent.join("Homestead Backups");
+    assert!(!leaf.exists());
+
+    let patched = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/backup-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "folder": leaf.to_string_lossy(),
+                "enabled": true,
+                "keep": 7
+            })),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    assert!(leaf.is_dir(), "leaf directory must be created on save");
+    assert_eq!(patched.body["folder"], leaf.to_string_lossy().as_ref());
+    assert_eq!(patched.body["keep"], 7);
+    assert!(patched.body["suggested_folders"].is_array());
+
+    // Relative paths and paths with missing parent are still rejected with 400.
+    let rel = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/backup-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"folder": "relative/Homestead Backups"})),
+        )
+        .await;
+    assert_eq!(rel.status, StatusCode::BAD_REQUEST, "{}", rel.body);
+
+    let missing_grandparent = parent.join("does-not-exist").join("Homestead Backups");
+    let bad_parent = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/backup-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"folder": missing_grandparent.to_string_lossy()})),
+        )
+        .await;
+    assert_eq!(bad_parent.status, StatusCode::BAD_REQUEST, "{}", bad_parent.body);
+
+    // Negative, zero, out-of-range, and non-integer `keep` values must be rejected with 400.
+    for bad_keep in [
+        json!(-1),
+        json!(0),
+        json!(366),
+        json!(1.5),
+        json!("14"),
+        json!(true),
+    ] {
+        let r = hub
+            .call(
+                "PATCH",
+                "/v1/homestead/backup-settings",
+                Some(&admin),
+                &[],
+                Some(json!({"keep": bad_keep})),
+            )
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "keep={bad_keep} must return 400, got {}: {}",
+            r.status,
+            r.body
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[tokio::test]
+async fn verify_backup_endpoint_handles_missing_valid_wrong_key_corrupted_and_auth() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+
+    // Auth boundaries: 401 unauthenticated, 403 non-admin.
+    assert_eq!(
+        hub.call("POST", "/v1/homestead:verifyBackup", None, &[], Some(json!({})))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        hub.call("POST", "/v1/homestead:verifyBackup", Some(&maya), &[], Some(json!({})))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Point backups at an isolated empty temp directory.
+    let backup_dir = std::env::temp_dir().join(format!(
+        "homestead-verify-test-{}",
+        homestead_core::ids::random(10)
+    ));
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    let set_dir = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/backup-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"folder": backup_dir.to_string_lossy(), "enabled": true})),
+        )
+        .await;
+    assert_eq!(set_dir.status, StatusCode::OK, "{}", set_dir.body);
+
+    // 1. Missing backup returns 200 OK with ok=false (never 500).
+    let missing = hub
+        .call("POST", "/v1/homestead:verifyBackup", Some(&admin), &[], None)
+        .await;
+    assert_eq!(missing.status, StatusCode::OK, "{}", missing.body);
+    assert_eq!(missing.body["ok"], false);
+    assert_eq!(missing.body["backup_name"], "");
+    assert_eq!(missing.body["size_bytes"], 0);
+    assert_eq!(missing.body["decrypted_ok"], false);
+
+    // 2. Create recovery key and take a real backup.
+    let key = hub
+        .call("POST", "/v1/homestead:createRecoveryKey", Some(&admin), &[], Some(json!({})))
+        .await
+        .body["recovery_key"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let made = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    let backup_name = made.body["name"].as_str().unwrap().to_string();
+
+    // Add a person AFTER the backup so we can prove :verifyBackup never touches live DB.
+    let _post_backup = hub.person(&admin, "june", "member").await;
+
+    // 3. Header-only verify (no recovery_key): ok=true, decrypted_ok=false.
+    let header_only = hub
+        .call("POST", "/v1/homestead:verifyBackup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(header_only.status, StatusCode::OK, "{}", header_only.body);
+    assert_eq!(header_only.body["ok"], true);
+    assert_eq!(header_only.body["backup_name"], backup_name);
+    assert!(header_only.body["size_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(header_only.body["decrypted_ok"], false);
+
+    // 4. Full verify with right recovery_key: ok=true, decrypted_ok=true, live DB untouched.
+    let full = hub
+        .call(
+            "POST",
+            "/v1/homestead:verifyBackup",
+            Some(&admin),
+            &[],
+            Some(json!({"recovery_key": key})),
+        )
+        .await;
+    assert_eq!(full.status, StatusCode::OK, "{}", full.body);
+    assert_eq!(full.body["ok"], true);
+    assert_eq!(full.body["backup_name"], backup_name);
+    assert!(full.body["size_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(full.body["decrypted_ok"], true);
+
+    // Confirm post-backup person `june` still exists in live DB.
+    let june_res = hub
+        .call("GET", "/v1/people/june", Some(&admin), &[], None)
+        .await;
+    assert_eq!(june_res.status, StatusCode::OK, "{}", june_res.body);
+
+    // 5. Wrong recovery_key returns 200 OK with ok=false, decrypted_ok=false.
+    let wrong = hub
+        .call(
+            "POST",
+            "/v1/homestead:verifyBackup",
+            Some(&admin),
+            &[],
+            Some(json!({"recovery_key": "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH"})),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::OK, "{}", wrong.body);
+    assert_eq!(wrong.body["ok"], false);
+    assert_eq!(wrong.body["backup_name"], backup_name);
+    assert_eq!(wrong.body["decrypted_ok"], false);
+
+    // 6. Truncated ciphertext fails full verification cleanly (200 OK, ok=false).
+    let backup_path = backup_dir.join(&backup_name);
+    let original = std::fs::read(&backup_path).unwrap();
+    let truncated = &original[..original.len().saturating_sub(32)];
+    std::fs::write(&backup_path, truncated).unwrap();
+
+    let trunc_res = hub
+        .call(
+            "POST",
+            "/v1/homestead:verifyBackup",
+            Some(&admin),
+            &[],
+            Some(json!({"recovery_key": key})),
+        )
+        .await;
+    assert_eq!(trunc_res.status, StatusCode::OK, "{}", trunc_res.body);
+    assert_eq!(trunc_res.body["ok"], false);
+    assert_eq!(trunc_res.body["decrypted_ok"], false);
+
+    // 7. Corrupted header fails even header-only verification cleanly (200 OK, ok=false).
+    std::fs::write(&backup_path, b"NOT-A-VALID-BACKUP-FILE").unwrap();
+    let corrupt_res = hub
+        .call("POST", "/v1/homestead:verifyBackup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(corrupt_res.status, StatusCode::OK, "{}", corrupt_res.body);
+    assert_eq!(corrupt_res.body["ok"], false);
+    assert_eq!(corrupt_res.body["backup_name"], backup_name);
+    assert_eq!(corrupt_res.body["decrypted_ok"], false);
+
+    let _ = std::fs::remove_dir_all(&backup_dir);
+}

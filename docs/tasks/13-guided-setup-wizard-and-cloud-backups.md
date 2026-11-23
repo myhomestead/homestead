@@ -1,6 +1,6 @@
 # Task 13: Guided First-Run Wizard, Auto-Detected Cloud Backups & Verification
 
-Status: Pending
+Status: Done
 Depends on: [Task 11](./11-github-app-registry.md), [Task 12](./12-zero-api-key-agent-onboarding.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md)
 

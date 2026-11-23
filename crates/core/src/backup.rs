@@ -320,6 +320,66 @@ pub fn read_header(input: &mut impl Read) -> Result<Header> {
     serde_json::from_slice(&bytes).map_err(|_| Error::invalid("this backup's header is damaged"))
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Decrypts a backup into an isolated temporary directory and runs SQLite's
+/// `PRAGMA integrity_check` on the unpacked database without touching any live
+/// store. The temporary directory is always removed before returning.
+pub fn verify_backup(input: &mut impl Read, recovery: &str) -> Result<BackupInfo> {
+    let tmp = TempDirGuard(
+        std::env::temp_dir().join(format!("homestead-verify-{}", crate::ids::random(12))),
+    );
+    std::fs::create_dir_all(&tmp.0).map_err(io)?;
+    let (header, files, bytes) = unpack(input, recovery, &tmp.0)?;
+    let db = tmp.0.join("homestead.db");
+    if !db.exists() {
+        return Err(Error::invalid("this backup has no database"));
+    }
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| Error::invalid(format!("database could not be opened: {e}")))?;
+        let mut stmt = conn
+            .prepare("PRAGMA integrity_check")
+            .map_err(|e| Error::invalid(format!("database integrity check failed: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| Error::invalid(format!("database integrity check failed: {e}")))?;
+        let mut problems = Vec::new();
+        let mut saw_row = false;
+        for row in rows {
+            saw_row = true;
+            let val = row
+                .map_err(|e| Error::invalid(format!("database integrity check failed: {e}")))?;
+            if val != "ok" {
+                problems.push(val);
+            }
+        }
+        if !saw_row || !problems.is_empty() {
+            let msg = if problems.is_empty() {
+                "database integrity check returned no result".to_string()
+            } else {
+                format!("database integrity check failed: {}", problems.join("; "))
+            };
+            return Err(Error::invalid(msg));
+        }
+    }
+    Ok(BackupInfo {
+        create_time: header.create_time,
+        homestead: header.homestead,
+        files,
+        bytes,
+    })
+}
+
 fn unpack(input: &mut impl Read, recovery: &str, dir: &Path) -> Result<(Header, usize, u64)> {
     let header = read_header(input)?;
     if header.format != 1 {
@@ -732,5 +792,33 @@ mod tests {
         let colls = restored_legacy.collections().unwrap();
         assert_eq!(colls.len(), 1);
         assert_eq!(colls[0].name, "people");
+    }
+
+    #[test]
+    fn verify_backup_checks_decryption_and_integrity() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .unwrap();
+        let key = store.create_recovery_key().unwrap();
+        let mut out = Vec::new();
+        store.write_backup(&mut out).unwrap();
+
+        let info = verify_backup(&mut out.as_slice(), &key).unwrap();
+        assert_eq!(info.homestead.as_deref(), Some("Ellis Homestead"));
+
+        // Wrong key fails cleanly.
+        assert!(verify_backup(&mut out.as_slice(), "AAAA-BBBB-CCCC-DDDD").is_err());
+
+        // Truncated backup fails cleanly.
+        let mut cut = out.clone();
+        cut.truncate(out.len().saturating_sub(16));
+        assert!(verify_backup(&mut cut.as_slice(), &key).is_err());
+
+        // Tampered ciphertext fails cleanly.
+        let mut flipped = out.clone();
+        let idx = flipped.len() / 2;
+        flipped[idx] ^= 0x01;
+        assert!(verify_backup(&mut flipped.as_slice(), &key).is_err());
     }
 }
