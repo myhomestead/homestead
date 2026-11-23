@@ -2617,7 +2617,10 @@ function aiDestinationText(aiSettings) {
   }
   if (mode === "cloud") {
     const kind = aiSettings?.cloud_provider?.kind;
-    const label = { anthropic: "Anthropic", openai: "OpenAI", gemini: "Gemini", openai_compat: "cloud AI" }[kind] || "cloud AI";
+    if (kind === "openai" && aiSettings?.cloud_provider?.auth_mode === "chatgpt_signin") {
+      return "Uses your connected ChatGPT plan — never sent to the app developer.";
+    }
+    const label = { anthropic: "Claude (Anthropic)", openai: "OpenAI", gemini: "Gemini (Google)", openai_compat: "cloud AI" }[kind] || "cloud AI";
     return `Uses your configured ${label} provider — never sent to the app developer.`;
   }
   if (mode === "hybrid") {
@@ -3188,29 +3191,47 @@ async function settingsView(query) {
     value: aiSettings?.local_provider?.base_url || detectedAiProviders[0]?.base_url || "",
     placeholder: "http://127.0.0.1:11434",
   });
+  const configuredKeyProviders = new Set(aiSettings?.configured_key_providers || []);
+  const initialCloudKind = aiSettings?.cloud_provider?.kind || "openai";
+  const initialAuthMode = initialCloudKind === "openai"
+    ? (aiSettings?.cloud_provider?.auth_mode || (aiSettings?.openai_signin?.connected ? "chatgpt_signin" : "api_key"))
+    : "api_key";
   const cloudKindIn = h("select", {},
-    ...[["anthropic", "Anthropic"], ["openai", "OpenAI"], ["gemini", "Gemini"], ["openai_compat", "OpenAI-compatible"]].map(([v, t]) =>
-      h("option", { value: v, selected: (aiSettings?.cloud_provider?.kind || "anthropic") === v }, t)));
+    ...[
+      ["openai", "OpenAI (ChatGPT / API)"],
+      ["anthropic", "Claude (Anthropic)"],
+      ["gemini", "Gemini (Google)"],
+      ["openai_compat", "Custom OpenAI-compatible"],
+    ].map(([v, t]) =>
+      h("option", { value: v, selected: initialCloudKind === v }, t)));
+  const openaiAuthModeIn = h("select", {},
+    ...[
+      ["chatgpt_signin", "Continue with ChatGPT (Plus / Pro plan — no API key)"],
+      ["api_key", "OpenAI API key"],
+    ].map(([v, t]) =>
+      h("option", { value: v, selected: initialAuthMode === v }, t)));
   const cloudBaseUrlIn = h("input", {
     value: aiSettings?.cloud_provider?.base_url || "",
     placeholder: "Optional custom address (leave empty for default)",
   });
   const cloudKeyIn = h("input", {
     type: "password",
-    placeholder: aiSettings?.cloud_provider?.has_api_key ? "Saved" : "Paste your provider API key",
+    placeholder: configuredKeyProviders.has(initialCloudKind) || aiSettings?.cloud_provider?.has_api_key
+      ? "Saved"
+      : "Paste your provider API key",
     autocomplete: "off",
   });
   const cloudFastModelIn = h("input", {
     value: currentTiers.fast?.provider === "cloud" ? (currentTiers.fast.model || "") : "",
-    placeholder: "e.g. claude-haiku-4-5 or gpt-4o-mini",
+    placeholder: "e.g. gpt-4o-mini, claude-haiku-4-5, or gemini-2.5-flash",
   });
   const cloudSmartModelIn = h("input", {
     value: currentTiers.smart?.provider === "cloud" ? (currentTiers.smart.model || "") : "",
-    placeholder: "e.g. claude-sonnet-4-5 or gpt-4o",
+    placeholder: "e.g. gpt-4o, claude-sonnet-4-6, or gemini-2.5-pro",
   });
   const cloudVisionModelIn = h("input", {
     value: currentTiers.vision?.provider === "cloud" ? (currentTiers.vision.model || "") : "",
-    placeholder: "e.g. claude-sonnet-4-5 or gpt-4o",
+    placeholder: "e.g. gpt-4o, claude-sonnet-4-6, or gemini-2.5-flash",
   });
   const makeTierPicker = (tierKey) => {
     const cur = currentTiers[tierKey] || { provider: "off", model: "" };
@@ -3526,36 +3547,269 @@ async function settingsView(query) {
               settingsView();
             }),
           }, "Save local address"))),
-      h("details", { style: "margin-top: 10px", open: (aiSettings?.mode === "cloud" || aiSettings?.mode === "hybrid") ? true : undefined },
-        h("summary", { class: "muted" }, "Advanced: use a cloud AI provider"),
-        h("p", { class: "muted" }, "Optional. Your API key stays only on this computer and is never included in backups or shared with apps."),
-        label("Cloud provider", cloudKindIn),
-        label("API key", cloudKeyIn, aiSettings?.cloud_provider?.has_api_key ? "A key is already saved. Leave blank to keep it." : "Write-only; never shown again after saving."),
-        label("Custom endpoint URL (optional)", cloudBaseUrlIn),
-        label("Fast tier cloud model (optional)", cloudFastModelIn),
-        label("Smart tier cloud model (optional)", cloudSmartModelIn),
-        label("Vision tier cloud model (optional)", cloudVisionModelIn),
-        h("div", { class: "row" },
-          h("button", {
-            type: "button",
-            onclick: action(async (ev) => {
-              const cloudProvider = { kind: cloudKindIn.value };
-              if (cloudBaseUrlIn.value.trim()) cloudProvider.base_url = cloudBaseUrlIn.value.trim();
-              if (cloudKeyIn.value.trim()) cloudProvider.api_key = cloudKeyIn.value.trim();
-              const tiers = {};
-              if (cloudFastModelIn.value.trim()) tiers.fast = { provider: "cloud", model: cloudFastModelIn.value.trim() };
-              if (cloudSmartModelIn.value.trim()) tiers.smart = { provider: "cloud", model: cloudSmartModelIn.value.trim() };
-              if (cloudVisionModelIn.value.trim()) tiers.vision = { provider: "cloud", model: cloudVisionModelIn.value.trim() };
-              const keepLocal = fastPicker.value.startsWith("local||") || smartPicker.value.startsWith("local||") || visionPicker.value.startsWith("local||");
-              await api("PATCH", "homestead/ai-settings", {
-                mode: keepLocal ? "hybrid" : "cloud",
-                cloud_provider: cloudProvider,
-                tiers,
-              });
-              ev.currentTarget.textContent = "Saved";
-              settingsView();
-            }),
-          }, "Save cloud provider"))),
+      (() => {
+        const cloudDynamic = h("div");
+        const cloudModelSuggestions = h("div", { class: "row", style: "margin: 6px 0 10px; flex-wrap: wrap" });
+        const siwcStatusOut = h("div");
+        let siwcPollTimer = null;
+        const stopSiwcPoll = () => {
+          if (siwcPollTimer) {
+            clearInterval(siwcPollTimer);
+            siwcPollTimer = null;
+          }
+        };
+        const applyModelDefaults = (fast, smart, vision) => {
+          if (fast) cloudFastModelIn.value = fast;
+          if (smart) cloudSmartModelIn.value = smart;
+          if (vision) cloudVisionModelIn.value = vision;
+        };
+        const fillSuggestions = (models, kind) => {
+          cloudModelSuggestions.replaceChildren();
+          if (!models || !models.length) return;
+          cloudModelSuggestions.append(
+            h("span", { class: "muted", style: "font-size: 13px; margin-right: 4px" }, "Quick pick:"),
+            ...models.slice(0, 6).map((m) =>
+              h("button", {
+                type: "button",
+                style: "padding: 4px 10px; min-height: 30px; font-size: 13px",
+                onclick: () => {
+                  const id = m.id;
+                  if (m.tier === "fast" || !cloudFastModelIn.value.trim()) {
+                    cloudFastModelIn.value = id;
+                  }
+                  if (m.tier === "smart" || !cloudSmartModelIn.value.trim()) {
+                    cloudSmartModelIn.value = id;
+                  }
+                  if (!cloudVisionModelIn.value.trim()) {
+                    cloudVisionModelIn.value = id;
+                  }
+                  if (kind === "openai" && openaiAuthModeIn.value === "chatgpt_signin") {
+                    cloudFastModelIn.value = id;
+                    cloudSmartModelIn.value = id;
+                    cloudVisionModelIn.value = id;
+                  }
+                },
+              }, m.display_name || m.id)),
+          );
+        };
+        const loadCloudModels = async () => {
+          const kind = cloudKindIn.value;
+          const authMode = kind === "openai" ? openaiAuthModeIn.value : "api_key";
+          try {
+            const r = await api("GET", `homestead/ai-settings/cloud-models?provider=${encodeURIComponent(kind)}&auth_mode=${encodeURIComponent(authMode)}`);
+            fillSuggestions(r.models || [], kind);
+            if (r.error && authMode === "chatgpt_signin") {
+              siwcStatusOut.replaceChildren(h("p", { class: "muted" }, r.error));
+            }
+          } catch {
+            cloudModelSuggestions.replaceChildren();
+          }
+        };
+        const startChatGptSignIn = async (opts = {}) => {
+          stopSiwcPoll();
+          siwcStatusOut.replaceChildren(h("p", { class: "muted" }, "Starting Sign in with ChatGPT…"));
+          try {
+            const started = await api("POST", "homestead/ai-settings/openai-signin:start", opts);
+            window.open(started.authorize_url, "_blank", "noopener,noreferrer");
+            siwcStatusOut.replaceChildren(
+              h("div", { class: "banner", style: "margin-top: 8px; display: block" },
+                h("strong", {}, "Finish signing in with ChatGPT in the browser tab"),
+                h("p", { style: "margin: 4px 0 8px" }, "Allow 'Use your ChatGPT plan' when prompted. Homestead is waiting for the local callback…"),
+                h("a", { href: started.authorize_url, target: "_blank", rel: "noopener noreferrer" }, "Open ChatGPT sign-in tab again")),
+            );
+            siwcPollTimer = setInterval(async () => {
+              try {
+                const st = await api("GET", "homestead/ai-settings/openai-signin");
+                if (st.attempt && st.attempt.attempt_id === started.attempt_id) {
+                  if (st.attempt.state === "completed") {
+                    stopSiwcPoll();
+                    settingsView();
+                  } else if (st.attempt.state === "failed") {
+                    stopSiwcPoll();
+                    siwcStatusOut.replaceChildren(errorBox(new Error(st.attempt.error || "Sign in with ChatGPT did not complete.")));
+                  }
+                }
+              } catch {
+                stopSiwcPoll();
+              }
+            }, 1500);
+          } catch (e) {
+            siwcStatusOut.replaceChildren(errorBox(e));
+          }
+        };
+        const renderCloudAuth = () => {
+          const kind = cloudKindIn.value;
+          const authMode = kind === "openai" ? openaiAuthModeIn.value : "api_key";
+          const siwc = aiSettings?.openai_signin || {};
+          const hasSavedKey = configuredKeyProviders.has(kind)
+            || (aiSettings?.cloud_provider?.kind === kind && Boolean(aiSettings?.cloud_provider?.has_api_key));
+          cloudKeyIn.placeholder = hasSavedKey ? "Saved (leave blank to keep)" : "Paste your provider API key";
+
+          const nodes = [];
+          if (kind === "openai") {
+            nodes.push(label("OpenAI sign-in method", openaiAuthModeIn));
+            if (authMode === "chatgpt_signin") {
+              if (siwc.connected) {
+                const prof = siwc.active_profile || {};
+                const profiles = Array.isArray(siwc.profiles) ? siwc.profiles : [];
+                nodes.push(
+                  h("div", { class: siwc.sharing_enabled ? "banner" : "banner warn", style: "margin: 8px 0 12px; display: block" },
+                    h("div", { class: "row" },
+                      h("strong", {}, prof.email || "ChatGPT account connected"),
+                      h("span", { class: "badge" }, siwc.sharing_enabled ? "Using ChatGPT plan" : "Plan usage off")),
+                    h("p", { class: "muted", style: "margin: 6px 0 8px" }, siwc.sharing_enabled
+                      ? "Eligible AI requests run through OpenAI's official Responses API using your ChatGPT Plus or Pro plan allowance."
+                      : "You signed in, but 'Use your ChatGPT plan' was not enabled. Click Enable plan usage below or switch to an OpenAI API key."),
+                    h("div", { class: "row" },
+                      !siwc.sharing_enabled
+                        ? h("button", {
+                          type: "button",
+                          class: "primary",
+                          onclick: action(() => startChatGptSignIn({ profile_id: prof.client_id, force_consent: true })),
+                        }, "Enable plan usage")
+                        : h("button", {
+                          type: "button",
+                          onclick: action(async () => { await loadCloudModels(); }),
+                        }, "Load ChatGPT models"),
+                      h("a", {
+                        href: siwc.manage_usage_url || "https://chatgpt.com/#settings/Usage",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        class: "button",
+                      }, "Manage usage"),
+                      h("button", {
+                        type: "button",
+                        onclick: action(() => startChatGptSignIn({ new_profile: true })),
+                      }, "Add account"),
+                      h("button", {
+                        type: "button",
+                        class: "danger",
+                        onclick: action(async () => {
+                          await api("POST", "homestead/ai-settings/openai-signin:signOut", {});
+                          settingsView();
+                        }),
+                      }, "Sign out")),
+                    profiles.length > 1
+                      ? h("div", { class: "row", style: "margin-top: 8px" },
+                        h("span", { class: "muted", style: "font-size: 13px" }, "Switch account:"),
+                        ...profiles.map((p) =>
+                          h("button", {
+                            type: "button",
+                            style: "padding: 4px 10px; min-height: 30px; font-size: 13px",
+                            disabled: p.active ? true : undefined,
+                            onclick: action(async () => {
+                              await api("POST", "homestead/ai-settings/openai-signin:select", { client_id: p.client_id });
+                              settingsView();
+                            }),
+                          }, p.email || p.client_id)))
+                      : null),
+                );
+              } else {
+                nodes.push(
+                  h("div", { class: "banner", style: "margin: 8px 0 12px; display: block" },
+                    h("strong", {}, "Connect your ChatGPT Plus or Pro plan"),
+                    h("p", { class: "muted", style: "margin: 4px 0 10px" }, "Uses OpenAI's official open-source Sign in with ChatGPT flow—no API key needed. You control Homestead's weekly usage cap in ChatGPT Settings."),
+                    h("div", { class: "row" },
+                      h("button", {
+                        type: "button",
+                        class: "primary",
+                        onclick: action(() => startChatGptSignIn({})),
+                      }, "Continue with ChatGPT"))),
+                );
+              }
+              nodes.push(siwcStatusOut);
+            } else {
+              nodes.push(
+                label("OpenAI API key", cloudKeyIn, hasSavedKey ? "An OpenAI API key is saved in local 0600 storage. Leave blank to keep it." : "Stored only on this computer (0600); never included in backups or shared with apps."),
+                h("div", { class: "row", style: "margin-bottom: 10px" },
+                  h("button", {
+                    type: "button",
+                    style: "padding: 4px 10px; min-height: 30px; font-size: 13px",
+                    onclick: () => applyModelDefaults("gpt-4o-mini", "gpt-4o", "gpt-4o"),
+                  }, "Use OpenAI defaults (gpt-4o-mini / gpt-4o)")),
+              );
+            }
+          } else if (kind === "anthropic") {
+            nodes.push(
+              label("Anthropic API key", cloudKeyIn, hasSavedKey ? "An Anthropic API key is saved in local 0600 storage. Leave blank to keep it." : "Write-only; stored only on this computer and never included in backups."),
+              h("p", { class: "muted", style: "margin: -4px 0 10px; font-size: 13px" }, "Have Claude Pro or Max? Connect Claude Desktop or Claude Code via MCP below to use your subscription—Anthropic requires an API key for background in-app AI."),
+              h("div", { class: "row", style: "margin-bottom: 10px" },
+                h("button", {
+                  type: "button",
+                  style: "padding: 4px 10px; min-height: 30px; font-size: 13px",
+                  onclick: () => applyModelDefaults("claude-haiku-4-5", "claude-sonnet-4-6", "claude-sonnet-4-6"),
+                }, "Use Claude defaults (Haiku 4.5 / Sonnet 4.6)")),
+            );
+          } else if (kind === "gemini") {
+            nodes.push(
+              label("Gemini API key (Google AI Studio)", cloudKeyIn, hasSavedKey ? "A Gemini API key is saved in local 0600 storage. Leave blank to keep it." : "Free tier available from Google AI Studio. Stored only on this computer; never in backups."),
+              h("p", { class: "muted", style: "margin: -4px 0 10px; font-size: 13px" }, "Using Gemini CLI? Connect it via MCP or ACP—Google requires a Gemini API key (free tier available) for background in-app AI."),
+              h("div", { class: "row", style: "margin-bottom: 10px" },
+                h("button", {
+                  type: "button",
+                  style: "padding: 4px 10px; min-height: 30px; font-size: 13px",
+                  onclick: () => applyModelDefaults("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash"),
+                }, "Use Gemini defaults (2.5 Flash / 2.5 Pro)")),
+            );
+          } else {
+            nodes.push(
+              label("API key", cloudKeyIn, hasSavedKey ? "A key is saved in local 0600 storage. Leave blank to keep it." : "Write-only; never shown again after saving."),
+              label("Custom endpoint URL", cloudBaseUrlIn),
+            );
+          }
+          if (kind !== "openai_compat" && authMode !== "chatgpt_signin") {
+            nodes.push(
+              h("details", { style: "margin: 4px 0 10px" },
+                h("summary", { class: "muted", style: "font-size: 13px" }, "Custom endpoint URL (optional)"),
+                label("Endpoint URL", cloudBaseUrlIn)),
+            );
+          }
+          cloudDynamic.replaceChildren(...nodes);
+          loadCloudModels();
+        };
+        cloudKindIn.addEventListener("change", renderCloudAuth);
+        openaiAuthModeIn.addEventListener("change", renderCloudAuth);
+        renderCloudAuth();
+
+        return h("details", {
+          style: "margin-top: 12px",
+          open: (aiSettings?.mode === "cloud" || aiSettings?.mode === "hybrid" || aiSettings?.openai_signin?.connected) ? true : undefined,
+        },
+          h("summary", { class: "muted" }, "Cloud AI: OpenAI (ChatGPT / API), Claude, or Gemini"),
+          h("p", { class: "muted" }, "Optional. Credentials stay in a local 0600 file on this computer and are never included in backups or shared with apps."),
+          label("Cloud provider", cloudKindIn),
+          cloudDynamic,
+          cloudModelSuggestions,
+          label("Fast tier cloud model (optional)", cloudFastModelIn),
+          label("Smart tier cloud model (optional)", cloudSmartModelIn),
+          label("Vision tier cloud model (optional)", cloudVisionModelIn),
+          h("div", { class: "row" },
+            h("button", {
+              type: "button",
+              class: "primary",
+              onclick: action(async (ev) => {
+                const kind = cloudKindIn.value;
+                const authMode = kind === "openai" ? openaiAuthModeIn.value : "api_key";
+                const cloudProvider = { kind, auth_mode: authMode };
+                if (cloudBaseUrlIn.value.trim()) cloudProvider.base_url = cloudBaseUrlIn.value.trim();
+                if (authMode === "api_key" && cloudKeyIn.value.trim()) {
+                  cloudProvider.api_key = cloudKeyIn.value.trim();
+                }
+                const tiers = {};
+                if (cloudFastModelIn.value.trim()) tiers.fast = { provider: "cloud", model: cloudFastModelIn.value.trim() };
+                if (cloudSmartModelIn.value.trim()) tiers.smart = { provider: "cloud", model: cloudSmartModelIn.value.trim() };
+                if (cloudVisionModelIn.value.trim()) tiers.vision = { provider: "cloud", model: cloudVisionModelIn.value.trim() };
+                const keepLocal = fastPicker.value.startsWith("local||") || smartPicker.value.startsWith("local||") || visionPicker.value.startsWith("local||");
+                await api("PATCH", "homestead/ai-settings", {
+                  mode: keepLocal ? "hybrid" : "cloud",
+                  cloud_provider: cloudProvider,
+                  tiers,
+                });
+                ev.currentTarget.textContent = "Saved";
+                settingsView();
+              }),
+            }, "Save cloud provider")));
+      })(),
       aiOut),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },

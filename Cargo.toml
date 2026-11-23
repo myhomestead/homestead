@@ -40,3 +40,4 @@ webauthn-rs = { version = "0.5", features = ["conditional-ui"] }
 webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }
 flate2 = "1"
 socket2 = { version = "0.6", features = ["all"] }
+ring = "0.17"
