@@ -145,6 +145,9 @@ impl Hub {
     pub fn new(store: Store, config: Config) -> Result<Hub, String> {
         let origin_state = build_origin_state(&config.origin)?;
         let local_origin = origin_state.origin.clone();
+        if let Err(e) = store.migrate_legacy_steward_ai() {
+            eprintln!("ai migration warning: {e}");
+        }
         Ok(Hub {
             store,
             local_origin: Mutex::new(local_origin),

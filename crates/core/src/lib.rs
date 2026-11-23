@@ -10,6 +10,7 @@
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
 pub mod agent_tasks;
+pub mod ai;
 pub mod app;
 pub mod auth;
 pub mod backup;
@@ -34,6 +35,10 @@ pub mod store;
 pub mod timefmt;
 
 pub use agent_tasks::AgentTask;
+pub use ai::{
+    AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, CloudProviderConfig, LocalProviderConfig,
+    TierAssignment, TierMap,
+};
 pub use auth::{
     validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,
     OnboardingEvents, OnboardingInvite, OnboardingSession, Passkey, Principal, Role,

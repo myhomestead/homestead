@@ -12009,3 +12009,838 @@ async fn app_wish_submission_round_trips_through_agent_tasks() {
         .iter()
         .any(|t| t["id"] == id && t["title"] == "Track our dog's meds"));
 }
+
+/// Starts a lightweight local HTTP server on `127.0.0.1:0` that serves a fixed
+/// queue of `(status_code, content_type, body)` responses and records raw requests.
+fn spawn_mock_ai_server(
+    replies: Vec<(u16, &'static str, String)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let req_clone = requests.clone();
+    std::thread::spawn(move || {
+        for (status, ctype, body) in replies {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            req_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), requests)
+}
+
+async fn set_up_shared_hub() -> (TestHub, std::sync::Arc<Hub>, String) {
+    let shared = std::sync::Arc::new(
+        Hub::new(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: ORIGIN.into(),
+                setup_code: Some(SETUP_CODE.into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    shared.allow_local_app_documents();
+    let hub = TestHub(homestead_hub::router_shared(shared.clone()));
+    let r = hub
+        .call(
+            "POST",
+            "/v1/homestead:setup",
+            None,
+            &[],
+            Some(json!({"setup_code": SETUP_CODE, "homestead_name": "Ellis Homestead", "admin_id": "alex", "display_name": "Alex"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let token = r.body["token"].as_str().unwrap().to_string();
+    (hub, shared, token)
+}
+
+#[tokio::test]
+async fn ai_settings_models_test_and_app_policy_http_endpoints() {
+    use base64::Engine;
+    let (hub, shared, admin) = set_up_shared_hub().await;
+
+    // Member is forbidden from all admin AI endpoints.
+    hub.call(
+        "POST",
+        "/v1/people?id=sam",
+        Some(&admin),
+        &[],
+        Some(json!({"display_name": "Sam", "role": "member"})),
+    )
+    .await;
+    let inv = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({"person": "people/sam"})),
+        )
+        .await;
+    let claim = hub
+        .call(
+            "POST",
+            &format!("/v1/invites/{}:claim", inv.body["id"].as_str().unwrap()),
+            None,
+            &[],
+            Some(json!({"secret": inv.body["secret"], "device_name": "Phone"})),
+        )
+        .await;
+    let member_tok = claim.body["token"].as_str().unwrap().to_string();
+
+    for (method, path) in [
+        ("GET", "/v1/homestead/ai-settings"),
+        ("GET", "/v1/homestead/ai-models"),
+        ("POST", "/v1/homestead/ai-settings:test"),
+    ] {
+        let r = hub
+            .call(method, path, Some(&member_tok), &[], Some(json!({})))
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+
+    // Collection named "ai" is reserved, and invalid AI scopes are rejected.
+    let bad_coll = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "ai",
+                "fields": [{"name": "prompt", "kind": "string"}]
+            })),
+        )
+        .await;
+    assert_eq!(bad_coll.status, StatusCode::BAD_REQUEST, "{}", bad_coll.body);
+
+    for bad_scope in ["ai:read", "ai:write", "ai:extend", "ai:*"] {
+        let r = hub
+            .call(
+                "POST",
+                "/v1/apps",
+                Some(&admin),
+                &[],
+                Some(json!({"display_name": "Bad", "scopes": [bad_scope]})),
+            )
+            .await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "scope {bad_scope} must be rejected"
+        );
+    }
+
+    // Mock Ollama (1 tag probe + 1 test call) & mock LM Studio (1 models probe) & mock Anthropic (1 test call).
+    let (ollama_url, ollama_reqs) = spawn_mock_ai_server(vec![
+        (
+            200,
+            "application/json",
+            json!({
+                "models": [
+                    {"name": "llama3.2:latest", "details": {"families": ["llama"]}},
+                    {"name": "llava:latest", "details": {"families": ["llama", "clip"]}}
+                ]
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            "application/json",
+            json!({
+                "choices": [{"message": {"content": "OK"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1}
+            })
+            .to_string(),
+        ),
+    ]);
+    let (lmstudio_url, _) = spawn_mock_ai_server(vec![(
+        200,
+        "application/json",
+        json!({"data": [{"id": "qwen2.5-vl-7b"}]}).to_string(),
+    )]);
+    let (anthropic_url, anthropic_reqs) = spawn_mock_ai_server(vec![(
+        200,
+        "application/json",
+        json!({
+            "content": [{"type": "text", "text": "OK"}],
+            "usage": {"input_tokens": 6, "output_tokens": 2}
+        })
+        .to_string(),
+    )]);
+
+    shared
+        .store
+        .put_setting("ai_probe_ollama_url", &ollama_url)
+        .unwrap();
+    shared
+        .store
+        .put_setting("ai_probe_lm_studio_url", &lmstudio_url)
+        .unwrap();
+
+    // GET /v1/homestead/ai-models detects Ollama + LM Studio and tags vision models.
+    let models = hub
+        .call("GET", "/v1/homestead/ai-models", Some(&admin), &[], None)
+        .await;
+    assert_eq!(models.status, StatusCode::OK, "{}", models.body);
+    let providers = models.body["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    let ollama = providers.iter().find(|p| p["kind"] == "ollama").unwrap();
+    let ollama_models = ollama["models"].as_array().unwrap();
+    assert!(ollama_models
+        .iter()
+        .any(|m| m["name"] == "llama3.2:latest" && m["vision"] == false));
+    assert!(ollama_models
+        .iter()
+        .any(|m| m["name"] == "llava:latest" && m["vision"] == true));
+    let lms = providers.iter().find(|p| p["kind"] == "lm_studio").unwrap();
+    assert_eq!(lms["models"][0]["name"], "qwen2.5-vl-7b");
+    assert_eq!(lms["models"][0]["vision"], true);
+
+    // PATCH /v1/homestead/ai-settings rejects public internet URL in local_provider.
+    let bad_local = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/ai-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "mode": "local",
+                "local_provider": {"kind": "ollama", "base_url": "https://api.example.com"}
+            })),
+        )
+        .await;
+    assert_eq!(
+        bad_local.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_local.body
+    );
+
+    // Configure hybrid AI (local Ollama fast + cloud Anthropic smart) and redact API key.
+    let patched = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/ai-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "mode": "hybrid",
+                "local_provider": {"kind": "ollama", "base_url": ollama_url},
+                "cloud_provider": {
+                    "kind": "anthropic",
+                    "base_url": anthropic_url,
+                    "api_key": "sk-ant-secret-key-xyz"
+                },
+                "tiers": {
+                    "fast": {"provider": "local", "model": "llama3.2:latest"},
+                    "smart": {"provider": "cloud", "model": "claude-sonnet-4-5"},
+                    "vision": {"provider": "off", "model": ""}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    assert_eq!(patched.body["mode"], "hybrid");
+    assert_eq!(patched.body["cloud_provider"]["has_api_key"], true);
+    assert!(!patched.body.to_string().contains("sk-ant-secret-key-xyz"));
+
+    let fetched = hub
+        .call("GET", "/v1/homestead/ai-settings", Some(&admin), &[], None)
+        .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert_eq!(fetched.body["cloud_provider"]["has_api_key"], true);
+    assert!(!fetched.body.to_string().contains("sk-ant-secret-key-xyz"));
+
+    // POST /v1/homestead/ai-settings:test works for both local fast and cloud smart tiers.
+    let test_fast = hub
+        .call(
+            "POST",
+            "/v1/homestead/ai-settings:test",
+            Some(&admin),
+            &[],
+            Some(json!({"tier": "fast"})),
+        )
+        .await;
+    assert_eq!(test_fast.status, StatusCode::OK, "{}", test_fast.body);
+    assert_eq!(test_fast.body["ok"], true);
+    assert_eq!(test_fast.body["provider_kind"], "local");
+    assert_eq!(ollama_reqs.lock().unwrap().len(), 2);
+
+    let test_smart = hub
+        .call(
+            "POST",
+            "/v1/homestead/ai-settings:test",
+            Some(&admin),
+            &[],
+            Some(json!({"tier": "smart"})),
+        )
+        .await;
+    assert_eq!(test_smart.status, StatusCode::OK, "{}", test_smart.body);
+    assert_eq!(test_smart.body["ok"], true);
+    assert_eq!(test_smart.body["provider_kind"], "cloud");
+    {
+        let ant_captured = anthropic_reqs.lock().unwrap();
+        assert_eq!(ant_captured.len(), 1);
+        assert!(ant_captured[0].to_lowercase().contains("x-api-key: sk-ant-secret-key-xyz"));
+    }
+
+    // Bundled app with ai.default_local_only = true seeds app_ai_policies automatically.
+    let manifest = json!({
+        "manifest_version": 1,
+        "id": "receipt-ai",
+        "display_name": "Receipt AI",
+        "version": "1.0.0",
+        "permissions": ["blobs:read", "ai:use", "ai:vision"],
+        "ai": {
+            "required": false,
+            "tiers": ["fast", "vision"],
+            "default_local_only": true,
+            "reason": "Reads scanned receipts on this computer."
+        },
+        "pages": {"entry": "index.html"}
+    });
+    let files = json!({
+        "manifest.json": base64::engine::general_purpose::STANDARD.encode(manifest.to_string()),
+        "index.html": base64::engine::general_purpose::STANDARD.encode("<!doctype html><h1>Hi</h1>")
+    });
+    let preview = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(json!({"files": files})),
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    assert_eq!(preview.body["ai"]["default_local_only"], true);
+    assert_eq!(
+        preview.body["ai"]["reason"],
+        "Reads scanned receipts on this computer."
+    );
+    let perms = preview.body["permissions"].as_array().unwrap();
+    assert!(perms
+        .iter()
+        .any(|p| p.as_str().unwrap().contains("Use your Homestead's AI model")));
+    assert!(perms
+        .iter()
+        .any(|p| p.as_str().unwrap().contains("look at files you share")));
+
+    let installed = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&admin),
+            &[],
+            Some(json!({"files": files})),
+        )
+        .await;
+    assert_eq!(installed.status, StatusCode::OK, "{}", installed.body);
+
+    let pol = hub
+        .call(
+            "GET",
+            "/v1/apps/receipt-ai/ai-policy",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(pol.status, StatusCode::OK, "{}", pol.body);
+    assert_eq!(pol.body["local_only"], true);
+    assert_eq!(pol.body["usage_today"]["call_count"], 0);
+
+    // PATCH /v1/apps/{id}/ai-policy updates limits and rejects 0.
+    let bad_pol = hub
+        .call(
+            "PATCH",
+            "/v1/apps/receipt-ai/ai-policy",
+            Some(&admin),
+            &[],
+            Some(json!({"daily_call_limit": 0})),
+        )
+        .await;
+    assert_eq!(bad_pol.status, StatusCode::BAD_REQUEST);
+
+    let upd_pol = hub
+        .call(
+            "PATCH",
+            "/v1/apps/receipt-ai/ai-policy",
+            Some(&admin),
+            &[],
+            Some(json!({"local_only": false, "daily_call_limit": 25, "daily_token_limit": 50000})),
+        )
+        .await;
+    assert_eq!(upd_pol.status, StatusCode::OK, "{}", upd_pol.body);
+    assert_eq!(upd_pol.body["local_only"], false);
+    assert_eq!(upd_pol.body["daily_call_limit"], 25);
+    assert_eq!(upd_pol.body["daily_token_limit"], 50000);
+
+    // Unknown app returns 404.
+    let missing_pol = hub
+        .call(
+            "GET",
+            "/v1/apps/does-not-exist/ai-policy",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(missing_pol.status, StatusCode::NOT_FOUND);
+
+    // Native OAuth registration carries `ai` metadata and seeds local_only on approval.
+    let reg = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Phone Scanner",
+                "redirect_uris": ["http://127.0.0.1:9999/cb"],
+                "scopes": ["blobs:read", "ai:use", "ai:vision"],
+                "ai": {
+                    "required": true,
+                    "tiers": ["vision"],
+                    "default_local_only": true,
+                    "reason": "Scans documents privately"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(reg.status, StatusCode::CREATED, "{}", reg.body);
+    assert_eq!(reg.body["ai"]["required"], true);
+    let client_id = reg.body["client_id"].as_str().unwrap().to_string();
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let auth_req = shared
+        .store
+        .start_authorization(
+            &shared.store.oauth_client(&client_id).unwrap().unwrap(),
+            "http://127.0.0.1:9999/cb",
+            challenge,
+            "S256",
+            None,
+            Some("blobs:read ai:use ai:vision"),
+        )
+        .unwrap();
+    let req_view = hub
+        .call(
+            "GET",
+            &format!("/v1/oauth-requests/{auth_req}"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(req_view.status, StatusCode::OK, "{}", req_view.body);
+    assert_eq!(req_view.body["ai"]["default_local_only"], true);
+    let app_key = req_view.body["app_key"].as_str().unwrap().to_string();
+
+    let approve = hub
+        .call(
+            "POST",
+            &format!("/v1/oauth-requests/{auth_req}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
+
+    let native_pol = hub
+        .call(
+            "GET",
+            &format!("/v1/apps/{app_key}/ai-policy"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(native_pol.status, StatusCode::OK, "{}", native_pol.body);
+    assert_eq!(native_pol.body["local_only"], true);
+}
+
+#[tokio::test]
+async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
+    use base64::Engine;
+    use homestead_core::Principal;
+    use homestead_hub::ai::{AiContext, AiError, AiRequest, AiService};
+
+    let (hub, shared, admin) = set_up_shared_hub().await;
+
+    // Mock Ollama serves 2 app fast calls + 1 Steward duplicate merge wording call.
+    let (ollama_url, _ollama_reqs) = spawn_mock_ai_server(vec![
+        (
+            200,
+            "application/json",
+            json!({
+                "choices": [{"message": {"content": "Local fast answer 1"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            "application/json",
+            json!({
+                "choices": [{"message": {"content": "Local fast answer 2"}}],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 5}
+            })
+            .to_string(),
+        ),
+        (
+            200,
+            "application/json",
+            json!({
+                "choices": [{"message": {"content": "These two Trader Joe's receipts look like the same trip."}}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 12}
+            })
+            .to_string(),
+        ),
+    ]);
+    // Mock Anthropic serves 1 vision call with base64 PNG image.
+    let (anthropic_url, anthropic_reqs) = spawn_mock_ai_server(vec![(
+        200,
+        "application/json",
+        json!({
+            "content": [{"type": "text", "text": "{\"merchant\":\"Trader Joe's\",\"total\":42.5}"}],
+            "usage": {"input_tokens": 120, "output_tokens": 18}
+        })
+        .to_string(),
+    )]);
+
+    let patch = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/ai-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "mode": "hybrid",
+                "local_provider": {"kind": "ollama", "base_url": ollama_url},
+                "cloud_provider": {
+                    "kind": "anthropic",
+                    "base_url": anthropic_url,
+                    "api_key": "sk-ant-integration-secret"
+                },
+                "tiers": {
+                    "fast": {"provider": "local", "model": "llama3.2"},
+                    "smart": {"provider": "cloud", "model": "claude-sonnet-4-5"},
+                    "vision": {"provider": "cloud", "model": "claude-sonnet-4-5"}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(patch.status, StatusCode::OK, "{}", patch.body);
+
+    // Upload a tiny PNG blob and an unsupported text/plain blob.
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        .unwrap();
+    let png_blob = shared
+        .store
+        .put_blob(&png_bytes, "image/png", "household", "people/alex")
+        .unwrap();
+    let txt_blob = shared
+        .store
+        .put_blob(b"hello text", "text/plain", "household", "people/alex")
+        .unwrap();
+
+    // 1. Scope checks: wildcard *:* must NEVER grant ai:use!
+    let wildcard_app = Principal::App {
+        id: "wild-app".into(),
+        scopes: vec!["*:*".into()],
+        extensions: vec![],
+        granted: vec![],
+        person: None,
+    };
+    let err = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&wildcard_app, false),
+        &AiRequest {
+            prompt: "hi".into(),
+            ..AiRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, AiError::PermissionDenied(_)));
+
+    // 2. Vision blob checks: needs ai:use + ai:vision + blobs:read.
+    let no_vision_app = Principal::App {
+        id: "text-only-app".into(),
+        scopes: vec!["ai:use".into(), "blobs:read".into()],
+        extensions: vec![],
+        granted: vec![],
+        person: None,
+    };
+    let err = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&no_vision_app, false),
+        &AiRequest {
+            prompt: "read receipt".into(),
+            tier: Some("vision".into()),
+            blobs: vec![png_blob.path.clone()],
+            ..AiRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, AiError::PermissionDenied(_)));
+
+    let no_blobs_app = Principal::App {
+        id: "vision-no-blobs".into(),
+        scopes: vec!["ai:use".into(), "ai:vision".into()],
+        extensions: vec![],
+        granted: vec![],
+        person: None,
+    };
+    let err = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&no_blobs_app, false),
+        &AiRequest {
+            prompt: "read receipt".into(),
+            tier: Some("vision".into()),
+            blobs: vec![png_blob.path.clone()],
+            ..AiRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, AiError::PermissionDenied(_)));
+
+    // 3. Valid vision app: rejects unsupported MIME, succeeds with PNG via mock Anthropic.
+    let vision_app = Principal::App {
+        id: "scanner-app".into(),
+        scopes: vec!["ai:use".into(), "ai:vision".into(), "blobs:read".into()],
+        extensions: vec![],
+        granted: vec![],
+        person: None,
+    };
+    let bad_mime = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&vision_app, false),
+        &AiRequest {
+            prompt: "read file".into(),
+            tier: Some("vision".into()),
+            blobs: vec![txt_blob.path.clone()],
+            ..AiRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(bad_mime, AiError::InvalidRequest(_)));
+
+    let vision_res = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&vision_app, false),
+        &AiRequest {
+            prompt: "Extract merchant and total from this secret-prompt-marker".into(),
+            tier: Some("vision".into()),
+            blobs: vec![png_blob.path.clone()],
+            schema: Some(json!({
+                "type": "object",
+                "required": ["merchant", "total"],
+                "properties": {
+                    "merchant": {"type": "string"},
+                    "total": {"type": "number"}
+                }
+            })),
+            ..AiRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vision_res.provider_kind, "cloud");
+    assert_eq!(vision_res.data.as_ref().unwrap()["merchant"], "Trader Joe's");
+    assert_eq!(vision_res.data.as_ref().unwrap()["total"], 42.5);
+    assert!(anthropic_reqs.lock().unwrap()[0].contains("\"type\":\"image\""));
+
+    // 4. Local-only lock + daily quota cap (2 calls/day) on a local-locked app.
+    shared
+        .store
+        .set_app_ai_policy("local-app", Some(true), Some(Some(2)), None)
+        .unwrap();
+    let local_app = Principal::App {
+        id: "local-app".into(),
+        scopes: vec!["ai:use".into()],
+        extensions: vec![],
+        granted: vec![],
+        person: None,
+    };
+    // Cloud smart tier is strictly blocked (does NOT consume quota).
+    let blocked = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&local_app, false),
+        &AiRequest {
+            prompt: "use cloud".into(),
+            tier: Some("smart".into()),
+            ..AiRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(blocked, AiError::LocalOnlyBlocked(_)));
+    assert_eq!(blocked.code(), "local_only_required");
+
+    // 2 local fast calls succeed, 3rd hits quota_exceeded (429).
+    let ok1 = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&local_app, false),
+        &AiRequest {
+            prompt: "call 1".into(),
+            tier: Some("fast".into()),
+            ..AiRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok1.provider_kind, "local");
+    let ok2 = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&local_app, false),
+        &AiRequest {
+            prompt: "call 2".into(),
+            tier: Some("fast".into()),
+            ..AiRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok2.provider_kind, "local");
+    let q_err = AiService::generate(
+        &shared.store,
+        &AiContext::for_principal(&local_app, false),
+        &AiRequest {
+            prompt: "call 3".into(),
+            tier: Some("fast".into()),
+            ..AiRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(q_err, AiError::QuotaExceeded(_)));
+    assert_eq!(q_err.code(), "quota_exceeded");
+
+    // 5. Dual audit logs recorded in both access_log (collection="ai") and ai_access_log (no prompts!).
+    let access = hub
+        .call("GET", "/v1/access-log?days=7", Some(&admin), &[], None)
+        .await;
+    assert_eq!(access.status, StatusCode::OK);
+    let access_rows = access.body["results"].as_array().unwrap();
+    assert!(access_rows
+        .iter()
+        .any(|r| r["principal"] == "apps/local-app" && r["collection"] == "ai"));
+    let ai_logs = shared.store.ai_access_log(None, 7).unwrap();
+    assert!(ai_logs
+        .iter()
+        .any(|l| l.actor == "apps/local-app" && l.outcome == "local_only_blocked"));
+    assert!(ai_logs
+        .iter()
+        .any(|l| l.actor == "apps/local-app" && l.outcome == "quota_exceeded"));
+    assert!(ai_logs
+        .iter()
+        .any(|l| l.actor == "apps/scanner-app" && l.blob_count == 1 && l.outcome == "ok"));
+    let serialized_logs = serde_json::to_string(&ai_logs).unwrap();
+    assert!(!serialized_logs.contains("secret-prompt-marker"));
+    assert!(!serialized_logs.contains("sk-ant-integration-secret"));
+
+    // 6. Steward duplicate merge wording routes through shared AiService (fast tier).
+    let reg_receipts = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "receipts",
+                "type_name": "receipt",
+                "id_prefix": "rc",
+                "fields": [
+                    {"name": "merchant", "kind": "string", "required": true},
+                    {"name": "total", "kind": "money", "required": true},
+                    {"name": "purchase_time", "kind": "timestamp", "required": true}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg_receipts.status, StatusCode::OK, "{}", reg_receipts.body);
+    for _ in 0..2 {
+        let r = hub
+            .call(
+                "POST",
+                "/v1/receipts",
+                Some(&admin),
+                &[],
+                Some(json!({
+                    "merchant": "Trader Joe's",
+                    "total": {"amount": 42.5, "currency_code": "USD"},
+                    "purchase_time": "2026-11-20T18:00:00Z"
+                })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let steward_run = hub
+        .call(
+            "POST",
+            "/v1/homestead:runSteward",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(steward_run.status, StatusCode::OK, "{}", steward_run.body);
+    let proposed = steward_run.body["proposed"].as_array().unwrap();
+    assert_eq!(proposed.len(), 1);
+    let prop_path = proposed[0].as_str().unwrap();
+    let prop = hub
+        .call("GET", &format!("/v1/{prop_path}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(prop.status, StatusCode::OK);
+    assert!(
+        prop.body["summary"]
+            .as_str()
+            .unwrap()
+            .contains("These two Trader Joe's receipts look like the same trip."),
+        "expected Steward wording from shared AiService: {}",
+        prop.body["summary"]
+    );
+}
+

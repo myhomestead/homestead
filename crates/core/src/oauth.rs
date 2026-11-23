@@ -22,6 +22,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::app::AiManifestConfig;
 use crate::auth::{hash_secret, Role};
 use crate::bindings::{CollectionResolution, OverlapSuggestion};
 use crate::schema::Collection;
@@ -127,6 +128,9 @@ pub struct Client {
     /// Collections declared by this client during registration or metadata fetch.
     #[serde(default)]
     pub collections: Vec<Collection>,
+    /// Optional Homestead AI metadata declared by this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiManifestConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +179,9 @@ pub struct Request {
     /// Detected overlaps against existing household collections.
     #[serde(default)]
     pub overlap_suggestions: Vec<OverlapSuggestion>,
+    /// Optional Homestead AI metadata declared by this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiManifestConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -342,6 +349,20 @@ impl Store {
         collections: &[Collection],
         scopes: &[String],
     ) -> std::result::Result<Client, OAuthError> {
+        self.register_client_with_metadata(name, redirect_uris, schema_version, collections, scopes, None)
+    }
+
+    /// Dynamic client registration (RFC 7591) with optional declared schema,
+    /// scopes, and `ai` capability metadata.
+    pub fn register_client_with_metadata(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+        schema_version: u32,
+        collections: &[Collection],
+        scopes: &[String],
+        ai: Option<&AiManifestConfig>,
+    ) -> std::result::Result<Client, OAuthError> {
         let name = name.trim();
         let name = if name.is_empty() { "An agent" } else { name };
         if name.chars().count() > 80 {
@@ -355,6 +376,11 @@ impl Store {
                 "invalid_redirect_uri",
                 "redirect_uris must be 1-5 https or loopback (http://localhost, http://127.0.0.1) addresses",
             ));
+        }
+        if let Some(ai_cfg) = ai {
+            ai_cfg
+                .validate()
+                .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
         }
         let normalized = self
             .validate_declared_collections(schema_version, collections)
@@ -385,9 +411,13 @@ impl Store {
         } else {
             Some(serde_json::to_string(scopes).expect("json"))
         };
+        let ai_json = ai
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| oauth("server_error", format!("can't serialize ai config: {e}")))?;
         self.conn().execute(
-            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, permissions, schema_version, collections)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, permissions, schema_version, collections, ai)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id,
                 name,
@@ -396,6 +426,7 @@ impl Store {
                 perms_json,
                 schema_version,
                 colls_json,
+                ai_json,
             ],
         )?;
         Ok(Client {
@@ -407,6 +438,7 @@ impl Store {
             extensions: vec![],
             schema_version,
             collections: normalized,
+            ai: ai.cloned(),
         })
     }
 
@@ -419,11 +451,12 @@ impl Store {
             Option<String>,
             u32,
             String,
+            Option<String>,
         );
         let row: Option<ClientRow> = self
             .conn()
             .query_row(
-                "SELECT name, redirect_uris, verified, permissions, extensions, schema_version, collections
+                "SELECT name, redirect_uris, verified, permissions, extensions, schema_version, collections, ai
                  FROM oauth_clients WHERE id = ?1",
                 params![id],
                 |r| {
@@ -435,6 +468,7 @@ impl Store {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
@@ -443,8 +477,8 @@ impl Store {
             s.and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default()
         };
-        Ok(
-            row.map(|(name, uris, verified, perms, ext, schema_version, colls)| Client {
+        Ok(row.map(
+            |(name, uris, verified, perms, ext, schema_version, colls, ai_raw)| Client {
                 client_id: id.to_string(),
                 client_name: name,
                 redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
@@ -453,8 +487,9 @@ impl Store {
                 extensions: list(ext),
                 schema_version: schema_version.max(1),
                 collections: serde_json::from_str(&colls).unwrap_or_default(),
-            }),
-        )
+                ai: ai_raw.and_then(|s| serde_json::from_str(&s).ok()),
+            },
+        ))
     }
 
     /// Checks a client and its redirect URI. Until both check out, errors go
@@ -586,6 +621,7 @@ impl Store {
             schema_version: client.schema_version,
             collections: client.collections,
             overlap_suggestions,
+            ai: client.ai,
             id: id.to_string(),
             client_id,
             client_name: client.client_name.clone(),
@@ -748,6 +784,7 @@ impl Store {
                 &client.extensions,
                 client.schema_version,
                 &client.collections,
+                client.ai.as_ref(),
                 person,
                 is_admin,
                 effective_resolutions,

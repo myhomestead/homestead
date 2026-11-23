@@ -2408,6 +2408,49 @@ function bindingSummaryNode(appLabel, b) {
   );
 }
 
+function aiDestinationText(aiSettings) {
+  const mode = aiSettings?.mode || "off";
+  if (mode === "local") {
+    const kind = aiSettings?.local_provider?.kind;
+    const label = kind === "lm_studio" ? "LM Studio" : kind === "ollama" ? "Ollama" : "your local AI server";
+    return `Runs privately on this computer via ${label}.`;
+  }
+  if (mode === "cloud") {
+    const kind = aiSettings?.cloud_provider?.kind;
+    const label = { anthropic: "Anthropic", openai: "OpenAI", gemini: "Gemini", openai_compat: "cloud AI" }[kind] || "cloud AI";
+    return `Uses your configured ${label} provider — never sent to the app developer.`;
+  }
+  if (mode === "hybrid") {
+    return "Uses your configured local and cloud AI providers — never sent to the app developer.";
+  }
+  return null;
+}
+
+function aiPrivacySection(aiMeta, hasAiScope, aiSettings) {
+  if (!aiMeta && !hasAiScope) return null;
+  const mode = aiSettings?.mode || "off";
+  const dest = aiDestinationText(aiSettings);
+  const needsAiWarning = Boolean(aiMeta?.required) && mode === "off";
+  return h(
+    "div",
+    { style: "margin-top: 10px" },
+    needsAiWarning
+      ? h("div", { class: "banner warn", style: "display: block" },
+          h("strong", {}, "AI model required"),
+          h("p", { style: "margin: 4px 0 0" }, "This app needs an AI model set up on your Homestead to work. You can configure one in Settings."))
+      : h("div", { class: "banner", style: "display: block" },
+          h("strong", {}, "AI on your Homestead"),
+          h("p", { style: "margin: 4px 0 0" },
+            dest || "AI is turned off on your Homestead right now. Smart features stay off until you turn on a model in Settings.")),
+    aiMeta?.reason
+      ? h("p", { class: "muted", style: "margin: 6px 0 0" }, `Why it uses AI: ${aiMeta.reason}`)
+      : null,
+    aiMeta?.default_local_only
+      ? h("p", { class: "muted", style: "margin: 4px 0 0" }, "Defaults to local AI on this computer only (never sent to cloud providers unless you change it).")
+      : null,
+  );
+}
+
 function installCard(preview, sourceOrFiles) {
   const opts = sourceOrFiles && (sourceOrFiles.registryId || sourceOrFiles.files)
     ? sourceOrFiles
@@ -2427,6 +2470,19 @@ function installCard(preview, sourceOrFiles) {
   const schemaPicker = overlaps.length
     ? collectionApprovalSection(appId, colls, overlaps, true)
     : null;
+  const aiMeta = preview.ai || null;
+  const hasAiScope = Boolean(aiMeta)
+    || (Array.isArray(preview.permissions) && preview.permissions.some((p) => String(p).includes("AI")))
+    || newScopes.some((s) => s === "ai:use" || s === "ai:vision");
+  const aiBox = h("div");
+  if (hasAiScope) {
+    aiBox.replaceChildren(aiPrivacySection(aiMeta, true, { mode: "off" }));
+    api("GET", "homestead/ai-settings")
+      .then((aiSettings) => {
+        aiBox.replaceChildren(aiPrivacySection(aiMeta, true, aiSettings));
+      })
+      .catch(() => {});
+  }
   return h(
     "div",
     { class: "card" },
@@ -2439,6 +2495,7 @@ function installCard(preview, sourceOrFiles) {
           regEntry.bundle_sha256 ? [" · SHA-256 ", h("code", { title: regEntry.bundle_sha256 }, `${regEntry.bundle_sha256.slice(0, 16)}…`)] : null)
       : null,
     h("p", { class: "banner" }, "Runs privately inside your Homestead. Its server code has no internet access, and its pages are restricted to your Homestead."),
+    aiBox,
     hasUpgradeExpansion
       ? h("div", { class: "banner warn", style: "margin-top: 10px" },
           h("div", {},
@@ -2496,6 +2553,7 @@ function installCard(preview, sourceOrFiles) {
 }
 
 async function appView(id) {
+  const isAdmin = state.me?.role === "admin";
   const [app, versions, runs, bindingsRes] = await Promise.all([
     api("GET", `apps/${id}`),
     api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
@@ -2504,7 +2562,51 @@ async function appView(id) {
   ]);
   const declared = Array.isArray(app.collections) ? app.collections : [];
   const bindings = Array.isArray(bindingsRes.results) ? bindingsRes.results : [];
-  const isAdmin = state.me?.role === "admin";
+  const usesAi = Array.isArray(app.scopes) && app.scopes.some((s) => s === "ai:use" || s === "ai:vision");
+  const [aiPolicy, aiSettings] = isAdmin && usesAi
+    ? await Promise.all([
+        api("GET", `apps/${encodeURIComponent(id)}/ai-policy`).catch(() => null),
+        api("GET", "homestead/ai-settings").catch(() => ({ mode: "off", default_daily_calls_local: 100, default_daily_calls_cloud: 50 })),
+      ])
+    : [null, null];
+  const aiPolicyStatus = h("span", { class: "muted", style: "margin-left: 8px" });
+  const aiPolicyCard = (() => {
+    if (!isAdmin || !usesAi || !aiPolicy) return null;
+    const localOnlyCb = h("input", {
+      type: "checkbox",
+      checked: Boolean(aiPolicy.local_only),
+      onchange: action(async () => {
+        aiPolicyStatus.textContent = "Saving…";
+        const updated = await api("PATCH", `apps/${encodeURIComponent(id)}/ai-policy`, {
+          local_only: localOnlyCb.checked,
+        });
+        aiPolicy.local_only = updated.local_only;
+        aiPolicyStatus.textContent = updated.local_only
+          ? "Locked to local AI on this computer."
+          : "Allowed to use your Homestead's configured AI provider.";
+      }),
+    });
+    const usedCalls = aiPolicy.usage_today?.call_count ?? 0;
+    const defaultLimit = (aiPolicy.local_only || aiSettings?.mode === "local")
+      ? (aiSettings?.default_daily_calls_local ?? 100)
+      : (aiSettings?.default_daily_calls_cloud ?? 50);
+    const effectiveLimit = aiPolicy.daily_call_limit ?? defaultLimit;
+    const totalTokens = (aiPolicy.usage_today?.input_tokens ?? 0) + (aiPolicy.usage_today?.output_tokens ?? 0);
+    return [
+      h("h2", {}, "AI privacy & usage"),
+      h("div", { class: "card" },
+        h("label", { class: "choice" },
+          localOnlyCb,
+          h("span", {},
+            h("strong", {}, "Keep AI on this computer only (local-only)"),
+            h("br"),
+            h("span", { class: "muted" }, "Blocks this app from ever using cloud AI models. If no local model is set up, its AI requests will be refused instead of falling back to the cloud."))),
+        h("p", { class: "muted", style: "margin: 10px 0 0" },
+          `Today's usage: ${usedCalls} / ${effectiveLimit} calls`,
+          totalTokens > 0 ? ` (${totalTokens.toLocaleString()} tokens)` : "",
+          aiPolicyStatus)),
+    ];
+  })();
   const undoOut = h("div");
   const countLabel = (n, verb) => `${verb} ${n} ${n === 1 ? "record" : "records"}`;
   const undoSummary = (res) => {
@@ -2564,6 +2666,7 @@ async function appView(id) {
     app.has_pages && app.url ? h("div", { class: "row" }, h("a", { class: "button primary", href: app.url, target: "_blank", rel: "noopener" }, "Open")) : null,
     h("h2", {}, "It can"),
     h("ul", {}, ...app.scopes.map((s) => h("li", {}, h("code", {}, s)))),
+    aiPolicyCard,
     h("h2", {}, "Data & connections"),
     h(
       "div",
@@ -2819,11 +2922,12 @@ async function outboxView() {
 // ---------- settings ----------
 
 async function settingsView(query) {
-  const [email, events, steward, stewardModels, backupSettings, backups, access, registrySettings] = await Promise.all([
+  const [email, events, steward, aiSettings, aiModels, backupSettings, backups, access, registrySettings] = await Promise.all([
     api("GET", "homestead/email-settings").catch(() => ({})),
     api("GET", "auth-events").catch(() => ({ results: [] })),
     api("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
-    api("GET", "homestead/steward-models").catch(() => ({ providers: [] })),
+    api("GET", "homestead/ai-settings").catch(() => ({ mode: "off", tiers: { fast: { provider: "off", model: "" }, smart: { provider: "off", model: "" }, vision: { provider: "off", model: "" } } })),
+    api("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
     api("GET", "homestead/backup-settings").catch(() => ({})),
     api("GET", "backups").catch(() => ({ results: [] })),
     api("GET", "access-log?days=7").catch(() => ({ results: [] })),
@@ -2866,31 +2970,109 @@ async function settingsView(query) {
     ? backupSettings.suggested_folders
     : [];
   const stewardOn = h("input", { type: "checkbox", checked: steward.enabled });
-  const detectedProviders = Array.isArray(stewardModels?.providers) ? stewardModels.providers : [];
-  const detectedOptions = detectedProviders.flatMap((p) =>
+  const detectedAiProviders = Array.isArray(aiModels?.providers) ? aiModels.providers : [];
+  const detectedLocalModels = detectedAiProviders.flatMap((p) =>
     (Array.isArray(p.models) ? p.models : []).map((m) => ({
-      provider: p.name,
-      url: p.url,
-      name: m,
-      value: `${p.url}||${m}`,
+      kind: p.kind || "ollama",
+      providerName: p.name || "Local",
+      baseUrl: p.base_url || "",
+      name: typeof m === "string" ? m : m.name,
+      vision: Boolean(typeof m === "object" && m.vision),
     })),
   );
-  const currentLocalVal = steward.model?.where === "this-computer" && steward.model?.url && steward.model?.name
-    ? `${steward.model.url.replace(/\/+$/, "")}||${steward.model.name}`
-    : "";
-  const localPicker = h("select", {},
-    h("option", { value: "off", selected: steward.model?.where === "off" }, "No model (rules only)"),
-    ...detectedOptions.map((opt) => h("option", {
-      value: opt.value,
-      selected: currentLocalVal === opt.value,
-    }, `${opt.provider} — ${opt.name}`)),
-  );
-  const modelUrl = h("input", { value: steward.model.url || "", placeholder: "http://127.0.0.1:11434" });
-  const modelName = h("input", { value: steward.model.name || "", placeholder: "e.g. llama3.2" });
-  const modelKey = h("input", { type: "password", placeholder: steward.model.api_key_set ? "Saved" : "sk-ant-...", autocomplete: "off" });
-  const anthropicModelName = h("input", {
-    value: steward.model.where === "anthropic" ? (steward.model.name || "") : "",
-    placeholder: "Leave empty for default",
+  const currentTiers = aiSettings?.tiers || {};
+  const localKindIn = h("select", {},
+    ...[["ollama", "Ollama"], ["lm_studio", "LM Studio"], ["openai_compat", "OpenAI-compatible"]].map(([v, t]) =>
+      h("option", { value: v, selected: (aiSettings?.local_provider?.kind || "ollama") === v }, t)));
+  const localUrlIn = h("input", {
+    value: aiSettings?.local_provider?.base_url || detectedAiProviders[0]?.base_url || "",
+    placeholder: "http://127.0.0.1:11434",
+  });
+  const cloudKindIn = h("select", {},
+    ...[["anthropic", "Anthropic"], ["openai", "OpenAI"], ["gemini", "Gemini"], ["openai_compat", "OpenAI-compatible"]].map(([v, t]) =>
+      h("option", { value: v, selected: (aiSettings?.cloud_provider?.kind || "anthropic") === v }, t)));
+  const cloudBaseUrlIn = h("input", {
+    value: aiSettings?.cloud_provider?.base_url || "",
+    placeholder: "Optional custom address (leave empty for default)",
+  });
+  const cloudKeyIn = h("input", {
+    type: "password",
+    placeholder: aiSettings?.cloud_provider?.has_api_key ? "Saved" : "Paste your provider API key",
+    autocomplete: "off",
+  });
+  const cloudFastModelIn = h("input", {
+    value: currentTiers.fast?.provider === "cloud" ? (currentTiers.fast.model || "") : "",
+    placeholder: "e.g. claude-haiku-4-5 or gpt-4o-mini",
+  });
+  const cloudSmartModelIn = h("input", {
+    value: currentTiers.smart?.provider === "cloud" ? (currentTiers.smart.model || "") : "",
+    placeholder: "e.g. claude-sonnet-4-5 or gpt-4o",
+  });
+  const cloudVisionModelIn = h("input", {
+    value: currentTiers.vision?.provider === "cloud" ? (currentTiers.vision.model || "") : "",
+    placeholder: "e.g. claude-sonnet-4-5 or gpt-4o",
+  });
+  const makeTierPicker = (tierKey) => {
+    const cur = currentTiers[tierKey] || { provider: "off", model: "" };
+    const sel = h("select", {}, h("option", { value: "off", selected: cur.provider === "off" }, "Off"));
+    let matched = cur.provider === "off";
+    for (const m of detectedLocalModels) {
+      const val = `local||${m.kind}||${m.baseUrl}||${m.name}`;
+      const isCur = cur.provider === "local" && cur.model === m.name;
+      if (isCur) matched = true;
+      sel.append(h("option", { value: val, selected: isCur }, `${m.providerName} — ${m.name}${m.vision ? " (vision)" : ""}`));
+    }
+    if (cur.provider === "local" && cur.model && !matched) {
+      const val = `local||${aiSettings?.local_provider?.kind || "ollama"}||${aiSettings?.local_provider?.base_url || "http://127.0.0.1:11434"}||${cur.model}`;
+      sel.append(h("option", { value: val, selected: true }, `Local — ${cur.model}`));
+      matched = true;
+    }
+    if (cur.provider === "cloud" && cur.model) {
+      sel.append(h("option", { value: `cloud||${cur.model}`, selected: true }, `Cloud — ${cur.model}`));
+    }
+    return sel;
+  };
+  const fastPicker = makeTierPicker("fast");
+  const smartPicker = makeTierPicker("smart");
+  const visionPicker = makeTierPicker("vision");
+  const aiOut = h("div");
+  const computeAiPayloadFromPickers = (overrideLocal) => {
+    const parseSel = (sel, manualModel) => {
+      const v = sel.value;
+      if (v === "off") return { provider: "off", model: "" };
+      if (v.startsWith("cloud||")) return { provider: "cloud", model: v.slice(7) };
+      const parts = v.split("||");
+      return { provider: "local", model: manualModel || parts[3] || "", kind: parts[1], baseUrl: parts[2] };
+    };
+    const f = parseSel(fastPicker);
+    const sm = parseSel(smartPicker);
+    const vi = parseSel(visionPicker);
+    const chosenLocal = [f, sm, vi].find((x) => x.provider === "local");
+    const hasLocal = Boolean(chosenLocal);
+    const hasCloud = [f, sm, vi].some((x) => x.provider === "cloud");
+    const mode = hasLocal && hasCloud ? "hybrid" : hasLocal ? "local" : hasCloud ? "cloud" : "off";
+    const payload = {
+      mode,
+      tiers: {
+        fast: { provider: f.provider, model: f.model },
+        smart: { provider: sm.provider, model: sm.model },
+        vision: { provider: vi.provider, model: vi.model },
+      },
+    };
+    if (overrideLocal) {
+      payload.local_provider = overrideLocal;
+    } else if (chosenLocal?.baseUrl) {
+      payload.local_provider = { kind: chosenLocal.kind || "ollama", base_url: chosenLocal.baseUrl };
+      localKindIn.value = payload.local_provider.kind;
+      localUrlIn.value = payload.local_provider.base_url;
+    } else if (localUrlIn.value.trim()) {
+      payload.local_provider = { kind: localKindIn.value, base_url: localUrlIn.value.trim() };
+    }
+    return payload;
+  };
+  const manualLocalModelIn = h("input", {
+    value: currentTiers.fast?.provider === "local" ? (currentTiers.fast.model || "") : "",
+    placeholder: "e.g. llama3.2",
   });
   const stewardOut = h("div");
   const nameIn = h("input", { value: state.homestead.display_name || "" });
@@ -3068,71 +3250,121 @@ async function settingsView(query) {
           }),
         }, "Add registry")),
       regOut),
-    h("h2", {}, "The steward"),
+    h("h2", {}, "AI models"),
     h("div", { class: "card" },
-      h("p", { class: "muted", style: "margin-top: 0" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
-      h("label", { class: "choice" }, stewardOn, h("span", {}, "Look for duplicates")),
-      detectedOptions.length
+      h("p", { class: "muted", style: "margin-top: 0" }, "Your connected AI assistants (like Claude or ChatGPT) work on their own without configuring anything here. This setting powers smart features inside apps on your Homestead — like sorting groceries or reading receipts — and helps the steward word merge suggestions."),
+      detectedLocalModels.length
         ? h("div", { class: "steward-detected" },
             h("p", { style: "margin: 0 0 8px" }, h("strong", {}, "Detected on this computer — no API key needed")),
-            label("Choose a local model", localPicker),
-            h("div", { class: "row" },
+            h("div", { class: "row", style: "margin-bottom: 10px" },
               h("button", {
-                class: "primary",
-                onclick: action(async (ev) => {
-                  const chosen = localPicker.value;
-                  let model;
-                  if (chosen === "off") {
-                    model = { where: "off", url: "", name: "" };
-                  } else {
-                    const [u, n] = chosen.split("||");
-                    model = { where: "this-computer", url: u, name: n };
-                    modelUrl.value = u;
-                    modelName.value = n;
+                type: "button",
+                onclick: () => {
+                  const first = detectedLocalModels[0];
+                  const firstVision = detectedLocalModels.find((m) => m.vision);
+                  if (first) {
+                    const v = `local||${first.kind}||${first.baseUrl}||${first.name}`;
+                    fastPicker.value = v;
+                    smartPicker.value = v;
                   }
-                  await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
-                  ev.currentTarget.textContent = "Saved";
-                }),
-              }, "Save model")))
-        : h("p", { class: "muted" }, "No local models detected on this computer (Ollama or LM Studio). The steward works great with rules only, or you can install Ollama for private wording with no API key."),
-      h("details", { style: "margin-top: 10px" },
+                  if (firstVision) {
+                    visionPicker.value = `local||${firstVision.kind}||${firstVision.baseUrl}||${firstVision.name}`;
+                  }
+                },
+              }, "Auto-pick detected local models")))
+        : h("p", { class: "muted" }, "No local models detected on this computer (Ollama or LM Studio). Apps work normally without AI, or you can install Ollama for private in-app AI with no API key."),
+      label("Fast tier (tagging, sorting, steward wording)", fastPicker),
+      label("Smart tier (drafting, complex extraction)", smartPicker),
+      label("Vision tier (scanned receipts, photos, PDFs)", visionPicker),
+      h("div", { class: "row" },
+        h("button", {
+          class: "primary",
+          onclick: action(async (ev) => {
+            aiOut.replaceChildren();
+            const payload = computeAiPayloadFromPickers(null);
+            await api("PATCH", "homestead/ai-settings", payload);
+            ev.currentTarget.textContent = "Saved";
+            aiOut.replaceChildren(h("p", { class: "muted", style: "margin-bottom: 0" }, "AI model settings saved."));
+          }),
+        }, "Save AI models"),
+        h("button", {
+          type: "button",
+          onclick: action(async () => {
+            aiOut.replaceChildren(h("p", { class: "muted" }, "Testing configured AI model…"));
+            const testTier = fastPicker.value !== "off" ? "fast" : smartPicker.value !== "off" ? "smart" : "vision";
+            const r = await api("POST", "homestead/ai-settings:test", { tier: testTier });
+            aiOut.replaceChildren(
+              h("div", { class: r.ok ? "banner" : "banner warn", style: "margin-top: 10px; display: block" },
+                h("strong", {}, r.ok ? `AI test passed (${r.model || r.tier})` : "AI test failed"),
+                r.ok
+                  ? h("p", { style: "margin: 4px 0 0" }, `Tier: ${r.tier} · Provider: ${r.provider_kind} · ${r.latency_ms} ms`)
+                  : h("p", { style: "margin: 4px 0 0" }, r.error || "Could not reach the configured AI model.")),
+            );
+          }),
+        }, "Test")),
+      h("details", { style: "margin-top: 12px" },
         h("summary", { class: "muted" }, "Manual local model address"),
-        label("Model address (this computer only)", modelUrl),
-        label("Model name", modelName),
+        label("Local runtime", localKindIn),
+        label("Model address (this computer or home network)", localUrlIn),
+        label("Model name for Fast tier", manualLocalModelIn),
         h("div", { class: "row" },
           h("button", {
+            type: "button",
             onclick: action(async (ev) => {
-              const url = modelUrl.value.trim();
-              const name = modelName.value.trim();
-              const model = url ? { where: "this-computer", url, name } : { where: "off", url: "", name: "" };
-              await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+              const url = localUrlIn.value.trim();
+              const model = manualLocalModelIn.value.trim();
+              if (!url || !model) {
+                aiOut.replaceChildren(h("p", { class: "banner warn" }, "Enter both a local address and a model name."));
+                return;
+              }
+              await api("PATCH", "homestead/ai-settings", {
+                mode: aiSettings?.mode === "cloud" || aiSettings?.mode === "hybrid" ? "hybrid" : "local",
+                local_provider: { kind: localKindIn.value, base_url: url },
+                tiers: { fast: { provider: "local", model } },
+              });
               ev.currentTarget.textContent = "Saved";
+              settingsView();
             }),
           }, "Save local address"))),
-      h("details", { style: "margin-top: 10px", open: steward.model?.where === "anthropic" ? true : undefined },
-        h("summary", { class: "muted" }, "Advanced: use an API key instead"),
-        label("Anthropic API key", modelKey, "Only needed if you want Claude's cloud API to word merge suggestions."),
-        label("Claude model name (optional)", anthropicModelName),
+      h("details", { style: "margin-top: 10px", open: (aiSettings?.mode === "cloud" || aiSettings?.mode === "hybrid") ? true : undefined },
+        h("summary", { class: "muted" }, "Advanced: use a cloud AI provider"),
+        h("p", { class: "muted" }, "Optional. Your API key stays only on this computer and is never included in backups or shared with apps."),
+        label("Cloud provider", cloudKindIn),
+        label("API key", cloudKeyIn, aiSettings?.cloud_provider?.has_api_key ? "A key is already saved. Leave blank to keep it." : "Write-only; never shown again after saving."),
+        label("Custom endpoint URL (optional)", cloudBaseUrlIn),
+        label("Fast tier cloud model (optional)", cloudFastModelIn),
+        label("Smart tier cloud model (optional)", cloudSmartModelIn),
+        label("Vision tier cloud model (optional)", cloudVisionModelIn),
         h("div", { class: "row" },
           h("button", {
+            type: "button",
             onclick: action(async (ev) => {
-              const model = { where: "anthropic", url: "", name: anthropicModelName.value.trim() };
-              if (modelKey.value) model.api_key = modelKey.value;
-              await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+              const cloudProvider = { kind: cloudKindIn.value };
+              if (cloudBaseUrlIn.value.trim()) cloudProvider.base_url = cloudBaseUrlIn.value.trim();
+              if (cloudKeyIn.value.trim()) cloudProvider.api_key = cloudKeyIn.value.trim();
+              const tiers = {};
+              if (cloudFastModelIn.value.trim()) tiers.fast = { provider: "cloud", model: cloudFastModelIn.value.trim() };
+              if (cloudSmartModelIn.value.trim()) tiers.smart = { provider: "cloud", model: cloudSmartModelIn.value.trim() };
+              if (cloudVisionModelIn.value.trim()) tiers.vision = { provider: "cloud", model: cloudVisionModelIn.value.trim() };
+              const keepLocal = fastPicker.value.startsWith("local||") || smartPicker.value.startsWith("local||") || visionPicker.value.startsWith("local||");
+              await api("PATCH", "homestead/ai-settings", {
+                mode: keepLocal ? "hybrid" : "cloud",
+                cloud_provider: cloudProvider,
+                tiers,
+              });
               ev.currentTarget.textContent = "Saved";
+              settingsView();
             }),
-          }, "Save API key"))),
+          }, "Save cloud provider"))),
+      aiOut),
+    h("h2", {}, "The steward"),
+    h("div", { class: "card" },
+      h("p", { class: "muted", style: "margin-top: 0" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. When a Fast AI model is configured above, it words suggestions in plain language; otherwise it uses rules only."),
+      h("label", { class: "choice" }, stewardOn, h("span", {}, "Look for duplicates")),
       h("div", { class: "row" },
         h("button", {
           onclick: action(async (ev) => {
-            const model = steward.model?.where === "anthropic"
-              ? { where: "anthropic", url: "", name: anthropicModelName.value.trim(), ...(modelKey.value ? { api_key: modelKey.value } : {}) }
-              : (detectedOptions.length && localPicker.value !== "off"
-                ? (() => { const [u, n] = localPicker.value.split("||"); return { where: "this-computer", url: u, name: n }; })()
-                : (steward.model?.where === "this-computer" && modelUrl.value.trim()
-                  ? { where: "this-computer", url: modelUrl.value.trim(), name: modelName.value.trim() }
-                  : { where: "off", url: "", name: "" }));
-            await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+            await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked });
             ev.currentTarget.textContent = "Saved";
           }),
         }, "Save steward settings"),
@@ -3757,6 +3989,11 @@ async function authorizeView(id) {
 async function connectAppView(id, req) {
   const admin = state.me.role === "admin";
   const out = h("div");
+  const reqScopes = String(req.scope || "").split(/\s+/).filter(Boolean);
+  const hasAiScope = Boolean(req.ai) || reqScopes.some((s) => s === "ai:use" || s === "ai:vision");
+  const aiSettings = hasAiScope && admin
+    ? await api("GET", "homestead/ai-settings").catch(() => ({ mode: "off" }))
+    : null;
   const schemaPicker = collectionApprovalSection(
     req.app_key || req.client_id,
     req.collections,
@@ -3797,6 +4034,7 @@ async function connectAppView(id, req) {
     h("div", { class: "card" },
       who,
       h("p", { class: "banner" }, "This phone app runs outside your Homestead. Only share collections you're comfortable sending to it."),
+      aiSettings ? aiPrivacySection(req.ai || null, hasAiScope, aiSettings) : null,
       h("p", {}, h("strong", {}, req.client_name), " wants to use ", h("strong", {}, state.homestead.display_name || "your Homestead"), " as you. It will be able to:"),
       h("ul", {}, ...req.permissions.map((p) => h("li", {}, p))),
       schemaPicker.el,

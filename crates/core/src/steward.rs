@@ -100,6 +100,14 @@ pub fn validate_registry_permissions(permissions: &[String]) -> Result<()> {
                 "registry apps may not request wildcard scope \"{scope}\""
             )));
         }
+        if resource == "ai" {
+            if !matches!(action, "use" | "vision") {
+                return Err(Error::invalid(format!(
+                    "registry apps may not request invalid AI scope \"{scope}\" (only ai:use and ai:vision are allowed)"
+                )));
+            }
+            continue;
+        }
         if resource == "people" && action == "write" {
             return Err(Error::invalid(
                 "registry apps may not request \"people:write\"",

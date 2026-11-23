@@ -1,6 +1,6 @@
 # Task 15: Homestead-Wide AI Service, Capability Tiers, Privacy Locks & Quotas
 
-Status: Pending
+Status: Done
 Depends on: [Task 10](./10-app-security-and-undo.md), [Task 12](./12-zero-api-key-agent-onboarding.md)
 Design reference: [`docs/app-ai-service.md`](../app-ai-service.md)
 

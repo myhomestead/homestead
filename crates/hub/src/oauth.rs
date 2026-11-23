@@ -186,13 +186,31 @@ pub async fn register(State(hub): State<AppState>, body: axum::body::Bytes) -> R
         },
         _ => Vec::new(),
     };
-    match hub
-        .store
-        .register_client_with_schema(name, &uris, schema_version, &collections, &scopes)
-    {
-        Ok(c) => (
-            StatusCode::CREATED,
-            Json(json!({
+    let ai: Option<homestead_core::app::AiManifestConfig> = match body.get("ai") {
+        None | Some(Value::Null) => None,
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    OAuthError {
+                        error: "invalid_client_metadata",
+                        description: format!("invalid ai config: {e}"),
+                    },
+                )
+            }
+        },
+    };
+    match hub.store.register_client_with_metadata(
+        name,
+        &uris,
+        schema_version,
+        &collections,
+        &scopes,
+        ai.as_ref(),
+    ) {
+        Ok(c) => {
+            let mut resp = json!({
                 "client_id": c.client_id,
                 "client_name": c.client_name,
                 "redirect_uris": c.redirect_uris,
@@ -202,9 +220,12 @@ pub async fn register(State(hub): State<AppState>, body: axum::body::Bytes) -> R
                 "response_types": ["code"],
                 "token_endpoint_auth_method": "none",
                 "client_id_issued_at": chrono::Utc::now().timestamp(),
-            })),
-        )
-            .into_response(),
+            });
+            if let Some(ai_cfg) = &c.ai {
+                resp["ai"] = serde_json::to_value(ai_cfg).unwrap_or(Value::Null);
+            }
+            (StatusCode::CREATED, Json(resp)).into_response()
+        }
         Err(e) => oauth_error(StatusCode::BAD_REQUEST, e),
     }
 }

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::app::AiManifestConfig;
 use crate::bindings::{self, CollectionResolution, OverlapSuggestion};
 use crate::schema::{self, Collection};
 use crate::store::Store;
@@ -42,7 +43,8 @@ CREATE TABLE IF NOT EXISTS app_approvals (
     create_time    TEXT NOT NULL,
     decide_time    TEXT,
     schema_version INTEGER NOT NULL DEFAULT 1,
-    collections    TEXT NOT NULL DEFAULT '[]'
+    collections    TEXT NOT NULL DEFAULT '[]',
+    ai             TEXT
 );
 "#;
 
@@ -60,7 +62,10 @@ pub fn check_app_scopes(scopes: &[String]) -> Result<()> {
             .split_once(':')
             .ok_or_else(|| Error::invalid(format!("\"{s}\" isn't a permission")))?;
         match (coll, level) {
-            ("blobs", "read" | "write") | ("notifications", "write") => {}
+            ("blobs", "read" | "write")
+            | ("notifications", "write")
+            | ("ai", "use" | "vision") => {}
+            ("ai", _) => return Err(Error::invalid(format!("\"{s}\" isn't a valid AI permission"))),
             ("*" | "proposals" | "sandboxes" | "schema", _) => {
                 return Err(Error::invalid(format!("apps can't ask for {s}")))
             }
@@ -78,7 +83,7 @@ pub fn check_app_scopes(scopes: &[String]) -> Result<()> {
 }
 
 /// Validates app scopes against the app's declared `collections`, platform
-/// primitives (`"people"`, `"blobs"`, `"notifications"`), and already
+/// primitives (`"people"`, `"blobs"`, `"notifications"`, `"ai"`), and already
 /// registered household collections.
 pub fn check_app_scopes_for(
     scopes: &[String],
@@ -88,7 +93,7 @@ pub fn check_app_scopes_for(
     check_app_scopes(scopes)?;
     for s in scopes {
         let (coll, _) = s.split_once(':').expect("checked by check_app_scopes");
-        if matches!(coll, "people" | "blobs" | "notifications") {
+        if matches!(coll, "people" | "blobs" | "notifications" | "ai") {
             continue;
         }
         let known =
@@ -140,6 +145,9 @@ pub struct HomesteadSection {
     /// Optional collections declared by this app.
     #[serde(default)]
     pub collections: Vec<Collection>,
+    /// Optional Homestead AI metadata declared by this app.
+    #[serde(default)]
+    pub ai: Option<AiManifestConfig>,
 }
 
 impl Default for HomesteadSection {
@@ -149,6 +157,7 @@ impl Default for HomesteadSection {
             extensions: Vec::new(),
             schema_version: 1,
             collections: Vec::new(),
+            ai: None,
         }
     }
 }
@@ -233,6 +242,9 @@ pub fn parse_document(url: &str, body: &[u8]) -> Result<ClientDocument> {
     if !doc.homestead.permissions.is_empty() {
         check_app_scopes(&doc.homestead.permissions)?;
     }
+    if let Some(ai) = &doc.homestead.ai {
+        ai.validate()?;
+    }
     for ns in &doc.homestead.extensions {
         if !schema::is_namespace(ns) {
             return Err(Error::invalid(format!(
@@ -304,6 +316,8 @@ pub struct Approval {
     pub collections: Vec<Collection>,
     #[serde(default)]
     pub overlap_suggestions: Vec<OverlapSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiManifestConfig>,
 }
 
 /// What a request needs from the household before the app can work.
@@ -382,6 +396,7 @@ pub(crate) fn request_app_conn(
     extensions: &[String],
     schema_version: u32,
     collections: &[Collection],
+    ai: Option<&AiManifestConfig>,
     person: &str,
     admin: bool,
     resolutions: &HashMap<String, CollectionResolution>,
@@ -466,15 +481,20 @@ pub(crate) fn request_app_conn(
     };
     let colls_json = serde_json::to_string(collections)
         .map_err(|e| Error::Internal(format!("can't serialize collections: {e}")))?;
+    let ai_json = ai
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| Error::Internal(format!("can't serialize ai config: {e}")))?;
 
     conn.execute(
-        "INSERT INTO app_approvals (app_key, client_id, display_name, scopes, extensions, approved, state, requested_by, decided_by, create_time, decide_time, schema_version, collections)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?9 IS NULL THEN NULL ELSE ?10 END, ?11, ?12)
+        "INSERT INTO app_approvals (app_key, client_id, display_name, scopes, extensions, approved, state, requested_by, decided_by, create_time, decide_time, schema_version, collections, ai)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?9 IS NULL THEN NULL ELSE ?10 END, ?11, ?12, ?13)
          ON CONFLICT (app_key) DO UPDATE SET display_name = excluded.display_name, scopes = excluded.scopes,
            extensions = excluded.extensions, approved = excluded.approved, state = excluded.state,
            requested_by = excluded.requested_by, decided_by = excluded.decided_by,
            create_time = excluded.create_time, decide_time = excluded.decide_time,
-           schema_version = excluded.schema_version, collections = excluded.collections",
+           schema_version = excluded.schema_version, collections = excluded.collections,
+           ai = COALESCE(excluded.ai, app_approvals.ai)",
         params![
             app_key,
             client_id,
@@ -488,6 +508,7 @@ pub(crate) fn request_app_conn(
             now,
             schema_version,
             colls_json,
+            ai_json,
         ],
     )?;
     upsert_connected_app_conn(conn, app_key, name, &granted, &eff_ext)?;
@@ -507,6 +528,14 @@ pub(crate) fn request_app_conn(
             return Err(Error::invalid(
                 "collection_resolutions provided for an app that declares no collections",
             ));
+        }
+        if ai.is_some()
+            || granted
+                .iter()
+                .any(|s| s == "ai:use" || s == "ai:vision")
+        {
+            let default_local_only = ai.is_some_and(|a| a.default_local_only);
+            crate::ai::init_app_ai_policy_if_absent_conn(conn, app_key, default_local_only)?;
         }
     }
     Ok(())
@@ -532,13 +561,20 @@ impl Store {
     pub fn save_document_client(&self, doc: &ClientDocument) -> Result<()> {
         let colls_json = serde_json::to_string(&doc.homestead.collections)
             .map_err(|e| Error::Internal(format!("can't serialize collections: {e}")))?;
+        let ai_json = doc
+            .homestead
+            .ai
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize ai config: {e}")))?;
         self.conn().execute(
-            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, verified, logo_uri, client_uri, permissions, extensions, fetch_time, schema_version, collections)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?4, ?9, ?10)
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, verified, logo_uri, client_uri, permissions, extensions, fetch_time, schema_version, collections, ai)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11)
              ON CONFLICT (id) DO UPDATE SET name = excluded.name, redirect_uris = excluded.redirect_uris,
                verified = 1, logo_uri = excluded.logo_uri, client_uri = excluded.client_uri,
                permissions = excluded.permissions, extensions = excluded.extensions, fetch_time = excluded.fetch_time,
-               schema_version = excluded.schema_version, collections = excluded.collections",
+               schema_version = excluded.schema_version, collections = excluded.collections, ai = excluded.ai",
             params![
                 doc.client_id,
                 doc.client_name.trim(),
@@ -550,6 +586,7 @@ impl Store {
                 serde_json::to_string(&doc.homestead.extensions).expect("json"),
                 doc.homestead.schema_version,
                 colls_json,
+                ai_json,
             ],
         )?;
         Ok(())
@@ -582,7 +619,7 @@ impl Store {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT app_key, client_id, display_name, scopes, extensions, approved, state,
-                        requested_by, decided_by, create_time, decide_time, schema_version, collections
+                        requested_by, decided_by, create_time, decide_time, schema_version, collections, ai
                  FROM app_approvals WHERE ?1 IS NULL OR state = ?1 ORDER BY create_time DESC",
             )?;
             let rows = stmt.query_map(params![state], |r| {
@@ -594,6 +631,9 @@ impl Store {
                 let schema_version: u32 = r.get(11)?;
                 let collections: Vec<Collection> =
                     serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default();
+                let ai: Option<AiManifestConfig> = r
+                    .get::<_, Option<String>>(13)?
+                    .and_then(|s| serde_json::from_str(&s).ok());
                 Ok(Approval {
                     path: format!("app-approvals/{key}"),
                     app: format!("apps/{key}"),
@@ -612,6 +652,7 @@ impl Store {
                     schema_version: schema_version.max(1),
                     collections,
                     overlap_suggestions: Vec::new(),
+                    ai,
                 })
             })?;
             rows.collect::<std::result::Result<_, _>>()?
@@ -646,9 +687,10 @@ impl Store {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
 
-            let row: Option<(String, String, String, String, u32, String)> = tx
+            type ApprovalRow = (String, String, String, String, u32, String, Option<String>);
+            let row: Option<ApprovalRow> = tx
                 .query_row(
-                    "SELECT display_name, scopes, extensions, approved, schema_version, collections
+                    "SELECT display_name, scopes, extensions, approved, schema_version, collections, ai
                      FROM app_approvals WHERE app_key = ?1",
                     params![app_key],
                     |r| {
@@ -659,12 +701,20 @@ impl Store {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
                         ))
                     },
                 )
                 .optional()?;
-            let (display_name, scopes_raw, ext_raw, approved_raw, schema_version, colls_raw) =
-                row.ok_or_else(|| Error::NotFound(format!("app-approvals/{app_key} not found")))?;
+            let (
+                display_name,
+                scopes_raw,
+                ext_raw,
+                approved_raw,
+                schema_version,
+                colls_raw,
+                ai_raw,
+            ) = row.ok_or_else(|| Error::NotFound(format!("app-approvals/{app_key} not found")))?;
 
             let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
             let ext: Vec<String> = serde_json::from_str(&ext_raw).unwrap_or_default();
@@ -672,6 +722,7 @@ impl Store {
                 serde_json::from_str(&approved_raw).unwrap_or_default();
             let collections: Vec<Collection> =
                 serde_json::from_str(&colls_raw).unwrap_or_default();
+            let ai: Option<AiManifestConfig> = ai_raw.and_then(|s| serde_json::from_str(&s).ok());
             let schema_version = schema_version.max(1);
 
             let (granted, eff_ext) = if approve {
@@ -727,6 +778,14 @@ impl Store {
                     return Err(Error::invalid(
                         "collection_resolutions provided for an app that declares no collections",
                     ));
+                }
+                if ai.is_some()
+                    || granted
+                        .iter()
+                        .any(|s| s == "ai:use" || s == "ai:vision")
+                {
+                    let default_local_only = ai.as_ref().is_some_and(|a| a.default_local_only);
+                    crate::ai::init_app_ai_policy_if_absent_conn(&tx, app_key, default_local_only)?;
                 }
             }
 

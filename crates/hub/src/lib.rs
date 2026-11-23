@@ -16,6 +16,7 @@
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
 pub mod agent_tasks;
+pub mod ai;
 pub mod auth;
 pub mod backups;
 pub mod blobs;
@@ -136,6 +137,12 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(steward::get_settings).patch(steward::set_settings),
         )
         .route("/v1/homestead/steward-models", get(steward::list_models))
+        .route(
+            "/v1/homestead/ai-settings",
+            get(ai::get_settings).patch(ai::patch_settings),
+        )
+        .route("/v1/homestead/ai-models", get(ai::list_models))
+        .route("/v1/homestead/ai-settings:test", post(ai::test_settings))
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
         .route(
@@ -246,6 +253,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/apps/{id}/state",
             get(auth::get_app_state).patch(auth::patch_app_state),
+        )
+        .route(
+            "/v1/apps/{id}/ai-policy",
+            get(ai::get_app_policy).patch(ai::patch_app_policy),
         )
         .route(
             "/v1/apps/{id}",

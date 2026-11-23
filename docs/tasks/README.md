@@ -23,7 +23,7 @@ Design references:
 | 12 | [Zero-API-Key Agent Onboarding, Local Model Detection & Agent Task Queue](./12-zero-api-key-agent-onboarding.md) | `homestead-core`, `homestead-hub`, console | Done |
 | 13 | [Guided First-Run Wizard, Auto-Detected Cloud Backups & Verification](./13-guided-setup-wizard-and-cloud-backups.md) | `homestead-hub`, console | Done |
 | 14 | [Zero-Typing Home Wi-Fi Discovery (`_homestead._tcp`) & Desktop Installers](./14-wifi-discovery-and-desktop-installers.md) | `homestead-hub`, `homestead-client`, `desktop`, `.github` | Done |
-| 15 | [Homestead-Wide AI Service, Capability Tiers, Privacy Locks & Quotas](./15-homestead-ai-service.md) | `homestead-core`, `homestead-hub`, console | Pending |
+| 15 | [Homestead-Wide AI Service, Capability Tiers, Privacy Locks & Quotas](./15-homestead-ai-service.md) | `homestead-core`, `homestead-hub`, console | Done |
 | 16 | [App AI Runtime (`homestead.ai`), Streaming HTTP/SDK/Native APIs & Example Integration](./16-app-ai-sdk-streaming-and-runtime.md) | `homestead-hub`, `sdk/js`, `clients/homestead-client`, `examples`, `docs` | Pending |
 | 17 | [Delightful Setup Wizard Polish (Personalization, Live Preview, Cross-Device Celebration & App Wishlist)](./17-delightful-setup-wizard-polish.md) | `homestead-core`, `homestead-hub`, console | Done |
 

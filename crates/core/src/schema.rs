@@ -54,6 +54,7 @@ pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
     "agent-connections",
     "oauth-requests",
     "agent-tasks",
+    "ai",
 ];
 
 /// Top-level record envelope keys managed by `Store` / `Resource::to_json`.

@@ -34,6 +34,44 @@ fn default_schema_version() -> u32 {
     1
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AiManifestConfig {
+    #[serde(default)]
+    pub required: bool,
+    /// Logical capability tiers used by this app (subset of `"fast"`, `"smart"`, `"vision"`, `"embed"`).
+    #[serde(default)]
+    pub tiers: Vec<String>,
+    #[serde(default)]
+    pub default_local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AiManifestConfig {
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for tier in &self.tiers {
+            if !matches!(tier.as_str(), "fast" | "smart" | "vision" | "embed") {
+                return Err(Error::invalid(format!(
+                    "ai.tiers contains unknown tier \"{tier}\" (must be fast, smart, vision, or embed)"
+                )));
+            }
+            if !seen.insert(tier.as_str()) {
+                return Err(Error::invalid(format!(
+                    "ai.tiers lists \"{tier}\" more than once"
+                )));
+            }
+        }
+        if let Some(reason) = &self.reason {
+            if reason.chars().count() > 500 {
+                return Err(Error::invalid("ai.reason must be at most 500 characters"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -49,6 +87,9 @@ pub struct Manifest {
     pub collections: Vec<schema::Collection>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// Optional Homestead-brokered AI metadata (`required`, `tiers`, `default_local_only`, `reason`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiManifestConfig>,
     /// The `ext` namespaces it may write. Left out, the app gets one named
     /// after itself; `[]` means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +241,9 @@ impl Manifest {
         if !self.permissions.is_empty() {
             validate_scopes(&self.permissions)?;
         }
+        if let Some(ai) = &self.ai {
+            ai.validate()?;
+        }
         for ns in self.extensions.iter().flatten() {
             let ok = ns.len() <= 40
                 && ns.starts_with(|c: char| c.is_ascii_lowercase())
@@ -327,6 +371,10 @@ impl Manifest {
                 ("proposals", "write") => "Suggest changes for an admin to approve".to_string(),
                 ("proposals", _) => "See suggested changes".to_string(),
                 ("schema", _) => "See what kinds of records your Homestead keeps".to_string(),
+                ("ai", "use") => "Use your Homestead's AI model".to_string(),
+                ("ai", "vision") => {
+                    "Let your Homestead's AI look at files you share with it".to_string()
+                }
                 _ => {
                     let what = match coll {
                         "*" => "all your household's records".to_string(),
@@ -580,6 +628,9 @@ pub struct InstallPreview {
     /// Classified schema diff when upgrading an already-installed app.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_diff: Option<bindings::SchemaDiff>,
+    /// Optional AI metadata declared by the app manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiManifestConfig>,
     pub digest: String,
     /// The steward's notes on what the app asks for.
     pub review: Vec<crate::steward::Note>,
@@ -767,7 +818,7 @@ impl Store {
                 .collect();
             for s in &old_scopes {
                 if let Some((coll, _)) = s.split_once(':') {
-                    if coll != "*" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
+                    if coll != "*" && coll != "ai" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
                         old_accessed.insert(coll.to_string());
                     }
                 }
@@ -779,7 +830,7 @@ impl Store {
                 .collect();
             for s in &manifest.permissions {
                 if let Some((coll, _)) = s.split_once(':') {
-                    if coll != "*" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
+                    if coll != "*" && coll != "ai" && !crate::auth::SERVICE_SCOPES.contains(&coll) {
                         new_accessed.insert(coll.to_string());
                     }
                 }
@@ -833,6 +884,7 @@ impl Store {
             overlapping_collections,
             added_collections,
             schema_diff,
+            ai: manifest.ai.clone(),
             digest: bundle_digest(files),
             review,
         })
@@ -933,6 +985,15 @@ impl Store {
                 resolutions,
                 installer,
             )?;
+        }
+        if manifest.ai.is_some()
+            || manifest
+                .permissions
+                .iter()
+                .any(|p| p == "ai:use" || p == "ai:vision")
+        {
+            let default_local_only = manifest.ai.as_ref().is_some_and(|a| a.default_local_only);
+            crate::ai::init_app_ai_policy_if_absent_conn(&tx, &manifest.id, default_local_only)?;
         }
         tx.commit()?;
         drop(conn);

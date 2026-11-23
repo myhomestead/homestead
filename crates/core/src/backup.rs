@@ -218,6 +218,9 @@ impl Store {
             std::env::temp_dir().join(format!("homestead-snapshot-{}.db", crate::ids::random(12)));
         self.conn()
             .execute("VACUUM INTO ?1", [snapshot.to_string_lossy()])?;
+        if let Ok(snap_conn) = rusqlite::Connection::open(&snapshot) {
+            let _ = crate::ai::scrub_legacy_steward_key_conn(&snap_conn);
+        }
         let result = (|| {
             let mut prefix = [0u8; 16];
             rand::thread_rng().fill_bytes(&mut prefix);
@@ -283,6 +286,7 @@ impl Store {
                 )?;
                 crate::store::ensure_schema(&conn)?;
             }
+            self.clear_ai_secret_after_restore();
             for (rel, path) in walk(&tmp.join("files"))? {
                 let dest = self.blob_dir.join(&rel);
                 if let Some(parent) = dest.parent() {

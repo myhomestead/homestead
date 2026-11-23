@@ -113,7 +113,6 @@ pub fn start(hub: Arc<Hub>) {
 
 /// Looks for duplicates and proposes merges for ones it hasn't before.
 pub fn run(hub: &Hub) -> Result<Value> {
-    let cfg = settings(hub)?;
     let dups = steward::find_duplicates(&hub.store, 200)?;
     let mut seen: Vec<String> = hub
         .store
@@ -132,7 +131,7 @@ pub fn run(hub: &Hub) -> Result<Value> {
         let changes = steward::merge_changes(&hub.store, d)?;
         let previews = hub.store.dry_run(&changes)?;
         let (title, mut summary) = steward::describe(&hub.store, d);
-        if let Some(worded) = word(&cfg.model, d) {
+        if let Some(worded) = word(hub, d) {
             summary = format!("{worded}\n\n{summary}");
         }
         let p = hub.store.create_proposal(
@@ -167,66 +166,17 @@ pub fn run(hub: &Hub) -> Result<Value> {
     Ok(json!({"duplicates_found": dups.len(), "proposed": proposed}))
 }
 
-/// Asks the model for one friendly sentence about the merge. Best effort:
-/// any failure means the rules' own wording is used.
-fn word(model: &Model, d: &Duplicate) -> Option<String> {
-    if model.place == "off" {
-        return None;
-    }
+/// Asks the Homestead-wide AI service (`fast` tier) for one friendly sentence
+/// about the merge. Best effort: any failure or AI-off state means the rules'
+/// own wording is used.
+fn word(hub: &Hub, d: &Duplicate) -> Option<String> {
     let prompt = format!(
         "Two records in a family's home database look like duplicates ({}). In one short, plain sentence for a non-technical parent, say what they are and why they look the same. No preamble.\n\nA: {}\nB: {}",
         d.reason,
         steward::redacted(&d.keep),
         steward::redacted(&d.drop)
     );
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .build();
-    let text = match model.place.as_str() {
-        "this-computer" => {
-            let url = if model.url.is_empty() {
-                "http://localhost:11434"
-            } else {
-                model.url.trim_end_matches('/')
-            };
-            let name = if model.name.is_empty() {
-                "llama3.2"
-            } else {
-                &model.name
-            };
-            let res: Value = agent
-                .post(&format!("{url}/v1/chat/completions"))
-                .send_json(json!({"model": name, "messages": [{"role": "user", "content": prompt}], "max_tokens": 120}))
-                .ok()?
-                .into_json()
-                .ok()?;
-            res["choices"][0]["message"]["content"]
-                .as_str()?
-                .to_string()
-        }
-        "anthropic" => {
-            if model.api_key.is_empty() {
-                return None;
-            }
-            let name = if model.name.is_empty() {
-                "claude-haiku-5-5"
-            } else {
-                &model.name
-            };
-            let res: Value = agent
-                .post("https://api.anthropic.com/v1/messages")
-                .set("x-api-key", &model.api_key)
-                .set("anthropic-version", "2023-06-01")
-                .send_json(json!({"model": name, "max_tokens": 120, "messages": [{"role": "user", "content": prompt}]}))
-                .ok()?
-                .into_json()
-                .ok()?;
-            res["content"][0]["text"].as_str()?.to_string()
-        }
-        _ => return None,
-    };
-    let text = text.trim();
-    (!text.is_empty() && text.len() < 600).then(|| text.to_string())
+    crate::ai::generate_for_steward(hub, &prompt, 120)
 }
 
 /// `POST /v1/homestead:runSteward`.
@@ -246,13 +196,16 @@ pub async fn get_settings(State(hub): State<AppState>, Auth(who): Auth) -> ApiRe
 
 fn settings_json(hub: &Hub) -> ApiResult {
     let s = settings(hub)?;
+    let has_ai_key = hub.store.ai_cloud_api_key()?.is_some();
     let mut v = serde_json::to_value(&s).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
     v["path"] = "homestead/steward-settings".into();
-    v["model"]["api_key_set"] = (!s.model.api_key.is_empty()).into();
+    v["model"]["api_key_set"] = (has_ai_key || !s.model.api_key.is_empty()).into();
     ok_json(v)
 }
 
 /// `PATCH /v1/homestead/steward-settings`. Leaving out `api_key` keeps it.
+/// Any `model` update is synced into Homestead-wide `ai-settings` (`fast` tier)
+/// and API keys are stored only in isolated secret storage (never in SQLite).
 pub async fn set_settings(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -265,8 +218,7 @@ pub async fn set_settings(
         s.enabled = e;
     }
     if let Some(m) = body.get("model") {
-        let old_key = s.model.api_key.clone();
-        let mut next: Model = serde_json::from_value(m.clone())
+        let next: Model = serde_json::from_value(m.clone())
             .map_err(|e| ApiError(Error::invalid(format!("model: {e}"))))?;
         if !matches!(next.place.as_str(), "off" | "this-computer" | "anthropic") {
             return Err(ApiError(Error::invalid(
@@ -278,14 +230,76 @@ pub async fn set_settings(
                 "a model on this computer has an address like http://localhost:11434",
             )));
         }
-        if m.get("api_key").is_none() {
-            next.api_key = old_key;
+        let key_update = m.get("api_key").map(|v| v.as_str());
+        let mut ai_cfg = hub.store.ai_settings()?;
+        match next.place.as_str() {
+            "off" => {
+                ai_cfg.tiers.fast = homestead_core::TierAssignment::default();
+                if ai_cfg.tiers.smart.provider == "off" && ai_cfg.tiers.vision.provider == "off" {
+                    ai_cfg.mode = "off".into();
+                }
+                hub.store.set_ai_settings(&ai_cfg, None)?;
+            }
+            "this-computer" => {
+                let url = if next.url.trim().is_empty() {
+                    DEFAULT_OLLAMA_BASE.to_string()
+                } else {
+                    next.url.trim().trim_end_matches('/').to_string()
+                };
+                let name = if next.name.trim().is_empty() {
+                    "llama3.2".to_string()
+                } else {
+                    next.name.trim().to_string()
+                };
+                ai_cfg.mode = if ai_cfg.mode == "cloud" || ai_cfg.mode == "hybrid" {
+                    "hybrid".into()
+                } else {
+                    "local".into()
+                };
+                ai_cfg.local_provider = Some(homestead_core::LocalProviderConfig {
+                    kind: "ollama".into(),
+                    base_url: url,
+                });
+                ai_cfg.tiers.fast = homestead_core::TierAssignment {
+                    provider: "local".into(),
+                    model: name,
+                };
+                hub.store.set_ai_settings(&ai_cfg, None)?;
+            }
+            "anthropic" => {
+                let name = if next.name.trim().is_empty() {
+                    "claude-haiku-4-5".to_string()
+                } else {
+                    next.name.trim().to_string()
+                };
+                ai_cfg.mode = if ai_cfg.mode == "local" || ai_cfg.mode == "hybrid" {
+                    "hybrid".into()
+                } else {
+                    "cloud".into()
+                };
+                ai_cfg.cloud_provider = Some(homestead_core::CloudProviderConfig {
+                    kind: "anthropic".into(),
+                    base_url: ai_cfg
+                        .cloud_provider
+                        .as_ref()
+                        .and_then(|c| c.base_url.clone()),
+                    has_api_key: false,
+                });
+                ai_cfg.tiers.fast = homestead_core::TierAssignment {
+                    provider: "cloud".into(),
+                    model: name,
+                };
+                hub.store.set_ai_settings(&ai_cfg, key_update)?;
+            }
+            _ => {}
         }
-        s.model = next;
+        s.model = Model {
+            api_key: String::new(),
+            ..next
+        };
     }
-    let mut stored =
+    let stored =
         serde_json::to_value(&s).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-    stored["model"]["api_key"] = s.model.api_key.clone().into();
     hub.store.put_setting("steward", &stored.to_string())?;
     hub.store.log_auth(
         &who.path(),

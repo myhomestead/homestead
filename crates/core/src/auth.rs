@@ -327,6 +327,22 @@ impl Principal {
             Err(Error::PermissionDenied("only admins can do this".into()))
         }
     }
+
+    /// Checks whether the caller explicitly holds `scope` (for capability
+    /// scopes such as `"ai:use"` or `"ai:vision"` that must NEVER be matched
+    /// by wildcards like `*:*` or `*:read`). Admins always pass; apps pass
+    /// only when not acting for a guest and `scopes` contains `scope` verbatim.
+    pub fn has_exact_scope(&self, scope: &str) -> bool {
+        match self {
+            Principal::Person {
+                role: Role::Admin, ..
+            } => true,
+            Principal::App { scopes, person, .. } => {
+                !matches!(person, Some((_, Role::Guest))) && scopes.iter().any(|s| s == scope)
+            }
+            _ => false,
+        }
+    }
 }
 
 fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
@@ -357,13 +373,16 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     }
     for scope in scopes {
         let ok = scope.split_once(':').is_some_and(|(coll, level)| {
+            if coll == "ai" {
+                return matches!(level, "use" | "vision");
+            }
             let record = coll == "*" || schema::is_valid_collection_ref(coll);
             (record || SERVICE_SCOPES.contains(&coll))
                 && (matches!(level, "read" | "write") || (level == "extend" && record))
         });
         if !ok {
             return Err(Error::invalid(format!(
-                "scope \"{scope}\" must look like receipts:read, receipts:extend, receipts:write or *:read"
+                "scope \"{scope}\" must look like receipts:read, receipts:extend, receipts:write, ai:use, ai:vision, or *:read"
             )));
         }
     }
