@@ -1347,15 +1347,60 @@ pub async fn delete_app(
     ok_json(json!({}))
 }
 
+fn authorize_page_action(
+    hub: &Hub,
+    who: &Principal,
+    id: &str,
+    method: &str,
+) -> std::result::Result<(), ApiError> {
+    let Principal::App {
+        id: app,
+        scopes,
+        person: Some((_, role)),
+        ..
+    } = who
+    else {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "only an app's own page may call apps/{id}:{method}"
+        ))));
+    };
+    if app != id {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't call apps/{id}:{method}",
+            who.path()
+        ))));
+    }
+    if *role == Role::Guest {
+        return Err(ApiError(Error::PermissionDenied(
+            "guests can't use app pages".into(),
+        )));
+    }
+    hub.store.app(id)?;
+    if hub.store.manifest(id)?.is_none() {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{id} isn't an installed bundled app"
+        ))));
+    }
+    if !who.can(homestead_core::Access::Write, "notifications")
+        || !scopes.iter().any(|s| s == "notifications:write")
+    {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{id} needs the notifications:write permission"
+        ))));
+    }
+    Ok(())
+}
+
 pub async fn app_method(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path(id_method): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    // An app's own page may run its `from_pages` handlers for the person
-    // signed in; an app itself (or an admin) may sync its schema; everything
-    // else here is for admins.
+    // An app's own page may run its `from_pages` handlers, publish declared
+    // surfaces, or send notifications (with `notifications:write`) for the
+    // person signed in; an app itself (or an admin) may sync its schema;
+    // everything else here is for admins.
     let page_person = match (&who, id_method.split_once(':')) {
         (
             Principal::App {
@@ -1365,6 +1410,14 @@ pub async fn app_method(
             },
             Some((id, "runHandler")),
         ) if app == id => Some(p.clone()),
+        (_, Some((id, "publishSurface"))) => {
+            authorize_page_action(&hub, &who, id, "publishSurface")?;
+            None
+        }
+        (_, Some((id, "notify"))) => {
+            authorize_page_action(&hub, &who, id, "notify")?;
+            None
+        }
         (_, Some((id, "syncSchema"))) => {
             authorize_sync_schema(&hub, &who, id)?;
             None
@@ -1390,6 +1443,18 @@ pub async fn app_method(
             .await
             .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
             ok_json(run)
+        }
+        Some((_, "publishSurface")) => {
+            let surface = field(&body, "surface")?;
+            ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)
+        }
+        Some((_, "notify")) => {
+            let people = body
+                .get("people")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| ApiError(Error::invalid("people is required")))?;
+            let message = field(&body, "message")?;
+            ok_json(crate::notify::send_from_app(&hub, &who, people, message, &body)?)
         }
         Some((id, "syncSchema")) => sync_schema(&hub, &who, id, &body),
         Some((id, "rollback")) => {

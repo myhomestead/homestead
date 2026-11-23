@@ -18,19 +18,85 @@ export interface Money {
   currency_code: string;
 }
 
+export interface HomesteadInfo {
+  display_name: string;
+  setup_complete?: boolean;
+  lan_origin?: string;
+  lan_ip?: string;
+  [key: string]: unknown;
+}
+
+export interface FieldSchema {
+  name: string;
+  kind:
+    | "string"
+    | "enum"
+    | "number"
+    | "bool"
+    | "timestamp"
+    | "money"
+    | "reference"
+    | "array"
+    | "object";
+  required?: boolean;
+  description?: string;
+  values?: string[];
+  collection?: string;
+  of?: Omit<FieldSchema, "name" | "required" | "description">;
+  fields?: FieldSchema[];
+}
+
+export interface CollectionSchema {
+  name: string;
+  type_name: string;
+  id_prefix: string;
+  description?: string;
+  fields: FieldSchema[];
+}
+
 export interface ListOptions {
   /** A CEL filter, e.g. `merchant == "Costco" && total.amount > 100`. */
   filter?: string;
   /** Comma-separated fields, `-` for descending, e.g. `-purchase_time`. */
   order_by?: string;
+  orderBy?: string;
   max_page_size?: number;
+  maxPageSize?: number;
   page_token?: string;
+  pageToken?: string;
   show_deleted?: boolean;
+  showDeleted?: boolean;
+}
+
+export interface ListAllOptions extends ListOptions {
+  /** Maximum total records to collect before stopping (default 10000). */
+  limit?: number;
 }
 
 export interface ListResult<T = Resource> {
   results: T[];
   next_page_token?: string;
+}
+
+export interface ChangeEvent<T = Resource> {
+  op: "upsert" | "remove";
+  path: string;
+  time?: string;
+  cursor?: string;
+  record?: T;
+}
+
+export interface WatchOptions {
+  /** Start from a specific change cursor instead of the current tail. */
+  since?: string | number;
+  /** Server long-poll wait seconds (default 25, max 30). */
+  wait?: number;
+  /** Initial retry backoff in milliseconds on transient errors (default 1000). */
+  initialBackoffMs?: number;
+  /** Maximum retry backoff in milliseconds (default 15000). */
+  maxBackoffMs?: number;
+  /** Optional error observer called before retry backoff. */
+  onError?: (error: unknown) => void;
 }
 
 export interface Blob {
@@ -41,6 +107,44 @@ export interface Blob {
   content_type: string;
   owner: string;
   create_time: string;
+}
+
+export interface Link {
+  from_path: string;
+  relation: string;
+  to_path: string;
+}
+
+export interface LinkListOptions {
+  relation?: string;
+  direction?: "from" | "to" | "both";
+}
+
+export interface PublishSurfaceOptions {
+  people: string[];
+  data?: unknown;
+  files?: string[];
+  expire_time?: string;
+  expireTime?: string;
+  share?: string;
+}
+
+export interface NotifyOptions {
+  share?: string;
+  link?: string;
+}
+
+export interface Notification {
+  path: string;
+  id: string;
+  app: string;
+  person: string;
+  message: string;
+  link?: string;
+  channel: string;
+  state: string;
+  create_time: string;
+  sent_time?: string;
 }
 
 export interface Records<R> {
@@ -74,21 +178,49 @@ export interface PageClient {
   /** The hub's origin, e.g. http://localhost:8787. */
   hub: string;
   token(): string;
-  me(): Promise<{ principal: string; role?: string; acting_for?: string }>;
+  me(): Promise<{ principal: string; role?: string; acting_for?: string; scopes?: string[] }>;
+  /** Returns household info such as `display_name`. */
+  info(): Promise<HomesteadInfo>;
+  /** Returns live collection schemas visible in this Homestead. */
+  types(): Promise<ListResult<CollectionSchema>>;
   /** Runs a handler marked "from_pages" for the signed-in person. */
   runHandler(handler: string, input?: unknown): Promise<{ status: string; result?: unknown; error?: string }>;
+  handlers: {
+    run(handler: string, input?: unknown): Promise<{ status: string; result?: unknown; error?: string }>;
+  };
   /** The app's own small JSON state (up to 256 KB), shared by its pages and handlers. */
   state: {
     get(): Promise<Record<string, unknown>>;
     update(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
   };
-  records: Records<Promise<unknown>> & { revisions(path: string): Promise<ListResult<unknown>> };
+  records: Records<Promise<unknown>> & {
+    listAll<T = Resource>(collection: string, options?: ListAllOptions): Promise<T[]>;
+    undelete(path: string): Promise<Resource>;
+    revisions(path: string): Promise<ListResult<unknown>>;
+    /** Long-polls `/v1/changes` for updates to `collection` (or `"*"` for all). Returns `unsubscribe()`. */
+    watch<T = Resource>(
+      collection: string,
+      onChange: (change: ChangeEvent<T>) => void | Promise<void>,
+      options?: WatchOptions,
+    ): () => void;
+  };
   blobs: {
     get(path: string): Promise<Blob>;
     /** A URL for <img src>, signed with this page's token. */
     url(path: string): string;
     upload(file: File | globalThis.Blob, options?: { owner?: string }): Promise<Blob>;
+    download(path: string): Promise<globalThis.Blob>;
+    downloadText(path: string): Promise<string>;
+    delete(path: string): Promise<Record<string, unknown>>;
   };
+  surfaces: {
+    /** Publishes or updates a declared surface (requires `notifications:write`). */
+    publish(surface: string, options: PublishSurfaceOptions): Promise<Share>;
+    /** Fetches one of this app's published shares and its responses. */
+    get(share: string): Promise<Share>;
+  };
+  /** Sends a notification to household members or guests (requires `notifications:write`). */
+  notify(people: string | string[], message: string, options?: NotifyOptions): Promise<Notification[]>;
   /** Set on a shared page (opened with ?share=). */
   share: null | {
     id: string;
@@ -104,6 +236,7 @@ export function connect(options?: {
   location?: Location;
   storage?: Storage | null;
   history?: History;
+  nav?: boolean;
 }): Promise<PageClient>;
 
 export function hubOrigin(location?: Location): string;
@@ -112,7 +245,7 @@ export function hubOrigin(location?: Location): string;
 
 export type HandlerEvent =
   | { type: "schedule"; schedule: string; time: string }
-  | { type: "record.create" | "record.update" | "record.delete"; path: string; record: Resource }
+  | { type: "record.create" | "record.update" | "record.delete"; path: string; record: Resource; actor: string }
   | { type: "call"; input: unknown; /** Set when one of the app's pages ran it. */ person?: string };
 
 export interface Share {
@@ -130,15 +263,17 @@ export interface Share {
 /** The global `homestead` object inside a handler. Calls are synchronous. */
 export interface HandlerAPI {
   records: Records<unknown>;
+  links: {
+    create(fromPath: string, relation: string, toPath: string): Link;
+    list(path: string, options?: LinkListOptions): Link[];
+    delete(fromPath: string, relation: string, toPath: string): { deleted: boolean; from_path: string; relation: string; to_path: string };
+  };
   blobs: { get(path: string): Blob; readText(path: string): string };
   surfaces: {
-    publish(
-      surface: string,
-      options: { people: string[]; data?: unknown; files?: string[]; expire_time?: string; share?: string },
-    ): Share;
+    publish(surface: string, options: PublishSurfaceOptions): Share;
     get(share: string): Share;
   };
-  notify(people: string | string[], message: string, options?: { share?: string; link?: string }): unknown[];
+  notify(people: string | string[], message: string, options?: NotifyOptions): Notification[];
   state: {
     get(): Record<string, unknown>;
     update(patch: Record<string, unknown>): Record<string, unknown>;

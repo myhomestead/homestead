@@ -98,7 +98,16 @@ export async function connect(options = {}) {
   };
   if (!token) return signIn();
 
-  async function request(method, path, body, extraHeaders = {}) {
+  function parseProblem(text) {
+    if (!text) return null;
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function requestRaw(method, path, body, extraHeaders = {}, extraInit = {}) {
     const headers = { authorization: `Bearer ${token}`, ...extraHeaders };
     let payload;
     if (body instanceof Blob || (typeof ArrayBuffer !== "undefined" && body instanceof ArrayBuffer)) {
@@ -107,14 +116,24 @@ export async function connect(options = {}) {
       headers["content-type"] = method === "PATCH" ? "application/merge-patch+json" : "application/json";
       payload = JSON.stringify(body);
     }
-    const res = await doFetch(`/v1/${path}`, { method, headers, body: payload });
-    const text = await res.text();
-    const data = text ? JSON.parse(text) : null;
+    const init = { method, headers, body: payload };
+    if (extraInit && extraInit.signal) init.signal = extraInit.signal;
+    const res = await doFetch(`/v1/${path}`, init);
     if (res.status === 401) {
       await signIn();
     }
-    if (!res.ok) throw new HomesteadError(res.status, data && data.title, data && data.detail);
-    return data;
+    if (!res.ok) {
+      const text = await res.text();
+      const data = parseProblem(text);
+      throw new HomesteadError(res.status, data && data.title, data && data.detail);
+    }
+    return res;
+  }
+
+  async function request(method, path, body, extraHeaders = {}, extraInit = {}) {
+    const res = await requestRaw(method, path, body, extraHeaders, extraInit);
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
   }
 
   const query = (opts = {}) => {
@@ -130,35 +149,172 @@ export async function connect(options = {}) {
     return s ? `?${s}` : "";
   };
 
+  async function listAll(collection, opts = {}) {
+    const limit = opts.limit === undefined ? 10000 : opts.limit;
+    if (limit <= 0) return [];
+    const results = [];
+    let pageToken = opts.page_token ?? opts.pageToken;
+    while (true) {
+      const pageOpts = { ...opts };
+      delete pageOpts.limit;
+      delete pageOpts.pageToken;
+      if (pageToken !== undefined && pageToken !== null) {
+        pageOpts.page_token = pageToken;
+      } else {
+        delete pageOpts.page_token;
+      }
+      const page = await request("GET", `${collection}${query(pageOpts)}`);
+      const batch = page && Array.isArray(page.results) ? page.results : [];
+      results.push(...batch);
+      if (results.length >= limit) {
+        return results.slice(0, limit);
+      }
+      const next = page && page.next_page_token;
+      if (!next || next === pageToken) break;
+      pageToken = next;
+    }
+    return results;
+  }
+
+  function watch(collection, onChange, opts = {}) {
+    const controller = new AbortController();
+    let stopped = false;
+    const wait = opts.wait ?? 25;
+    const initialBackoffMs = opts.initialBackoffMs ?? 1000;
+    const maxBackoffMs = opts.maxBackoffMs ?? 15000;
+
+    const sleep = (ms) => new Promise((resolve) => {
+      if (stopped || controller.signal.aborted) return resolve();
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        controller.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    const matches = (change) => {
+      if (collection === "*") return true;
+      if (change && typeof change.collection === "string") {
+        return change.collection === collection;
+      }
+      return Boolean(change && typeof change.path === "string" && change.path.startsWith(`${collection}/`));
+    };
+
+    (async () => {
+      let cursor = opts.since !== undefined && opts.since !== null ? String(opts.since) : null;
+      let backoff = initialBackoffMs;
+      while (!stopped && !controller.signal.aborted) {
+        try {
+          if (cursor === null) {
+            const initRes = await request("GET", "changes", undefined, {}, { signal: controller.signal });
+            if (stopped || controller.signal.aborted) break;
+            cursor = initRes && initRes.next_cursor !== undefined && initRes.next_cursor !== null
+              ? String(initRes.next_cursor)
+              : "0";
+            backoff = initialBackoffMs;
+            continue;
+          }
+          const q = new URLSearchParams({ since: cursor, wait: String(wait) });
+          const res = await request("GET", `changes?${q.toString()}`, undefined, {}, { signal: controller.signal });
+          if (stopped || controller.signal.aborted) break;
+          backoff = initialBackoffMs;
+          if (res && res.next_cursor !== undefined && res.next_cursor !== null) {
+            cursor = String(res.next_cursor);
+          }
+          const entries = res && Array.isArray(res.results) ? res.results : [];
+          for (const change of entries) {
+            if (stopped || controller.signal.aborted) break;
+            if (matches(change)) {
+              try {
+                await onChange(change);
+              } catch (cbErr) {
+                if (typeof opts.onError === "function") {
+                  try { opts.onError(cbErr); } catch (_) { /* ignore */ }
+                }
+              }
+            }
+          }
+        } catch (err) {
+          if (stopped || controller.signal.aborted || (err && err.name === "AbortError")) break;
+          if (typeof opts.onError === "function") {
+            try { opts.onError(err); } catch (_) { /* ignore */ }
+          }
+          if (err instanceof HomesteadError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+            break;
+          }
+          await sleep(backoff);
+          backoff = Math.min(backoff * 2, maxBackoffMs);
+        }
+      }
+    })();
+
+    return () => {
+      stopped = true;
+      controller.abort();
+    };
+  }
+
+  const blobPath = (path) => (path.startsWith("blobs/") ? path : `blobs/${path}`);
+  const sharePath = (share) => (share.startsWith("shares/") ? share : `shares/${share}`);
+  const runHandler = (handler, input) => request("POST", `apps/${app}:runHandler`, { handler, input });
+
   const homestead = {
     hub,
     token: () => token,
     me: () => request("GET", "sessions/current"),
+    info: () => request("GET", "homestead"),
+    types: () => request("GET", "types"),
     /** Runs one of the app's handlers marked "from_pages", for this person. */
-    runHandler: (handler, input) => request("POST", `apps/${app}:runHandler`, { handler, input }),
+    runHandler,
+    handlers: {
+      run: runHandler,
+    },
     state: {
       get: async () => (await request("GET", `apps/${app}/state`)).values,
       update: async (patch) => (await request("PATCH", `apps/${app}/state`, { values: patch })).values,
     },
     records: {
       list: (collection, opts) => request("GET", `${collection}${query(opts)}`),
+      listAll,
       get: (path) => request("GET", path),
       create: (collection, body, opts = {}) =>
         request("POST", `${collection}${opts.id ? `?id=${encodeURIComponent(opts.id)}` : ""}`, body),
       update: (path, patch, opts = {}) =>
         request("PATCH", path, patch, opts.etag ? { "if-match": opts.etag } : {}),
       delete: (path) => request("DELETE", path),
+      undelete: (path) => request("POST", `${path}:undelete`),
       revisions: (path) => request("GET", `${path}/revisions`),
+      watch,
     },
     blobs: {
-      get: (path) => request("GET", path),
+      get: (path) => request("GET", blobPath(path)),
       /** A URL usable in <img src>, signed with this page's token. */
-      url: (path) => `/v1/${path}:download?access_token=${encodeURIComponent(token)}`,
+      url: (path) => `/v1/${blobPath(path)}:download?access_token=${encodeURIComponent(token)}`,
       upload: (file, opts = {}) =>
         request("POST", `blobs${opts.owner ? `?owner=${encodeURIComponent(opts.owner)}` : ""}`, file, {
           "content-type": file.type || "application/octet-stream",
         }),
+      download: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).blob(),
+      downloadText: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).text(),
+      delete: (path) => request("DELETE", blobPath(path)),
     },
+    surfaces: {
+      publish: (surface, opts = {}) => {
+        const payload = { surface, ...opts };
+        if (payload.expire_time === undefined && payload.expireTime !== undefined) {
+          payload.expire_time = payload.expireTime;
+          delete payload.expireTime;
+        }
+        return request("POST", `apps/${app}:publishSurface`, payload);
+      },
+      get: (share) => request("GET", sharePath(share)),
+    },
+    notify: (people, message, opts = {}) =>
+      request("POST", `apps/${app}:notify`, { people, message, ...(opts || {}) }),
     share: null,
   };
 

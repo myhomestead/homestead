@@ -1,6 +1,6 @@
 # Task 07: Unified Web SDK, Dynamic `.d.ts` & Shared UI Kit
 
-Status: Pending
+Status: Done
 Depends on: [Task 02](./02-app-schema-manifest-and-bindings.md), [Task 03](./03-runtime-binding-translation.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#7-unified-app-client-library-contract)
 

@@ -37,15 +37,11 @@ fn strings(v: &Value, name: &str) -> Result<Vec<String>> {
 
 /// `homestead.surfaces.publish(surface, {people, data, files, expire_time, share})`
 pub fn publish_from_app(hub: &Hub, who: &Principal, surface: &str, opts: &Value) -> Result<Value> {
-    let Principal::App { id, scopes, .. } = who else {
+    let Principal::App { id, .. } = who else {
         return Err(Error::PermissionDenied("only apps publish shares".into()));
     };
     let files = strings(opts, "files")?;
-    if !files.is_empty()
-        && !scopes
-            .iter()
-            .any(|s| s.starts_with("blobs:") || s.starts_with("*:"))
-    {
+    if !files.is_empty() && !who.can(homestead_core::Access::Read, "blobs") {
         return Err(Error::PermissionDenied(format!(
             "apps/{id} needs a blobs scope to share files"
         )));
@@ -194,8 +190,12 @@ pub async fn get(
         None => {
             let who = require_read(&hub, &headers)?;
             let share = hub.store.share(&id_method)?;
-            let owner_app =
-                matches!(&who, Principal::App { id, .. } if share.app == format!("apps/{id}"));
+            let owner_app = matches!(
+                &who,
+                Principal::App { id, person, .. }
+                    if share.app == format!("apps/{id}")
+                        && !matches!(person, Some((_, homestead_core::Role::Guest)))
+            );
             if !who.is_admin() && !owner_app {
                 return Err(ApiError(Error::NotFound(format!(
                     "shares/{id_method} not found"
@@ -203,6 +203,7 @@ pub async fn get(
             }
             let mut out = serde_json::to_value(&share)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            out["open_link"] = format!("{}/v1/{}:open", hub.origin(), share.path).into();
             out["responses"] = serde_json::to_value(hub.store.share_responses(&id_method)?)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             ok_json(out)

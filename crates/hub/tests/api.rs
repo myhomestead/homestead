@@ -9251,3 +9251,479 @@ async fn sync_schema_blocks_unapproved_declined_agents_and_guests() {
     );
 }
 
+#[tokio::test]
+async fn dynamic_sdk_typescript_and_ui_kit_served_on_app_origins_and_types_endpoint() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+
+    let pantry_app = bundle(
+        "pantry",
+        "1.0.0",
+        json!({
+            "schema_version": 1,
+            "permissions": ["pantry_items:write", "people:read"],
+            "collections": [
+                {
+                    "name": "pantry_items",
+                    "type_name": "pantry_item",
+                    "description": "Items stocked in the kitchen",
+                    "fields": [
+                        {"name": "name", "kind": "string", "required": true, "description": "Item name"},
+                        {"name": "aisle", "kind": "enum", "values": ["produce", "dairy", "bakery"]},
+                        {"name": "quantity", "kind": "number"},
+                        {"name": "stocked", "kind": "bool", "required": true},
+                        {"name": "bought_time", "kind": "timestamp"},
+                        {"name": "cost", "kind": "money"},
+                        {"name": "added_by", "kind": "reference", "collection": "people"},
+                        {
+                            "name": "tags",
+                            "kind": "array",
+                            "of": {"kind": "enum", "values": ["organic", "sale"]}
+                        },
+                        {
+                            "name": "details",
+                            "kind": "object",
+                            "fields": [
+                                {"name": "brand", "kind": "string", "required": true},
+                                {"name": "unit_price", "kind": "money"}
+                            ]
+                        }
+                    ]
+                }
+            ],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>Pantry</h1>")],
+    );
+    install(&hub, &admin, pantry_app).await;
+
+    // 1. Dynamic `/_homestead/sdk.d.ts` on app origin contains base SDK + generated interfaces.
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/_homestead/sdk.d.ts")
+            .header("host", "pantry.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+    let sdk_dts = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+        .unwrap();
+    assert!(sdk_dts.contains("listAll<"), "{sdk_dts}");
+    assert!(sdk_dts.contains("watch<"), "{sdk_dts}");
+    assert!(sdk_dts.contains("undelete("), "{sdk_dts}");
+    assert!(sdk_dts.contains("downloadText("), "{sdk_dts}");
+    assert!(sdk_dts.contains("actor: string"), "{sdk_dts}");
+    assert!(sdk_dts.contains("links:"), "{sdk_dts}");
+    assert!(sdk_dts.contains("/** Items stocked in the kitchen */"), "{sdk_dts}");
+    assert!(
+        sdk_dts.contains("export interface PantryItem extends Resource {"),
+        "{sdk_dts}"
+    );
+    assert!(sdk_dts.contains("name: string;"), "{sdk_dts}");
+    assert!(
+        sdk_dts.contains("aisle?: \"produce\" | \"dairy\" | \"bakery\";"),
+        "{sdk_dts}"
+    );
+    assert!(sdk_dts.contains("quantity?: number;"), "{sdk_dts}");
+    assert!(sdk_dts.contains("stocked: boolean;"), "{sdk_dts}");
+    assert!(sdk_dts.contains("bought_time?: string;"), "{sdk_dts}");
+    assert!(sdk_dts.contains("cost?: Money;"), "{sdk_dts}");
+    assert!(sdk_dts.contains("added_by?: string;"), "{sdk_dts}");
+    assert!(
+        sdk_dts.contains("tags?: (\"organic\" | \"sale\")[];"),
+        "{sdk_dts}"
+    );
+    assert!(
+        sdk_dts.contains("details?: { brand: string; unit_price?: Money; };"),
+        "{sdk_dts}"
+    );
+    assert!(
+        sdk_dts.contains("export interface Person extends Resource {"),
+        "{sdk_dts}"
+    );
+    assert!(
+        sdk_dts.contains("export interface CollectionRecordMap {"),
+        "{sdk_dts}"
+    );
+
+    // 2. Alias `/_homestead/homestead.d.ts` serves the exact same dynamic response.
+    let alias_res = raw(
+        &hub,
+        Request::builder()
+            .uri("/_homestead/homestead.d.ts")
+            .header("host", "pantry.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(alias_res.status(), StatusCode::OK);
+    let alias_dts =
+        String::from_utf8(alias_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert_eq!(alias_dts, sdk_dts);
+
+    // 3. Shared optional UI stylesheet `/_homestead/ui.css` on app origin.
+    let css_res = raw(
+        &hub,
+        Request::builder()
+            .uri("/_homestead/ui.css")
+            .header("host", "pantry.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(css_res.status(), StatusCode::OK);
+    assert!(css_res.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/css"));
+    assert_eq!(css_res.headers()["x-content-type-options"], "nosniff");
+    let ui_css = String::from_utf8(
+        css_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    for needle in [
+        "--ground: #F6F7F4",
+        "--card: #FFFFFF",
+        "--accent: #1F6F5C",
+        "--line: #E2E5DF",
+        "--ink: #1C2328",
+        "--muted: #5A6470",
+        ".hs-page",
+        ".hs-card",
+        ".hs-row",
+        ".hs-stack",
+        ".hs-btn",
+        ".hs-btn-primary",
+        ".hs-btn-danger",
+        ".hs-field",
+        ".hs-list",
+        ".hs-empty",
+        ".hs-pill",
+        "min-height: 44px",
+    ] {
+        assert!(ui_css.contains(needle), "missing {needle} in ui.css");
+    }
+
+    // 4. `GET /v1/types:typescript` requires auth and returns live generated types.
+    let unauth = raw(
+        &hub,
+        Request::builder()
+            .uri("/v1/types:typescript")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let admin_ts = raw(
+        &hub,
+        Request::builder()
+            .uri("/v1/types:typescript")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(admin_ts.status(), StatusCode::OK);
+    assert!(admin_ts.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/plain"));
+    let admin_ts_body = String::from_utf8(
+        admin_ts
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(admin_ts_body.contains("export interface PantryItem extends Resource {"));
+    assert!(admin_ts_body.contains("export interface Person extends Resource {"));
+
+    let pantry_page = page_token(&hub, "pantry", &maya).await;
+    let app_ts = raw(
+        &hub,
+        Request::builder()
+            .uri("/v1/types:typescript")
+            .header("authorization", format!("Bearer {pantry_page}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(app_ts.status(), StatusCode::OK);
+    let app_ts_body = String::from_utf8(
+        app_ts
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(app_ts_body.contains("export interface PantryItem extends Resource {"));
+}
+
+#[tokio::test]
+async fn page_callable_notify_and_publish_surface_enforce_permissions_and_boundaries() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+    let _june = hub.person(&admin, "june", "guest").await;
+    let blob_path = upload(&hub, &admin, b"family-photo").await;
+
+    // App with notifications:write + blobs:read + declared surface.
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "announcer",
+            "1.0.0",
+            json!({
+                "permissions": ["notifications:write", "blobs:read", "people:read"],
+                "pages": {"entry": "index.html"},
+                "surfaces": [{"id": "card", "display_name": "Family Card", "page": "card.html"}]
+            }),
+            &[("index.html", "<h1>Announcer</h1>"), ("card.html", "<h1>Card</h1>")],
+        ),
+    )
+    .await;
+
+    // App WITHOUT notifications:write.
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "silent-app",
+            "1.0.0",
+            json!({
+                "permissions": ["people:read"],
+                "pages": {"entry": "index.html"},
+                "surfaces": [{"id": "card", "display_name": "Silent Card", "page": "card.html"}]
+            }),
+            &[("index.html", "<h1>Silent</h1>"), ("card.html", "<h1>Card</h1>")],
+        ),
+    )
+    .await;
+
+    // App WITH notifications:write but WITHOUT blobs:read.
+    install(
+        &hub,
+        &admin,
+        bundle(
+            "no-blobs",
+            "1.0.0",
+            json!({
+                "permissions": ["notifications:write", "people:read"],
+                "pages": {"entry": "index.html"},
+                "surfaces": [{"id": "card", "display_name": "No Blobs Card", "page": "card.html"}]
+            }),
+            &[("index.html", "<h1>No Blobs</h1>"), ("card.html", "<h1>Card</h1>")],
+        ),
+    )
+    .await;
+
+    let announcer_page = page_token(&hub, "announcer", &maya).await;
+    let silent_page = page_token(&hub, "silent-app", &maya).await;
+    let no_blobs_page = page_token(&hub, "no-blobs", &maya).await;
+    let standalone_app_token = hub
+        .call(
+            "POST",
+            "/v1/apps/announcer:issueToken",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Authorized app page can publish a declared surface (with attached blob) and fetch it.
+    let pub_res = hub
+        .call(
+            "POST",
+            "/v1/apps/announcer:publishSurface",
+            Some(&announcer_page),
+            &[],
+            Some(json!({
+                "surface": "card",
+                "people": ["people/june"],
+                "data": {"headline": "Sunday dinner"},
+                "files": [blob_path]
+            })),
+        )
+        .await;
+    assert_eq!(pub_res.status, StatusCode::OK, "{}", pub_res.body);
+    let share_id = pub_res.body["id"].as_str().unwrap().to_string();
+    let share_path = pub_res.body["path"].as_str().unwrap().to_string();
+    assert!(pub_res.body["open_link"]
+        .as_str()
+        .unwrap()
+        .contains(&share_id));
+
+    let get_share = hub
+        .call(
+            "GET",
+            &format!("/v1/shares/{share_id}"),
+            Some(&announcer_page),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(get_share.status, StatusCode::OK, "{}", get_share.body);
+    assert_eq!(get_share.body["id"], share_id);
+    assert!(get_share.body["open_link"].as_str().is_some());
+    assert!(get_share.body["responses"].is_array());
+
+    // 2. Authorized app page can send notifications directly.
+    let notify_res = hub
+        .call(
+            "POST",
+            "/v1/apps/announcer:notify",
+            Some(&announcer_page),
+            &[],
+            Some(json!({
+                "people": ["people/june"],
+                "message": "Dinner card is ready",
+                "share": share_path
+            })),
+        )
+        .await;
+    assert_eq!(notify_res.status, StatusCode::OK, "{}", notify_res.body);
+    assert_eq!(notify_res.body.as_array().unwrap().len(), 1);
+    assert_eq!(notify_res.body[0]["message"], "Dinner card is ready");
+
+    // 3. Undeclared surface -> 400; external notify link -> 400.
+    let bad_surface = hub
+        .call(
+            "POST",
+            "/v1/apps/announcer:publishSurface",
+            Some(&announcer_page),
+            &[],
+            Some(json!({"surface": "unknown", "people": ["people/june"], "data": {}})),
+        )
+        .await;
+    assert_eq!(bad_surface.status, StatusCode::BAD_REQUEST, "{}", bad_surface.body);
+
+    let bad_link = hub
+        .call(
+            "POST",
+            "/v1/apps/announcer:notify",
+            Some(&announcer_page),
+            &[],
+            Some(json!({
+                "people": ["people/june"],
+                "message": "Phish",
+                "link": "https://evil.example/steal"
+            })),
+        )
+        .await;
+    assert_eq!(bad_link.status, StatusCode::BAD_REQUEST, "{}", bad_link.body);
+
+    // 4. App page WITHOUT notifications:write gets 403 on both endpoints.
+    let denied_notify = hub
+        .call(
+            "POST",
+            "/v1/apps/silent-app:notify",
+            Some(&silent_page),
+            &[],
+            Some(json!({"people": ["people/june"], "message": "Nope"})),
+        )
+        .await;
+    assert_eq!(denied_notify.status, StatusCode::FORBIDDEN, "{}", denied_notify.body);
+
+    let denied_surface = hub
+        .call(
+            "POST",
+            "/v1/apps/silent-app:publishSurface",
+            Some(&silent_page),
+            &[],
+            Some(json!({"surface": "card", "people": ["people/june"], "data": {}})),
+        )
+        .await;
+    assert_eq!(denied_surface.status, StatusCode::FORBIDDEN, "{}", denied_surface.body);
+
+    // 5. App page WITHOUT blobs:read can publish text-only surface but gets 403 when attaching files.
+    let ok_no_files = hub
+        .call(
+            "POST",
+            "/v1/apps/no-blobs:publishSurface",
+            Some(&no_blobs_page),
+            &[],
+            Some(json!({"surface": "card", "people": ["people/june"], "data": {"ok": true}})),
+        )
+        .await;
+    assert_eq!(ok_no_files.status, StatusCode::OK, "{}", ok_no_files.body);
+
+    let denied_files = hub
+        .call(
+            "POST",
+            "/v1/apps/no-blobs:publishSurface",
+            Some(&no_blobs_page),
+            &[],
+            Some(json!({
+                "surface": "card",
+                "people": ["people/june"],
+                "data": {},
+                "files": [blob_path]
+            })),
+        )
+        .await;
+    assert_eq!(denied_files.status, StatusCode::FORBIDDEN, "{}", denied_files.body);
+
+    // 6. Cross-app calls and non-page callers (admin, standalone app token) are rejected with 403.
+    for (uri, tok, payload) in [
+        (
+            "/v1/apps/silent-app:notify",
+            announcer_page.as_str(),
+            json!({"people": ["people/june"], "message": "Cross app"}),
+        ),
+        (
+            "/v1/apps/silent-app:publishSurface",
+            announcer_page.as_str(),
+            json!({"surface": "card", "people": ["people/june"], "data": {}}),
+        ),
+        (
+            "/v1/apps/announcer:notify",
+            admin.as_str(),
+            json!({"people": ["people/june"], "message": "Not a page"}),
+        ),
+        (
+            "/v1/apps/announcer:publishSurface",
+            admin.as_str(),
+            json!({"surface": "card", "people": ["people/june"], "data": {}}),
+        ),
+        (
+            "/v1/apps/announcer:notify",
+            standalone_app_token.as_str(),
+            json!({"people": ["people/june"], "message": "Non-page app token"}),
+        ),
+        (
+            "/v1/apps/announcer:publishSurface",
+            standalone_app_token.as_str(),
+            json!({"surface": "card", "people": ["people/june"], "data": {}}),
+        ),
+    ] {
+        let r = hub.call("POST", uri, Some(tok), &[], Some(payload)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.body);
+    }
+}
+
+

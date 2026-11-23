@@ -129,6 +129,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(steward::get_settings).patch(steward::set_settings),
         )
         .route("/v1/types", get(list_types).post(create_type))
+        .route("/v1/types:typescript", get(list_types_typescript))
         .route(
             "/v1/bindings",
             get(auth::list_bindings).post(auth::upsert_binding),
@@ -461,6 +462,27 @@ pub(crate) fn ok_json(value: impl serde::Serialize) -> ApiResult {
 
 async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {
     ok_json(json!({ "results": hub.store.collections()? }))
+}
+
+async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    let collections = match &who {
+        homestead_core::Principal::App { id, .. } => {
+            pages::app_typescript_collections(&hub, id)?
+        }
+        _ => hub.store.collections()?,
+    };
+    let mut res = (StatusCode::OK, pages::sdk_typescript(&collections)).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(res)
 }
 
 async fn create_type(
