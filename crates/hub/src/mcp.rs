@@ -882,6 +882,7 @@ fn example_names() -> Vec<&'static str> {
         .iter()
         .map(|(app, _, _)| *app)
         .collect();
+    names.sort_unstable();
     names.dedup();
     names
 }
