@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Receipts</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="hs-page hs-stack">
+    <header class="hs-row header-row">
+      <h1>Receipts</h1>
+      <div class="hs-row">
+        <button id="sync-docs-btn" class="hs-btn small-btn" type="button" hidden>Sync from Documents</button>
+        <button id="add-receipt-btn" class="hs-btn hs-btn-primary small-btn" type="button">+ Add receipt</button>
+      </div>
+    </header>
+
+    <div class="tabs" role="tablist">
+      <button id="tab-medical" class="tab-btn is-active" type="button" role="tab" aria-selected="true">
+        Medical / HSA
+      </button>
+      <button id="tab-charitable" class="tab-btn" type="button" role="tab" aria-selected="false">
+        Charitable
+      </button>
+    </div>
+
+    <span id="error" class="error-text" role="alert"></span>
+
+    <!-- Medical / HSA Tab -->
+    <section id="panel-medical" class="hs-stack" role="tabpanel">
+      <div class="stat-grid">
+        <div class="hs-card stat-card">
+          <span class="stat-label">Liquidatable (Stored)</span>
+          <strong id="hsa-stored-total" class="stat-value">$0.00</strong>
+        </div>
+        <div class="hs-card stat-card">
+          <span class="stat-label">Reimbursed</span>
+          <strong id="hsa-reimbursed-total" class="stat-value">$0.00</strong>
+        </div>
+        <div class="hs-card stat-card">
+          <span class="stat-label">Receipts</span>
+          <strong id="hsa-count" class="stat-value">0</strong>
+        </div>
+      </div>
+
+      <div id="hsa-breakdown-card" class="hs-card hs-stack" hidden>
+        <h2>By category</h2>
+        <div id="hsa-breakdown" class="breakdown-list"></div>
+      </div>
+
+      <div class="hs-card hs-stack">
+        <div class="hs-row header-row">
+          <h2>Audit Vault</h2>
+          <span id="hsa-filtered-total" class="hs-pill">$0.00</span>
+        </div>
+        <div class="hs-row filter-row">
+          <label class="hs-field filter-field">
+            Status
+            <select id="hsa-status-filter">
+              <option value="">All statuses</option>
+              <option value="Stored">Stored</option>
+              <option value="Reimbursed">Reimbursed</option>
+            </select>
+          </label>
+          <label class="hs-field filter-field">
+            Category
+            <select id="hsa-category-filter">
+              <option value="">All categories</option>
+              <option value="Medical">Medical</option>
+              <option value="Dental">Dental</option>
+              <option value="Vision">Vision</option>
+              <option value="Rx">Rx</option>
+            </select>
+          </label>
+          <label class="hs-field filter-field">
+            Person
+            <select id="hsa-person-filter">
+              <option value="">Everyone</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <ul id="hsa-list" class="hs-list" hidden></ul>
+      <p id="hsa-empty" class="hs-empty" hidden>No HSA receipts yet. Add one above or upload a medical receipt in Documents.</p>
+    </section>
+
+    <!-- Charitable Tab -->
+    <section id="panel-charitable" class="hs-stack" role="tabpanel" hidden>
+      <div class="hs-row header-row">
+        <label class="hs-field year-field">
+          Tax year
+          <select id="char-year-select"></select>
+        </label>
+        <label class="hs-field filter-field">
+          Status
+          <select id="char-status-filter">
+            <option value="">All statuses</option>
+            <option value="Unclaimed">Unclaimed</option>
+            <option value="Claimed">Claimed</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="stat-grid">
+        <div class="hs-card stat-card">
+          <span class="stat-label">Deductible (Self)</span>
+          <strong id="char-deductible-total" class="stat-value">$0.00</strong>
+        </div>
+        <div class="hs-card stat-card">
+          <span class="stat-label">DAF Grants (Non-deductible)</span>
+          <strong id="char-daf-total" class="stat-value">$0.00</strong>
+        </div>
+        <div class="hs-card stat-card">
+          <span class="stat-label">Needs Attention</span>
+          <strong id="char-attention-count" class="stat-value">0</strong>
+        </div>
+      </div>
+
+      <div id="char-org-card" class="hs-card hs-stack" hidden>
+        <h2>By organization</h2>
+        <div id="char-org-breakdown" class="breakdown-list"></div>
+      </div>
+
+      <div id="char-years-card" class="hs-card hs-stack" hidden>
+        <h2>By year</h2>
+        <table class="year-table">
+          <thead>
+            <tr>
+              <th>Year</th>
+              <th>Receipts</th>
+              <th>Cash</th>
+              <th>Non-cash</th>
+              <th>Deductible</th>
+            </tr>
+          </thead>
+          <tbody id="char-years-body"></tbody>
+        </table>
+      </div>
+
+      <ul id="char-list" class="hs-list" hidden></ul>
+      <p id="char-empty" class="hs-empty" hidden>No charitable receipts for this year yet.</p>
+    </section>
+  </main>
+
+  <!-- HSA Add/Edit Dialog -->
+  <dialog id="hsa-dialog" class="hs-dialog">
+    <form id="hsa-form" class="hs-stack">
+      <div class="hs-row header-row">
+        <h2 id="hsa-dialog-title">Add HSA Receipt</h2>
+        <button id="hsa-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <label class="hs-field">
+        Receipt photo or PDF (optional)
+        <input id="hsa-file" type="file" accept="image/*,application/pdf">
+      </label>
+      <div class="hs-row">
+        <button id="hsa-ai-extract-btn" class="hs-btn small-btn" type="button" disabled>Read from photo with AI</button>
+        <span id="hsa-form-status" class="hs-muted" role="status"></span>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Provider / Merchant *
+          <input id="hsa-merchant" placeholder="e.g. CVS Pharmacy, Valley Dental" required>
+        </label>
+        <label class="hs-field small-field">
+          Amount ($) *
+          <input id="hsa-amount" type="number" step="0.01" min="0" required>
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field small-field">
+          Service date *
+          <input id="hsa-date" type="date" required>
+        </label>
+        <label class="hs-field small-field">
+          Category *
+          <select id="hsa-category" required>
+            <option value="Medical">Medical</option>
+            <option value="Dental">Dental</option>
+            <option value="Vision">Vision</option>
+            <option value="Rx">Rx</option>
+          </select>
+        </label>
+        <label class="hs-field small-field">
+          Status
+          <select id="hsa-status">
+            <option value="Stored">Stored</option>
+            <option value="Reimbursed">Reimbursed</option>
+          </select>
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Person
+          <select id="hsa-person">
+            <option value="">None</option>
+          </select>
+        </label>
+        <label class="hs-field grow-field">
+          Patient name (printed)
+          <input id="hsa-patient" placeholder="Optional">
+        </label>
+      </div>
+      <label class="hs-field">
+        Notes
+        <textarea id="hsa-notes" rows="2"></textarea>
+      </label>
+      <div class="hs-row dialog-actions">
+        <button id="hsa-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="hsa-save" class="hs-btn hs-btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Charitable Add/Edit Dialog -->
+  <dialog id="char-dialog" class="hs-dialog">
+    <form id="char-form" class="hs-stack">
+      <div class="hs-row header-row">
+        <h2 id="char-dialog-title">Add Charitable Receipt</h2>
+        <button id="char-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <label class="hs-field">
+        Acknowledgment photo or PDF (optional)
+        <input id="char-file" type="file" accept="image/*,application/pdf">
+      </label>
+      <div class="hs-row">
+        <button id="char-ai-extract-btn" class="hs-btn small-btn" type="button" disabled>Read from photo with AI</button>
+        <span id="char-form-status" class="hs-muted" role="status"></span>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Organization *
+          <input id="char-org" placeholder="e.g. Red Cross, Local Food Bank" required>
+        </label>
+        <label class="hs-field small-field">
+          EIN
+          <input id="char-ein" placeholder="XX-XXXXXXX">
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field small-field">
+          Donation date *
+          <input id="char-date" type="date" required>
+        </label>
+        <label class="hs-field small-field">
+          Tax year
+          <input id="char-tax-year" type="number" min="1900" max="2999" placeholder="Auto">
+        </label>
+        <label class="hs-field small-field">
+          Gift type
+          <select id="char-gift-type">
+            <option value="Cash">Cash</option>
+            <option value="Goods">Goods</option>
+            <option value="Other">Other</option>
+          </select>
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field small-field">
+          Amount ($)
+          <input id="char-amount" type="number" step="0.01" min="0" placeholder="Blank if unvalued">
+        </label>
+        <label class="hs-field small-field">
+          Value received ($)
+          <input id="char-value-received" type="number" step="0.01" min="0" placeholder="0.00">
+        </label>
+        <label class="hs-field small-field">
+          Source
+          <select id="char-source">
+            <option value="Self">Self</option>
+            <option value="DAF">DAF</option>
+          </select>
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Person
+          <select id="char-person">
+            <option value="">None</option>
+          </select>
+        </label>
+        <label class="hs-field small-field">
+          Status
+          <select id="char-status">
+            <option value="Unclaimed">Unclaimed</option>
+            <option value="Claimed">Claimed</option>
+          </select>
+        </label>
+      </div>
+      <label class="hs-field">
+        Description of donated property (for Goods)
+        <input id="char-property" placeholder="e.g. 3 bags of clothing">
+      </label>
+      <label class="hs-field">
+        Goods or services statement (for $250+ gifts)
+        <input id="char-gors" placeholder="e.g. No goods or services were provided in exchange">
+      </label>
+      <label class="hs-field">
+        Notes
+        <textarea id="char-notes" rows="2"></textarea>
+      </label>
+      <div class="hs-row dialog-actions">
+        <button id="char-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="char-save" class="hs-btn hs-btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

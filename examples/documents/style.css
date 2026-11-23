@@ -1,0 +1,146 @@
+.header-row {
+  justify-content: space-between;
+}
+
+.title-group {
+  gap: 8px;
+}
+
+.form-row,
+.filter-row {
+  align-items: flex-end;
+}
+
+.grow-field {
+  flex: 2 1 180px;
+}
+
+.filter-field {
+  flex: 1 1 130px;
+}
+
+.small-field {
+  flex: 1 1 110px;
+}
+
+.small-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 0.875rem;
+}
+
+.error-text {
+  color: var(--danger);
+  font-size: 0.875rem;
+}
+
+.doc-row {
+  cursor: pointer;
+  align-items: flex-start;
+}
+
+.doc-row:hover {
+  background: #FAFBF9;
+}
+
+.doc-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.doc-title-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.doc-title {
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.doc-meta {
+  font-size: 0.85rem;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pill-linked {
+  background: #E8F5E9;
+  color: #1B5E20;
+}
+
+.pill-pending {
+  background: #FFF4E5;
+  color: #8A4B08;
+}
+
+.linked-banner {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: #E8F5E9;
+  color: #1B5E20;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.hs-dialog {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 20px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 18px 48px rgba(28, 35, 40, 0.22);
+}
+
+.hs-dialog::backdrop {
+  background: rgba(28, 35, 40, 0.42);
+}
+
+.dialog-actions {
+  justify-content: flex-end;
+}
+
+.preview-wrap {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--ground);
+  padding: 8px;
+  text-align: center;
+}
+
+.preview-img {
+  max-width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+.toast-region {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 32px));
+}
+
+.toast {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--ink);
+  color: #FFFFFF;
+  box-shadow: 0 10px 28px rgba(28, 35, 40, 0.24);
+  font-size: 0.9rem;
+}

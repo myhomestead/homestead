@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documents</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="hs-page hs-stack">
+    <header class="hs-row header-row">
+      <div class="hs-row title-group">
+        <h1>Documents</h1>
+        <span id="doc-count" class="hs-pill">0</span>
+      </div>
+      <div class="hs-row">
+        <button id="toggle-collections-btn" class="hs-btn small-btn" type="button">Collections</button>
+        <button id="open-upload-btn" class="hs-btn hs-btn-primary small-btn" type="button">+ Upload</button>
+      </div>
+    </header>
+
+    <section id="collections-panel" class="hs-card hs-stack" hidden>
+      <div class="hs-row header-row">
+        <h2>Collections</h2>
+        <button id="close-collections-btn" class="hs-btn small-btn" type="button">Done</button>
+      </div>
+      <form id="add-collection-form" class="hs-row form-row">
+        <label class="hs-field grow-field">
+          New collection
+          <input id="new-collection-name" placeholder="e.g. 2026 Taxes, Medical, Home…" autocomplete="off" required>
+        </label>
+        <button class="hs-btn hs-btn-primary" type="submit">Add</button>
+      </form>
+      <ul id="collections-list" class="hs-list" hidden></ul>
+      <p id="collections-empty" class="hs-muted" hidden>No collections yet. Create one to organize documents.</p>
+    </section>
+
+    <section class="hs-card hs-stack">
+      <div class="hs-row filter-row">
+        <label class="hs-field grow-field">
+          Search
+          <input id="search-input" type="search" placeholder="Title, merchant, tag, summary…">
+        </label>
+        <label class="hs-field filter-field">
+          Type
+          <select id="type-filter">
+            <option value="">All types</option>
+          </select>
+        </label>
+        <label class="hs-field filter-field">
+          Collection
+          <select id="collection-filter">
+            <option value="">All collections</option>
+          </select>
+        </label>
+        <label class="hs-field filter-field">
+          Person
+          <select id="person-filter">
+            <option value="">Everyone</option>
+          </select>
+        </label>
+      </div>
+      <span id="error" class="error-text" role="alert"></span>
+    </section>
+
+    <ul id="doc-list" class="hs-list" hidden></ul>
+    <p id="empty" class="hs-empty" hidden>No documents yet. Upload a PDF or photo to get started.</p>
+  </main>
+
+  <dialog id="upload-dialog" class="hs-dialog">
+    <form id="upload-form" class="hs-stack">
+      <div class="hs-row header-row">
+        <h2>Upload Document</h2>
+        <button id="upload-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <label class="hs-field">
+        File (PDF or image, max 20 MB)
+        <input id="upload-file" type="file" accept="application/pdf,image/*" required>
+      </label>
+      <label class="hs-field">
+        Title (optional — AI can infer this)
+        <input id="upload-title" placeholder="Defaults to filename" autocomplete="off">
+      </label>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Document type
+          <select id="upload-type">
+            <option value="unknown">Auto-detect with AI</option>
+          </select>
+        </label>
+        <label class="hs-field grow-field">
+          Collection
+          <select id="upload-collection">
+            <option value="">None</option>
+          </select>
+        </label>
+      </div>
+      <label class="hs-field">
+        Tags (comma-separated)
+        <input id="upload-tags" placeholder="e.g. 2026, taxes, clinic" autocomplete="off">
+      </label>
+      <p id="upload-status" class="hs-muted" role="status"></p>
+      <div class="hs-row dialog-actions">
+        <button id="upload-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="upload-submit" class="hs-btn hs-btn-primary" type="submit">Upload</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="detail-dialog" class="hs-dialog detail-dialog">
+    <form id="detail-form" class="hs-stack">
+      <div class="hs-row header-row">
+        <h2 id="detail-heading">Document</h2>
+        <button id="detail-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <div id="detail-linked-banner" class="linked-banner" hidden></div>
+      <div id="detail-preview-wrap" class="preview-wrap" hidden>
+        <img id="detail-preview-img" class="preview-img" alt="Document preview" hidden>
+      </div>
+      <div class="hs-row">
+        <button id="detail-download-btn" class="hs-btn small-btn" type="button">Download file</button>
+        <button id="detail-classify-btn" class="hs-btn small-btn" type="button">Classify with AI</button>
+        <span id="detail-status-pill" class="hs-pill"></span>
+      </div>
+      <label class="hs-field">
+        Title
+        <input id="detail-title" required>
+      </label>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Document type
+          <select id="detail-type"></select>
+        </label>
+        <label class="hs-field grow-field">
+          Merchant / Organization
+          <input id="detail-merchant" placeholder="e.g. CVS Pharmacy, Red Cross">
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field small-field">
+          Date
+          <input id="detail-date" type="date">
+        </label>
+        <label class="hs-field small-field">
+          Amount ($)
+          <input id="detail-amount" type="number" step="0.01" min="0" placeholder="0.00">
+        </label>
+        <label class="hs-field small-field">
+          Tax year
+          <input id="detail-tax-year" type="number" min="1900" max="2999" placeholder="2026">
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Category / Subtype
+          <input id="detail-category" placeholder="e.g. Medical, Dental, Rx">
+        </label>
+        <label class="hs-field grow-field">
+          Person
+          <select id="detail-person">
+            <option value="">None</option>
+          </select>
+        </label>
+      </div>
+      <label class="hs-field">
+        Tags (comma-separated)
+        <input id="detail-tags" placeholder="e.g. hsa, 2026">
+      </label>
+      <label class="hs-field">
+        Summary / Notes
+        <textarea id="detail-notes" rows="2"></textarea>
+      </label>
+      <p id="detail-status" class="hs-muted" role="status"></p>
+      <div class="hs-row header-row">
+        <button id="detail-delete-btn" class="hs-btn hs-btn-danger small-btn" type="button">Delete</button>
+        <div class="hs-row">
+          <button id="detail-cancel-btn" class="hs-btn small-btn" type="button">Cancel</button>
+          <button id="detail-save-btn" class="hs-btn hs-btn-primary small-btn" type="submit">Save changes</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

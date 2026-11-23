@@ -1,0 +1,113 @@
+{
+  "manifest_version": 1,
+  "id": "receipts",
+  "display_name": "Receipts",
+  "version": "1.0.0",
+  "description": "Track HSA medical receipts for reimbursement and charitable donations by tax year. Automatically mirrors medical and charitable receipts from Documents when installed.",
+  "schema_version": 1,
+  "collections": [
+    {
+      "name": "hsa_receipts",
+      "type_name": "hsa_receipt",
+      "id_prefix": "hr",
+      "description": "HSA-eligible medical, dental, vision, and pharmacy receipts",
+      "fields": [
+        { "name": "merchant", "kind": "string", "required": true, "description": "Provider or pharmacy name" },
+        { "name": "service_date", "kind": "timestamp", "required": true, "description": "Date of service" },
+        { "name": "amount", "kind": "number", "required": true, "description": "Amount paid in USD" },
+        {
+          "name": "category",
+          "kind": "enum",
+          "values": ["Medical", "Dental", "Vision", "Rx"],
+          "required": true,
+          "description": "Expense category"
+        },
+        { "name": "patient", "kind": "string", "description": "Patient name as printed on the receipt" },
+        { "name": "person", "kind": "reference", "collection": "people", "description": "Canonical household person" },
+        {
+          "name": "status",
+          "kind": "enum",
+          "values": ["Stored", "Reimbursed"],
+          "required": true,
+          "description": "Whether the receipt is waiting for reimbursement or already reimbursed"
+        },
+        { "name": "receipt_file", "kind": "reference", "collection": "blobs", "description": "Receipt image or PDF blob" },
+        { "name": "source_document", "kind": "string", "description": "Source documents/{id} path when mirrored from Documents" },
+        { "name": "notes", "kind": "string", "description": "Optional notes" }
+      ]
+    },
+    {
+      "name": "charitable_receipts",
+      "type_name": "charitable_receipt",
+      "id_prefix": "cr",
+      "description": "Charitable donation acknowledgments tracked by tax year",
+      "fields": [
+        { "name": "organization", "kind": "string", "required": true, "description": "Charity or nonprofit name" },
+        { "name": "organization_ein", "kind": "string", "description": "Organization EIN as printed" },
+        { "name": "donation_date", "kind": "timestamp", "required": true, "description": "Date the gift was made" },
+        { "name": "tax_year", "kind": "number", "description": "Tax year claimed against (defaults to donation date year)" },
+        {
+          "name": "gift_type",
+          "kind": "enum",
+          "values": ["Cash", "Goods", "Other"],
+          "required": true,
+          "description": "Kind of charitable gift"
+        },
+        {
+          "name": "source",
+          "kind": "enum",
+          "values": ["Self", "DAF"],
+          "required": true,
+          "description": "Self (deductible) or DAF (donor-advised fund grant, excluded from deduction total)"
+        },
+        { "name": "amount", "kind": "number", "description": "Claimed gift value (blank for unvalued donated goods)" },
+        { "name": "value_received", "kind": "number", "description": "Fair market value of goods or services received in return" },
+        { "name": "description_of_property", "kind": "string", "description": "Description of donated non-cash property" },
+        { "name": "goods_or_services", "kind": "string", "description": "Verbatim IRS acknowledgment statement" },
+        { "name": "donor", "kind": "string", "description": "Donor name as printed" },
+        { "name": "person", "kind": "reference", "collection": "people", "description": "Canonical household person" },
+        {
+          "name": "status",
+          "kind": "enum",
+          "values": ["Unclaimed", "Claimed"],
+          "required": true,
+          "description": "Whether the donation has been claimed on a filed return"
+        },
+        { "name": "receipt_file", "kind": "reference", "collection": "blobs", "description": "Acknowledgment image or PDF blob" },
+        { "name": "source_document", "kind": "string", "description": "Source documents/{id} path when mirrored from Documents" },
+        { "name": "notes", "kind": "string", "description": "Optional notes" }
+      ]
+    }
+  ],
+  "permissions": [
+    "hsa_receipts:write",
+    "charitable_receipts:write",
+    "documents:extend",
+    "blobs:write",
+    "blobs:read",
+    "people:read",
+    "ai:use",
+    "ai:vision"
+  ],
+  "ai": {
+    "required": false,
+    "tiers": ["vision"],
+    "reason": "Reads uploaded receipt photos to pre-fill merchant, date, and amount."
+  },
+  "extensions": ["receipts"],
+  "pages": { "entry": "index.html" },
+  "handlers": [
+    {
+      "id": "from-document",
+      "file": "handlers/from-document.js",
+      "triggers": [
+        { "collection": "documents", "on": ["create", "update"] }
+      ]
+    },
+    {
+      "id": "sync-documents",
+      "file": "handlers/sync-documents.js",
+      "from_pages": true
+    }
+  ]
+}

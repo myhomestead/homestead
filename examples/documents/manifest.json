@@ -1,0 +1,107 @@
+{
+  "manifest_version": 1,
+  "id": "documents",
+  "display_name": "Documents",
+  "version": "1.0.0",
+  "description": "Store, organize, tag, and AI-classify household PDFs and photos. Automatically feeds medical and charitable receipts into the Receipts app when installed.",
+  "schema_version": 1,
+  "collections": [
+    {
+      "name": "documents",
+      "type_name": "document",
+      "id_prefix": "dc",
+      "description": "Household documents (PDFs, scans, and photos) with AI-extracted fields",
+      "fields": [
+        { "name": "title", "kind": "string", "required": true, "description": "Document title" },
+        { "name": "title_edited", "kind": "bool", "description": "True once a human has edited the title" },
+        { "name": "file", "kind": "reference", "collection": "blobs", "required": true, "description": "Uploaded PDF or image blob" },
+        { "name": "mime_type", "kind": "string", "description": "MIME type of the uploaded file" },
+        { "name": "file_name", "kind": "string", "description": "Original filename" },
+        {
+          "name": "doc_type",
+          "kind": "enum",
+          "values": [
+            "unknown",
+            "medical-receipt",
+            "charitable-donation-receipt",
+            "tax-form",
+            "insurance",
+            "medical-bill",
+            "lab-result",
+            "prescription",
+            "warranty",
+            "property-tax",
+            "other"
+          ],
+          "description": "Classified document type"
+        },
+        {
+          "name": "parse_status",
+          "kind": "enum",
+          "values": ["pending", "parsed", "unmatched", "failed"],
+          "description": "Classification lifecycle status"
+        },
+        { "name": "confidence", "kind": "number", "description": "Classification confidence from 0 to 1" },
+        { "name": "summary", "kind": "string", "description": "Short summary of the document" },
+        { "name": "merchant_or_org", "kind": "string", "description": "Merchant, provider, charity, or issuer" },
+        { "name": "document_date", "kind": "timestamp", "description": "Date printed on the document" },
+        { "name": "amount", "kind": "number", "description": "Total or donation amount if present" },
+        { "name": "tax_year", "kind": "number", "description": "Four-digit tax year if applicable" },
+        { "name": "category", "kind": "string", "description": "Sub-category (e.g. Medical, Dental, Vision, Rx)" },
+        { "name": "person_name", "kind": "string", "description": "Patient, donor, or recipient name as printed" },
+        { "name": "organization_ein", "kind": "string", "description": "Organization EIN if printed" },
+        { "name": "description_of_property", "kind": "string", "description": "Description of donated goods for non-cash gifts" },
+        { "name": "goods_or_services", "kind": "string", "description": "Verbatim goods-or-services acknowledgment statement" },
+        { "name": "donor_advised_fund", "kind": "string", "description": "Donor-advised fund name if granted from a DAF" },
+        { "name": "tags", "kind": "array", "of": { "kind": "string" }, "description": "Free-form labels for organizing documents" },
+        {
+          "name": "collections",
+          "kind": "array",
+          "of": { "kind": "reference", "collection": "document_collections" },
+          "description": "Folders this document belongs to"
+        },
+        {
+          "name": "people",
+          "kind": "array",
+          "of": { "kind": "reference", "collection": "people" },
+          "description": "People this document is about"
+        },
+        { "name": "notes", "kind": "string", "description": "Additional notes" }
+      ]
+    },
+    {
+      "name": "document_collections",
+      "type_name": "document_collection",
+      "id_prefix": "df",
+      "description": "Folders for organizing household documents",
+      "fields": [
+        { "name": "name", "kind": "string", "required": true, "description": "Collection name" },
+        { "name": "description", "kind": "string", "description": "Optional description" }
+      ]
+    }
+  ],
+  "permissions": [
+    "documents:write",
+    "document_collections:write",
+    "blobs:write",
+    "blobs:read",
+    "people:read",
+    "ai:use",
+    "ai:vision"
+  ],
+  "ai": {
+    "required": false,
+    "tiers": ["vision", "fast"],
+    "reason": "Reads uploaded PDFs and photos to classify document types and extract structured fields."
+  },
+  "extensions": [],
+  "pages": { "entry": "index.html" },
+  "handlers": [
+    {
+      "id": "classify",
+      "file": "handlers/classify.js",
+      "triggers": [{ "collection": "documents", "on": ["create"] }],
+      "from_pages": true
+    }
+  ]
+}

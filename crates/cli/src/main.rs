@@ -8,7 +8,7 @@ use serde_json::Value;
 const HELP: &str = "homestead: make, try and ship Homestead apps
 
   homestead login --hub <url> [--token <token>]
-  homestead new <id> [--from grocery-list | receipt-tagger]
+  homestead new <id> [--from documents | grocery-list | receipt-tagger | receipts]
   homestead validate [dir]
   homestead dev [dir] [--once]
   homestead run <handler> [dir] [--input <json>]

@@ -1,0 +1,36 @@
+{
+  "id": "receipts",
+  "kind": "bundle",
+  "display_name": "Receipts",
+  "summary": "Track HSA medical receipts for reimbursement and charitable donations by tax year. Automatically mirrors medical and charitable receipts from Documents when installed.",
+  "author": "homestead",
+  "category": "finance",
+  "tags": [
+    "receipts",
+    "hsa",
+    "medical",
+    "charitable",
+    "taxes"
+  ],
+  "version": "1.0.0",
+  "source": {
+    "github": "rambleraptor/homestead2",
+    "path": "examples/receipts"
+  },
+  "bundle_sha256": "f8fb42a18238890870d5fc869e2b74ebd99d173560e5c056cfff0744dc91b611",
+  "permissions": [
+    "hsa_receipts:write",
+    "charitable_receipts:write",
+    "documents:extend",
+    "blobs:write",
+    "blobs:read",
+    "people:read",
+    "ai:use",
+    "ai:vision"
+  ],
+  "collections": [
+    "hsa_receipts",
+    "charitable_receipts"
+  ],
+  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/receipts"
+}
