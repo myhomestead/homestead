@@ -98,7 +98,8 @@ fn tools() -> Value {
          "description": "Make a throwaway Homestead with sample data for people and registered collections. Returns its id. Lasts 2 hours after last use.",
          "inputSchema": {"type": "object", "properties": {
             "copy_apps": {"type": "boolean", "description": "Install the real Homestead's apps (code only). Default true."},
-            "sample_data": {"type": "boolean", "description": "Default true."}}}},
+            "sample_data": {"type": "boolean", "description": "Default true."},
+            "ai_mode": {"type": "string", "enum": ["stub", "live"], "description": "AI mode inside the sandbox: \"stub\" (default, offline deterministic) or \"live\" (capped at 5 calls)."}}}},
         {"name": "sandbox_install",
          "description": "Install or upgrade an app in a sandbox. Bump the version for each new install.",
          "inputSchema": {"type": "object", "required": ["sandbox", "files"], "properties": {
@@ -576,7 +577,13 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                 .get("sample_data")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let mut out = sandboxes::make(hub, who, copy, sample).map_err(|e| e.0)?;
+            let ai_mode = match args.get("ai_mode") {
+                None | Some(Value::Null) => "stub",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| Error::invalid("ai_mode must be \"stub\" or \"live\""))?,
+            };
+            let mut out = sandboxes::make(hub, who, copy, sample, ai_mode).map_err(|e| e.0)?;
             if let Some(o) = out.as_object_mut() {
                 // Tools act in the sandbox for you; the token stays here.
                 o.remove("token");

@@ -38,6 +38,7 @@ struct Sandbox {
     /// The sandbox admin's token, for tools that act inside it.
     token: String,
     creator: String,
+    ai_mode: String,
     create_time: String,
     last_used: Instant,
 }
@@ -118,12 +119,29 @@ pub async fn create(
         .get("sample_data")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    ok_json(make(&hub, &who, copy_apps, sample)?)
+    let ai_mode = match body.get("ai_mode") {
+        None | Some(Value::Null) => "stub",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| ApiError(Error::invalid("ai_mode must be \"stub\" or \"live\"")))?,
+    };
+    ok_json(make(&hub, &who, copy_apps, sample, ai_mode)?)
 }
 
 /// Makes a sandbox for `who`. Shared by the API and the MCP tools.
-pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result<Value, ApiError> {
+pub fn make(
+    hub: &std::sync::Arc<Hub>,
+    who: &Principal,
+    copy_apps: bool,
+    sample: bool,
+    ai_mode: &str,
+) -> Result<Value, ApiError> {
     allowed(who)?;
+    if !matches!(ai_mode, "stub" | "live") {
+        return Err(ApiError(Error::invalid(format!(
+            "ai_mode must be \"stub\" or \"live\" (got \"{ai_mode}\")"
+        ))));
+    }
     {
         let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
         Sandboxes::prune(&mut map);
@@ -188,6 +206,16 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
     )
     .map_err(|e| ApiError(Error::Internal(e)))?;
     child.set_flat_app_hosts(hub.flat_app_hosts());
+    if ai_mode == "live" {
+        child.set_sandbox_ai_mode(crate::ai::SandboxAiMode::Live {
+            parent: std::sync::Arc::downgrade(hub),
+            remaining: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                crate::ai::SANDBOX_LIVE_CALL_LIMIT,
+            )),
+        });
+    } else {
+        child.set_sandbox_ai_mode(crate::ai::SandboxAiMode::Stub);
+    }
     let child = std::sync::Arc::new(child);
     let router = crate::router_shared(child.clone());
     let create_time = homestead_core::timefmt::now();
@@ -198,6 +226,7 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
             hub: child,
             token: session.token.clone(),
             creator: who.path(),
+            ai_mode: ai_mode.to_string(),
             create_time: create_time.clone(),
             last_used: Instant::now(),
         },
@@ -211,6 +240,7 @@ pub fn make(hub: &Hub, who: &Principal, copy_apps: bool, sample: bool) -> Result
         "api_base": format!("{origin}/sandboxes/{id}/v1"),
         "token": session.token,
         "preview_origin": crate::hosts::app_origin(&origin, "<app>", Some(&id), hub.flat_app_hosts()),
+        "ai_mode": ai_mode,
         "sample_data": summary,
         "copied_apps": copied,
         "create_time": create_time,
@@ -224,7 +254,7 @@ pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     let results: Vec<Value> = map
         .iter()
         .filter(|(_, s)| who.is_admin() || s.creator == who.path())
-        .map(|(id, s)| json!({"path": format!("sandboxes/{id}"), "id": id, "creator": s.creator, "create_time": s.create_time}))
+        .map(|(id, s)| json!({"path": format!("sandboxes/{id}"), "id": id, "creator": s.creator, "ai_mode": s.ai_mode, "create_time": s.create_time}))
         .collect();
     ok_json(json!({"results": results}))
 }

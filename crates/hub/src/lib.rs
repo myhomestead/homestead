@@ -143,6 +143,8 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/homestead/ai-models", get(ai::list_models))
         .route("/v1/homestead/ai-settings:test", post(ai::test_settings))
+        .route("/v1/ai/capabilities", get(ai::get_capabilities))
+        .route("/v1/ai:generate", post(ai::post_generate))
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
         .route(

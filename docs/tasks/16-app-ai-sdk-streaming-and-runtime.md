@@ -1,6 +1,6 @@
 # Task 16: App AI Runtime (`homestead.ai`), Streaming HTTP/SDK/Native APIs & Example Integration
 
-Status: Pending
+Status: Done
 Depends on: [Task 07](./07-web-sdk-and-ui-kit.md), [Task 08](./08-native-client-parity.md), [Task 15](./15-homestead-ai-service.md)
 Design reference: [`docs/app-ai-service.md`](../app-ai-service.md)
 

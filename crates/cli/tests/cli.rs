@@ -388,7 +388,10 @@ fn publish_generates_valid_registry_entry_with_exact_sha256() {
     // Policy-violating bundle is rejected by publish.
     let bad_manifest = std::fs::read_to_string(app_dir.join("manifest.json"))
         .unwrap()
-        .replace("grocery_items:write", "people:write");
+        .replace(
+            "\"grocery_items:write\"",
+            "\"grocery_items:write\", \"people:write\"",
+        );
     std::fs::write(app_dir.join("manifest.json"), bad_manifest).unwrap();
     let err = homestead_cli::registry::publish_bundle(
         &app_dir,

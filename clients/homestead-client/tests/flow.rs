@@ -688,3 +688,240 @@ async fn native_app_schema_handshake_binding_blobs_state_and_evolution() {
     .await
     .unwrap();
 }
+
+#[derive(Default)]
+struct StreamCollector {
+    chunks: Arc<Mutex<Vec<String>>>,
+}
+
+impl AiStreamCallback for StreamCollector {
+    fn on_delta(&self, chunk: AiStreamChunk) {
+        self.chunks.lock().unwrap().push(chunk.text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_app_ai_capabilities_generate_extract_and_stream() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let (hub, admin) = start_hub().await;
+    let dir = std::env::temp_dir().join(format!("hs-client-ai-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Mock local OpenAI-compatible server handling JSON, structured extraction, and SSE streaming.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let body_str = header_end
+                .map(|end| String::from_utf8_lossy(&buf[end..]).to_string())
+                .unwrap_or_default();
+            let req_json: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+            if req_json["stream"].as_bool().unwrap_or(false) {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Stream \"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"works!\"}}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            } else {
+                let content = if body_str.contains("merchant") {
+                    r#"{"merchant":"Fresh Mart","total":27.4}"#
+                } else {
+                    "Hello from native AI!"
+                };
+                let body = json!({
+                    "choices": [{ "message": { "content": content } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    tokio::task::spawn_blocking(move || {
+        // Configure local fast + vision AI on the hub.
+        api(
+            &hub,
+            &admin,
+            "PATCH",
+            "v1/homestead/ai-settings",
+            Some(json!({
+                "mode": "local",
+                "local_provider": { "kind": "ollama", "base_url": format!("http://127.0.0.1:{mock_port}") },
+                "tiers": {
+                    "fast": { "provider": "local", "model": "llama3.2" },
+                    "vision": { "provider": "local", "model": "llava" }
+                }
+            })),
+        );
+
+        let maya = person(&hub, &admin, "maya");
+        let client = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "ReceiptPal".into(),
+                redirect_uri: "app.receiptpal.test:/oauth".into(),
+                scopes: vec![
+                    "ai:use".into(),
+                    "ai:vision".into(),
+                    "blobs:read".into(),
+                    "blobs:write".into(),
+                ],
+                data_dir: dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: "[]".into(),
+            },
+            FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+
+        let url = client.start_sign_in(hub.clone()).unwrap();
+        let back = approve_in_browser(&hub, &url, &maya);
+        client.finish_sign_in(back).unwrap();
+        let approvals = api(&hub, &admin, "GET", "v1/app-approvals", None);
+        let key = approvals["results"][0]["app_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        api(
+            &hub,
+            &admin,
+            "POST",
+            &format!("v1/app-approvals/{key}:approve"),
+            None,
+        );
+
+        // 1. ai_capabilities
+        let caps = client.ai_capabilities().unwrap();
+        assert!(caps.available);
+        assert!(caps.tiers.fast);
+        assert!(!caps.tiers.smart);
+        assert!(caps.tiers.vision);
+        assert!(!caps.local_only);
+        assert!(caps.remaining_today > 0);
+
+        // 2. ai_generate
+        let gen = client
+            .ai_generate(AiGenerateRequest {
+                prompt: "Say hello".into(),
+                system: None,
+                tier: Some("fast".into()),
+                schema_json: None,
+                blobs: vec![],
+                max_tokens: Some(64),
+            })
+            .unwrap();
+        assert_eq!(gen.text.as_deref(), Some("Hello from native AI!"));
+        assert_eq!(gen.tier, "fast");
+        assert_eq!(gen.provider_kind, "local");
+        assert_eq!(gen.usage.input_tokens, 10);
+        assert_eq!(gen.usage.output_tokens, 5);
+
+        // 3. ai_extract with vision blob & schema_json
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let blob = client.upload_blob(png, "image/png".into()).unwrap();
+        let ext = client
+            .ai_extract(AiGenerateRequest {
+                prompt: "Parse receipt".into(),
+                system: None,
+                tier: Some("vision".into()),
+                schema_json: Some(
+                    json!({
+                        "type": "object",
+                        "required": ["merchant", "total"],
+                        "properties": {
+                            "merchant": { "type": "string" },
+                            "total": { "type": "number" }
+                        }
+                    })
+                    .to_string(),
+                ),
+                blobs: vec![blob.path],
+                max_tokens: Some(128),
+            })
+            .unwrap();
+        let extracted: Value = serde_json::from_str(ext.data_json.as_deref().unwrap()).unwrap();
+        assert_eq!(extracted["merchant"], "Fresh Mart");
+        assert_eq!(extracted["total"], 27.4);
+
+        // 4. ai_generate_stream (with forced expired access token to verify 401 refresh retry!)
+        let secrets_path = dir.join("secrets.json");
+        let mut saved: Value =
+            serde_json::from_slice(&std::fs::read(&secrets_path).unwrap()).unwrap();
+        let mut sess: Value =
+            serde_json::from_str(saved["homestead.session"].as_str().unwrap()).unwrap();
+        sess["access"] = "hso_expired_ai_stream".into();
+        saved["homestead.session"] = sess.to_string().into();
+        std::fs::write(&secrets_path, saved.to_string()).unwrap();
+
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let collector = StreamCollector {
+            chunks: chunks.clone(),
+        };
+        let streamed = client
+            .ai_generate_stream(
+                AiGenerateRequest {
+                    prompt: "Stream please".into(),
+                    system: None,
+                    tier: Some("fast".into()),
+                    schema_json: None,
+                    blobs: vec![],
+                    max_tokens: Some(64),
+                },
+                Box::new(collector),
+            )
+            .unwrap();
+        assert_eq!(*chunks.lock().unwrap(), vec!["Stream ", "works!"]);
+        assert_eq!(streamed.text.as_deref(), Some("Stream works!"));
+        assert_eq!(streamed.provider_kind, "local");
+        assert_eq!(streamed.usage.output_tokens, 4);
+
+        client.sign_out();
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await
+    .unwrap();
+}
+

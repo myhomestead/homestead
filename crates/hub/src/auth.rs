@@ -139,6 +139,7 @@ pub struct Hub {
     /// Tests only: let app descriptions come from plain HTTP on this
     /// computer. Never set in a real Homestead.
     local_documents: std::sync::atomic::AtomicBool,
+    sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
 }
 
 impl Hub {
@@ -148,6 +149,11 @@ impl Hub {
         if let Err(e) = store.migrate_legacy_steward_ai() {
             eprintln!("ai migration warning: {e}");
         }
+        let default_sandbox_ai = if config.sandbox.is_some() {
+            crate::ai::SandboxAiMode::Stub
+        } else {
+            crate::ai::SandboxAiMode::None
+        };
         Ok(Hub {
             store,
             local_origin: Mutex::new(local_origin),
@@ -166,6 +172,7 @@ impl Hub {
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),
+            sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
         })
     }
 
@@ -293,6 +300,19 @@ impl Hub {
     /// The shared handle, for spawning background work.
     pub fn shared(&self) -> Option<std::sync::Arc<Hub>> {
         self.me.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Configures how a sandbox hub handles AI calls (`Stub` or capped `Live`).
+    pub fn set_sandbox_ai_mode(&self, mode: crate::ai::SandboxAiMode) {
+        *self.sandbox_ai_mode.write().expect("sandbox ai mode lock") = mode;
+    }
+
+    /// Returns this hub's sandbox AI mode (`None` for a real Homestead).
+    pub fn sandbox_ai_mode(&self) -> crate::ai::SandboxAiMode {
+        self.sandbox_ai_mode
+            .read()
+            .expect("sandbox ai mode lock")
+            .clone()
     }
 
     pub fn origin(&self) -> String {

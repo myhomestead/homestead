@@ -8,29 +8,41 @@
 //! | Local model discovery | `GET /v1/homestead/ai-models` | admins |
 //! | Health test | `POST /v1/homestead/ai-settings:test` | admins |
 //! | Per-app policy & usage | `GET/PATCH /v1/apps/{id}/ai-policy` | admins |
+//! | App AI capabilities | `GET /v1/ai/capabilities` | apps with `ai:use`, admins |
+//! | App AI generation / SSE | `POST /v1/ai:generate` | apps with `ai:use` (+ `ai:vision` & `blobs:read` for blobs), admins |
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::convert::Infallible;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::ops::ControlFlow;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
+use futures_util::Stream;
 use homestead_core::ai::{
     utc_today, AiSettings, CloudProviderConfig, LocalProviderConfig, TierAssignment,
 };
 use homestead_core::{Access, Error, Principal, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
 
 use crate::auth::Auth;
 use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 
 pub const MAX_BLOBS_PER_REQUEST: usize = 4;
 pub const MAX_AI_BLOB_BYTES: usize = 10 * 1024 * 1024;
+pub const SANDBOX_LIVE_CALL_LIMIT: u32 = 5;
 pub const ALLOWED_AI_MIMES: &[&str] = &[
     "image/jpeg",
     "image/png",
@@ -38,6 +50,23 @@ pub const ALLOWED_AI_MIMES: &[&str] = &[
     "image/gif",
     "application/pdf",
 ];
+
+/// How a hub handles AI invocations when running as a sandbox.
+#[derive(Clone, Default)]
+pub enum SandboxAiMode {
+    /// Normal Homestead hub (not a sandbox).
+    #[default]
+    None,
+    /// Sandbox default: deterministic offline stub responses (`provider_kind: "sandbox_stub"`).
+    Stub,
+    /// Sandbox opt-in live mode: uses parent hub's AI settings & API key with a
+    /// hard 5-call lifetime cap, while still reading blobs and policies strictly
+    /// from the sandbox's own store.
+    Live {
+        parent: Weak<Hub>,
+        remaining: Arc<AtomicU32>,
+    },
+}
 
 const DEFAULT_OLLAMA_BASE: &str = "http://127.0.0.1:11434";
 const DEFAULT_LMSTUDIO_BASE: &str = "http://127.0.0.1:1234";
@@ -767,6 +796,257 @@ fn call_openai_compat(
     Ok((text, usage))
 }
 
+/// Cooperative + socket-level cancellation handle for active upstream SSE streams.
+/// Calling `cancel()` immediately shuts down the upstream TCP socket so the
+/// provider sees disconnect even if it is holding the stream open without sending.
+#[derive(Default)]
+pub struct StreamCancel {
+    cancelled: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+impl StreamCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn attach_socket(&self, stream: &TcpStream) -> bool {
+        if let Ok(cloned) = stream.try_clone() {
+            let mut guard = self.socket.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancelled.load(Ordering::Acquire) {
+                let _ = cloned.shutdown(Shutdown::Both);
+                return false;
+            }
+            *guard = Some(cloned);
+        }
+        !self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let sock = self
+            .socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(s) = sock {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct ChunkedReader<R> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> ChunkedReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut size_line = String::new();
+            let n = self.inner.read_line(&mut size_line)?;
+            if n == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid chunk size \"{hex}\""),
+                )
+            })?;
+            if size == 0 {
+                // Consume trailing headers/blank line if present.
+                let mut trailer = String::new();
+                while let Ok(k) = self.inner.read_line(&mut trailer) {
+                    if k == 0 || trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                    trailer.clear();
+                }
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = size;
+        }
+        let to_read = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        if n == 0 {
+            self.done = true;
+            return Ok(0);
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            // Consume the CRLF terminating this chunk.
+            let mut crlf = [0u8; 2];
+            let _ = self.inner.read_exact(&mut crlf);
+        }
+        Ok(n)
+    }
+}
+
+fn parse_http_url(url: &str) -> Option<(String, String, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let connect_addr = if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    Some((connect_addr, authority.to_string(), path.to_string()))
+}
+
+fn open_http_sse_reader(
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    payload: &Value,
+    api_key: Option<&str>,
+    timeout: Duration,
+    cancel: Option<&StreamCancel>,
+) -> std::result::Result<Box<dyn BufRead + Send>, AiError> {
+    if let Some((connect_addr, host_header, path)) = parse_http_url(url) {
+        if cancel.is_some_and(StreamCancel::is_cancelled) {
+            return Err(AiError::UpstreamError("stream cancelled".into()));
+        }
+        let body_bytes = serde_json::to_vec(payload)
+            .map_err(|e| AiError::Internal(format!("serialize AI payload: {e}")))?;
+        let sock_addr = connect_addr
+            .to_socket_addrs()
+            .map_err(|e| AiError::UpstreamError(format!("AI provider address failed: {e}")))?
+            .next()
+            .ok_or_else(|| AiError::UpstreamError("AI provider address resolved empty".into()))?;
+        let mut tcp = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
+            .map_err(|e| AiError::UpstreamError(format!("AI provider connect failed: {e}")))?;
+        if let Some(c) = cancel {
+            if !c.attach_socket(&tcp) {
+                return Err(AiError::UpstreamError("stream cancelled".into()));
+            }
+        }
+        let _ = tcp.set_read_timeout(Some(timeout));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let mut req_buf = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body_bytes.len()
+        );
+        for (k, v) in extra_headers {
+            req_buf.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req_buf.push_str("\r\n");
+        tcp.write_all(req_buf.as_bytes())
+            .and_then(|_| tcp.write_all(&body_bytes))
+            .and_then(|_| tcp.flush())
+            .map_err(|e| AiError::UpstreamError(format!("AI provider write failed: {e}")))?;
+
+        let mut reader = BufReader::new(tcp);
+        let mut status_line = String::new();
+        let n = reader
+            .read_line(&mut status_line)
+            .map_err(|e| AiError::UpstreamError(format!("AI provider read failed: {e}")))?;
+        if n == 0 {
+            return Err(AiError::UpstreamError(
+                "AI provider closed connection before sending headers".into(),
+            ));
+        }
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                AiError::UpstreamError(format!(
+                    "AI provider returned malformed status line: {}",
+                    status_line.trim()
+                ))
+            })?;
+
+        let mut chunked = false;
+        let mut header_line = String::new();
+        loop {
+            header_line.clear();
+            let k = reader
+                .read_line(&mut header_line)
+                .map_err(|e| AiError::UpstreamError(format!("AI provider header read failed: {e}")))?;
+            if k == 0 || header_line == "\r\n" || header_line == "\n" {
+                break;
+            }
+            if let Some((name, val)) = header_line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+
+        let body_reader: Box<dyn BufRead + Send> = if chunked {
+            Box::new(BufReader::new(ChunkedReader::new(reader)))
+        } else {
+            Box::new(reader)
+        };
+
+        if !(200..300).contains(&status) {
+            let mut err_buf = String::new();
+            let _ = body_reader.take(1024).read_to_string(&mut err_buf);
+            let mut snippet: String = err_buf.chars().take(240).collect();
+            if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+                snippet = snippet.replace(key, "[redacted]");
+            }
+            return Err(AiError::UpstreamError(format!(
+                "AI provider returned HTTP {status}: {snippet}"
+            )));
+        }
+        return Ok(body_reader);
+    }
+
+    // HTTPS fallback via ureq.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(timeout)
+        .build();
+    let mut req = agent
+        .post(url)
+        .set("content-type", "application/json")
+        .set("accept", "text/event-stream");
+    for (k, v) in extra_headers {
+        req = req.set(k, v);
+    }
+    let resp = req
+        .send_json(payload.clone())
+        .map_err(|e| AiError::UpstreamError(sanitize_ureq_error(e, api_key)))?;
+    Ok(Box::new(BufReader::new(resp.into_reader())))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_openai_compat(
     base_url: &str,
@@ -778,6 +1058,7 @@ fn stream_openai_compat(
     want_json: bool,
     max_tokens: Option<u32>,
     timeout: Duration,
+    cancel: Option<&StreamCancel>,
     on_delta: &mut dyn FnMut(&str) -> ControlFlow<()>,
 ) -> std::result::Result<(String, AiUsage), AiError> {
     let url = openai_chat_url(base_url);
@@ -793,29 +1074,29 @@ fn stream_openai_compat(
     if let Some(mt) = max_tokens {
         payload["max_tokens"] = json!(mt);
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(timeout)
-        .build();
-    let mut req = agent
-        .post(&url)
-        .set("content-type", "application/json")
-        .set("accept", "text/event-stream");
-    if let Some(key) = api_key {
-        req = req.set("authorization", &format!("Bearer {key}"));
+    let auth_header = api_key.map(|k| format!("Bearer {k}"));
+    let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref auth) = auth_header {
+        extra_headers.push(("authorization", auth.as_str()));
     }
-    let resp = req
-        .send_json(payload)
-        .map_err(|e| AiError::UpstreamError(sanitize_ureq_error(e, api_key)))?;
-    let mut reader = BufReader::new(resp.into_reader());
+    let mut reader = open_http_sse_reader(&url, &extra_headers, &payload, api_key, timeout, cancel)?;
     let mut line = String::new();
     let mut full = String::new();
     let mut usage = AiUsage::default();
     loop {
+        if cancel.is_some_and(StreamCancel::is_cancelled) {
+            break;
+        }
         line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| AiError::UpstreamError(format!("AI stream read failed: {e}")))?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) if cancel.is_some_and(StreamCancel::is_cancelled) => break,
+            Err(e) => {
+                return Err(AiError::UpstreamError(format!(
+                    "AI stream read failed: {e}"
+                )))
+            }
+        };
         if n == 0 {
             break;
         }
@@ -851,6 +1132,9 @@ fn stream_openai_compat(
                 if !piece.is_empty() {
                     full.push_str(piece);
                     if on_delta(piece).is_break() {
+                        if let Some(c) = cancel {
+                            c.cancel();
+                        }
                         break;
                     }
                 }
@@ -972,6 +1256,7 @@ fn stream_anthropic(
     blobs: &[LoadedBlob],
     max_tokens: Option<u32>,
     timeout: Duration,
+    cancel: Option<&StreamCancel>,
     on_delta: &mut dyn FnMut(&str) -> ControlFlow<()>,
 ) -> std::result::Result<(String, AiUsage), AiError> {
     let url = anthropic_messages_url(base_url);
@@ -985,27 +1270,35 @@ fn stream_anthropic(
     if let Some(sys) = system {
         payload["system"] = json!(sys);
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(timeout)
-        .build();
-    let resp = agent
-        .post(&url)
-        .set("content-type", "application/json")
-        .set("accept", "text/event-stream")
-        .set("x-api-key", api_key)
-        .set("anthropic-version", "2023-06-01")
-        .send_json(payload)
-        .map_err(|e| AiError::UpstreamError(sanitize_ureq_error(e, Some(api_key))))?;
-    let mut reader = BufReader::new(resp.into_reader());
+    let extra_headers = [
+        ("x-api-key", api_key),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let mut reader = open_http_sse_reader(
+        &url,
+        &extra_headers,
+        &payload,
+        Some(api_key),
+        timeout,
+        cancel,
+    )?;
     let mut line = String::new();
     let mut full = String::new();
     let mut usage = AiUsage::default();
     loop {
+        if cancel.is_some_and(StreamCancel::is_cancelled) {
+            break;
+        }
         line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| AiError::UpstreamError(format!("Anthropic stream read failed: {e}")))?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) if cancel.is_some_and(StreamCancel::is_cancelled) => break,
+            Err(e) => {
+                return Err(AiError::UpstreamError(format!(
+                    "Anthropic stream read failed: {e}"
+                )))
+            }
+        };
         if n == 0 {
             break;
         }
@@ -1031,6 +1324,9 @@ fn stream_anthropic(
                     if !piece.is_empty() {
                         full.push_str(piece);
                         if on_delta(piece).is_break() {
+                            if let Some(c) = cancel {
+                                c.cancel();
+                            }
                             break;
                         }
                     }
@@ -1167,6 +1463,298 @@ fn load_and_validate_blobs(
 /// Streaming delta callback returning `ControlFlow::Break(())` on cancellation.
 pub type DeltaCallback<'a> = dyn FnMut(&str) -> ControlFlow<()> + 'a;
 
+/// Pre-validated, quota-reserved AI invocation ready for synchronous or
+/// streaming execution. Splitting prepare from execute ensures `POST /v1/ai:generate`
+/// with `stream: true` returns standard RFC 9457 JSON Problem Details (400/403/429/503)
+/// for all pre-flight checks BEFORE committing `200 text/event-stream`.
+pub struct PreparedAiCall(PreparedAiCallInner);
+
+enum PreparedAiCallInner {
+    Stub {
+        started: Instant,
+        actor: String,
+        tier: String,
+        blob_count: u32,
+        req: AiRequest,
+    },
+    Live {
+        started: Instant,
+        actor: String,
+        tier: String,
+        today: String,
+        app_id: Option<String>,
+        target: ResolvedTarget,
+        system: Option<String>,
+        prompt: String,
+        blobs: Vec<LoadedBlob>,
+        schema: Option<Value>,
+        max_tokens: Option<u32>,
+        timeout: Duration,
+    },
+}
+
+impl PreparedAiCall {
+    pub fn execute(
+        self,
+        store: &Store,
+        mut on_delta: Option<&mut DeltaCallback<'_>>,
+        cancel: Option<&StreamCancel>,
+    ) -> std::result::Result<AiResponse, AiError> {
+        match self.0 {
+            PreparedAiCallInner::Stub {
+                started,
+                actor,
+                tier,
+                blob_count,
+                req,
+            } => {
+                let resp = generate_stub_response(&req, &tier);
+                if let Some(cb) = on_delta.as_deref_mut() {
+                    if let Some(text) = resp.text.as_deref() {
+                        let _ = cb(text);
+                    }
+                }
+                let _ = store.log_ai_access(
+                    &actor,
+                    &tier,
+                    "sandbox_stub",
+                    blob_count,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    "ok",
+                );
+                Ok(resp)
+            }
+            PreparedAiCallInner::Live {
+                started,
+                actor,
+                tier,
+                today,
+                app_id,
+                target,
+                system,
+                prompt,
+                blobs,
+                schema,
+                max_tokens,
+                timeout,
+            } => {
+                let provider_kind = target.provider_kind();
+                let blob_count = blobs.len() as u32;
+                let want_json = schema.is_some();
+
+                let first_attempt = if let Some(cb) = on_delta {
+                    match &target {
+                        ResolvedTarget::Local { base_url, model } => stream_openai_compat(
+                            base_url,
+                            None,
+                            model,
+                            system.as_deref(),
+                            &prompt,
+                            &blobs,
+                            want_json,
+                            max_tokens,
+                            timeout,
+                            cancel,
+                            cb,
+                        ),
+                        ResolvedTarget::Cloud {
+                            kind,
+                            base_url,
+                            api_key,
+                            model,
+                        } => {
+                            if kind == "anthropic" {
+                                stream_anthropic(
+                                    base_url,
+                                    api_key,
+                                    model,
+                                    system.as_deref(),
+                                    &prompt,
+                                    &blobs,
+                                    max_tokens,
+                                    timeout,
+                                    cancel,
+                                    cb,
+                                )
+                            } else {
+                                stream_openai_compat(
+                                    base_url,
+                                    Some(api_key),
+                                    model,
+                                    system.as_deref(),
+                                    &prompt,
+                                    &blobs,
+                                    want_json,
+                                    max_tokens,
+                                    timeout,
+                                    cancel,
+                                    cb,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    dispatch_once(
+                        &target,
+                        system.as_deref(),
+                        &prompt,
+                        &blobs,
+                        want_json,
+                        max_tokens,
+                        None,
+                        timeout,
+                    )
+                };
+
+                if cancel.is_some_and(StreamCancel::is_cancelled) {
+                    let _ = store.log_ai_access(
+                        &actor,
+                        &tier,
+                        provider_kind,
+                        blob_count,
+                        0,
+                        0,
+                        started.elapsed().as_millis() as u64,
+                        "cancelled",
+                    );
+                    return Err(AiError::UpstreamError("stream cancelled by client".into()));
+                }
+
+                let (mut text, mut usage) = match first_attempt {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = store.log_ai_access(
+                            &actor,
+                            &tier,
+                            provider_kind,
+                            blob_count,
+                            0,
+                            0,
+                            started.elapsed().as_millis() as u64,
+                            "error",
+                        );
+                        return Err(err);
+                    }
+                };
+
+                // Structured JSON validation + at most 1 automatic repair retry
+                let data = if let Some(schema) = &schema {
+                    match parse_and_validate_structured(&text, schema) {
+                        Ok(valid) => {
+                            text = serde_json::to_string(&valid).unwrap_or(text);
+                            Some(valid)
+                        }
+                        Err(first_err) => {
+                            let retry = dispatch_once(
+                                &target,
+                                system.as_deref(),
+                                &prompt,
+                                &blobs,
+                                true,
+                                max_tokens,
+                                Some((&text, &first_err)),
+                                timeout,
+                            );
+                            match retry {
+                                Ok((retry_text, retry_usage)) => {
+                                    usage.input_tokens = usage
+                                        .input_tokens
+                                        .saturating_add(retry_usage.input_tokens);
+                                    usage.output_tokens = usage
+                                        .output_tokens
+                                        .saturating_add(retry_usage.output_tokens);
+                                    match parse_and_validate_structured(&retry_text, schema) {
+                                        Ok(valid) => {
+                                            text =
+                                                serde_json::to_string(&valid).unwrap_or(retry_text);
+                                            Some(valid)
+                                        }
+                                        Err(second_err) => {
+                                            if let Some(ref aid) = app_id {
+                                                let _ = store.add_ai_token_usage(
+                                                    aid,
+                                                    &today,
+                                                    usage.input_tokens,
+                                                    usage.output_tokens,
+                                                );
+                                            }
+                                            let _ = store.log_ai_access(
+                                                &actor,
+                                                &tier,
+                                                provider_kind,
+                                                blob_count,
+                                                usage.input_tokens,
+                                                usage.output_tokens,
+                                                started.elapsed().as_millis() as u64,
+                                                "error",
+                                            );
+                                            return Err(AiError::UpstreamError(format!(
+                                                "AI provider returned invalid structured JSON after retry: {second_err}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                Err(retry_err) => {
+                                    if let Some(ref aid) = app_id {
+                                        let _ = store.add_ai_token_usage(
+                                            aid,
+                                            &today,
+                                            usage.input_tokens,
+                                            usage.output_tokens,
+                                        );
+                                    }
+                                    let _ = store.log_ai_access(
+                                        &actor,
+                                        &tier,
+                                        provider_kind,
+                                        blob_count,
+                                        usage.input_tokens,
+                                        usage.output_tokens,
+                                        started.elapsed().as_millis() as u64,
+                                        "error",
+                                    );
+                                    return Err(retry_err);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ref aid) = app_id {
+                    let _ = store.add_ai_token_usage(
+                        aid,
+                        &today,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                    );
+                }
+                let _ = store.log_ai_access(
+                    &actor,
+                    &tier,
+                    provider_kind,
+                    blob_count,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    started.elapsed().as_millis() as u64,
+                    "ok",
+                );
+
+                Ok(AiResponse {
+                    text: Some(text),
+                    data,
+                    tier,
+                    provider_kind: provider_kind.to_string(),
+                    usage,
+                })
+            }
+        }
+    }
+}
+
 /// Shared Homestead-wide AI Service.
 pub struct AiService;
 
@@ -1178,12 +1766,59 @@ impl AiService {
         principal: &Principal,
         sandbox_stub: bool,
     ) -> std::result::Result<AiCapabilities, AiError> {
+        Self::capabilities_internal(store, store, principal, sandbox_stub, None)
+    }
+
+    /// Hub-aware capability computation supporting sandbox `stub` and `live` modes.
+    pub fn capabilities_for_hub(
+        hub: &Hub,
+        principal: &Principal,
+    ) -> std::result::Result<AiCapabilities, AiError> {
+        match hub.sandbox_ai_mode() {
+            SandboxAiMode::None => {
+                Self::capabilities_internal(&hub.store, &hub.store, principal, false, None)
+            }
+            SandboxAiMode::Stub => {
+                Self::capabilities_internal(&hub.store, &hub.store, principal, true, None)
+            }
+            SandboxAiMode::Live { parent, remaining } => {
+                let Some(parent_hub) = parent.upgrade() else {
+                    return Ok(AiCapabilities {
+                        available: false,
+                        tiers: AiTiersCapabilities {
+                            fast: false,
+                            smart: false,
+                            vision: false,
+                        },
+                        local_only: false,
+                        remaining_today: 0,
+                    });
+                };
+                let rem = remaining.load(Ordering::Acquire);
+                Self::capabilities_internal(
+                    &hub.store,
+                    &parent_hub.store,
+                    principal,
+                    false,
+                    Some(rem),
+                )
+            }
+        }
+    }
+
+    fn capabilities_internal(
+        policy_store: &Store,
+        settings_store: &Store,
+        principal: &Principal,
+        sandbox_stub: bool,
+        sandbox_live_remaining: Option<u32>,
+    ) -> std::result::Result<AiCapabilities, AiError> {
         let app_id = match principal {
             Principal::App { id, .. } => Some(id.as_str()),
             _ => None,
         };
         let policy = match app_id {
-            Some(id) => store.app_ai_policy(id)?,
+            Some(id) => policy_store.app_ai_policy(id)?,
             None => homestead_core::ai::AppAiPolicy {
                 app_id: String::new(),
                 local_only: false,
@@ -1220,8 +1855,8 @@ impl AiService {
             });
         }
 
-        let settings = store.ai_settings()?;
-        let cloud_key = store.ai_cloud_api_key()?;
+        let settings = settings_store.ai_settings()?;
+        let cloud_key = settings_store.ai_cloud_api_key()?;
         let tier_usable = |tier_name: &str| -> Option<&'static str> {
             let target = resolve_tier_target(&settings, cloud_key.as_deref(), tier_name).ok()?;
             let kind = target.provider_kind();
@@ -1243,9 +1878,9 @@ impl AiService {
             .any(|k| k == "cloud");
         let any_tier = fast_kind.is_some() || smart_kind.is_some() || vision_kind.is_some();
 
-        let remaining_today = if let Some(id) = app_id {
+        let mut remaining_today = if let Some(id) = app_id {
             let today = utc_today();
-            let usage = store.ai_usage_today(id, &today)?;
+            let usage = policy_store.ai_usage_today(id, &today)?;
             let call_limit = policy.daily_call_limit.unwrap_or(if any_cloud {
                 settings.default_daily_calls_cloud
             } else {
@@ -1272,6 +1907,10 @@ impl AiService {
                 .max(settings.default_daily_calls_cloud)
         };
 
+        if let Some(sb_rem) = sandbox_live_remaining {
+            remaining_today = remaining_today.min(sb_rem);
+        }
+
         Ok(AiCapabilities {
             available: any_tier && remaining_today > 0,
             tiers: AiTiersCapabilities {
@@ -1284,36 +1923,81 @@ impl AiService {
         })
     }
 
-    /// Runs a non-streaming AI generation request with full scope, blob,
-    /// `local_only`, quota, structured-JSON validation + 1 repair retry, and
-    /// audit logging enforcement.
+    /// Runs a non-streaming AI generation request directly against a `Store`.
     pub fn generate(
         store: &Store,
         ctx: &AiContext<'_>,
         req: &AiRequest,
     ) -> std::result::Result<AiResponse, AiError> {
-        Self::execute_internal(store, ctx, req, None)
+        let prepared = Self::prepare_internal(store, store, None, ctx, req)?;
+        prepared.execute(store, None, None)
     }
 
-    /// Runs a streaming AI generation request (invoking `on_delta` per chunk
-    /// and aborting early when `on_delta` returns `ControlFlow::Break(())`).
-    /// If `req.schema` is supplied, validates the completed output (with at
-    /// most 1 repair retry if invalid).
+    /// Runs a streaming AI generation request directly against a `Store`.
     pub fn generate_stream(
         store: &Store,
         ctx: &AiContext<'_>,
         req: &AiRequest,
         on_delta: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> std::result::Result<AiResponse, AiError> {
-        Self::execute_internal(store, ctx, req, Some(on_delta))
+        let prepared = Self::prepare_internal(store, store, None, ctx, req)?;
+        prepared.execute(store, Some(on_delta), None)
     }
 
-    fn execute_internal(
-        store: &Store,
+    /// Validates, enforces scopes/blobs/`local_only`/quotas, and prepares an AI
+    /// invocation on `hub` (automatically honoring sandbox `stub` or 5-call capped `live` mode).
+    pub fn prepare_for_hub(
+        hub: &Hub,
         ctx: &AiContext<'_>,
         req: &AiRequest,
-        mut on_delta: Option<&mut DeltaCallback<'_>>,
+    ) -> std::result::Result<PreparedAiCall, AiError> {
+        if ctx.sandbox_stub {
+            return Self::prepare_internal(&hub.store, &hub.store, None, ctx, req);
+        }
+        match hub.sandbox_ai_mode() {
+            SandboxAiMode::None => Self::prepare_internal(&hub.store, &hub.store, None, ctx, req),
+            SandboxAiMode::Stub => {
+                let stub_ctx = AiContext {
+                    principal: ctx.principal,
+                    actor_override: ctx.actor_override,
+                    enforce_app_policy: ctx.enforce_app_policy,
+                    sandbox_stub: true,
+                    timeout: ctx.timeout,
+                };
+                Self::prepare_internal(&hub.store, &hub.store, None, &stub_ctx, req)
+            }
+            SandboxAiMode::Live { parent, remaining } => {
+                let parent_hub = parent.upgrade().ok_or_else(|| {
+                    AiError::Unavailable("parent Homestead is no longer available".into())
+                })?;
+                Self::prepare_internal(
+                    &hub.store,
+                    &parent_hub.store,
+                    Some(&remaining),
+                    ctx,
+                    req,
+                )
+            }
+        }
+    }
+
+    /// Hub-aware synchronous generation (used by QuickJS `homestead.ai.*`).
+    pub fn generate_for_hub(
+        hub: &Hub,
+        ctx: &AiContext<'_>,
+        req: &AiRequest,
     ) -> std::result::Result<AiResponse, AiError> {
+        let prepared = Self::prepare_for_hub(hub, ctx, req)?;
+        prepared.execute(&hub.store, None, None)
+    }
+
+    fn prepare_internal(
+        policy_store: &Store,
+        settings_store: &Store,
+        sandbox_live_remaining: Option<&AtomicU32>,
+        ctx: &AiContext<'_>,
+        req: &AiRequest,
+    ) -> std::result::Result<PreparedAiCall, AiError> {
         let started = Instant::now();
         let actor = ctx.actor();
 
@@ -1367,42 +2051,34 @@ impl AiService {
         if let Some(schema) = &req.schema {
             validate_schema_definition(schema).map_err(AiError::InvalidRequest)?;
         }
-        let blobs = load_and_validate_blobs(store, ctx.principal, &req.blobs)?;
+        // Always load blobs exclusively from policy_store (the sandbox's own store
+        // in sandbox mode, NEVER real household blobs!).
+        let blobs = load_and_validate_blobs(policy_store, ctx.principal, &req.blobs)?;
         let blob_count = blobs.len() as u32;
 
         // 3. Sandbox stub mode (zero network I/O)
         if ctx.sandbox_stub {
-            let resp = generate_stub_response(req, tier);
-            if let Some(cb) = on_delta.as_deref_mut() {
-                if let Some(text) = resp.text.as_deref() {
-                    let _ = cb(text);
-                }
-            }
-            let _ = store.log_ai_access(
-                &actor,
-                tier,
-                "sandbox_stub",
+            return Ok(PreparedAiCall(PreparedAiCallInner::Stub {
+                started,
+                actor,
+                tier: tier.to_string(),
                 blob_count,
-                0,
-                0,
-                started.elapsed().as_millis() as u64,
-                "ok",
-            );
-            return Ok(resp);
+                req: req.clone(),
+            }));
         }
 
-        // 4. Resolve tier -> provider
-        let settings = store.ai_settings()?;
-        let cloud_key = store.ai_cloud_api_key()?;
+        // 4. Resolve tier -> provider from settings_store
+        let settings = settings_store.ai_settings()?;
+        let cloud_key = settings_store.ai_cloud_api_key()?;
         let target = resolve_tier_target(&settings, cloud_key.as_deref(), tier)?;
         let provider_kind = target.provider_kind();
 
         // 5. Strict per-app local_only privacy lock BEFORE quota
         let app_policy = if ctx.enforce_app_policy {
             if let Some(app_id) = ctx.app_id() {
-                let pol = store.app_ai_policy(app_id)?;
+                let pol = policy_store.app_ai_policy(app_id)?;
                 if pol.local_only && provider_kind == "cloud" {
-                    let _ = store.log_ai_access(
+                    let _ = policy_store.log_ai_access(
                         &actor,
                         tier,
                         provider_kind,
@@ -1425,9 +2101,42 @@ impl AiService {
             None
         };
 
-        // 6. Atomic daily quota check & reservation
+        // 6. Sandbox live 5-call lifetime cap (checked atomically before daily quota)
+        if let Some(remaining) = sandbox_live_remaining {
+            let mut decremented = false;
+            loop {
+                let cur = remaining.load(Ordering::Acquire);
+                if cur == 0 {
+                    break;
+                }
+                if remaining
+                    .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    decremented = true;
+                    break;
+                }
+            }
+            if !decremented {
+                let _ = policy_store.log_ai_access(
+                    &actor,
+                    tier,
+                    provider_kind,
+                    blob_count,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    "quota_exceeded",
+                );
+                return Err(AiError::QuotaExceeded(format!(
+                    "sandbox live AI call limit ({SANDBOX_LIVE_CALL_LIMIT}) reached"
+                )));
+            }
+        }
+
+        // 7. Atomic daily quota check & reservation
         let today = utc_today();
-        if let Some((ref app_id, ref pol)) = app_policy {
+        let app_id = if let Some((ref aid, ref pol)) = app_policy {
             let is_cloud = provider_kind == "cloud";
             let call_limit = pol.daily_call_limit.unwrap_or(if is_cloud {
                 settings.default_daily_calls_cloud
@@ -1443,9 +2152,9 @@ impl AiService {
                 pol.daily_token_limit
             };
             if let Err(err) =
-                store.check_and_reserve_ai_quota(app_id, &today, call_limit, token_limit)
+                policy_store.check_and_reserve_ai_quota(aid, &today, call_limit, token_limit)
             {
-                let _ = store.log_ai_access(
+                let _ = policy_store.log_ai_access(
                     &actor,
                     tier,
                     provider_kind,
@@ -1457,198 +2166,160 @@ impl AiService {
                 );
                 return Err(AiError::from(err));
             }
-        }
-
-        // 7. Dispatch to provider adapter (streaming or non-streaming)
-        let system = schema_system_instruction(req.system.as_deref(), req.schema.as_ref());
-        let timeout = ctx
-            .timeout
-            .unwrap_or_else(|| default_timeout(provider_kind, tier));
-        let want_json = req.schema.is_some();
-
-        let first_attempt = if let Some(cb) = on_delta {
-            match &target {
-                ResolvedTarget::Local { base_url, model } => stream_openai_compat(
-                    base_url,
-                    None,
-                    model,
-                    system.as_deref(),
-                    &req.prompt,
-                    &blobs,
-                    want_json,
-                    req.max_tokens,
-                    timeout,
-                    cb,
-                ),
-                ResolvedTarget::Cloud {
-                    kind,
-                    base_url,
-                    api_key,
-                    model,
-                } => {
-                    if kind == "anthropic" {
-                        stream_anthropic(
-                            base_url,
-                            api_key,
-                            model,
-                            system.as_deref(),
-                            &req.prompt,
-                            &blobs,
-                            req.max_tokens,
-                            timeout,
-                            cb,
-                        )
-                    } else {
-                        stream_openai_compat(
-                            base_url,
-                            Some(api_key),
-                            model,
-                            system.as_deref(),
-                            &req.prompt,
-                            &blobs,
-                            want_json,
-                            req.max_tokens,
-                            timeout,
-                            cb,
-                        )
-                    }
-                }
-            }
-        } else {
-            dispatch_once(
-                &target,
-                system.as_deref(),
-                &req.prompt,
-                &blobs,
-                want_json,
-                req.max_tokens,
-                None,
-                timeout,
-            )
-        };
-
-        let (mut text, mut usage) = match first_attempt {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = store.log_ai_access(
-                    &actor,
-                    tier,
-                    provider_kind,
-                    blob_count,
-                    0,
-                    0,
-                    started.elapsed().as_millis() as u64,
-                    "error",
-                );
-                return Err(err);
-            }
-        };
-
-        // 8. Structured JSON validation + at most 1 automatic repair retry
-        let data = if let Some(schema) = &req.schema {
-            match parse_and_validate_structured(&text, schema) {
-                Ok(valid) => {
-                    text = serde_json::to_string(&valid).unwrap_or(text);
-                    Some(valid)
-                }
-                Err(first_err) => {
-                    let retry = dispatch_once(
-                        &target,
-                        system.as_deref(),
-                        &req.prompt,
-                        &blobs,
-                        true,
-                        req.max_tokens,
-                        Some((&text, &first_err)),
-                        timeout,
-                    );
-                    match retry {
-                        Ok((retry_text, retry_usage)) => {
-                            usage.input_tokens =
-                                usage.input_tokens.saturating_add(retry_usage.input_tokens);
-                            usage.output_tokens =
-                                usage.output_tokens.saturating_add(retry_usage.output_tokens);
-                            match parse_and_validate_structured(&retry_text, schema) {
-                                Ok(valid) => {
-                                    text = serde_json::to_string(&valid).unwrap_or(retry_text);
-                                    Some(valid)
-                                }
-                                Err(second_err) => {
-                                    if let Some((ref app_id, _)) = app_policy {
-                                        let _ = store.add_ai_token_usage(
-                                            app_id,
-                                            &today,
-                                            usage.input_tokens,
-                                            usage.output_tokens,
-                                        );
-                                    }
-                                    let _ = store.log_ai_access(
-                                        &actor,
-                                        tier,
-                                        provider_kind,
-                                        blob_count,
-                                        usage.input_tokens,
-                                        usage.output_tokens,
-                                        started.elapsed().as_millis() as u64,
-                                        "error",
-                                    );
-                                    return Err(AiError::UpstreamError(format!(
-                                        "AI provider returned invalid structured JSON after retry: {second_err}"
-                                    )));
-                                }
-                            }
-                        }
-                        Err(retry_err) => {
-                            if let Some((ref app_id, _)) = app_policy {
-                                let _ = store.add_ai_token_usage(
-                                    app_id,
-                                    &today,
-                                    usage.input_tokens,
-                                    usage.output_tokens,
-                                );
-                            }
-                            let _ = store.log_ai_access(
-                                &actor,
-                                tier,
-                                provider_kind,
-                                blob_count,
-                                usage.input_tokens,
-                                usage.output_tokens,
-                                started.elapsed().as_millis() as u64,
-                                "error",
-                            );
-                            return Err(retry_err);
-                        }
-                    }
-                }
-            }
+            Some(aid.clone())
         } else {
             None
         };
 
-        // 9. Update token usage & write dual audit logs
-        if let Some((ref app_id, _)) = app_policy {
-            let _ = store.add_ai_token_usage(app_id, &today, usage.input_tokens, usage.output_tokens);
-        }
-        let _ = store.log_ai_access(
-            &actor,
-            tier,
-            provider_kind,
-            blob_count,
-            usage.input_tokens,
-            usage.output_tokens,
-            started.elapsed().as_millis() as u64,
-            "ok",
-        );
+        let system = schema_system_instruction(req.system.as_deref(), req.schema.as_ref());
+        let timeout = ctx
+            .timeout
+            .unwrap_or_else(|| default_timeout(provider_kind, tier));
 
-        Ok(AiResponse {
-            text: Some(text),
-            data,
+        Ok(PreparedAiCall(PreparedAiCallInner::Live {
+            started,
+            actor,
             tier: tier.to_string(),
-            provider_kind: provider_kind.to_string(),
-            usage,
-        })
+            today,
+            app_id,
+            target,
+            system,
+            prompt: req.prompt.clone(),
+            blobs,
+            schema: req.schema.clone(),
+            max_tokens: req.max_tokens,
+            timeout,
+        }))
     }
+}
+
+struct CancelOnDropStream {
+    rx: mpsc::Receiver<std::result::Result<Event, Infallible>>,
+    cancel: Arc<StreamCancel>,
+}
+
+impl Stream for CancelOnDropStream {
+    type Item = std::result::Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+impl Drop for CancelOnDropStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// `GET /v1/ai/capabilities` (authenticated apps with `ai:use`, and admins).
+pub async fn get_capabilities(State(hub): State<AppState>, Auth(who): Auth) -> Response {
+    if !who.has_exact_scope("ai:use") {
+        return AiError::PermissionDenied("caller lacks required \"ai:use\" permission".into())
+            .into_response();
+    }
+    match AiService::capabilities_for_hub(&hub, &who) {
+        Ok(caps) => match ok_json(caps) {
+            Ok(res) => res,
+            Err(e) => e.into_response(),
+        },
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/ai:generate` (authenticated apps with `ai:use`, plus `ai:vision` +
+/// `blobs:read` if `blobs` is non-empty, and admins).
+///
+/// Supports both JSON responses (`stream: false`, default) and Server-Sent Events
+/// (`stream: true`) with `delta`, `done`, and `error` events plus immediate
+/// upstream cancellation when the client disconnects.
+pub async fn post_generate(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: AiRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return AiError::InvalidRequest(format!("invalid JSON body: {e}")).into_response()
+        }
+    };
+    let stream_mode = req.stream;
+
+    // Run all pre-stream checks (auth/scopes, request & blob validation, tier
+    // resolution, local_only, quota reservation) BEFORE starting SSE.
+    let hub_prep = hub.clone();
+    let who_prep = who.clone();
+    let req_prep = req.clone();
+    let prepared = match tokio::task::spawn_blocking(move || {
+        let ctx = AiContext::for_principal(&who_prep, false);
+        AiService::prepare_for_hub(&hub_prep, &ctx, &req_prep)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return e.into_response(),
+        Err(e) => return AiError::Internal(e.to_string()).into_response(),
+    };
+
+    if !stream_mode {
+        let hub_run = hub.clone();
+        let res = tokio::task::spawn_blocking(move || prepared.execute(&hub_run.store, None, None))
+            .await;
+        return match res {
+            Ok(Ok(resp)) => match ok_json(resp) {
+                Ok(r) => r,
+                Err(e) => e.into_response(),
+            },
+            Ok(Err(e)) => e.into_response(),
+            Err(e) => AiError::Internal(e.to_string()).into_response(),
+        };
+    }
+
+    let (tx, rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(64);
+    let cancel = Arc::new(StreamCancel::new());
+    let cancel_bg = cancel.clone();
+    let hub_bg = hub.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let mut on_delta = |chunk: &str| -> ControlFlow<()> {
+            if cancel_bg.is_cancelled() {
+                return ControlFlow::Break(());
+            }
+            let evt = Event::default()
+                .event("delta")
+                .data(json!({ "text": chunk }).to_string());
+            if tx.blocking_send(Ok(evt)).is_err() {
+                cancel_bg.cancel();
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+        let result = prepared.execute(&hub_bg.store, Some(&mut on_delta), Some(&cancel_bg));
+        if cancel_bg.is_cancelled() {
+            return;
+        }
+        match result {
+            Ok(resp) => {
+                if let Ok(data) = serde_json::to_string(&resp) {
+                    let _ = tx.blocking_send(Ok(Event::default().event("done").data(data)));
+                }
+            }
+            Err(err) => {
+                let data = json!({
+                    "code": err.code(),
+                    "message": err.to_string(),
+                })
+                .to_string();
+                let _ = tx.blocking_send(Ok(Event::default().event("error").data(data)));
+            }
+        }
+    });
+
+    let stream = CancelOnDropStream { rx, cancel };
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
 }
 
 /// Best-effort helper used by the Steward (`crates/hub/src/steward.rs`) to word

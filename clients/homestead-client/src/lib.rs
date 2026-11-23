@@ -232,6 +232,63 @@ pub struct SyncReport {
     pub refused: Vec<String>,
 }
 
+/// Which logical AI capability tiers are usable for this app right now.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiTiers {
+    pub fast: bool,
+    pub smart: bool,
+    pub vision: bool,
+}
+
+/// Live AI capabilities for this app on the connected Homestead.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiCapabilities {
+    pub available: bool,
+    pub tiers: AiTiers,
+    pub local_only: bool,
+    pub remaining_today: u32,
+}
+
+/// Token counts reported by an AI generation call.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiUsage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+/// Request payload for `ai_generate`, `ai_extract`, and `ai_generate_stream`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiGenerateRequest {
+    pub prompt: String,
+    pub system: Option<String>,
+    pub tier: Option<String>,
+    pub schema_json: Option<String>,
+    pub blobs: Vec<String>,
+    pub max_tokens: Option<u32>,
+}
+
+/// Response payload from `ai_generate`, `ai_extract`, and `ai_generate_stream`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiGenerateResponse {
+    pub text: Option<String>,
+    pub data_json: Option<String>,
+    pub tier: String,
+    pub provider_kind: String,
+    pub usage: AiUsage,
+}
+
+/// Incremental text delta delivered during `ai_generate_stream`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AiStreamChunk {
+    pub text: String,
+}
+
+/// Receives live incremental text chunks during [`Homestead::ai_generate_stream`].
+#[uniffi::export(callback_interface)]
+pub trait AiStreamCallback: Send + Sync {
+    fn on_delta(&self, chunk: AiStreamChunk);
+}
+
 /// Told about changes while [`Homestead::watch`] runs, on its thread.
 #[uniffi::export(with_foreign)]
 pub trait ChangeListener: Send + Sync {
@@ -708,6 +765,96 @@ impl Homestead {
         Ok(v.to_string())
     }
 
+    /// Checks live AI capabilities for this app (`GET /v1/ai/capabilities`).
+    pub fn ai_capabilities(&self) -> Result<AiCapabilities> {
+        let v = self.http.call("GET", "v1/ai/capabilities", None, &[])?;
+        Ok(AiCapabilities {
+            available: v["available"].as_bool().unwrap_or(false),
+            tiers: AiTiers {
+                fast: v["tiers"]["fast"].as_bool().unwrap_or(false),
+                smart: v["tiers"]["smart"].as_bool().unwrap_or(false),
+                vision: v["tiers"]["vision"].as_bool().unwrap_or(false),
+            },
+            local_only: v["local_only"].as_bool().unwrap_or(false),
+            remaining_today: v["remaining_today"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+        })
+    }
+
+    /// Runs a non-streaming AI generation call (`POST /v1/ai:generate`).
+    pub fn ai_generate(&self, req: AiGenerateRequest) -> Result<AiGenerateResponse> {
+        let body = build_ai_request_body(&req, false)?;
+        let v = self
+            .http
+            .call_with("POST", "v1/ai:generate", Some(&body), &[], true)?;
+        parse_ai_response(&v)
+    }
+
+    /// Runs structured JSON extraction (`POST /v1/ai:generate` with required `schema_json`).
+    pub fn ai_extract(&self, mut req: AiGenerateRequest) -> Result<AiGenerateResponse> {
+        let has_schema = req
+            .schema_json
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_schema {
+            return Err(invalid("ai_extract requires schema_json"));
+        }
+        if req.prompt.trim().is_empty() && !req.blobs.is_empty() {
+            req.prompt = "Extract the requested structured data according to the schema.".into();
+        }
+        self.ai_generate(req)
+    }
+
+    /// Runs a streaming AI generation call (`POST /v1/ai:generate` with `stream: true`),
+    /// invoking `callback.on_delta` for each incremental chunk and returning the final payload.
+    pub fn ai_generate_stream(
+        &self,
+        req: AiGenerateRequest,
+        callback: Box<dyn AiStreamCallback>,
+    ) -> Result<AiGenerateResponse> {
+        let body = build_ai_request_body(&req, true)?;
+        let mut final_resp: Option<AiGenerateResponse> = None;
+        self.http
+            .post_sse_long("v1/ai:generate", &body, &mut |event, data| match event {
+                "delta" => {
+                    let v: serde_json::Value = serde_json::from_str(data)
+                        .map_err(|e| invalid(format!("malformed AI delta event: {e}")))?;
+                    if let Some(text) = v["text"].as_str() {
+                        callback.on_delta(AiStreamChunk {
+                            text: text.to_string(),
+                        });
+                    }
+                    Ok(())
+                }
+                "done" => {
+                    let v: serde_json::Value = serde_json::from_str(data)
+                        .map_err(|e| invalid(format!("malformed AI done event: {e}")))?;
+                    final_resp = Some(parse_ai_response(&v)?);
+                    Ok(())
+                }
+                "error" => {
+                    let v: serde_json::Value =
+                        serde_json::from_str(data).unwrap_or(serde_json::Value::Null);
+                    let detail = v["message"]
+                        .as_str()
+                        .or_else(|| v["code"].as_str())
+                        .unwrap_or("AI stream error")
+                        .to_string();
+                    Err(HomesteadError::Refused {
+                        status: 502,
+                        detail,
+                    })
+                }
+                _ => Ok(()),
+            })?;
+        final_resp.ok_or_else(|| HomesteadError::Refused {
+            status: 502,
+            detail: "AI stream ended before completing".into(),
+        })
+    }
+
     /// A direct API call, for anything else (`GET`, `v1/types`). Returns
     /// the JSON body.
     pub fn call(&self, method: String, path: String, body: Option<String>) -> Result<String> {
@@ -717,6 +864,69 @@ impl Homestead {
         let v = self.http.call(&method, &path, body.as_ref(), &[])?;
         Ok(v.to_string())
     }
+}
+
+fn build_ai_request_body(req: &AiGenerateRequest, stream: bool) -> Result<serde_json::Value> {
+    if req.prompt.trim().is_empty() && req.blobs.is_empty() {
+        return Err(invalid("prompt or blobs must be provided"));
+    }
+    let mut map = serde_json::Map::new();
+    map.insert("prompt".into(), req.prompt.clone().into());
+    map.insert("stream".into(), stream.into());
+    if let Some(sys) = &req.system {
+        if !sys.trim().is_empty() {
+            map.insert("system".into(), sys.clone().into());
+        }
+    }
+    if let Some(tier) = &req.tier {
+        if !tier.trim().is_empty() {
+            map.insert("tier".into(), tier.clone().into());
+        }
+    }
+    if let Some(schema_raw) = &req.schema_json {
+        if !schema_raw.trim().is_empty() {
+            let schema_val: serde_json::Value = serde_json::from_str(schema_raw)
+                .map_err(|e| invalid(format!("schema_json isn't valid JSON: {e}")))?;
+            if !schema_val.is_object() {
+                return Err(invalid("schema_json must be a JSON object"));
+            }
+            map.insert("schema".into(), schema_val);
+        }
+    }
+    if !req.blobs.is_empty() {
+        map.insert("blobs".into(), serde_json::json!(req.blobs));
+    }
+    if let Some(max_tokens) = req.max_tokens {
+        map.insert("max_tokens".into(), max_tokens.into());
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+fn parse_ai_response(v: &serde_json::Value) -> Result<AiGenerateResponse> {
+    let text = v["text"].as_str().map(str::to_string);
+    let data_json = v
+        .get("data")
+        .filter(|d| !d.is_null())
+        .map(|d| d.to_string());
+    let tier = v["tier"].as_str().unwrap_or("fast").to_string();
+    let provider_kind = v["provider_kind"].as_str().unwrap_or("local").to_string();
+    let usage = AiUsage {
+        input_tokens: v["usage"]["input_tokens"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+        output_tokens: v["usage"]["output_tokens"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+    };
+    Ok(AiGenerateResponse {
+        text,
+        data_json,
+        tier,
+        provider_kind,
+        usage,
+    })
 }
 
 #[cfg(test)]

@@ -16,11 +16,12 @@
 const TOKEN_KEY = "homestead_token";
 
 export class HomesteadError extends Error {
-  constructor(status, title, detail) {
+  constructor(status, title, detail, code) {
     super(detail || title || `request failed (${status})`);
     this.name = "HomesteadError";
     this.status = status;
     this.title = title;
+    if (code !== undefined && code !== null) this.code = code;
   }
 }
 
@@ -125,7 +126,7 @@ export async function connect(options = {}) {
     if (!res.ok) {
       const text = await res.text();
       const data = parseProblem(text);
-      throw new HomesteadError(res.status, data && data.title, data && data.detail);
+      throw new HomesteadError(res.status, data && data.title, data && data.detail, data && data.code);
     }
     return res;
   }
@@ -258,6 +259,140 @@ export async function connect(options = {}) {
     };
   }
 
+  async function streamAi(req = {}, onDelta, opts = {}) {
+    const signal = opts && opts.signal;
+    const res = await requestRaw(
+      "POST",
+      "ai:generate",
+      { ...(req || {}), stream: true },
+      { accept: "text/event-stream" },
+      signal ? { signal } : {},
+    );
+
+    let eventName = "";
+    let dataLines = [];
+    let finalResult = null;
+    let streamError = null;
+    let lineBuf = "";
+    let pendingCr = false;
+
+    const dispatchFrame = () => {
+      if (dataLines.length === 0 && !eventName) return;
+      const evt = eventName || "message";
+      const rawData = dataLines.join("\n");
+      eventName = "";
+      dataLines = [];
+      if (!rawData) return;
+      let parsed;
+      try {
+        parsed = JSON.parse(rawData);
+      } catch (_) {
+        parsed = { text: rawData };
+      }
+      if (evt === "delta") {
+        if (typeof onDelta === "function") {
+          onDelta({ text: typeof parsed.text === "string" ? parsed.text : "" });
+        }
+      } else if (evt === "done") {
+        finalResult = parsed;
+      } else if (evt === "error") {
+        const code = parsed && typeof parsed.code === "string" ? parsed.code : "provider_error";
+        const message = parsed && typeof parsed.message === "string" ? parsed.message : "AI stream failed";
+        streamError = new HomesteadError(502, code, message, code);
+      }
+    };
+
+    const handleLine = (line) => {
+      if (line === "") {
+        dispatchFrame();
+        return;
+      }
+      if (line.startsWith(":")) return;
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      let value = colon === -1 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") {
+        eventName = value;
+      } else if (field === "data") {
+        dataLines.push(value);
+      }
+    };
+
+    const feedText = (chunkText) => {
+      if (!chunkText) return;
+      let i = 0;
+      if (pendingCr) {
+        pendingCr = false;
+        if (chunkText[0] === "\n") i = 1;
+      }
+      let start = i;
+      for (; i < chunkText.length; i++) {
+        const ch = chunkText[i];
+        if (ch === "\n" || ch === "\r") {
+          lineBuf += chunkText.slice(start, i);
+          handleLine(lineBuf);
+          lineBuf = "";
+          if (ch === "\r") {
+            if (i + 1 < chunkText.length) {
+              if (chunkText[i + 1] === "\n") i++;
+            } else {
+              pendingCr = true;
+            }
+          }
+          start = i + 1;
+        }
+      }
+      if (start < chunkText.length) {
+        lineBuf += chunkText.slice(start);
+      }
+    };
+
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      const onAbort = () => {
+        reader.cancel().catch(() => {});
+      };
+      if (signal) {
+        if (signal.aborted) {
+          await reader.cancel().catch(() => {});
+          const err = signal.reason instanceof Error ? signal.reason : Object.assign(new Error("Aborted"), { name: "AbortError" });
+          throw err;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            feedText(decoder.decode(value, { stream: true }));
+          }
+          if (streamError) {
+            await reader.cancel().catch(() => {});
+            throw streamError;
+          }
+        }
+        feedText(decoder.decode());
+      } finally {
+        if (signal) signal.removeEventListener("abort", onAbort);
+      }
+    } else if (typeof res.text === "function") {
+      feedText(await res.text());
+    }
+
+    if (lineBuf.length > 0) {
+      handleLine(lineBuf);
+      lineBuf = "";
+    }
+    dispatchFrame();
+
+    if (streamError) throw streamError;
+    if (finalResult !== null) return finalResult;
+    throw new HomesteadError(502, "Stream ended", "AI stream ended before completing", "provider_error");
+  }
+
   const blobPath = (path) => (path.startsWith("blobs/") ? path : `blobs/${path}`);
   const sharePath = (share) => (share.startsWith("shares/") ? share : `shares/${share}`);
   const runHandler = (handler, input) => request("POST", `apps/${app}:runHandler`, { handler, input });
@@ -315,6 +450,66 @@ export async function connect(options = {}) {
     },
     notify: (people, message, opts = {}) =>
       request("POST", `apps/${app}:notify`, { people, message, ...(opts || {}) }),
+    ai: {
+      capabilities: () => request("GET", "ai/capabilities"),
+      available: async () => Boolean((await request("GET", "ai/capabilities")).available),
+      generate: (req = {}) => request("POST", "ai:generate", { ...(req || {}), stream: false }),
+      stream: (req, onDelta, opts = {}) => streamAi(req, onDelta, opts),
+      classify: async ({ text, labels, context, tier } = {}) => {
+        if (typeof text !== "string" || !text.trim()) {
+          throw new HomesteadError(400, "Invalid argument", "classify requires a non-empty text string", "invalid_argument");
+        }
+        if (!Array.isArray(labels) || labels.length === 0 || !labels.every((l) => typeof l === "string" && l.trim().length > 0)) {
+          throw new HomesteadError(400, "Invalid argument", "classify requires a non-empty labels array of strings", "invalid_argument");
+        }
+        const schema = {
+          type: "object",
+          required: ["label", "confidence"],
+          properties: {
+            label: { type: "string", enum: labels },
+            confidence: { type: "number" },
+          },
+        };
+        let system = 'Classify the provided text into exactly one of the allowed labels. Return JSON with "label" (one of the allowed labels) and "confidence" (a number from 0 to 1).';
+        if (context) system += `\n\nContext: ${context}`;
+        const res = await request("POST", "ai:generate", {
+          prompt: `Text: ${text}\nAllowed labels: ${labels.join(", ")}`,
+          system,
+          tier: tier || "fast",
+          schema,
+          stream: false,
+        });
+        return res.data;
+      },
+      extract: async ({ prompt, text, blobs, schema, tier, system, max_tokens } = {}) => {
+        if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+          throw new HomesteadError(400, "Invalid argument", "extract requires a schema object", "invalid_argument");
+        }
+        const parts = [];
+        if (typeof prompt === "string" && prompt.trim()) parts.push(prompt.trim());
+        if (typeof text === "string" && text.trim()) parts.push(text.trim());
+        let finalPrompt = parts.join("\n\n");
+        if (!finalPrompt && Array.isArray(blobs) && blobs.length > 0) {
+          finalPrompt = "Extract the requested structured data according to the schema.";
+        }
+        const payload = {
+          prompt: finalPrompt,
+          schema,
+          stream: false,
+        };
+        if (typeof system === "string" && system.trim()) payload.system = system;
+        if (Array.isArray(blobs) && blobs.length > 0) payload.blobs = blobs;
+        if (tier) payload.tier = tier;
+        if (max_tokens !== undefined) payload.max_tokens = max_tokens;
+        const res = await request("POST", "ai:generate", payload);
+        return {
+          data: res.data,
+          tier: res.tier,
+          provider_kind: res.provider_kind,
+          usage: res.usage,
+        };
+      },
+    },
     share: null,
   };
 

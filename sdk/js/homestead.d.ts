@@ -156,11 +156,91 @@ export interface Records<R> {
   delete(path: string): R extends Promise<unknown> ? Promise<Resource> : Resource;
 }
 
+export interface AiCapabilities {
+  available: boolean;
+  tiers: { fast: boolean; smart: boolean; vision: boolean };
+  local_only: boolean;
+  remaining_today: number;
+}
+
+export interface AiUsage {
+  input_tokens: number;
+  output_tokens: number;
+}
+
+export interface AiGenerateRequest {
+  prompt: string;
+  system?: string;
+  tier?: "fast" | "smart" | "vision";
+  schema?: Record<string, unknown>;
+  blobs?: string[];
+  max_tokens?: number;
+}
+
+export interface AiGenerateResponse<T = Record<string, unknown>> {
+  text?: string;
+  data?: T;
+  tier: string;
+  provider_kind: "local" | "cloud" | "sandbox_stub";
+  usage: AiUsage;
+}
+
+export interface AiClassifyRequest {
+  text: string;
+  labels: string[];
+  context?: string;
+  tier?: "fast" | "smart";
+}
+
+export interface AiClassifyResponse {
+  label: string;
+  confidence: number;
+}
+
+export interface AiExtractRequest {
+  prompt?: string;
+  text?: string;
+  system?: string;
+  blobs?: string[];
+  schema: Record<string, unknown>;
+  tier?: "fast" | "smart" | "vision";
+  max_tokens?: number;
+}
+
+export interface AiExtractResponse<T = Record<string, unknown>> {
+  data: T;
+  tier?: string;
+  provider_kind?: "local" | "cloud" | "sandbox_stub";
+  usage?: AiUsage;
+}
+
+export interface PageAiClient {
+  capabilities(): Promise<AiCapabilities>;
+  available(): Promise<boolean>;
+  generate<T = Record<string, unknown>>(req: AiGenerateRequest): Promise<AiGenerateResponse<T>>;
+  stream<T = Record<string, unknown>>(
+    req: AiGenerateRequest,
+    onDelta?: (chunk: { text: string }) => void,
+    options?: { signal?: AbortSignal },
+  ): Promise<AiGenerateResponse<T>>;
+  classify(req: AiClassifyRequest): Promise<AiClassifyResponse>;
+  extract<T = Record<string, unknown>>(req: AiExtractRequest): Promise<AiExtractResponse<T>>;
+}
+
+export interface HandlerAiAPI {
+  available(): boolean;
+  capabilities(): AiCapabilities;
+  generate<T = Record<string, unknown>>(req: AiGenerateRequest): AiGenerateResponse<T>;
+  classify(req: AiClassifyRequest): AiClassifyResponse;
+  extract<T = Record<string, unknown>>(req: AiExtractRequest): AiExtractResponse<T>;
+}
+
 // ---- Pages -----------------------------------------------------------------
 
 export class HomesteadError extends Error {
   status: number;
   title?: string;
+  code?: string;
 }
 
 export interface ShareContent {
@@ -221,6 +301,8 @@ export interface PageClient {
   };
   /** Sends a notification to household members or guests (requires `notifications:write`). */
   notify(people: string | string[], message: string, options?: NotifyOptions): Promise<Notification[]>;
+  /** Homestead-brokered AI helpers (requires `ai:use`, plus `ai:vision` & `blobs:read` for blobs). */
+  ai: PageAiClient;
   /** Set on a shared page (opened with ?share=). */
   share: null | {
     id: string;
@@ -278,6 +360,8 @@ export interface HandlerAPI {
     get(): Record<string, unknown>;
     update(patch: Record<string, unknown>): Record<string, unknown>;
   };
+  /** Homestead-brokered AI helpers (requires `ai:use`, plus `ai:vision` & `blobs:read` for blobs). */
+  ai: HandlerAiAPI;
   log(...args: unknown[]): void;
 }
 

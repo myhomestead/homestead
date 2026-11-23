@@ -88,6 +88,16 @@ const RESERVED_TS_INTERFACES: &[&str] = &[
     "Share",
     "HandlerAPI",
     "CollectionRecordMap",
+    "AiCapabilities",
+    "AiUsage",
+    "AiGenerateRequest",
+    "AiGenerateResponse",
+    "AiClassifyRequest",
+    "AiClassifyResponse",
+    "AiExtractRequest",
+    "AiExtractResponse",
+    "PageAiClient",
+    "HandlerAiAPI",
 ];
 
 fn to_pascal_case(raw: &str) -> String {

@@ -12844,3 +12844,661 @@ async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ai_http_capabilities_generate_sse_streaming_and_disconnect_cancellation() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let disc_server = disconnected.clone();
+
+    // Mock local OpenAI-compatible server handling:
+    // - non-streaming JSON
+    // - SSE streaming ("hold" prompt sends 1 chunk then holds open until client TCP EOF!)
+    let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = mock_listener.accept() {
+            let disc = disc_server.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf).to_string();
+                let body_str = header_end
+                    .map(|end| String::from_utf8_lossy(&buf[end..]).to_string())
+                    .unwrap_or_default();
+                let req_json: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+                let is_stream = req_json["stream"].as_bool().unwrap_or(false);
+                if is_stream && raw.contains("HOLD_OPEN_CANCEL") {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"chunk-1\"}}]}\n\n";
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(chunk1.as_bytes());
+                    let _ = stream.flush();
+                    // Wait for TCP EOF / disconnect from hub when client aborts.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut drain = [0u8; 64];
+                    match stream.read(&mut drain) {
+                        Ok(0) | Err(_) => {
+                            disc.store(true, Ordering::Release);
+                        }
+                        Ok(_) => {}
+                    }
+                } else if is_stream {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"family!\"}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":5}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    let content = if raw.contains("SCHEMA_REQ") {
+                        r#"{"summary":"Dinner at 6","priority":"high"}"#
+                    } else {
+                        "Plain JSON reply"
+                    };
+                    let body = json!({
+                        "choices": [{ "message": { "content": content } }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+        }
+    });
+
+    // Spin up a real Axum TCP listener so we can test real SSE framing AND real TCP disconnect!
+    let store = Store::open_in_memory().unwrap();
+    let admin = store
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap()
+        .token;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hub = Arc::new(
+        Hub::new(
+            store,
+            Config {
+                origin: format!("http://localhost:{port}"),
+                setup_code: None,
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let router = homestead_hub::router_shared(hub.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build();
+
+    // Configure local AI (fast + vision) + cloud AI (smart) for hybrid testing.
+    agent
+        .patch(&format!("{base}/v1/homestead/ai-settings"))
+        .set("authorization", &format!("Bearer {admin}"))
+        .send_json(json!({
+            "mode": "hybrid",
+            "local_provider": { "kind": "ollama", "base_url": format!("http://127.0.0.1:{mock_port}") },
+            "cloud_provider": { "kind": "openai", "base_url": format!("http://127.0.0.1:{mock_port}"), "api_key": "sk-test-key" },
+            "tiers": {
+                "fast": { "provider": "local", "model": "llama3.2" },
+                "smart": { "provider": "cloud", "model": "gpt-4o" },
+                "vision": { "provider": "local", "model": "llava" }
+            }
+        }))
+        .unwrap();
+
+    // Install two apps: one without ai:use and one with ai:use + ai:vision + blobs:read.
+    let no_ai_manifest = json!({
+        "manifest_version": 1, "id": "plain-app", "display_name": "Plain", "version": "1.0.0",
+        "permissions": ["people:read"], "pages": {"entry": "index.html"}
+    });
+    let ai_manifest = json!({
+        "manifest_version": 1, "id": "smart-app", "display_name": "Smart", "version": "1.0.0",
+        "permissions": ["ai:use", "ai:vision", "blobs:read"],
+        "ai": { "required": false, "tiers": ["fast", "smart", "vision"], "default_local_only": true },
+        "pages": {"entry": "index.html"}
+    });
+    let encode_b64 =
+        |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+    for (m, _) in [(&no_ai_manifest, "plain-app"), (&ai_manifest, "smart-app")] {
+        let files = json!({
+            "manifest.json": encode_b64(&m.to_string()),
+            "index.html": encode_b64("<!doctype html><html><body>ok</body></html>"),
+        });
+        agent
+            .post(&format!("{base}/v1/apps:install"))
+            .set("authorization", &format!("Bearer {admin}"))
+            .send_json(json!({ "files": files }))
+            .unwrap();
+    }
+    let plain_tok = agent
+        .post(&format!("{base}/v1/apps/plain-app:issueToken"))
+        .set("authorization", &format!("Bearer {admin}"))
+        .send_json(json!({}))
+        .unwrap()
+        .into_json::<Value>()
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let smart_tok = agent
+        .post(&format!("{base}/v1/apps/smart-app:issueToken"))
+        .set("authorization", &format!("Bearer {admin}"))
+        .send_json(json!({}))
+        .unwrap()
+        .into_json::<Value>()
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. App without ai:use gets 403 on GET /v1/ai/capabilities.
+    let err = agent
+        .get(&format!("{base}/v1/ai/capabilities"))
+        .set("authorization", &format!("Bearer {plain_tok}"))
+        .call()
+        .unwrap_err();
+    assert!(matches!(err, ureq::Error::Status(403, _)));
+
+    // 2. smart-app (default_local_only: true) sees local fast+vision true, cloud smart false.
+    let caps: Value = agent
+        .get(&format!("{base}/v1/ai/capabilities"))
+        .set("authorization", &format!("Bearer {smart_tok}"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(caps["available"], true);
+    assert_eq!(caps["local_only"], true);
+    assert_eq!(caps["tiers"]["fast"], true);
+    assert_eq!(caps["tiers"]["smart"], false);
+    assert_eq!(caps["tiers"]["vision"], true);
+
+    // 3. Pre-stream local_only violation on stream: true returns 403 problem+json (NOT SSE!).
+    let blocked = agent
+        .post(&format!("{base}/v1/ai:generate"))
+        .set("authorization", &format!("Bearer {smart_tok}"))
+        .send_json(json!({ "prompt": "try cloud", "tier": "smart", "stream": true }))
+        .unwrap_err();
+    match blocked {
+        ureq::Error::Status(403, resp) => {
+            assert!(resp.content_type().contains("problem+json"));
+            let v: Value = resp.into_json().unwrap();
+            assert_eq!(v["code"], "local_only_required");
+        }
+        other => panic!("expected 403 local_only_required, got {other:?}"),
+    }
+
+    // 4. Non-streaming JSON generation with structured schema succeeds.
+    let gen: Value = agent
+        .post(&format!("{base}/v1/ai:generate"))
+        .set("authorization", &format!("Bearer {smart_tok}"))
+        .send_json(json!({
+            "prompt": "SCHEMA_REQ",
+            "tier": "fast",
+            "schema": {
+                "type": "object",
+                "required": ["summary", "priority"],
+                "properties": {
+                    "summary": { "type": "string" },
+                    "priority": { "type": "string", "enum": ["low", "high"] }
+                }
+            }
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(gen["data"]["summary"], "Dinner at 6");
+    assert_eq!(gen["data"]["priority"], "high");
+    assert_eq!(gen["provider_kind"], "local");
+
+    // 5. Streaming SSE emits event: delta and event: done.
+    let sse_resp = agent
+        .post(&format!("{base}/v1/ai:generate"))
+        .set("authorization", &format!("Bearer {smart_tok}"))
+        .send_json(json!({ "prompt": "Say hello", "tier": "fast", "stream": true }))
+        .unwrap();
+    assert!(sse_resp.content_type().contains("text/event-stream"));
+    let sse_text = sse_resp.into_string().unwrap();
+    assert!(sse_text.contains("event: delta"), "{sse_text}");
+    assert!(sse_text.contains("Hello "), "{sse_text}");
+    assert!(sse_text.contains("family!"), "{sse_text}");
+    assert!(sse_text.contains("event: done"), "{sse_text}");
+    assert!(sse_text.contains("Hello family!"), "{sse_text}");
+
+    // 6. Real TCP disconnect mid-stream cancels upstream provider socket promptly!
+    let mut client = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+    let payload = json!({ "prompt": "HOLD_OPEN_CANCEL", "tier": "fast", "stream": true }).to_string();
+    let req = format!(
+        "POST /v1/ai:generate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {smart_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    client.write_all(req.as_bytes()).unwrap();
+    client.flush().unwrap();
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    let mut saw_chunk1 = false;
+    for _ in 0..30 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if line.contains("chunk-1") {
+            saw_chunk1 = true;
+            break;
+        }
+    }
+    assert!(saw_chunk1, "client should have received first SSE delta");
+    // Drop client TCP connection immediately!
+    drop(reader);
+
+    // Wait up to 2s for mock upstream server to observe TCP disconnect.
+    let mut observed = false;
+    for _ in 0..40 {
+        if disconnected.load(Ordering::Acquire) {
+            observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        observed,
+        "upstream mock provider should see TCP disconnect promptly after SSE client aborts"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sandbox_ai_stub_and_live_five_call_cap_with_blob_isolation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = hit_count.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let n = hit_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut tmp = [0u8; 4096];
+            let _ = stream.read(&mut tmp);
+            let body = json!({
+                "choices": [{ "message": { "content": format!("live-reply-{n}") } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 3 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let (hub, admin) = TestHub::set_up().await;
+    // Configure local AI on the parent hub.
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/ai-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "mode": "local",
+                "local_provider": { "kind": "ollama", "base_url": format!("http://127.0.0.1:{mock_port}") },
+                "tiers": {
+                    "fast": { "provider": "local", "model": "llama3.2" },
+                    "vision": { "provider": "local", "model": "llava" }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Upload a real household blob on the parent hub — live sandbox MUST NOT be able to read it!
+    let tiny_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let real_blob_res = raw(
+        &hub,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/blobs")
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "image/png")
+            .body(Body::from(tiny_png))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(real_blob_res.status(), StatusCode::OK);
+    let real_blob_bytes = real_blob_res.into_body().collect().await.unwrap().to_bytes();
+    let real_blob_json: Value = serde_json::from_slice(&real_blob_bytes).unwrap();
+    let real_blob_path = real_blob_json["path"].as_str().unwrap().to_string();
+
+    // 1. Invalid ai_mode returns 400.
+    let bad = hub
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            Some(&admin),
+            &[],
+            Some(json!({ "ai_mode": "invalid" })),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+
+    // 2. Default sandbox uses ai_mode: "stub" (zero network I/O, deterministic schema stubs).
+    let sb_stub = hub
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            Some(&admin),
+            &[],
+            Some(json!({ "copy_apps": false, "sample_data": false })),
+        )
+        .await;
+    assert_eq!(sb_stub.status, StatusCode::OK, "{}", sb_stub.body);
+    assert_eq!(sb_stub.body["ai_mode"], "stub");
+    let stub_id = sb_stub.body["id"].as_str().unwrap();
+    let stub_tok = sb_stub.body["token"].as_str().unwrap();
+
+    let stub_gen = hub
+        .call(
+            "POST",
+            &format!("/sandboxes/{stub_id}/v1/ai:generate"),
+            Some(stub_tok),
+            &[],
+            Some(json!({
+                "prompt": "classify",
+                "schema": {
+                    "type": "object",
+                    "required": ["label"],
+                    "properties": { "label": { "type": "string", "enum": ["Produce", "Dairy"] } }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(stub_gen.status, StatusCode::OK, "{}", stub_gen.body);
+    assert_eq!(stub_gen.body["provider_kind"], "sandbox_stub");
+    assert_eq!(stub_gen.body["data"]["label"], "Produce");
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0, "stub mode must make zero network calls");
+
+    // Stub mode also supports stream: true SSE!
+    let stub_sse = raw(
+        &hub,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/sandboxes/{stub_id}/v1/ai:generate"))
+            .header("authorization", format!("Bearer {stub_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "prompt": "stream stub", "stream": true }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(stub_sse.status(), StatusCode::OK);
+    let stub_sse_bytes = stub_sse.into_body().collect().await.unwrap().to_bytes();
+    let stub_sse_text = String::from_utf8(stub_sse_bytes.to_vec()).unwrap();
+    assert!(stub_sse_text.contains("event: delta"), "{stub_sse_text}");
+    assert!(stub_sse_text.contains("sandbox_stub"), "{stub_sse_text}");
+    assert!(stub_sse_text.contains("event: done"), "{stub_sse_text}");
+
+    // 3. Opt-in live sandbox delegates to parent's mock provider, isolates blobs, and caps at 5 calls!
+    let sb_live = hub
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            Some(&admin),
+            &[],
+            Some(json!({ "copy_apps": false, "sample_data": false, "ai_mode": "live" })),
+        )
+        .await;
+    assert_eq!(sb_live.status, StatusCode::OK, "{}", sb_live.body);
+    assert_eq!(sb_live.body["ai_mode"], "live");
+    let live_id = sb_live.body["id"].as_str().unwrap();
+    let live_tok = sb_live.body["token"].as_str().unwrap();
+
+    // Real parent household blob MUST NOT be readable from the live sandbox!
+    let cross_blob = hub
+        .call(
+            "POST",
+            &format!("/sandboxes/{live_id}/v1/ai:generate"),
+            Some(live_tok),
+            &[],
+            Some(json!({ "prompt": "peek real blob", "tier": "vision", "blobs": [real_blob_path] })),
+        )
+        .await;
+    assert_eq!(
+        cross_blob.status,
+        StatusCode::BAD_REQUEST,
+        "live sandbox must not access parent hub blobs: {}",
+        cross_blob.body
+    );
+
+    // Calls 1..=5 succeed against parent's mock provider; 6th returns 429 quota_exceeded!
+    for i in 1..=5 {
+        let res = hub
+            .call(
+                "POST",
+                &format!("/sandboxes/{live_id}/v1/ai:generate"),
+                Some(live_tok),
+                &[],
+                Some(json!({ "prompt": format!("live call {i}"), "tier": "fast" })),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "call {i}: {}", res.body);
+        assert_eq!(res.body["provider_kind"], "local");
+        assert_eq!(res.body["text"], format!("live-reply-{i}"));
+    }
+    let sixth = hub
+        .call(
+            "POST",
+            &format!("/sandboxes/{live_id}/v1/ai:generate"),
+            Some(live_tok),
+            &[],
+            Some(json!({ "prompt": "live call 6", "tier": "fast" })),
+        )
+        .await;
+    assert_eq!(sixth.status, StatusCode::TOO_MANY_REQUESTS, "{}", sixth.body);
+    assert_eq!(sixth.body["code"], "quota_exceeded");
+    assert_eq!(hit_count.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_with_mock_ai() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let (hub, admin) = TestHub::set_up().await;
+    // Install grocery-list from examples/ while AI is OFF.
+    let inst = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&admin),
+            &[],
+            Some(example("grocery-list")),
+        )
+        .await;
+    assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
+
+    // Verify dynamic TypeScript definitions expose PageAiClient & HandlerAiAPI at all 3 URLs.
+    let ts_api = raw(
+        &hub,
+        Request::builder()
+            .method("GET")
+            .uri("/v1/types:typescript")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ts_api.status(), StatusCode::OK);
+    let ts_api_bytes = ts_api.into_body().collect().await.unwrap().to_bytes();
+    let ts_api_text = String::from_utf8(ts_api_bytes.to_vec()).unwrap();
+    assert!(ts_api_text.contains("export interface PageAiClient"));
+    assert!(ts_api_text.contains("export interface HandlerAiAPI"));
+    for dts_path in ["/_homestead/sdk.d.ts", "/_homestead/homestead.d.ts"] {
+        let r = raw(
+            &hub,
+            Request::builder()
+                .method("GET")
+                .uri(dts_path)
+                .header("host", "grocery-list.apps.localhost:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "{dts_path}");
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("export interface PageAiClient"));
+        assert!(body.contains("export interface HandlerAiAPI"));
+    }
+
+    // 1. With AI OFF: adding a grocery item triggers categorize.js which degrades gracefully (zero errors).
+    let milk = hub
+        .call(
+            "POST",
+            "/v1/grocery_items",
+            Some(&admin),
+            &[],
+            Some(json!({ "item": "Whole Milk", "checked": false })),
+        )
+        .await;
+    assert_eq!(milk.status, StatusCode::OK, "{}", milk.body);
+    let mut off_succeeded = false;
+    for _ in 0..40 {
+        let runs = hub
+            .call("GET", "/v1/apps/grocery-list/runs", Some(&admin), &[], None)
+            .await;
+        if let Some(arr) = runs.body["results"].as_array() {
+            if let Some(r) = arr.iter().find(|r| r["handler"] == "categorize") {
+                assert_eq!(r["status"], "succeeded", "AI-off run must not fail: {r}");
+                assert_eq!(r["result"]["skipped"], "ai_unavailable");
+                off_succeeded = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(off_succeeded, "expected grocery-list categorize run with AI off");
+
+    // 2. Configure mock local AI returning {"label":"Produce","confidence":0.94}.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut tmp = [0u8; 4096];
+            let _ = stream.read(&mut tmp);
+            let body = json!({
+                "choices": [{ "message": { "content": r#"{"label":"Produce","confidence":0.94}"# } }],
+                "usage": { "prompt_tokens": 15, "completion_tokens": 9 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let cfg = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/ai-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "mode": "local",
+                "local_provider": { "kind": "ollama", "base_url": format!("http://127.0.0.1:{mock_port}") },
+                "tiers": { "fast": { "provider": "local", "model": "llama3.2" } }
+            })),
+        )
+        .await;
+    assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
+
+    // Creating a grocery item without an aisle automatically gets categorized to "Produce"!
+    let bananas = hub
+        .call(
+            "POST",
+            "/v1/grocery_items",
+            Some(&admin),
+            &[],
+            Some(json!({ "item": "Organic Bananas", "checked": false })),
+        )
+        .await;
+    assert_eq!(bananas.status, StatusCode::OK, "{}", bananas.body);
+    let banana_path = bananas.body["path"].as_str().unwrap().to_string();
+
+    let mut categorized = false;
+    for _ in 0..60 {
+        let rec = hub
+            .call("GET", &format!("/v1/{banana_path}"), Some(&admin), &[], None)
+            .await;
+        if rec.body["aisle"] == "Produce" {
+            categorized = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        categorized,
+        "expected grocery-list categorize handler to set aisle = Produce via mock AI"
+    );
+}
+
+

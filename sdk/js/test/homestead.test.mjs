@@ -359,3 +359,156 @@ test("handlers.run, runHandler alias, surfaces.publish/get, and notify call expe
   });
 });
 
+test("ai.capabilities, ai.available, ai.generate, ai.classify, and ai.extract call the AI API", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  const fetch = fakeFetch([
+    [200, { available: true, tiers: { fast: true, smart: false, vision: true }, local_only: true, remaining_today: 42 }],
+    [200, { available: false, tiers: { fast: false, smart: false, vision: false }, local_only: false, remaining_today: 0 }],
+    [200, { text: "Hello!", tier: "fast", provider_kind: "local", usage: { input_tokens: 5, output_tokens: 3 } }],
+    [200, { text: '{"label":"Produce","confidence":0.95}', data: { label: "Produce", confidence: 0.95 }, tier: "fast", provider_kind: "local", usage: { input_tokens: 12, output_tokens: 8 } }],
+    [200, { text: '{"merchant":"Trader Joe\'s","total":42.5}', data: { merchant: "Trader Joe's", total: 42.5 }, tier: "vision", provider_kind: "local", usage: { input_tokens: 20, output_tokens: 10 } }],
+  ]);
+  const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_ai" });
+
+  const caps = await hs.ai.capabilities();
+  assert.equal(caps.available, true);
+  assert.equal(caps.tiers.fast, true);
+  assert.equal(caps.local_only, true);
+  assert.equal(caps.remaining_today, 42);
+  assert.equal(fetch.calls[0].url, "/v1/ai/capabilities");
+
+  const avail = await hs.ai.available();
+  assert.equal(avail, false);
+  assert.equal(fetch.calls[1].url, "/v1/ai/capabilities");
+
+  const gen = await hs.ai.generate({ prompt: "Say hi", tier: "fast", max_tokens: 16 });
+  assert.equal(gen.text, "Hello!");
+  assert.equal(fetch.calls[2].url, "/v1/ai:generate");
+  assert.deepEqual(JSON.parse(fetch.calls[2].body), { prompt: "Say hi", tier: "fast", max_tokens: 16, stream: false });
+
+  const cls = await hs.ai.classify({ text: "Bananas", labels: ["Produce", "Dairy"], context: "Grocery aisle" });
+  assert.deepEqual(cls, { label: "Produce", confidence: 0.95 });
+  const clsBody = JSON.parse(fetch.calls[3].body);
+  assert.equal(clsBody.tier, "fast");
+  assert.equal(clsBody.stream, false);
+  assert.deepEqual(clsBody.schema.properties.label.enum, ["Produce", "Dairy"]);
+  assert.deepEqual(clsBody.schema.required, ["label", "confidence"]);
+
+  const schema = {
+    type: "object",
+    required: ["merchant", "total"],
+    properties: { merchant: { type: "string" }, total: { type: "number" } },
+  };
+  const ext = await hs.ai.extract({ prompt: "Parse receipt", blobs: ["blobs/bl1"], schema, tier: "vision" });
+  assert.deepEqual(ext.data, { merchant: "Trader Joe's", total: 42.5 });
+  assert.equal(ext.tier, "vision");
+  const extBody = JSON.parse(fetch.calls[4].body);
+  assert.deepEqual(extBody.blobs, ["blobs/bl1"]);
+  assert.deepEqual(extBody.schema, schema);
+
+  await assert.rejects(hs.ai.classify({ text: "x", labels: [] }), (e) => e instanceof HomesteadError && e.status === 400);
+  await assert.rejects(hs.ai.extract({ prompt: "x" }), (e) => e instanceof HomesteadError && e.status === 400);
+});
+
+test("ai.stream parses SSE deltas across arbitrary UTF-8 and CRLF chunk boundaries", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  const rawSse =
+    ": keep-alive\r\n" +
+    "event: delta\r\n" +
+    'data: {"text":"Hello "}\r\n\r\n' +
+    "event: delta\r\n" +
+    'data: {"text":"café 🌿"}\n\n' +
+    "event: done\r\n" +
+    'data: {"text":"Hello café 🌿","tier":"fast","provider_kind":"local","usage":{"input_tokens":7,"output_tokens":4}}\r\n\r\n';
+  const bytes = new TextEncoder().encode(rawSse);
+  // Split into tiny 5-byte chunks (splitting multi-byte UTF-8 and \r\n pairs!).
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 5) {
+    chunks.push(bytes.slice(i, i + 5));
+  }
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(c);
+      controller.close();
+    },
+  });
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, ...init });
+    return { status: 200, ok: true, body: stream };
+  };
+
+  const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_sse" });
+  const deltas = [];
+  const done = await hs.ai.stream({ prompt: "Greet" }, (chunk) => deltas.push(chunk.text));
+  assert.equal(calls[0].url, "/v1/ai:generate");
+  assert.equal(JSON.parse(calls[0].body).stream, true);
+  assert.deepEqual(deltas, ["Hello ", "café 🌿"]);
+  assert.equal(done.text, "Hello café 🌿");
+  assert.equal(done.usage.output_tokens, 4);
+});
+
+test("ai.stream rejects with HomesteadError on SSE error event or pre-stream HTTP error", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  const errSse = 'event: delta\ndata: {"text":"Hi"}\n\nevent: error\ndata: {"code":"provider_error","message":"upstream broke"}\n\n';
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(errSse));
+      controller.close();
+    },
+  });
+  const fetch = async () => ({ status: 200, ok: true, body: stream });
+  const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_sse_err" });
+  const seen = [];
+  await assert.rejects(
+    hs.ai.stream({ prompt: "hi" }, (c) => seen.push(c.text)),
+    (e) => {
+      assert.ok(e instanceof HomesteadError);
+      assert.equal(e.code, "provider_error");
+      assert.match(e.message, /upstream broke/);
+      return true;
+    },
+  );
+  assert.deepEqual(seen, ["Hi"]);
+
+  // Pre-stream 403 local_only_required returns problem JSON with code.
+  const fetch403 = fakeFetch([[403, { title: "Local-only AI policy", code: "local_only_required", detail: "cloud blocked" }]]);
+  const hs2 = await connect({ location: loc, storage: memoryStorage(), fetch: fetch403, token: "hsp_sse_403" });
+  await assert.rejects(
+    hs2.ai.stream({ prompt: "hi" }),
+    (e) => e instanceof HomesteadError && e.status === 403 && e.code === "local_only_required",
+  );
+});
+
+test("ai.stream propagates AbortSignal cancellation cleanly", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  let cancelled = false;
+  const controller = new AbortController();
+  const fetch = async (_url, init) => {
+    const stream = new ReadableStream({
+      start(ctrl) {
+        ctrl.enqueue(new TextEncoder().encode('event: delta\ndata: {"text":"part1"}\n\n'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    assert.equal(init.signal, controller.signal);
+    return { status: 200, ok: true, body: stream };
+  };
+  const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_abort" });
+  const seen = [];
+  const p = hs.ai.stream(
+    { prompt: "long" },
+    (c) => {
+      seen.push(c.text);
+      controller.abort();
+    },
+    { signal: controller.signal },
+  );
+  await assert.rejects(p);
+  assert.deepEqual(seen, ["part1"]);
+  assert.equal(cancelled, true);
+});
+
+

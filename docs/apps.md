@@ -50,6 +50,7 @@ defines, and runs it.
 | `schema_version` | Positive integer (defaults to `1`); bump when updating `collections` |
 | `collections` | Optional array of collection schemas this app defines (see below) |
 | `permissions` | Scopes, below |
+| `ai` | Optional AI metadata: `{ "required": false, "tiers": ["fast", "smart", "vision"], "default_local_only": false, "reason": "..." }` (see [App AI Service](./app-ai-service.md)) |
 | `extensions` | The `ext.<namespace>` keys the app may write. Left out, it's the ID with `_` for `-`; `[]` means none |
 | `pages.entry` | The app's main page, for household members |
 | `handlers` | JavaScript files run in the hub's sandbox: on a five-field cron `schedule`, on `triggers` when records are created, updated or deleted, or when called. `"from_pages": true` lets the app's pages run it |
@@ -99,10 +100,15 @@ Apps always address their own declared collection and field names. When installe
 | `*:read` | Reading every collection |
 | `blobs:read`, `blobs:write` | Files |
 | `notifications:write` | `homestead.notify` / `hs.notify` |
+| `ai:use` | Homestead-brokered text generation, classification, and structured JSON extraction (`fast` / `smart` tiers) |
+| `ai:vision` | Passing `blobs/{id}` images or PDFs to the `vision` tier (also requires `ai:use` and `blobs:read`) |
 | `proposals:read/write`, `sandboxes:write`, `schema:read` | For builder agents; see the API reference |
 
 Ask for the least that works: an app that tags receipts wants
-`receipts:extend`, not `receipts:write`.
+`receipts:extend`, not `receipts:write`. For AI features, prefer `ai: { "required": false }`
+and check `homestead.ai.available()` / `hs.ai.available()` so your app degrades
+gracefully when AI is turned off. See [App AI Service](./app-ai-service.md) for
+capability tiers, local-only privacy locks, and daily quotas.
 
 ## Rules the hub enforces
 
@@ -200,6 +206,10 @@ The `homestead` object inside handlers:
 | `surfaces.publish(surface, opts)`, `surfaces.get(share)` | Publishes or inspects a guest share |
 | `notify(people, message, opts)` | Queues notifications (needs `notifications:write`) |
 | `state.get()`, `state.update(patch)` | The app's own JSON object (up to 256 KB) for settings and bookkeeping. JSON Merge Patch; also at `GET/PATCH /v1/apps/{id}/state` |
+| `ai.available()`, `ai.capabilities()` | Checks whether at least one usable AI tier is configured and within quota under this app's `local_only` policy |
+| `ai.generate({ prompt, system?, tier?, schema?, blobs?, max_tokens? })` | Generates text or schema-validated JSON via the Homestead AI service (`blobs` passed by `"blobs/..."` path reference) |
+| `ai.classify({ text, labels, context?, tier? })` | Classifies `text` into one of `labels`, returning `{ label, confidence }` |
+| `ai.extract({ prompt?, text?, blobs?, schema, tier? })` | Extracts structured JSON conforming to `schema`, returning `{ data, tier, provider_kind, usage }` |
 | `log(...)` | Adds a line to the run's log (`console.log` works too) |
 
 **Bridges:** Combine `triggers` + `homestead.links` to wire cross-domain
@@ -209,11 +219,17 @@ their own writes, and chained trigger depth is capped at `4`, multi-app bridge
 graphs cannot spin into infinite loops.
 
 **Sandbox:** each run gets a fresh QuickJS engine with no file system or
-network, 64 MB of memory and 10 seconds. A run is capped at 5,000
-`homestead` calls and 500 log lines. Runs are listed at
-`GET /v1/apps/{id}/runs` (the latest 200 per app). A trigger or schedule
-run that fails is tried once more (`event.attempt` is 2); if that fails too,
-admins get a note in their feed, at most once a day per handler.
+network, 64 MB of memory, and a 10-second JS execution guard. Blocking
+`homestead.ai.*` calls have their own bounded I/O timeout (45s for local
+`vision`/`smart`, 20s for `fast`/cloud) excluded from JS CPU time, and each run
+is capped at 3 AI generation calls (`available`/`capabilities` do not count),
+5,000 total `homestead` calls, and 500 log lines. Background triggers run in a
+bounded concurrent worker pool (4 workers, max 2 concurrent background runs per
+app) while interactive `from_pages` runs execute directly without queueing
+behind background triggers. Runs are listed at `GET /v1/apps/{id}/runs` (the
+latest 200 per app). A trigger or schedule run that fails is tried once more
+(`event.attempt` is 2); if that fails too, admins get a note in their feed, at
+most once a day per handler.
 
 ## The page SDK and UI kit
 
@@ -248,6 +264,9 @@ img.src = hs.blobs.url(blob.path);   // signed, so it works in <img>
 | `blobs.get(path)`, `blobs.url(path)`, `blobs.upload(file)`, `blobs.download(path)`, `blobs.downloadText(path)`, `blobs.delete(path)` | Full file metadata, signed URLs, uploads, downloads, and deletion |
 | `surfaces.publish(surface, opts)`, `surfaces.get(share)` | Publish or inspect guest shares directly from pages |
 | `notify(people, message, opts)` | Queue notifications from pages (requires `notifications:write`) |
+| `ai.capabilities()`, `ai.available()` | Check live AI availability, tiers, `local_only`, and `remaining_today` (`GET /v1/ai/capabilities`) |
+| `ai.generate(req)`, `ai.stream(req, onDelta?, opts?)` | Run JSON or SSE streaming AI generation (`POST /v1/ai:generate`; supports `AbortSignal`) |
+| `ai.classify(req)`, `ai.extract(req)` | Structured enum classification and JSON schema extraction built on `POST /v1/ai:generate` |
 | `share.content()`, `share.respond(value)` | On a shared page (opened with `?share=`); `share` is `null` otherwise |
 | `hub`, `token()` | The hub's address and the current token |
 
@@ -355,13 +374,17 @@ records seeded into any registered collections with compatible schemas), for
 building and previewing apps without touching real data.
 
 ```
-POST /v1/sandboxes {"copy_apps": true, "sample_data": true}
+POST /v1/sandboxes {"copy_apps": true, "sample_data": true, "ai_mode": "stub"}
 → {"id": "sb…", "api_base": "{hub}/sandboxes/sb…/v1", "token": "hss_…",
-   "preview_origin": "http://<app>--sb….apps.localhost:8787"}
+   "preview_origin": "http://<app>--sb….apps.localhost:8787", "ai_mode": "stub"}
 ```
 
 - It's a full hub of its own, in memory: its own data, apps, schemas, bindings,
   runtime and tokens.
+- `ai_mode` defaults to `"stub"` (offline deterministic schema-conforming stubs,
+  `provider_kind: "sandbox_stub"`). Opting into `"ai_mode": "live"` delegates to
+  the Homestead's configured AI provider with a hard 5-call lifetime cap while
+  still isolating blobs and policies to the sandbox's own store.
 - `copy_apps` installs the real Homestead's apps and bindings (code/schemas
   only, never real data), so an upgrade or bridge can be tried against them.
 - Pages preview on `<app>--<sandbox>.apps.<host>`.
@@ -441,11 +464,14 @@ version binding.
 
 | Scope | Routes |
 | --- | --- |
+| `ai:use`, `ai:vision` | `GET /v1/ai/capabilities`, `POST /v1/ai:generate` (JSON or `stream: true` SSE with `delta`/`done`/`error` events; see [App AI Service](./app-ai-service.md)) |
 | `proposals:write` / `:read` | `POST /v1/proposals`, `GET /v1/proposals`, `GET /v1/proposals/{id}`, and `:reject` on its own proposals to withdraw |
 | `sandboxes:write` | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `DELETE /v1/sandboxes/{id}`, and everything under `/sandboxes/{id}/` |
 | `schema:read` | MCP schema/meshing inspection tools (`GET /v1/types` needs no scope) |
 
 **Admin only:** `GET/PATCH /v1/homestead`, `GET /v1/homestead/stats`,
+`GET/PATCH /v1/homestead/ai-settings`, `GET /v1/homestead/ai-models`,
+`POST /v1/homestead/ai-settings:test`, `GET/PATCH /v1/apps/{id}/ai-policy`,
 `/v1/apps…` (install, preview, versions, runs, rollback, uninstall, export,
 issue tokens), `/v1/bindings…`, `/v1/types` (POST), `/v1/invites`,
 `/v1/people/{p}/devices` and `/passkeys`, `GET /v1/auth-events`,

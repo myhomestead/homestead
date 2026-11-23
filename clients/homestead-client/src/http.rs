@@ -332,4 +332,100 @@ impl Http {
         }
         unreachable!("returns within two attempts")
     }
+
+    /// Sends a JSON POST expecting `text/event-stream` using the long-timeout
+    /// client (`long`), with single 401 refresh retry and `X-Homestead-Schema-Version`.
+    /// Dispatches each complete SSE `(event_name, data)` frame to `on_event`.
+    pub fn post_sse_long(
+        &self,
+        path: &str,
+        body: &Value,
+        on_event: &mut dyn FnMut(&str, &str) -> Result<()>,
+    ) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+
+        let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
+        for attempt in 0..2 {
+            let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
+            let req = self
+                .with_schema_header(
+                    self.long
+                        .post(&url)
+                        .set("authorization", &format!("Bearer {}", s.access)),
+                )
+                .set("accept", "text/event-stream");
+            match req.send_json(body.clone()) {
+                Ok(r) => {
+                    let mut reader = BufReader::new(r.into_reader());
+                    let mut line = String::new();
+                    let mut event_name = String::new();
+                    let mut data_lines: Vec<String> = Vec::new();
+
+                    let flush = |event_name: &mut String,
+                                 data_lines: &mut Vec<String>,
+                                 on_event: &mut dyn FnMut(&str, &str) -> Result<()>|
+                     -> Result<()> {
+                        if data_lines.is_empty() && event_name.is_empty() {
+                            return Ok(());
+                        }
+                        let evt = if event_name.is_empty() {
+                            "message".to_string()
+                        } else {
+                            std::mem::take(event_name)
+                        };
+                        let data = data_lines.join("\n");
+                        data_lines.clear();
+                        if !data.is_empty() {
+                            on_event(&evt, &data)?;
+                        }
+                        Ok(())
+                    };
+
+                    loop {
+                        line.clear();
+                        let n = reader
+                            .read_line(&mut line)
+                            .map_err(|e| unreachable(&s.hub, e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            flush(&mut event_name, &mut data_lines, on_event)?;
+                            continue;
+                        }
+                        if trimmed.starts_with(':') {
+                            continue;
+                        }
+                        if let Some((field, raw_val)) = trimmed.split_once(':') {
+                            let val = raw_val.strip_prefix(' ').unwrap_or(raw_val);
+                            match field {
+                                "event" => event_name = val.to_string(),
+                                "data" => data_lines.push(val.to_string()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    flush(&mut event_name, &mut data_lines, on_event)?;
+                    return Ok(());
+                }
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    s = self.refresh(&s.access)?;
+                }
+                Err(ureq::Error::Status(401, _)) => {
+                    self.clear();
+                    return Err(signed_out("signed out: the Homestead ended this sign-in"));
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let v: Value = r.into_json().unwrap_or(Value::Null);
+                    return Err(HomesteadError::Refused {
+                        status: code,
+                        detail: detail_of(&v),
+                    });
+                }
+                Err(e) => return Err(unreachable(&s.hub, e)),
+            }
+        }
+        unreachable!("returns within two attempts")
+    }
 }

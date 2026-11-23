@@ -20,7 +20,21 @@
       ]
     }
   ],
-  "permissions": ["grocery_items:write"],
+  "permissions": ["grocery_items:write", "ai:use"],
+  "ai": {
+    "required": false,
+    "tiers": ["fast"],
+    "reason": "Automatically suggests the grocery aisle when you add an item."
+  },
   "extensions": [],
-  "pages": { "entry": "index.html" }
+  "pages": { "entry": "index.html" },
+  "handlers": [
+    {
+      "id": "categorize",
+      "file": "handlers/categorize.js",
+      "triggers": [
+        { "collection": "grocery_items", "on": ["create"] }
+      ]
+    }
+  ]
 }
