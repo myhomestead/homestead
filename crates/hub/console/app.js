@@ -1025,6 +1025,81 @@ async function personView(id) {
 
 // ---------- apps ----------
 
+function separateCollectionName(appKey, collName) {
+  let ns = String(appKey || "app").toLowerCase().replace(/[^a-z0-9_]/g, "_");
+  if (!/^[a-z]/.test(ns)) ns = `a${ns}`;
+  const full = `${ns}_${collName}`;
+  if (full.length <= 48) return full;
+  if (collName.length + 2 <= 48) {
+    let prefix = ns.slice(0, 47 - collName.length).replace(/_+$/, "");
+    if (!prefix) prefix = "a";
+    return `${prefix}_${collName}`;
+  }
+  let prefix = ns.slice(0, 8).replace(/_+$/, "") || "a";
+  return `${prefix}_${collName.slice(0, 47 - prefix.length)}`;
+}
+
+function collectionApprovalSection(appKey, collections, overlapSuggestions, allowChoice) {
+  const colls = Array.isArray(collections) ? collections : [];
+  if (!colls.length) return { el: null, resolutions: () => ({}) };
+  const sugByColl = new Map(
+    (Array.isArray(overlapSuggestions) ? overlapSuggestions : []).map((s) => [s.app_collection, s]),
+  );
+  const picks = new Map();
+  const items = colls.map((c) => {
+    const fieldNames = (c.fields || []).map((f) => f.name).filter(Boolean);
+    const desc = [
+      c.description || "",
+      fieldNames.length ? `Fields: ${fieldNames.join(", ")}` : "",
+    ].filter(Boolean).join(" · ");
+    const sug = sugByColl.get(c.name);
+    let choiceEl = null;
+    if (sug && allowChoice) {
+      const groupName = `overlap-${appKey}-${c.name}`;
+      const shareRadio = h("input", { type: "radio", name: groupName, value: "share", checked: true });
+      const separateRadio = h("input", { type: "radio", name: groupName, value: "separate" });
+      picks.set(c.name, { shareRadio, sug });
+      choiceEl = h("div", { style: "margin: 8px 0 4px" },
+        h("label", { class: "choice" },
+          shareRadio,
+          h("span", {},
+            h("strong", {}, `Share with ${sug.target_collection}`),
+            h("div", { class: "muted" }, sug.summary || `Combines with your Homestead's existing ${sug.target_collection} collection.`))),
+        h("label", { class: "choice" },
+          separateRadio,
+          h("span", {},
+            h("strong", {}, "Keep separate"),
+            h("div", { class: "muted" }, "Creates its own separate collection in your Homestead."))));
+    }
+    return h("li", { style: "margin-bottom: 8px" },
+      h("strong", {}, c.name),
+      desc ? h("div", { class: "muted" }, desc) : null,
+      choiceEl);
+  });
+  const el = h("div", { style: "margin: 12px 0" },
+    h("p", {}, "Collections this app defines:"),
+    h("ul", {}, ...items));
+  const resolutions = () => {
+    const out = {};
+    for (const [collName, { shareRadio, sug }] of picks.entries()) {
+      if (shareRadio.checked) {
+        out[collName] = {
+          mode: "bind_existing",
+          target_collection: sug.target_collection,
+          field_map: sug.field_map || {},
+        };
+      } else {
+        out[collName] = {
+          mode: "create_separate",
+          target_name: separateCollectionName(appKey, collName),
+        };
+      }
+    }
+    return out;
+  };
+  return { el, resolutions };
+}
+
 async function appsView() {
   const [appsRes, approvalsRes, examplesRes] = await Promise.all([
     api("GET", "apps"),
@@ -1054,20 +1129,33 @@ async function appsView() {
     h("h1", {}, "Apps"),
     waiting.length ? h("div", {},
       h("h2", {}, "Waiting for you"),
-      ...waiting.map((a) => h("div", { class: "card" },
-        h("p", {}, h("strong", {}, a.display_name), ` · ${a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "unverified app"} · asked by ${a.requested_by.replace("people/", "")}`),
-        h("p", {}, "It wants to:"),
-        h("ul", {}, ...a.permissions.map((p) => h("li", {}, p))),
-        a.approved_scopes.length ? h("p", { class: "muted" }, `Already allowed: ${a.approved_scopes.join(", ")}`) : null,
-        h("p", { class: "muted" }, "Allowing it lets everyone in the family connect it. It acts for whoever connects it, never more than they could do."),
-        h("div", { class: "row" },
-          h("button", { class: "primary", onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:approve`); route(); }) }, "Allow for the family"),
-          h("button", { onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:decline`); route(); }) }, "Don't allow"))))) : null,
+      ...waiting.map((a) => {
+        const schemaPicker = collectionApprovalSection(a.app_key, a.collections, a.overlap_suggestions, true);
+        const originText = a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "connected app";
+        return h("div", { class: "card" },
+          h("p", {}, h("strong", {}, a.display_name), ` · ${originText} · asked by ${a.requested_by.replace("people/", "")}`),
+          h("p", {}, "It wants to:"),
+          h("ul", {}, ...a.permissions.map((p) => h("li", {}, p))),
+          schemaPicker.el,
+          a.approved_scopes.length ? h("p", { class: "muted" }, `Already allowed: ${a.approved_scopes.join(", ")}`) : null,
+          h("p", { class: "muted" }, "Allowing it lets everyone in the family connect it. It acts for whoever connects it, never more than they could do."),
+          h("div", { class: "row" },
+            h("button", {
+              class: "primary",
+              onclick: action(async () => {
+                const collection_resolutions = schemaPicker.resolutions();
+                const payload = Object.keys(collection_resolutions).length ? { collection_resolutions } : {};
+                await api("POST", `app-approvals/${a.app_key}:approve`, payload);
+                route();
+              }),
+            }, "Allow for the family"),
+            h("button", { onclick: action(async () => { await api("POST", `app-approvals/${a.app_key}:decline`, {}); route(); }) }, "Don't allow")));
+      })) : null,
     connected.length ? h("div", {},
       h("h2", {}, "Phone and web apps"),
       h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...connected.map((a) => h("tr", {},
         h("td", {}, a.display_name),
-        h("td", { class: "muted" }, a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "Unverified"),
+        h("td", { class: "muted" }, a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "Connected app"),
         h("td", { class: "muted" }, a.permissions.join("; ")),
         h("td", {}, h("button", { class: "danger", onclick: action(async () => {
           if (!confirm(`Remove ${a.display_name}? Everyone's connections to it stop.`)) return;
@@ -1828,14 +1916,27 @@ async function authorizeView(id) {
 async function connectAppView(id, req) {
   const admin = state.me.role === "admin";
   const out = h("div");
+  const schemaPicker = collectionApprovalSection(
+    req.app_key || req.client_id,
+    req.collections,
+    req.overlap_suggestions,
+    admin && req.household !== "ready",
+  );
   const decide = (what) => action(async () => {
-    const r = await api("POST", `oauth-requests/${id}:${what}`, {});
+    const payload = {};
+    if (what === "approve") {
+      const collection_resolutions = schemaPicker.resolutions();
+      if (Object.keys(collection_resolutions).length) {
+        payload.collection_resolutions = collection_resolutions;
+      }
+    }
+    const r = await api("POST", `oauth-requests/${id}:${what}`, payload);
     out.replaceChildren(h("p", {}, what === "approve" ? "Connected. You can go back to the app." : "Not connected."));
     location.href = r.redirect_uri;
   });
-  const who = req.verified
+  const who = req.publisher
     ? h("p", { class: "muted" }, `From ${req.publisher}`)
-    : h("p", { class: "banner warn" }, "Unverified app: it didn't say who publishes it. Only continue if you're testing an app you're building.");
+    : null;
   const household = {
     ready: null,
     pending: h("p", { class: "banner" }, "An admin hasn't allowed this app yet. You can connect now; it starts working once they do."),
@@ -1855,6 +1956,7 @@ async function connectAppView(id, req) {
       who,
       h("p", {}, h("strong", {}, req.client_name), " wants to use ", h("strong", {}, state.homestead.display_name || "your Homestead"), " as you. It will be able to:"),
       h("ul", {}, ...req.permissions.map((p) => h("li", {}, p))),
+      schemaPicker.el,
       h("p", { class: "muted" }, "It can never do more than you can."),
       household,
       h("p", { class: "muted" }, `Signing in finishes in ${req.redirect_host}.`),

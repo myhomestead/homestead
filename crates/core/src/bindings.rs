@@ -106,9 +106,12 @@ pub enum CollectionResolution {
         #[serde(default)]
         field_map: BTreeMap<String, String>,
     },
-    /// Creates a distinct household collection named `target_name` and binds
-    /// `(app_id, name)` to it.
-    CreateSeparate { target_name: String },
+    /// Creates a distinct household collection named `target_name` (or an
+    /// auto-derived `<app_ns>_<name>` if omitted/empty) and binds `(app_id, name)` to it.
+    CreateSeparate {
+        #[serde(default)]
+        target_name: String,
+    },
 }
 
 struct FilterValidator;
@@ -542,15 +545,22 @@ pub(crate) fn provision_app_collections_conn(
     for (idx, spec) in normalized.iter().enumerate() {
         match resolutions.get(&spec.name) {
             Some(CollectionResolution::CreateSeparate { target_name }) => {
-                schema::validate_collection_name(target_name)?;
-                if !taken_names.insert(target_name.clone()) {
-                    return Err(Error::AlreadyExists(format!(
-                        "collection \"{target_name}\" already exists"
-                    )));
-                }
+                let chosen = if target_name.is_empty() {
+                    let name = sanitized_prefixed_name(app_id, &spec.name, &taken_names);
+                    taken_names.insert(name.clone());
+                    name
+                } else {
+                    schema::validate_collection_name(target_name)?;
+                    if !taken_names.insert(target_name.clone()) {
+                        return Err(Error::AlreadyExists(format!(
+                            "collection \"{target_name}\" already exists"
+                        )));
+                    }
+                    target_name.clone()
+                };
                 actions[idx] = Some(PlannedAction::Create {
                     spec: spec.clone(),
-                    target_name: target_name.clone(),
+                    target_name: chosen,
                 });
             }
             Some(CollectionResolution::BindExisting {
@@ -1342,6 +1352,569 @@ pub fn snapshot_matches_binding(binding: &Binding, snapshot: &Value) -> Result<b
         None => Ok(true),
         Some(expr) => filter::eval_str(expr, snapshot),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Schema Overlap Detection (Task 04)
+// ---------------------------------------------------------------------------
+
+/// A detected overlap between an app's declared collection and an existing
+/// household collection, with a ready-to-use `field_map` and a plain-language
+/// summary for the household admin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OverlapSuggestion {
+    pub app_collection: String,
+    pub target_collection: String,
+    pub score: f64,
+    pub reason: String,
+    pub field_map: BTreeMap<String, String>,
+    pub summary: String,
+}
+
+const OVERLAP_THRESHOLD: f64 = 0.45;
+
+const COLLECTION_SYNONYM_GROUPS: &[&[&str]] = &[
+    &[
+        "task",
+        "chore",
+        "todo",
+        "to_do",
+        "action",
+        "errand",
+        "checklist",
+        "reminder",
+    ],
+    &[
+        "grocery",
+        "grocery_item",
+        "shopping",
+        "shopping_item",
+        "shopping_list",
+        "pantry",
+        "pantry_item",
+    ],
+    &["recipe", "meal", "dish", "cookbook"],
+    &[
+        "event",
+        "calendar",
+        "calendar_event",
+        "appointment",
+        "schedule",
+    ],
+    &["photo", "picture", "image", "snapshot", "album_item"],
+    &[
+        "receipt",
+        "expense",
+        "purchase",
+        "bill",
+        "invoice",
+        "transaction",
+        "spending",
+    ],
+    &["note", "document", "doc", "memo", "journal", "page"],
+    &["place", "location", "spot", "address", "venue"],
+    &["med", "medication", "medicine", "prescription", "dose"],
+    &["book", "reading", "library_item"],
+    &["workout", "exercise", "run", "fitness"],
+];
+
+const FIELD_SYNONYM_GROUPS: &[(&str, bool, &[&str])] = &[
+    // (group_name, is_generic, synonyms)
+    (
+        "title",
+        true,
+        &[
+            "title", "name", "label", "subject", "heading", "summary", "item", "task", "chore",
+        ],
+    ),
+    (
+        "notes",
+        true,
+        &[
+            "notes",
+            "note",
+            "description",
+            "desc",
+            "body",
+            "details",
+            "caption",
+            "comment",
+            "memo",
+            "instructions",
+            "directions",
+            "steps",
+        ],
+    ),
+    (
+        "tags",
+        true,
+        &["tags", "tag", "labels", "categories", "keywords"],
+    ),
+    (
+        "done",
+        false,
+        &[
+            "done",
+            "completed",
+            "complete",
+            "checked",
+            "finished",
+            "is_done",
+            "bought",
+            "purchased",
+        ],
+    ),
+    (
+        "due",
+        false,
+        &[
+            "due",
+            "due_time",
+            "due_date",
+            "deadline",
+            "scheduled_time",
+            "when",
+            "start_time",
+            "event_time",
+            "date",
+        ],
+    ),
+    ("end", false, &["end", "end_time", "finish_time"]),
+    (
+        "amount",
+        false,
+        &["amount", "total", "price", "cost", "subtotal", "value"],
+    ),
+    (
+        "photo",
+        false,
+        &[
+            "photo",
+            "blob",
+            "image",
+            "picture",
+            "file",
+            "attachment",
+            "media",
+        ],
+    ),
+    (
+        "list",
+        false,
+        &[
+            "list", "category", "group", "aisle", "section", "bucket", "folder", "kind", "type",
+        ],
+    ),
+    (
+        "quantity",
+        false,
+        &["quantity", "qty", "count", "servings", "portions"],
+    ),
+    (
+        "assignee",
+        false,
+        &["assignee", "assigned_to", "person", "member", "author"],
+    ),
+    (
+        "merchant",
+        false,
+        &["merchant", "store", "vendor", "shop", "payee"],
+    ),
+    ("ingredients", false, &["ingredients"]),
+    ("url", false, &["url", "link", "source_url", "website"]),
+    ("location", false, &["location", "place", "address"]),
+];
+
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "is",
+    "it", "its", "of", "on", "or", "our", "that", "the", "their", "this", "to", "with", "your",
+];
+
+fn singularize_word(word: &str) -> String {
+    let w = word.to_ascii_lowercase();
+    if w.len() > 4 && w.ends_with("ies") {
+        return format!("{}y", &w[..w.len() - 3]);
+    }
+    if w.len() > 4
+        && (w.ends_with("ches")
+            || w.ends_with("shes")
+            || w.ends_with("xes")
+            || w.ends_with("zes")
+            || w.ends_with("sses"))
+    {
+        return w[..w.len() - 2].to_string();
+    }
+    if w.len() > 3 && w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") {
+        return w[..w.len() - 1].to_string();
+    }
+    w
+}
+
+fn singularize_ident(ident: &str) -> String {
+    let parts: Vec<String> = ident
+        .split('_')
+        .filter(|p| !p.is_empty())
+        .map(singularize_word)
+        .collect();
+    parts.join("_")
+}
+
+fn tokenize_text(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(singularize_word)
+        .filter(|w| !STOP_WORDS.contains(&w.as_str()))
+        .collect()
+}
+
+fn collection_synonym_group(name: &str) -> Option<(usize, bool)> {
+    let norm = singularize_ident(name);
+    for (idx, group) in COLLECTION_SYNONYM_GROUPS.iter().enumerate() {
+        if group.contains(&norm.as_str()) {
+            return Some((idx, true));
+        }
+    }
+    // Check last noun token (e.g. `family_chores` -> `chore`)
+    if let Some(last) = norm.rsplit('_').next() {
+        for (idx, group) in COLLECTION_SYNONYM_GROUPS.iter().enumerate() {
+            if group.contains(&last) {
+                return Some((idx, false));
+            }
+        }
+    }
+    None
+}
+
+fn field_synonym_group(name: &str) -> Option<(usize, bool)> {
+    let lower = name.to_ascii_lowercase();
+    let sing = singularize_ident(&lower);
+    for (idx, (_, is_generic, group)) in FIELD_SYNONYM_GROUPS.iter().enumerate() {
+        if group.contains(&lower.as_str()) || group.contains(&sing.as_str()) {
+            return Some((idx, *is_generic));
+        }
+    }
+    None
+}
+
+fn name_similarity(a: &str, b: &str) -> (f64, &'static str) {
+    let a_low = a.to_ascii_lowercase();
+    let b_low = b.to_ascii_lowercase();
+    if a_low == b_low {
+        return (1.0, "exact collection name match");
+    }
+    let a_sing = singularize_ident(&a_low);
+    let b_sing = singularize_ident(&b_low);
+    if a_sing == b_sing {
+        return (0.98, "matching collection name");
+    }
+    if let (Some((ga, direct_a)), Some((gb, direct_b))) = (
+        collection_synonym_group(&a_low),
+        collection_synonym_group(&b_low),
+    ) {
+        if ga == gb {
+            let score = if direct_a && direct_b { 0.85 } else { 0.78 };
+            return (score, "similar collection type");
+        }
+    }
+    let a_tokens: HashSet<String> = a_sing
+        .split('_')
+        .filter(|s| s.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    let b_tokens: HashSet<String> = b_sing
+        .split('_')
+        .filter(|s| s.len() >= 3)
+        .map(str::to_string)
+        .collect();
+    if !a_tokens.is_empty() && !b_tokens.is_empty() {
+        let shared = a_tokens.intersection(&b_tokens).count();
+        if shared > 0 {
+            let union = a_tokens.union(&b_tokens).count();
+            let jaccard = shared as f64 / union as f64;
+            let containment = shared as f64 / a_tokens.len().min(b_tokens.len()) as f64;
+            let score = (0.45 + 0.30 * jaccard.max(containment * 0.85)).min(0.75);
+            return (score, "overlapping collection name");
+        }
+    }
+    (0.0, "")
+}
+
+/// Returns `(compatible, exact_kind)` for mapping an app field to a target field.
+fn kinds_compatible(a: &schema::Kind, b: &schema::Kind) -> (bool, bool) {
+    use schema::Kind;
+    match (a, b) {
+        (Kind::String, Kind::String)
+        | (Kind::Number, Kind::Number)
+        | (Kind::Bool, Kind::Bool)
+        | (Kind::Timestamp, Kind::Timestamp)
+        | (Kind::Money, Kind::Money) => (true, true),
+        (Kind::Enum { .. }, Kind::Enum { .. }) => (true, true),
+        (Kind::String, Kind::Enum { .. }) | (Kind::Enum { .. }, Kind::String) => (true, false),
+        (Kind::Reference { collection: c1 }, Kind::Reference { collection: c2 }) => {
+            (c1 == c2, c1 == c2)
+        }
+        (Kind::Array { of: a }, Kind::Array { of: b }) => kinds_compatible(a, b),
+        (Kind::Object { .. }, Kind::Object { .. }) => (true, true),
+        _ => (false, false),
+    }
+}
+
+/// Returns `(field_score, is_non_generic)` if `app_field` can map onto `target_field`.
+fn field_similarity(app_field: &schema::Field, target_field: &schema::Field) -> Option<(f64, bool)> {
+    let (compat, exact_kind) = kinds_compatible(&app_field.kind, &target_field.kind);
+    if !compat {
+        return None;
+    }
+    let kind_factor = if exact_kind { 1.0 } else { 0.85 };
+    let a_low = app_field.name.to_ascii_lowercase();
+    let b_low = target_field.name.to_ascii_lowercase();
+
+    if a_low == b_low {
+        let non_generic = field_synonym_group(&a_low).is_none_or(|(_, g)| !g);
+        return Some((1.0 * kind_factor, non_generic));
+    }
+    if singularize_ident(&a_low) == singularize_ident(&b_low) {
+        let non_generic = field_synonym_group(&a_low).is_none_or(|(_, g)| !g);
+        return Some((0.90 * kind_factor, non_generic));
+    }
+    if let (Some((ga, gen_a)), Some((gb, _))) =
+        (field_synonym_group(&a_low), field_synonym_group(&b_low))
+    {
+        if ga == gb {
+            return Some((0.80 * kind_factor, !gen_a));
+        }
+    }
+
+    // Description overlap between compatible fields.
+    if !app_field.description.is_empty() || !target_field.description.is_empty() {
+        let mut a_desc = tokenize_text(&app_field.description);
+        for tok in tokenize_text(&app_field.name) {
+            a_desc.insert(tok);
+        }
+        let mut b_desc = tokenize_text(&target_field.description);
+        for tok in tokenize_text(&target_field.name) {
+            b_desc.insert(tok);
+        }
+        let shared = a_desc.intersection(&b_desc).count();
+        if shared >= 2 {
+            let union = a_desc.union(&b_desc).count().max(1);
+            let score = (0.50 + 0.20 * (shared as f64 / union as f64)).min(0.65) * kind_factor;
+            return Some((score, true));
+        }
+    }
+    None
+}
+
+fn build_overlap_summary(
+    target_collection: &str,
+    matched_pairs: &[(String, String)],
+    extra_fields: &[String],
+) -> String {
+    let mut parts = Vec::new();
+    if !matched_pairs.is_empty() {
+        let mapped: Vec<String> = matched_pairs
+            .iter()
+            .map(|(a, t)| {
+                if a == t {
+                    a.clone()
+                } else {
+                    format!("{a} -> {t}")
+                }
+            })
+            .collect();
+        parts.push(mapped.join(", "));
+    }
+    if !extra_fields.is_empty() {
+        parts.push(format!("extra fields: {}", extra_fields.join(", ")));
+    }
+    if parts.is_empty() {
+        format!("Matches existing \"{target_collection}\" collection.")
+    } else {
+        format!(
+            "Shares existing \"{target_collection}\" ({}).",
+            parts.join("; ")
+        )
+    }
+}
+
+fn evaluate_overlap(
+    app_ns: &str,
+    app_coll: &Collection,
+    target: &Collection,
+) -> Option<OverlapSuggestion> {
+    let (n_score, n_reason) = name_similarity(&app_coll.name, &target.name);
+    let (t_score, t_reason) = name_similarity(&app_coll.type_name, &target.type_name);
+    let t_weighted = t_score * 0.96;
+    let (name_score, name_reason) = if t_weighted > n_score {
+        (t_weighted, t_reason)
+    } else {
+        (n_score, n_reason)
+    };
+
+    // Rank all compatible (app_field, target_field) candidate matches.
+    let mut candidates: Vec<(f64, bool, usize, usize)> = Vec::new();
+    for (ai, af) in app_coll.fields.iter().enumerate() {
+        for (ti, tf) in target.fields.iter().enumerate() {
+            if let Some((fscore, non_generic)) = field_similarity(af, tf) {
+                if fscore >= 0.50 {
+                    candidates.push((fscore, non_generic, ai, ti));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| app_coll.fields[a.2].name.cmp(&app_coll.fields[b.2].name))
+            .then_with(|| target.fields[a.3].name.cmp(&target.fields[b.3].name))
+    });
+
+    let mut used_app: HashSet<usize> = HashSet::new();
+    let mut used_target: HashSet<usize> = HashSet::new();
+    let mut matched_score_sum = 0.0f64;
+    let mut non_generic_matches = 0usize;
+    let mut matched_by_app: HashMap<usize, usize> = HashMap::new();
+
+    for (fscore, non_generic, ai, ti) in candidates {
+        if used_app.contains(&ai) || used_target.contains(&ti) {
+            continue;
+        }
+        used_app.insert(ai);
+        used_target.insert(ti);
+        matched_score_sum += fscore;
+        if non_generic {
+            non_generic_matches += 1;
+        }
+        matched_by_app.insert(ai, ti);
+    }
+
+    let app_field_count = app_coll.fields.len().max(1);
+    let field_ratio = matched_score_sum / app_field_count as f64;
+    let matched_count = matched_by_app.len();
+
+    // Collection description bonus if descriptions share meaningful domain words.
+    let desc_bonus = if !app_coll.description.is_empty() && !target.description.is_empty() {
+        let a_tok = tokenize_text(&app_coll.description);
+        let b_tok = tokenize_text(&target.description);
+        let shared = a_tok.intersection(&b_tok).count();
+        if shared >= 2 {
+            0.15
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    // Guard against false positives when names don't match and only generic fields match.
+    let mut score = if name_score > 0.0 {
+        0.55 * name_score + 0.45 * field_ratio + desc_bonus
+    } else if matched_count >= 2 && field_ratio >= 0.65 && (non_generic_matches >= 1 || matched_count >= 3) {
+        (field_ratio * 0.75 + desc_bonus).min(0.85)
+    } else {
+        0.45 * field_ratio + desc_bonus
+    };
+
+    // Slightly penalize unmapped required target fields so better-fitting targets win.
+    let unmapped_required = target
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(ti, f)| f.required && !used_target.contains(ti))
+        .count();
+    score = (score - 0.10 * unmapped_required as f64).clamp(0.0, 1.0);
+
+    if score < OVERLAP_THRESHOLD {
+        return None;
+    }
+
+    let mut field_map = BTreeMap::new();
+    let mut matched_pairs = Vec::new();
+    let mut extra_fields = Vec::new();
+
+    for (ai, af) in app_coll.fields.iter().enumerate() {
+        if let Some(&ti) = matched_by_app.get(&ai) {
+            let target_name = target.fields[ti].name.clone();
+            field_map.insert(af.name.clone(), target_name.clone());
+            matched_pairs.push((af.name.clone(), target_name));
+        } else {
+            field_map.insert(af.name.clone(), format!("ext.{app_ns}.{}", af.name));
+            extra_fields.push(af.name.clone());
+        }
+    }
+
+    let reason = if name_score > 0.0 && matched_count > 0 {
+        format!(
+            "{name_reason} and {matched_count}/{} compatible fields",
+            app_coll.fields.len()
+        )
+    } else if name_score > 0.0 {
+        name_reason.to_string()
+    } else {
+        format!(
+            "{matched_count}/{} compatible fields with \"{}\"",
+            app_coll.fields.len(),
+            target.name
+        )
+    };
+
+    let summary = build_overlap_summary(&target.name, &matched_pairs, &extra_fields);
+
+    Some(OverlapSuggestion {
+        app_collection: app_coll.name.clone(),
+        target_collection: target.name.clone(),
+        score: (score * 1000.0).round() / 1000.0,
+        reason,
+        field_map,
+        summary,
+    })
+}
+
+/// Compares each declared collection against existing household collections
+/// (skipping `"people"`), returning the best overlap suggestion per overlapping
+/// declared collection with a ready-to-use `field_map` and plain-language summary.
+pub fn suggest_overlaps(
+    store: &store::Store,
+    app_id: &str,
+    declared: &[Collection],
+) -> Result<Vec<OverlapSuggestion>> {
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let existing = store.collections()?;
+    let candidates: Vec<&Collection> = existing.iter().filter(|c| c.name != "people").collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let app_ns = sanitize_namespace(app_id);
+    let mut suggestions = Vec::new();
+    for app_coll in declared {
+        let mut best: Option<OverlapSuggestion> = None;
+        for target in &candidates {
+            if let Some(sug) = evaluate_overlap(&app_ns, app_coll, target) {
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => {
+                        sug.score > prev.score
+                            || (sug.score == prev.score
+                                && sug.target_collection < prev.target_collection)
+                    }
+                };
+                if replace {
+                    best = Some(sug);
+                }
+            }
+        }
+        if let Some(sug) = best {
+            suggestions.push(sug);
+        }
+    }
+    suggestions.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.app_collection.cmp(&b.app_collection))
+            .then_with(|| a.target_collection.cmp(&b.target_collection))
+    });
+    Ok(suggestions)
 }
 
 #[cfg(test)]
@@ -2211,5 +2784,306 @@ mod tests {
         unfiltered.filter = None;
         assert!(record_matches_binding(&unfiltered, &make(Some("Groceries"))).unwrap());
         assert!(record_matches_binding(&unfiltered, &make(None)).unwrap());
+    }
+
+    #[test]
+    fn suggest_overlaps_exact_name_match() {
+        let store = Store::open_in_memory().unwrap();
+        let existing = Collection {
+            name: "recipes".into(),
+            type_name: "recipe".into(),
+            id_prefix: "rp".into(),
+            description: "Family recipes".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: "Recipe title".into(),
+                },
+                Field {
+                    name: "instructions".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "servings".into(),
+                    kind: Kind::Number,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        };
+        store.register_collection(&existing, "people/alex").unwrap();
+
+        let declared = vec![Collection {
+            name: "recipes".into(),
+            type_name: "recipe".into(),
+            id_prefix: "rc".into(),
+            description: "My cookbook".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "instructions".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "rating".into(),
+                    kind: Kind::Number,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        }];
+
+        let suggestions = suggest_overlaps(&store, "chef-app-a1b2c3", &declared).unwrap();
+        assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+        let s = &suggestions[0];
+        assert_eq!(s.app_collection, "recipes");
+        assert_eq!(s.target_collection, "recipes");
+        assert!(s.score >= 0.75, "score={}", s.score);
+        assert_eq!(s.field_map.get("title").map(String::as_str), Some("title"));
+        assert_eq!(
+            s.field_map.get("instructions").map(String::as_str),
+            Some("instructions")
+        );
+        assert_eq!(
+            s.field_map.get("rating").map(String::as_str),
+            Some("ext.chef_app_a1b2c3.rating")
+        );
+        assert!(s.summary.contains("recipes"), "{}", s.summary);
+        assert!(s.summary.contains("rating"), "{}", s.summary);
+    }
+
+    #[test]
+    fn suggest_overlaps_synonym_collection_and_fields() {
+        let store = Store::open_in_memory().unwrap();
+        let tasks = Collection {
+            name: "tasks".into(),
+            type_name: "task".into(),
+            id_prefix: "tk".into(),
+            description: "Household tasks".into(),
+            fields: vec![
+                Field {
+                    name: "title".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "done".into(),
+                    kind: Kind::Bool,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "due_time".into(),
+                    kind: Kind::Timestamp,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "list".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        };
+        store.register_collection(&tasks, "people/alex").unwrap();
+
+        let chores = vec![Collection {
+            name: "chores".into(),
+            type_name: "chore".into(),
+            id_prefix: "ch".into(),
+            description: "Family chores".into(),
+            fields: vec![
+                Field {
+                    name: "label".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "completed".into(),
+                    kind: Kind::Bool,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "due_date".into(),
+                    kind: Kind::Timestamp,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "points".into(),
+                    kind: Kind::Number,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        }];
+
+        let suggestions = suggest_overlaps(&store, "chore-buddy", &chores).unwrap();
+        assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+        let s = &suggestions[0];
+        assert_eq!(s.app_collection, "chores");
+        assert_eq!(s.target_collection, "tasks");
+        assert_eq!(s.field_map.get("label").map(String::as_str), Some("title"));
+        assert_eq!(
+            s.field_map.get("completed").map(String::as_str),
+            Some("done")
+        );
+        assert_eq!(
+            s.field_map.get("due_date").map(String::as_str),
+            Some("due_time")
+        );
+        assert_eq!(
+            s.field_map.get("points").map(String::as_str),
+            Some("ext.chore_buddy.points")
+        );
+        assert!(!s.field_map["points"].contains('-'));
+        assert!(s.summary.contains("tasks"), "{}", s.summary);
+    }
+
+    #[test]
+    fn suggest_overlaps_non_overlapping_domain_returns_empty() {
+        let store = Store::open_in_memory().unwrap();
+        let receipts = Collection {
+            name: "receipts".into(),
+            type_name: "receipt".into(),
+            id_prefix: "rc".into(),
+            description: "Store receipts".into(),
+            fields: vec![
+                Field {
+                    name: "merchant".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "total".into(),
+                    kind: Kind::Money,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "purchase_time".into(),
+                    kind: Kind::Timestamp,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "notes".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        };
+        let tasks = tasks_schema();
+        store.register_collection(&receipts, "people/alex").unwrap();
+        store.register_collection(&tasks, "people/alex").unwrap();
+
+        let declared = vec![
+            Collection {
+                name: "plant_waterings".into(),
+                type_name: "plant_watering".into(),
+                id_prefix: "pw".into(),
+                description: "Houseplant watering log".into(),
+                fields: vec![
+                    Field {
+                        name: "plant_name".into(),
+                        kind: Kind::String,
+                        required: true,
+                        description: String::new(),
+                    },
+                    Field {
+                        name: "watered_time".into(),
+                        kind: Kind::Timestamp,
+                        required: false,
+                        description: String::new(),
+                    },
+                    Field {
+                        name: "amount_ml".into(),
+                        kind: Kind::Number,
+                        required: false,
+                        description: String::new(),
+                    },
+                ],
+            },
+            Collection {
+                name: "garden_beds".into(),
+                type_name: "garden_bed".into(),
+                id_prefix: "gb".into(),
+                description: "Backyard garden beds".into(),
+                fields: vec![
+                    Field {
+                        name: "name".into(),
+                        kind: Kind::String,
+                        required: true,
+                        description: String::new(),
+                    },
+                    Field {
+                        name: "notes".into(),
+                        kind: Kind::String,
+                        required: false,
+                        description: String::new(),
+                    },
+                ],
+            },
+        ];
+
+        let suggestions = suggest_overlaps(&store, "plant-pal", &declared).unwrap();
+        assert!(
+            suggestions.is_empty(),
+            "unrelated domains must not trigger overlap suggestions: {suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn suggest_overlaps_skips_people_collection() {
+        let store = Store::open_in_memory().unwrap();
+        let members = vec![Collection {
+            name: "members".into(),
+            type_name: "person".into(),
+            id_prefix: "mb".into(),
+            description: "Family people".into(),
+            fields: vec![
+                Field {
+                    name: "display_name".into(),
+                    kind: Kind::String,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "email".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+                Field {
+                    name: "phone".into(),
+                    kind: Kind::String,
+                    required: false,
+                    description: String::new(),
+                },
+            ],
+        }];
+
+        let suggestions = suggest_overlaps(&store, "club-roster", &members).unwrap();
+        assert!(
+            suggestions.is_empty(),
+            "people collection must always be skipped: {suggestions:?}"
+        );
     }
 }

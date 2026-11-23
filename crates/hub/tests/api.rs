@@ -6368,5 +6368,541 @@ async fn binding_translation_in_quickjs_handlers_and_triggers() {
     assert_eq!(raw_vac.body["ext"]["chore_bot"]["points"], 7);
 }
 
+async fn connect_app_with_payload(
+    hub: &TestHub,
+    client: &str,
+    redirect: &str,
+    scope: &str,
+    who: &str,
+    approve_body: Value,
+) -> (Value, Value) {
+    use base64::Engine;
+    use sha2::Digest;
+    let verifier = "w".repeat(50);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let q = form(&[
+        ("response_type", "code"),
+        ("client_id", client),
+        ("redirect_uri", redirect),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("state", "s1"),
+        ("scope", scope),
+    ]);
+    let req = Request::builder()
+        .uri(format!("/oauth/authorize?{q}"))
+        .header("host", "ellis.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(hub, req).await;
+    assert_eq!(res.status(), StatusCode::FOUND);
+    let location = res.headers()["location"].to_str().unwrap().to_string();
+    let id = location.rsplit('/').next().unwrap().to_string();
+    let request = hub
+        .call(
+            "GET",
+            &format!("/v1/oauth-requests/{id}"),
+            Some(who),
+            &[],
+            None,
+        )
+        .await
+        .body;
+    let r = hub
+        .call(
+            "POST",
+            &format!("/v1/oauth-requests/{id}:approve"),
+            Some(who),
+            &[],
+            Some(approve_body),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let back = r.body["redirect_uri"].as_str().unwrap().to_string();
+    let code = back
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let token_body = form(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("client_id", client),
+        ("redirect_uri", redirect),
+        ("code_verifier", &verifier),
+    ]);
+    let token_res = raw(
+        hub,
+        Request::builder()
+            .method("POST")
+            .uri("/oauth/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(token_body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(token_res.status(), StatusCode::OK);
+    let tokens: Value =
+        serde_json::from_slice(&token_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    (request, tokens)
+}
+
+#[tokio::test]
+async fn native_signin_schema_handshake_share_keep_separate_and_admin_inline() {
+    let (hub, admin) = TestHub::set_up().await;
+    let maya = hub.person(&admin, "maya", "member").await;
+
+    // Seed an existing household `tasks` collection with one record.
+    hub.register_types(&admin, &["tasks"]).await;
+    let r = hub
+        .call(
+            "POST",
+            "/v1/tasks?id=milk",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Buy milk", "done": false, "list": "Groceries"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Invalid registration metadata & invalid scopes are rejected with OAuth 400 errors.
+    let bad_meta = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Bad App",
+                "redirect_uris": ["app.bad:/oauth"],
+                "collections": [{"name": "people", "type_name": "person", "fields": []}]
+            })),
+        )
+        .await;
+    assert_eq!(bad_meta.status, StatusCode::BAD_REQUEST, "{}", bad_meta.body);
+    assert_eq!(bad_meta.body["error"], "invalid_client_metadata");
+
+    let bad_scope = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Bad Scope App",
+                "redirect_uris": ["app.badscope:/oauth"],
+                "scopes": ["undeclared_coll:write"]
+            })),
+        )
+        .await;
+    assert_eq!(bad_scope.status, StatusCode::BAD_REQUEST, "{}", bad_scope.body);
+    assert_eq!(bad_scope.body["error"], "invalid_scope");
+
+    // -----------------------------------------------------------------------
+    // Path 1: Native app (NO website) registers with `chores` -> member Maya
+    // connects -> admin sees `overlap_suggestions` -> approves with SHARE.
+    // -----------------------------------------------------------------------
+    let reg1 = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Chorely Mobile",
+                "redirect_uris": ["app.chorely.mobile:/oauth"],
+                "schema_version": 1,
+                "scopes": ["chores:write"],
+                "collections": [{
+                    "name": "chores",
+                    "type_name": "chore",
+                    "description": "Household chores with points",
+                    "fields": [
+                        {"name": "label", "kind": "string", "required": true},
+                        {"name": "completed", "kind": "bool"},
+                        {"name": "points", "kind": "number"}
+                    ]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(reg1.status, StatusCode::CREATED, "{}", reg1.body);
+    assert_eq!(reg1.body["schema_version"], 1);
+    assert_eq!(reg1.body["collections"][0]["name"], "chores");
+    assert_eq!(reg1.body["collections"][0]["id_prefix"], "ch");
+    let client1 = reg1.body["client_id"].as_str().unwrap().to_string();
+
+    // Even if a non-admin sends collection_resolutions, it must NOT bypass admin approval.
+    let (req1, tok1) = connect_app_with_payload(
+        &hub,
+        &client1,
+        "app.chorely.mobile:/oauth",
+        "chores:write",
+        &maya,
+        json!({
+            "collection_resolutions": {
+                "chores": {"mode": "create_separate", "target_name": "sneaky_chores"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(req1["schema_version"], 1);
+    assert_eq!(req1["collections"][0]["name"], "chores");
+    assert_eq!(req1["overlap_suggestions"][0]["app_collection"], "chores");
+    assert_eq!(req1["overlap_suggestions"][0]["target_collection"], "tasks");
+    let maya_token1 = tok1["access_token"].as_str().unwrap().to_string();
+
+    // Still waiting for admin: 403 on chores and `sneaky_chores` was NOT created.
+    let r = hub
+        .call("GET", "/v1/chores", Some(&maya_token1), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let types_before = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    assert!(!types_before.body.to_string().contains("sneaky_chores"));
+
+    // Admin fetches pending approvals and gets ready-to-use `overlap_suggestions`.
+    let approvals = hub
+        .call("GET", "/v1/app-approvals", Some(&admin), &[], None)
+        .await;
+    assert_eq!(approvals.status, StatusCode::OK, "{}", approvals.body);
+    let pending = approvals.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["client_id"] == client1)
+        .expect("pending approval");
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(pending["schema_version"], 1);
+    assert_eq!(pending["collections"][0]["name"], "chores");
+    let key1 = pending["app_key"].as_str().unwrap().to_string();
+    assert_eq!(req1["app_key"], key1, "app_key must be deterministic");
+    let sug1 = &pending["overlap_suggestions"][0];
+    assert_eq!(sug1["app_collection"], "chores");
+    assert_eq!(sug1["target_collection"], "tasks");
+    assert_eq!(sug1["field_map"]["label"], "title");
+    assert_eq!(sug1["field_map"]["completed"], "done");
+    let points_target = sug1["field_map"]["points"].as_str().unwrap().to_string();
+    assert!(
+        points_target.starts_with("ext.") && points_target.ends_with(".points"),
+        "{points_target}"
+    );
+
+    // Admin approves with SHARE (`bind_existing`) using the suggested `field_map`.
+    let approve1 = hub
+        .call(
+            "POST",
+            &format!("/v1/app-approvals/{key1}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({
+                "collection_resolutions": {
+                    "chores": {
+                        "mode": "bind_existing",
+                        "target_collection": sug1["target_collection"],
+                        "field_map": sug1["field_map"]
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(approve1.status, StatusCode::OK, "{}", approve1.body);
+    assert_eq!(approve1.body["state"], "approved");
+
+    // Native token immediately creates & reads through its local `chores` schema onto shared `tasks`!
+    let created_chore = hub
+        .call(
+            "POST",
+            "/v1/chores",
+            Some(&maya_token1),
+            &[],
+            Some(json!({"label": "Mow lawn", "completed": false, "points": 10})),
+        )
+        .await;
+    assert_eq!(created_chore.status, StatusCode::OK, "{}", created_chore.body);
+    let chore_id = created_chore.body["id"].as_str().unwrap().to_string();
+    assert_eq!(created_chore.body["path"], format!("chores/{chore_id}"));
+    assert_eq!(created_chore.body["label"], "Mow lawn");
+    assert_eq!(created_chore.body["completed"], false);
+    assert_eq!(created_chore.body["points"], 10);
+
+    // Admin sees it in `tasks` as a first-class household task, and marks it done.
+    let raw_task = hub
+        .call("GET", &format!("/v1/tasks/{chore_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(raw_task.status, StatusCode::OK, "{}", raw_task.body);
+    assert_eq!(raw_task.body["title"], "Mow lawn");
+    assert_eq!(raw_task.body["done"], false);
+    let ns1 = points_target.split('.').nth(1).unwrap();
+    assert_eq!(raw_task.body["ext"][ns1]["points"], 10);
+
+    let patched = hub
+        .call(
+            "PATCH",
+            &format!("/v1/tasks/{chore_id}"),
+            Some(&admin),
+            &[],
+            Some(json!({"done": true})),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+
+    // Native app queries `chores` with its local filter `completed == true`.
+    let listed_chores = hub
+        .call(
+            "GET",
+            "/v1/chores?filter=completed==true",
+            Some(&maya_token1),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(listed_chores.status, StatusCode::OK, "{}", listed_chores.body);
+    let chore_rows = listed_chores.body["results"].as_array().unwrap();
+    assert_eq!(chore_rows.len(), 1, "{chore_rows:?}");
+    assert_eq!(chore_rows[0]["label"], "Mow lawn");
+    assert_eq!(chore_rows[0]["completed"], true);
+
+    // -----------------------------------------------------------------------
+    // Path 2: Second native app -> member connects -> admin chooses KEEP SEPARATE.
+    // -----------------------------------------------------------------------
+    let reg2 = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Kid Chores",
+                "redirect_uris": ["app.kidchores:/oauth"],
+                "collections": [{
+                    "name": "chores",
+                    "type_name": "chore",
+                    "fields": [
+                        {"name": "label", "kind": "string", "required": true},
+                        {"name": "completed", "kind": "bool"},
+                        {"name": "stars", "kind": "number"}
+                    ]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(reg2.status, StatusCode::CREATED, "{}", reg2.body);
+    let client2 = reg2.body["client_id"].as_str().unwrap().to_string();
+
+    let (req2, tok2) = connect_app_with_payload(
+        &hub,
+        &client2,
+        "app.kidchores:/oauth",
+        "chores:write",
+        &maya,
+        json!({}),
+    )
+    .await;
+    let key2 = req2["app_key"].as_str().unwrap().to_string();
+    let maya_token2 = tok2["access_token"].as_str().unwrap().to_string();
+
+    let approve2 = hub
+        .call(
+            "POST",
+            &format!("/v1/app-approvals/{key2}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({
+                "collection_resolutions": {
+                    "chores": {
+                        "mode": "create_separate",
+                        "target_name": "kid_chores"
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(approve2.status, StatusCode::OK, "{}", approve2.body);
+
+    let kid_created = hub
+        .call(
+            "POST",
+            "/v1/chores",
+            Some(&maya_token2),
+            &[],
+            Some(json!({"label": "Make bed", "completed": false, "stars": 3})),
+        )
+        .await;
+    assert_eq!(kid_created.status, StatusCode::OK, "{}", kid_created.body);
+    assert!(kid_created.body["path"]
+        .as_str()
+        .unwrap()
+        .starts_with("chores/"));
+
+    // Kid Chores sees ONLY its isolated collection (not `Buy milk` or `Mow lawn`).
+    let kid_list = hub
+        .call("GET", "/v1/chores", Some(&maya_token2), &[], None)
+        .await;
+    assert_eq!(kid_list.status, StatusCode::OK, "{}", kid_list.body);
+    let kid_rows = kid_list.body["results"].as_array().unwrap();
+    assert_eq!(kid_rows.len(), 1, "{kid_rows:?}");
+    assert_eq!(kid_rows[0]["label"], "Make bed");
+    assert_eq!(kid_rows[0]["stars"], 3);
+
+    // Household `tasks` was untouched by Kid Chores, while `kid_chores` holds its record.
+    let tasks_all = hub.call("GET", "/v1/tasks", Some(&admin), &[], None).await;
+    assert!(!tasks_all.body.to_string().contains("Make bed"));
+    let sep_all = hub
+        .call("GET", "/v1/kid_chores", Some(&admin), &[], None)
+        .await;
+    assert_eq!(sep_all.status, StatusCode::OK, "{}", sep_all.body);
+    assert_eq!(sep_all.body["results"].as_array().unwrap().len(), 1);
+
+    // -----------------------------------------------------------------------
+    // Path 3: Admin inline connect via GET /v1/oauth-requests/{id} and
+    // POST /v1/oauth-requests/{id}:approve with `collection_resolutions`.
+    // -----------------------------------------------------------------------
+    let reg3 = hub
+        .call(
+            "POST",
+            "/oauth/register",
+            None,
+            &[],
+            Some(json!({
+                "client_name": "Family ToDos",
+                "redirect_uris": ["app.familytodos:/oauth"],
+                "collections": [{
+                    "name": "todos",
+                    "type_name": "todo",
+                    "fields": [
+                        {"name": "name", "kind": "string", "required": true},
+                        {"name": "checked", "kind": "bool"}
+                    ]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(reg3.status, StatusCode::CREATED, "{}", reg3.body);
+    let client3 = reg3.body["client_id"].as_str().unwrap().to_string();
+
+    // Start OAuth as admin, inspect overlap_suggestions on GET /v1/oauth-requests/{id},
+    // then approve inline with `bind_existing` onto `tasks`.
+    let (req3, tok3) = {
+        use base64::Engine;
+        use sha2::Digest;
+        let verifier = "z".repeat(50);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(sha2::Sha256::digest(verifier.as_bytes()));
+        let q = form(&[
+            ("response_type", "code"),
+            ("client_id", &client3),
+            ("redirect_uri", "app.familytodos:/oauth"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("state", "s3"),
+            ("scope", "todos:write"),
+        ]);
+        let res = raw(
+            &hub,
+            Request::builder()
+                .uri(format!("/oauth/authorize?{q}"))
+                .header("host", "ellis.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FOUND);
+        let loc = res.headers()["location"].to_str().unwrap().to_string();
+        let req_id = loc.rsplit('/').next().unwrap().to_string();
+
+        let fetched = hub
+            .call(
+                "GET",
+                &format!("/v1/oauth-requests/{req_id}"),
+                Some(&admin),
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.body);
+        let sug = &fetched.body["overlap_suggestions"][0];
+        assert_eq!(sug["app_collection"], "todos");
+        assert_eq!(sug["target_collection"], "tasks");
+        assert_eq!(sug["field_map"]["name"], "title");
+        assert_eq!(sug["field_map"]["checked"], "done");
+
+        let approved = hub
+            .call(
+                "POST",
+                &format!("/v1/oauth-requests/{req_id}:approve"),
+                Some(&admin),
+                &[],
+                Some(json!({
+                    "collection_resolutions": {
+                        "todos": {
+                            "mode": "bind_existing",
+                            "target_collection": sug["target_collection"],
+                            "field_map": sug["field_map"]
+                        }
+                    }
+                })),
+            )
+            .await;
+        assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+        let back = approved.body["redirect_uri"].as_str().unwrap().to_string();
+        let code = back
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+        let token_body = form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", &client3),
+            ("redirect_uri", "app.familytodos:/oauth"),
+            ("code_verifier", &verifier),
+        ]);
+        let token_res = raw(
+            &hub,
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(token_body))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(token_res.status(), StatusCode::OK);
+        let tokens: Value = serde_json::from_slice(
+            &token_res.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        (fetched.body, tokens)
+    };
+    assert_eq!(req3["household"], "new");
+    let admin_todo_token = tok3["access_token"].as_str().unwrap().to_string();
+
+    let created_todo = hub
+        .call(
+            "POST",
+            "/v1/todos",
+            Some(&admin_todo_token),
+            &[],
+            Some(json!({"name": "Take out trash", "checked": true})),
+        )
+        .await;
+    assert_eq!(created_todo.status, StatusCode::OK, "{}", created_todo.body);
+    let todo_id = created_todo.body["id"].as_str().unwrap().to_string();
+
+    let raw_trash = hub
+        .call("GET", &format!("/v1/tasks/{todo_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(raw_trash.status, StatusCode::OK, "{}", raw_trash.body);
+    assert_eq!(raw_trash.body["title"], "Take out trash");
+    assert_eq!(raw_trash.body["done"], true);
+}
+
 
 

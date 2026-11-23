@@ -1,6 +1,6 @@
 # Task 04: Native Sign-In Schema Handshake & Overlap Approval
 
-Status: Pending
+Status: Done
 Depends on: [Task 03](./03-runtime-binding-translation.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#5-native-sign-in-schema-handshake-no-website-required)
 

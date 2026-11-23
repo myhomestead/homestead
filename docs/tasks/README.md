@@ -12,7 +12,7 @@ Design references:
 | 01 | [Dynamic Collection Registry](./01-dynamic-collection-registry.md) | `homestead-core` | Done |
 | 02 | [App Schema Manifests & Binding Storage](./02-app-schema-manifest-and-bindings.md) | `homestead-core`, `homestead-hub` | Done |
 | 03 | [Runtime Binding Translation & Sync Feed Projection](./03-runtime-binding-translation.md) | `homestead-core`, `homestead-hub` | Done |
-| 04 | [Native Sign-In Schema Handshake & Overlap Approval](./04-native-signin-schema-handshake.md) | `homestead-core`, `homestead-hub`, console | Pending |
+| 04 | [Native Sign-In Schema Handshake & Overlap Approval](./04-native-signin-schema-handshake.md) | `homestead-core`, `homestead-hub`, console | Done |
 | 05 | [Two-Tier Schema Evolution (Additive Auto / Breaking Proposal)](./05-two-tier-schema-evolution.md) | `homestead-core`, `homestead-hub` | Pending |
 | 06 | [Agent Meshing Tools, Generic Steward & Reactive Bridges](./06-agent-meshing-and-bridges.md) | `homestead-core`, `homestead-hub` | Pending |
 | 07 | [Unified Web SDK, Dynamic `.d.ts` & Shared UI Kit](./07-web-sdk-and-ui-kit.md) | `sdk/js`, `homestead-hub` | Pending |
