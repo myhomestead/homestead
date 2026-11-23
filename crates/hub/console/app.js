@@ -432,7 +432,7 @@ const routes = [
   [/^\/proposals$/, proposalsView],
   [/^\/proposals\/([a-z0-9-]+)$/, proposalView],
   [/^\/outbox$/, outboxView],
-  [/^\/settings$/, settingsView],
+  [/^\/settings(?:\?(.*))?$/, settingsView],
   [/^\/front-door(?:\?(.*))?$/, frontDoorView],
 ];
 
@@ -757,19 +757,24 @@ function sharesGrid(shares) {
 }
 
 async function homeView() {
-  const [stats, proposals, outbox, backupSettings, examples, appsRes] = await Promise.all([
+  const [stats, proposals, outbox, backupSettings, examples, appsRes, tasksRes] = await Promise.all([
     api("GET", "homestead/stats"),
     api("GET", "proposals?state=open"),
     api("GET", "notifications?state=pending"),
     api("GET", "homestead/backup-settings").catch(() => null),
     api("GET", "examples").catch(() => ({ results: [] })),
     api("GET", "apps").catch(() => ({ results: [] })),
+    api("GET", "agent-tasks?state=open").catch(() => ({ agent_tasks: [] })),
   ]);
+  const openTasks = Array.isArray(tasksRes?.agent_tasks) ? tasksRes.agent_tasks : (tasksRes?.results || []);
   const banners = [];
   const pwaTip = installPwaBanner(() => route());
   if (pwaTip) banners.push(pwaTip);
   if (proposals.results.length) {
     banners.push(h("div", { class: "banner" }, `${proposals.results.length} suggested ${proposals.results.length === 1 ? "change is" : "changes are"} waiting for you.`, h("a", { class: "button", href: "#/proposals" }, "Review")));
+  }
+  if (openTasks.length) {
+    banners.push(h("div", { class: "banner" }, `${openTasks.length} ${openTasks.length === 1 ? "task is" : "tasks are"} waiting for your AI assistant.`, h("a", { class: "button", href: "#/proposals" }, "Open tasks")));
   }
   if (outbox.results.length) {
     banners.push(h("div", { class: "banner warn" }, `${outbox.results.length} ${outbox.results.length === 1 ? "message is" : "messages are"} ready to send.`, h("a", { class: "button", href: "#/outbox" }, "Send")));
@@ -798,7 +803,7 @@ async function homeView() {
       checkRow(hasBackupKey, "Encrypted backups", hasBackupKey ? `Saving to ${backupSettings.effective_folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).` : "Create a recovery key in Settings to turn on daily encrypted backups.", h("a", { class: "button", href: "#/settings" }, "Backup settings")),
       checkRow(hasRemote, "Reach from phones and anywhere", hasRemote ? `Open at ${(state.homestead.front_door && state.homestead.front_door.origin) || state.homestead.tailscale_origin || "Tailscale"}.` : (state.homestead.lan_origin ? `On home Wi-Fi at ${state.homestead.lan_origin}. Open a front door or Tailscale to connect away from home too.` : "Set up a front door or Tailscale so your family's phones and invited guests can connect."), h("a", { class: "button primary", href: "#/front-door" }, hasRemote ? "Manage" : "Set up remote access")),
       checkRow(hasFamily, "Add your family", hasFamily ? `${stats.collections.people} people added.` : "Add family members and scan a QR code on their phones to sign them in.", h("a", { class: "button", href: "#/people" }, "People")),
-      checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI agent.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
+      checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI assistant.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
         onclick: action(async () => {
           await api("POST", "apps:installExample", { id: ex.id });
           await refreshTypes();
@@ -824,6 +829,7 @@ async function homeView() {
       "div",
       { class: "grid" },
       h("a", { class: "tile", href: "#/apps" }, h("span", { class: "n" }, stats.apps), "Apps"),
+      h("a", { class: "tile", href: "#/settings?section=agents" }, h("span", { class: "n" }, openTasks.length ? openTasks.length : "AI"), openTasks.length ? "AI assistant tasks" : "AI assistants"),
       h("div", { class: "tile" }, h("span", { class: "n" }, stats.files), "Files"),
     ),
   );
@@ -1139,6 +1145,7 @@ function collectionApprovalSection(appKey, collections, overlapSuggestions, allo
       const groupName = `overlap-${appKey}-${c.name}`;
       const shareRadio = h("input", { type: "radio", name: groupName, value: "share", checked: true });
       const separateRadio = h("input", { type: "radio", name: groupName, value: "separate" });
+      const meshOut = h("div");
       picks.set(c.name, { shareRadio, sug });
       choiceEl = h("div", { style: "margin: 8px 0 4px" },
         h("label", { class: "choice" },
@@ -1150,7 +1157,33 @@ function collectionApprovalSection(appKey, collections, overlapSuggestions, allo
           separateRadio,
           h("span", {},
             h("strong", {}, "Keep separate"),
-            h("div", { class: "muted" }, "Creates its own separate collection in your Homestead."))));
+            h("div", { class: "muted" }, "Creates its own separate collection in your Homestead."))),
+        h("div", { class: "row", style: "margin-top: 6px" },
+          h("button", {
+            type: "button",
+            onclick: action(async () => {
+              const created = await api("POST", "agent-tasks", {
+                kind: "mesh_schemas",
+                title: `Connect ${appKey}'s ${c.name} with ${sug.target_collection}`,
+                detail: sug.summary || `Map ${appKey}'s ${c.name} collection cleanly onto ${sug.target_collection} in your Homestead.`,
+                context: {
+                  app_id: appKey,
+                  app_collection: c.name,
+                  target_collection: sug.target_collection,
+                  suggested_field_map: sug.field_map || {},
+                },
+              });
+              meshOut.replaceChildren(
+                h("div", { class: "banner", style: "margin-top: 8px" },
+                  h("span", {}, "Queued for your AI assistant."),
+                  h("button", {
+                    type: "button",
+                    onclick: (e) => copy(promptForAgentTask(created), e.currentTarget),
+                  }, "Copy prompt for your AI assistant")),
+              );
+            }),
+          }, "Ask my AI assistant to connect them")),
+        meshOut);
     }
     return h("li", { style: "margin-bottom: 8px" },
       h("strong", {}, c.name),
@@ -1449,6 +1482,8 @@ async function appsView() {
     registryPreviewOut,
     h("div", { class: "catalog-bar" }, searchInput, categories.length ? filterPillsWrap : null),
     catalogGrid,
+    h("h2", {}, "Ask your AI assistant"),
+    await agentTasksSection(),
     h("h2", {}, "Install from a folder"),
     h("div", { class: "card" }, h("p", {}, "Choose the app's folder (the one with manifest.json). You'll see what it asks for before anything is installed."), picker, folderOut),
   );
@@ -1735,8 +1770,10 @@ async function proposalsView() {
   const list = (items) => h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...items.map((p) => h("tr", {}, h("td", {}, h("a", { href: `#/proposals/${p.id}` }, p.title)), h("td", {}, h("span", { class: `pill ${p.state}` }, p.state)), h("td", { class: "muted" }, `${p.proposer} · ${when(p.create_time)}`))))));
   show(
     h("h1", {}, "Proposals"),
-    h("p", { class: "muted" }, "Agents and family members suggest changes here. Nothing happens until you approve."),
+    h("p", { class: "muted" }, "AI assistants and family members suggest changes here. Nothing happens until you approve."),
     open.length ? list(open) : h("p", {}, "Nothing waiting."),
+    h("h2", {}, "Agent tasks"),
+    await agentTasksSection(),
     rest.length ? [h("h2", {}, "Earlier"), list(rest)] : null,
   );
 }
@@ -1909,11 +1946,12 @@ async function outboxView() {
 
 // ---------- settings ----------
 
-async function settingsView() {
-  const [email, events, steward, backupSettings, backups, access, registrySettings] = await Promise.all([
+async function settingsView(query) {
+  const [email, events, steward, stewardModels, backupSettings, backups, access, registrySettings] = await Promise.all([
     api("GET", "homestead/email-settings").catch(() => ({})),
     api("GET", "auth-events").catch(() => ({ results: [] })),
     api("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
+    api("GET", "homestead/steward-models").catch(() => ({ providers: [] })),
     api("GET", "homestead/backup-settings").catch(() => ({})),
     api("GET", "backups").catch(() => ({ results: [] })),
     api("GET", "access-log?days=7").catch(() => ({ results: [] })),
@@ -1947,13 +1985,32 @@ async function settingsView() {
   const folderIn = h("input", { value: backupSettings.folder || "" });
   const backupOut = h("div");
   const stewardOn = h("input", { type: "checkbox", checked: steward.enabled });
-  const modelWhere = h("select", {},
-    h("option", { value: "off", selected: steward.model.where === "off" }, "No model (rules only)"),
-    h("option", { value: "this-computer", selected: steward.model.where === "this-computer" }, "A model on this computer (such as Ollama)"),
-    h("option", { value: "anthropic", selected: steward.model.where === "anthropic" }, "Claude, through Anthropic's API"));
-  const modelUrl = h("input", { value: steward.model.url || "", placeholder: "http://localhost:11434" });
-  const modelName = h("input", { value: steward.model.name || "", placeholder: "Leave empty for the default" });
-  const modelKey = h("input", { type: "password", placeholder: steward.model.api_key_set ? "Saved" : "", autocomplete: "off" });
+  const detectedProviders = Array.isArray(stewardModels?.providers) ? stewardModels.providers : [];
+  const detectedOptions = detectedProviders.flatMap((p) =>
+    (Array.isArray(p.models) ? p.models : []).map((m) => ({
+      provider: p.name,
+      url: p.url,
+      name: m,
+      value: `${p.url}||${m}`,
+    })),
+  );
+  const currentLocalVal = steward.model?.where === "this-computer" && steward.model?.url && steward.model?.name
+    ? `${steward.model.url.replace(/\/+$/, "")}||${steward.model.name}`
+    : "";
+  const localPicker = h("select", {},
+    h("option", { value: "off", selected: steward.model?.where === "off" }, "No model (rules only)"),
+    ...detectedOptions.map((opt) => h("option", {
+      value: opt.value,
+      selected: currentLocalVal === opt.value,
+    }, `${opt.provider} — ${opt.name}`)),
+  );
+  const modelUrl = h("input", { value: steward.model.url || "", placeholder: "http://127.0.0.1:11434" });
+  const modelName = h("input", { value: steward.model.name || "", placeholder: "e.g. llama3.2" });
+  const modelKey = h("input", { type: "password", placeholder: steward.model.api_key_set ? "Saved" : "sk-ant-...", autocomplete: "off" });
+  const anthropicModelName = h("input", {
+    value: steward.model.where === "anthropic" ? (steward.model.name || "") : "",
+    placeholder: "Leave empty for default",
+  });
   const stewardOut = h("div");
   const nameIn = h("input", { value: state.homestead.display_name || "" });
   const choice = (value, head, text) =>
@@ -2047,8 +2104,10 @@ async function settingsView() {
       ? h("div", { class: "table" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Day"), h("th", {}, "Who"), h("th", {}, "What"), h("th", {}, "Read"), h("th", {}, "Changed"))),
           h("tbody", {}, ...access.results.slice(0, 50).map((a) => h("tr", {}, h("td", {}, a.day), h("td", {}, a.principal), h("td", {}, title(a.collection)), h("td", {}, a.reads), h("td", {}, a.writes))))))
       : h("p", { class: "muted" }, "Nothing yet."),
-    h("h2", { id: "agents" }, "Agents and connected apps"),
+    h("h2", { id: "agents" }, "AI assistants"),
     await agentsCard(),
+    h("h2", {}, "Agent tasks"),
+    await agentTasksSection(),
     await phoneCard(),
     h("h2", {}, "App registries"),
     h("div", { class: "card" },
@@ -2071,21 +2130,72 @@ async function settingsView() {
       regOut),
     h("h2", {}, "The steward"),
     h("div", { class: "card" },
-      h("p", { class: "muted" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
+      h("p", { class: "muted", style: "margin-top: 0" }, "The steward looks for duplicate records every six hours and suggests merges. Nothing changes until you approve. A model only words its suggestions, and sees just the two records' basic fields."),
       h("label", { class: "choice" }, stewardOn, h("span", {}, "Look for duplicates")),
-      label("Where its model runs", modelWhere),
-      label("Model address (this computer only)", modelUrl),
-      label("Model name", modelName),
-      label("API key (for Anthropic)", modelKey),
+      detectedOptions.length
+        ? h("div", { class: "steward-detected" },
+            h("p", { style: "margin: 0 0 8px" }, h("strong", {}, "Detected on this computer — no API key needed")),
+            label("Choose a local model", localPicker),
+            h("div", { class: "row" },
+              h("button", {
+                class: "primary",
+                onclick: action(async (ev) => {
+                  const chosen = localPicker.value;
+                  let model;
+                  if (chosen === "off") {
+                    model = { where: "off", url: "", name: "" };
+                  } else {
+                    const [u, n] = chosen.split("||");
+                    model = { where: "this-computer", url: u, name: n };
+                    modelUrl.value = u;
+                    modelName.value = n;
+                  }
+                  await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+                  ev.currentTarget.textContent = "Saved";
+                }),
+              }, "Save model")))
+        : h("p", { class: "muted" }, "No local models detected on this computer (Ollama or LM Studio). The steward works great with rules only, or you can install Ollama for private wording with no API key."),
+      h("details", { style: "margin-top: 10px" },
+        h("summary", { class: "muted" }, "Manual local model address"),
+        label("Model address (this computer only)", modelUrl),
+        label("Model name", modelName),
+        h("div", { class: "row" },
+          h("button", {
+            onclick: action(async (ev) => {
+              const url = modelUrl.value.trim();
+              const name = modelName.value.trim();
+              const model = url ? { where: "this-computer", url, name } : { where: "off", url: "", name: "" };
+              await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+              ev.currentTarget.textContent = "Saved";
+            }),
+          }, "Save local address"))),
+      h("details", { style: "margin-top: 10px", open: steward.model?.where === "anthropic" ? true : undefined },
+        h("summary", { class: "muted" }, "Advanced: use an API key instead"),
+        label("Anthropic API key", modelKey, "Only needed if you want Claude's cloud API to word merge suggestions."),
+        label("Claude model name (optional)", anthropicModelName),
+        h("div", { class: "row" },
+          h("button", {
+            onclick: action(async (ev) => {
+              const model = { where: "anthropic", url: "", name: anthropicModelName.value.trim() };
+              if (modelKey.value) model.api_key = modelKey.value;
+              await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
+              ev.currentTarget.textContent = "Saved";
+            }),
+          }, "Save API key"))),
       h("div", { class: "row" },
         h("button", {
           onclick: action(async (ev) => {
-            const model = { where: modelWhere.value, url: modelUrl.value.trim(), name: modelName.value.trim() };
-            if (modelKey.value) model.api_key = modelKey.value;
+            const model = steward.model?.where === "anthropic"
+              ? { where: "anthropic", url: "", name: anthropicModelName.value.trim(), ...(modelKey.value ? { api_key: modelKey.value } : {}) }
+              : (detectedOptions.length && localPicker.value !== "off"
+                ? (() => { const [u, n] = localPicker.value.split("||"); return { where: "this-computer", url: u, name: n }; })()
+                : (steward.model?.where === "this-computer" && modelUrl.value.trim()
+                  ? { where: "this-computer", url: modelUrl.value.trim(), name: modelName.value.trim() }
+                  : { where: "off", url: "", name: "" }));
             await api("PATCH", "homestead/steward-settings", { enabled: stewardOn.checked, model });
             ev.currentTarget.textContent = "Saved";
           }),
-        }, "Save"),
+        }, "Save steward settings"),
         h("button", {
           onclick: action(async () => {
             const r = await api("POST", "homestead:runSteward", {});
@@ -2097,6 +2207,10 @@ async function settingsView() {
     h("h2", {}, "Sign-ins and access changes"),
     h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...events.results.slice(0, 50).map((e) => h("tr", {}, h("td", { class: "muted" }, when(e.create_time)), h("td", {}, e.actor), h("td", {}, words(e.action.replace(".", " "))), h("td", {}, e.target)))))),
   );
+  if (query && new URLSearchParams(query).get("section") === "agents") {
+    const el = document.getElementById("agents");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 }
 
 boot();
@@ -2428,24 +2542,188 @@ async function frontDoorView(query) {
   show(...parts);
 }
 
-// ---------- agents ----------
+// ---------- agents & agent tasks ----------
 
-/// Gives an agent such as Claude Code a token that can build in practice
-/// copies and suggest installs, never install or read real data.
+function promptForAgentTask(task) {
+  const id = task.id || "";
+  const titleText = task.title || "this task";
+  return `Please connect to my Homestead MCP server and call list_agent_tasks to inspect task ${id} ("${titleText}"). Claim it with claim_agent_task, review the schema and context, build or propose the right change in a sandbox, and finish by calling complete_agent_task linked to your proposal.`;
+}
+
+function taskKindLabel(kind) {
+  return ({
+    build_app: "Build app",
+    mesh_schemas: "Connect apps",
+    schema_migration: "Schema migration",
+    custom: "Request",
+  })[kind] || words(String(kind || "task"));
+}
+
+async function agentTasksSection({ allowList = true } = {}) {
+  const kindSel = h("select", {},
+    h("option", { value: "build_app" }, "Build a new app"),
+    h("option", { value: "mesh_schemas" }, "Connect two apps together"),
+    h("option", { value: "custom" }, "Something else"));
+  const titleIn = h("input", {
+    placeholder: 'e.g. "Build a family recipe book" or "Connect MealPlanner to GroceryGo"',
+  });
+  const detailIn = h("textarea", {
+    placeholder: "Optional details (what fields, pages, or connections you want)…",
+    style: "min-height: 76px; font-family: inherit",
+  });
+  const formOut = h("div");
+  const listWrap = h("div");
+
+  const loadList = async () => {
+    if (!allowList) return;
+    const res = await api("GET", "agent-tasks").catch(() => ({ agent_tasks: [] }));
+    const all = Array.isArray(res.agent_tasks) ? res.agent_tasks : (res.results || []);
+    const active = all.filter((t) => t.state === "open" || t.state === "claimed");
+    if (!active.length) {
+      listWrap.replaceChildren(
+        h("p", { class: "muted", style: "margin-bottom: 0" }, "No open tasks right now. Add a request above and hand it off to your AI assistant."),
+      );
+      return;
+    }
+    listWrap.replaceChildren(
+      ...active.map((t) => h("div", { class: "task-row" },
+        h("div", { class: "task-body" },
+          h("div", {},
+            h("span", { class: `pill ${t.kind === "schema_migration" ? "failed" : "open"}` }, taskKindLabel(t.kind)),
+            " ",
+            h("strong", {}, t.title)),
+          t.detail ? h("p", { class: "muted", style: "margin: 4px 0 0; white-space: pre-wrap" }, t.detail) : null,
+          h("div", { class: "task-meta" },
+            h("span", { class: "pill" }, t.state === "claimed" ? `In progress (${t.claimed_by || "assistant"})` : "Waiting"),
+            h("span", {}, `Asked by ${String(t.created_by || "").replace("people/", "")}`),
+            t.create_time ? h("span", {}, when(t.create_time)) : null)),
+        h("div", { class: "row", style: "margin-top: 0" },
+          h("button", {
+            type: "button",
+            class: "primary",
+            onclick: (e) => copy(promptForAgentTask(t), e.currentTarget),
+          }, "Copy prompt for your AI assistant"),
+          state.me?.role === "admin"
+            ? h("button", {
+                type: "button",
+                class: "danger",
+                onclick: action(async () => {
+                  await api("POST", `agent-tasks/${encodeURIComponent(t.id)}:dismiss`, {});
+                  await loadList();
+                }),
+              }, "Dismiss")
+            : null))),
+    );
+  };
+
+  if (allowList) await loadList();
+
+  return h("div", { class: "card" },
+    h("p", { class: "muted", style: "margin-top: 0" }, "Describe what you want in plain English, then copy the prompt into Claude, ChatGPT, or Cursor. No API key needed."),
+    label("What would you like help with?", kindSel),
+    label("Request", titleIn),
+    label("Extra details (optional)", detailIn),
+    h("div", { class: "row" },
+      h("button", {
+        type: "button",
+        class: "primary",
+        onclick: action(async () => {
+          const titleText = titleIn.value.trim();
+          if (!titleText) throw new Error("Type a short request first.");
+          const created = await api("POST", "agent-tasks", {
+            kind: kindSel.value,
+            title: titleText,
+            detail: detailIn.value.trim(),
+            context: {},
+          });
+          titleIn.value = "";
+          detailIn.value = "";
+          formOut.replaceChildren(
+            h("div", { class: "banner", style: "margin-top: 10px" },
+              h("span", {}, `Added "${created.title}" to your assistant's task queue.`),
+              h("button", {
+                type: "button",
+                onclick: (e) => copy(promptForAgentTask(created), e.currentTarget),
+              }, "Copy prompt for your AI assistant")),
+          );
+          if (allowList) await loadList();
+        }),
+      }, "Add task")),
+    formOut,
+    allowList ? h("div", { style: "margin-top: 14px" }, listWrap) : null);
+}
+
+/// Zero-API-key AI assistants onboarding card + connected assistants list.
 async function agentsCard() {
   const list = await api("GET", "agent-connections").catch(() => ({ results: [] }));
+  const mcpUrl = `${location.origin}/mcp`;
+  const cliCmd = `claude mcp add --transport http homestead ${mcpUrl}`;
   const rows = list.results.map((c) => h("tr", {},
     h("td", {}, c.client_name),
     h("td", { class: "muted" }, `by ${c.person.replace("people/", "")} · ${c.last_used_time ? `used ${when(c.last_used_time)}` : `connected ${when(c.create_time)}`}`),
     h("td", {}, c.kind === "app" ? ({ ready: "App · working", waiting: "App · waiting for you, under Apps", declined: "App · not allowed" })[c.access] : c.read_until && new Date(c.read_until) > new Date() ? `Can read ${c.read_scopes.map((s) => words(s.replace(":read", ""))).join(", ")} until ${when(c.read_until)}` : "Builds only"),
     h("td", {}, h("button", { class: "danger", onclick: action(async () => { await api("DELETE", c.path); route(); }) }, "Disconnect"))));
+
+  const guideCard = (name, steps, copyLabel, copyValue) => h("div", { class: "assistant-card" },
+    h("div", {},
+      h("strong", {}, name),
+      h("ol", {}, ...steps.map((step) => h("li", {}, step)))),
+    h("div", { class: "row", style: "margin-top: 6px" },
+      h("button", {
+        type: "button",
+        onclick: (e) => copy(copyValue, e.currentTarget),
+      }, copyLabel)));
+
   return h("div", { class: "card" },
-    h("p", {}, "Connect Claude Code or another agent by adding your Homestead's address, then signing in when it asks:"),
-    h("pre", {}, `claude mcp add --transport http homestead ${location.origin}/mcp`),
-    h("p", { class: "muted" }, "Or install the Homestead plugin in Claude Code:"),
-    h("pre", {}, "/plugin marketplace add rambleraptor/homestead2\n/plugin install homestead@homestead"),
-    rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "No agents connected."),
-    h("details", {}, h("summary", {}, "For agents that can't sign in: make a token"), agentCard()));
+    h("p", { style: "margin-top: 0" }, "Connect the AI assistant you already use — no developer API key required. Your assistant signs in to your Homestead, works in a practice copy, and suggests changes you approve under Proposals."),
+    h("div", { class: "row", style: "margin-top: 0" },
+      h("code", {}, mcpUrl),
+      h("button", { type: "button", onclick: (e) => copy(mcpUrl, e.currentTarget) }, "Copy Homestead MCP address")),
+    h("div", { class: "assistant-grid" },
+      guideCard(
+        "Claude",
+        [
+          "Open Settings → Connectors in Claude.",
+          "Add a custom connector and paste your Homestead MCP address.",
+          "Click Connect and sign in to your Homestead when prompted.",
+        ],
+        "Copy MCP address",
+        mcpUrl,
+      ),
+      guideCard(
+        "ChatGPT",
+        [
+          "Open Settings → Connectors (or Apps) in ChatGPT.",
+          "Add a new MCP server using your Homestead MCP address.",
+          "Sign in to your Homestead when prompted to approve access.",
+        ],
+        "Copy MCP address",
+        mcpUrl,
+      ),
+      guideCard(
+        "Cursor",
+        [
+          "Open Cursor Settings → MCP Servers.",
+          "Add an HTTP server with your Homestead MCP address.",
+          "Approve sign-in in your browser when Cursor connects.",
+        ],
+        "Copy MCP address",
+        mcpUrl,
+      ),
+      guideCard(
+        "Claude Code / CLI",
+        [
+          "Paste the command below into your terminal.",
+          "Run Claude Code and sign in to your Homestead when prompted.",
+          "Ask it to check list_agent_tasks or build an app.",
+        ],
+        "Copy CLI command",
+        cliCmd,
+      ),
+    ),
+    h("p", { class: "muted", style: "margin-bottom: 6px" }, "Connected assistants and apps"),
+    rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "No AI assistants connected yet."),
+    h("details", { style: "margin-top: 10px" }, h("summary", {}, "For assistants that can't sign in: make a token"), agentCard()));
 }
 
 function agentCard() {
@@ -2623,7 +2901,9 @@ async function memberView() {
       ? appLauncherGrid(apps)
       : h("div", { class: "card" }, h("p", { class: "muted", style: "margin: 0" }, "No apps are installed yet. Once an admin installs an app, it will show up here.")),
     shares.length ? [h("h2", {}, "Shared with you"), sharesGrid(shares)] : null,
-    h("h2", {}, "Connected phone apps and agents"),
+    h("h2", {}, "Ask an AI assistant"),
+    await agentTasksSection({ allowList: false }),
+    h("h2", {}, "Connected phone apps and assistants"),
     rows.length ? h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...rows))) : h("p", { class: "muted" }, "None yet."),
     phone));
 }

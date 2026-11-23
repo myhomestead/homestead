@@ -1,6 +1,6 @@
 # Task 12: Zero-API-Key Agent Onboarding, Local Model Detection & Agent Task Queue
 
-Status: Pending
+Status: Done
 Depends on: [Task 06](./06-agent-meshing-and-bridges.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md)
 

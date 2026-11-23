@@ -2081,7 +2081,7 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 20);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));
@@ -10807,4 +10807,504 @@ async fn registry_offline_fallback_serves_builtin_examples_when_unreachable() {
     assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
     assert_eq!(inst.body["id"], "grocery-list");
 }
+
+#[tokio::test]
+async fn agent_tasks_full_mcp_flow_dismiss_and_auth_boundaries() {
+    let (hub, admin) = TestHub::set_up().await;
+    let member = hub.person(&admin, "sam", "member").await;
+    let guest = hub.person(&admin, "june", "guest").await;
+    let plain_app = hub.app(&admin, "plain-app", &["people:read"]).await;
+    let agent = hub
+        .app(
+            &admin,
+            "claude-agent",
+            &["schema:read", "sandboxes:write", "proposals:write"],
+        )
+        .await;
+
+    // 1. Auth boundaries.
+    let unauth_get = hub.call("GET", "/v1/agent-tasks", None, &[], None).await;
+    assert_eq!(unauth_get.status, StatusCode::UNAUTHORIZED);
+    let unauth_post = hub
+        .call(
+            "POST",
+            "/v1/agent-tasks",
+            None,
+            &[],
+            Some(json!({"kind": "build_app", "title": "Recipes"})),
+        )
+        .await;
+    assert_eq!(unauth_post.status, StatusCode::UNAUTHORIZED);
+
+    // Guest, plain app, and agent cannot POST /v1/agent-tasks.
+    for tok in [&guest, &plain_app, &agent] {
+        let r = hub
+            .call(
+                "POST",
+                "/v1/agent-tasks",
+                Some(tok),
+                &[],
+                Some(json!({"kind": "build_app", "title": "Not allowed"})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    }
+
+    // Member, guest, and plain app cannot GET /v1/agent-tasks.
+    for tok in [&member, &guest, &plain_app] {
+        let r = hub.call("GET", "/v1/agent-tasks", Some(tok), &[], None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    }
+
+    // 2. Member queues an app build task in plain English.
+    let created = hub
+        .call(
+            "POST",
+            "/v1/agent-tasks",
+            Some(&member),
+            &[],
+            Some(json!({
+                "kind": "build_app",
+                "title": "Build a family recipe book",
+                "detail": "Track ingredients, prep time, and family notes.",
+                "context": {"idea": "recipes"}
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let task_id = created.body["id"].as_str().unwrap().to_string();
+    assert!(task_id.starts_with("at"));
+    assert_eq!(created.body["state"], "open");
+    assert_eq!(created.body["created_by"], "people/sam");
+
+    // Admin and connected build agent can both list tasks over HTTP.
+    let admin_list = hub
+        .call("GET", "/v1/agent-tasks?state=open", Some(&admin), &[], None)
+        .await;
+    assert_eq!(admin_list.status, StatusCode::OK, "{}", admin_list.body);
+    assert_eq!(admin_list.body["agent_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(admin_list.body["agent_tasks"][0]["id"], task_id);
+
+    let agent_list_http = hub
+        .call("GET", "/v1/agent-tasks", Some(&agent), &[], None)
+        .await;
+    assert_eq!(
+        agent_list_http.status,
+        StatusCode::OK,
+        "{}",
+        agent_list_http.body
+    );
+    assert_eq!(
+        agent_list_http.body["agent_tasks"].as_array().unwrap().len(),
+        1
+    );
+
+    // Non-admin member cannot dismiss.
+    let member_dismiss = hub
+        .call(
+            "POST",
+            &format!("/v1/agent-tasks/{task_id}:dismiss"),
+            Some(&member),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(member_dismiss.status, StatusCode::FORBIDDEN);
+
+    // 3. Full MCP flow: tools/list -> list_agent_tasks -> claim_agent_task -> propose_app -> complete_agent_task.
+    let listed_tools = mcp(&hub, &agent, "tools/list", json!({})).await;
+    let tool_names: Vec<&str> = listed_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"list_agent_tasks"), "{tool_names:?}");
+    assert!(tool_names.contains(&"claim_agent_task"), "{tool_names:?}");
+    assert!(
+        tool_names.contains(&"complete_agent_task"),
+        "{tool_names:?}"
+    );
+
+    let (err, mcp_tasks) = tool(&hub, &agent, "list_agent_tasks", json!({})).await;
+    assert!(!err, "{mcp_tasks}");
+    assert_eq!(mcp_tasks["agent_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(mcp_tasks["agent_tasks"][0]["id"], task_id);
+    assert_eq!(mcp_tasks["agent_tasks"][0]["context"]["idea"], "recipes");
+
+    let (err, claimed) = tool(&hub, &agent, "claim_agent_task", json!({"id": task_id})).await;
+    assert!(!err, "{claimed}");
+    assert_eq!(claimed["state"], "claimed");
+    assert_eq!(claimed["claimed_by"], "apps/claude-agent");
+
+    let manifest = json!({
+        "manifest_version": 1,
+        "id": "family-recipes",
+        "display_name": "Family Recipes",
+        "version": "1.0.0",
+        "description": "Shared household recipe book",
+        "schema_version": 1,
+        "collections": [{
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "prep_minutes", "kind": "number"}
+            ]
+        }],
+        "permissions": ["recipes:write"],
+        "pages": {"entry": "index.html"}
+    });
+    let (err, proposed) = tool(
+        &hub,
+        &agent,
+        "propose_app",
+        json!({
+            "title": "Install Family Recipes",
+            "summary": "Built from Sam's request.",
+            "files": {
+                "manifest.json": manifest.to_string(),
+                "index.html": "<!doctype html><html><body><h1>Family Recipes</h1></body></html>"
+            }
+        }),
+    )
+    .await;
+    assert!(!err, "{proposed}");
+    let proposal_path = proposed["path"].as_str().unwrap().to_string();
+    assert!(proposal_path.starts_with("proposals/"));
+
+    let (err, completed) = tool(
+        &hub,
+        &agent,
+        "complete_agent_task",
+        json!({"id": task_id, "proposal": proposal_path}),
+    )
+    .await;
+    assert!(!err, "{completed}");
+    assert_eq!(completed["state"], "done");
+    assert_eq!(completed["proposal"], proposal_path);
+
+    let (err, open_after) = tool(&hub, &agent, "list_agent_tasks", json!({})).await;
+    assert!(!err, "{open_after}");
+    assert_eq!(open_after["agent_tasks"].as_array().unwrap().len(), 0);
+
+    let (err, done_after) = tool(
+        &hub,
+        &agent,
+        "list_agent_tasks",
+        json!({"state": "done"}),
+    )
+    .await;
+    assert!(!err, "{done_after}");
+    assert_eq!(done_after["agent_tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(done_after["agent_tasks"][0]["proposal"], proposal_path);
+
+    // 4. Admin creates a task with omitted detail/context and dismisses it.
+    let task2 = hub
+        .call(
+            "POST",
+            "/v1/agent-tasks",
+            Some(&admin),
+            &[],
+            Some(json!({"kind": "mesh_schemas", "title": "Connect MealPlanner to GroceryGo"})),
+        )
+        .await;
+    assert_eq!(task2.status, StatusCode::OK, "{}", task2.body);
+    assert_eq!(task2.body["detail"], "");
+    assert_eq!(task2.body["context"], json!({}));
+    let task2_id = task2.body["id"].as_str().unwrap();
+
+    let dismissed = hub
+        .call(
+            "POST",
+            &format!("/v1/agent-tasks/{task2_id}:dismiss"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(dismissed.status, StatusCode::OK, "{}", dismissed.body);
+    assert_eq!(dismissed.body["state"], "dismissed");
+}
+
+#[tokio::test]
+async fn breaking_sync_schema_auto_queues_agent_task_without_duplicates() {
+    use base64::Engine as _;
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Install an app with schema v1.
+    let manifest_v1 = json!({
+        "manifest_version": 1,
+        "id": "pantry-pal",
+        "display_name": "Pantry Pal",
+        "version": "1.0.0",
+        "description": "Tracks pantry inventory",
+        "schema_version": 1,
+        "collections": [{
+            "name": "pantry_items",
+            "type_name": "pantry_item",
+            "fields": [
+                {"name": "name", "kind": "string", "required": true},
+                {"name": "count", "kind": "number"}
+            ]
+        }],
+        "permissions": ["pantry_items:write"],
+        "pages": {"entry": "index.html"}
+    });
+    let files = json!({
+        "manifest.json": base64::engine::general_purpose::STANDARD.encode(manifest_v1.to_string()),
+        "index.html": base64::engine::general_purpose::STANDARD.encode("<!doctype html><html><body>Pantry</body></html>")
+    });
+    let inst = hub
+        .call(
+            "POST",
+            "/v1/apps:install",
+            Some(&admin),
+            &[],
+            Some(json!({"files": files})),
+        )
+        .await;
+    assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
+
+    let tok_res = hub
+        .call(
+            "POST",
+            "/v1/apps/pantry-pal:issueToken",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    let app_token = tok_res.body["token"].as_str().unwrap().to_string();
+
+    // Submit a Tier 2 breaking schema change (changing `count` from integer to string).
+    let breaking_body = json!({
+        "schema_version": 2,
+        "collections": [{
+            "name": "pantry_items",
+            "type_name": "pantry_item",
+            "fields": [
+                {"name": "name", "kind": "string", "required": true},
+                {"name": "count", "kind": "string"}
+            ]
+        }]
+    });
+    let sync1 = hub
+        .call(
+            "POST",
+            "/v1/apps/pantry-pal:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(breaking_body.clone()),
+        )
+        .await;
+    assert_eq!(sync1.status, StatusCode::OK, "{}", sync1.body);
+    assert_eq!(sync1.body["status"], "pending_approval");
+    let proposal_path = sync1.body["proposal"].as_str().unwrap().to_string();
+
+    // Verify an open `schema_migration` task was queued automatically.
+    let tasks1 = hub
+        .call("GET", "/v1/agent-tasks?state=open", Some(&admin), &[], None)
+        .await;
+    assert_eq!(tasks1.status, StatusCode::OK, "{}", tasks1.body);
+    let list1 = tasks1.body["agent_tasks"].as_array().unwrap();
+    assert_eq!(list1.len(), 1, "{list1:?}");
+    assert_eq!(list1[0]["kind"], "schema_migration");
+    assert_eq!(list1[0]["context"]["app_id"], "pantry-pal");
+    assert_eq!(list1[0]["context"]["schema_version"], 2);
+    assert_eq!(list1[0]["context"]["proposal"], proposal_path);
+    assert!(!list1[0]["context"]["changes"].as_array().unwrap().is_empty());
+
+    // Retrying the same breaking :syncSchema reuses the open proposal and does NOT duplicate the task.
+    let sync2 = hub
+        .call(
+            "POST",
+            "/v1/apps/pantry-pal:syncSchema",
+            Some(&app_token),
+            &[],
+            Some(breaking_body),
+        )
+        .await;
+    assert_eq!(sync2.status, StatusCode::OK, "{}", sync2.body);
+    assert_eq!(sync2.body["status"], "pending_approval");
+    assert_eq!(sync2.body["proposal"], proposal_path);
+
+    let tasks2 = hub
+        .call("GET", "/v1/agent-tasks?state=open", Some(&admin), &[], None)
+        .await;
+    assert_eq!(tasks2.body["agent_tasks"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steward_models_detects_local_ollama_and_lmstudio_and_handles_offline_and_auth() {
+    use axum::routing::get;
+    use axum::Router;
+
+    // 1. Start mock local Ollama and LM Studio servers on ephemeral loopback ports.
+    let ollama_app = Router::new().route(
+        "/api/tags",
+        get(|| async {
+            axum::Json(json!({
+                "models": [
+                    {"name": "llama3.2:latest"},
+                    {"name": "qwen2.5:7b"}
+                ]
+            }))
+        }),
+    );
+    let ollama_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_addr = ollama_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ollama_listener, ollama_app).await;
+    });
+
+    let lmstudio_app = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            axum::Json(json!({
+                "data": [
+                    {"id": "gemma-2-9b-it"}
+                ]
+            }))
+        }),
+    );
+    let lmstudio_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lmstudio_addr = lmstudio_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(lmstudio_listener, lmstudio_app).await;
+    });
+
+    let ollama_url = format!("http://127.0.0.1:{}", ollama_addr.port());
+    let lmstudio_url = format!("http://127.0.0.1:{}", lmstudio_addr.port());
+
+    let store = Store::open_in_memory().unwrap();
+    let admin = store
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap()
+        .token;
+    store
+        .put_setting("steward_ollama_base", &ollama_url)
+        .unwrap();
+    store
+        .put_setting("steward_lmstudio_base", &lmstudio_url)
+        .unwrap();
+    let hub_core = Hub::new(
+        store,
+        Config {
+            origin: ORIGIN.into(),
+            setup_code: None,
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let hub = TestHub(homestead_hub::router(hub_core));
+
+    // Auth checks: 401 unauth, 403 non-admin member.
+    let unauth = hub
+        .call("GET", "/v1/homestead/steward-models", None, &[], None)
+        .await;
+    assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+    let member = hub.person(&admin, "sam", "member").await;
+    let member_res = hub
+        .call(
+            "GET",
+            "/v1/homestead/steward-models",
+            Some(&member),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(member_res.status, StatusCode::FORBIDDEN);
+
+    // Admin discovers both local providers cleanly.
+    let res = hub
+        .call(
+            "GET",
+            "/v1/homestead/steward-models",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let providers = res.body["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2, "{providers:?}");
+    assert_eq!(providers[0]["name"], "Ollama");
+    assert_eq!(providers[0]["url"], ollama_url);
+    assert_eq!(
+        providers[0]["models"],
+        json!(["llama3.2:latest", "qwen2.5:7b"])
+    );
+    assert_eq!(providers[1]["name"], "LM Studio");
+    assert_eq!(providers[1]["url"], lmstudio_url);
+    assert_eq!(providers[1]["models"], json!(["gemma-2-9b-it"]));
+
+    // Saving a detected local model into steward-settings succeeds.
+    let saved = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/steward-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "enabled": true,
+                "model": {
+                    "where": "this-computer",
+                    "url": ollama_url,
+                    "name": "llama3.2:latest"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["model"]["where"], "this-computer");
+    assert_eq!(saved.body["model"]["name"], "llama3.2:latest");
+
+    // 2. Unreachable loopback ports & non-loopback URLs return empty providers cleanly (no hang).
+    let dead1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port1 = dead1.local_addr().unwrap().port();
+    drop(dead1);
+
+    let store2 = Store::open_in_memory().unwrap();
+    let admin2 = store2
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap()
+        .token;
+    store2
+        .put_setting(
+            "steward_ollama_base",
+            &format!("http://127.0.0.1:{dead_port1}"),
+        )
+        .unwrap();
+    // Non-loopback host must be ignored without touching the network.
+    store2
+        .put_setting("steward_lmstudio_base", "http://example.com:1234")
+        .unwrap();
+    let hub_core2 = Hub::new(
+        store2,
+        Config {
+            origin: ORIGIN.into(),
+            setup_code: None,
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let hub2 = TestHub(homestead_hub::router(hub_core2));
+
+    let empty = hub2
+        .call(
+            "GET",
+            "/v1/homestead/steward-models",
+            Some(&admin2),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::OK, "{}", empty.body);
+    assert_eq!(empty.body, json!({"providers": []}));
+}
+
 

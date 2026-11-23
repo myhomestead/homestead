@@ -15,6 +15,7 @@
 //! Sign-in, apps, invites and devices are in [`auth`]. Every route except
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
+pub mod agent_tasks;
 pub mod auth;
 pub mod backups;
 pub mod blobs;
@@ -129,6 +130,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/steward-settings",
             get(steward::get_settings).patch(steward::set_settings),
         )
+        .route("/v1/homestead/steward-models", get(steward::list_models))
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
         .route(
@@ -195,6 +197,11 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/agent-connections/{id}",
             delete(oauth::delete_connection),
         )
+        .route(
+            "/v1/agent-tasks",
+            get(agent_tasks::list).post(agent_tasks::create),
+        )
+        .route("/v1/agent-tasks/{id}", post(agent_tasks::method))
         .route(
             "/mcp",
             post(mcp::handle).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),

@@ -187,6 +187,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::share::SCHEMA)?;
     conn.execute_batch(crate::notify::SCHEMA)?;
     conn.execute_batch(crate::proposal::SCHEMA)?;
+    conn.execute_batch(crate::agent_tasks::SCHEMA)?;
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
     conn.execute_batch(crate::connect::SCHEMA)?;

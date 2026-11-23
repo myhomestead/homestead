@@ -273,13 +273,10 @@ pub async fn set_settings(
                 "model.where must be off, this-computer or anthropic",
             )));
         }
-        if next.place == "this-computer" && !next.url.is_empty() {
-            let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
-            if !local.iter().any(|p| next.url.starts_with(p)) {
-                return Err(ApiError(Error::invalid(
-                    "a model on this computer has an address like http://localhost:11434",
-                )));
-            }
+        if next.place == "this-computer" && !next.url.is_empty() && !is_loopback_http_url(&next.url) {
+            return Err(ApiError(Error::invalid(
+                "a model on this computer has an address like http://localhost:11434",
+            )));
         }
         if m.get("api_key").is_none() {
             next.api_key = old_key;
@@ -297,3 +294,173 @@ pub async fn set_settings(
     )?;
     settings_json(&hub)
 }
+
+const DEFAULT_OLLAMA_BASE: &str = "http://127.0.0.1:11434";
+const DEFAULT_LMSTUDIO_BASE: &str = "http://127.0.0.1:1234";
+const MODEL_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedProvider {
+    pub name: String,
+    pub url: String,
+    pub models: Vec<String>,
+}
+
+/// Validates that `raw` is a plain `http://` URL pointing strictly at loopback
+/// (`127.0.0.1`, `localhost`, or `[::1]`, with an optional valid TCP port).
+pub(crate) fn is_loopback_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(ipv6_rest) = authority.strip_prefix("[::1]") {
+        if ipv6_rest.is_empty() {
+            return true;
+        }
+        return ipv6_rest
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    host_ok && port_ok
+}
+
+fn probe_ollama(base: &str) -> Option<DetectedProvider> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() || !is_loopback_http_url(base) {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(MODEL_PROBE_TIMEOUT)
+        .timeout(MODEL_PROBE_TIMEOUT)
+        .build();
+    let res: Value = agent
+        .get(&format!("{base}/api/tags"))
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    let arr = res.get("models")?.as_array()?;
+    let models: Vec<String> = arr
+        .iter()
+        .filter_map(|m| {
+            m.get("name")
+                .or_else(|| m.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    Some(DetectedProvider {
+        name: "Ollama".into(),
+        url: base.to_string(),
+        models,
+    })
+}
+
+fn probe_lmstudio(base: &str) -> Option<DetectedProvider> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() || !is_loopback_http_url(base) {
+        return None;
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(MODEL_PROBE_TIMEOUT)
+        .timeout(MODEL_PROBE_TIMEOUT)
+        .build();
+    let res: Value = agent
+        .get(&format!("{base}/v1/models"))
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    let arr = res.get("data")?.as_array()?;
+    let models: Vec<String> = arr
+        .iter()
+        .filter_map(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    Some(DetectedProvider {
+        name: "LM Studio".into(),
+        url: base.to_string(),
+        models,
+    })
+}
+
+/// `GET /v1/homestead/steward-models` (admins only).
+///
+/// Probes loopback-only Ollama and LM Studio servers with a 1.5s timeout and
+/// never touches external networks. Base URLs can be overridden in tests via
+/// SQLite `settings` keys `steward_ollama_base` and `steward_lmstudio_base`
+/// (still strictly restricted to loopback URLs).
+pub async fn list_models(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let ollama_base = match hub.store.setting("steward_ollama_base")? {
+        Some(v) => v,
+        None => DEFAULT_OLLAMA_BASE.to_string(),
+    };
+    let lmstudio_base = match hub.store.setting("steward_lmstudio_base")? {
+        Some(v) => v,
+        None => DEFAULT_LMSTUDIO_BASE.to_string(),
+    };
+
+    let ollama_task = tokio::task::spawn_blocking(move || probe_ollama(&ollama_base));
+    let lmstudio_task = tokio::task::spawn_blocking(move || probe_lmstudio(&lmstudio_base));
+
+    let (ollama_res, lmstudio_res) = tokio::join!(ollama_task, lmstudio_task);
+    let mut providers = Vec::new();
+    if let Ok(Some(p)) = ollama_res {
+        providers.push(p);
+    }
+    if let Ok(Some(p)) = lmstudio_res {
+        providers.push(p);
+    }
+    ok_json(json!({ "providers": providers }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_http_url;
+
+    #[test]
+    fn loopback_http_url_validation() {
+        for good in [
+            "http://127.0.0.1:11434",
+            "http://127.0.0.1:1234/",
+            "http://localhost:11434",
+            "http://localhost",
+            "http://[::1]:11434",
+            "http://[::1]",
+        ] {
+            assert!(is_loopback_http_url(good), "expected loopback: {good}");
+        }
+        for bad in [
+            "",
+            "https://127.0.0.1:11434",
+            "http://localhost.evil.com:11434",
+            "http://127.0.0.1@evil.com:11434",
+            "http://192.168.1.10:11434",
+            "http://example.com:11434",
+            "http://127.0.0.1:99999",
+            "http://[::1]:bad",
+        ] {
+            assert!(!is_loopback_http_url(bad), "expected rejection: {bad}");
+        }
+    }
+}
+
+

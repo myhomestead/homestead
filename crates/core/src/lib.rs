@@ -9,6 +9,7 @@
 //! like `receipts/rc8f3k2m9q`, lowercase IDs that start with a letter, JSON
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
+pub mod agent_tasks;
 pub mod app;
 pub mod auth;
 pub mod backup;
@@ -32,6 +33,7 @@ pub mod steward;
 pub mod store;
 pub mod timefmt;
 
+pub use agent_tasks::AgentTask;
 pub use auth::{Access, App, AuthEvent, Device, Invite, Passkey, Principal, Role};
 pub use bindings::{
     AppSchemaRecord, Binding, CollectionResolution, EvolutionTier, NewBinding, SchemaChange,

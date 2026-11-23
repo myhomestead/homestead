@@ -1780,6 +1780,29 @@ fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult 
                         &payload_val,
                         &preview,
                     )?;
+                    let task_title = truncate_utf8(
+                        &format!(
+                            "Help migrate {} schema to v{}",
+                            app.display_name, req.schema_version
+                        ),
+                        200,
+                        "",
+                    );
+                    let task_context = json!({
+                        "app_id": id,
+                        "app_display_name": app.display_name,
+                        "from_version": current_version,
+                        "schema_version": req.schema_version,
+                        "proposal": created.path,
+                        "changes": diff.changes,
+                    });
+                    hub.store.create_agent_task(
+                        "schema_migration",
+                        &task_title,
+                        &summary,
+                        task_context,
+                        &who.path(),
+                    )?;
                     crate::proposals::tell_admins(
                         hub,
                         &format!(

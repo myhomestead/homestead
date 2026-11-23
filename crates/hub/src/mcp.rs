@@ -30,6 +30,9 @@ const INSTRUCTIONS: &str = "This is a Homestead: a family's data and small apps,
 Homestead has only `people` and `blobs` built in — apps declare their own schemas (`collections`) and \
 can be meshed together with declarative bindings (`list_schemas`, `suggest_bindings`, `propose_binding`) \
 or reactive Bridge apps (`triggers` + `homestead.links`). \
+Check `list_agent_tasks` first when asked to help with a queued household request, schema overlap, or \
+breaking schema migration: claim a task with `claim_agent_task`, build or propose the fix, and finish with \
+`complete_agent_task` linked to your proposal. \
 You build apps for them in a sandbox with sample data and propose installs or bindings; an admin approves. \
 Before building, call `read_docs` (the building guide: how to work, rules, patterns and a checklist), \
 `describe_homestead`, and `list_schemas`, and start from the closest `get_example`. The loop: `create_sandbox`, \
@@ -133,7 +136,20 @@ fn tools() -> Value {
             "title": {"type": "string"}, "summary": {"type": "string"}, "changes": {"type": "array", "items": {"type": "object"}}}}},
         {"name": "get_proposal",
          "description": "See a proposal's state: open, applied, rejected (with the reason), failed or reverted.",
-         "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}}
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}},
+        {"name": "list_agent_tasks",
+         "description": "List queued agent tasks waiting for an AI assistant (app build requests, schema meshing handoffs, breaking schema migrations, or custom requests) with full structured context.",
+         "inputSchema": {"type": "object", "properties": {
+            "state": {"type": "string", "enum": ["open", "claimed", "done", "dismissed", "all"], "description": "Filter by task state. Defaults to \"open\"."}}}},
+        {"name": "claim_agent_task",
+         "description": "Claim an open agent task to mark it in-progress for the connected assistant.",
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string", "description": "Agent task id (e.g. at12345678 or agent-tasks/at12345678)."}}}},
+        {"name": "complete_agent_task",
+         "description": "Mark an agent task done after submitting a Proposal, optionally linking the submitted proposal path.",
+         "inputSchema": {"type": "object", "required": ["id"], "properties": {
+            "id": {"type": "string", "description": "Agent task id (e.g. at12345678 or agent-tasks/at12345678)."},
+            "proposal": {"type": "string", "description": "Optional linked proposal path (e.g. proposals/pr12345678)."}}}}
     ])
 }
 
@@ -720,6 +736,36 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
             }
             serde_json::to_value(crate::proposals::view_proposal(hub, who, p))
                 .map_err(|e| Error::Internal(e.to_string()))
+        }
+        "list_agent_tasks" => {
+            require_scope(who, "proposals:write")?;
+            let state = match args.get("state").and_then(Value::as_str).map(str::trim) {
+                None | Some("") => Some("open"),
+                Some("all") => None,
+                Some(other) => Some(other),
+            };
+            let tasks = hub.store.agent_tasks(state)?;
+            Ok(json!({
+                "agent_tasks": tasks,
+                "results": tasks,
+            }))
+        }
+        "claim_agent_task" => {
+            require_scope(who, "proposals:write")?;
+            let id = s(args, "id")?;
+            let task = hub.store.claim_agent_task(id, &who.path())?;
+            hub.store
+                .log_auth(&who.path(), "agent_task.claim", &task.path)?;
+            serde_json::to_value(task).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "complete_agent_task" => {
+            require_scope(who, "proposals:write")?;
+            let id = s(args, "id")?;
+            let proposal = args.get("proposal").and_then(Value::as_str);
+            let task = hub.store.complete_agent_task(id, proposal, &who.path())?;
+            hub.store
+                .log_auth(&who.path(), "agent_task.complete", &task.path)?;
+            serde_json::to_value(task).map_err(|e| Error::Internal(e.to_string()))
         }
         other => {
             let _ = Access::Read;

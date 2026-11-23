@@ -87,6 +87,14 @@ pre.key { font-size: 18px; letter-spacing: 1px; text-align: center; }
 .filter-pill.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 .app-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
 .app-meta { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.assistant-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin: 12px 0; }
+.assistant-card { background: var(--ground); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; justify-content: space-between; gap: 10px; }
+.assistant-card ol { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: #3E4650; display: flex; flex-direction: column; gap: 4px; }
+.task-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 12px 0; border-bottom: 1px solid #EEF0EB; flex-wrap: wrap; }
+.task-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.task-body { flex: 1 1 260px; min-width: 0; }
+.task-meta { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; margin-top: 4px; }
+.steward-detected { background: var(--accent-soft); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin: 10px 0 14px; }
 @media print {
   .side, button, .button, .no-print { display: none !important; }
   main { padding: 0; max-width: none; }
