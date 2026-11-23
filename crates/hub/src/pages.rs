@@ -51,6 +51,42 @@ pub const SDK_JS: &str = include_str!("../../../sdk/js/homestead.js");
 pub const SDK_TYPES: &str = include_str!("../../../sdk/js/homestead.d.ts");
 pub const SDK_UI_CSS: &str = include_str!("../../../sdk/js/ui.css");
 
+/// Returns `SDK_UI_CSS` with the Homestead's validated accent palette applied
+/// as `:root` custom properties for both light and dark color schemes.
+pub fn ui_css_with_accent(accent_color: &str) -> String {
+    let safe_accent = homestead_core::validate_accent_color(accent_color)
+        .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+    let (ink, soft, dark, dark_ink, dark_soft) = match safe_accent {
+        "#b85437" => ("#893b24", "#faeae5", "#e07a5c", "#f3a38b", "#3a221b"),
+        "#25638f" => ("#194769", "#e3eff7", "#5aa0d1", "#8cc2e8", "#1a2e3d"),
+        "#6d458a" => ("#4f2f66", "#f0e8f6", "#a87ec7", "#c7a8de", "#2d2038"),
+        "#a6631b" => ("#78450f", "#f9efe2", "#d99243", "#ebb576", "#362614"),
+        "#3f556b" => ("#2b3c4d", "#e8edf2", "#7c9ab8", "#a4bdd6", "#202b36"),
+        _ => ("#1f4f36", "#e4f1ea", "#52a87c", "#7ec9a2", "#1a3025"),
+    };
+    format!(
+        "{SDK_UI_CSS}\n\
+         /* Homestead household theme */\n\
+         :root {{\n\
+           --accent: {safe_accent};\n\
+           --accent-ink: {ink};\n\
+           --accent-soft: {soft};\n\
+         }}\n\
+         @media (prefers-color-scheme: dark) {{\n\
+           :root:not([data-theme=\"light\"]) {{\n\
+             --accent: {dark};\n\
+             --accent-ink: {dark_ink};\n\
+             --accent-soft: {dark_soft};\n\
+           }}\n\
+         }}\n\
+         :root[data-theme=\"dark\"] {{\n\
+           --accent: {dark};\n\
+           --accent-ink: {dark_ink};\n\
+           --accent-soft: {dark_soft};\n\
+         }}\n"
+    )
+}
+
 fn sdk_response(body: impl Into<Body>, content_type: &'static str) -> Response {
     let mut res = (StatusCode::OK, body.into()).into_response();
     let h = res.headers_mut();
@@ -321,7 +357,16 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
                 "text/plain; charset=utf-8",
             ));
         }
-        "/_homestead/ui.css" => return Ok(sdk_response(SDK_UI_CSS, "text/css; charset=utf-8")),
+        "/_homestead/ui.css" => {
+            let accent = hub
+                .store
+                .homestead_accent_color()
+                .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
+            return Ok(sdk_response(
+                ui_css_with_accent(accent),
+                "text/css; charset=utf-8",
+            ));
+        }
         _ => {}
     }
     let manifest = hub
@@ -697,4 +742,22 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
     set(h, header::REFERRER_POLICY, "no-referrer");
     set(h, header::CACHE_CONTROL, "no-cache");
     Some(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_css_with_accent_injects_validated_palette() {
+        let ocean = ui_css_with_accent("#25638f");
+        assert!(ocean.contains("--accent: #25638f;"));
+        assert!(ocean.contains("--accent-ink: #194769;"));
+        assert!(ocean.contains("--accent-soft: #e3eff7;"));
+        assert!(ocean.contains("--accent: #5aa0d1;"));
+
+        let fallback = ui_css_with_accent("red; } body { display: none");
+        assert!(fallback.contains("--accent: #2f6f4e;"));
+        assert!(!fallback.contains("display: none"));
+    }
 }

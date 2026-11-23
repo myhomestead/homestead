@@ -538,7 +538,7 @@ function ensurePwaHead(doc) {
   add('link[rel="manifest"]', "link", { rel: "manifest", href: "/manifest.webmanifest" });
   add('link[rel="icon"]', "link", { rel: "icon", href: "/icon.svg", type: "image/svg+xml" });
   add('link[rel="apple-touch-icon"]', "link", { rel: "apple-touch-icon", href: "/icon.svg" });
-  add('meta[name="theme-color"]', "meta", { name: "theme-color", content: "#1F6F5C" });
+  add('meta[name="theme-color"]', "meta", { name: "theme-color", content: "#2f6f4e" });
   add('meta[name="apple-mobile-web-app-capable"]', "meta", { name: "apple-mobile-web-app-capable", content: "yes" });
 }
 
@@ -553,18 +553,34 @@ function mountHomeBar(doc, hub, doFetch, storage) {
   const root = host.attachShadow ? host.attachShadow({ mode: "open" }) : host;
   const style = doc.createElement("style");
   style.textContent =
-    ":host{display:block;position:sticky;top:0;z-index:2147483647;font:14px/1.3 -apple-system,system-ui,sans-serif;}" +
+    ":host{display:block;position:sticky;top:0;z-index:2147483647;font:14px/1.3 -apple-system,system-ui,sans-serif;--hs-bar-accent:#2f6f4e;}" +
     ".bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 14px;" +
-    "background:#FFFFFF;border-bottom:1px solid #E2E5DF;color:#1C2328;}" +
-    "a{color:#1F6F5C;text-decoration:none;font-weight:600;display:inline-flex;align-items:center;gap:6px;}" +
-    "a:hover{color:#16503F;}" +
+    "background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);border-bottom:1px solid #E2E5DF;color:#1C2328;}" +
+    ".left{display:flex;align-items:center;gap:12px;min-width:0;}" +
+    "a{color:var(--hs-bar-accent);text-decoration:none;font-weight:600;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}" +
+    "a:hover{opacity:0.82;}" +
+    ".apps-link{font-size:13px;font-weight:500;color:#5A6470;padding:3px 9px;border-radius:999px;background:#F1F3EF;}" +
+    ".apps-link:hover{color:#1C2328;opacity:1;}" +
     "button{background:none;border:0;color:#5A6470;font:inherit;cursor:pointer;padding:2px 6px;border-radius:6px;}" +
-    "button:hover{background:#F1F3EF;color:#1C2328;}";
+    "button:hover{background:#F1F3EF;color:#1C2328;}" +
+    "@media (prefers-color-scheme: dark){" +
+    ".bar{background:rgba(28,34,31,0.92);border-bottom-color:#2C3530;color:#EEF2EE;}" +
+    ".apps-link{background:#242B27;color:#9BA6A0;}" +
+    ".apps-link:hover{color:#EEF2EE;}" +
+    "button{color:#9BA6A0;}" +
+    "button:hover{background:#242B27;color:#EEF2EE;}" +
+    "}";
   const bar = doc.createElement("div");
   bar.className = "bar";
+  const left = doc.createElement("div");
+  left.className = "left";
   const link = doc.createElement("a");
   link.href = `${hub}/`;
   link.textContent = "← Your Homestead";
+  const appsLink = doc.createElement("a");
+  appsLink.className = "apps-link";
+  appsLink.href = `${hub}/#/apps`;
+  appsLink.textContent = "Apps";
   const close = doc.createElement("button");
   close.type = "button";
   close.title = "Hide bar";
@@ -574,15 +590,23 @@ function mountHomeBar(doc, hub, doFetch, storage) {
     try { storage && storage.setItem(HIDE_KEY, "1"); } catch (_) { /* ignore */ }
     host.remove();
   });
-  bar.append(link, close);
+  left.append(link, appsLink);
+  bar.append(left, close);
   root.append(style, bar);
   doc.body.prepend(host);
-  // Fill in the household's real name asynchronously without blocking app render.
+  // Fill in the household's real name, emblem, and accent asynchronously without blocking app render.
   Promise.resolve()
     .then(() => doFetch("/v1/homestead"))
     .then((r) => (r && r.ok ? r.json() : null))
     .then((h) => {
-      if (h && h.display_name) link.textContent = `← ${h.display_name}`;
+      if (!h) return;
+      const emblem = typeof h.emblem === "string" && h.emblem.trim() ? `${h.emblem.trim()} ` : "";
+      if (h.display_name) link.textContent = `← ${emblem}${h.display_name}`;
+      if (typeof h.accent_color === "string" && /^#[0-9a-fA-F]{6}$/.test(h.accent_color)) {
+        host.style.setProperty("--hs-bar-accent", h.accent_color);
+        const meta = doc.head && doc.head.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", h.accent_color);
+      }
     })
     .catch(() => {});
 }
