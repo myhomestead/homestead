@@ -36,8 +36,8 @@ pub mod timefmt;
 
 pub use agent_tasks::AgentTask;
 pub use ai::{
-    AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, CloudProviderConfig, LocalProviderConfig,
-    TierAssignment, TierMap,
+    AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,
+    CloudProviderConfig, LocalProviderConfig, TierAssignment, TierMap,
 };
 pub use auth::{
     validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,

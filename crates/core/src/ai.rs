@@ -8,12 +8,13 @@
 //! so secrets are never included in `GET /v1/homestead/ai-settings` responses
 //! or `.hsbackup` snapshots.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::store::Store;
 use crate::{timefmt, Error, Result};
@@ -71,6 +72,98 @@ fn default_off() -> String {
     "off".to_string()
 }
 
+pub fn default_auth_mode() -> String {
+    "api_key".to_string()
+}
+
+/// One saved "Sign in with ChatGPT" open-source registration and token set.
+/// Stored strictly inside the `0o600` local sidecar (never in SQLite or backups).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChatGptProfile {
+    pub client_id: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub issuer: String,
+    #[serde(default)]
+    pub id_token: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    /// Unix timestamp (seconds) when `access_token` expires.
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// True only when `chatgpt.tokens.use.direct` was granted and credentials are present.
+    #[serde(default)]
+    pub sharing_enabled: bool,
+    #[serde(default)]
+    pub saved_at: String,
+}
+
+impl ChatGptProfile {
+    pub fn has_tokens(&self) -> bool {
+        !self.access_token.trim().is_empty() || !self.refresh_token.trim().is_empty()
+    }
+}
+
+/// Host-scoped OpenAI "Sign in with ChatGPT" state inside the `0o600` AI sidecar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ChatGptAuthStore {
+    /// Persistent installation host identifier (`urn:uuid:...`), reused across
+    /// restarts and account switches per OpenAI's open-source SIWC spec.
+    #[serde(default)]
+    pub ext_agent_host_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_client_id: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<ChatGptProfile>,
+}
+
+impl ChatGptAuthStore {
+    pub fn is_empty(&self) -> bool {
+        self.ext_agent_host_id.is_empty()
+            && self.active_client_id.is_none()
+            && self.profiles.is_empty()
+    }
+
+    pub fn active_profile(&self) -> Option<&ChatGptProfile> {
+        let id = self.active_client_id.as_deref()?;
+        self.profiles.iter().find(|p| p.client_id == id)
+    }
+
+    pub fn active_profile_mut(&mut self) -> Option<&mut ChatGptProfile> {
+        let id = self.active_client_id.clone()?;
+        self.profiles.iter_mut().find(|p| p.client_id == id)
+    }
+}
+
+/// Structured local AI secret sidecar (`<db>.ai-secrets`, `0o600`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub(crate) struct AiSecrets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_api_keys: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "ChatGptAuthStore::is_empty")]
+    pub chatgpt: ChatGptAuthStore,
+}
+
+impl AiSecrets {
+    pub fn is_empty(&self) -> bool {
+        self.cloud_api_key
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && self.provider_api_keys.is_empty()
+            && self.chatgpt.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LocalProviderConfig {
     /// `"ollama" | "lm_studio" | "openai_compat"`
@@ -83,10 +176,13 @@ pub struct LocalProviderConfig {
 pub struct CloudProviderConfig {
     /// `"anthropic" | "openai" | "gemini" | "openai_compat"`
     pub kind: String,
+    /// `"api_key"` (default) or `"chatgpt_signin"` (when `kind == "openai"`).
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    /// Computed output field indicating whether a cloud API key is configured.
-    /// Raw API keys are NEVER serialized here or stored in SQLite.
+    /// Computed output field indicating whether a cloud API key is configured
+    /// for this provider. Raw API keys are NEVER serialized here or stored in SQLite.
     #[serde(default)]
     pub has_api_key: bool,
 }
@@ -370,6 +466,16 @@ impl AiSettings {
                     "cloud_provider.kind must be anthropic, openai, gemini, or openai_compat",
                 ));
             }
+            if !matches!(cloud.auth_mode.as_str(), "api_key" | "chatgpt_signin") {
+                return Err(Error::invalid(
+                    "cloud_provider.auth_mode must be api_key or chatgpt_signin",
+                ));
+            }
+            if cloud.auth_mode == "chatgpt_signin" && cloud.kind != "openai" {
+                return Err(Error::invalid(
+                    "cloud_provider.auth_mode chatgpt_signin is only supported for openai",
+                ));
+            }
             if let Some(url) = cloud.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if !is_valid_http_url(url) {
                     return Err(Error::invalid(
@@ -417,58 +523,64 @@ impl AiSettings {
     }
 }
 
-/// Reads the cloud AI API key from the local `0o600` sidecar secret file.
-pub(crate) fn read_secret_file(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
+/// Reads structured AI secrets (API keys + ChatGPT OAuth) from the local `0o600` sidecar.
+pub(crate) fn read_secrets_file(path: &Path) -> AiSecrets {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return AiSecrets::default();
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return AiSecrets::default();
     }
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(k) = v.get("cloud_api_key").and_then(Value::as_str) {
-            let k = k.trim();
-            return (!k.is_empty()).then(|| k.to_string());
-        }
-        return None;
+    if let Ok(mut parsed) = serde_json::from_str::<AiSecrets>(trimmed) {
+        parsed.cloud_api_key = parsed
+            .cloud_api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        parsed.provider_api_keys.retain(|_, v| !v.trim().is_empty());
+        return parsed;
     }
-    Some(trimmed.to_string())
+    AiSecrets {
+        cloud_api_key: Some(trimmed.to_string()),
+        ..AiSecrets::default()
+    }
 }
 
-/// Writes or removes the local `0o600` sidecar secret file outside SQLite and `blob_dir`.
-fn write_secret_file(path: &Path, key: Option<&str>) -> Result<()> {
-    match key.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(secret) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| Error::Internal(format!("can't create secret dir: {e}")))?;
-                }
-            }
-            let payload = json!({ "cloud_api_key": secret }).to_string();
-            let tmp = path.with_extension(format!("ai-secrets.tmp.{}", crate::ids::random(8)));
-            std::fs::write(&tmp, payload.as_bytes())
-                .map_err(|e| Error::Internal(format!("can't write ai secrets: {e}")))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| Error::Internal(format!("can't chmod ai secrets: {e}")))?;
-            }
-            std::fs::rename(&tmp, path)
-                .map_err(|e| Error::Internal(format!("can't save ai secrets: {e}")))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-        None => match std::fs::remove_file(path) {
+/// Atomically writes or removes the local `0o600` sidecar secret file outside SQLite and `blob_dir`.
+fn write_secrets_file(path: &Path, secrets: &AiSecrets) -> Result<()> {
+    if secrets.is_empty() {
+        match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(Error::Internal(format!("can't clear ai secrets: {e}")));
             }
-        },
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::Internal(format!("can't create secret dir: {e}")))?;
+        }
+    }
+    let payload = serde_json::to_string(secrets)
+        .map_err(|e| Error::Internal(format!("can't serialize ai secrets: {e}")))?;
+    let tmp = path.with_extension(format!("ai-secrets.tmp.{}", crate::ids::random(8)));
+    std::fs::write(&tmp, payload.as_bytes())
+        .map_err(|e| Error::Internal(format!("can't write ai secrets: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| Error::Internal(format!("can't chmod ai secrets: {e}")))?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| Error::Internal(format!("can't save ai secrets: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }
@@ -521,43 +633,163 @@ pub(crate) fn scrub_legacy_steward_key_conn(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn random_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
 impl Store {
-    /// Internal server-only lookup of the cloud AI API key.
+    /// Internal server-only lookup of the active/legacy cloud AI API key.
     /// NEVER serialized into API GET responses or `.hsbackup` snapshots.
     pub fn ai_cloud_api_key(&self) -> Result<Option<String>> {
-        let guard = self
-            .ai_cloud_api_key
-            .lock()
-            .expect("ai secret lock poisoned");
-        Ok(guard.clone())
+        let active_kind = self
+            .setting("ai_settings")?
+            .and_then(|s| serde_json::from_str::<AiSettings>(&s).ok())
+            .and_then(|s| s.cloud_provider.map(|c| c.kind));
+        let guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+        if let Some(kind) = active_kind.as_deref() {
+            if let Some(k) = guard.provider_api_keys.get(kind) {
+                if !k.trim().is_empty() {
+                    return Ok(Some(k.clone()));
+                }
+            }
+        }
+        Ok(guard.cloud_api_key.clone())
     }
 
-    /// Updates or clears the cloud AI API key in memory and the `0o600` sidecar
-    /// file (if this store is file-backed).
+    /// Looks up the saved API key for a specific provider kind (`"openai"`,
+    /// `"anthropic"`, `"gemini"`, `"openai_compat"`), falling back to the
+    /// legacy single-key slot if no per-provider key was stored yet.
+    pub fn ai_provider_api_key(&self, kind: &str) -> Result<Option<String>> {
+        let guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+        if let Some(k) = guard.provider_api_keys.get(kind) {
+            if !k.trim().is_empty() {
+                return Ok(Some(k.clone()));
+            }
+        }
+        // Only fall back to legacy single key if no per-provider keys exist at all
+        // or if the active cloud provider matches `kind`.
+        if guard.provider_api_keys.is_empty() {
+            return Ok(guard.cloud_api_key.clone());
+        }
+        Ok(None)
+    }
+
+    /// Lists which cloud provider kinds currently have a saved API key (never returns key material).
+    pub fn ai_configured_key_providers(&self) -> Result<Vec<String>> {
+        let active_kind = self
+            .setting("ai_settings")?
+            .and_then(|s| serde_json::from_str::<AiSettings>(&s).ok())
+            .and_then(|s| s.cloud_provider.map(|c| c.kind));
+        let guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+        let mut out: Vec<String> = guard.provider_api_keys.keys().cloned().collect();
+        if out.is_empty() && guard.cloud_api_key.is_some() {
+            if let Some(k) = active_kind {
+                out.push(k);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Updates or clears the legacy/active cloud AI API key in memory and the `0o600` sidecar.
     pub fn set_ai_cloud_api_key(&self, key: Option<&str>) -> Result<()> {
         let cleaned = key
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if let Some(path) = &self.ai_secret_path {
-            write_secret_file(path, cleaned.as_deref())?;
+        let mut guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+        guard.cloud_api_key = cleaned.clone();
+        if cleaned.is_none() {
+            // Also clear active provider key if caller explicitly cleared via legacy method.
+            guard.provider_api_keys.clear();
         }
-        let mut guard = self
-            .ai_cloud_api_key
-            .lock()
-            .expect("ai secret lock poisoned");
-        *guard = cleaned;
+        if let Some(path) = &self.ai_secret_path {
+            write_secrets_file(path, &guard)?;
+        }
         Ok(())
     }
 
-    /// Clears the in-memory AI secret cache (used after `restore_backup` so a
-    /// restored store never inherits a prior instance's API key).
+    /// Updates or clears the API key for one cloud provider kind (`"openai"`,
+    /// `"anthropic"`, `"gemini"`, `"openai_compat"`) in the `0o600` sidecar.
+    pub fn set_ai_provider_api_key(&self, kind: &str, key: Option<&str>) -> Result<()> {
+        let cleaned = key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+        match cleaned {
+            Some(ref secret) => {
+                guard
+                    .provider_api_keys
+                    .insert(kind.to_string(), secret.clone());
+                guard.cloud_api_key = Some(secret.clone());
+            }
+            None => {
+                guard.provider_api_keys.remove(kind);
+                if guard.provider_api_keys.is_empty() {
+                    guard.cloud_api_key = None;
+                }
+            }
+        }
+        if let Some(path) = &self.ai_secret_path {
+            write_secrets_file(path, &guard)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a clone of the stored OpenAI "Sign in with ChatGPT" state from the `0o600` sidecar.
+    pub fn chatgpt_auth(&self) -> Result<ChatGptAuthStore> {
+        let guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+        Ok(guard.chatgpt.clone())
+    }
+
+    /// Atomically mutates the OpenAI "Sign in with ChatGPT" store and persists it to the `0o600` sidecar.
+    pub fn update_chatgpt_auth<F, R>(&self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut ChatGptAuthStore) -> R,
+    {
+        let mut guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+        let res = f(&mut guard.chatgpt);
+        if let Some(path) = &self.ai_secret_path {
+            write_secrets_file(path, &guard)?;
+        }
+        Ok(res)
+    }
+
+    /// Ensures this Homestead has a persistent `urn:uuid:...` `ext_agent_host_id`
+    /// saved in the `0o600` AI sidecar, reusing it across restarts and sign-ins.
+    pub fn ensure_chatgpt_host_id(&self) -> Result<String> {
+        let existing = {
+            let guard = self.ai_secrets.lock().expect("ai secret lock poisoned");
+            guard.chatgpt.ext_agent_host_id.clone()
+        };
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+        let host_id = format!("urn:uuid:{}", random_uuid_v4());
+        self.update_chatgpt_auth(|auth| {
+            if auth.ext_agent_host_id.is_empty() {
+                auth.ext_agent_host_id = host_id.clone();
+            }
+            auth.ext_agent_host_id.clone()
+        })
+    }
+
+    /// Clears the in-memory AI secret cache and sidecar file (used after `restore_backup`
+    /// so a restored store never inherits a prior instance's API keys or OAuth tokens).
     pub(crate) fn clear_ai_secret_after_restore(&self) {
         if let Some(path) = &self.ai_secret_path {
             let _ = std::fs::remove_file(path);
         }
-        if let Ok(mut guard) = self.ai_cloud_api_key.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.ai_secrets.lock() {
+            *guard = AiSecrets::default();
         }
     }
 
@@ -647,6 +879,7 @@ impl Store {
                     local_provider: None,
                     cloud_provider: Some(CloudProviderConfig {
                         kind: "anthropic".to_string(),
+                        auth_mode: default_auth_mode(),
                         base_url: None,
                         has_api_key: !api_key.is_empty(),
                     }),
@@ -681,9 +914,8 @@ impl Store {
             .setting("ai_settings")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let has_key = self.ai_cloud_api_key()?.is_some();
         if let Some(cloud) = &mut settings.cloud_provider {
-            cloud.has_api_key = has_key;
+            cloud.has_api_key = self.ai_provider_api_key(&cloud.kind)?.is_some();
         }
         Ok(settings)
     }
@@ -704,6 +936,9 @@ impl Store {
             local.base_url = local.base_url.trim().trim_end_matches('/').to_string();
         }
         if let Some(cloud) = &mut normalized.cloud_provider {
+            if cloud.auth_mode.trim().is_empty() {
+                cloud.auth_mode = default_auth_mode();
+            }
             cloud.base_url = cloud
                 .base_url
                 .as_deref()
@@ -722,16 +957,19 @@ impl Store {
         normalized.validate()?;
 
         if let Some(key_opt) = api_key_update {
-            self.set_ai_cloud_api_key(key_opt)?;
+            if let Some(cloud) = &normalized.cloud_provider {
+                self.set_ai_provider_api_key(&cloud.kind, key_opt)?;
+            } else {
+                self.set_ai_cloud_api_key(key_opt)?;
+            }
         }
 
         let json_str = serde_json::to_string(&normalized)
             .map_err(|e| Error::Internal(format!("can't serialize ai_settings: {e}")))?;
         self.put_setting("ai_settings", &json_str)?;
 
-        let has_key = self.ai_cloud_api_key()?.is_some();
         if let Some(cloud) = &mut normalized.cloud_provider {
-            cloud.has_api_key = has_key;
+            cloud.has_api_key = self.ai_provider_api_key(&cloud.kind)?.is_some();
         }
         Ok(normalized)
     }
@@ -1004,6 +1242,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn local_or_lan_url_validation() {
@@ -1053,6 +1292,7 @@ mod tests {
             }),
             cloud_provider: Some(CloudProviderConfig {
                 kind: "anthropic".into(),
+                auth_mode: default_auth_mode(),
                 base_url: None,
                 has_api_key: false,
             }),

@@ -289,6 +289,7 @@ enum ResolvedTarget {
     },
     Cloud {
         kind: String,
+        auth_mode: String,
         base_url: String,
         api_key: String,
         model: String,
@@ -318,10 +319,11 @@ fn default_timeout(provider_kind: &str, tier: &str) -> Duration {
     }
 }
 
-fn resolve_tier_target(
+fn resolve_tier_target_from_store(
     settings: &AiSettings,
-    cloud_api_key: Option<&str>,
+    store: &Store,
     tier: &str,
+    resolve_oauth_token: bool,
 ) -> std::result::Result<ResolvedTarget, AiError> {
     if settings.mode == "off" {
         return Err(AiError::Unavailable(
@@ -367,34 +369,63 @@ fn resolve_tier_target(
             let cloud = settings.cloud_provider.as_ref().ok_or_else(|| {
                 AiError::Unavailable("cloud AI provider is not configured".into())
             })?;
-            let api_key = cloud_api_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AiError::Unavailable("cloud AI API key is not configured".into())
-                })?;
-            let base_url = match cloud
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(u) => u.trim_end_matches('/').to_string(),
-                None => match cloud.kind.as_str() {
-                    "anthropic" => DEFAULT_ANTHROPIC_BASE.to_string(),
-                    "openai" => DEFAULT_OPENAI_BASE.to_string(),
-                    "gemini" => DEFAULT_GEMINI_BASE.to_string(),
-                    _ => {
+            let auth_mode = if cloud.auth_mode.trim().is_empty() {
+                "api_key".to_string()
+            } else {
+                cloud.auth_mode.clone()
+            };
+            let (api_key, base_url) = if cloud.kind == "openai" && auth_mode == "chatgpt_signin" {
+                let token = if resolve_oauth_token {
+                    crate::openai_siwc::ensure_valid_access_token_for_store(store)?
+                } else {
+                    if !crate::openai_siwc::has_active_plan_sharing(store) {
                         return Err(AiError::Unavailable(
-                            "cloud AI provider base_url is not configured".into(),
-                        ))
+                            "Sign in with ChatGPT is not connected with plan usage enabled".into(),
+                        ));
                     }
-                },
+                    String::new()
+                };
+                let url = cloud
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|u| u.trim_end_matches('/').to_string())
+                    .unwrap_or_else(|| crate::openai_siwc::api_base_for_store(store));
+                (token, url)
+            } else {
+                let key = store
+                    .ai_provider_api_key(&cloud.kind)?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AiError::Unavailable("cloud AI API key is not configured".into())
+                    })?;
+                let url = match cloud
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(u) => u.trim_end_matches('/').to_string(),
+                    None => match cloud.kind.as_str() {
+                        "anthropic" => DEFAULT_ANTHROPIC_BASE.to_string(),
+                        "openai" => DEFAULT_OPENAI_BASE.to_string(),
+                        "gemini" => DEFAULT_GEMINI_BASE.to_string(),
+                        _ => {
+                            return Err(AiError::Unavailable(
+                                "cloud AI provider base_url is not configured".into(),
+                            ))
+                        }
+                    },
+                };
+                (key, url)
             };
             Ok(ResolvedTarget::Cloud {
                 kind: cloud.kind.clone(),
+                auth_mode,
                 base_url,
-                api_key: api_key.to_string(),
+                api_key,
                 model: assignment.model.trim().to_string(),
             })
         }
@@ -1365,6 +1396,256 @@ fn sanitize_ureq_error(err: ureq::Error, api_key: Option<&str>) -> String {
     msg
 }
 
+fn openai_responses_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/responses")
+    } else {
+        format!("{base}/v1/responses")
+    }
+}
+
+fn build_openai_responses_input(
+    system: Option<&str>,
+    prompt: &str,
+    blobs: &[LoadedBlob],
+    repair: Option<(&str, &str)>,
+) -> Value {
+    let mut items = Vec::new();
+    if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
+        items.push(json!({"role": "developer", "content": sys}));
+    }
+    if blobs.is_empty() {
+        items.push(json!({"role": "user", "content": prompt}));
+    } else {
+        let mut parts = vec![json!({"type": "input_text", "text": prompt})];
+        for blob in blobs {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&blob.bytes);
+            let data_url = format!("data:{};base64,{b64}", blob.content_type);
+            if blob.content_type == "application/pdf" {
+                parts.push(json!({
+                    "type": "input_file",
+                    "filename": "attachment.pdf",
+                    "file_data": data_url,
+                }));
+            } else {
+                parts.push(json!({
+                    "type": "input_image",
+                    "image_url": data_url,
+                }));
+            }
+        }
+        items.push(json!({"role": "user", "content": parts}));
+    }
+    if let Some((bad_output, err_msg)) = repair {
+        items.push(json!({"role": "assistant", "content": bad_output}));
+        items.push(json!({
+            "role": "user",
+            "content": format!(
+                "Your previous output did not match the required JSON schema ({err_msg}). \
+                 Reply with ONLY a valid JSON value matching the schema, with no prose or markdown fences."
+            ),
+        }));
+    }
+    Value::Array(items)
+}
+
+fn map_openai_responses_error(code: &str, message: &str) -> AiError {
+    match code {
+        "subscription_sharing_usage_limit_exceeded" => AiError::QuotaExceeded(
+            "Your ChatGPT plan limit for Homestead was reached. Check or adjust your limit in ChatGPT Settings → Usage.".into(),
+        ),
+        "subscription_sharing_user_not_eligible" => AiError::PermissionDenied(
+            "This ChatGPT account isn't eligible for plan usage here. Use an API key or check your ChatGPT subscription.".into(),
+        ),
+        "subscription_sharing_invalid_user" => AiError::Unavailable(
+            "Your ChatGPT sign-in could not be validated. Open Settings → AI models and sign in with ChatGPT again.".into(),
+        ),
+        "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => {
+            AiError::PermissionDenied(
+                "ChatGPT plan permission is not authorized for this request. Reconnect in Settings → AI models.".into(),
+            )
+        }
+        "subscription_sharing_unsupported_capability" => AiError::InvalidRequest(format!(
+            "ChatGPT plan rejected an unsupported request option: {message}"
+        )),
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => {
+            AiError::UpstreamError(
+                "ChatGPT usage service is temporarily unavailable; try again shortly.".into(),
+            )
+        }
+        _ => {
+            if code.is_empty() {
+                AiError::UpstreamError(format!("OpenAI response failed: {message}"))
+            } else {
+                AiError::UpstreamError(format!("OpenAI response failed ({code}): {message}"))
+            }
+        }
+    }
+}
+
+type DeltaSink<'a> = &'a mut dyn FnMut(&str) -> ControlFlow<()>;
+
+/// Calls OpenAI's public Responses API (`POST /v1/responses`) with `store: false`
+/// and `stream: true`, as required by OpenAI's "Sign in with ChatGPT" plan-usage
+/// contract. Works for both streaming (`on_delta: Some`) and non-streaming callers.
+#[allow(clippy::too_many_arguments)]
+fn stream_openai_responses(
+    base_url: &str,
+    access_token: &str,
+    model: &str,
+    system: Option<&str>,
+    prompt: &str,
+    blobs: &[LoadedBlob],
+    repair: Option<(&str, &str)>,
+    timeout: Duration,
+    cancel: Option<&StreamCancel>,
+    mut on_delta: Option<DeltaSink<'_>>,
+) -> std::result::Result<(String, AiUsage), AiError> {
+    let url = openai_responses_url(base_url);
+    let input = build_openai_responses_input(system, prompt, blobs, repair);
+    // Per OpenAI SIWC preview spec: store=false, stream=true, and omit excluded
+    // fields (temperature, top_p, max_output_tokens, metadata, previous_response_id).
+    let payload = json!({
+        "model": model,
+        "input": input,
+        "store": false,
+        "stream": true,
+    });
+    let auth_header = format!("Bearer {access_token}");
+    let extra_headers = [("Authorization", auth_header.as_str())];
+    let mut reader = open_http_sse_reader(
+        &url,
+        &extra_headers,
+        &payload,
+        Some(access_token),
+        timeout,
+        cancel,
+    )?;
+
+    let mut full_text = String::new();
+    let mut usage = AiUsage::default();
+    let mut completed = false;
+    let mut line = String::new();
+
+    loop {
+        if cancel.is_some_and(StreamCancel::is_cancelled) {
+            return Err(AiError::UpstreamError("stream cancelled".into()));
+        }
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) if cancel.is_some_and(StreamCancel::is_cancelled) => {
+                return Err(AiError::UpstreamError("stream cancelled".into()));
+            }
+            Err(e) => {
+                return Err(AiError::UpstreamError(format!(
+                    "OpenAI Responses stream read failed: {e}"
+                )));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "response.output_text.delta" => {
+                if let Some(delta) = v.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        full_text.push_str(delta);
+                        if let Some(cb) = on_delta.as_deref_mut() {
+                            if cb(delta).is_break() {
+                                return Err(AiError::UpstreamError("stream cancelled".into()));
+                            }
+                        }
+                    }
+                }
+            }
+            "response.completed" => {
+                completed = true;
+                if let Some(u) = v.get("response").and_then(|r| r.get("usage")) {
+                    usage.input_tokens = u
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(usage.input_tokens);
+                    usage.output_tokens = u
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(usage.output_tokens);
+                }
+                if full_text.is_empty() {
+                    if let Some(outputs) = v
+                        .get("response")
+                        .and_then(|r| r.get("output"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in outputs {
+                            if let Some(content) = item.get("content").and_then(Value::as_array) {
+                                for part in content {
+                                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                        full_text.push_str(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "response.failed" => {
+                let err = v.get("response").and_then(|r| r.get("error"));
+                let code = err
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = err
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed");
+                return Err(map_openai_responses_error(code, msg));
+            }
+            "response.incomplete" => {
+                let reason = v
+                    .get("response")
+                    .and_then(|r| r.get("incomplete_details"))
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("incomplete");
+                return Err(AiError::UpstreamError(format!(
+                    "OpenAI response did not complete ({reason})"
+                )));
+            }
+            "error" => {
+                let err = v.get("error").unwrap_or(&v);
+                let code = err.get("code").and_then(Value::as_str).unwrap_or("");
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stream error");
+                return Err(map_openai_responses_error(code, msg));
+            }
+            _ => {}
+        }
+    }
+
+    if !completed {
+        return Err(AiError::UpstreamError(
+            "OpenAI response stream ended before response.completed".into(),
+        ));
+    }
+    Ok((full_text, usage))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_once(
     target: &ResolvedTarget,
@@ -1382,11 +1663,16 @@ fn dispatch_once(
         ),
         ResolvedTarget::Cloud {
             kind,
+            auth_mode,
             base_url,
             api_key,
             model,
         } => {
-            if kind == "anthropic" {
+            if kind == "openai" && auth_mode == "chatgpt_signin" {
+                stream_openai_responses(
+                    base_url, api_key, model, system, prompt, blobs, repair, timeout, None, None,
+                )
+            } else if kind == "anthropic" {
                 call_anthropic(
                     base_url, api_key, model, system, prompt, blobs, max_tokens, repair, timeout,
                 )
@@ -1561,11 +1847,25 @@ impl PreparedAiCall {
                         ),
                         ResolvedTarget::Cloud {
                             kind,
+                            auth_mode,
                             base_url,
                             api_key,
                             model,
                         } => {
-                            if kind == "anthropic" {
+                            if kind == "openai" && auth_mode == "chatgpt_signin" {
+                                stream_openai_responses(
+                                    base_url,
+                                    api_key,
+                                    model,
+                                    system.as_deref(),
+                                    &prompt,
+                                    &blobs,
+                                    None,
+                                    timeout,
+                                    cancel,
+                                    Some(cb),
+                                )
+                            } else if kind == "anthropic" {
                                 stream_anthropic(
                                     base_url,
                                     api_key,
@@ -1862,9 +2162,9 @@ impl AiService {
         }
 
         let settings = settings_store.ai_settings()?;
-        let cloud_key = settings_store.ai_cloud_api_key()?;
         let tier_usable = |tier_name: &str| -> Option<&'static str> {
-            let target = resolve_tier_target(&settings, cloud_key.as_deref(), tier_name).ok()?;
+            let target =
+                resolve_tier_target_from_store(&settings, settings_store, tier_name, false).ok()?;
             let kind = target.provider_kind();
             if policy.local_only && kind == "cloud" {
                 return None;
@@ -2075,8 +2375,7 @@ impl AiService {
 
         // 4. Resolve tier -> provider from settings_store
         let settings = settings_store.ai_settings()?;
-        let cloud_key = settings_store.ai_cloud_api_key()?;
-        let target = resolve_tier_target(&settings, cloud_key.as_deref(), tier)?;
+        let target = resolve_tier_target_from_store(&settings, settings_store, tier, true)?;
         let provider_kind = target.provider_kind();
 
         // 5. Strict per-app local_only privacy lock BEFORE quota
@@ -2500,18 +2799,20 @@ fn probe_lmstudio_models(base: &str) -> Option<DetectedAiProvider> {
 
 // ---------- Admin HTTP Handlers ----------
 
-fn settings_response(settings: &AiSettings) -> std::result::Result<Value, ApiError> {
+fn settings_response(hub: &Hub, settings: &AiSettings) -> std::result::Result<Value, ApiError> {
     let mut v =
         serde_json::to_value(settings).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
     v["path"] = "homestead/ai-settings".into();
+    v["configured_key_providers"] = hub.store.ai_configured_key_providers()?.into();
+    v["openai_signin"] = crate::openai_siwc::status_json(hub)?;
     Ok(v)
 }
 
-/// `GET /v1/homestead/ai-settings` (admins only; redacts API key to `has_api_key: bool`).
+/// `GET /v1/homestead/ai-settings` (admins only; redacts API keys and OAuth tokens).
 pub async fn get_settings(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
     let s = hub.store.ai_settings()?;
-    ok_json(settings_response(&s)?)
+    ok_json(settings_response(&hub, &s)?)
 }
 
 fn parse_tier_patch(current: &TierAssignment, val: &Value) -> std::result::Result<TierAssignment, ApiError> {
@@ -2594,6 +2895,18 @@ pub async fn patch_settings(
                     .map(|c| c.kind.clone())
                     .ok_or_else(|| ApiError(Error::invalid("cloud_provider.kind is required")))?,
             };
+            let auth_mode = match cp_obj.get("auth_mode") {
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| {
+                        ApiError(Error::invalid("cloud_provider.auth_mode must be a string"))
+                    })?
+                    .to_string(),
+                None => match existing_cp.as_ref() {
+                    Some(c) if c.kind == kind => c.auth_mode.clone(),
+                    _ => "api_key".to_string(),
+                },
+            };
             let base_url = match cp_obj.get("base_url") {
                 Some(Value::Null) => None,
                 Some(v) => Some(
@@ -2603,10 +2916,13 @@ pub async fn patch_settings(
                         })?
                         .to_string(),
                 ),
-                None => existing_cp.and_then(|c| c.base_url),
+                None => existing_cp
+                    .filter(|c| c.kind == kind)
+                    .and_then(|c| c.base_url),
             };
             next.cloud_provider = Some(CloudProviderConfig {
                 kind,
+                auth_mode,
                 base_url,
                 has_api_key: false,
             });
@@ -2680,7 +2996,7 @@ pub async fn patch_settings(
     let saved = hub.store.set_ai_settings(&next, key_ref)?;
     hub.store
         .log_auth(&who.path(), "ai_settings.update", "homestead/ai-settings")?;
-    ok_json(settings_response(&saved)?)
+    ok_json(settings_response(&hub, &saved)?)
 }
 
 /// `GET /v1/homestead/ai-models` (admins only).
@@ -2742,8 +3058,7 @@ pub async fn test_settings(
     }
 
     let settings = hub.store.ai_settings()?;
-    let cloud_key = hub.store.ai_cloud_api_key()?;
-    let resolved = resolve_tier_target(&settings, cloud_key.as_deref(), &tier);
+    let resolved = resolve_tier_target_from_store(&settings, &hub.store, &tier, false);
     let (model, provider_kind) = match &resolved {
         Ok(t) => (t.model().to_string(), t.provider_kind().to_string()),
         Err(_) => {
@@ -3117,6 +3432,7 @@ mod tests {
                     local_provider: None,
                     cloud_provider: Some(CloudProviderConfig {
                         kind: "anthropic".into(),
+                        auth_mode: "api_key".into(),
                         base_url: Some("http://127.0.0.1:9".into()),
                         has_api_key: false,
                     }),

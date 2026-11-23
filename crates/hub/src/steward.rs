@@ -279,6 +279,7 @@ pub async fn set_settings(
                 };
                 ai_cfg.cloud_provider = Some(homestead_core::CloudProviderConfig {
                     kind: "anthropic".into(),
+                    auth_mode: "api_key".into(),
                     base_url: ai_cfg
                         .cloud_provider
                         .as_ref()

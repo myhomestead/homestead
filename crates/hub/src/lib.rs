@@ -33,6 +33,7 @@ pub mod lan_https;
 pub mod mcp;
 pub mod notify;
 pub mod oauth;
+pub mod openai_siwc;
 pub mod ops;
 pub mod pages;
 pub mod pairing;
@@ -162,6 +163,26 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/homestead/ai-models", get(ai::list_models))
         .route("/v1/homestead/ai-settings:test", post(ai::test_settings))
+        .route(
+            "/v1/homestead/ai-settings/openai-signin",
+            get(openai_siwc::get_status),
+        )
+        .route(
+            "/v1/homestead/ai-settings/openai-signin:start",
+            post(openai_siwc::start_signin),
+        )
+        .route(
+            "/v1/homestead/ai-settings/openai-signin:select",
+            post(openai_siwc::select_profile),
+        )
+        .route(
+            "/v1/homestead/ai-settings/openai-signin:signOut",
+            post(openai_siwc::sign_out),
+        )
+        .route(
+            "/v1/homestead/ai-settings/cloud-models",
+            get(openai_siwc::cloud_models),
+        )
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
         .route("/v1/ai:generate", post(ai::post_generate))
         .route("/v1/types", get(list_types).post(create_type))

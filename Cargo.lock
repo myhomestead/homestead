@@ -1112,6 +1112,7 @@ dependencies = [
  "qrcode",
  "rand 0.8.8",
  "rcgen",
+ "ring",
  "rquickjs",
  "rusqlite",
  "rustls",

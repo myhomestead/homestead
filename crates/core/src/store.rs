@@ -147,10 +147,10 @@ pub struct Store {
     /// Folder holding uploaded files, by content hash.
     pub(crate) blob_dir: std::path::PathBuf,
     /// Optional local `0o600` sidecar file (`<db>.ai-secrets`) holding cloud AI
-    /// API keys strictly outside SQLite and `blob_dir`.
+    /// API keys and ChatGPT OAuth tokens strictly outside SQLite and `blob_dir`.
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
-    /// In-memory cache of the cloud AI API key (also used for `open_in_memory`).
-    pub(crate) ai_cloud_api_key: Mutex<Option<String>>,
+    /// In-memory cache of cloud AI secrets (also used for `open_in_memory`).
+    pub(crate) ai_secrets: Mutex<crate::ai::AiSecrets>,
 }
 
 struct Columns;
@@ -246,14 +246,15 @@ impl Store {
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         ensure_schema(&conn)?;
-        let initial_key = ai_secret_path
+        let initial_secrets = ai_secret_path
             .as_deref()
-            .and_then(crate::ai::read_secret_file);
+            .map(crate::ai::read_secrets_file)
+            .unwrap_or_default();
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
             ai_secret_path,
-            ai_cloud_api_key: Mutex::new(initial_key),
+            ai_secrets: Mutex::new(initial_secrets),
         })
     }
 
