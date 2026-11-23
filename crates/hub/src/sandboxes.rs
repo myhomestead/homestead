@@ -291,8 +291,23 @@ pub async fn delete(
 }
 
 async fn forward(router: Router, mut req: Request, path: &str, host: Option<String>) -> Response {
-    // Drop the outer router's matched path, so the sandbox routes afresh.
+    // Drop the outer router's matched path, so the sandbox routes afresh,
+    // while preserving front-door provenance markers.
+    let fd_client = req
+        .extensions()
+        .get::<crate::frontdoor::FrontDoorClient>()
+        .cloned();
+    let fd_sni = req
+        .extensions()
+        .get::<crate::frontdoor::FrontDoorSni>()
+        .cloned();
     req.extensions_mut().clear();
+    if let Some(c) = fd_client {
+        req.extensions_mut().insert(c);
+    }
+    if let Some(s) = fd_sni {
+        req.extensions_mut().insert(s);
+    }
     let query = req
         .uri()
         .query()

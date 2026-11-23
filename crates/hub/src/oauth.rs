@@ -268,8 +268,17 @@ fn page(status: StatusCode, title: &str, text: &str) -> Response {
 pub async fn authorize(
     State(hub): State<AppState>,
     headers: HeaderMap,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip = crate::auth::client_ip(&headers);
+    if let Err(e) = hub.limiter_check(&format!("oauth-authorize:{ip}"), 30, Duration::from_secs(600))
+    {
+        return e.into_response();
+    }
+    if let Err(e) = hub.limiter_check("oauth-authorize-global", 300, Duration::from_secs(600)) {
+        return e.into_response();
+    }
     let get = |k: &str| q.get(k).map(String::as_str);
     let (Some(client_id), Some(redirect_uri)) = (get("client_id"), get("redirect_uri")) else {
         return page(
@@ -278,8 +287,25 @@ pub async fn authorize(
             "The agent's sign-in link is missing parts. Try connecting again from the agent.",
         );
     };
+    let via_front_door = headers.get("x-homestead-via-front-door").is_some();
     // A published app: read its description first (off the async threads).
+    // Over the public front door, never let an unauthenticated internet visitor
+    // trigger outbound HTTPS fetches or SQLite writes: require sign-in first.
     if client_id.starts_with("https://") || client_id.starts_with("http://") {
+        if via_front_door {
+            let signed_in = matches!(
+                crate::auth::require_read(&hub, &headers),
+                Ok(Principal::Person { .. })
+            );
+            if !signed_in {
+                let next = match raw_query {
+                    Some(q) if !q.is_empty() => format!("/oauth/authorize?{q}"),
+                    _ => "/oauth/authorize".to_string(),
+                };
+                return crate::auth::sign_in_redirect(&hub, &next)
+                    .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
+            }
+        }
         let (h, id) = (hub.clone(), client_id.to_string());
         let fetched =
             tokio::task::spawn_blocking(move || crate::appclients::refresh_document(&h, &id)).await;
