@@ -1113,6 +1113,17 @@ fn app_json(
         if let Some(u) = url {
             out["url"] = u.into();
         }
+        if let Some(schema) = hub.store.app_schema(&app.id, None)? {
+            out["schema_version"] = schema.schema_version.into();
+            out["collections"] = serde_json::to_value(&schema.collections)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+        } else if let Some(ref m) = manifest {
+            if !m.collections.is_empty() {
+                out["schema_version"] = m.schema_version.into();
+                out["collections"] = serde_json::to_value(&m.collections)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            }
+        }
         Ok(out)
     } else {
         let mut out = json!({

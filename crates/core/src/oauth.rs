@@ -1111,7 +1111,14 @@ pub fn server_metadata(issuer: &str) -> Value {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": [SCOPE, "tasks:read", "tasks:write", "events:read", "events:write"],
+        "scopes_supported": [
+            SCOPE,
+            "people:read",
+            "people:write",
+            "blobs:read",
+            "blobs:write",
+            "notifications:write"
+        ],
         "authorization_response_iss_parameter_supported": true,
         "client_id_metadata_document_supported": true,
     })

@@ -3,8 +3,24 @@
   "id": "grocery-list",
   "display_name": "Grocery List",
   "version": "1.0.0",
-  "description": "The family's shared grocery list. Add things, check them off at the store.",
-  "permissions": ["tasks:write"],
+  "description": "The family's shared grocery list. Add things, check them off at the store, and see updates live.",
+  "schema_version": 1,
+  "collections": [
+    {
+      "name": "grocery_items",
+      "type_name": "grocery_item",
+      "id_prefix": "gr",
+      "description": "Items on the family's shared grocery list",
+      "fields": [
+        { "name": "item", "kind": "string", "required": true, "description": "What to buy" },
+        { "name": "aisle", "kind": "string", "description": "Store section or aisle" },
+        { "name": "quantity", "kind": "string", "description": "How much to get" },
+        { "name": "checked", "kind": "bool", "description": "Whether it is in the cart" },
+        { "name": "checked_time", "kind": "timestamp", "description": "When it was checked off" }
+      ]
+    }
+  ],
+  "permissions": ["grocery_items:write"],
   "extensions": [],
-  "pages": {"entry": "index.html"}
+  "pages": { "entry": "index.html" }
 }

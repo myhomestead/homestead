@@ -1,7 +1,8 @@
 # Building with agents
 
-Homestead2 is built to have its apps written by AI agents. An agent
-connects over MCP, builds in a sandbox, and proposes. A person approves.
+Homestead2 is built to have its apps written and meshed by AI agents. An agent
+connects over MCP, inspects schemas, builds in a sandbox, and proposes apps or
+bindings. A person approves.
 
 ## Connect an agent
 
@@ -72,16 +73,19 @@ claude mcp add --transport http homestead http://localhost:8787/mcp \
 - **When they connect,** the server's instructions give the loop in one
   paragraph and send them to `read_docs`.
 - **`read_docs`** returns `docs/building.md`, a guide written for agents:
-  how to work, the rules that get proposals approved, patterns, and a
-  checklist. `topic: "reference"` returns `docs/apps.md`.
+  how to work, dynamic schema design, the rules that get proposals approved,
+  patterns, and a checklist. `topic: "reference"` returns `docs/apps.md`.
 - **`get_example`** returns a complete working app to start from:
-  `grocery-list`, `weekly-digest` or `receipt-tagger` (`examples/`). A test
-  installs all three in a sandbox and runs them, and they pass the
-  steward's review, so they stay good patterns.
+  `grocery-list` (declares `grocery_items`, uses `/_homestead/ui.css`,
+  `listAll`, and live `watch`), `receipt-tagger` (declares `receipts`, trigger
+  handler with `receipts:extend`), or `weekly-digest` (declares `events`,
+  `tasks`, `photos`, scheduled handler, guest surface with photos). Automated
+  tests install all three on a fresh Homestead and verify zero steward warnings.
 - **Resources:** the guide, the reference and every example file, for
   clients that let people @-mention them.
-- **Prompts:** `build_app {idea}`, `change_app {app, change}`, and `mesh_apps {goal}`. Claude Code
-  shows them as `/mcp__homestead__build_app`.
+- **Prompts:** `build_app {idea}`, `change_app {app, change}`, and
+  `mesh_apps {goal}`. Claude Code shows them as `/mcp__homestead__build_app`
+  and `/mcp__homestead__mesh_apps`.
 - **In a folder,** `homestead new <id>` (or `--from <example>`) writes
   `AGENTS.md`, with the CLI loop, rules and patterns, and a `CLAUDE.md` that
   imports it. Neither file goes into the bundle.
@@ -97,11 +101,11 @@ claude mcp add --transport http homestead http://localhost:8787/mcp \
 | `suggest_bindings` | Candidate `field_map` bindings for overlapping app or household collections |
 | `propose_binding` | Proposes an `upsert_binding` mapping with a dry-run projection preview for an admin to approve |
 | `list_records` | Real records the agent may read |
-| `validate_app` | Checks a bundle and returns the admin's permission list and steward notes, changing nothing |
-| `create_sandbox` | A throwaway Homestead with sample data |
+| `validate_app` | Checks a bundle and returns the admin's permission list and steward notes (including schema overlaps), changing nothing |
+| `create_sandbox` | A throwaway Homestead copying installed apps/schemas and seeding sample data |
 | `sandbox_install` | Installs a bundle (text files, plus optional base64 binaries) in a sandbox |
 | `sandbox_run_handler` | Runs a handler there and returns its result, logs or error |
-| `sandbox_call` | Any API call inside the sandbox, as its admin |
+| `sandbox_call` | Any API call inside the sandbox, as its admin or another person |
 | `sandbox_preview` | Fetches a page from the sandbox, plus a URL a person can open |
 | `propose_app` | Proposes installing or upgrading the app for real |
 | `propose_changes` | Proposes record changes for real |
@@ -110,13 +114,31 @@ claude mcp add --transport http homestead http://localhost:8787/mcp \
 The sandbox token never leaves the hub; tools act inside the sandbox for the
 agent. An agent can only use sandboxes it made.
 
+## Meshing apps and Bridges
+
+Because Homestead has no hardcoded domain types, two apps (including compiled
+native mobile apps) may define similar or complementary schemas. Agents mesh
+them in two ways:
+
+1. **Declarative bindings (`list_schemas` → `suggest_bindings` → `propose_binding`):**
+   For 1-to-1 overlapping collections (e.g., an iOS app's `chores` and a web
+   app's `tasks`), propose an `upsert_binding` mapping `app_collection` →
+   `target_collection` with `field_map`, optional CEL `filter`, and `defaults`.
+   The hub translates reads, writes, patches, filters, and `/v1/changes`
+   automatically, while unmapped fields stay safe in `ext.<app>`.
+2. **Reactive Bridges (`triggers` + `homestead.links`):**
+   For cross-domain workflows (e.g., adding ingredients from `meal_plans` to
+   `grocery_items`, or linking `receipts` to `transactions`), build a small
+   Bridge app whose `triggers` handler creates/updates target records and tracks
+   provenance with `homestead.links.{create,list,delete}`. Trigger events carry
+   `event.actor`, apps never trigger on their own writes, and chained trigger
+   depth is capped at `4` to prevent loops.
+
 ## The loop
 
 1. `read_docs`, `describe_homestead`, `list_schemas`
 2. To mesh overlapping collections, call `suggest_bindings` → `propose_binding` (or build a reactive Bridge app using `triggers` and `homestead.links`)
 3. `create_sandbox`
-4. Write the bundle, `sandbox_install`, `sandbox_run_handler`,
-   `sandbox_call`, `sandbox_preview`; fix and reinstall with a higher version
-   until it works
+4. Write the bundle (declaring any new `collections` in `manifest.json` and styling pages with `/_homestead/ui.css`), `sandbox_install`, `sandbox_run_handler`, `sandbox_call`, `sandbox_preview`; fix and reinstall with a higher version until it works
 5. `validate_app` to see the permission list and steward notes an admin will review
 6. `propose_app` (or `propose_binding`), then `get_proposal` to learn whether it was approved

@@ -1,6 +1,6 @@
 # Task 09: Migrate Starter Examples, Console UI & Docs
 
-Status: Pending
+Status: Done
 Depends on: [Task 01](./01-dynamic-collection-registry.md) through [Task 08](./08-native-client-parity.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md)
 

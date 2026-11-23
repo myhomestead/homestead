@@ -107,7 +107,7 @@ function label(text, input, hint) {
   return h("label", {}, text, input, hint ? h("span", { class: "muted" }, hint) : null);
 }
 
-function prettyValue(v) {
+function prettyValue(v, depth = 0) {
   if (v === null || v === undefined) return "";
   if (typeof v === "object" && "amount" in v && "currency_code" in v) {
     try {
@@ -116,11 +116,45 @@ function prettyValue(v) {
       return `${v.amount} ${v.currency_code}`;
     }
   }
-  if (Array.isArray(v)) return v.map(prettyValue).join(", ");
-  if (typeof v === "object") return JSON.stringify(v);
+  if (Array.isArray(v)) {
+    if (!v.length) return "";
+    const hasNested = v.some((item) => item && typeof item === "object" && !("amount" in item && "currency_code" in item));
+    return v.map((item) => prettyValue(item, depth + 1)).filter(Boolean).join(hasNested ? " · " : ", ");
+  }
+  if (typeof v === "object") {
+    const entries = Object.entries(v).filter(([, val]) => val !== null && val !== undefined && val !== "");
+    if (!entries.length) return "";
+    if (depth >= 3) return `${entries.length} ${entries.length === 1 ? "field" : "fields"}`;
+    return entries.map(([k, val]) => `${title(k)}: ${prettyValue(val, depth + 1)}`).join(", ");
+  }
   if (typeof v === "boolean") return v ? "Yes" : "No";
   if (typeof v === "string" && /^\d{4}-\d\d-\d\dT/.test(v)) return when(v);
   return String(v);
+}
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v) && !("amount" in v && "currency_code" in v));
+}
+
+function prettyNode(v, depth = 0) {
+  if (v === null || v === undefined || v === "") return "";
+  if (depth >= 4) return prettyValue(v, depth);
+  if (Array.isArray(v)) {
+    if (!v.length) return h("span", { class: "muted" }, "None");
+    const hasNested = v.some((item) => isPlainObject(item) || Array.isArray(item));
+    if (!hasNested) return prettyValue(v, depth);
+    return h("ul", { class: "nested-list" }, ...v.map((item) => h("li", {}, prettyNode(item, depth + 1))));
+  }
+  if (isPlainObject(v)) {
+    const entries = Object.entries(v).filter(([, val]) => val !== null && val !== undefined && val !== "");
+    if (!entries.length) return h("span", { class: "muted" }, "Empty");
+    return h(
+      "dl",
+      { class: "nested-dl" },
+      ...entries.flatMap(([k, val]) => [h("dt", {}, title(k)), h("dd", {}, prettyNode(val, depth + 1))]),
+    );
+  }
+  return prettyValue(v, depth);
 }
 
 const words = (s) => s.replace(/[_-]+/g, " ");
@@ -332,10 +366,8 @@ async function start() {
     );
     return;
   }
-  state.types = (await api("GET", "types")).results;
+  await refreshTypes();
   $("#brand-name").textContent = state.homestead.display_name || "Homestead";
-  const nav = $("#nav-collections");
-  nav.replaceChildren(...state.types.filter((t) => t.name !== "people").map((t) => h("a", { href: `#/c/${t.name}` }, title(t.name))));
   $("#nav").hidden = false;
   $("#sign-out").onclick = action(async () => {
     await api("POST", "sessions:signOut", {});
@@ -345,6 +377,31 @@ async function start() {
   refreshBadges();
   setInterval(refreshBadges, 30000);
   route();
+}
+
+function renderCollectionNav() {
+  const nav = $("#nav-collections");
+  if (!nav) return;
+  const path = location.hash.slice(1) || "/";
+  nav.replaceChildren(
+    ...state.types
+      .filter((t) => t.name !== "people")
+      .map((t) => {
+        const href = `#/c/${t.name}`;
+        const active = path === `/c/${t.name}` || path.startsWith(`/c/${t.name}/`);
+        return h("a", { href, class: active ? "active" : null }, title(t.name));
+      }),
+  );
+}
+
+async function refreshTypes() {
+  try {
+    const res = await api("GET", "types");
+    state.types = res.results || [];
+    renderCollectionNav();
+  } catch {
+    // Keep existing types if refresh fails.
+  }
 }
 
 async function refreshBadges() {
@@ -744,6 +801,7 @@ async function homeView() {
       checkRow(hasApps, "Install a starter app", hasApps ? `${stats.apps} app${stats.apps === 1 ? "" : "s"} installed.` : "Try a built-in app right away, or build your own with an AI agent.", starterList.length ? h("div", { class: "row", style: "margin-top: 0" }, ...starterList.map((ex) => h("button", {
         onclick: action(async () => {
           await api("POST", "apps:installExample", { id: ex.id });
+          await refreshTypes();
           route();
         }),
       }, `Install ${ex.display_name}`))) : h("a", { class: "button", href: "#/apps" }, "Apps")),
@@ -778,7 +836,11 @@ function typeOf(name) {
 }
 
 async function collectionView(name, pageToken) {
-  const type = typeOf(name);
+  let type = typeOf(name);
+  if (!type) {
+    await refreshTypes();
+    type = typeOf(name);
+  }
   if (!type) throw new Error(`There's no ${name} here.`);
   const filterIn = h("input", { placeholder: 'merchant == "Costco"', value: sessionStorage.getItem(`filter.${name}`) || "" });
   const table = h("div");
@@ -848,12 +910,31 @@ async function collectionView(name, pageToken) {
   await load(true);
 }
 
+function formatKind(spec) {
+  if (!spec) return "string";
+  if (typeof spec === "string") return spec;
+  const kind = spec.kind || "string";
+  if (kind === "enum" && Array.isArray(spec.values)) return `enum (${spec.values.join(" | ")})`;
+  if (kind === "reference" && spec.collection) return `reference → ${spec.collection}`;
+  if (kind === "array" && spec.of) return `list of ${formatKind(spec.of)}`;
+  if (kind === "object" && Array.isArray(spec.fields)) {
+    return `object { ${spec.fields.map((f) => `${f.name}: ${formatKind(f)}`).join(", ")} }`;
+  }
+  return kind;
+}
+
 function fieldHint(type) {
-  return type.fields.map((f) => `${f.name}${f.required ? " (required)" : ""}: ${f.kind}${f.values ? ` ${f.values.join("|")}` : ""}${f.collection ? ` → ${f.collection}` : ""}`).join("\n");
+  return type.fields
+    .map((f) => `${f.name}${f.required ? " (required)" : ""}: ${formatKind(f)}`)
+    .join("\n");
 }
 
 async function recordView(name, id) {
-  const type = typeOf(name);
+  let type = typeOf(name);
+  if (!type) {
+    await refreshTypes();
+    type = typeOf(name);
+  }
   if (!type) throw new Error(`There's no ${name} here.`);
   const isNew = id === "new";
   const record = isNew ? null : await api("GET", `${name}/${id}`);
@@ -897,7 +978,7 @@ async function recordView(name, id) {
       h(
         "div",
         { class: "card" },
-        h("table", {}, h("tbody", {}, ...type.fields.filter((f) => record[f.name] !== undefined).map((f) => h("tr", {}, h("th", {}, title(f.name)), h("td", {}, prettyValue(record[f.name])))),
+        h("table", {}, h("tbody", {}, ...type.fields.filter((f) => record[f.name] !== undefined).map((f) => h("tr", {}, h("th", {}, title(f.name)), h("td", {}, prettyNode(record[f.name])))),
           h("tr", {}, h("th", {}, "Path"), h("td", {}, h("code", {}, record.path))),
           record.delete_time ? h("tr", {}, h("th", {}, "Deleted"), h("td", {}, when(record.delete_time))) : null)),
       ),
@@ -1146,6 +1227,7 @@ async function appsView() {
                 const collection_resolutions = schemaPicker.resolutions();
                 const payload = Object.keys(collection_resolutions).length ? { collection_resolutions } : {};
                 await api("POST", `app-approvals/${a.app_key}:approve`, payload);
+                await refreshTypes();
                 route();
               }),
             }, "Allow for the family"),
@@ -1154,12 +1236,13 @@ async function appsView() {
     connected.length ? h("div", {},
       h("h2", {}, "Phone and web apps"),
       h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...connected.map((a) => h("tr", {},
-        h("td", {}, a.display_name),
+        h("td", {}, h("a", { href: `#/apps/${a.app_key}` }, a.display_name)),
         h("td", { class: "muted" }, a.client_id.startsWith("http") ? `from ${a.client_id.split("/")[2]}` : "Connected app"),
         h("td", { class: "muted" }, a.permissions.join("; ")),
         h("td", {}, h("button", { class: "danger", onclick: action(async () => {
           if (!confirm(`Remove ${a.display_name}? Everyone's connections to it stop.`)) return;
           await api("DELETE", `apps/${a.app_key}`);
+          await refreshTypes();
           route();
         }) }, "Remove")))))))) : null,
     h("h2", {}, "Installed apps"),
@@ -1175,6 +1258,7 @@ async function appsView() {
           class: "primary",
           onclick: action(async () => {
             await api("POST", "apps:installExample", { id: ex.id });
+            await refreshTypes();
             route();
           }),
         }, "Install")))))) : null,
@@ -1201,13 +1285,51 @@ async function readBundle(fileList) {
   return files;
 }
 
+function formatFieldMap(fieldMap) {
+  const entries = Object.entries(fieldMap || {});
+  if (!entries.length) return null;
+  return entries.map(([from, to]) => `${from} → ${to}`).join(", ");
+}
+
+function bindingSummaryNode(appLabel, b) {
+  const fieldMapText = formatFieldMap(b.field_map);
+  const defaultsEntries = Object.entries(b.defaults || {});
+  return h(
+    "div",
+    { class: "binding-info" },
+    h(
+      "div",
+      {},
+      h("strong", {}, `${appLabel}'s `),
+      h("code", {}, b.app_collection),
+      " → shared with ",
+      h("a", { href: `#/c/${b.target_collection}` }, h("strong", {}, b.target_collection)),
+      b.schema_version && b.schema_version > 1 ? [" ", h("span", { class: "pill" }, `v${b.schema_version}`)] : null,
+    ),
+    fieldMapText ? h("div", { class: "muted" }, `Fields mapped: ${fieldMapText}`) : null,
+    b.filter ? h("div", { class: "muted" }, `Only items matching: `, h("code", {}, b.filter)) : null,
+    defaultsEntries.length
+      ? h("div", { class: "muted" }, `Defaults on new items: ${defaultsEntries.map(([k, v]) => `${k} = ${prettyValue(v)}`).join(", ")}`)
+      : null,
+  );
+}
+
 function installCard(preview, files) {
+  const colls = Array.isArray(preview.collections) ? preview.collections : [];
   return h(
     "div",
     { class: "card" },
     h("h2", {}, preview.current_version ? `Upgrade ${preview.display_name} from ${preview.current_version} to ${preview.version}` : `Install ${preview.display_name} ${preview.version}`),
     h("p", {}, "It will be able to:"),
     h("ul", {}, ...preview.permissions.map((p) => h("li", {}, p))),
+    colls.length
+      ? h("div", {},
+          h("p", {}, "Collections it defines:"),
+          h("ul", {}, ...colls.map((c) => h("li", {},
+            h("code", {}, c.name),
+            c.description ? ` — ${c.description}` : "",
+            c.overlaps ? [" ", h("span", { class: "pill failed" }, "Overlaps existing")] : null))))
+      : null,
     (preview.review || []).length
       ? h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...preview.review.map((n) => h("li", {}, n.message)))))
       : null,
@@ -1216,6 +1338,7 @@ function installCard(preview, files) {
       class: "primary",
       onclick: action(async () => {
         const app = await api("POST", "apps:install", { files });
+        await refreshTypes();
         location.hash = `#/apps/${app.id}`;
       }),
     }, preview.current_version ? "Upgrade" : "Install")),
@@ -1223,21 +1346,58 @@ function installCard(preview, files) {
 }
 
 async function appView(id) {
-  const [app, versions, runs] = await Promise.all([
+  const [app, versions, runs, bindingsRes] = await Promise.all([
     api("GET", `apps/${id}`),
     api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
     api("GET", `apps/${id}/runs`).catch(() => ({ results: [] })),
+    api("GET", `bindings?app=${encodeURIComponent(id)}`).catch(() => ({ results: [] })),
   ]);
+  const declared = Array.isArray(app.collections) ? app.collections : [];
+  const bindings = Array.isArray(bindingsRes.results) ? bindingsRes.results : [];
   show(
     h("p", {}, h("a", { href: "#/apps" }, "← Apps")),
     h("h1", {}, app.display_name),
-    h("p", { class: "muted" }, app.version ? `Version ${app.version}` : "An app with a token, not an installed bundle"),
+    h("p", { class: "muted" }, app.version ? `Version ${app.version}` : "Connected app"),
     app.description ? h("p", {}, app.description) : null,
     app.has_pages && app.url ? h("div", { class: "row" }, h("a", { class: "button primary", href: app.url, target: "_blank", rel: "noopener" }, "Open")) : null,
     h("h2", {}, "It can"),
     h("ul", {}, ...app.scopes.map((s) => h("li", {}, h("code", {}, s)))),
+    h("h2", {}, "Data & connections"),
+    h(
+      "div",
+      { class: "card" },
+      h("p", { style: "margin-top: 0" },
+        h("strong", {}, "Collections this app defines"),
+        app.schema_version ? [" ", h("span", { class: "pill" }, `Schema v${app.schema_version}`)] : null),
+      declared.length
+        ? h("ul", {}, ...declared.map((c) => {
+            const fieldSummary = (c.fields || []).map((f) => `${f.name} (${formatKind(f)})`).join(", ");
+            return h("li", { style: "margin-bottom: 8px" },
+              h("strong", {}, c.name),
+              c.description ? ` — ${c.description}` : "",
+              fieldSummary ? h("div", { class: "muted" }, `Fields: ${fieldSummary}`) : null);
+          }))
+        : h("p", { class: "muted" }, "This app uses existing collections and doesn't define its own."),
+      h("p", {}, h("strong", {}, "Connected collections")),
+      bindings.length
+        ? h("div", {}, ...bindings.map((b) => h(
+            "div",
+            { class: "binding-row" },
+            bindingSummaryNode(app.display_name, b),
+            h("button", {
+              class: "danger",
+              onclick: action(async () => {
+                if (!confirm(`Unlink ${app.display_name}'s "${b.app_collection}" from "${b.target_collection}"? Your household records stay safe, and the app will stop reading or writing through this link.`)) return;
+                await api("DELETE", `bindings/${encodeURIComponent(b.id)}`);
+                await refreshTypes();
+                route();
+              }),
+            }, "Unlink"),
+          )))
+        : h("p", { class: "muted", style: "margin-bottom: 0" }, "No collection connections right now."),
+    ),
     versions.results.length > 1
-      ? [h("h2", {}, "Versions"), h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...versions.results.map((v) => h("tr", {}, h("td", {}, v.version), h("td", { class: "muted" }, when(v.install_time || v.create_time)), h("td", {}, v.version === app.version ? "Installed" : h("button", { onclick: action(async () => { await api("POST", `apps/${id}:rollback`, { version: v.version }); route(); }) }, "Switch to this")))))))]
+      ? [h("h2", {}, "Versions"), h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...versions.results.map((v) => h("tr", {}, h("td", {}, v.version), h("td", { class: "muted" }, when(v.install_time || v.create_time)), h("td", {}, v.version === app.version ? "Installed" : h("button", { onclick: action(async () => { await api("POST", `apps/${id}:rollback`, { version: v.version }); await refreshTypes(); route(); }) }, "Switch to this")))))))]
       : null,
     h("h2", {}, "Recent runs"),
     runs.results.length
@@ -1248,8 +1408,8 @@ async function appView(id) {
       "div",
       { class: "row" },
       h("button", { onclick: action(async () => { const data = await api("GET", `apps/${id}:exportData`); download(`${id}-data.json`, JSON.stringify(data, null, 2)); }) }, "Download its data"),
-      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name}? Its notes on your records stay.`)) return; await api("POST", `apps/${id}:uninstall`, { data: "keep" }); location.hash = "#/apps"; }) }, "Uninstall"),
-      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name} and remove everything it added?`)) return; await api("POST", `apps/${id}:uninstall`, { data: "delete" }); location.hash = "#/apps"; }) }, "Uninstall and remove its data"),
+      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name}? Its notes on your records stay.`)) return; await api("POST", `apps/${id}:uninstall`, { data: "keep" }); await refreshTypes(); location.hash = "#/apps"; }) }, "Uninstall"),
+      h("button", { class: "danger", onclick: action(async () => { if (!confirm(`Uninstall ${app.display_name} and remove everything it added?`)) return; await api("POST", `apps/${id}:uninstall`, { data: "delete" }); await refreshTypes(); location.hash = "#/apps"; }) }, "Uninstall and remove its data"),
     ),
   );
 }
@@ -1276,21 +1436,124 @@ async function proposalsView() {
   );
 }
 
+function renderSchemaMigrationPreview(preview) {
+  const changes = Array.isArray(preview.changes) ? preview.changes : [];
+  const bindings = Array.isArray(preview.bindings) ? preview.bindings : [];
+  const colls = Array.isArray(preview.collections) ? preview.collections : [];
+  const tier = String(preview.tier || "").toLowerCase();
+  const tierLabel = tier === "breaking"
+    ? "Breaking change — needs your approval"
+    : tier === "additive"
+      ? "Additive update"
+      : "Schema update";
+  const fromVer = preview.from_version ? `v${preview.from_version} → ` : "";
+  const toVer = preview.schema_version ? `v${preview.schema_version}` : "";
+  return h(
+    "div",
+    { class: "card" },
+    h("p", { style: "margin-top: 0" },
+      h("strong", {}, preview.app_id || "App"),
+      " wants to update its data layout ",
+      toVer ? h("code", {}, `${fromVer}${toVer}`) : null,
+      " ",
+      h("span", { class: `pill ${tier === "breaking" ? "failed" : "open"}` }, tierLabel)),
+    changes.length
+      ? h("ul", {}, ...changes.map((c) => {
+          const cTier = String(c.tier || "").toLowerCase();
+          return h("li", { style: "margin-bottom: 6px" },
+            h("span", { class: `pill ${cTier === "breaking" ? "failed" : "open"}` }, cTier === "breaking" ? "Breaking" : "Additive"),
+            " ",
+            c.summary || `${c.collection}${c.field ? `.${c.field}` : ""}: ${words(String(c.kind || "changed"))}`);
+        }))
+      : h("p", { class: "muted" }, "No field-level changes listed."),
+    bindings.length
+      ? [
+          h("p", {}, h("strong", {}, "How it will connect to your Homestead's data:")),
+          ...bindings.map((b) => h("div", { class: "binding-row" }, bindingSummaryNode(preview.app_id || "App", b))),
+        ]
+      : null,
+    colls.length
+      ? h("details", { style: "margin-top: 10px" },
+          h("summary", { class: "muted" }, `Inspect ${colls.length} updated ${colls.length === 1 ? "collection" : "collections"}`),
+          h("ul", {}, ...colls.map((c) => h("li", {},
+            h("strong", {}, c.name),
+            " — ",
+            (c.fields || []).map((f) => `${f.name} (${formatKind(f)})`).join(", ")))))
+      : null,
+  );
+}
+
+function renderUpsertBindingPreview(preview) {
+  const b = preview.binding || {};
+  const fieldEntries = Object.entries(b.field_map || {});
+  const defaultsEntries = Object.entries(b.defaults || {});
+  const samples = Array.isArray(preview.sample_projections) ? preview.sample_projections : [];
+  return h(
+    "div",
+    { class: "card" },
+    h("p", { style: "margin-top: 0" },
+      h("strong", {}, `${b.app_id || "This app"}'s `),
+      h("code", {}, b.app_collection || ""),
+      " will share data with ",
+      h("a", { href: `#/c/${b.target_collection || ""}` }, h("strong", {}, b.target_collection || "")),
+      b.schema_version ? [" ", h("span", { class: "pill" }, `v${b.schema_version}`)] : null),
+    preview.replaces_binding
+      ? h("p", { class: "muted" }, `This replaces its existing connection to "${preview.replaces_binding.target_collection}".`)
+      : null,
+    h("p", {}, h("strong", {}, "Field mapping")),
+    fieldEntries.length
+      ? h("div", { class: "table" },
+          h("table", {},
+            h("thead", {}, h("tr", {}, h("th", {}, "App field"), h("th", {}, "Household field"))),
+            h("tbody", {}, ...fieldEntries.map(([from, to]) => h("tr", {}, h("td", {}, h("code", {}, from)), h("td", {}, h("code", {}, to)))))))
+      : h("p", { class: "muted" }, "Fields match directly without renaming."),
+    b.filter
+      ? h("p", {}, h("strong", {}, "Filter: "), "Only includes items matching ", h("code", {}, b.filter))
+      : null,
+    defaultsEntries.length
+      ? h("p", {}, h("strong", {}, "Defaults on new items: "), defaultsEntries.map(([k, v]) => `${k} = ${prettyValue(v)}`).join(", "))
+      : null,
+    samples.length
+      ? h("details", { style: "margin-top: 10px" },
+          h("summary", { class: "muted" }, `Preview ${samples.length} sample ${samples.length === 1 ? "record" : "records"} as the app will see them`),
+          ...samples.map((rec) => h("div", { class: "card" }, prettyNode(rec))))
+      : null,
+  );
+}
+
 async function proposalView(id) {
   const p = await api("GET", `proposals/${id}`);
   const reason = h("input", { placeholder: "Optional" });
   let preview;
-  const changes = Array.isArray(p.preview) ? p.preview : p.preview && Array.isArray(p.preview.changes) ? p.preview.changes : null;
-  if (changes) {
-    preview = changes.map((c) =>
-      h("div", { class: "card" }, h("p", {}, h("strong", {}, title(c.op)), " ", h("code", {}, c.path)),
-        h("div", { class: "grid" },
-          c.before ? h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(c.before, null, 2))) : null,
-          c.after ? h("div", {}, h("p", { class: "muted" }, "After"), h("pre", {}, JSON.stringify(c.after, null, 2))) : null)));
-  } else if (p.preview && p.preview.permissions) {
-    preview = h("div", { class: "card" }, h("p", {}, `${p.preview.display_name} ${p.preview.version}${p.preview.current_version ? ` (now ${p.preview.current_version})` : ""} will be able to:`), h("ul", {}, ...p.preview.permissions.map((x) => h("li", {}, x))));
+  if (p.kind === "schema_migration" && p.preview) {
+    preview = renderSchemaMigrationPreview(p.preview);
+  } else if (p.kind === "upsert_binding" && p.preview) {
+    preview = renderUpsertBindingPreview(p.preview);
+  } else if (p.kind === "app_install" && p.preview && p.preview.permissions) {
+    const colls = Array.isArray(p.preview.collections) ? p.preview.collections : [];
+    preview = h("div", { class: "card" },
+      h("p", {}, `${p.preview.display_name} ${p.preview.version}${p.preview.current_version ? ` (now ${p.preview.current_version})` : ""} will be able to:`),
+      h("ul", {}, ...p.preview.permissions.map((x) => h("li", {}, x))),
+      colls.length
+        ? [
+            h("p", {}, "Collections it defines:"),
+            h("ul", {}, ...colls.map((c) => h("li", {}, h("code", {}, c.name), c.description ? ` — ${c.description}` : ""))),
+          ]
+        : null,
+      (p.preview.review || []).length
+        ? h("div", { class: "banner warn" }, h("div", {}, h("strong", {}, "The steward's notes"), h("ul", {}, ...p.preview.review.map((n) => h("li", {}, n.message)))))
+        : null);
   } else {
-    preview = h("pre", {}, JSON.stringify(p.preview, null, 2));
+    const changes = Array.isArray(p.preview) ? p.preview : p.preview && Array.isArray(p.preview.changes) ? p.preview.changes : null;
+    if (changes) {
+      preview = changes.map((c) =>
+        h("div", { class: "card" }, h("p", {}, h("strong", {}, title(c.op)), " ", h("code", {}, c.path)),
+          h("div", { class: "grid" },
+            c.before ? h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(c.before, null, 2))) : null,
+            c.after ? h("div", {}, h("p", { class: "muted" }, "After"), h("pre", {}, JSON.stringify(c.after, null, 2))) : null)));
+    } else {
+      preview = h("pre", {}, JSON.stringify(p.preview, null, 2));
+    }
   }
   show(
     h("p", {}, h("a", { href: "#/proposals" }, "← Proposals")),
@@ -1303,11 +1566,11 @@ async function proposalView(id) {
     p.state === "open"
       ? h("div", { class: "card" },
           h("div", { class: "row" },
-            h("button", { class: "primary", onclick: action(async () => { await api("POST", `proposals/${id}:approve`, {}); route(); }) }, "Approve"),
-            h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:reject`, { reason: reason.value }); route(); }) }, "Turn down")),
+            h("button", { class: "primary", onclick: action(async () => { await api("POST", `proposals/${id}:approve`, {}); await refreshTypes(); refreshBadges(); route(); }) }, "Approve"),
+            h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:reject`, { reason: reason.value }); refreshBadges(); route(); }) }, "Turn down")),
           label("Why turn it down?", reason))
       : null,
-    p.state === "applied" ? h("div", { class: "row" }, h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:revert`, {}); route(); }) }, "Undo")) : null,
+    p.state === "applied" ? h("div", { class: "row" }, h("button", { onclick: action(async () => { await api("POST", `proposals/${id}:revert`, {}); await refreshTypes(); refreshBadges(); route(); }) }, "Undo")) : null,
   );
 }
 
@@ -1931,6 +2194,7 @@ async function connectAppView(id, req) {
       }
     }
     const r = await api("POST", `oauth-requests/${id}:${what}`, payload);
+    if (what === "approve") await refreshTypes();
     out.replaceChildren(h("p", {}, what === "approve" ? "Connected. You can go back to the app." : "Not connected."));
     location.href = r.redirect_uri;
   });

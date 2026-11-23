@@ -1,26 +1,43 @@
 # Building Homestead apps
 
 An app is a bundle: a `manifest.json` and the files it names. The hub
-checks the bundle, shows an admin what it asks for, and runs it.
+checks the bundle, shows an admin what it asks for and what collections it
+defines, and runs it.
 
 ## Manifest
 
 ```json
 {
   "manifest_version": 1,
-  "id": "photo-digest",
-  "display_name": "Photo Digest",
+  "id": "grocery-list",
+  "display_name": "Grocery List",
   "version": "1.0.0",
-  "description": "A weekly pick of the kids' photos for the grandparents.",
-  "permissions": ["photos:read", "blobs:read", "people:read", "notifications:write"],
-  "extensions": ["photo_digest"],
+  "description": "The family's shared grocery list with live sync across phones.",
+  "schema_version": 1,
+  "collections": [
+    {
+      "name": "grocery_items",
+      "type_name": "grocery_item",
+      "id_prefix": "gr",
+      "description": "Items on the family's shared grocery list",
+      "fields": [
+        { "name": "item", "kind": "string", "required": true, "description": "What to buy" },
+        { "name": "aisle", "kind": "string", "description": "Store section or aisle" },
+        { "name": "quantity", "kind": "string", "description": "How much to get" },
+        { "name": "checked", "kind": "bool", "description": "Whether it is in the cart" },
+        { "name": "checked_time", "kind": "timestamp", "description": "When it was checked off" }
+      ]
+    }
+  ],
+  "permissions": ["grocery_items:write"],
+  "extensions": [],
   "pages": {"entry": "index.html"},
   "handlers": [
     {"id": "send", "file": "send.js", "schedule": "0 9 * * SUN"},
-    {"id": "tag", "file": "tag.js", "triggers": [{"collection": "photos", "on": ["create"]}]}
+    {"id": "tag", "file": "tag.js", "triggers": [{"collection": "grocery_items", "on": ["create"]}]}
   ],
   "surfaces": [
-    {"id": "weekly", "display_name": "This week's photos", "page": "weekly.html"}
+    {"id": "weekly", "display_name": "This week's list", "page": "weekly.html"}
   ]
 }
 ```
@@ -30,6 +47,8 @@ checks the bundle, shows an admin what it asks for, and runs it.
 | `manifest_version` | Always `1` for now |
 | `id` | Lowercase letters, digits and hyphens, starting with a letter (AEP-122) |
 | `version` | `major.minor.patch` |
+| `schema_version` | Positive integer (defaults to `1`); bump when updating `collections` |
+| `collections` | Optional array of collection schemas this app defines (see below) |
 | `permissions` | Scopes, below |
 | `extensions` | The `ext.<namespace>` keys the app may write. Left out, it's the ID with `_` for `-`; `[]` means none |
 | `pages.entry` | The app's main page, for household members |
@@ -38,35 +57,62 @@ checks the bundle, shows an admin what it asks for, and runs it.
 
 Unknown fields are rejected, so typos fail loudly.
 
-Scopes:
+### Dynamic schemas (`collections`)
+
+Homestead ships only two platform primitives:
+- **`people`** (the sole built-in record collection: identity, roles, passkeys, invites, sharing)
+- **`blobs`** (content-addressed file storage)
+
+Every domain collection (`grocery_items`, `receipts`, `events`, `tasks`, `photos`, `recipes`, etc.) is declared by the apps that use it. Supported field kinds:
+
+- `string`
+- `enum` (`values: string[]`)
+- `number`
+- `bool`
+- `timestamp` (RFC 3339, normalized to canonical UTC)
+- `money` (`{ amount: number, currency_code: string }`)
+- `reference` (`collection: string` — `"people"`, `"blobs"`, or any collection declared by the app or already registered on the Homestead)
+- `array` (`of: Kind`)
+- `object` (`fields: Field[]` — structured nested objects validated recursively)
+
+Collection names follow AEP-122 (lowercase ASCII starting with a letter, `[a-z0-9_]`, max 48 chars). `id_prefix` is an optional 2-letter prefix (defaults to the first 2 letters of `name`). Reserved names (`people`, `blobs`, `apps`, `invites`, `sessions`, `shares`, `notifications`, `proposals`, `sandboxes`, `backups`, `changes`, `types`, `examples`, `bindings`, `homestead`, `oauth`, `auth-events`, `access-log`, `app-approvals`, `agent-connections`, `oauth-requests`) cannot be declared.
+
+### Bindings and two-tier schema evolution
+
+Apps always address their own declared collection and field names. When installed (or connected via OAuth), the hub provisions target collections and creates `app_collection_bindings` mapping `(app_id, app_collection, schema_version)` → `(target_collection, field_map, filter, defaults)`:
+
+- If a collection name is free, the hub creates it directly and binds to it.
+- If an existing household collection overlaps, an admin (or an agent via `propose_binding`) can **share** the existing collection with a `field_map` or **keep separate** under a prefixed name (`<app_ns>_<name>`).
+- Unmapped app-local fields automatically spill over into `ext.<app_namespace>.<field>`.
+- Translation applies transparently across HTTP CRUD endpoints, `GET /v1/changes`, QuickJS `homestead.records.*`, and `triggers`.
+- **Two-tier evolution (`POST /v1/apps/{id}:syncSchema` or app upgrades):**
+  - **Additive changes** (new optional fields, new enum values, relaxing `required`, new non-colliding collections) apply automatically, preserving prior-version bindings so mixed-version devices work concurrently via `X-Homestead-Schema-Version`.
+  - **Breaking changes** (changing a field's kind, adding a `required` field, removing/renaming mapped fields, or colliding collections) open a `schema_migration` Proposal for admin review without interrupting running versions.
+
+### Scopes
 
 | Scope | Allows |
 | --- | --- |
-| `<collection>:read` | Reading that collection, such as `tasks:read` |
+| `<collection>:read` | Reading that collection, such as `grocery_items:read` |
 | `<collection>:extend` | Reading it, and changing only the app's own `ext` fields on existing records |
 | `<collection>:write` | Reading, creating, changing and deleting |
 | `*:read` | Reading every collection |
 | `blobs:read`, `blobs:write` | Files |
-| `notifications:write` | `homestead.notify` |
+| `notifications:write` | `homestead.notify` / `hs.notify` |
 | `proposals:read/write`, `sandboxes:write`, `schema:read` | For builder agents; see the API reference |
 
 Ask for the least that works: an app that tags receipts wants
 `receipts:extend`, not `receipts:write`.
 
-Core types: `people`, `photos`, `events`, `receipts`, `transactions`,
-`places`, `documents` and `tasks` (lists like groceries and chores: `title`,
-`list`, `done`, `due_time`, `complete_time`, `assignees`, `notes`).
-
 ## Rules the hub enforces
 
-- **Core fields are shared.** A record's top level holds only its type's
-  fields (`GET /v1/types` lists every type and field). Anything app-specific
-  goes under `ext.<namespace>`.
+- **Declared fields are validated.** Every record matches its collection's live
+  schema (`GET /v1/types`). App-specific annotations go under `ext.<namespace>`.
 - **Apps can't touch each other's fields.** An app may only write its own
   `ext` namespaces. Trying to change or remove another's is refused.
 - **Apps see the collections their permissions name.** For now there's
   one set of data: every record belongs to the household (`owner` is always
-  `"household"`). Records that belong to one person may come later.
+  `"household"`).
 - **A trigger needs a permission** for the collection it watches.
 - **File paths** in a bundle are relative and limited to letters, digits,
   `-`, `_` and `.`, so a bundle can't write outside itself.
@@ -74,46 +120,49 @@ Core types: `people`, `photos`, `events`, `receipts`, `transactions`,
 ## The install screen
 
 The hub turns a manifest into the plain-language list an admin approves
-(`POST /v1/apps:previewInstall` returns it as `permissions`), for example:
+(`POST /v1/apps:previewInstall` returns `permissions`, `collections`,
+`overlapping_collections`, `schema_diff`, and `review` notes), for example:
 
-- Read photos
+- Read events, tasks, and photos
 - Read files
 - Read people
 - Send messages to people in your Homestead
-- Run "send" on a schedule (0 9 * * SUN)
-- Run "tag" when photos are created
-- Share a page with people you invite: "This week's photos"
+- Run "send" on a schedule (0 17 * * SUN)
+- Share a page with people you invite: "This week at home"
 
 ## Installing
 
 Bundles are sent as JSON, with every file base64-encoded:
 
 ```json
-{"files": {"manifest.json": "<base64>", "index.html": "<base64>", "send.js": "<base64>"}}
+{"files": {"manifest.json": "<base64>", "index.html": "<base64>", "app.js": "<base64>"},
+ "collection_resolutions": {}}
 ```
 
 | What | Route | Who |
 | --- | --- | --- |
 | Preview an install | `POST /v1/apps:previewInstall` | admins |
 | Install or upgrade | `POST /v1/apps:install` | admins |
+| Sync schema update | `POST /v1/apps/{id}:syncSchema` | app itself or admins |
 | Versions | `GET /v1/apps/{id}/versions` | admins |
 | Roll back | `POST /v1/apps/{id}:rollback` `{"version": "1.0.0"}` | admins |
 | Export its data | `GET /v1/apps/{id}:exportData` | admins |
 | Uninstall | `POST /v1/apps/{id}:uninstall` `{"data": "keep" \| "delete"}` | admins |
 
-- The preview lists everything the app may do in plain words, plus
-  `new_scopes`: what this version asks for that the installed one didn't.
+- The preview lists everything the app may do in plain words, `new_scopes`,
+  declared `collections`, any `overlapping_collections`, and the steward's
+  `review` notes.
 - An upgrade needs a higher version. Every version is kept, so rollback is
   instant.
-- The hub signs each bundle's digest with its own Ed25519 key. The public
-  key is at `GET /v1/homestead` (`bundle_public_key`), so browsers can check
-  app code later even when it comes through the relay.
-- Uninstalling with `"data": "delete"` removes the app's `ext` fields from
-  every record, through the normal change log. `"keep"` leaves them.
+- The hub signs each bundle's digest with its own Ed25519 key (`GET /v1/homestead`
+  → `bundle_public_key`).
+- Uninstalling removes the app's bindings and `app_schemas` while preserving
+  household records. `"data": "delete"` also removes the app's `ext` fields
+  from every record through the normal change log; `"keep"` leaves them.
 - Agents don't install apps directly. They propose installs, and an admin
   approves them.
 
-## Handlers
+## Handlers and Bridges
 
 A handler file defines `run(event)`, which may be `async`. The return value
 is saved with the run.
@@ -132,23 +181,32 @@ async function run(event) {
 | Event `type` | When |
 | --- | --- |
 | `schedule` | The handler's cron `schedule` came due. A schedule missed while the hub was off runs once |
-| `record.create`, `record.update`, `record.delete` | A trigger matched. `event.path` and `event.record` hold the record. An app never sees its own writes |
+| `record.create`, `record.update`, `record.delete` | A trigger matched. `event.path`, `event.record`, and `event.actor` hold the record and who wrote it. An app never sees its own writes, and chained triggers stop at depth 4 to prevent loops |
 | `call` | An admin or agent called `POST /v1/apps/{id}:runHandler` `{"handler": "...", "input": {...}}`, or a page did for a `from_pages` handler. `event.input` holds the input; `event.person` is set when a page asked, and the run then sees only what that person may |
 
-The `homestead` object:
+The `homestead` object inside handlers:
 
 | Call | Does |
 | --- | --- |
-| `records.list(collection, {filter, order_by, max_page_size, page_token})` | Lists records, as `GET /v1/{collection}` |
+| `records.list(collection, {filter, order_by, max_page_size, page_token})` | Lists records (translated through the app's bindings) |
 | `records.get(path)` | One record |
 | `records.create(collection, body, {id})` | Creates a record |
 | `records.update(path, patch, {etag})` | JSON Merge Patch |
 | `records.delete(path)` | Soft delete |
+| `links.create(from, kind, to)` | Creates a typed link between two records (e.g. `recipes/rp1`, `added_item`, `grocery_items/gr1`) |
+| `links.list(path, {kind, direction})` | Lists links attached to a record |
+| `links.delete(from, kind, to)` | Removes a typed link |
 | `blobs.get(path)`, `blobs.readText(path)` | File metadata, or a text file's content (up to 5 MB) |
+| `surfaces.publish(surface, opts)`, `surfaces.get(share)` | Publishes or inspects a guest share |
+| `notify(people, message, opts)` | Queues notifications (needs `notifications:write`) |
 | `state.get()`, `state.update(patch)` | The app's own JSON object (up to 256 KB) for settings and bookkeeping. JSON Merge Patch; also at `GET/PATCH /v1/apps/{id}/state` |
 | `log(...)` | Adds a line to the run's log (`console.log` works too) |
 
-Every call runs as the app, with the same checks as the HTTP API.
+**Bridges:** Combine `triggers` + `homestead.links` to wire cross-domain
+workflows cleanly (for example, watching `meal_plans` and creating linked
+`grocery_items`). Because every trigger event includes `event.actor`, apps skip
+their own writes, and chained trigger depth is capped at `4`, multi-app bridge
+graphs cannot spin into infinite loops.
 
 **Sandbox:** each run gets a fresh QuickJS engine with no file system or
 network, 64 MB of memory and 10 seconds. A run is capped at 5,000
@@ -157,43 +215,41 @@ network, 64 MB of memory and 10 seconds. A run is capped at 5,000
 run that fails is tried once more (`event.attempt` is 2); if that fails too,
 admins get a note in their feed, at most once a day per handler.
 
-The original plan said WASM. QuickJS came first because agents write
-JavaScript well and it needs no build step. A WASM path can use the same
-`homestead` API later.
+## The page SDK and UI kit
 
-**Known gap:** QuickJS can't cleanly free an engine whose async code was cut
-off after an `await`, so those runs leak their engine (up to 64 MB) instead
-of crashing the hub. Running handlers in a separate process would fix this
-and add a second wall around app code.
-
-## The page SDK
-
-Pages import the SDK from their own origin. Every app origin serves it at
-`/_homestead/sdk.js`, matching the hub's version, with types at
-`/_homestead/sdk.d.ts`:
+Pages import the SDK from their own origin. Every app origin serves:
+- **`/_homestead/sdk.js`** — the zero-build ES module SDK matched to the hub's version
+- **`/_homestead/sdk.d.ts`** (and alias `/_homestead/homestead.d.ts`) — dynamic TypeScript definitions generated from the live collection schemas bound to the app (also available at `GET /v1/types:typescript`)
+- **`/_homestead/ui.css`** — optional zero-dependency stylesheet with Homestead's design tokens and responsive 44px touch primitives (`.hs-page`, `.hs-card`, `.hs-row`, `.hs-stack`, `.hs-btn`, `.hs-btn-primary`, `.hs-btn-danger`, `.hs-field`, `.hs-list`, `.hs-empty`, `.hs-pill`, `.hs-muted`)
 
 ```js
 import { connect } from "/_homestead/sdk.js";
 
-const homestead = await connect();   // signs the page in, through the hub if needed
-const me = await homestead.me();     // {principal: "apps/chores", acting_for: "people/sam", role}
-const { results } = await homestead.records.list("events", { order_by: "-start_time" });
-await homestead.records.update(results[0].path, { ext: { chores: { done: true } } });
-const blob = await homestead.blobs.upload(file);
-img.src = homestead.blobs.url(blob.path);   // signed, so it works in <img>
+const hs = await connect();          // signs the page in, through the hub if needed
+const me = await hs.me();            // {principal: "apps/grocery-list", acting_for: "people/sam", role}
+const items = await hs.records.listAll("grocery_items", { order_by: "create_time" });
+const stop = hs.records.watch("grocery_items", (change) => {
+  // live updates across open tabs and devices via /v1/changes long-poll
+});
+const blob = await hs.blobs.upload(file);
+img.src = hs.blobs.url(blob.path);   // signed, so it works in <img>
 ```
 
 | Call | Does |
 | --- | --- |
-| `connect()` | Returns a client. With no token yet, it sends the person through sign-in and back |
-| `me()` | Who the page is acting as |
-| `runHandler(id, input)` | Runs a `from_pages` handler for this person |
+| `connect(options?)` | Returns a client. With no token yet, sends the person through sign-in and back |
+| `me()`, `info()`, `types()` | Current principal, Homestead info, and live collection schemas |
+| `handlers.run(id, input)` (alias `runHandler`) | Runs a `from_pages` handler for this person |
 | `state.get()`, `state.update(patch)` | The app's state, shared with its handlers |
-| `records.list/get/create/update/delete` | Same as the handler calls below, but they return promises |
-| `records.revisions(path)` | A record's history |
-| `blobs.get(path)`, `blobs.url(path)`, `blobs.upload(file)` | File metadata, a signed URL, and uploads |
+| `records.list(collection, opts)` | One page of records |
+| `records.listAll(collection, opts)` | Auto-paginates all records (up to `limit`, default 10,000) |
+| `records.get/create/update/delete/undelete/revisions` | Record CRUD, soft-delete restore, and revision history |
+| `records.watch(collection, onChange, opts)` | Long-polls `/v1/changes` with automatic exponential backoff and returns `unsubscribe()` |
+| `blobs.get(path)`, `blobs.url(path)`, `blobs.upload(file)`, `blobs.download(path)`, `blobs.downloadText(path)`, `blobs.delete(path)` | Full file metadata, signed URLs, uploads, downloads, and deletion |
+| `surfaces.publish(surface, opts)`, `surfaces.get(share)` | Publish or inspect guest shares directly from pages |
+| `notify(people, message, opts)` | Queue notifications from pages (requires `notifications:write`) |
 | `share.content()`, `share.respond(value)` | On a shared page (opened with `?share=`); `share` is `null` otherwise |
-| `hub`, `token()` | The hub's address and the current token, for calls the SDK doesn't wrap |
+| `hub`, `token()` | The hub's address and the current token |
 
 Errors throw `HomesteadError` with the API's `status`, `title` and `detail`.
 A 401 sends the page back through sign-in. The SDK works the same in a
@@ -203,7 +259,7 @@ to that sandbox.
 ## Pages
 
 Each app gets its own browser origin: `<app>.apps.<hub host>`, such as
-`chores.apps.localhost:8787` (`*.localhost` points at this computer in
+`grocery-list.apps.localhost:8787` (`*.localhost` points at this computer in
 current browsers). Separate origins keep one app's page from reading
 another's storage or using the hub's sign-in. Handler files and
 `manifest.json` are never served. Pages get a strict Content-Security-Policy,
@@ -221,21 +277,20 @@ GET {hub}/v1/apps/{id}:authorizePage?return_to=/index.html
 
 The hub checks their session cookie and sends them back to
 `{app origin}/index.html#homestead_token=hsp_…`. The page reads the token
-from the fragment (and should remove it from the address bar), then calls
+from the fragment (and removes it from the address bar), then calls
 the API with `Authorization: Bearer`. A page token lasts 12 hours, acts as
-the app *for that person*, and can never do more than either of them: it
-sees household records and that person's own, only in the app's scopes, and
-members still can't change `people`.
+the app *for that person*, and can never do more than either of them.
 
 ## Sharing pages with guests
 
-A handler publishes a share of one of the app's surfaces:
+A handler (or page via `hs.surfaces.publish`) publishes a share of one of the
+app's surfaces:
 
 ```js
-const share = homestead.surfaces.publish("weekly", {
+const share = homestead.surfaces.publish("week", {
   people: ["people/june", "people/lou"],
   data: { title: "This week", photos },   // what the page shows, up to 256 KB
-  files: photos,                          // blobs the page may load
+  files: photoBlobs,                      // blobs the page may load (requires blobs:read)
   expire_time: "2026-12-31T00:00:00Z",    // optional
   share: "shares/sh…",                    // optional: update an existing share
 });
@@ -257,9 +312,8 @@ The guest's path:
    sends them to the surface page on the app's origin:
    `{app origin}/{page}?share={id}#homestead_token=hsv_…`.
 5. The page calls `GET /v1/shares/{id}:content` and
-   `POST /v1/shares/{id}:respond`. Images can use
-   `/v1/blobs/{id}:download?access_token=…`, since `<img>` can't send
-   headers.
+   `POST /v1/shares/{id}:respond`. Images use `homestead.blobs.url(path)`
+   (`/v1/blobs/{id}:download?access_token=…`).
 
 Admins list shares at `GET /v1/shares?person=&app=`, see responses at
 `GET /v1/shares/{id}`, and revoke with `DELETE /v1/shares/{id}`.
@@ -276,7 +330,7 @@ host-only, so app origins (`*.apps.<host>`) never receive it.
 
 ```js
 homestead.notify(["people/june", "people/lou"], "New photos of the kids", { share: "shares/sh…" });
-homestead.notify("people/sam", "Chores are due", { link: "<app origin>/index.html" });
+homestead.notify("people/sam", "Groceries updated", { link: "<app origin>/index.html" });
 ```
 
 Each message lands in the outbox, `GET /v1/notifications`:
@@ -288,22 +342,17 @@ Each message lands in the outbox, `GET /v1/notifications`:
   yet, so a `share` notification carries a fresh invite that leads to the
   share instead.
 - **`email`:** used automatically when the Homestead has SMTP settings
-  (`PATCH /v1/homestead/email-settings`) and the person has an `email`. It's
-  sent in the background and marked `sent` or `failed`.
-- Push and SMS come with the front door. Until then, those people get
-  `link`.
+  (`PATCH /v1/homestead/email-settings`) and the person has an `email`.
 
-Rules: apps need `notifications:write`; messages are 1–500 characters; an app may send one person 20 a day;
-links must point at this Homestead or the app's own pages, so an app can't
-use the family's trust to send someone elsewhere. Admins see every
-notification. Members see their own, which makes the outbox their in-app
-feed too. The SMTP password is write-only.
+Rules: apps need `notifications:write`; messages are 1–500 characters; an app
+may send one person 20 a day; links must point at this Homestead or the app's
+own pages.
 
 ## Sandboxes
 
-A sandbox is a throwaway Homestead with a made-up family (4 people, a few
-weeks of events, receipts, bank transactions, 10 photos and 3 documents),
-for building and previewing apps without touching real data.
+A sandbox is a throwaway Homestead with a made-up family (4 people, plus sample
+records seeded into any registered collections with compatible schemas), for
+building and previewing apps without touching real data.
 
 ```
 POST /v1/sandboxes {"copy_apps": true, "sample_data": true}
@@ -311,68 +360,46 @@ POST /v1/sandboxes {"copy_apps": true, "sample_data": true}
    "preview_origin": "http://<app>--sb….apps.localhost:8787"}
 ```
 
-- It's a full hub of its own, in memory: its own data, apps, runtime and
-  tokens. Its token doesn't work on the real Homestead, and real tokens
-  don't work in it.
-- `copy_apps` installs the real Homestead's apps (code only, never data), so
-  an upgrade can be tried against them.
-- Pages preview on `<app>--<sandbox>.apps.<host>`, a separate origin from
-  both the real apps and the hub. Their API calls, invite pages and cookies
-  stay inside the sandbox.
-- Admins and apps with the `sandboxes:write` scope can make them. There are
-  at most five, and each lasts two hours after its last use.
+- It's a full hub of its own, in memory: its own data, apps, schemas, bindings,
+  runtime and tokens.
+- `copy_apps` installs the real Homestead's apps and bindings (code/schemas
+  only, never real data), so an upgrade or bridge can be tried against them.
+- Pages preview on `<app>--<sandbox>.apps.<host>`.
+- Admins and apps with `sandboxes:write` can make them (up to 5 active, 2 hours
+  idle timeout).
 
 ## Proposals
 
-Agents (apps with `proposals:write`) and members don't change things
-directly. They propose, and an admin approves:
+Agents (apps with `proposals:write`) and members propose changes, and an admin
+approves:
 
-```json
-POST /v1/proposals
-{"kind": "record_changes", "title": "Merge a duplicate Costco receipt",
- "summary": "r2 matches r1 by merchant, date and total.",
- "changes": [
-   {"op": "update", "path": "receipts/r1", "patch": {"ext": {"steward": {"merged_from": "receipts/r2"}}}},
-   {"op": "delete", "path": "receipts/r2"}
- ]}
+- `record_changes`: dry-run before/after record edits, creations, or merges.
+- `app_install`: installing or upgrading a bundled app.
+- `schema_migration`: breaking schema updates from `:syncSchema` or agents,
+  with structured diff and optional compatibility bindings.
+- `upsert_binding`: connecting an app's declared collection to a household
+  collection with `field_map`, `filter`, `defaults`, and live projected sample
+  records.
 
-POST /v1/proposals
-{"kind": "app_install", "title": "Install Chores", "files": {"manifest.json": "<base64>", ...}}
-```
+`POST /v1/proposals/{id}:approve`, `:reject`, and `:revert` apply, decline, or
+undo proposals through `Store`.
 
-- The hub validates a proposal when it's made and stores a **preview**: the
-  install screen's permission list, or every record before and after.
-  Nothing changes yet. Admins get a note in their feed.
-- `POST /v1/proposals/{id}:approve` applies it through the normal checks.
-  If any change fails, the earlier ones are undone and it's marked `failed`.
-- `POST /v1/proposals/{id}:revert` undoes an applied proposal. It refuses
-  if someone changed those records since. Undoing a first install
-  uninstalls the app (keeping data); undoing an upgrade rolls back.
-- `:reject` takes an optional `reason`. The proposer can also withdraw.
-- Members can propose app installs only. A proposer can only touch records
-  it can read.
+## Sync for native apps and live pages
 
-## Sync for native apps
-
-A native app (or any client that keeps its own copy) lists what it needs
-once, then follows the change feed:
+A native app or live page lists what it needs once, then follows the change
+feed (automatically projected through the app's bindings):
 
 ```
 GET /v1/changes                       → {"results": [], "next_cursor": "812"}
 GET /v1/changes?since=812&wait=30     → {"results": [
-    {"op": "upsert", "path": "receipts/r1", "record": {...}, "cursor": "813"},
-    {"op": "remove", "path": "receipts/r9", "cursor": "815"}],
+    {"op": "upsert", "path": "grocery_items/gr1", "record": {...}, "cursor": "813"},
+    {"op": "remove", "path": "grocery_items/gr9", "cursor": "815"}],
   "next_cursor": "815"}
 ```
 
-- `upsert` carries the record as it is now. `remove` means it was deleted,
-  or the caller can no longer see it.
-- Only changes the caller may read appear. The cursor still moves past the
-  others.
-- `wait` (up to 30 seconds) holds the request until something changes, so
-  a phone doesn't have to poll.
-- Pages up to `max_page_size` (default 100, at most 500). Keep calling
-  while results come back full.
+- `upsert` carries the record projected into the caller's bound schema. `remove`
+  means it was deleted, left the binding's filter scope, or is no longer visible.
+- `wait` (up to 30 seconds) holds the request until something changes.
 
 ## API reference
 
@@ -380,7 +407,7 @@ Every route is under the hub's address, and inside a sandbox under
 `/sandboxes/{id}` too. Lists take `max_page_size`, `page_token`, `filter` (a
 subset of CEL) and `order_by`. Errors are RFC 9457 problem details.
 
-**Records** (the core types, plus `people`):
+**Records** (`people` plus any dynamically registered or bound collection):
 
 | Route | Scope | Notes |
 | --- | --- | --- |
@@ -391,19 +418,24 @@ subset of CEL) and `order_by`. Errors are RFC 9457 problem details.
 | `PATCH /v1/{collection}/{id}` | write | JSON Merge Patch; `If-Match` to guard |
 | `DELETE /v1/{collection}/{id}` | write | Soft delete |
 | `POST /v1/{collection}/{id}:undelete` | write | |
-| `GET /v1/types` | any | Types and their fields |
+| `GET /v1/types` | any | Live registered collections and their fields |
+| `GET /v1/types:typescript` | any | Generated TypeScript definitions for live collections |
+| `POST /v1/types` | admin | Register a new collection directly |
 
 PATCH bodies that only touch `ext` need `extend`; anything else needs `write`.
+Apps may send `X-Homestead-Schema-Version: <N>` to target a specific schema
+version binding.
 
 **The app itself** (its token or its pages): `GET/PATCH /v1/apps/{id}/state`,
-and `POST /v1/apps/{id}:runHandler` from pages for `from_pages` handlers.
+`POST /v1/apps/{id}:syncSchema`, `POST /v1/apps/{id}:runHandler`,
+`POST /v1/apps/{id}:publishSurface`, and `POST /v1/apps/{id}:notify`.
 
 **Files:** `POST /v1/blobs` (raw body; `blobs:write`), `GET /v1/blobs`,
 `GET /v1/blobs/{id}`, `GET /v1/blobs/{id}:download` (`blobs:read`),
 `DELETE /v1/blobs/{id}`.
 
-**Sharing and notifications:** see the sections above. Handlers use
-`homestead.surfaces` and `homestead.notify`; pages use `share.*`.
+**Bindings (admin only):** `GET /v1/bindings?app=&collection=`,
+`POST /v1/bindings`, `DELETE /v1/bindings/{id}`.
 
 **Services** an app can ask for with a scope:
 
@@ -411,17 +443,17 @@ and `POST /v1/apps/{id}:runHandler` from pages for `from_pages` handlers.
 | --- | --- |
 | `proposals:write` / `:read` | `POST /v1/proposals`, `GET /v1/proposals`, `GET /v1/proposals/{id}`, and `:reject` on its own proposals to withdraw |
 | `sandboxes:write` | `POST /v1/sandboxes`, `GET /v1/sandboxes`, `DELETE /v1/sandboxes/{id}`, and everything under `/sandboxes/{id}/` |
-| `schema:read` | The MCP tool that returns the schema and these docs (`GET /v1/types` needs no scope) |
+| `schema:read` | MCP schema/meshing inspection tools (`GET /v1/types` needs no scope) |
 
 **Admin only:** `GET/PATCH /v1/homestead`, `GET /v1/homestead/stats`,
 `/v1/apps…` (install, preview, versions, runs, rollback, uninstall, export,
-issue tokens), `/v1/invites`, `/v1/people/{p}/devices` and `/passkeys`,
-`GET /v1/auth-events`, `/v1/homestead/email-settings`,
-`POST /v1/proposals/{id}:approve|reject|revert`, and `GET /v1/shares`.
+issue tokens), `/v1/bindings…`, `/v1/types` (POST), `/v1/invites`,
+`/v1/people/{p}/devices` and `/passkeys`, `GET /v1/auth-events`,
+`/v1/homestead/email-settings`, `POST /v1/proposals/{id}:approve|reject|revert`,
+and `GET /v1/shares`.
 
-**Sync:** `GET /v1/changes?since=&wait=`, for anyone signed in, filtered
-to what they may read.
+**Sync:** `GET /v1/changes?since=&wait=`, for anyone signed in, filtered and
+projected to what they may read.
 
 **Agents** connect over MCP at `POST /mcp` with an app token; see
 `docs/agents.md`.
-

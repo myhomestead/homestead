@@ -3227,22 +3227,26 @@ fn example(name: &str) -> Value {
 #[tokio::test]
 async fn the_example_apps_install_and_work_on_sample_data() {
     let (hub, admin) = TestHub::set_up().await;
-    hub.register_types(&admin, &["places", "events", "receipts", "tasks", "photos"])
-        .await;
-    let r = hub
-        .call("POST", "/v1/sandboxes", Some(&admin), &[], Some(json!({})))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let sid = r.body["id"].as_str().unwrap().to_string();
-    let sb = r.body["token"].as_str().unwrap().to_string();
-    let base = format!("/sandboxes/{sid}/v1");
 
+    // A brand-new Homestead starts with only the built-in `people` primitive.
+    let initial_types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    assert_eq!(initial_types.status, StatusCode::OK, "{}", initial_types.body);
+    let initial_names: Vec<&str> = initial_types.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(initial_names, vec!["people"]);
+
+    // All three starter apps declare their own schemas and pass steward review
+    // cleanly with zero warnings on a fresh Homestead.
     for name in ["grocery-list", "weekly-digest", "receipt-tagger"] {
         let r = hub
             .call(
                 "POST",
-                &format!("{base}/apps:previewInstall"),
-                Some(&sb),
+                "/v1/apps:previewInstall",
+                Some(&admin),
                 &[],
                 Some(example(name)),
             )
@@ -3261,14 +3265,70 @@ async fn the_example_apps_install_and_work_on_sample_data() {
         let r = hub
             .call(
                 "POST",
-                &format!("{base}/apps:install"),
-                Some(&sb),
+                "/v1/apps:install",
+                Some(&admin),
                 &[],
                 Some(example(name)),
             )
             .await;
         assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.body);
     }
+
+    // Installing the starter apps dynamically created all of their collections.
+    let after_types = hub.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    assert_eq!(after_types.status, StatusCode::OK, "{}", after_types.body);
+    let type_names: Vec<&str> = after_types.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "people",
+        "grocery_items",
+        "receipts",
+        "events",
+        "tasks",
+        "photos",
+    ] {
+        assert!(
+            type_names.contains(&expected),
+            "expected dynamically registered collection {expected}, got {type_names:?}"
+        );
+    }
+
+    // Admin app detail exposes declared collections & schema_version, and
+    // bindings list exposes active collection connections.
+    let app_detail = hub
+        .call("GET", "/v1/apps/grocery-list", Some(&admin), &[], None)
+        .await;
+    assert_eq!(app_detail.status, StatusCode::OK, "{}", app_detail.body);
+    assert_eq!(app_detail.body["schema_version"], 1);
+    assert_eq!(app_detail.body["collections"][0]["name"], "grocery_items");
+    let bindings = hub
+        .call(
+            "GET",
+            "/v1/bindings?app=grocery-list",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(bindings.status, StatusCode::OK, "{}", bindings.body);
+    assert_eq!(
+        bindings.body["results"][0]["target_collection"],
+        "grocery_items"
+    );
+
+    // Create a sandbox copying the installed apps and seeding sample data into
+    // their dynamically created collections.
+    let r = hub
+        .call("POST", "/v1/sandboxes", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let sid = r.body["id"].as_str().unwrap().to_string();
+    let sb = r.body["token"].as_str().unwrap().to_string();
+    let base = format!("/sandboxes/{sid}/v1");
 
     // Receipt Tagger tags new receipts, and can tag them all again.
     let r = hub
@@ -3311,7 +3371,7 @@ async fn the_example_apps_install_and_work_on_sample_data() {
     assert_eq!(r.body["status"], "succeeded", "{}", r.body);
     assert!(r.body["result"]["changed"].as_u64().unwrap() > 0);
 
-    // Weekly Digest shares the week with the people chosen on its page.
+    // Weekly Digest shares events, tasks, and recent photos with chosen people.
     let r = hub
         .call(
             "POST",
@@ -3345,6 +3405,11 @@ async fn the_example_apps_install_and_work_on_sample_data() {
         .await;
     assert_eq!(r.body["status"], "succeeded", "{}", r.body);
     assert_eq!(r.body["result"]["sent"], true, "{}", r.body);
+    assert!(
+        r.body["result"]["photos"].as_u64().unwrap_or(0) > 0,
+        "weekly-digest should include recent photos: {}",
+        r.body
+    );
     let r = hub
         .call(
             "GET",
@@ -3364,13 +3429,61 @@ async fn the_example_apps_install_and_work_on_sample_data() {
         r.body
     );
 
-    // Grocery List's page is served.
+    // Grocery List's page is served (using /_homestead/ui.css), and its
+    // grocery_items records flow through CRUD and the /v1/changes live feed.
     let req = Request::builder()
         .uri("/index.html")
         .header("host", format!("grocery-list--{sid}.apps.localhost:8787"))
         .body(Body::empty())
         .unwrap();
-    assert_eq!(raw(&hub, req).await.status(), StatusCode::OK);
+    let page_res = raw(&hub, req).await;
+    assert_eq!(page_res.status(), StatusCode::OK);
+    let page_html = String::from_utf8(
+        axum::body::to_bytes(page_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(page_html.contains("/_homestead/ui.css"));
+
+    let cursor_before = hub
+        .call("GET", &format!("{base}/changes"), Some(&sb), &[], None)
+        .await
+        .body["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = hub
+        .call(
+            "POST",
+            &format!("{base}/grocery_items"),
+            Some(&sb),
+            &[],
+            Some(json!({"item": "Oat milk", "aisle": "Dairy", "quantity": "1 carton", "checked": false})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let feed = hub
+        .call(
+            "GET",
+            &format!("{base}/changes?since={cursor_before}"),
+            Some(&sb),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(feed.status, StatusCode::OK, "{}", feed.body);
+    assert!(
+        feed.body["results"].as_array().unwrap().iter().any(|c| {
+            c["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("grocery_items/"))
+                && c["record"]["item"] == "Oat milk"
+        }),
+        "expected grocery_items change in feed: {}",
+        feed.body
+    );
 }
 
 #[tokio::test]

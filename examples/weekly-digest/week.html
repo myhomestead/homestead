@@ -4,16 +4,23 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>This week at home</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main>
+  <main class="hs-page hs-stack">
     <h1>This week at home</h1>
+    <section id="photos-section" class="hs-stack" hidden>
+      <h2>Photos</h2>
+      <div id="photos" class="photo-grid"></div>
+    </section>
     <h2>Coming up</h2>
-    <ul id="coming"></ul>
+    <ul id="coming" class="hs-list"></ul>
     <h2>Got done</h2>
-    <ul id="done"></ul>
-    <button id="heart">❤️ Send love</button>
+    <ul id="done" class="hs-list"></ul>
+    <div class="hs-row">
+      <button id="heart" class="hs-btn hs-btn-primary" type="button">❤️ Send love</button>
+    </div>
   </main>
   <script type="module" src="week.js"></script>
 </body>
