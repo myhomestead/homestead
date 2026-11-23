@@ -1,6 +1,6 @@
 # Task 06: Agent Meshing Tools, Generic Steward & Reactive Bridges
 
-Status: Pending
+Status: Done
 Depends on: [Task 03](./03-runtime-binding-translation.md), [Task 05](./05-two-tier-schema-evolution.md)
 Design reference: [`docs/app-schemas-and-sdk.md`](../app-schemas-and-sdk.md#1-core-principles)
 

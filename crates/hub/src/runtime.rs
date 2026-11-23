@@ -42,6 +42,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(10);
 const MAX_HOST_CALLS: u32 = 5_000;
 const MAX_LOG_LINES: usize = 500;
 const SCHEDULER_TICK: Duration = Duration::from_secs(15);
+/// Maximum chained trigger hops across bridge apps before dropping further triggers.
+pub const MAX_TRIGGER_DEPTH: u8 = 4;
 
 const PRELUDE: &str = r#"
 (function () {
@@ -59,6 +61,11 @@ const PRELUDE: &str = r#"
       create: (collection, body, options = {}) => call("records.create", collection, body, options),
       update: (path, patch, options = {}) => call("records.update", path, patch, options),
       delete: (path) => call("records.delete", path),
+    }),
+    links: Object.freeze({
+      create: (fromPath, relation, toPath) => call("links.create", fromPath, relation, toPath),
+      list: (path, options = {}) => call("links.list", path, options),
+      delete: (fromPath, relation, toPath) => call("links.delete", fromPath, relation, toPath),
     }),
     blobs: Object.freeze({
       get: (path) => call("blobs.get", path),
@@ -103,6 +110,7 @@ struct Job {
     app_id: String,
     handler: String,
     event: Value,
+    depth: u8,
 }
 
 /// Queues handler runs for triggers and schedules.
@@ -124,17 +132,36 @@ impl Runtime {
         }
     }
 
-    /// Fires triggers for a record change. Apps don't see their own writes,
-    /// records they couldn't read, or records outside an active binding's filter.
+    /// Fires triggers for a record change at depth 0. Apps don't see their own
+    /// writes, records they couldn't read, or records outside an active binding's filter.
     pub fn record_changed(&self, hub: &Hub, op: &str, res: &Resource, actor: &Principal) {
+        self.record_changed_at_depth(hub, op, res, actor, 0);
+    }
+
+    /// Fires triggers for a record change caused at chained trigger `depth`.
+    /// Drops dispatch once `depth >= MAX_TRIGGER_DEPTH` so mutually triggering
+    /// bridge apps can never infinite-loop.
+    pub fn record_changed_at_depth(
+        &self,
+        hub: &Hub,
+        op: &str,
+        res: &Resource,
+        actor: &Principal,
+        depth: u8,
+    ) {
+        if depth >= MAX_TRIGGER_DEPTH {
+            return;
+        }
         if self.tx.lock().expect("runtime lock").is_none() {
             return;
         }
         let Ok(manifests) = hub.store.installed_manifests() else {
             return;
         };
+        let actor_path = actor.path();
+        let next_depth = depth.saturating_add(1);
         for m in manifests {
-            if actor.path() == format!("apps/{}", m.id) {
+            if actor_path == format!("apps/{}", m.id) {
                 continue;
             }
             let Ok(app) = hub.store.app(&m.id) else {
@@ -187,7 +214,9 @@ impl Runtime {
                                     "type": format!("record.{op}"),
                                     "path": projected.path(),
                                     "record": projected.to_json(),
+                                    "actor": actor_path,
                                 }),
+                                depth: next_depth,
                             });
                         }
                         None => {
@@ -204,7 +233,9 @@ impl Runtime {
                                     "type": format!("record.{op}"),
                                     "path": res.path(),
                                     "record": res.to_json(),
+                                    "actor": actor_path,
                                 }),
+                                depth: next_depth,
                             });
                         }
                     }
@@ -259,7 +290,7 @@ fn run_job(hub: &Arc<Hub>, job: Job) {
         if attempt > 1 {
             event["attempt"] = attempt.into();
         }
-        match run_handler(hub, &job.app_id, &job.handler, event) {
+        match run_handler_with_depth(hub, &job.app_id, &job.handler, event, None, job.depth) {
             Ok(run) if run.status == "succeeded" => return,
             Ok(run) => last_error = run.error.unwrap_or_default(),
             Err(e) => {
@@ -320,6 +351,7 @@ pub fn check_schedules(hub: &Hub) -> Result<usize> {
                     app_id: m.id.clone(),
                     handler: h.id.clone(),
                     event: json!({"type": "schedule", "schedule": expr, "time": timefmt::now()}),
+                    depth: 0,
                 });
                 queued += 1;
             }
@@ -343,6 +375,17 @@ pub fn run_handler_as(
     handler: &str,
     event: Value,
     person: Option<(String, homestead_core::Role)>,
+) -> Result<Run> {
+    run_handler_with_depth(hub, app_id, handler, event, person, 0)
+}
+
+fn run_handler_with_depth(
+    hub: &Arc<Hub>,
+    app_id: &str,
+    handler: &str,
+    event: Value,
+    person: Option<(String, homestead_core::Role)>,
+    trigger_depth: u8,
 ) -> Result<Run> {
     let app = hub.store.app(app_id)?;
     let manifest = hub.store.manifest(app_id)?.ok_or_else(|| {
@@ -374,6 +417,7 @@ pub fn run_handler_as(
         hub.clone(),
         principal,
         Some(manifest.schema_version),
+        trigger_depth,
         &source,
         &event,
         TIME_LIMIT,
@@ -405,6 +449,7 @@ fn execute(
     hub: Arc<Hub>,
     who: Principal,
     schema_version: Option<u32>,
+    trigger_depth: u8,
     source: &str,
     event: &Value,
     time_limit: Duration,
@@ -439,7 +484,14 @@ fn execute(
                         "too many homestead calls in one run",
                     ));
                 }
-                match host_call_with_version(&call_hub, &call_who, &method, &args, schema_version) {
+                match host_call_with_context(
+                    &call_hub,
+                    &call_who,
+                    &method,
+                    &args,
+                    schema_version,
+                    trigger_depth,
+                ) {
                     Ok(v) => Ok(v.to_string()),
                     Err(e) => Err(Exception::throw_message(&ctx, &e.to_string())),
                 }
@@ -566,7 +618,7 @@ fn list_params(opts: &Value) -> ListParams {
 
 /// Every `homestead.*` call from a handler lands here.
 pub fn host_call(hub: &Hub, who: &Principal, method: &str, args: &str) -> Result<Value> {
-    host_call_with_version(hub, who, method, args, None)
+    host_call_with_context(hub, who, method, args, None, 0)
 }
 
 pub fn host_call_with_version(
@@ -575,6 +627,17 @@ pub fn host_call_with_version(
     method: &str,
     args: &str,
     schema_version: Option<u32>,
+) -> Result<Value> {
+    host_call_with_context(hub, who, method, args, schema_version, 0)
+}
+
+pub fn host_call_with_context(
+    hub: &Hub,
+    who: &Principal,
+    method: &str,
+    args: &str,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
 ) -> Result<Value> {
     let args: Vec<Value> =
         serde_json::from_str(args).map_err(|e| Error::invalid(format!("bad arguments: {e}")))?;
@@ -610,13 +673,14 @@ pub fn host_call_with_version(
             let opts = arg(2);
             let id = opts.get("id").and_then(Value::as_str);
             Ok(
-                ops::create_with_version(
+                ops::create_with_version_and_depth(
                     hub,
                     who,
                     &text(0, "a collection")?,
                     id,
                     arg(1),
                     schema_version,
+                    trigger_depth,
                 )?
                 .to_json(),
             )
@@ -626,16 +690,55 @@ pub fn host_call_with_version(
             let (c, id) = ops::split_path(&path)?;
             let opts = arg(2);
             let etag = opts.get("etag").and_then(Value::as_str);
-            Ok(
-                ops::update_with_version(hub, who, c, id, arg(1), etag, schema_version)?
-                    .to_json(),
-            )
+            Ok(ops::update_with_version_and_depth(
+                hub,
+                who,
+                c,
+                id,
+                arg(1),
+                etag,
+                schema_version,
+                trigger_depth,
+            )?
+            .to_json())
         }
         "records.delete" => {
             let path = text(0, "a record path")?;
             let (c, id) = ops::split_path(&path)?;
-            Ok(ops::delete_with_version(hub, who, c, id, None, schema_version)?.to_json())
+            Ok(ops::delete_with_version_and_depth(
+                hub,
+                who,
+                c,
+                id,
+                None,
+                schema_version,
+                trigger_depth,
+            )?
+            .to_json())
         }
+        "links.create" => ops::link_create_with_version(
+            hub,
+            who,
+            &text(0, "a from_path")?,
+            &text(1, "a relation")?,
+            &text(2, "a to_path")?,
+            schema_version,
+        ),
+        "links.list" => {
+            let path = text(0, "a record path")?;
+            let opts = arg(1);
+            let relation = opts.get("relation").and_then(Value::as_str);
+            let direction = opts.get("direction").and_then(Value::as_str);
+            ops::link_list_with_version(hub, who, &path, relation, direction, schema_version)
+        }
+        "links.delete" => ops::link_delete_with_version(
+            hub,
+            who,
+            &text(0, "a from_path")?,
+            &text(1, "a relation")?,
+            &text(2, "a to_path")?,
+            schema_version,
+        ),
         "blobs.get" | "blobs.readText" => {
             let path = text(0, "a file path")?;
             let id = path
@@ -728,6 +831,7 @@ mod tests {
             hub(),
             app_who(),
             None,
+            0,
             src,
             &json!({"type": "call"}),
             Duration::from_millis(limit_ms),

@@ -784,7 +784,7 @@ impl Store {
             overlapping_collections,
             schema_diff,
             digest: bundle_digest(files),
-            review: crate::steward::review(&manifest, files),
+            review: crate::steward::review_with_store(self, &manifest, files)?,
         })
     }
 

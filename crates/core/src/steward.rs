@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::app::{Files, Manifest};
 use crate::proposal::Change;
-use crate::schema::Kind;
+use crate::schema::{Collection, Kind};
 use crate::store::{ListParams, Resource, Store};
 use crate::Result;
 
@@ -129,12 +129,57 @@ pub fn review(manifest: &Manifest, files: &Files) -> Vec<Note> {
     notes
 }
 
+/// Checks an app's declared collections against existing household collections
+/// and emits review notes for any overlaps, including suggested `field_map`
+/// bindings.
+pub fn review_schema_overlaps(store: &Store, manifest: &Manifest) -> Result<Vec<Note>> {
+    review_schema_overlaps_for_collections(store, &manifest.id, &manifest.collections)
+}
+
+/// Same as [`review_schema_overlaps`], taking an app id and declared collections directly.
+pub fn review_schema_overlaps_for_collections(
+    store: &Store,
+    app_id: &str,
+    collections: &[Collection],
+) -> Result<Vec<Note>> {
+    if collections.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut unbound = Vec::new();
+    for coll in collections {
+        if store.resolve_binding(app_id, &coll.name, None)?.is_none() {
+            unbound.push(coll.clone());
+        }
+    }
+    if unbound.is_empty() {
+        return Ok(Vec::new());
+    }
+    let suggestions = crate::bindings::suggest_overlaps(store, app_id, &unbound)?;
+    let mut notes = Vec::with_capacity(suggestions.len());
+    for sug in suggestions {
+        let map_json = serde_json::to_string(&sug.field_map).unwrap_or_else(|_| "{}".into());
+        notes.push(warn(format!(
+            "Its \"{}\" collection overlaps with \"{}\" already in your Homestead ({}). Suggested field_map: {}",
+            sug.app_collection, sug.target_collection, sug.summary, map_json
+        )));
+    }
+    Ok(notes)
+}
+
+/// Runs the static manifest/bundle review together with schema-overlap checks
+/// against the live Homestead store.
+pub fn review_with_store(store: &Store, manifest: &Manifest, files: &Files) -> Result<Vec<Note>> {
+    let mut notes = review(manifest, files);
+    notes.extend(review_schema_overlaps(store, manifest)?);
+    Ok(notes)
+}
+
 /// Two records that look like the same thing.
 #[derive(Debug, Clone)]
 pub struct Duplicate {
     pub keep: Resource,
     pub drop: Resource,
-    /// Why, in plain words: "same merchant, day and total".
+    /// Why, in plain words: e.g. "same name, day and amount".
     pub reason: &'static str,
 }
 
@@ -185,82 +230,105 @@ fn money(r: &Resource, field: &str) -> Option<String> {
     Some(format!("{amount:.2} {currency}"))
 }
 
-/// What makes two records of a type the same thing, or `None` for types
-/// the steward leaves alone (people: merging them would merge sign-ins).
-fn identity(r: &Resource) -> Option<(String, &'static str)> {
-    let key = match r.collection.as_str() {
-        "receipts" => {
-            let merchant = text(r, "merchant");
-            let purchase_day = day(r, "purchase_time");
-            let total = money(r, "total")?;
-            if merchant.is_empty() || purchase_day.is_empty() {
-                return None;
-            }
-            (
-                format!("{merchant}|{purchase_day}|{total}"),
-                "same store, day and total",
-            )
+const PREFERRED_LABEL_FIELDS: &[&str] =
+    &["title", "name", "display_name", "merchant", "description"];
+
+fn primary_label_field(coll: &Collection) -> Option<&str> {
+    for preferred in PREFERRED_LABEL_FIELDS {
+        if let Some(f) = coll
+            .fields
+            .iter()
+            .find(|f| f.name == *preferred && matches!(f.kind, Kind::String))
+        {
+            return Some(f.name.as_str());
         }
-        "transactions" => {
-            let description = text(r, "description");
-            let post_day = day(r, "post_time");
-            let amount = money(r, "amount")?;
-            if description.is_empty() || post_day.is_empty() {
-                return None;
-            }
-            (
-                format!("{description}|{post_day}|{amount}|{}", text(r, "account")),
-                "same description, day, amount and account",
-            )
+    }
+    if let Some(f) = coll
+        .fields
+        .iter()
+        .find(|f| f.required && matches!(f.kind, Kind::String))
+    {
+        return Some(f.name.as_str());
+    }
+    coll.fields
+        .iter()
+        .find(|f| matches!(f.kind, Kind::String))
+        .map(|f| f.name.as_str())
+}
+
+fn blob_ref_field(coll: &Collection) -> Option<&str> {
+    coll.fields
+        .iter()
+        .find(|f| matches!(&f.kind, Kind::Reference { collection } if collection == "blobs"))
+        .map(|f| f.name.as_str())
+}
+
+fn timestamp_field(coll: &Collection) -> Option<&str> {
+    if let Some(f) = coll
+        .fields
+        .iter()
+        .find(|f| f.required && matches!(f.kind, Kind::Timestamp))
+    {
+        return Some(f.name.as_str());
+    }
+    coll.fields
+        .iter()
+        .find(|f| matches!(f.kind, Kind::Timestamp))
+        .map(|f| f.name.as_str())
+}
+
+fn money_field(coll: &Collection) -> Option<&str> {
+    if let Some(f) = coll
+        .fields
+        .iter()
+        .find(|f| f.required && matches!(f.kind, Kind::Money))
+    {
+        return Some(f.name.as_str());
+    }
+    coll.fields
+        .iter()
+        .find(|f| matches!(f.kind, Kind::Money))
+        .map(|f| f.name.as_str())
+}
+
+/// Schema-driven duplicate identity key for any registered collection.
+/// Returns `None` for `"people"` (merging people would merge sign-ins) or when
+/// a record lacks identifying fields.
+fn identity(coll: &Collection, r: &Resource) -> Option<(String, &'static str)> {
+    if coll.name == "people" {
+        return None;
+    }
+    if let Some(field) = blob_ref_field(coll) {
+        if let Some(blob) = r
+            .data
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((format!("blob:{blob}"), "same file"));
         }
-        "events" => {
-            let title = text(r, "title");
-            let start = r
-                .data
-                .get("start_time")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if title.is_empty() || start.is_empty() {
-                return None;
-            }
-            (format!("{title}|{start}"), "same title and start time")
-        }
-        "places" => {
-            let name = text(r, "display_name");
-            if name.is_empty() {
-                return None;
-            }
-            let addr = text(r, "address");
-            if addr.is_empty() {
-                (format!("{name}|"), "same name")
-            } else {
-                (format!("{name}|{addr}"), "same name and address")
-            }
-        }
-        "photos" | "documents" => {
-            let blob = r.data.get("blob").and_then(Value::as_str).unwrap_or("");
-            if blob.is_empty() {
-                return None;
-            }
-            (blob.to_string(), "same file")
-        }
-        "tasks" if r.data.get("done").and_then(Value::as_bool) != Some(true) => {
-            let title = text(r, "title");
-            if title.is_empty() {
-                return None;
-            }
-            (
-                format!("{title}|{}", text(r, "list")),
-                "same open task on the same list",
-            )
-        }
-        _ => return None,
+    }
+    let label_field = primary_label_field(coll)?;
+    let label = text(r, label_field);
+    if label.is_empty() {
+        return None;
+    }
+    let ts_day = timestamp_field(coll)
+        .map(|f| day(r, f))
+        .filter(|d| d.len() == 10);
+    let amt = money_field(coll).and_then(|f| money(r, f));
+
+    let key = match (ts_day, amt) {
+        (Some(d), Some(m)) => (format!("ltm:{label}|{d}|{m}"), "same name, day and amount"),
+        (Some(d), None) => (format!("lt:{label}|{d}"), "same name and day"),
+        (None, Some(m)) => (format!("lm:{label}|{m}"), "same name and amount"),
+        (None, None) => (format!("l:{label}"), "same name"),
     };
     Some(key)
 }
 
-/// Finds duplicate records across the steward's types. Only records with
-/// the same owner are paired; the older record is kept.
+/// Finds duplicate records across all registered dynamic collections (skipping
+/// `people`). Only records with the same owner are paired; the older record is kept.
 pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
     let mut out = Vec::new();
     for coll in store.collections()? {
@@ -280,7 +348,7 @@ pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
                 },
             )?;
             for r in page.results {
-                let Some((key, reason)) = identity(&r) else {
+                let Some((key, reason)) = identity(&coll, &r) else {
                     continue;
                 };
                 match seen.get(&(r.owner.clone(), key.clone())) {
@@ -370,79 +438,155 @@ pub fn merge_changes(store: &Store, d: &Duplicate) -> Result<Vec<Change>> {
     Ok(changes)
 }
 
-/// Updates every record that refers to `from` so it refers to `to`.
+fn kind_references_target(kind: &Kind, target: &str) -> bool {
+    match kind {
+        Kind::Reference { collection } => collection == target,
+        Kind::Array { of } => kind_references_target(of, target),
+        Kind::Object { fields } => fields
+            .iter()
+            .any(|f| kind_references_target(&f.kind, target)),
+        _ => false,
+    }
+}
+
+/// Recursively repoints references from `from` to `to` inside a field value.
+/// Returns `Some(updated_value)` only when at least one reference changed.
+/// For `Kind::Object`, returns a merge-patch containing only changed keys.
+fn repoint_value(kind: &Kind, value: &Value, target: &str, from: &str, to: &str) -> Option<Value> {
+    match kind {
+        Kind::Reference { collection } if collection == target => {
+            if value.as_str() == Some(from) {
+                Some(Value::String(to.to_string()))
+            } else {
+                None
+            }
+        }
+        Kind::Array { of } => {
+            let items = value.as_array()?;
+            let is_direct_ref = matches!(of.as_ref(), Kind::Reference { collection } if collection == target);
+            let mut changed = false;
+            let mut next = Vec::with_capacity(items.len());
+            for item in items {
+                let updated = match repoint_value(of, item, target, from, to) {
+                    Some(v) => {
+                        changed = true;
+                        // For nested objects inside arrays, merge patch into full element
+                        // because JSON Merge Patch replaces arrays wholesale.
+                        if matches!(of.as_ref(), Kind::Object { .. }) {
+                            let mut full = item.clone();
+                            crate::merge::apply(&mut full, &v);
+                            full
+                        } else {
+                            v
+                        }
+                    }
+                    None => item.clone(),
+                };
+                if is_direct_ref && next.contains(&updated) {
+                    continue;
+                }
+                next.push(updated);
+            }
+            changed.then_some(Value::Array(next))
+        }
+        Kind::Object { fields } => {
+            let obj = value.as_object()?;
+            let mut patch = Map::new();
+            for f in fields {
+                if !kind_references_target(&f.kind, target) {
+                    continue;
+                }
+                if let Some(child) = obj.get(&f.name) {
+                    if let Some(updated) = repoint_value(&f.kind, child, target, from, to) {
+                        patch.insert(f.name.clone(), updated);
+                    }
+                }
+            }
+            (!patch.is_empty()).then_some(Value::Object(patch))
+        }
+        _ => None,
+    }
+}
+
+/// Updates every record across all registered collections that refers to `from`
+/// so it refers to `to` (handling top-level `Reference`, `Array<Reference>`,
+/// and nested `Object` fields recursively).
 fn repoint(store: &Store, from: &str, to: &str) -> Result<Vec<Change>> {
     let target = from.split('/').next().unwrap_or("");
     let mut out = Vec::new();
     for coll in store.collections()? {
-        let fields: Vec<(&str, bool)> = coll
+        let ref_fields: Vec<&crate::schema::Field> = coll
             .fields
             .iter()
-            .filter_map(|f| match &f.kind {
+            .filter(|f| kind_references_target(&f.kind, target))
+            .collect();
+        if ref_fields.is_empty() {
+            continue;
+        }
+        // Use a CEL filter when there is a single top-level direct Reference or
+        // Array<Reference>; fall back to paginated scan otherwise.
+        let cel_filter = if ref_fields.len() == 1 {
+            match &ref_fields[0].kind {
                 Kind::Reference { collection } if collection == target => {
-                    Some((f.name.as_str(), false))
+                    Some(format!("{} == \"{from}\"", ref_fields[0].name))
                 }
                 Kind::Array { of } => match of.as_ref() {
                     Kind::Reference { collection } if collection == target => {
-                        Some((f.name.as_str(), true))
+                        Some(format!("\"{from}\" in {}", ref_fields[0].name))
                     }
                     _ => None,
                 },
                 _ => None,
-            })
-            .collect();
-        for (field, is_list) in fields {
-            let filter = if is_list {
-                format!("\"{from}\" in {field}")
-            } else {
-                format!("{field} == \"{from}\"")
-            };
-            let page = store.list(
+            }
+        } else {
+            None
+        };
+
+        let mut token = None;
+        let mut use_filter = cel_filter.clone();
+        loop {
+            let page = match store.list(
                 &coll.name,
                 &ListParams {
-                    filter: Some(filter),
+                    filter: use_filter.clone(),
                     max_page_size: Some(500),
+                    page_token: token.take(),
                     ..Default::default()
                 },
-            );
-            // A filter the CEL subset can't do falls back to a scan.
-            let records = match page {
-                Ok(p) => p.results,
-                Err(_) => {
-                    store
-                        .list(
-                            &coll.name,
-                            &ListParams {
-                                max_page_size: Some(500),
-                                ..Default::default()
-                            },
-                        )?
-                        .results
+            ) {
+                Ok(p) => p,
+                Err(_) if use_filter.is_some() => {
+                    // A filter the CEL subset can't do falls back to a scan.
+                    use_filter = None;
+                    store.list(
+                        &coll.name,
+                        &ListParams {
+                            max_page_size: Some(500),
+                            ..Default::default()
+                        },
+                    )?
                 }
+                Err(e) => return Err(e),
             };
-            for r in records {
-                let new = match r.data.get(field) {
-                    Some(Value::String(s)) if s == from => Value::String(to.into()),
-                    Some(Value::Array(items)) if items.iter().any(|x| x == from) => {
-                        let mut next: Vec<Value> = Vec::new();
-                        for x in items {
-                            let x = if x == from {
-                                Value::String(to.into())
-                            } else {
-                                x.clone()
-                            };
-                            if !next.contains(&x) {
-                                next.push(x);
-                            }
+            for r in page.results {
+                let mut patch = Map::new();
+                for f in &ref_fields {
+                    if let Some(val) = r.data.get(&f.name) {
+                        if let Some(updated) = repoint_value(&f.kind, val, target, from, to) {
+                            patch.insert(f.name.clone(), updated);
                         }
-                        Value::Array(next)
                     }
-                    _ => continue,
-                };
-                out.push(Change::Update {
-                    path: r.path(),
-                    patch: json!({ field: new }),
-                });
+                }
+                if !patch.is_empty() {
+                    out.push(Change::Update {
+                        path: r.path(),
+                        patch: Value::Object(patch),
+                    });
+                }
+            }
+            match page.next_page_token {
+                Some(t) => token = Some(t),
+                None => break,
             }
         }
     }
@@ -451,23 +595,19 @@ fn repoint(store: &Store, from: &str, to: &str) -> Result<Vec<Change>> {
 
 /// A short title and summary for a merge, without a model.
 pub fn describe(store: &Store, d: &Duplicate) -> (String, String) {
-    let kind = store
-        .collection(&d.keep.collection)
-        .map(|c| c.type_name)
-        .unwrap_or_else(|_| "record".into());
-    let label = |r: &Resource| -> String {
-        [
-            "merchant",
-            "title",
-            "description",
-            "display_name",
-            "caption",
-        ]
-        .iter()
-        .find_map(|f| r.data.get(*f).and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| r.id.clone())
-    };
-    let title = format!("Merge two copies of the {kind} \"{}\"", label(&d.keep));
+    let coll = store.collection(&d.keep.collection).ok();
+    let kind = coll
+        .as_ref()
+        .map(|c| c.type_name.clone())
+        .unwrap_or_else(|| "record".into());
+    let label = coll
+        .as_ref()
+        .and_then(primary_label_field)
+        .and_then(|f| d.keep.data.get(f).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| d.keep.id.clone());
+    let title = format!("Merge two copies of the {kind} \"{label}\"");
     let summary = format!(
         "{} and {} look like the same {kind} ({}). Merging keeps {}, fills in anything only the other has, points other records at it, and removes {} (you can restore it).",
         d.keep.path(),
@@ -678,6 +818,282 @@ mod tests {
         assert!(
             dups.is_empty(),
             "custom schemas missing legacy identity fields must produce 0 duplicates, got: {dups:?}"
+        );
+    }
+
+    #[test]
+    fn generic_duplicate_detection_on_dynamic_collections() {
+        let store = Store::open_in_memory().unwrap();
+        let recipes: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "servings", "kind": "number"}
+            ]
+        }))
+        .unwrap();
+        let expenses: Collection = serde_json::from_value(json!({
+            "name": "expenses",
+            "type_name": "expense",
+            "fields": [
+                {"name": "vendor", "kind": "string", "required": true},
+                {"name": "spent_time", "kind": "timestamp", "required": true},
+                {"name": "cost", "kind": "money", "required": true}
+            ]
+        }))
+        .unwrap();
+        let scans: Collection = serde_json::from_value(json!({
+            "name": "scans",
+            "type_name": "scan",
+            "fields": [
+                {"name": "file", "kind": "reference", "collection": "blobs", "required": true},
+                {"name": "label", "kind": "string"}
+            ]
+        }))
+        .unwrap();
+        store
+            .register_collections(&[recipes, expenses, scans], "people/alex")
+            .unwrap();
+
+        // 1. recipes: identical normalized primary label with no timestamp/money.
+        store
+            .create(
+                "recipes",
+                Some("rc1"),
+                json!({"title": "Grandma's Chili!"}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "recipes",
+                Some("rc2"),
+                json!({"title": "  grandma's   chili ", "servings": 6}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "recipes",
+                Some("rc3"),
+                json!({"title": "Pasta Bake"}),
+                "people/alex",
+            )
+            .unwrap();
+
+        // 2. expenses: first required String (`vendor`) + UTC day (`spent_time`) + Money (`cost`).
+        store
+            .create(
+                "expenses",
+                Some("ex1"),
+                json!({
+                    "vendor": "Trader Joe's",
+                    "spent_time": "2026-11-12T08:00:00Z",
+                    "cost": {"amount": 54.25, "currency_code": "USD"}
+                }),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "expenses",
+                Some("ex2"),
+                json!({
+                    "vendor": "TRADER JOE S",
+                    "spent_time": "2026-11-12T22:15:00Z",
+                    "cost": {"amount": 54.25, "currency_code": "USD"}
+                }),
+                "people/alex",
+            )
+            .unwrap();
+        // Same vendor & cost on a different UTC day -> NOT a duplicate.
+        store
+            .create(
+                "expenses",
+                Some("ex3"),
+                json!({
+                    "vendor": "Trader Joe's",
+                    "spent_time": "2026-11-13T08:00:00Z",
+                    "cost": {"amount": 54.25, "currency_code": "USD"}
+                }),
+                "people/alex",
+            )
+            .unwrap();
+        // Same vendor & day with a different cost -> NOT a duplicate.
+        store
+            .create(
+                "expenses",
+                Some("ex4"),
+                json!({
+                    "vendor": "Trader Joe's",
+                    "spent_time": "2026-11-12T12:00:00Z",
+                    "cost": {"amount": 19.99, "currency_code": "USD"}
+                }),
+                "people/alex",
+            )
+            .unwrap();
+
+        // 3. scans: same blobs reference path matches; different blobs with same label do NOT.
+        store
+            .create(
+                "scans",
+                Some("sc1"),
+                json!({"file": "blobs/b1", "label": "W-2"}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "scans",
+                Some("sc2"),
+                json!({"file": "blobs/b1", "label": "Tax Form"}),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "scans",
+                Some("sc3"),
+                json!({"file": "blobs/b2", "label": "W-2"}),
+                "people/alex",
+            )
+            .unwrap();
+
+        let dups = find_duplicates(&store, 20).unwrap();
+        assert_eq!(dups.len(), 3, "expected 3 duplicates, got: {dups:?}");
+
+        let by_coll: HashMap<&str, &Duplicate> = dups
+            .iter()
+            .map(|d| (d.keep.collection.as_str(), d))
+            .collect();
+        assert_eq!(by_coll["recipes"].keep.id, "rc1");
+        assert_eq!(by_coll["recipes"].drop.id, "rc2");
+        assert_eq!(by_coll["expenses"].keep.id, "ex1");
+        assert_eq!(by_coll["expenses"].drop.id, "ex2");
+        assert_eq!(by_coll["scans"].keep.id, "sc1");
+        assert_eq!(by_coll["scans"].drop.id, "sc2");
+
+        // Generic describe uses the dynamic primary label field (`vendor`).
+        let (title, _) = describe(&store, by_coll["expenses"]);
+        assert!(
+            title.contains("Trader Joe's"),
+            "describe should use dynamic primary label field, got: {title}"
+        );
+    }
+
+    #[test]
+    fn dynamic_repointing_across_reference_array_and_nested_object_fields() {
+        let store = Store::open_in_memory().unwrap();
+        let recipes: Collection = serde_json::from_value(json!({
+            "name": "recipes",
+            "type_name": "recipe",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true}
+            ]
+        }))
+        .unwrap();
+        let meal_plans: Collection = serde_json::from_value(json!({
+            "name": "meal_plans",
+            "type_name": "meal_plan",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "main_recipe", "kind": "reference", "collection": "recipes"},
+                {"name": "side_recipes", "kind": "array", "of": {"kind": "reference", "collection": "recipes"}},
+                {"name": "backup", "kind": "object", "fields": [
+                    {"name": "recipe", "kind": "reference", "collection": "recipes"},
+                    {"name": "note", "kind": "string"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        store
+            .register_collections(&[recipes, meal_plans], "people/alex")
+            .unwrap();
+
+        store
+            .create("recipes", Some("r1"), json!({"title": "Tacos"}), "people/alex")
+            .unwrap();
+        store
+            .create("recipes", Some("r2"), json!({"title": "tacos!"}), "people/alex")
+            .unwrap();
+        store
+            .create(
+                "meal_plans",
+                Some("mp1"),
+                json!({
+                    "title": "Tuesday Dinner",
+                    "main_recipe": "recipes/r2",
+                    "side_recipes": ["recipes/r1", "recipes/r2"],
+                    "backup": {"recipe": "recipes/r2", "note": "quick fallback"}
+                }),
+                "people/alex",
+            )
+            .unwrap();
+
+        let dups = find_duplicates(&store, 10).unwrap();
+        assert_eq!(dups.len(), 1);
+        let changes = merge_changes(&store, &dups[0]).unwrap();
+        assert!(
+            changes.contains(&Change::Update {
+                path: "meal_plans/mp1".into(),
+                patch: json!({
+                    "main_recipe": "recipes/r1",
+                    "side_recipes": ["recipes/r1"],
+                    "backup": {"recipe": "recipes/r1"}
+                }),
+            }),
+            "expected dynamic repoint across reference, array<reference>, and nested object: {changes:?}"
+        );
+    }
+
+    #[test]
+    fn review_with_store_flags_schema_overlaps_with_suggested_field_map() {
+        let store = Store::open_in_memory().unwrap();
+        let household_tasks: Collection = serde_json::from_value(json!({
+            "name": "tasks",
+            "type_name": "task",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "done", "kind": "bool"},
+                {"name": "due_time", "kind": "timestamp"}
+            ]
+        }))
+        .unwrap();
+        store
+            .register_collection(&household_tasks, "people/alex")
+            .unwrap();
+
+        let manifest: Manifest = serde_json::from_value(json!({
+            "manifest_version": 1,
+            "id": "chores-lite",
+            "display_name": "Chores Lite",
+            "version": "1.0.0",
+            "permissions": ["chores:write"],
+            "collections": [{
+                "name": "chores",
+                "type_name": "chore",
+                "fields": [
+                    {"name": "label", "kind": "string", "required": true},
+                    {"name": "completed", "kind": "bool"},
+                    {"name": "points", "kind": "number"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let files = Files::new();
+        let notes = review_with_store(&store, &manifest, &files).unwrap();
+        let overlap_note = notes
+            .iter()
+            .find(|n| n.message.contains("\"chores\"") && n.message.contains("\"tasks\""))
+            .unwrap_or_else(|| panic!("expected overlap note, got: {notes:?}"));
+        assert_eq!(overlap_note.level, "warning");
+        assert!(
+            overlap_note.message.contains("field_map")
+                && overlap_note.message.contains("\"label\":\"title\"")
+                && overlap_note.message.contains("\"completed\":\"done\""),
+            "expected suggested field_map in note, got: {}",
+            overlap_note.message
         );
     }
 }

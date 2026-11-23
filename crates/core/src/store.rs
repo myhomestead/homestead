@@ -811,15 +811,75 @@ impl Store {
         Ok(())
     }
 
+    /// Removes a link between two resources, if present.
+    pub fn unlink(&self, from_path: &str, rel: &str, to_path: &str) -> Result<()> {
+        filter::check_path(rel)?;
+        split_path(from_path)?;
+        split_path(to_path)?;
+        self.conn().execute(
+            "DELETE FROM links WHERE from_path = ?1 AND rel = ?2 AND to_path = ?3",
+            params![from_path, rel, to_path],
+        )?;
+        Ok(())
+    }
+
     /// Links touching a resource, as (from, rel, to) triples.
     pub fn links(&self, path: &str) -> Result<Vec<(String, String, String)>> {
+        self.links_filtered(path, None, None)
+    }
+
+    /// Links touching `path`, optionally filtered by relationship name and
+    /// direction (`"from"`, `"to"`, or `"both"`, defaulting to `"both"`).
+    pub fn links_filtered(
+        &self,
+        path: &str,
+        rel: Option<&str>,
+        direction: Option<&str>,
+    ) -> Result<Vec<(String, String, String)>> {
+        let dir = match direction.filter(|d| !d.is_empty()) {
+            None | Some("both") => "both",
+            Some("from") => "from",
+            Some("to") => "to",
+            Some(other) => {
+                return Err(Error::invalid(format!(
+                    "direction \"{other}\" must be \"from\", \"to\", or \"both\""
+                )));
+            }
+        };
+        let rel = rel.filter(|r| !r.is_empty());
+        if let Some(r) = rel {
+            filter::check_path(r)?;
+        }
+        let where_dir = match dir {
+            "from" => "from_path = ?1",
+            "to" => "to_path = ?1",
+            _ => "(from_path = ?1 OR to_path = ?1)",
+        };
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT from_path, rel, to_path FROM links WHERE from_path = ?1 OR to_path = ?1
-             ORDER BY create_time",
-        )?;
-        let rows = stmt.query_map(params![path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        match rel {
+            Some(r) => {
+                let sql = format!(
+                    "SELECT from_path, rel, to_path FROM links
+                     WHERE {where_dir} AND rel = ?2
+                     ORDER BY create_time, from_path, rel, to_path"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(params![path, r], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<std::result::Result<_, _>>()?)
+            }
+            None => {
+                let sql = format!(
+                    "SELECT from_path, rel, to_path FROM links
+                     WHERE {where_dir}
+                     ORDER BY create_time, from_path, rel, to_path"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows =
+                    stmt.query_map(params![path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<std::result::Result<_, _>>()?)
+            }
+        }
     }
 }
 
@@ -1692,5 +1752,89 @@ mod tests {
             "fresh"
         );
         assert!(store.snapshot_at("notes", "n1", 3).unwrap().is_none());
+    }
+
+    #[test]
+    fn link_links_filtered_and_unlink() {
+        let store = Store::open_in_memory().unwrap();
+        let meals: Collection = serde_json::from_value(json!({
+            "name": "meal_plans",
+            "type_name": "meal_plan",
+            "fields": [{"name": "title", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        let groceries: Collection = serde_json::from_value(json!({
+            "name": "grocery_items",
+            "type_name": "grocery_item",
+            "fields": [{"name": "name", "kind": "string", "required": true}]
+        }))
+        .unwrap();
+        store
+            .register_collections(&[meals, groceries], "people/alex")
+            .unwrap();
+        store
+            .create("meal_plans", Some("m1"), json!({"title": "Tacos"}), "people/alex")
+            .unwrap();
+        store
+            .create("grocery_items", Some("g1"), json!({"name": "Salsa"}), "people/alex")
+            .unwrap();
+        store
+            .create("grocery_items", Some("g2"), json!({"name": "Tortillas"}), "people/alex")
+            .unwrap();
+
+        store
+            .link("meal_plans/m1", "generates", "grocery_items/g1", "apps/bridge")
+            .unwrap();
+        store
+            .link("meal_plans/m1", "optional", "grocery_items/g2", "apps/bridge")
+            .unwrap();
+        store
+            .link("grocery_items/g1", "belongs_to", "meal_plans/m1", "apps/bridge")
+            .unwrap();
+
+        assert_eq!(store.links("meal_plans/m1").unwrap().len(), 3);
+        assert_eq!(
+            store
+                .links_filtered("meal_plans/m1", None, Some("from"))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .links_filtered("meal_plans/m1", None, Some("to"))
+                .unwrap(),
+            vec![(
+                "grocery_items/g1".into(),
+                "belongs_to".into(),
+                "meal_plans/m1".into()
+            )]
+        );
+        assert_eq!(
+            store
+                .links_filtered("meal_plans/m1", Some("generates"), Some("from"))
+                .unwrap(),
+            vec![(
+                "meal_plans/m1".into(),
+                "generates".into(),
+                "grocery_items/g1".into()
+            )]
+        );
+        assert!(store
+            .links_filtered("meal_plans/m1", None, Some("sideways"))
+            .is_err());
+
+        store
+            .unlink("meal_plans/m1", "generates", "grocery_items/g1")
+            .unwrap();
+        // Idempotent repeat unlink succeeds.
+        store
+            .unlink("meal_plans/m1", "generates", "grocery_items/g1")
+            .unwrap();
+        assert!(store
+            .links_filtered("meal_plans/m1", Some("generates"), None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.links("meal_plans/m1").unwrap().len(), 2);
     }
 }

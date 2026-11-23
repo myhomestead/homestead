@@ -761,6 +761,37 @@ impl store::Store {
         }
     }
 
+    /// Lists all persisted `app_schemas` rows, ordered by `app_id ASC, schema_version DESC`.
+    pub fn all_app_schemas(&self) -> Result<Vec<AppSchemaRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT app_id, schema_version, collections, create_time
+             FROM app_schemas
+             ORDER BY app_id ASC, schema_version DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (app_id, schema_version, collections_raw, create_time) = row?;
+            let collections: Vec<Collection> = serde_json::from_str(&collections_raw)
+                .map_err(|e| Error::Internal(format!("stored app_schemas JSON is invalid: {e}")))?;
+            out.push(AppSchemaRecord {
+                app_id,
+                schema_version,
+                collections,
+                create_time,
+            });
+        }
+        Ok(out)
+    }
+
     /// Creates or updates a binding `(app_id, app_collection, schema_version) -> target_collection`.
     pub fn upsert_binding(&self, b: NewBinding) -> Result<Binding> {
         let mut conn = self.conn();
@@ -1877,11 +1908,33 @@ pub fn suggest_overlaps(
     app_id: &str,
     declared: &[Collection],
 ) -> Result<Vec<OverlapSuggestion>> {
+    suggest_overlaps_for_collections(store, app_id, declared, &[], None)
+}
+
+/// Generalizes [`suggest_overlaps`] with optional excluded target collection names
+/// and an optional single `only_target` household collection filter.
+pub fn suggest_overlaps_for_collections(
+    store: &store::Store,
+    app_id: &str,
+    declared: &[Collection],
+    exclude_targets: &[&str],
+    only_target: Option<&str>,
+) -> Result<Vec<OverlapSuggestion>> {
     if declared.is_empty() {
         return Ok(Vec::new());
     }
-    let existing = store.collections()?;
-    let candidates: Vec<&Collection> = existing.iter().filter(|c| c.name != "people").collect();
+    let existing = if let Some(target_name) = only_target {
+        if target_name == "people" || exclude_targets.contains(&target_name) {
+            return Ok(Vec::new());
+        }
+        vec![store.collection(target_name)?]
+    } else {
+        store.collections()?
+    };
+    let candidates: Vec<&Collection> = existing
+        .iter()
+        .filter(|c| c.name != "people" && !exclude_targets.contains(&c.name.as_str()))
+        .collect();
     if candidates.is_empty() {
         return Ok(Vec::new());
     }

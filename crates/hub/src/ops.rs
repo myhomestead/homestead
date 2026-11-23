@@ -242,7 +242,7 @@ pub fn create(
     id: Option<&str>,
     body: Value,
 ) -> Result<Resource> {
-    create_with_version(hub, who, collection, id, body, None)
+    create_with_version_and_depth(hub, who, collection, id, body, None, 0)
 }
 
 pub fn create_with_version(
@@ -252,6 +252,18 @@ pub fn create_with_version(
     id: Option<&str>,
     body: Value,
     schema_version: Option<u32>,
+) -> Result<Resource> {
+    create_with_version_and_depth(hub, who, collection, id, body, schema_version, 0)
+}
+
+pub fn create_with_version_and_depth(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: Option<&str>,
+    body: Value,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
 ) -> Result<Resource> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
     let translated = match &resolved.binding {
@@ -276,7 +288,8 @@ pub fn create_with_version(
         .store
         .create(&resolved.target_collection, id, translated, &who.path())?;
     note(hub, who, &resolved.target_collection, true);
-    hub.runtime.record_changed(hub, "create", &res, who);
+    hub.runtime
+        .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
     Ok(maybe_project(&resolved, res))
 }
 
@@ -288,7 +301,7 @@ pub fn update(
     patch: Value,
     if_match: Option<&str>,
 ) -> Result<Resource> {
-    update_with_version(hub, who, collection, id, patch, if_match, None)
+    update_with_version_and_depth(hub, who, collection, id, patch, if_match, None, 0)
 }
 
 pub fn update_with_version(
@@ -299,6 +312,20 @@ pub fn update_with_version(
     patch: Value,
     if_match: Option<&str>,
     schema_version: Option<u32>,
+) -> Result<Resource> {
+    update_with_version_and_depth(hub, who, collection, id, patch, if_match, schema_version, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_with_version_and_depth(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: &str,
+    patch: Value,
+    if_match: Option<&str>,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
 ) -> Result<Resource> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
     let translated = match &resolved.binding {
@@ -329,7 +356,8 @@ pub fn update_with_version(
         hub.store
             .update(&resolved.target_collection, id, translated, if_match, &who.path())?;
     note(hub, who, &resolved.target_collection, true);
-    hub.runtime.record_changed(hub, "update", &res, who);
+    hub.runtime
+        .record_changed_at_depth(hub, "update", &res, who, trigger_depth);
     Ok(maybe_project(&resolved, res))
 }
 
@@ -340,7 +368,7 @@ pub fn delete(
     id: &str,
     if_match: Option<&str>,
 ) -> Result<Resource> {
-    delete_with_version(hub, who, collection, id, if_match, None)
+    delete_with_version_and_depth(hub, who, collection, id, if_match, None, 0)
 }
 
 pub fn delete_with_version(
@@ -351,13 +379,26 @@ pub fn delete_with_version(
     if_match: Option<&str>,
     schema_version: Option<u32>,
 ) -> Result<Resource> {
+    delete_with_version_and_depth(hub, who, collection, id, if_match, schema_version, 0)
+}
+
+pub fn delete_with_version_and_depth(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
+) -> Result<Resource> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
     visible_raw(hub, who, &resolved, collection, id, Access::Write)?;
     let res = hub
         .store
         .delete(&resolved.target_collection, id, if_match, &who.path())?;
     note(hub, who, &resolved.target_collection, true);
-    hub.runtime.record_changed(hub, "delete", &res, who);
+    hub.runtime
+        .record_changed_at_depth(hub, "delete", &res, who, trigger_depth);
     Ok(maybe_project(&resolved, res))
 }
 
@@ -368,7 +409,7 @@ pub fn undelete(
     id: &str,
     if_match: Option<&str>,
 ) -> Result<Resource> {
-    undelete_with_version(hub, who, collection, id, if_match, None)
+    undelete_with_version_and_depth(hub, who, collection, id, if_match, None, 0)
 }
 
 pub fn undelete_with_version(
@@ -379,13 +420,26 @@ pub fn undelete_with_version(
     if_match: Option<&str>,
     schema_version: Option<u32>,
 ) -> Result<Resource> {
+    undelete_with_version_and_depth(hub, who, collection, id, if_match, schema_version, 0)
+}
+
+pub fn undelete_with_version_and_depth(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
+) -> Result<Resource> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
     visible_raw(hub, who, &resolved, collection, id, Access::Write)?;
     let res = hub
         .store
         .undelete(&resolved.target_collection, id, if_match, &who.path())?;
     note(hub, who, &resolved.target_collection, true);
-    hub.runtime.record_changed(hub, "create", &res, who);
+    hub.runtime
+        .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
     Ok(maybe_project(&resolved, res))
 }
 
@@ -418,6 +472,210 @@ pub fn revisions_with_version(
         out.push(rev);
     }
     Ok(out)
+}
+
+fn can_mutate_link_endpoint(who: &Principal, resolved: &ResolvedTarget) -> bool {
+    let has_scope = who.can(Access::Write, &resolved.scope_collection)
+        || who.can(Access::Extend, &resolved.scope_collection);
+    has_scope && check_people_write_guard(who, &resolved.target_collection, Access::Write).is_ok()
+}
+
+/// Creates a cross-record link, resolving app-local collection paths through
+/// active bindings and verifying read permission on both endpoints plus write
+/// (or extend) permission on at least one endpoint.
+pub fn link_create_with_version(
+    hub: &Hub,
+    who: &Principal,
+    from_path: &str,
+    relation: &str,
+    to_path: &str,
+    schema_version: Option<u32>,
+) -> Result<Value> {
+    if relation.trim().is_empty() {
+        return Err(Error::invalid("relation must not be empty"));
+    }
+    let (from_coll, from_id) = split_path(from_path)?;
+    let (to_coll, to_id) = split_path(to_path)?;
+    let from_res = resolve_target(hub, who, from_coll, schema_version)?;
+    let to_res = resolve_target(hub, who, to_coll, schema_version)?;
+
+    visible_raw(hub, who, &from_res, from_coll, from_id, Access::Read)?;
+    visible_raw(hub, who, &to_res, to_coll, to_id, Access::Read)?;
+    if !can_mutate_link_endpoint(who, &from_res) && !can_mutate_link_endpoint(who, &to_res) {
+        return Err(Error::PermissionDenied(format!(
+            "{} needs write or extend permission on \"{from_coll}\" or \"{to_coll}\" to create links",
+            who.path()
+        )));
+    }
+
+    let canonical_from = format!("{}/{from_id}", from_res.target_collection);
+    let canonical_to = format!("{}/{to_id}", to_res.target_collection);
+    hub.store
+        .link(&canonical_from, relation, &canonical_to, &who.path())?;
+    note(hub, who, &from_res.target_collection, true);
+    Ok(serde_json::json!({
+        "from_path": format!("{from_coll}/{from_id}"),
+        "relation": relation,
+        "to_path": format!("{to_coll}/{to_id}"),
+    }))
+}
+
+/// Deletes a cross-record link, resolving app-local collection paths through
+/// active bindings and enforcing endpoint permissions.
+pub fn link_delete_with_version(
+    hub: &Hub,
+    who: &Principal,
+    from_path: &str,
+    relation: &str,
+    to_path: &str,
+    schema_version: Option<u32>,
+) -> Result<Value> {
+    if relation.trim().is_empty() {
+        return Err(Error::invalid("relation must not be empty"));
+    }
+    let (from_coll, from_id) = split_path(from_path)?;
+    let (to_coll, to_id) = split_path(to_path)?;
+    let from_res = resolve_target(hub, who, from_coll, schema_version)?;
+    let to_res = resolve_target(hub, who, to_coll, schema_version)?;
+
+    who.check(Access::Read, &from_res.scope_collection, None)?;
+    who.check(Access::Read, &to_res.scope_collection, None)?;
+    if !can_mutate_link_endpoint(who, &from_res) && !can_mutate_link_endpoint(who, &to_res) {
+        return Err(Error::PermissionDenied(format!(
+            "{} needs write or extend permission on \"{from_coll}\" or \"{to_coll}\" to delete links",
+            who.path()
+        )));
+    }
+    // If either endpoint still exists, ensure it's visible to the caller.
+    for (res, coll, id) in [
+        (&from_res, from_coll, from_id),
+        (&to_res, to_coll, to_id),
+    ] {
+        if let Ok(rec) = hub.store.get(&res.target_collection, id) {
+            if !who.can_see_owner(&rec.owner) {
+                return Err(Error::NotFound(format!("{coll}/{id} not found")));
+            }
+            if let Some(ref binding) = res.binding {
+                if !bindings::record_matches_binding(binding, &rec)? {
+                    return Err(Error::NotFound(format!("{coll}/{id} not found")));
+                }
+            }
+        }
+    }
+
+    let canonical_from = format!("{}/{from_id}", from_res.target_collection);
+    let canonical_to = format!("{}/{to_id}", to_res.target_collection);
+    hub.store
+        .unlink(&canonical_from, relation, &canonical_to)?;
+    note(hub, who, &from_res.target_collection, true);
+    Ok(serde_json::json!({
+        "deleted": true,
+        "from_path": format!("{from_coll}/{from_id}"),
+        "relation": relation,
+        "to_path": format!("{to_coll}/{to_id}"),
+    }))
+}
+
+fn project_link_endpoint(
+    hub: &Hub,
+    who: &Principal,
+    raw_path: &str,
+    active_bindings: &[Binding],
+    all_bound_app_colls: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let (target_coll, rec_id) = split_path(raw_path).ok()?;
+    let rec = hub.store.get(target_coll, rec_id).ok()?;
+    if !who.can_see_owner(&rec.owner) {
+        return None;
+    }
+    match who {
+        Principal::App { .. } => {
+            let matching_bindings: Vec<&Binding> = active_bindings
+                .iter()
+                .filter(|b| b.target_collection == target_coll)
+                .collect();
+            if !matching_bindings.is_empty() {
+                for b in matching_bindings {
+                    if !who.can(Access::Read, &b.app_collection) {
+                        continue;
+                    }
+                    if bindings::record_matches_binding(b, &rec).unwrap_or(false) {
+                        return Some(format!("{}/{rec_id}", b.app_collection));
+                    }
+                }
+                return None;
+            }
+            if all_bound_app_colls.contains(target_coll) {
+                return None;
+            }
+            if !who.can(Access::Read, target_coll) {
+                return None;
+            }
+            Some(raw_path.to_string())
+        }
+        _ => {
+            if !who.can(Access::Read, target_coll) {
+                return None;
+            }
+            Some(raw_path.to_string())
+        }
+    }
+}
+
+/// Lists links touching `path`, optionally filtered by `relation` and
+/// `direction` (`"from" | "to" | "both"`), projecting endpoints back to
+/// app-local collection names and hiding links to unreadable collections/records.
+pub fn link_list_with_version(
+    hub: &Hub,
+    who: &Principal,
+    path: &str,
+    relation: Option<&str>,
+    direction: Option<&str>,
+    schema_version: Option<u32>,
+) -> Result<Value> {
+    let (coll, id) = split_path(path)?;
+    let resolved = resolve_target(hub, who, coll, schema_version)?;
+    visible_raw(hub, who, &resolved, coll, id, Access::Read)?;
+    note(hub, who, &resolved.target_collection, false);
+
+    let canonical = format!("{}/{id}", resolved.target_collection);
+    let queried_projected = format!("{coll}/{id}");
+    let raw_links = hub.store.links_filtered(&canonical, relation, direction)?;
+
+    let (active_bindings, all_bound_app_colls) = if let Principal::App { id: app_id, .. } = who {
+        let active = hub.store.active_bindings_for_app(app_id, schema_version)?;
+        let all_bound: std::collections::HashSet<String> = hub
+            .store
+            .bindings(Some(app_id), None)?
+            .into_iter()
+            .map(|b| b.app_collection)
+            .collect();
+        (active, all_bound)
+    } else {
+        (Vec::new(), std::collections::HashSet::new())
+    };
+
+    let mut out = Vec::with_capacity(raw_links.len());
+    for (raw_from, rel, raw_to) in raw_links {
+        let proj_from = if raw_from == canonical {
+            Some(queried_projected.clone())
+        } else {
+            project_link_endpoint(hub, who, &raw_from, &active_bindings, &all_bound_app_colls)
+        };
+        let proj_to = if raw_to == canonical {
+            Some(queried_projected.clone())
+        } else {
+            project_link_endpoint(hub, who, &raw_to, &active_bindings, &all_bound_app_colls)
+        };
+        if let (Some(from_path), Some(to_path)) = (proj_from, proj_to) {
+            out.push(serde_json::json!({
+                "from_path": from_path,
+                "relation": rel,
+                "to_path": to_path,
+            }));
+        }
+    }
+    Ok(Value::Array(out))
 }
 
 /// Splits `receipts/rc1` into its collection and ID.

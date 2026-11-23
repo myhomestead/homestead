@@ -2081,7 +2081,7 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));
@@ -7757,4 +7757,715 @@ async fn bundled_app_upgrade_preview_reports_schema_diff_and_additive_upgrade_pr
     let bs = bindings.body["results"].as_array().unwrap();
     assert!(bs.iter().any(|b| b["schema_version"] == 1));
     assert!(bs.iter().any(|b| b["schema_version"] == 2));
+}
+
+#[tokio::test]
+async fn reactive_bridge_links_actor_and_trigger_loop_protection() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Register dynamic collections: meal_plans, grocery_items, secrets, ping, pong.
+    for spec in [
+        json!({
+            "name": "meal_plans",
+            "type_name": "meal_plan",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "ingredients", "kind": "array", "of": {"kind": "string"}}
+            ]
+        }),
+        json!({
+            "name": "grocery_items",
+            "type_name": "grocery_item",
+            "fields": [
+                {"name": "name", "kind": "string", "required": true},
+                {"name": "done", "kind": "bool"}
+            ]
+        }),
+        json!({
+            "name": "secrets",
+            "type_name": "secret",
+            "fields": [
+                {"name": "note", "kind": "string", "required": true}
+            ]
+        }),
+        json!({
+            "name": "pings",
+            "type_name": "ping",
+            "fields": [
+                {"name": "hop", "kind": "number", "required": true}
+            ]
+        }),
+        json!({
+            "name": "pongs",
+            "type_name": "pong",
+            "fields": [
+                {"name": "hop", "kind": "number", "required": true}
+            ]
+        }),
+    ] {
+        let r = hub
+            .call("POST", "/v1/types", Some(&admin), &[], Some(spec))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+
+    // 1. Install least-privilege reactive Bridge app: meal_plans:read + grocery_items:write.
+    let bridge_js = r#"
+        function run(event) {
+          const wanted = event.record.ingredients || [];
+          const existingLinks = homestead.links.list(event.path, {
+            relation: "generates",
+            direction: "from",
+          });
+          const byName = {};
+          const keptPaths = {};
+          for (const lk of existingLinks) {
+            const item = homestead.records.get(lk.to_path);
+            byName[item.name] = lk.to_path;
+          }
+          for (const ing of wanted) {
+            if (byName[ing]) {
+              keptPaths[byName[ing]] = true;
+            } else {
+              const created = homestead.records.create("grocery_items", { name: ing, done: false });
+              homestead.links.create(event.path, "generates", created.path);
+              keptPaths[created.path] = true;
+            }
+          }
+          // Remove links & grocery items for removed ingredients.
+          for (const lk of existingLinks) {
+            if (!keptPaths[lk.to_path]) {
+              homestead.links.delete(event.path, "generates", lk.to_path);
+              homestead.records.delete(lk.to_path);
+            }
+          }
+          const finalLinks = homestead.links.list(event.path, {
+            relation: "generates",
+            direction: "from",
+          });
+          return {
+            actor: event.actor,
+            type: event.type,
+            link_count: finalLinks.length,
+            all_visible_links: homestead.links.list(event.path),
+          };
+        }
+    "#;
+    let bridge = bundle(
+        "meal-grocery-bridge",
+        "1.0.0",
+        json!({
+            "permissions": ["meal_plans:read", "grocery_items:write"],
+            "handlers": [{
+                "id": "sync",
+                "file": "sync.js",
+                "triggers": [{"collection": "meal_plans", "on": ["create", "update"]}]
+            }]
+        }),
+        &[("sync.js", bridge_js)],
+    );
+    install(&hub, &admin, bridge).await;
+
+    // Create a meal plan -> Bridge creates 2 linked grocery_items.
+    let meal = hub
+        .call(
+            "POST",
+            "/v1/meal_plans?id=mp1",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Tacos", "ingredients": ["Tortillas", "Salsa"]})),
+        )
+        .await;
+    assert_eq!(meal.status, StatusCode::OK, "{}", meal.body);
+
+    let mut run_count = 0usize;
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let runs = hub
+            .call(
+                "GET",
+                "/v1/apps/meal-grocery-bridge/runs",
+                Some(&admin),
+                &[],
+                None,
+            )
+            .await;
+        let list = runs.body["results"].as_array().unwrap();
+        if !list.is_empty() {
+            run_count = list.len();
+            assert_eq!(list[0]["status"], "succeeded", "{}", list[0]);
+            assert!(
+                list[0]["result"]["actor"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("people/"),
+                "expected event.actor to be people/..., got: {}",
+                list[0]["result"]
+            );
+            assert_eq!(list[0]["result"]["link_count"], 2);
+            break;
+        }
+    }
+    assert_eq!(run_count, 1);
+
+    let items = hub
+        .call("GET", "/v1/grocery_items", Some(&admin), &[], None)
+        .await;
+    assert_eq!(items.body["results"].as_array().unwrap().len(), 2);
+
+    // Create a secret record and link it directly in Store; Bridge (no secrets:read) must NOT see it.
+    hub.call(
+        "POST",
+        "/v1/secrets?id=sec1",
+        Some(&admin),
+        &[],
+        Some(json!({"note": "private"})),
+    )
+    .await;
+    let secret_linker = bundle(
+        "secret-linker",
+        "1.0.0",
+        json!({
+            "permissions": ["meal_plans:read", "secrets:write"],
+            "handlers": [{"id": "link", "file": "link.js"}]
+        }),
+        &[(
+            "link.js",
+            r#"function run() { return homestead.links.create("meal_plans/mp1", "secret_ref", "secrets/sec1"); }"#,
+        )],
+    );
+    install(&hub, &admin, secret_linker).await;
+    let sl = hub
+        .call(
+            "POST",
+            "/v1/apps/secret-linker:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "link"})),
+        )
+        .await;
+    assert_eq!(sl.status, StatusCode::OK, "{}", sl.body);
+    assert_eq!(sl.body["status"], "succeeded", "{}", sl.body);
+
+    // Update meal plan: keep "Salsa", drop "Tortillas", add "Avocado".
+    let upd = hub
+        .call(
+            "PATCH",
+            "/v1/meal_plans/mp1",
+            Some(&admin),
+            &[],
+            Some(json!({"ingredients": ["Salsa", "Avocado"]})),
+        )
+        .await;
+    assert_eq!(upd.status, StatusCode::OK, "{}", upd.body);
+
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let runs = hub
+            .call(
+                "GET",
+                "/v1/apps/meal-grocery-bridge/runs",
+                Some(&admin),
+                &[],
+                None,
+            )
+            .await;
+        let list = runs.body["results"].as_array().unwrap();
+        if list.len() >= 2 {
+            assert_eq!(list[0]["status"], "succeeded", "{}", list[0]);
+            assert_eq!(list[0]["result"]["link_count"], 2);
+            // Secret link must be filtered out of `all_visible_links`!
+            let all_vis = list[0]["result"]["all_visible_links"].as_array().unwrap();
+            assert_eq!(all_vis.len(), 2, "secret link must be hidden: {all_vis:?}");
+            assert!(all_vis
+                .iter()
+                .all(|l| !l["to_path"].as_str().unwrap().starts_with("secrets/")));
+            break;
+        }
+    }
+    let items2 = hub
+        .call("GET", "/v1/grocery_items", Some(&admin), &[], None)
+        .await;
+    let mut names: Vec<&str> = items2.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["Avocado", "Salsa"],
+        "must update without duplicates and remove deleted ingredient"
+    );
+
+    // 2. Verify unauthorized app gets PermissionDenied on homestead.links.create & delete.
+    let ro_app = bundle(
+        "readonly-linker",
+        "1.0.0",
+        json!({
+            "permissions": ["meal_plans:read", "grocery_items:read"],
+            "handlers": [{"id": "try-link", "file": "try.js"}]
+        }),
+        &[(
+            "try.js",
+            r#"function run() {
+              const g = homestead.records.list("grocery_items").results[0];
+              homestead.links.create("meal_plans/mp1", "bad", g.path);
+            }"#,
+        )],
+    );
+    install(&hub, &admin, ro_app).await;
+    let ro_run = hub
+        .call(
+            "POST",
+            "/v1/apps/readonly-linker:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "try-link"})),
+        )
+        .await;
+    assert_eq!(ro_run.status, StatusCode::OK, "{}", ro_run.body);
+    assert_eq!(ro_run.body["status"], "failed", "{}", ro_run.body);
+    assert!(
+        ro_run.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("write or extend permission"),
+        "{}",
+        ro_run.body
+    );
+
+    // 3. Verify binding-projected homestead.links.{create, list, delete}.
+    let bound_linker = bundle(
+        "bound-linker",
+        "1.0.0",
+        json!({
+            "permissions": ["my_meals:read", "my_groceries:write"],
+            "collections": [
+                {
+                    "name": "my_meals",
+                    "type_name": "my_meal",
+                    "fields": [{"name": "title", "kind": "string", "required": true}]
+                },
+                {
+                    "name": "my_groceries",
+                    "type_name": "my_grocery",
+                    "fields": [{"name": "name", "kind": "string", "required": true}]
+                }
+            ],
+            "handlers": [{"id": "check", "file": "check.js"}]
+        }),
+        &[(
+            "check.js",
+            r#"function run() {
+              const g = homestead.records.create("my_groceries", { name: "Lime" });
+              const created = homestead.links.create("my_meals/mp1", "garnish", g.path);
+              const listed = homestead.links.list("my_meals/mp1", { relation: "garnish", direction: "from" });
+              const deleted = homestead.links.delete("my_meals/mp1", "garnish", g.path);
+              const after = homestead.links.list("my_meals/mp1", { relation: "garnish", direction: "from" });
+              return { created, listed, deleted, after };
+            }"#,
+        )],
+    );
+    let mut bound_linker = bound_linker;
+    bound_linker["collection_resolutions"] = json!({
+        "my_meals": {"mode": "bind_existing", "target_collection": "meal_plans"},
+        "my_groceries": {"mode": "bind_existing", "target_collection": "grocery_items"}
+    });
+    install(&hub, &admin, bound_linker).await;
+    let bl_run = hub
+        .call(
+            "POST",
+            "/v1/apps/bound-linker:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({"handler": "check"})),
+        )
+        .await;
+    assert_eq!(bl_run.status, StatusCode::OK, "{}", bl_run.body);
+    assert_eq!(bl_run.body["status"], "succeeded", "{}", bl_run.body);
+    let listed = bl_run.body["result"]["listed"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["from_path"], "my_meals/mp1");
+    assert!(listed[0]["to_path"]
+        .as_str()
+        .unwrap()
+        .starts_with("my_groceries/"));
+    assert_eq!(bl_run.body["result"]["after"].as_array().unwrap().len(), 0);
+
+    // 4. Verify self-skip + cross-app loop protection at MAX_TRIGGER_DEPTH = 4.
+    let bridge_a = bundle(
+        "bridge-a",
+        "1.0.0",
+        json!({
+            "permissions": ["pings:write", "pongs:write"],
+            "handlers": [{
+                "id": "on-ping",
+                "file": "a.js",
+                "triggers": [{"collection": "pings", "on": ["create", "update"]}]
+            }]
+        }),
+        &[(
+            "a.js",
+            r#"function run(e) {
+              // Also update own triggered collection to confirm self-skip doesn't re-trigger bridge-a!
+              homestead.records.update(e.path, { hop: e.record.hop });
+              homestead.records.create("pongs", { hop: e.record.hop + 1 });
+              return { actor: e.actor, hop: e.record.hop };
+            }"#,
+        )],
+    );
+    let bridge_b = bundle(
+        "bridge-b",
+        "1.0.0",
+        json!({
+            "permissions": ["pings:write", "pongs:write"],
+            "handlers": [{
+                "id": "on-pong",
+                "file": "b.js",
+                "triggers": [{"collection": "pongs", "on": ["create", "update"]}]
+            }]
+        }),
+        &[(
+            "b.js",
+            r#"function run(e) {
+              homestead.records.create("pings", { hop: e.record.hop + 1 });
+              return { actor: e.actor, hop: e.record.hop };
+            }"#,
+        )],
+    );
+    install(&hub, &admin, bridge_a).await;
+    install(&hub, &admin, bridge_b).await;
+
+    // Seed one ping at depth 0 -> depth 1 (bridge-a) -> depth 2 (bridge-b) -> depth 3 (bridge-a) -> depth 4 (bridge-b) -> STOP!
+    let seed = hub
+        .call(
+            "POST",
+            "/v1/pings?id=p0",
+            Some(&admin),
+            &[],
+            Some(json!({"hop": 0})),
+        )
+        .await;
+    assert_eq!(seed.status, StatusCode::OK, "{}", seed.body);
+
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let ra = hub
+            .call("GET", "/v1/apps/bridge-a/runs", Some(&admin), &[], None)
+            .await;
+        let rb = hub
+            .call("GET", "/v1/apps/bridge-b/runs", Some(&admin), &[], None)
+            .await;
+        if ra.body["results"].as_array().unwrap().len() >= 2
+            && rb.body["results"].as_array().unwrap().len() >= 2
+        {
+            break;
+        }
+    }
+    // Wait extra time to prove the loop genuinely halted at MAX_TRIGGER_DEPTH = 4.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let runs_a = hub
+        .call("GET", "/v1/apps/bridge-a/runs", Some(&admin), &[], None)
+        .await;
+    let runs_b = hub
+        .call("GET", "/v1/apps/bridge-b/runs", Some(&admin), &[], None)
+        .await;
+    let list_a = runs_a.body["results"].as_array().unwrap();
+    let list_b = runs_b.body["results"].as_array().unwrap();
+    assert_eq!(
+        list_a.len(),
+        2,
+        "bridge-a must run exactly twice (depths 1 and 3): {list_a:?}"
+    );
+    assert_eq!(
+        list_b.len(),
+        2,
+        "bridge-b must run exactly twice (depths 2 and 4): {list_b:?}"
+    );
+    // Verify actor propagation along the chain (runs are newest-first).
+    assert_eq!(list_b[0]["result"]["actor"], "apps/bridge-a");
+    assert_eq!(list_a[0]["result"]["actor"], "apps/bridge-b");
+    assert_eq!(list_b[1]["result"]["actor"], "apps/bridge-a");
+    assert!(list_a[1]["result"]["actor"]
+        .as_str()
+        .unwrap()
+        .starts_with("people/"));
+}
+
+#[tokio::test]
+async fn mcp_meshing_tools_list_suggest_propose_approve_and_permissions() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Register household `tasks` collection and seed two records (one Chore, one Grocery).
+    let reg = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "tasks",
+                "type_name": "task",
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "done", "kind": "bool"},
+                    {"name": "list", "kind": "string"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+
+    hub.call(
+        "POST",
+        "/v1/tasks?id=t1",
+        Some(&admin),
+        &[],
+        Some(json!({"title": "Take out trash", "done": false, "list": "Chores"})),
+    )
+    .await;
+    hub.call(
+        "POST",
+        "/v1/tasks?id=t2",
+        Some(&admin),
+        &[],
+        Some(json!({"title": "Milk", "done": false, "list": "Groceries"})),
+    )
+    .await;
+
+    // Preview installing `chores-lite`: Steward review must flag overlap with `tasks` + suggested field_map.
+    let chores_bundle = bundle(
+        "chores-lite",
+        "1.0.0",
+        json!({
+            "display_name": "Chores Lite",
+            "schema_version": 1,
+            "permissions": ["chores:write"],
+            "collections": [{
+                "name": "chores",
+                "type_name": "chore",
+                "fields": [
+                    {"name": "label", "kind": "string", "required": true},
+                    {"name": "completed", "kind": "bool"},
+                    {"name": "points", "kind": "number"}
+                ]
+            }],
+            "pages": {"entry": "index.html"}
+        }),
+        &[("index.html", "<h1>Chores</h1>")],
+    );
+    let preview = hub
+        .call(
+            "POST",
+            "/v1/apps:previewInstall",
+            Some(&admin),
+            &[],
+            Some(chores_bundle.clone()),
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    let review_notes = preview.body["review"].as_array().unwrap();
+    assert!(
+        review_notes.iter().any(|n| {
+            let msg = n["message"].as_str().unwrap_or("");
+            msg.contains("\"chores\"")
+                && msg.contains("\"tasks\"")
+                && msg.contains("\"label\":\"title\"")
+        }),
+        "previewInstall review must flag schema overlap with field_map: {review_notes:?}"
+    );
+
+    // Install `chores-lite` initially keeping its collection separate (`chores_lite_chores`).
+    let mut separate_install = chores_bundle;
+    separate_install["collection_resolutions"] = json!({
+        "chores": {"mode": "create_separate", "target_name": "chores_lite_chores"}
+    });
+    install(&hub, &admin, separate_install).await;
+
+    // Issue a token for `chores-lite` so we can verify live translation after approval.
+    let tok_res = hub
+        .call(
+            "POST",
+            "/v1/apps/chores-lite:issueToken",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(tok_res.status, StatusCode::OK, "{}", tok_res.body);
+    let chores_token = tok_res.body["token"].as_str().unwrap().to_string();
+
+    // Before meshing, `chores-lite` sees 0 chores (it points at empty `chores_lite_chores`).
+    let before = hub
+        .call("GET", "/v1/chores", Some(&chores_token), &[], None)
+        .await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.body);
+    assert_eq!(before.body["results"].as_array().unwrap().len(), 0);
+
+    // Create MCP agent with `schema:read` + `proposals:write`.
+    let agent = hub
+        .app(&admin, "mesher", &["schema:read", "proposals:write"])
+        .await;
+
+    // 1. `list_schemas`
+    let (err, schemas) = tool(&hub, &agent, "list_schemas", json!({})).await;
+    assert!(!err, "{schemas}");
+    assert!(schemas["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "tasks"));
+    assert!(schemas["app_schemas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["app_id"] == "chores-lite"));
+    assert!(schemas["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["app_id"] == "chores-lite" && b["target_collection"] == "chores_lite_chores"));
+
+    // 2. `suggest_bindings` by `app_id` (skips its own `chores_lite_chores` and finds `tasks`!).
+    let (err, sug) = tool(
+        &hub,
+        &agent,
+        "suggest_bindings",
+        json!({"app_id": "chores-lite"}),
+    )
+    .await;
+    assert!(!err, "{sug}");
+    let suggestions = sug["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 1, "{suggestions:?}");
+    assert_eq!(suggestions[0]["app_collection"], "chores");
+    assert_eq!(suggestions[0]["target_collection"], "tasks");
+    assert_eq!(suggestions[0]["field_map"]["label"], "title");
+    assert_eq!(suggestions[0]["field_map"]["completed"], "done");
+    assert_eq!(
+        suggestions[0]["field_map"]["points"],
+        "ext.chores_lite.points"
+    );
+
+    // Also works by `source_collection` + `target_collection`.
+    let (err, sug_pair) = tool(
+        &hub,
+        &agent,
+        "suggest_bindings",
+        json!({"source_collection": "chores_lite_chores", "target_collection": "tasks"}),
+    )
+    .await;
+    assert!(!err, "{sug_pair}");
+    assert_eq!(
+        sug_pair["suggestions"][0]["target_collection"],
+        "tasks"
+    );
+
+    // 3. `propose_binding` -> returns Proposal with dry-run `preview.sample_projections`.
+    let (err, prop) = tool(
+        &hub,
+        &agent,
+        "propose_binding",
+        json!({
+            "title": "Share Chores Lite with Tasks",
+            "summary": "Map chores onto household tasks filtered to list == Chores.",
+            "binding": {
+                "app_id": "chores-lite",
+                "app_collection": "chores",
+                "schema_version": 1,
+                "target_collection": "tasks",
+                "filter": "list == \"Chores\"",
+                "defaults": {"list": "Chores"},
+                "field_map": suggestions[0]["field_map"]
+            }
+        }),
+    )
+    .await;
+    assert!(!err, "{prop}");
+    assert_eq!(prop["kind"], "upsert_binding");
+    assert_eq!(prop["state"], "open");
+    let samples = prop["preview"]["sample_projections"].as_array().unwrap();
+    assert_eq!(
+        samples.len(),
+        1,
+        "only Chores task should appear in sample_projections: {samples:?}"
+    );
+    assert_eq!(samples[0]["source_path"], "tasks/t1");
+    assert_eq!(samples[0]["projected"]["label"], "Take out trash");
+    assert_eq!(samples[0]["projected"]["completed"], false);
+
+    // 4. Admin approves Proposal -> binding activates immediately!
+    let prop_id = prop["id"].as_str().unwrap();
+    let approve = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{prop_id}:approve"),
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
+    assert_eq!(approve.body["state"], "applied");
+
+    // `chores-lite` now reads the existing Chores task through the live binding...
+    let after = hub
+        .call("GET", "/v1/chores", Some(&chores_token), &[], None)
+        .await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    let rows = after.body["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["label"], "Take out trash");
+    assert_eq!(rows[0]["path"], "chores/t1");
+
+    // ...and writes a new chore that lands in `tasks` with `list: "Chores"` and `ext.chores_lite.points`!
+    let created = hub
+        .call(
+            "POST",
+            "/v1/chores?id=ch-new",
+            Some(&chores_token),
+            &[],
+            Some(json!({"label": "Wash dishes", "completed": false, "points": 10})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let raw = hub
+        .call("GET", "/v1/tasks/ch-new", Some(&admin), &[], None)
+        .await;
+    assert_eq!(raw.status, StatusCode::OK, "{}", raw.body);
+    assert_eq!(raw.body["title"], "Wash dishes");
+    assert_eq!(raw.body["list"], "Chores");
+    assert_eq!(raw.body["ext"]["chores_lite"]["points"], 10);
+
+    // 5. Permission enforcement on MCP meshing tools.
+    let no_schema_agent = hub.app(&admin, "prop-only", &["proposals:write"]).await;
+    let (err, msg) = tool(&hub, &no_schema_agent, "list_schemas", json!({})).await;
+    assert!(err, "list_schemas must require schema:read: {msg}");
+    assert!(msg.as_str().unwrap().contains("schema:read"), "{msg}");
+
+    let (err, msg) = tool(
+        &hub,
+        &no_schema_agent,
+        "suggest_bindings",
+        json!({"app_id": "chores-lite"}),
+    )
+    .await;
+    assert!(err, "suggest_bindings must require schema:read: {msg}");
+    assert!(msg.as_str().unwrap().contains("schema:read"), "{msg}");
+
+    let no_prop_agent = hub.app(&admin, "schema-only", &["schema:read"]).await;
+    let (err, msg) = tool(
+        &hub,
+        &no_prop_agent,
+        "propose_binding",
+        json!({
+            "app_id": "chores-lite",
+            "app_collection": "chores",
+            "target_collection": "tasks"
+        }),
+    )
+    .await;
+    assert!(err, "propose_binding must require proposals:write: {msg}");
 }

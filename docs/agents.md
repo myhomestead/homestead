@@ -80,7 +80,7 @@ claude mcp add --transport http homestead http://localhost:8787/mcp \
   steward's review, so they stay good patterns.
 - **Resources:** the guide, the reference and every example file, for
   clients that let people @-mention them.
-- **Prompts:** `build_app {idea}` and `change_app {app, change}`. Claude Code
+- **Prompts:** `build_app {idea}`, `change_app {app, change}`, and `mesh_apps {goal}`. Claude Code
   shows them as `/mcp__homestead__build_app`.
 - **In a folder,** `homestead new <id>` (or `--from <example>`) writes
   `AGENTS.md`, with the CLI loop, rules and patterns, and a `CLAUDE.md` that
@@ -92,9 +92,12 @@ claude mcp add --transport http homestead http://localhost:8787/mcp \
 | --- | --- |
 | `read_docs` | The building guide (`docs/building.md`), or the reference (`docs/apps.md`) with `topic: "reference"` |
 | `get_example` | A complete example app's files, or the list of examples |
-| `describe_homestead` | Core types and fields, installed apps and their permissions |
+| `describe_homestead` | Registered collections (`people` plus app-defined schemas), active bindings, installed apps and their permissions |
+| `list_schemas` | All household `collections`, saved `app_schemas`, and active `bindings` |
+| `suggest_bindings` | Candidate `field_map` bindings for overlapping app or household collections |
+| `propose_binding` | Proposes an `upsert_binding` mapping with a dry-run projection preview for an admin to approve |
 | `list_records` | Real records the agent may read |
-| `validate_app` | Checks a bundle and returns the admin's permission list, changing nothing |
+| `validate_app` | Checks a bundle and returns the admin's permission list and steward notes, changing nothing |
 | `create_sandbox` | A throwaway Homestead with sample data |
 | `sandbox_install` | Installs a bundle (text files, plus optional base64 binaries) in a sandbox |
 | `sandbox_run_handler` | Runs a handler there and returns its result, logs or error |
@@ -109,10 +112,11 @@ agent. An agent can only use sandboxes it made.
 
 ## The loop
 
-1. `read_docs`, `describe_homestead`
-2. `create_sandbox`
-3. Write the bundle, `sandbox_install`, `sandbox_run_handler`,
+1. `read_docs`, `describe_homestead`, `list_schemas`
+2. To mesh overlapping collections, call `suggest_bindings` → `propose_binding` (or build a reactive Bridge app using `triggers` and `homestead.links`)
+3. `create_sandbox`
+4. Write the bundle, `sandbox_install`, `sandbox_run_handler`,
    `sandbox_call`, `sandbox_preview`; fix and reinstall with a higher version
    until it works
-4. `validate_app` to see the permission list an admin will review
-5. `propose_app`, then `get_proposal` to learn whether it was approved
+5. `validate_app` to see the permission list and steward notes an admin will review
+6. `propose_app` (or `propose_binding`), then `get_proposal` to learn whether it was approved
