@@ -247,10 +247,9 @@ fn open(hub: &Hub, headers: &HeaderMap, id: &str) -> ApiResult {
     let token = hub.store.issue_share_token(id, &person_path)?;
     hub.store
         .log_auth(&person_path, "share.open", &share.path)?;
-    let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     redirect(&format!(
         "{}/{page}?share={id}#homestead_token={}",
-        hub.app_origin_for_host(app_id, req_host),
+        hub.app_origin_for_headers(app_id, headers),
         token.token
     ))
 }

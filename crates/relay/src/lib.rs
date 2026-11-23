@@ -104,6 +104,8 @@ pub struct Limits {
     pub max_conns_per_ip_per_minute: usize,
     /// Failed handshakes on the hub port allowed from one IP per minute.
     pub max_hub_failures_per_ip_per_minute: usize,
+    /// Close a spliced visitor/hub connection if neither side sends bytes for this long.
+    pub idle_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -121,6 +123,7 @@ impl Default for Limits {
             max_conns_per_ip: 64,
             max_conns_per_ip_per_minute: 300,
             max_hub_failures_per_ip_per_minute: 20,
+            idle_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -898,7 +901,12 @@ impl Relay {
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "data write timeout"))??;
             let mut hub = lines.into_inner().unsplit(write);
-            let _ = tokio::io::copy_bidirectional(&mut p.visitor, &mut hub).await;
+            let _ = copy_bidirectional_idle(
+                &mut p.visitor,
+                &mut hub,
+                self.config.limits.idle_timeout,
+            )
+            .await;
             return Ok(());
         }
         if first.get("hello").is_none() {
@@ -1142,6 +1150,60 @@ fn load_or_create_tls_cert(
     }
     let fingerprint = cert_fingerprint(chain[0].as_ref());
     Ok((chain, key, fingerprint))
+}
+
+/// Copies bytes bidirectionally between `a` and `b`, closing both sides if
+/// neither side transfers any bytes for `idle_timeout`.
+async fn copy_bidirectional_idle<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let mut a_buf = [0u8; 16 * 1024];
+    let mut b_buf = [0u8; 16 * 1024];
+    let mut a_eof = false;
+    let mut b_eof = false;
+    while !(a_eof && b_eof) {
+        let timer = tokio::time::sleep(idle_timeout);
+        tokio::pin!(timer);
+        tokio::select! {
+            _ = &mut timer => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "relay connection idle timeout",
+                ));
+            }
+            res = ar.read(&mut a_buf), if !a_eof => {
+                let n = res?;
+                if n == 0 {
+                    a_eof = true;
+                    let _ = bw.shutdown().await;
+                } else {
+                    tokio::time::timeout(idle_timeout, bw.write_all(&a_buf[..n]))
+                        .await
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))??;
+                }
+            }
+            res = br.read(&mut b_buf), if !b_eof => {
+                let n = res?;
+                if n == 0 {
+                    b_eof = true;
+                    let _ = aw.shutdown().await;
+                } else {
+                    tokio::time::timeout(idle_timeout, aw.write_all(&b_buf[..n]))
+                        .await
+                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "write timeout"))??;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn send(w: &mut (impl AsyncWrite + Unpin), v: &Value) -> std::io::Result<()> {
@@ -1591,5 +1653,31 @@ mod tests {
             "ellis"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn copy_bidirectional_idle_drops_stalled_streams() {
+        let (mut client, mut relay_a) = tokio::io::duplex(1024);
+        let (mut relay_b, mut backend) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            copy_bidirectional_idle(&mut relay_a, &mut relay_b, Duration::from_millis(80)).await
+        });
+
+        // Active traffic flows through and resets the idle timer.
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        backend.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        backend.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        // Going silent causes the spliced tunnel to terminate with TimedOut.
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("splice should finish after idle timeout")
+            .unwrap();
+        let err = res.expect_err("expected idle timeout error");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

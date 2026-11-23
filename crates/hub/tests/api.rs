@@ -14009,7 +14009,7 @@ async fn device_pairing_six_digit_approve_claim_deny_and_single_use() {
         .await;
     assert_eq!(member_approve.status, StatusCode::FORBIDDEN);
 
-    // 3. Admin lists pending pairings and never sees poll_secret.
+    // 3. Admin lists pending pairings and never sees code or poll_secret (number matching).
     let list = hub
         .call("GET", "/v1/device-pairings", Some(&admin), &[], None)
         .await;
@@ -14017,7 +14017,7 @@ async fn device_pairing_six_digit_approve_claim_deny_and_single_use() {
     let items = list.body["results"].as_array().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], id);
-    assert_eq!(items[0]["code"], code);
+    assert!(items[0].get("code").is_none());
     assert!(items[0].get("poll_secret").is_none());
 
     // 4. Wrong poll_secret is rejected; valid poll_secret sees pending.
@@ -14044,14 +14044,38 @@ async fn device_pairing_six_digit_approve_claim_deny_and_single_use() {
     assert_eq!(pending_claim.status, StatusCode::OK, "{}", pending_claim.body);
     assert_eq!(pending_claim.body["state"], "pending");
 
-    // 5. Admin approves for people/sam; phone claims once with cookie + usable token.
-    let approve = hub
+    // 5. Admin must enter the matching 6-digit code from the waiting device.
+    let missing_code = hub
         .call(
             "POST",
             &format!("/v1/device-pairings/{id}:approve"),
             Some(&admin),
             &[],
             Some(json!({ "person": "people/sam" })),
+        )
+        .await;
+    assert_eq!(missing_code.status, StatusCode::BAD_REQUEST, "{}", missing_code.body);
+
+    let wrong_code_val = if code == "000-000" { "111-111" } else { "000-000" };
+    let wrong_code = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({ "person": "people/sam", "code": wrong_code_val })),
+        )
+        .await;
+    assert_eq!(wrong_code.status, StatusCode::FORBIDDEN, "{}", wrong_code.body);
+
+    // Admin approves for people/sam with the real code; phone claims once with cookie + usable token.
+    let approve = hub
+        .call(
+            "POST",
+            &format!("/v1/device-pairings/{id}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({ "person": "people/sam", "code": code })),
         )
         .await;
     assert_eq!(approve.status, StatusCode::OK, "{}", approve.body);
@@ -14484,6 +14508,60 @@ async fn lan_https_cloudflare_dns_only_and_dns_helper_mock_flows() {
     .unwrap();
     assert!(!helper_status.contains("hlp_tok_secret_999"));
     assert!(helper_status.contains("\"has_token\":true"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn app_origin_for_host_rejects_spoofed_local_and_userinfo_hosts() {
+    let dir = std::env::temp_dir().join(format!(
+        "hs-origin-guard-{}",
+        homestead_core::ids::random(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("home.db").to_string_lossy().into_owned();
+    let store = Store::open(&db).unwrap();
+    store
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap();
+    let hub = Hub::new(
+        store,
+        Config {
+            origin: "https://ellis.example.com".into(),
+            setup_code: None,
+            sandbox: None,
+            local_key: None,
+        },
+    )
+    .unwrap();
+    let mdns = homestead_hub::lan::mdns_host(&hub);
+
+    // Matching this Homestead's own mDNS host (with valid port) rewrites to local app origin.
+    assert_eq!(
+        hub.app_origin_for_host("chores", Some(&format!("{mdns}:8787"))),
+        format!("http://chores--{mdns}:8787")
+    );
+    // Arbitrary *.local host must NOT steer redirects.
+    assert_eq!(
+        hub.app_origin_for_host("chores", Some("evil.local:8787")),
+        "https://chores.apps.ellis.example.com"
+    );
+    // Userinfo / non-numeric port injection must NOT steer redirects.
+    assert_eq!(
+        hub.app_origin_for_host("chores", Some(&format!("{mdns}:@evil.com"))),
+        "https://chores.apps.ellis.example.com"
+    );
+    // Even matching mDNS host is ignored when the request came through the front door.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::HOST,
+        format!("{mdns}:8787").parse().unwrap(),
+    );
+    headers.insert("x-homestead-via-front-door", "1".parse().unwrap());
+    assert_eq!(
+        hub.app_origin_for_headers("chores", &headers),
+        "https://chores.apps.ellis.example.com"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

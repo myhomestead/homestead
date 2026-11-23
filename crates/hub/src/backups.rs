@@ -285,7 +285,25 @@ pub async fn create_recovery_key(State(hub): State<AppState>, Auth(who): Auth) -
 }
 
 /// `POST /v1/sessions:recover`: the recovery key signs in the first admin.
-pub(crate) fn recover(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
+/// Blocked over the public front door by default unless `allow_remote_recovery`
+/// is explicitly enabled (`"true"`).
+pub(crate) fn recover(
+    hub: &Hub,
+    client_ip: &str,
+    via_front_door: bool,
+    body: &Value,
+) -> ApiResult {
+    if via_front_door
+        && hub
+            .store
+            .setting("allow_remote_recovery")?
+            .as_deref()
+            != Some("true")
+    {
+        return Err(ApiError(Error::PermissionDenied(
+            "recovery key sign-in only works on this computer or home Wi-Fi".into(),
+        )));
+    }
     hub.limiter_check(&format!("recover:{client_ip}"), 5, Duration::from_secs(60 * 60))?;
     hub.limiter_check("recover-global", 100, Duration::from_secs(60 * 60))?;
     let key = body
@@ -295,6 +313,10 @@ pub(crate) fn recover(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
     if !hub.store.check_recovery_key(key)? {
         hub.store
             .log_auth("unknown", "recovery.fail", "homestead")?;
+        crate::proposals::tell_admins(
+            hub,
+            "Someone tried an incorrect recovery key to sign in to your Homestead.",
+        );
         return Err(ApiError(Error::PermissionDenied(
             "that recovery key isn't right".into(),
         )));

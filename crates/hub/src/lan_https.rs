@@ -1380,7 +1380,15 @@ pub async fn disable(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult 
 
 /// `GET /v1/homestead/lan-https/ca.crt`: serves the public local Homestead CA
 /// certificate so phones/computers can trust self-signed local HTTPS.
-pub async fn ca_cert(State(hub): State<AppState>) -> std::result::Result<Response, ApiError> {
+pub async fn ca_cert(
+    State(hub): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> std::result::Result<Response, ApiError> {
+    if headers.get("x-homestead-via-front-door").is_some() {
+        return Err(ApiError(Error::PermissionDenied(
+            "local CA certificates are only available on your home Wi-Fi".into(),
+        )));
+    }
     let cert_dir = hub.cert_dir();
     let Some(pem) = hub.lan_https.ca_cert_pem(cert_dir.as_deref()) else {
         return Err(ApiError(Error::NotFound(

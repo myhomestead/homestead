@@ -226,6 +226,7 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
     assert!(script.contains("--domain example.com"));
     assert!(script.contains("passwd -l root"));
     assert!(script.contains("ufw default deny incoming"));
+    assert!(script.contains("unattended-upgrades"));
     assert!(
         !script.contains("do-token"),
         "no secrets in the startup script"
@@ -270,14 +271,36 @@ async fn the_hub_builds_its_own_front_door_on_digitalocean() {
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(a_names, ["ellis", "*.ellis"]);
-    let caa = recs.iter().find(|r| r["type"] == "CAA").expect("CAA record");
-    assert_eq!(caa["name"], "ellis");
-    assert_eq!(caa["flags"], 0);
-    assert_eq!(caa["tag"], "issue");
+    let caa_issue = recs
+        .iter()
+        .find(|r| r["type"] == "CAA" && r["tag"] == "issue")
+        .expect("CAA issue record");
+    assert_eq!(caa_issue["name"], "ellis");
+    assert_eq!(caa_issue["flags"], 0);
     assert_eq!(
-        caa["data"],
+        caa_issue["data"],
         "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/123456; validationmethods=http-01"
     );
+    let caa_wild = recs
+        .iter()
+        .find(|r| r["type"] == "CAA" && r["tag"] == "issuewild")
+        .expect("CAA issuewild record");
+    assert_eq!(caa_wild["name"], "ellis");
+    assert_eq!(caa_wild["flags"], 0);
+    assert_eq!(caa_wild["data"], ";");
+
+    // DigitalOcean API token is stored in the 0o600 sidecar, not SQLite settings.
+    {
+        let store = Store::open(&db).unwrap();
+        assert!(
+            store
+                .setting("digitalocean_api_token")
+                .unwrap()
+                .unwrap_or_default()
+                .is_empty(),
+            "digitalocean_api_token must not be stored in SQLite settings"
+        );
+    }
 
     // Live hot-swap: the running hub is ALREADY connected without restarting!
     assert_eq!(relay.connected(), ["ellis"]);

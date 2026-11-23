@@ -362,6 +362,34 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
     req.headers_mut().remove("x-homestead-peer");
     req.headers_mut().remove("x-homestead-client-ip");
     req.headers_mut().remove("x-homestead-via-front-door");
+    // Enforce TLS SNI == HTTP Host on front-door TLS connections (RFC 9110 §15.5.21).
+    if let Some(expected_sni) = req
+        .extensions()
+        .get::<frontdoor::FrontDoorSni>()
+        .map(|s| s.0.clone())
+    {
+        let raw_host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.uri().authority().map(|a| a.as_str()))
+            .unwrap_or("")
+            .trim();
+        let req_host = match raw_host.split_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => h,
+            Some(_) => "",
+            None => raw_host,
+        }
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+        if req_host.is_empty() || req_host != expected_sni {
+            return (
+                StatusCode::MISDIRECTED_REQUEST,
+                "Host header does not match TLS server name",
+            )
+                .into_response();
+        }
+    }
     // Through the front door is never "this computer", whatever the relay says.
     let front_door_ip = req
         .extensions()
