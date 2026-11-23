@@ -247,10 +247,13 @@ fn open(hub: &Hub, headers: &HeaderMap, id: &str) -> ApiResult {
     let token = hub.store.issue_share_token(id, &person_path)?;
     hub.store
         .log_auth(&person_path, "share.open", &share.path)?;
-    redirect(&format!(
-        "{}/{page}?share={id}#homestead_token={}",
-        hub.app_origin_for_headers(app_id, headers),
-        token.token
+    redirect(&crate::auth::app_entry_url(
+        hub,
+        headers,
+        app_id,
+        &format!("/{page}?share={id}"),
+        &token.token,
+        homestead_core::Store::SHARE_SECONDS as u64,
     ))
 }
 

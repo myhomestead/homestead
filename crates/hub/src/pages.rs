@@ -473,6 +473,116 @@ fn icon_svg_response(label: &str, accent_color: &str) -> Response {
     res
 }
 
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(percent_decode_simple(v));
+            }
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn safe_app_next(raw: Option<String>) -> String {
+    match raw {
+        Some(p) if p.starts_with('/') && !p.starts_with("//") && !p.starts_with("/\\") && !p.contains('\r') && !p.contains('\n') => p,
+        _ => "/".to_string(),
+    }
+}
+
+fn is_browser_html_nav(headers: &axum::http::HeaderMap, path: &str) -> bool {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return false;
+    }
+    let accepts_html = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/html"));
+    if !accepts_html {
+        return false;
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    path == "/" || last.ends_with(".html") || last.ends_with(".htm") || !last.contains('.')
+}
+
+fn handle_app_enter(hub: &crate::Hub, app_id: &str, req: &Request) -> Response {
+    let query = req.uri().query().unwrap_or("");
+    let next = safe_app_next(query_param(query, "next"));
+    let ticket = query_param(query, "ticket").unwrap_or_default();
+    let Some((gate_val, ttl_secs)) = hub.front_door_policy.consume_app_ticket(app_id, &ticket)
+    else {
+        if is_browser_html_nav(req.headers(), &next) {
+            let loc = format!(
+                "{}/v1/apps/{app_id}:authorizePage?return_to={}",
+                hub.origin(),
+                crate::auth::percent_encode(&next)
+            );
+            return crate::auth::redirect(&loc)
+                .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
+        }
+        return ApiError(Error::Unauthenticated("invalid or expired app entry ticket".into()))
+            .into_response();
+    };
+    let mut res = (StatusCode::FOUND, Body::empty()).into_response();
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&next) {
+        h.insert(header::LOCATION, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let cookie = format!(
+        "{}={gate_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl_secs}; Secure",
+        crate::frontdoor_policy::APP_GATE_COOKIE
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        h.insert(header::SET_COOKIE, v);
+    }
+    res
+}
+
+fn app_origin_authorized(hub: &crate::Hub, app_id: &str, headers: &axum::http::HeaderMap) -> bool {
+    if let Some(c) = crate::frontdoor_policy::app_gate_cookie(headers) {
+        if hub.front_door_policy.check_app_gate(app_id, c) {
+            return true;
+        }
+    }
+    if let Some(tok) = crate::auth::raw_token(headers) {
+        if let Ok(who) = hub.store.authenticate(tok) {
+            return match who {
+                homestead_core::Principal::Person { role, .. } => {
+                    role != homestead_core::Role::Guest
+                }
+                homestead_core::Principal::App { id, .. } => id == app_id,
+                homestead_core::Principal::Share { share, .. } => hub
+                    .store
+                    .share(&share)
+                    .is_ok_and(|s| s.app == format!("apps/{app_id}")),
+            };
+        }
+    }
+    false
+}
+
 /// Requests to an app origin are app pages; anything else isn't found.
 pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
     let host = req
@@ -481,6 +591,7 @@ pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
     let host = host.to_string();
+    let via_front_door = req.headers().get("x-homestead-via-front-door").is_some();
     if matches!(
         crate::hosts::classify(&host),
         crate::hosts::Host::Preview { .. }
@@ -491,7 +602,35 @@ pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
         };
     }
     match app_from_host(&host) {
-        Some(app) => serve(&hub, app, req.uri().path()).unwrap_or_else(IntoResponse::into_response),
+        Some(app) => {
+            let path = req.uri().path();
+            if path == "/_homestead/enter" {
+                return handle_app_enter(&hub, app, &req);
+            }
+            if via_front_door {
+                if path == "/_homestead/sdk.d.ts" || path == "/_homestead/homestead.d.ts" {
+                    return ApiError(Error::NotFound("not found".into())).into_response();
+                }
+                if !app_origin_authorized(&hub, app, req.headers()) {
+                    if is_browser_html_nav(req.headers(), path) {
+                        let back = match req.uri().query() {
+                            Some(q) if !q.is_empty() => format!("{path}?{q}"),
+                            _ => path.to_string(),
+                        };
+                        let loc = format!(
+                            "{}/v1/apps/{app}:authorizePage?return_to={}",
+                            hub.origin(),
+                            crate::auth::percent_encode(&back)
+                        );
+                        return crate::auth::redirect(&loc)
+                            .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
+                    }
+                    return ApiError(Error::Unauthenticated("sign in first".into()))
+                        .into_response();
+                }
+            }
+            serve(&hub, app, path).unwrap_or_else(IntoResponse::into_response)
+        }
         None => console(&hub, req.uri().path()).unwrap_or_else(|| {
             ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()
         }),

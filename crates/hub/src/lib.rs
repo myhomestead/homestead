@@ -26,6 +26,7 @@ pub mod frontdoor;
 pub use homestead_core::examples;
 pub mod appclients;
 pub mod frontdoor_api;
+pub mod frontdoor_policy;
 pub mod harnesses;
 pub mod hosts;
 pub mod lan;
@@ -92,7 +93,14 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/homestead:runSteward", post(steward::run_now))
-        .route("/v1/homestead/front-door", get(frontdoor_api::get))
+        .route(
+            "/v1/homestead/front-door",
+            get(frontdoor_api::get).patch(frontdoor_api::update_policy),
+        )
+        .route(
+            "/v1/homestead/front-door:unlockRemoteAdmin",
+            post(frontdoor_api::unlock_remote_admin),
+        )
         .route(
             "/v1/homestead/front-door:setUp",
             post(frontdoor_api::set_up),
@@ -353,6 +361,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             hub.clone(),
             sandboxes::route_preview_hosts,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            hub.clone(),
+            frontdoor_policy::enforce,
         ))
         .layer(axum::middleware::from_fn(mark_peer))
         .with_state(hub)

@@ -25,16 +25,87 @@ use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 pub async fn get(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
     let settings = Settings::load(&hub)?;
+    let policy = crate::frontdoor_policy::PolicyMode::load(&hub);
     ok_json(json!({
         "path": "homestead/front-door",
         "kind": settings.as_ref().map(|s| s.kind.clone()),
         "origin": settings.as_ref().map(Settings::origin),
         "active_origin": hub.origin(),
         "status": hub.front_door.status(),
+        "policy": policy.as_str(),
+        "remote_admin_until": hub.front_door_policy.remote_admin_until(),
         "caa_record": crate::frontdoor::caa_record_for(&hub),
         "job": hub.front_door.job.lock().expect("front door lock").clone(),
         "provider": hub.store.setting("front_door_provider")?,
         "server": crate::digitalocean::summary(&hub)?,
+    }))
+}
+
+/// `PATCH /v1/homestead/front-door`: updates front-door security policy
+/// (`apps_and_shares`, `shares_only`, or `full_remote`). Home-network only.
+pub async fn update_policy(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    if headers.get("x-homestead-via-front-door").is_some() {
+        return Err(ApiError(Error::PermissionDenied(
+            "front-door security policy can only be changed on your home network".into(),
+        )));
+    }
+    let body = crate::parse_json(&body)?;
+    if let Some(raw) = body.get("policy").and_then(Value::as_str) {
+        let mode = crate::frontdoor_policy::PolicyMode::parse(raw)?;
+        hub.store
+            .put_setting(crate::frontdoor_policy::SETTING_POLICY, mode.as_str())?;
+        // Switching policy clears any active timed unlock.
+        hub.front_door_policy.set_remote_admin_unlock(0);
+        hub.store.log_auth(
+            &who.path(),
+            "front_door.policy",
+            &format!("homestead/front-door:{}", mode.as_str()),
+        )?;
+    }
+    get(State(hub), Auth(who)).await
+}
+
+/// `POST /v1/homestead/front-door:unlockRemoteAdmin`: temporarily allows remote
+/// admin actions for `minutes` (1..=60, default 15; 0 locks immediately).
+/// Home-network only.
+pub async fn unlock_remote_admin(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    if headers.get("x-homestead-via-front-door").is_some() {
+        return Err(ApiError(Error::PermissionDenied(
+            "remote admin unlock can only be triggered on your home network".into(),
+        )));
+    }
+    let body = crate::parse_json(&body)?;
+    let minutes = match body.get("minutes") {
+        None | Some(Value::Null) => 15u64,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| ApiError(Error::invalid("minutes must be an integer between 0 and 60")))?,
+    };
+    let until = hub.front_door_policy.set_remote_admin_unlock(minutes);
+    hub.store.log_auth(
+        &who.path(),
+        if until.is_some() {
+            "front_door.unlock_remote_admin"
+        } else {
+            "front_door.lock_remote_admin"
+        },
+        "homestead/front-door",
+    )?;
+    ok_json(json!({
+        "policy": crate::frontdoor_policy::PolicyMode::load(&hub).as_str(),
+        "remote_admin_until": until,
     }))
 }
 

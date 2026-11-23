@@ -66,6 +66,11 @@ enum Ceremony {
     DiscoverableSignIn {
         state: DiscoverableAuthentication,
     },
+    StepUp {
+        person: String,
+        token_hash: String,
+        state: PasskeyAuthentication,
+    },
 }
 
 /// Counts attempts per key in a sliding window.
@@ -134,6 +139,7 @@ pub struct Hub {
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
+    pub front_door_policy: crate::frontdoor_policy::PolicyState,
     pub pairings: crate::pairing::DevicePairings,
     pub lan_https: crate::lan_https::LanHttps,
     pub harnesses: crate::harnesses::AgentHarnesses,
@@ -173,6 +179,7 @@ impl Hub {
             runtime: crate::runtime::Runtime::default(),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
+            front_door_policy: Default::default(),
             pairings: Default::default(),
             lan_https: Default::default(),
             harnesses: Default::default(),
@@ -258,18 +265,35 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub const COOKIE: &str = "hs_session";
+pub const HOST_COOKIE: &str = "__Host-hs_session";
 
-/// The session cookie's value, if the request carries one.
-pub fn cookie(headers: &HeaderMap) -> Option<&str> {
+fn find_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
-        .map(|(_, v)| v)
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim())
         .filter(|v| !v.is_empty())
+}
+
+/// The session cookie's value, if the request carries one.
+///
+/// Over the public front door (always HTTPS), only `__Host-hs_session` is
+/// accepted so sibling subdomains on a shared relay domain cannot perform
+/// `Domain=.example` cookie tossing. Locally/LAN HTTP falls back to `hs_session`.
+pub fn cookie(headers: &HeaderMap) -> Option<&str> {
+    if headers.get("x-homestead-via-front-door").is_some() {
+        return find_cookie(headers, HOST_COOKIE);
+    }
+    find_cookie(headers, HOST_COOKIE).or_else(|| find_cookie(headers, COOKIE))
+}
+
+/// Raw bearer or session cookie token carried by `headers`, if any.
+pub(crate) fn raw_token(headers: &HeaderMap) -> Option<&str> {
+    bearer(headers).or_else(|| cookie(headers))
 }
 
 /// The caller of a request that changes something. A bearer token works as
@@ -572,25 +596,29 @@ impl Hub {
 
     /// `Set-Cookie` for a session token, or to clear it.
     pub fn session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
-        let secure = if self.origin().starts_with("https://") {
-            "; Secure"
-        } else {
-            ""
-        };
+        let is_https = self.origin().starts_with("https://");
+        let secure = if is_https { "; Secure" } else { "" };
         // A sandbox's cookie stays under its own path, apart from the real one.
         let path = match &self.sandbox {
             Some(sid) => format!("/sandboxes/{sid}"),
             None => "/".to_string(),
         };
+        // On HTTPS real Homestead origins (Path=/, Secure, no Domain), use the
+        // `__Host-` prefix so sibling subdomains on shared relays cannot toss cookies.
+        let name = if is_https && self.sandbox.is_none() {
+            HOST_COOKIE
+        } else {
+            COOKIE
+        };
         let (value, age) = match token {
             Some(t) => (t, max_age),
             None => ("", 0),
         };
-        format!("{COOKIE}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={age}{secure}")
+        format!("{name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={age}{secure}")
     }
 }
 
-/// A JSON response that also sets the session cookie.
+/// A JSON response that also sets (or clears) the session cookie.
 pub(crate) fn with_cookie(
     hub: &Hub,
     value: &impl serde::Serialize,
@@ -599,7 +627,14 @@ pub(crate) fn with_cookie(
 ) -> ApiResult {
     let mut res = ok_json(value)?;
     if let Ok(v) = axum::http::HeaderValue::from_str(&hub.session_cookie(token, max_age)) {
-        res.headers_mut().insert(header::SET_COOKIE, v);
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if token.is_none() && hub.origin().starts_with("https://") {
+        // Also clear any legacy non-prefixed cookie on sign-out.
+        let legacy = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure");
+        if let Ok(v) = axum::http::HeaderValue::from_str(&legacy) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
     }
     Ok(res)
 }
@@ -982,11 +1017,20 @@ pub async fn get_session(
     let who = require(&hub, &headers)?;
     let body = match &who {
         Principal::Person { id, role } => {
-            let mut v = json!({"principal": who.path(), "role": role});
+            let mut v = json!({
+                "principal": who.path(),
+                "role": role,
+                "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
+            });
             if let Ok(rec) = hub.store.get("people", id) {
                 if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
                     v["display_name"] = name.into();
                 }
+            }
+            if let Some(until) =
+                raw_token(&headers).and_then(|t| hub.front_door_policy.step_up_until(t))
+            {
+                v["step_up_until"] = until.into();
             }
             v
         }
@@ -1137,7 +1181,7 @@ pub(crate) fn collection_method(
                     };
                     (person, result)
                 }
-                Ceremony::Register { .. } => {
+                Ceremony::Register { .. } | Ceremony::StepUp { .. } => {
                     return Err(ApiError(Error::invalid("that request wasn't a sign-in")));
                 }
             };
@@ -1150,6 +1194,7 @@ pub(crate) fn collection_method(
             }
             let device = body.get("device_name").and_then(Value::as_str);
             let session = hub.store.start_session(&person, device)?;
+            hub.front_door_policy.grant_step_up(&session.token);
             hub.store.log_auth(&person, "session.start", &person)?;
             if wants_cookie(&body) {
                 let token = session.token.clone();
@@ -1161,6 +1206,77 @@ pub(crate) fn collection_method(
                 );
             }
             ok_json(session)
+        }
+        ("sessions", "startStepUp") => {
+            let who = require(hub, headers)?;
+            let Principal::Person { .. } = who else {
+                return Err(ApiError(Error::PermissionDenied(
+                    "only signed-in people can confirm with a passkey".into(),
+                )));
+            };
+            let raw = raw_token(headers)
+                .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
+            let person = who.path();
+            hub.limiter
+                .check(&format!("stepup:{ip}:{person}"), 15, TEN_MINUTES)?;
+            let passkeys: Vec<_> = stored_passkeys(hub, &person)?
+                .into_iter()
+                .map(|(_, pk)| pk)
+                .collect();
+            if passkeys.is_empty() {
+                return Err(ApiError(Error::FailedPrecondition(
+                    "register a passkey first to confirm sensitive actions remotely".into(),
+                )));
+            }
+            let (options, state) = hub
+                .webauthn()
+                .start_passkey_authentication(&passkeys)
+                .map_err(passkey_failed)?;
+            let ceremony_id = hub.start_ceremony(Ceremony::StepUp {
+                person,
+                token_hash: hash_secret(raw),
+                state,
+            });
+            ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
+        }
+        ("sessions", "finishStepUp") => {
+            let who = require(hub, headers)?;
+            let raw = raw_token(headers)
+                .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
+            let ceremony = hub.take_ceremony(field(&body, "ceremony_id")?)?;
+            let Ceremony::StepUp {
+                person,
+                token_hash,
+                state,
+            } = ceremony
+            else {
+                return Err(ApiError(Error::invalid(
+                    "that request wasn't a passkey confirmation",
+                )));
+            };
+            if person != who.path() || token_hash != hash_secret(raw) {
+                return Err(ApiError(Error::PermissionDenied(
+                    "passkey confirmation does not match this session".into(),
+                )));
+            }
+            let cred: PublicKeyCredential = credential(&body)?;
+            let result = match hub.webauthn().finish_passkey_authentication(&cred, &state) {
+                Ok(r) => r,
+                Err(e) => {
+                    hub.store.log_auth(&person, "session.step_up_fail", &person)?;
+                    return Err(passkey_failed(e));
+                }
+            };
+            for (id, mut pk) in stored_passkeys(hub, &person)? {
+                if pk.update_credential(&result).is_some() {
+                    let data = serde_json::to_string(&pk)
+                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                    hub.store.touch_passkey(&person, &id, &data)?;
+                }
+            }
+            let until = hub.front_door_policy.grant_step_up(raw);
+            hub.store.log_auth(&person, "session.step_up", &person)?;
+            ok_json(json!({ "ok": true, "step_up_until": until }))
         }
         ("sessions", "recover") => crate::backups::recover(hub, ip, via_front_door, &body),
         ("sessions", "localSignIn") => {
@@ -1178,6 +1294,7 @@ pub(crate) fn collection_method(
                 .or_else(|| cookie(headers))
                 .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
             let who = hub.store.authenticate(token)?;
+            hub.front_door_policy.clear_step_up(token);
             hub.store.revoke_token(token)?;
             hub.store
                 .log_auth(&who.path(), "session.end", &who.path())?;
@@ -2373,6 +2490,35 @@ pub(crate) fn sign_in_redirect(hub: &Hub, next_path: &str) -> ApiResult {
     ))
 }
 
+/// Builds the app-origin redirect URL for `:authorizePage` and `shares/{id}:open`.
+/// Over the public front door, routes through `/_homestead/enter?ticket=...&next=...`
+/// so the app origin mints an `HttpOnly; Secure` `__Host-hs_app` gate cookie while
+/// preserving `#homestead_token=...` across the 302 redirect.
+pub(crate) fn app_entry_url(
+    hub: &Hub,
+    headers: &HeaderMap,
+    app_id: &str,
+    path_with_query: &str,
+    token: &str,
+    ttl_secs: u64,
+) -> String {
+    let origin = hub.app_origin_for_headers(app_id, headers);
+    let normalized = if path_with_query.starts_with('/') {
+        path_with_query.to_string()
+    } else {
+        format!("/{path_with_query}")
+    };
+    if headers.get("x-homestead-via-front-door").is_some() {
+        let ticket = hub.front_door_policy.issue_app_ticket(app_id, ttl_secs);
+        format!(
+            "{origin}/_homestead/enter?ticket={ticket}&next={}#homestead_token={token}",
+            percent_encode(&normalized)
+        )
+    } else {
+        format!("{origin}{normalized}#homestead_token={token}")
+    }
+}
+
 /// `GET /v1/apps/{id}:authorizePage?return_to=/path`: an app page sends a
 /// signed-in household member here; the hub sends them back to the app's
 /// origin with a page token after `#`, acting as the app for that person.
@@ -2402,10 +2548,13 @@ fn authorize_page(
     let token = hub
         .store
         .issue_page_token(app_id, &format!("people/{id}"))?;
-    redirect(&format!(
-        "{}{path}#homestead_token={}",
-        hub.app_origin_for_headers(app_id, headers),
-        token.token
+    redirect(&app_entry_url(
+        hub,
+        headers,
+        app_id,
+        &path,
+        &token.token,
+        homestead_core::Store::PAGE_SECONDS as u64,
     ))
 }
 

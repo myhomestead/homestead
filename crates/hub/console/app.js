@@ -36,7 +36,7 @@ class ApiError extends Error {
   }
 }
 
-async function api(method, path, body, headers = {}) {
+async function api(method, path, body, headers = {}, _retriedStepUp = false) {
   const opts = {
     method,
     credentials: "same-origin",
@@ -49,7 +49,22 @@ async function api(method, path, body, headers = {}) {
   const res = await fetch(`/v1/${path}`, opts);
   const text = await res.text();
   const data = text ? JSON.parse(text) : null;
-  if (!res.ok) throw new ApiError(res.status, data);
+  if (!res.ok) {
+    const detail = (data && (data.detail || data.title)) || "";
+    if (
+      res.status === 403
+      && !_retriedStepUp
+      && detail.includes("step_up_required")
+      && path !== "sessions:startStepUp"
+      && path !== "sessions:finishStepUp"
+      && typeof window !== "undefined"
+      && window.PublicKeyCredential
+    ) {
+      await passkeyStepUp();
+      return api(method, path, body, headers, true);
+    }
+    throw new ApiError(res.status, data);
+  }
   if (res.headers.get("etag") && data && typeof data === "object") data.__etag = res.headers.get("etag");
   return data;
 }
@@ -212,6 +227,30 @@ async function passkeySignIn(person) {
     ceremony_id: start.ceremony_id,
     device_name: deviceName(),
     set_cookie: true,
+    credential: {
+      id: cred.id,
+      rawId: b64.encode(cred.rawId),
+      type: cred.type,
+      extensions: {},
+      response: {
+        authenticatorData: b64.encode(cred.response.authenticatorData),
+        clientDataJSON: b64.encode(cred.response.clientDataJSON),
+        signature: b64.encode(cred.response.signature),
+        userHandle: cred.response.userHandle ? b64.encode(cred.response.userHandle) : null,
+      },
+    },
+  });
+}
+
+async function passkeyStepUp() {
+  if (!window.PublicKeyCredential) throw new Error("This browser can't use passkeys.");
+  const start = await api("POST", "sessions:startStepUp", {});
+  const pk = start.options.publicKey;
+  pk.challenge = b64.decode(pk.challenge);
+  for (const c of pk.allowCredentials || []) c.id = b64.decode(c.id);
+  const cred = await navigator.credentials.get({ publicKey: pk });
+  return api("POST", "sessions:finishStepUp", {
+    ceremony_id: start.ceremony_id,
     credential: {
       id: cred.id,
       rawId: b64.encode(cred.rawId),
@@ -3992,6 +4031,54 @@ async function frontDoorView(query) {
           route();
         }),
       }, "Remove the front door"))));
+
+    const policyVal = fd.policy || "apps_and_shares";
+    const remoteBlocked = !!(state.me && state.me.via_front_door);
+    const policySel = h("select", { disabled: remoteBlocked },
+      h("option", { value: "apps_and_shares", selected: policyVal === "apps_and_shares" }, "Apps & guest shares only (Recommended — admin controls stay on home network)"),
+      h("option", { value: "shares_only", selected: policyVal === "shares_only" }, "Guest shares only (Only invite links and shared pages cross the front door)"),
+      h("option", { value: "full_remote", selected: policyVal === "full_remote" }, "Full remote access (Allows remote admin with passkey confirmation)"));
+    const policyOut = h("div");
+    parts.push(h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Front-door protection"),
+      h("p", { class: "muted", style: "margin-top: 0" }, "Control what can cross your public front door. By default, backups, app installs, invites, and settings stay strictly on your home network even if someone signs in remotely."),
+      remoteBlocked
+        ? h("p", { class: "muted" }, "Front-door protection settings can only be changed on your home network.")
+        : null,
+      label("Access through the front door", policySel),
+      h("div", { class: "row" },
+        !remoteBlocked
+          ? h("button", {
+              class: "primary",
+              onclick: action(async () => {
+                await api("PATCH", "homestead/front-door", { policy: policySel.value });
+                policyOut.replaceChildren(h("p", { class: "muted" }, "Saved."));
+                route();
+              }),
+            }, "Save protection policy")
+          : null,
+        !remoteBlocked && policyVal === "apps_and_shares" && !fd.remote_admin_until
+          ? h("button", {
+              onclick: action(async () => {
+                await api("POST", "homestead/front-door:unlockRemoteAdmin", { minutes: 15 });
+                route();
+              }),
+            }, "Unlock remote admin for 15 min")
+          : null,
+        !remoteBlocked && fd.remote_admin_until
+          ? h("button", {
+              class: "danger",
+              onclick: action(async () => {
+                await api("POST", "homestead/front-door:unlockRemoteAdmin", { minutes: 0 });
+                route();
+              }),
+            }, "Lock remote admin now")
+          : null),
+      fd.remote_admin_until
+        ? h("div", { class: "banner warn", style: "margin-top: 10px" }, `Remote admin temporarily unlocked until ${when(fd.remote_admin_until)} (sensitive actions still require passkey confirmation).`)
+        : null,
+      policyOut));
+
     show(...parts);
     return;
   }
