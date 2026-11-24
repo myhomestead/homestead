@@ -214,5 +214,16 @@ pub async fn connect_code(State(hub): State<AppState>, Auth(who): Auth) -> ApiRe
             out["lan_svg"] = lan_svg.into();
         }
     }
+    if let Some(lan_ip_url) = hub.lan_ip_origin() {
+        out["lan_ip_url"] = lan_ip_url.clone().into();
+        if let Ok(lan_code) = qrcode::QrCode::new(lan_ip_url.as_bytes()) {
+            let lan_svg = lan_code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .quiet_zone(true)
+                .build();
+            out["lan_ip_svg"] = lan_svg.into();
+        }
+    }
     ok_json(out)
 }

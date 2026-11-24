@@ -155,7 +155,7 @@ pub fn mdns_host(hub: &Hub) -> String {
 /// Silently exits if port 5353 cannot be bound or multicast join fails.
 pub fn spawn_mdns_responder(hub: Arc<Hub>, ip: Ipv4Addr) {
     tokio::task::spawn_blocking(move || {
-        let Ok(sock) = bind_mdns_socket() else {
+        let Ok(sock) = bind_mdns_socket(ip) else {
             return;
         };
         let mut buf = [0u8; 1500];
@@ -206,7 +206,7 @@ pub fn spawn_mdns_responder(hub: Arc<Hub>, ip: Ipv4Addr) {
     });
 }
 
-fn bind_mdns_socket() -> std::io::Result<UdpSocket> {
+fn bind_mdns_socket(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     // RFC 6762 §15.1: cooperating mDNS responders must share UDP port 5353.
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -217,7 +217,9 @@ fn bind_mdns_socket() -> std::io::Result<UdpSocket> {
     socket.bind(&addr.into())?;
     let sock: UdpSocket = socket.into();
     let _ = sock.set_multicast_loop_v4(true);
-    sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED)?;
+    if sock.join_multicast_v4(&MDNS_ADDR, &ip).is_err() {
+        sock.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED)?;
+    }
     Ok(sock)
 }
 

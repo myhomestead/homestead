@@ -4779,13 +4779,14 @@ async fn home_wifi_lan_mode_computes_mdns_urls_qr_codes_and_tailscale_is_admin_o
     let admin = r.body["token"].as_str().unwrap().to_string();
     let maya = hub.person(&admin, "maya", "member").await;
 
-    // GET /v1/homestead advertises Home Wi-Fi mDNS origin and LAN IP.
+    // GET /v1/homestead advertises Home Wi-Fi mDNS origin, direct LAN IP origin, and LAN IP.
     let r = hub.call("GET", "/v1/homestead", None, &[], None).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["lan_origin"], "http://ellis-homestead.local:8787");
+    assert_eq!(r.body["lan_ip_origin"], "http://192.168.1.42:8787");
     assert_eq!(r.body["lan_ip"], "192.168.1.42");
 
-    // Invites and connectCode include scannable Home Wi-Fi QR codes.
+    // Invites and connectCode include scannable Home Wi-Fi QR codes (both .local and direct IP).
     let r = hub
         .call(
             "POST",
@@ -4805,6 +4806,18 @@ async fn home_wifi_lan_mode_computes_mdns_urls_qr_codes_and_tailscale_is_admin_o
         r.body
     );
     assert!(r.body["lan_qr_svg"].as_str().unwrap_or("").contains("<svg"));
+    assert!(
+        r.body["lan_ip_invite_link"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("http://192.168.1.42:8787/i/"),
+        "{}",
+        r.body
+    );
+    assert!(r.body["lan_ip_qr_svg"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<svg"));
 
     let r = hub
         .call("GET", "/v1/homestead:connectCode", Some(&maya), &[], None)
@@ -4812,6 +4825,8 @@ async fn home_wifi_lan_mode_computes_mdns_urls_qr_codes_and_tailscale_is_admin_o
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["lan_url"], "http://ellis-homestead.local:8787");
     assert!(r.body["lan_svg"].as_str().unwrap_or("").contains("<svg"));
+    assert_eq!(r.body["lan_ip_url"], "http://192.168.1.42:8787");
+    assert!(r.body["lan_ip_svg"].as_str().unwrap_or("").contains("<svg"));
 
     // Over Home Wi-Fi `.local` host, apps get single-label flat mDNS origins.
     install(
