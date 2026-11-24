@@ -1807,7 +1807,7 @@ describe('Task 09 Boundaries — Examples, Console & Docs', () => {
 
   it('examples/ files stay strictly synced with crates/core/src/examples.rs', () => {
     const examplesRs = fs.readFileSync(path.join(REPO_ROOT, 'crates/core/src/examples.rs'), 'utf8');
-    for (const ex of ['documents', 'grocery-list', 'receipt-tagger', 'receipts']) {
+    for (const ex of ['documents', 'grocery-list', 'people', 'receipt-tagger', 'receipts', 'recipes']) {
       const files = readDirFiles(path.join(REPO_ROOT, 'examples', ex));
       for (const rel of Object.keys(files)) {
         const expectedInclude = `examples/${ex}/${rel}`;

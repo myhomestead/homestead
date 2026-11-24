@@ -1,0 +1,305 @@
+.header-row {
+  justify-content: space-between;
+}
+
+.title-group,
+.header-actions {
+  gap: 8px;
+}
+
+.form-row {
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.grow-field {
+  flex: 2 1 180px;
+}
+
+.small-field {
+  flex: 1 1 120px;
+}
+
+.spacer {
+  flex: 1 1 auto;
+}
+
+.small-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 0.875rem;
+}
+
+.tab-bar {
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.tab-btn {
+  min-height: 38px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tab-btn.active {
+  background: var(--accent-soft, #E6F0EC);
+  color: var(--accent, #1F6B52);
+  border-color: var(--accent, #1F6B52);
+}
+
+.pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tag-chip {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.tag-chip.active {
+  background: var(--accent, #1F6B52);
+  border-color: var(--accent, #1F6B52);
+  color: #fff;
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.recipe-card,
+.cookbook-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.recipe-card:hover,
+.cookbook-card:hover {
+  border-color: var(--accent, #1F6B52);
+}
+
+.card-photo {
+  width: 100%;
+  height: 150px;
+  object-fit: cover;
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.detail-photo {
+  width: 100%;
+  max-height: 260px;
+  object-fit: cover;
+  border-radius: 10px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.meta-line {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+.detail-section {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.detail-section h3 {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.scale-bar {
+  gap: 4px;
+  align-items: center;
+}
+
+.scale-label {
+  font-size: 0.85rem;
+  margin-right: 4px;
+}
+
+.scale-btn {
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.scale-btn.active {
+  background: var(--accent, #1F6B52);
+  border-color: var(--accent, #1F6B52);
+  color: #fff;
+}
+
+.ingredient-group-heading {
+  margin: 8px 0 2px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.ingredient-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.ingredient-item.checked span {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+.steps-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.step-item {
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.step-item.done {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+.method-text {
+  margin: 0;
+  white-space: pre-line;
+  line-height: 1.5;
+}
+
+.checkbox-row {
+  gap: 8px;
+  align-items: center;
+  cursor: pointer;
+}
+
+.members-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.hs-dialog {
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 20px;
+  background: var(--card);
+  color: var(--ink);
+}
+
+.hs-dialog-wide {
+  width: min(680px, calc(100vw - 24px));
+}
+
+.hs-dialog::backdrop {
+  background: rgba(20, 28, 32, 0.45);
+}
+
+.dialog-actions {
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.error-text {
+  color: var(--danger);
+  font-size: 0.875rem;
+}
+
+.status-pill {
+  font-size: 0.8rem;
+}
+
+.toast-region {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toast {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 0.875rem;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.18);
+}
+
+textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  background: var(--card);
+  color: var(--ink);
+  resize: vertical;
+}

@@ -1969,11 +1969,11 @@ describe('Task 09 — Examples, Console & Docs', () => {
     if (hub) await hub.stop();
   });
 
-  it('GET /v1/examples lists all 4 examples and installing grocery-list dynamically registers grocery_items', async () => {
+  it('GET /v1/examples lists all 6 examples and installing grocery-list dynamically registers grocery_items', async () => {
     const list = await hub.json('/v1/examples', { token: adminToken });
     assert.equal(list.status, 200, list.text);
     const ids = list.data.results.map((e) => e.id).sort();
-    assert.deepEqual(ids, ['documents', 'grocery-list', 'receipt-tagger', 'receipts']);
+    assert.deepEqual(ids, ['documents', 'grocery-list', 'people', 'receipt-tagger', 'receipts', 'recipes']);
 
     const install = await hub.json('/v1/apps:installExample', {
       method: 'POST',
@@ -2030,7 +2030,7 @@ describe('Task 09 — Examples, Console & Docs', () => {
 
   it('all example JS passes node --check', async () => {
     // Syntax check every JS file across all examples
-    for (const app of ['documents', 'grocery-list', 'receipt-tagger', 'receipts']) {
+    for (const app of ['documents', 'grocery-list', 'people', 'receipt-tagger', 'receipts', 'recipes']) {
       const files = readDirFiles(path.join(REPO_ROOT, 'examples', app));
       for (const rel of Object.keys(files)) {
         if (rel.endsWith('.js') || rel.endsWith('.mjs')) {
@@ -2142,7 +2142,7 @@ describe('Task 10 — App Security Hardening & 1-Click Undo', () => {
   });
 
   it('all bundled examples produce zero warnings in POST /v1/apps:previewInstall review', async () => {
-    for (const ex of ['documents', 'grocery-list', 'receipt-tagger', 'receipts']) {
+    for (const ex of ['documents', 'grocery-list', 'people', 'receipt-tagger', 'receipts', 'recipes']) {
       const files = readDirFiles(path.join(REPO_ROOT, 'examples', ex));
       const preview = await hub.previewApp(adminToken, files);
       assert.equal(preview.status, 200, `${ex}: ${preview.text}`);
@@ -2244,7 +2244,7 @@ describe('Task 11 — GitHub App Registry & CLI', () => {
     const ids = index.apps.map((a) => a.id);
     assert.deepEqual(ids, [...ids].sort(), 'registry/index.json apps must be sorted by id');
 
-    for (const ex of ['documents', 'grocery-list', 'receipt-tagger', 'receipts']) {
+    for (const ex of ['documents', 'grocery-list', 'people', 'receipt-tagger', 'receipts', 'recipes']) {
       const entryPath = path.join(REPO_ROOT, `registry/apps/${ex}.json`);
       assert.ok(fs.existsSync(entryPath), `missing ${entryPath}`);
       const entry = JSON.parse(fs.readFileSync(entryPath, 'utf8'));

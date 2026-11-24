@@ -3455,7 +3455,14 @@ async fn agents_get_the_guide_examples_resources_and_prompts() {
     let (_, list) = tool(&hub, &agent, "get_example", json!({})).await;
     assert_eq!(
         list["examples"],
-        json!(["documents", "grocery-list", "receipt-tagger", "receipts"])
+        json!([
+            "documents",
+            "grocery-list",
+            "people",
+            "receipt-tagger",
+            "receipts",
+            "recipes"
+        ])
     );
     let (_, ex) = tool(
         &hub,
@@ -15513,6 +15520,170 @@ async fn task18_mcp_sandbox_test_proposal_and_propose() {
             .unwrap();
     assert_eq!(prop_json["state"], "open");
     assert_eq!(prop_json["kind"], "schema_migration");
+}
+
+#[tokio::test]
+async fn people_and_recipes_examples_install_and_work() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Install People example and exercise contacts, households, and relationships.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:installExample",
+            Some(&admin),
+            &[],
+            Some(json!({"id": "people"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["id"], "people");
+
+    let c1 = hub
+        .call(
+            "POST",
+            "/v1/contacts",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "Sam Rivera",
+                "aliases": ["Sammy"],
+                "email": "sam@example.com",
+                "favorite": true
+            })),
+        )
+        .await;
+    assert_eq!(c1.status, StatusCode::OK, "{}", c1.body);
+    let c1_path = c1.body["path"].as_str().unwrap().to_string();
+
+    let c2 = hub
+        .call(
+            "POST",
+            "/v1/contacts",
+            Some(&admin),
+            &[],
+            Some(json!({"name": "Alex Rivera"})),
+        )
+        .await;
+    assert_eq!(c2.status, StatusCode::OK, "{}", c2.body);
+    let c2_path = c2.body["path"].as_str().unwrap().to_string();
+
+    let hh = hub
+        .call(
+            "POST",
+            "/v1/households",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "Rivera Home",
+                "members": [c1_path, c2_path],
+                "line1": "123 Maple St",
+                "city": "Portland",
+                "state": "OR",
+                "wifi_network": "RiveraGuest"
+            })),
+        )
+        .await;
+    assert_eq!(hh.status, StatusCode::OK, "{}", hh.body);
+
+    let rel = hub
+        .call(
+            "POST",
+            "/v1/person_relationships",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "person_a": c1_path,
+                "person_b": c2_path,
+                "kind": "partner"
+            })),
+        )
+        .await;
+    assert_eq!(rel.status, StatusCode::OK, "{}", rel.body);
+
+    // Install Recipes example and exercise recipes, cookbooks, logs, and extract handler.
+    let r = hub
+        .call(
+            "POST",
+            "/v1/apps:installExample",
+            Some(&admin),
+            &[],
+            Some(json!({"id": "recipes"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["id"], "recipes");
+
+    let rec = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Garlic Butter Pasta",
+                "prep_time": "10 mins",
+                "cook_time": "15 mins",
+                "servings": "4 servings",
+                "tags": ["weeknight", "pasta"],
+                "parsed_ingredients": [
+                    {"item": "spaghetti", "qty": 1, "unit": "lb", "raw": "1 lb spaghetti"},
+                    {"item": "butter", "qty": 3, "unit": "tbsp", "raw": "3 tbsp butter"}
+                ],
+                "steps": ["Boil pasta.", "Toss with garlic butter."]
+            })),
+        )
+        .await;
+    assert_eq!(rec.status, StatusCode::OK, "{}", rec.body);
+    let rec_path = rec.body["path"].as_str().unwrap().to_string();
+
+    let cb = hub
+        .call(
+            "POST",
+            "/v1/cookbooks",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "Weeknight Dinners",
+                "recipes": [rec_path]
+            })),
+        )
+        .await;
+    assert_eq!(cb.status, StatusCode::OK, "{}", cb.body);
+
+    let log = hub
+        .call(
+            "POST",
+            "/v1/recipe_logs",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "recipe": rec_path,
+                "date": "2026-11-24T18:00:00Z",
+                "rating": 5,
+                "success": true,
+                "notes": "Great quick dinner"
+            })),
+        )
+        .await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+
+    // Running extract handler when AI is off should succeed with graceful skip.
+    let run = hub
+        .call(
+            "POST",
+            "/v1/apps/recipes:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "handler": "extract",
+                "input": {"text": "Toast\n1 slice bread\n1. Toast bread."}
+            })),
+        )
+        .await;
+    assert_eq!(run.status, StatusCode::OK, "{}", run.body);
+    assert_eq!(run.body["status"], "succeeded", "{}", run.body);
+    assert_eq!(run.body["result"]["skipped"], "ai_unavailable", "{}", run.body);
 }
 
 

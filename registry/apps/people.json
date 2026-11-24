@@ -1,0 +1,32 @@
+{
+  "id": "people",
+  "kind": "bundle",
+  "display_name": "People",
+  "summary": "Keep track of family, friends, households, addresses, and relationships with live sync and CSV import/export.",
+  "author": "homestead",
+  "category": "household",
+  "tags": [
+    "people",
+    "contacts",
+    "households",
+    "addresses"
+  ],
+  "version": "1.0.0",
+  "source": {
+    "github": "rambleraptor/homestead2",
+    "path": "examples/people"
+  },
+  "bundle_sha256": "325f4e763f1951f4b01af3ea6ed9f2d51f22b795243b834e61ff04a6b9beadc2",
+  "permissions": [
+    "contacts:write",
+    "households:write",
+    "person_relationships:write",
+    "people:read"
+  ],
+  "collections": [
+    "contacts",
+    "households",
+    "person_relationships"
+  ],
+  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/people"
+}

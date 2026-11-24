@@ -112,4 +112,49 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         "handlers/sync-documents.js",
         include_str!("../../../examples/receipts/handlers/sync-documents.js"),
     ),
+    (
+        "people",
+        "app.js",
+        include_str!("../../../examples/people/app.js"),
+    ),
+    (
+        "people",
+        "index.html",
+        include_str!("../../../examples/people/index.html"),
+    ),
+    (
+        "people",
+        "manifest.json",
+        include_str!("../../../examples/people/manifest.json"),
+    ),
+    (
+        "people",
+        "style.css",
+        include_str!("../../../examples/people/style.css"),
+    ),
+    (
+        "recipes",
+        "app.js",
+        include_str!("../../../examples/recipes/app.js"),
+    ),
+    (
+        "recipes",
+        "index.html",
+        include_str!("../../../examples/recipes/index.html"),
+    ),
+    (
+        "recipes",
+        "manifest.json",
+        include_str!("../../../examples/recipes/manifest.json"),
+    ),
+    (
+        "recipes",
+        "style.css",
+        include_str!("../../../examples/recipes/style.css"),
+    ),
+    (
+        "recipes",
+        "handlers/extract.js",
+        include_str!("../../../examples/recipes/handlers/extract.js"),
+    ),
 ];

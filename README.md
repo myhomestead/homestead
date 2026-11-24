@@ -110,7 +110,7 @@ Using **Claude Code**? Install the built-in plugin:
 | `desktop-macos` | Native SwiftUI macOS menu-bar app & Setup Assistant wrapping `homestead-hub` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
 | `crates/relay` | `homestead-relay`: zero-knowledge TLS relay ("front door") for reaching your Homestead from anywhere |
 | `crates/cli` | `homestead`: developer CLI for scaffolding, sandbox dev loops, deployment, and registry publishing |
-| `examples` | Working starter apps (`grocery-list`, `receipts`, `receipt-tagger`, `documents`) |
+| `examples` | Working starter apps (`grocery-list`, `receipts`, `receipt-tagger`, `documents`, `people`, `recipes`) |
 | `registry` | Community app registry index and manifests ([`registry/README.md`](registry/README.md)) |
 | `sdk/js` | JavaScript SDK, shared UI kit (`/_homestead/ui.css`), and TypeScript definitions |
 | `clients/` | Native client library (`homestead-client`) with Swift and Kotlin UniFFI bindings |

@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Recipes</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="hs-page hs-stack">
+    <header class="hs-row header-row">
+      <div class="hs-row title-group">
+        <h1>Recipes</h1>
+        <span id="count-pill" class="hs-pill" hidden>0</span>
+      </div>
+      <div class="hs-row header-actions">
+        <span id="live-status" class="hs-pill status-pill">Live sync on</span>
+        <button id="import-btn" class="hs-btn small-btn" type="button">Import</button>
+        <button id="add-primary-btn" class="hs-btn hs-btn-primary small-btn" type="button">+ New recipe</button>
+      </div>
+    </header>
+
+    <nav class="hs-row tab-bar" aria-label="Views">
+      <button id="tab-recipes" class="tab-btn active" type="button" aria-pressed="true">All Recipes</button>
+      <button id="tab-cookbooks" class="tab-btn" type="button" aria-pressed="false">Cookbooks</button>
+      <span id="active-cookbook-banner" class="hs-pill" hidden></span>
+      <button id="clear-cookbook-filter" class="hs-btn small-btn" type="button" hidden>Show all</button>
+    </nav>
+
+    <section class="hs-card hs-stack">
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Search
+          <input id="search-input" type="search" placeholder="Search by title, ingredient, or tag…" autocomplete="off">
+        </label>
+      </div>
+      <div id="tag-filters" class="pill-row"></div>
+      <span id="error" class="hs-muted error-text" role="alert"></span>
+    </section>
+
+    <section id="recipes-view" class="hs-stack">
+      <div id="recipes-grid" class="card-grid"></div>
+      <p id="recipes-empty" class="hs-empty" hidden>No recipes yet. Add one or import from plain text or a photo.</p>
+    </section>
+
+    <section id="cookbooks-view" class="hs-stack" hidden>
+      <div id="cookbooks-grid" class="card-grid"></div>
+      <p id="cookbooks-empty" class="hs-empty" hidden>No cookbooks yet. Group recipes into collections like Weeknight Dinners or Holiday Menu.</p>
+    </section>
+  </main>
+
+  <dialog id="recipe-detail-dialog" class="hs-dialog hs-dialog-wide">
+    <div class="hs-stack">
+      <div class="hs-row header-row">
+        <h2 id="rd-title">Recipe</h2>
+        <div class="hs-row">
+          <button id="rd-edit" class="hs-btn small-btn" type="button">Edit</button>
+          <button id="rd-delete" class="hs-btn hs-btn-danger small-btn" type="button">Delete</button>
+          <button id="rd-close" class="hs-btn small-btn" type="button">Close</button>
+        </div>
+      </div>
+
+      <img id="rd-image" class="detail-photo" alt="Recipe photo" hidden>
+
+      <div id="rd-meta" class="pill-row"></div>
+      <p id="rd-source" class="meta-line" hidden></p>
+
+      <div class="detail-section hs-stack">
+        <div class="hs-row header-row">
+          <h3>Ingredients</h3>
+          <div class="hs-row scale-bar" role="group" aria-label="Scale recipe">
+            <span class="hs-muted scale-label">Scale:</span>
+            <button class="scale-btn" type="button" data-scale="0.5">½×</button>
+            <button class="scale-btn active" type="button" data-scale="1">1×</button>
+            <button class="scale-btn" type="button" data-scale="1.5">1.5×</button>
+            <button class="scale-btn" type="button" data-scale="2">2×</button>
+            <button class="scale-btn" type="button" data-scale="3">3×</button>
+          </div>
+        </div>
+        <div id="rd-ingredients" class="hs-stack"></div>
+      </div>
+
+      <div class="detail-section hs-stack">
+        <h3>Steps</h3>
+        <ol id="rd-steps" class="steps-list"></ol>
+        <p id="rd-steps-empty" class="hs-muted" hidden>No steps recorded.</p>
+      </div>
+
+      <div id="rd-method-wrap" class="detail-section hs-stack" hidden>
+        <h3>Notes</h3>
+        <p id="rd-method" class="method-text"></p>
+      </div>
+
+      <div class="detail-section hs-stack">
+        <div class="hs-row header-row">
+          <h3>Cookbooks</h3>
+        </div>
+        <div id="rd-cookbooks" class="pill-row"></div>
+      </div>
+
+      <div class="detail-section hs-stack">
+        <div class="hs-row header-row">
+          <h3>Cooking Log</h3>
+          <button id="rd-add-log-btn" class="hs-btn small-btn" type="button">+ Log a cook</button>
+        </div>
+        <form id="log-form" class="hs-card hs-stack" hidden>
+          <div class="hs-row form-row">
+            <label class="hs-field small-field">
+              Rating (1–5)
+              <select id="lf-rating">
+                <option value="5">5 ★</option>
+                <option value="4">4 ★</option>
+                <option value="3">3 ★</option>
+                <option value="2">2 ★</option>
+                <option value="1">1 ★</option>
+              </select>
+            </label>
+            <label class="hs-row checkbox-row">
+              <input id="lf-success" type="checkbox" checked>
+              <span>Turned out well</span>
+            </label>
+            <label class="hs-row checkbox-row">
+              <input id="lf-deviated" type="checkbox">
+              <span>Changed recipe</span>
+            </label>
+          </div>
+          <label class="hs-field">
+            Notes
+            <textarea id="lf-notes" rows="2" placeholder="How did it taste?"></textarea>
+          </label>
+          <label id="lf-dev-wrap" class="hs-field" hidden>
+            What did you change?
+            <textarea id="lf-dev-notes" rows="2" placeholder="Used thighs instead of breasts, added extra garlic…"></textarea>
+          </label>
+          <div class="hs-row dialog-actions">
+            <button id="lf-cancel" class="hs-btn small-btn" type="button">Cancel</button>
+            <button class="hs-btn hs-btn-primary small-btn" type="submit">Save log</button>
+          </div>
+        </form>
+        <ul id="rd-logs" class="hs-list"></ul>
+        <p id="rd-logs-empty" class="hs-muted" hidden>No cooking attempts logged yet.</p>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="recipe-form-dialog" class="hs-dialog hs-dialog-wide">
+    <form id="recipe-form" class="hs-stack" method="dialog">
+      <div class="hs-row header-row">
+        <h2 id="rf-heading">New Recipe</h2>
+        <button id="rf-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <label class="hs-field">
+        Title
+        <input id="rf-title" required autocomplete="off" placeholder="e.g. Weeknight Garlic Butter Pasta">
+      </label>
+      <div class="hs-row form-row">
+        <label class="hs-field small-field">
+          Prep time
+          <input id="rf-prep" autocomplete="off" placeholder="e.g. 10 mins">
+        </label>
+        <label class="hs-field small-field">
+          Cook time
+          <input id="rf-cook" autocomplete="off" placeholder="e.g. 20 mins">
+        </label>
+        <label class="hs-field small-field">
+          Servings
+          <input id="rf-servings" autocomplete="off" placeholder="e.g. 4 servings">
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Tags (comma-separated)
+          <input id="rf-tags" autocomplete="off" placeholder="weeknight, pasta, quick">
+        </label>
+        <label class="hs-field grow-field">
+          Source reference
+          <input id="rf-source" autocomplete="off" placeholder="e.g. Book: Salt, Fat, Acid, Heat pg 124">
+        </label>
+      </div>
+      <label class="hs-field">
+        Photo (optional)
+        <input id="rf-image-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif">
+      </label>
+      <label class="hs-field">
+        Ingredients (one per line; end a line with ":" for a section heading like "For the sauce:")
+        <textarea id="rf-ingredients" rows="7" required placeholder="1 lb spaghetti&#10;3 tbsp unsalted butter&#10;4 cloves garlic, minced&#10;1/2 cup parmesan, grated"></textarea>
+      </label>
+      <label class="hs-field">
+        Steps (one per line)
+        <textarea id="rf-steps" rows="6" placeholder="Boil salted water and cook pasta until al dente.&#10;Saute garlic in butter over medium-low heat.&#10;Toss pasta with butter, parmesan, and a splash of pasta water."></textarea>
+      </label>
+      <label class="hs-field">
+        Notes / Tips
+        <textarea id="rf-method" rows="3" placeholder="Optional storage, substitution, or serving notes"></textarea>
+      </label>
+      <p id="rf-error" class="hs-muted error-text" role="alert"></p>
+      <div class="hs-row dialog-actions">
+        <button id="rf-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="rf-save" class="hs-btn hs-btn-primary" type="submit">Save recipe</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="cookbook-dialog" class="hs-dialog">
+    <form id="cookbook-form" class="hs-stack" method="dialog">
+      <div class="hs-row header-row">
+        <h2 id="cb-heading">New Cookbook</h2>
+        <button id="cb-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <label class="hs-field">
+        Name
+        <input id="cb-name" required autocomplete="off" placeholder="e.g. Weeknight Dinners">
+      </label>
+      <label class="hs-field">
+        Description
+        <input id="cb-desc" autocomplete="off" placeholder="Quick 30-minute favorites">
+      </label>
+      <div class="hs-field">
+        <span>Recipes</span>
+        <div id="cb-recipes" class="members-picker"></div>
+      </div>
+      <p id="cb-error" class="hs-muted error-text" role="alert"></p>
+      <div class="hs-row dialog-actions">
+        <button id="cb-delete" class="hs-btn hs-btn-danger" type="button" hidden>Delete</button>
+        <div class="spacer"></div>
+        <button id="cb-cancel" class="hs-btn" type="button">Cancel</button>
+        <button class="hs-btn hs-btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="import-dialog" class="hs-dialog hs-dialog-wide">
+    <div class="hs-stack">
+      <div class="hs-row header-row">
+        <h2>Import Recipe</h2>
+        <button id="imp-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <div class="hs-row tab-bar">
+        <button id="imp-tab-text" class="tab-btn active" type="button">Plain Text</button>
+        <button id="imp-tab-photo" class="tab-btn" type="button">Screenshots / Photo (AI)</button>
+      </div>
+
+      <div id="imp-text-panel" class="hs-stack">
+        <p class="hs-muted">Paste a recipe from notes, an email, or a cookbook. Works offline with the built-in parser, or use AI if enabled.</p>
+        <label class="hs-field">
+          Recipe text
+          <textarea id="imp-text" rows="10" placeholder="Tomato Soup&#10;&#10;Ingredients:&#10;2 tbsp olive oil&#10;1 onion, chopped&#10;28 oz crushed tomatoes&#10;&#10;Instructions:&#10;1. Cook onion in oil until soft.&#10;2. Add tomatoes and simmer 20 minutes."></textarea>
+        </label>
+        <div class="hs-row dialog-actions">
+          <button id="imp-parse-local" class="hs-btn" type="button">Parse into editor</button>
+          <button id="imp-parse-ai" class="hs-btn hs-btn-primary" type="button" hidden>Parse with AI</button>
+        </div>
+      </div>
+
+      <div id="imp-photo-panel" class="hs-stack" hidden>
+        <p id="imp-photo-hint" class="hs-muted">Upload 1–3 screenshots or cookbook photos to extract a structured recipe with Homestead Vision AI.</p>
+        <label class="hs-field">
+          Recipe photos (up to 3)
+          <input id="imp-files" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
+        </label>
+        <div class="hs-row dialog-actions">
+          <button id="imp-extract-photo" class="hs-btn hs-btn-primary" type="button" disabled>Extract recipe with AI</button>
+        </div>
+      </div>
+
+      <p id="imp-status" class="hs-muted" role="status"></p>
+    </div>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

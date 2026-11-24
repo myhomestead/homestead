@@ -1,0 +1,35 @@
+{
+  "id": "recipes",
+  "kind": "bundle",
+  "display_name": "Recipes",
+  "summary": "Manage household recipes with structured ingredients for scaling, cookbooks, cooking logs, and plain-text or photo import.",
+  "author": "homestead",
+  "category": "kitchen",
+  "tags": [
+    "recipes",
+    "cooking",
+    "cookbooks",
+    "kitchen"
+  ],
+  "version": "1.0.0",
+  "source": {
+    "github": "rambleraptor/homestead2",
+    "path": "examples/recipes"
+  },
+  "bundle_sha256": "e587e6bcc4990e42ad8f3389bd1827b4ab7f8e39760b52673f59ed42ed68bab0",
+  "permissions": [
+    "recipes:write",
+    "cookbooks:write",
+    "recipe_logs:write",
+    "blobs:write",
+    "blobs:read",
+    "ai:use",
+    "ai:vision"
+  ],
+  "collections": [
+    "recipes",
+    "cookbooks",
+    "recipe_logs"
+  ],
+  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/recipes"
+}
