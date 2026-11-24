@@ -26,6 +26,7 @@ Design references:
 | 15 | [Homestead-Wide AI Service, Capability Tiers, Privacy Locks & Quotas](./15-homestead-ai-service.md) | `homestead-core`, `homestead-hub`, console | Done |
 | 16 | [App AI Runtime (`homestead.ai`), Streaming HTTP/SDK/Native APIs & Example Integration](./16-app-ai-sdk-streaming-and-runtime.md) | `homestead-hub`, `sdk/js`, `clients/homestead-client`, `examples`, `docs` | Done |
 | 17 | [Delightful Setup Wizard Polish (Personalization, Live Preview, Cross-Device Celebration & App Wishlist)](./17-delightful-setup-wizard-polish.md) | `homestead-core`, `homestead-hub`, console | Done |
+| 18 | [Schema Lenses, Additive JS Transforms & Unified Proposals](./18-schema-lenses-and-unified-proposals.md) | `homestead-core`, `homestead-hub`, console | Done |
 
 ## Dependency Flow
 
@@ -34,8 +35,8 @@ Design references:
  └──► 02 (Manifests & Bindings Storage)
        ├──► 03 (Runtime Translation & /v1/changes)
        │     ├──► 04 (Native Sign-In Handshake & Approvals)
-       │     ├──► 05 (Two-Tier Schema Evolution)
-       │     └──► 06 (Agent Meshing, Generic Steward & Bridges)
+       │     ├──► 05 (Two-Tier Schema Evolution) ──────────────────────────────► 18
+       │     └──► 06 (Agent Meshing, Generic Steward & Bridges) ───────────────► 18
        │           └──► 12 (Zero-API-Key Agent Onboarding & Task Queue) ──────────────► 17
        │                 └──► 15 (Homestead-Wide AI Service, Privacy Locks & Quotas)
        │                       └──► 16 (App AI Runtime, Streaming SDK/Native & Example)
@@ -43,7 +44,7 @@ Design references:
        └──► 08 (Native Client Parity) ─────────────────────────► 16
              ├──► 14 (Zero-Typing Wi-Fi Discovery & Desktop Installers)
              └──► 09 (Migrate Examples, Console & Docs)
-                   └──► 10 (App Security Hardening & 1-Click Undo) ──► 15
+                   └──► 10 (App Security Hardening & 1-Click Undo) ──► 15, 18
                          └──► 11 (GitHub App Registry, CI & Browse UI)
                                └──► 13 (Guided Setup Wizard & Cloud Backups)
                                      └──► 17 (Delightful Setup Wizard Polish)

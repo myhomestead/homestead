@@ -23,14 +23,15 @@ use crate::{ids, merge, timefmt, Error, Result};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS records (
-    collection  TEXT NOT NULL,
-    id          TEXT NOT NULL,
-    owner       TEXT NOT NULL,
-    data        TEXT NOT NULL,
-    revision    INTEGER NOT NULL,
-    create_time TEXT NOT NULL,
-    update_time TEXT NOT NULL,
-    delete_time TEXT,
+    collection     TEXT NOT NULL,
+    id             TEXT NOT NULL,
+    owner          TEXT NOT NULL,
+    data           TEXT NOT NULL,
+    revision       INTEGER NOT NULL,
+    create_time    TEXT NOT NULL,
+    update_time    TEXT NOT NULL,
+    delete_time    TEXT,
+    schema_version INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (collection, id)
 );
 CREATE TABLE IF NOT EXISTS changes (
@@ -153,17 +154,6 @@ pub struct Store {
     pub(crate) ai_secrets: Mutex<crate::ai::AiSecrets>,
 }
 
-struct Columns;
-
-impl FieldMap for Columns {
-    fn column(&self, path: &str) -> Result<String> {
-        let segments = filter::check_path(path)?;
-        Ok(match path {
-            "id" | "owner" | "create_time" | "update_time" | "delete_time" => path.to_string(),
-            _ => format!("json_extract(data, '$.{}')", segments.join(".")),
-        })
-    }
-}
 
 /// Adds a column to a table made before it existed, once.
 pub(crate) fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -192,12 +182,15 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::share::SCHEMA)?;
     conn.execute_batch(crate::notify::SCHEMA)?;
     conn.execute_batch(crate::proposal::SCHEMA)?;
+    conn.execute_batch(crate::lenses::SCHEMA)?;
     conn.execute_batch(crate::agent_tasks::SCHEMA)?;
     conn.execute_batch(crate::ai::SCHEMA)?;
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
     conn.execute_batch(crate::connect::SCHEMA)?;
     for (table, column, decl) in [
+        ("collections", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("records", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
         ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
         ("oauth_clients", "logo_uri", "TEXT"),
         ("oauth_clients", "client_uri", "TEXT"),
@@ -553,9 +546,10 @@ impl Store {
                 res.path()
             )));
         }
+        let current_ver = crate::lenses::collection_schema_version_conn(&tx, &res.collection)?;
         tx.execute(
-            "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time, schema_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 res.collection,
                 res.id,
@@ -563,7 +557,8 @@ impl Store {
                 Value::Object(res.data.clone()).to_string(),
                 res.revision,
                 res.create_time,
-                res.update_time
+                res.update_time,
+                current_ver as i64
             ],
         )?;
         log_change(&tx, &res, "create", actor, None)?;
@@ -574,11 +569,36 @@ impl Store {
     /// Gets a resource. Soft-deleted resources are still returned, with
     /// `delete_time` set, so they can be inspected and restored.
     pub fn get(&self, collection: &str, id: &str) -> Result<Resource> {
+        self.get_with_js(collection, id, None)
+    }
+
+    /// Gets a resource, projecting it from its stored `schema_version` to the
+    /// collection's current `schema_version` via declarative lenses and
+    /// optional `js_additive` evaluator.
+    pub fn get_with_js(
+        &self,
+        collection: &str,
+        id: &str,
+        js_eval: Option<crate::lenses::JsComputeFn<'_>>,
+    ) -> Result<Resource> {
         self.collection(collection)?;
-        get_row(&self.conn(), collection, id)
+        let conn = self.conn();
+        get_row_projected(&conn, collection, id, js_eval)
     }
 
     pub fn list(&self, collection: &str, params: &ListParams) -> Result<ListResult> {
+        self.list_with_js(collection, params, None)
+    }
+
+    /// Lists resources in `collection`, rewriting `filter` and `order_by`
+    /// across declarative lenses and projecting returned rows to the
+    /// collection's current `schema_version`.
+    pub fn list_with_js(
+        &self,
+        collection: &str,
+        params: &ListParams,
+        js_eval: Option<crate::lenses::JsComputeFn<'_>>,
+    ) -> Result<ListResult> {
         self.collection(collection)?;
         let page_size = match params.max_page_size {
             None | Some(0) => DEFAULT_PAGE_SIZE,
@@ -591,8 +611,27 @@ impl Store {
             Some(t) => decode_token(t)?,
         };
 
+        let conn = self.conn();
+        let current_ver = crate::lenses::collection_schema_version_conn(&conn, collection)?;
+        let lenses = crate::lenses::collection_lenses_conn(&conn, collection)?;
+        let min_ver = if lenses.is_empty() {
+            None
+        } else {
+            crate::lenses::min_record_version_conn(&conn, collection)?
+        };
+        crate::lenses::check_query_for_unbackfilled_js(
+            params.filter.as_deref(),
+            params.order_by.as_deref(),
+            &lenses,
+            min_ver,
+        )?;
+        let lens_cols = crate::lenses::LensColumns {
+            current_version: current_ver,
+            lenses: &lenses,
+        };
+
         let mut sql = String::from(
-            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, schema_version
              FROM records WHERE collection = ?",
         );
         let mut values: Vec<SqlValue> = vec![SqlValue::Text(collection.to_string())];
@@ -611,25 +650,37 @@ impl Store {
             values.extend(owners.iter().cloned().map(SqlValue::Text));
         }
         if let Some(f) = params.filter.as_deref().filter(|f| !f.trim().is_empty()) {
-            let cond = filter::compile(f, &Columns)?;
+            let cond = filter::compile(f, &lens_cols)?;
             sql.push_str(&format!(" AND ({})", cond.sql));
             values.extend(cond.params);
         }
         sql.push_str(&format!(
             " ORDER BY {}",
-            order_clause(params.order_by.as_deref())?
+            order_clause(params.order_by.as_deref(), &lens_cols)?
         ));
         sql.push_str(" LIMIT ? OFFSET ?");
         values.push(SqlValue::Integer(page_size + 1));
         values.push(SqlValue::Integer(offset));
 
-        let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
-        let mut results = stmt
-            .query_map(params_from_iter(values), row_to_resource)?
+        let raw_rows = stmt
+            .query_map(params_from_iter(values), row_to_resource_with_version)?
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
+        let mut results = Vec::with_capacity(raw_rows.len());
+        for (mut res, row_ver) in raw_rows {
+            if row_ver != current_ver && !lenses.is_empty() {
+                crate::lenses::project_record_data(
+                    &mut res.data,
+                    row_ver,
+                    current_ver,
+                    &lenses,
+                    js_eval,
+                )?;
+            }
+            results.push(res);
+        }
         let next_page_token = if results.len() as i64 > page_size {
             results.truncate(page_size as usize);
             Some(encode_token(offset + page_size))
@@ -652,10 +703,25 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
+        self.update_with_js(collection, id, patch, if_match, actor, None)
+    }
+
+    /// Applies a JSON Merge Patch, lazily upgrading the record from its stored
+    /// `schema_version` to the collection's current `schema_version`.
+    pub fn update_with_js(
+        &self,
+        collection: &str,
+        id: &str,
+        patch: Value,
+        if_match: Option<&str>,
+        actor: &str,
+        js_eval: Option<crate::lenses::JsComputeFn<'_>>,
+    ) -> Result<Resource> {
         let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let current = get_row(&tx, collection, id)?;
+        let current_ver = crate::lenses::collection_schema_version_conn(&tx, collection)?;
+        let current = get_row_projected(&tx, collection, id, js_eval)?;
         if current.delete_time.is_some() {
             return Err(Error::FailedPrecondition(format!(
                 "{} is deleted; undelete it first",
@@ -696,7 +762,7 @@ impl Store {
             ..current
         };
         tx.execute(
-            "UPDATE records SET owner = ?3, data = ?4, revision = ?5, update_time = ?6
+            "UPDATE records SET owner = ?3, data = ?4, revision = ?5, update_time = ?6, schema_version = ?7
              WHERE collection = ?1 AND id = ?2",
             params![
                 updated.collection,
@@ -704,7 +770,8 @@ impl Store {
                 updated.owner,
                 Value::Object(updated.data.clone()).to_string(),
                 updated.revision,
-                updated.update_time
+                updated.update_time,
+                current_ver as i64
             ],
         )?;
         log_change(&tx, &updated, "update", actor, Some(&patch))?;
@@ -744,7 +811,8 @@ impl Store {
         let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let current = get_row(&tx, collection, id)?;
+        let current_ver = crate::lenses::collection_schema_version_conn(&tx, collection)?;
+        let current = get_row_projected(&tx, collection, id, None)?;
         check_etag(&current, if_match)?;
         if current.delete_time.is_some() == deleted {
             return Err(Error::FailedPrecondition(format!(
@@ -773,7 +841,7 @@ impl Store {
             ..current
         };
         tx.execute(
-            "UPDATE records SET data = ?3, revision = ?4, update_time = ?5, delete_time = ?6
+            "UPDATE records SET data = ?3, revision = ?4, update_time = ?5, delete_time = ?6, schema_version = ?7
              WHERE collection = ?1 AND id = ?2",
             params![
                 updated.collection,
@@ -781,7 +849,8 @@ impl Store {
                 Value::Object(updated.data.clone()).to_string(),
                 updated.revision,
                 updated.update_time,
-                updated.delete_time
+                updated.delete_time,
+                current_ver as i64
             ],
         )?;
         log_change(
@@ -1182,7 +1251,7 @@ fn check_etag(current: &Resource, if_match: Option<&str>) -> Result<()> {
     }
 }
 
-fn order_clause(order_by: Option<&str>) -> Result<String> {
+fn order_clause(order_by: Option<&str>, cols: &dyn FieldMap) -> Result<String> {
     let mut parts = Vec::new();
     if let Some(spec) = order_by.filter(|s| !s.trim().is_empty()) {
         for item in spec.split(',') {
@@ -1191,7 +1260,7 @@ fn order_clause(order_by: Option<&str>) -> Result<String> {
                 Some(f) => (f, "DESC"),
                 None => (item, "ASC"),
             };
-            parts.push(format!("{} {dir}", Columns.column(field)?));
+            parts.push(format!("{} {dir}", cols.column(field)?));
         }
     }
     parts.push("create_time ASC".into());
@@ -1253,14 +1322,66 @@ pub(crate) fn get_collection_conn(conn: &Connection, name: &str) -> Result<Colle
 }
 
 fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<Resource> {
-    conn.query_row(
-        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
-         FROM records WHERE collection = ?1 AND id = ?2",
-        params![collection, id],
-        row_to_resource,
-    )
-    .optional()?
-    .ok_or_else(|| Error::NotFound(format!("{collection}/{id} not found")))?
+    get_row_projected(conn, collection, id, None)
+}
+
+fn get_row_projected(
+    conn: &Connection,
+    collection: &str,
+    id: &str,
+    js_eval: Option<crate::lenses::JsComputeFn<'_>>,
+) -> Result<Resource> {
+    let (mut res, row_ver) = conn
+        .query_row(
+            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, schema_version
+             FROM records WHERE collection = ?1 AND id = ?2",
+            params![collection, id],
+            row_to_resource_with_version,
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(format!("{collection}/{id} not found")))??;
+    let current_ver = crate::lenses::collection_schema_version_conn(conn, collection)?;
+    if row_ver != current_ver {
+        let lenses = crate::lenses::collection_lenses_conn(conn, collection)?;
+        if !lenses.is_empty() {
+            crate::lenses::project_record_data(
+                &mut res.data,
+                row_ver,
+                current_ver,
+                &lenses,
+                js_eval,
+            )?;
+        }
+    }
+    Ok(res)
+}
+
+fn row_to_resource_with_version(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<(Resource, u32)>> {
+    let data: String = r.get(3)?;
+    let data = match serde_json::from_str::<Value>(&data) {
+        Ok(Value::Object(m)) => m,
+        _ => {
+            return Ok(Err(Error::Internal(
+                "stored record is not a JSON object".into(),
+            )))
+        }
+    };
+    let ver: i64 = r.get(8).unwrap_or(1);
+    Ok(Ok((
+        Resource {
+            collection: r.get(0)?,
+            id: r.get(1)?,
+            owner: r.get(2)?,
+            data,
+            revision: r.get(4)?,
+            create_time: r.get(5)?,
+            update_time: r.get(6)?,
+            delete_time: r.get(7)?,
+        },
+        ver.max(1) as u32,
+    )))
 }
 
 fn row_to_resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> {

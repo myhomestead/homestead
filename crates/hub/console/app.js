@@ -3925,11 +3925,90 @@ function renderUpsertBindingPreview(preview) {
   );
 }
 
+function renderAlterCollectionCard(op) {
+  const diffs = Array.isArray(op.diff_summary) ? op.diff_summary : [];
+  const lenses = Array.isArray(op.lenses) ? op.lenses : [];
+  const blast = Array.isArray(op.blast_radius) ? op.blast_radius : [];
+  const samples = Array.isArray(op.sample_diffs) ? op.sample_diffs : [];
+  const verLabel = op.created_collection
+    ? `New collection (v${op.to_version || 1})`
+    : `v${op.from_version || 1} → v${op.to_version || 2}`;
+  return h("div", { class: "card" },
+    h("p", {},
+      h("strong", {}, "Schema evolution: "),
+      h("code", {}, op.collection || ""),
+      " ",
+      h("span", { class: "pill" }, verLabel),
+      typeof op.records_validated === "number"
+        ? [" ", h("span", { class: "muted" }, `· ${op.records_validated} record(s) validated`)]
+        : null,
+      op.records_backfilled > 0
+        ? [" ", h("span", { class: "muted" }, `· ${op.records_backfilled} backfilled`)]
+        : null),
+    diffs.length
+      ? h("ul", {}, ...diffs.map((d) => h("li", {}, d)))
+      : h("p", { class: "muted" }, "No field changes."),
+    lenses.length
+      ? [
+          h("p", { style: "margin-bottom: 4px" }, h("strong", {}, "Schema lenses")),
+          h("ul", {}, ...lenses.map((l) =>
+            l.kind === "js_additive"
+              ? h("li", {},
+                  h("span", { class: "pill" }, l.backfill ? "JS additive (backfill)" : "JS additive (lazy)"),
+                  " ",
+                  `Computes ${(l.target_fields || []).join(", ")}`)
+              : h("li", {},
+                  h("span", { class: "pill" }, "Declarative lens"),
+                  " ",
+                  `${(l.ops || []).map((o) => o.op).join(", ")}`))),
+        ]
+      : null,
+    blast.length
+      ? h("div", { class: "banner warn", style: "margin-top: 8px" },
+          h("div", {},
+            h("strong", {}, "Other apps referencing changed fields"),
+            h("ul", {}, ...blast.map((b) => h("li", {}, b.reason || `${b.app_id}: ${b.field}`)))))
+      : null,
+    samples.length
+      ? h("details", { style: "margin-top: 10px" },
+          h("summary", { style: "cursor: pointer; font-weight: 600" }, `Sample record diffs (${samples.length})`),
+          ...samples.map((s) =>
+            h("div", { style: "margin-top: 8px" },
+              h("p", { class: "muted" }, h("code", {}, s.path)),
+              h("div", { class: "grid" },
+                h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(s.before, null, 2))),
+                h("div", {}, h("p", { class: "muted" }, "After"), h("pre", {}, JSON.stringify(s.after, null, 2)))))))
+      : null);
+}
+
+function renderOpsPreview(opsList) {
+  return opsList.map((op) => {
+    if (op.op === "alter_collection") return renderAlterCollectionCard(op);
+    if (op.op === "upsert_binding") return renderUpsertBindingPreview(op);
+    if (op.op === "sync_app_schema") return renderSchemaMigrationPreview(op);
+    if (op.op === "install_app" && op.permissions) {
+      return h("div", { class: "card" },
+        h("p", {}, h("strong", {}, `Install app: ${op.display_name || ""} ${op.version || ""}`)),
+        h("ul", {}, ...op.permissions.map((x) => h("li", {}, x))));
+    }
+    if (op.op === "mutate_record") {
+      return h("div", { class: "card" },
+        h("p", {}, h("strong", {}, "Record change: "), h("code", {}, op.path || "")),
+        h("div", { class: "grid" },
+          op.before ? h("div", {}, h("p", { class: "muted" }, "Before"), h("pre", {}, JSON.stringify(op.before, null, 2))) : null,
+          op.after ? h("div", {}, h("p", { class: "muted" }, "After"), h("pre", {}, JSON.stringify(op.after, null, 2))) : null));
+    }
+    return h("div", { class: "card" }, h("pre", {}, JSON.stringify(op, null, 2)));
+  });
+}
+
 async function proposalView(id) {
   const p = await api("GET", `proposals/${id}`);
   const reason = h("input", { placeholder: "Optional" });
   let preview;
-  if (p.kind === "schema_migration" && p.preview) {
+  if (p.preview && Array.isArray(p.preview.ops)) {
+    preview = renderOpsPreview(p.preview.ops);
+  } else if (p.kind === "schema_migration" && p.preview) {
     preview = renderSchemaMigrationPreview(p.preview);
   } else if (p.kind === "upsert_binding" && p.preview) {
     preview = renderUpsertBindingPreview(p.preview);

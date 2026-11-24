@@ -2081,7 +2081,7 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 26);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));
@@ -14726,6 +14726,778 @@ async fn documents_and_receipts_work_alone_and_together() {
     assert_eq!(char_mirrored.body["gift_type"], "Cash");
     assert_eq!(char_mirrored.body["source"], "Self");
     assert_eq!(char_mirrored.body["source_document"], char_doc_path);
+}
+
+#[tokio::test]
+async fn task18_lazy_declarative_lens_query_rewrite_and_revert_after_v2_edits() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let reg = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "recipes",
+                "type_name": "recipe",
+                "id_prefix": "rp",
+                "fields": [
+                    { "name": "title", "kind": "string", "required": true },
+                    { "name": "prep", "kind": "number", "required": true },
+                    { "name": "status", "kind": "enum", "values": ["todo", "done"] }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+
+    let r1 = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Chili", "prep": 30, "status": "todo"})),
+        )
+        .await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.body);
+    let r1_id = r1.body["id"].as_str().unwrap().to_string();
+
+    let r2 = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Toast", "prep": 5, "status": "done"})),
+        )
+        .await;
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.body);
+    let r2_id = r2.body["id"].as_str().unwrap().to_string();
+
+    let prop = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Recipes v2: rename prep -> duration, map status, default servings",
+                "summary": "Lazy bidirectional lens evolution",
+                "ops": [{
+                    "op": "alter_collection",
+                    "collection": "recipes",
+                    "spec": {
+                        "name": "recipes",
+                        "type_name": "recipe",
+                        "id_prefix": "rp",
+                        "fields": [
+                            { "name": "title", "kind": "string", "required": true },
+                            { "name": "duration", "kind": "number", "required": true },
+                            { "name": "status", "kind": "enum", "values": ["open", "closed"] },
+                            { "name": "servings", "kind": "number" }
+                        ]
+                    },
+                    "lenses": [{
+                        "kind": "declarative",
+                        "ops": [
+                            { "op": "rename_field", "from": "prep", "to": "duration" },
+                            { "op": "map_enum", "field": "status", "forward": {"todo": "open", "done": "closed"}, "backward": {"open": "todo", "closed": "done"} },
+                            { "op": "set_default", "field": "servings", "value": 4 }
+                        ]
+                    }]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(prop.status, StatusCode::OK, "{}", prop.body);
+    let pid = prop.body["id"].as_str().unwrap().to_string();
+    assert_eq!(prop.body["preview"]["ops"][0]["records_validated"], 2);
+    assert_eq!(prop.body["preview"]["ops"][0]["records_backfilled"], 0);
+    assert_eq!(
+        prop.body["preview"]["ops"][0]["sample_diffs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // SAVEPOINT preview must not have mutated the DB: r1 is still v1.
+    let before_approve = hub
+        .call("GET", &format!("/v1/recipes/{r1_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(before_approve.body["prep"], 30);
+    assert!(before_approve.body.get("duration").is_none());
+
+    let approved = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{pid}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    assert_eq!(approved.body["state"], "applied");
+
+    // Existing v1 record projects to v2 on GET without bumping revision!
+    let r1_v2 = hub
+        .call("GET", &format!("/v1/recipes/{r1_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(r1_v2.status, StatusCode::OK, "{}", r1_v2.body);
+    assert_eq!(r1_v2.body["duration"], 30);
+    assert_eq!(r1_v2.body["status"], "open");
+    assert_eq!(r1_v2.body["servings"], 4);
+    assert_eq!(r1_v2.etag.as_deref(), Some("\"r1\""));
+
+    // Create a brand-new v2 record & edit r1 under v2.
+    let r3 = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Pasta", "duration": 20, "status": "open", "servings": 2})),
+        )
+        .await;
+    assert_eq!(r3.status, StatusCode::OK, "{}", r3.body);
+    let r3_id = r3.body["id"].as_str().unwrap().to_string();
+
+    let edited_r1 = hub
+        .call(
+            "PATCH",
+            &format!("/v1/recipes/{r1_id}"),
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Spicy Chili", "duration": 35})),
+        )
+        .await;
+    assert_eq!(edited_r1.status, StatusCode::OK, "{}", edited_r1.body);
+    assert_eq!(edited_r1.body["duration"], 35);
+
+    // CEL filter & order_by work seamlessly across mixed v1 (r2) and v2 (r1, r3) rows!
+    let filtered = hub
+        .call(
+            "GET",
+            "/v1/recipes?filter=duration%20%3E%3D%2020%20%26%26%20status%20%3D%3D%20%22open%22&order_by=-duration",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
+    let results = filtered.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["title"], "Spicy Chili");
+    assert_eq!(results[1]["title"], "Pasta");
+
+    let closed = hub
+        .call(
+            "GET",
+            "/v1/recipes?filter=status%20%3D%3D%20%22closed%22",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{}", closed.body);
+    assert_eq!(closed.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(closed.body["results"][0]["id"], r2_id);
+
+    let hist = hub
+        .call("GET", "/v1/types/recipes/history", Some(&admin), &[], None)
+        .await;
+    assert_eq!(hist.status, StatusCode::OK, "{}", hist.body);
+    assert_eq!(hist.body["schema_version"], 2);
+    assert_eq!(hist.body["history"].as_array().unwrap().len(), 1);
+    assert_eq!(hist.body["history"][0]["proposal_id"], pid);
+
+    // Revert succeeds EVEN AFTER post-migration v2 edits and new v2 creates!
+    let reverted = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{pid}:revert"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(reverted.status, StatusCode::OK, "{}", reverted.body);
+    assert_eq!(reverted.body["state"], "reverted");
+
+    let r1_reverted = hub
+        .call("GET", &format!("/v1/recipes/{r1_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(r1_reverted.body["title"], "Spicy Chili");
+    assert_eq!(r1_reverted.body["prep"], 35);
+    assert_eq!(r1_reverted.body["status"], "todo");
+
+    let r3_reverted = hub
+        .call("GET", &format!("/v1/recipes/{r3_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(r3_reverted.body["title"], "Pasta");
+    assert_eq!(r3_reverted.body["prep"], 20);
+    assert_eq!(r3_reverted.body["status"], "todo");
+
+    let r2_reverted = hub
+        .call("GET", &format!("/v1/recipes/{r2_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(r2_reverted.body["prep"], 5);
+    assert_eq!(r2_reverted.body["status"], "done");
+    assert_eq!(r2_reverted.etag.as_deref(), Some("\"r1\""));
+}
+
+#[tokio::test]
+async fn task18_additive_js_lens_lazy_and_backfill_with_revert() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let reg = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "recipes",
+                "type_name": "recipe",
+                "id_prefix": "rp",
+                "fields": [
+                    { "name": "title", "kind": "string", "required": true },
+                    { "name": "prep_time", "kind": "string" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
+
+    let r1 = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Quick Salad", "prep_time": "15 min"})),
+        )
+        .await;
+    let r1_id = r1.body["id"].as_str().unwrap().to_string();
+    let _r2 = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Roast", "prep_time": "45 min"})),
+        )
+        .await;
+
+    let v2_spec = json!({
+        "name": "recipes",
+        "type_name": "recipe",
+        "id_prefix": "rp",
+        "fields": [
+            { "name": "title", "kind": "string", "required": true },
+            { "name": "prep_time", "kind": "string" },
+            { "name": "prep_time_minutes", "kind": "number" }
+        ]
+    });
+
+    // Rejects declaring an existing field in `target_fields`.
+    let bad_target = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Bad overwrite",
+                "ops": [{
+                    "op": "alter_collection",
+                    "collection": "recipes",
+                    "spec": v2_spec,
+                    "lenses": [{
+                        "kind": "js_additive",
+                        "target_fields": ["prep_time"],
+                        "script": "export function compute(r) { return { prep_time: '0' }; }"
+                    }]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(bad_target.status, StatusCode::BAD_REQUEST, "{}", bad_target.body);
+
+    // Rejects returning a disallowed source field at runtime.
+    let bad_runtime = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Bad runtime return",
+                "ops": [{
+                    "op": "alter_collection",
+                    "collection": "recipes",
+                    "spec": v2_spec,
+                    "lenses": [{
+                        "kind": "js_additive",
+                        "target_fields": ["prep_time_minutes"],
+                        "script": "export function compute(r) { return { prep_time: 'hacked', prep_time_minutes: 10 }; }"
+                    }]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(bad_runtime.status, StatusCode::BAD_REQUEST, "{}", bad_runtime.body);
+
+    // Lazy mode (`backfill: false`): computes on read, blocks filter until backfilled.
+    let lazy_prop = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Add prep_time_minutes (lazy)",
+                "ops": [{
+                    "op": "alter_collection",
+                    "collection": "recipes",
+                    "spec": v2_spec,
+                    "lenses": [{
+                        "kind": "js_additive",
+                        "target_fields": ["prep_time_minutes"],
+                        "script": "export function compute(r) { return { prep_time_minutes: parseInt(r.prep_time || '0', 10) }; }",
+                        "backfill": false
+                    }]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(lazy_prop.status, StatusCode::OK, "{}", lazy_prop.body);
+    let lazy_pid = lazy_prop.body["id"].as_str().unwrap().to_string();
+    let lazy_app = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{lazy_pid}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(lazy_app.body["state"], "applied");
+
+    let got = hub
+        .call("GET", &format!("/v1/recipes/{r1_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(got.body["prep_time"], "15 min", "got.body = {}", got.body);
+    assert_eq!(
+        got.body["prep_time_minutes"], 15,
+        "lazy_app = {} got.body = {}",
+        lazy_app.body, got.body
+    );
+
+    let unbackfilled_filter = hub
+        .call(
+            "GET",
+            "/v1/recipes?filter=prep_time_minutes%20%3E%3D%2020",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(
+        unbackfilled_filter.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        unbackfilled_filter.body
+    );
+
+    let rev_lazy = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{lazy_pid}:revert"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(rev_lazy.body["state"], "reverted");
+
+    let bf_prop = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Add prep_time_minutes (backfill)",
+                "ops": [{
+                    "op": "alter_collection",
+                    "collection": "recipes",
+                    "spec": v2_spec,
+                    "lenses": [{
+                        "kind": "js_additive",
+                        "target_fields": ["prep_time_minutes"],
+                        "script": "export function compute(r) { return { prep_time_minutes: parseInt(r.prep_time || '0', 10) }; }",
+                        "backfill": true
+                    }]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(bf_prop.status, StatusCode::OK, "{}", bf_prop.body);
+    let bf_pid = bf_prop.body["id"].as_str().unwrap().to_string();
+    let bf_app = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{bf_pid}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(bf_app.body["state"], "applied");
+
+    let filtered = hub
+        .call(
+            "GET",
+            "/v1/recipes?filter=prep_time_minutes%20%3E%3D%2020",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
+    assert_eq!(filtered.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered.body["results"][0]["title"], "Roast");
+
+    let rev_bf = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{bf_pid}:revert"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(rev_bf.body["state"], "reverted");
+    let after_rev = hub
+        .call("GET", &format!("/v1/recipes/{r1_id}"), Some(&admin), &[], None)
+        .await;
+    assert_eq!(after_rev.body["prep_time"], "15 min");
+    assert!(after_rev.body.get("prep_time_minutes").is_none());
+}
+
+#[tokio::test]
+async fn task18_privacy_blast_radius_and_proposal_amendment() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let _ = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "recipes",
+                "type_name": "recipe",
+                "id_prefix": "rp",
+                "fields": [
+                    { "name": "title", "kind": "string", "required": true },
+                    { "name": "prep", "kind": "number" }
+                ]
+            })),
+        )
+        .await;
+    let _ = hub
+        .call(
+            "POST",
+            "/v1/recipes",
+            Some(&admin),
+            &[],
+            Some(json!({"title": "Secret Family Sauce", "prep": 12})),
+        )
+        .await;
+
+    let _ = hub
+        .call(
+            "POST",
+            "/v1/apps?id=meal-planner",
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "Meal Planner", "scopes": ["recipes:read"]})),
+        )
+        .await;
+    let _ = hub
+        .call(
+            "POST",
+            "/v1/bindings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "app_id": "meal-planner",
+                "app_collection": "meals",
+                "schema_version": 1,
+                "target_collection": "recipes",
+                "field_map": { "minutes": "prep" }
+            })),
+        )
+        .await;
+
+    let _ = hub
+        .call(
+            "POST",
+            "/v1/apps?id=builder-agent",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "Builder Agent",
+                "scopes": ["schema:read", "sandboxes:write", "proposals:write"]
+            })),
+        )
+        .await;
+    let tok = hub
+        .call(
+            "POST",
+            "/v1/apps/builder-agent:issueToken",
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    let agent_token = tok.body["token"].as_str().unwrap().to_string();
+
+    let alter_op = json!({
+        "op": "alter_collection",
+        "collection": "recipes",
+        "spec": {
+            "name": "recipes",
+            "type_name": "recipe",
+            "id_prefix": "rp",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "duration", "kind": "number" }
+            ]
+        },
+        "lenses": [{
+            "kind": "declarative",
+            "ops": [{ "op": "rename_field", "from": "prep", "to": "duration" }]
+        }]
+    });
+
+    let created = hub
+        .call(
+            "POST",
+            "/v1/proposals",
+            Some(&agent_token),
+            &[],
+            Some(json!({
+                "title": "Rename prep -> duration",
+                "ops": [alter_op.clone()]
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let pid = created.body["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created.body["preview"]["ops"][0]["sample_diffs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "agent without read scope must never see household records"
+    );
+    let blast = created.body["preview"]["blast_radius"].as_array().unwrap();
+    assert_eq!(blast.len(), 1);
+    assert_eq!(blast[0]["app_id"], "meal-planner");
+
+    let as_admin = hub
+        .call("GET", &format!("/v1/proposals/{pid}"), Some(&admin), &[], None)
+        .await;
+    let diffs = as_admin.body["preview"]["ops"][0]["sample_diffs"]
+        .as_array()
+        .unwrap();
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0]["before"]["title"], "Secret Family Sauce");
+    assert_eq!(diffs[0]["after"]["duration"], 12);
+
+    let amended = hub
+        .call(
+            "PATCH",
+            &format!("/v1/proposals/{pid}"),
+            Some(&agent_token),
+            &[],
+            Some(json!({
+                "title": "Rename prep -> duration + update meal-planner binding",
+                "ops": [
+                    alter_op,
+                    {
+                        "op": "upsert_binding",
+                        "binding": {
+                            "app_id": "meal-planner",
+                            "app_collection": "meals",
+                            "schema_version": 1,
+                            "target_collection": "recipes",
+                            "field_map": { "minutes": "duration" }
+                        }
+                    }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(amended.status, StatusCode::OK, "{}", amended.body);
+    assert_eq!(amended.body["kind"], "composite");
+    assert_eq!(amended.body["preview"]["op_count"], 2);
+
+    let approved = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{pid}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(approved.body["state"], "applied");
+}
+
+#[tokio::test]
+async fn task18_mcp_sandbox_test_proposal_and_propose() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let _ = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "workouts",
+                "type_name": "workout",
+                "id_prefix": "wk",
+                "fields": [
+                    { "name": "kind", "kind": "string", "required": true },
+                    { "name": "mins", "kind": "number" }
+                ]
+            })),
+        )
+        .await;
+
+    let sb = hub
+        .call(
+            "POST",
+            "/mcp",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "create_sandbox", "arguments": {} }
+            })),
+        )
+        .await;
+    assert_eq!(sb.status, StatusCode::OK, "{}", sb.body);
+    let sb_text = sb.body["result"]["content"][0]["text"].as_str().unwrap();
+    let sb_json: Value = serde_json::from_str(sb_text).unwrap();
+    let sb_id = sb_json["id"].as_str().unwrap().to_string();
+
+    let _ = hub
+        .call(
+            "POST",
+            "/mcp",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "sandbox_call",
+                    "arguments": {
+                        "sandbox": sb_id,
+                        "method": "POST",
+                        "path": "/v1/workouts",
+                        "body": { "kind": "run", "mins": 25 }
+                    }
+                }
+            })),
+        )
+        .await;
+
+    let ops = json!([{
+        "op": "alter_collection",
+        "collection": "workouts",
+        "spec": {
+            "name": "workouts",
+            "type_name": "workout",
+            "id_prefix": "wk",
+            "fields": [
+                { "name": "kind", "kind": "string", "required": true },
+                { "name": "duration_minutes", "kind": "number" }
+            ]
+        },
+        "lenses": [{
+            "kind": "declarative",
+            "ops": [{ "op": "rename_field", "from": "mins", "to": "duration_minutes" }]
+        }]
+    }]);
+
+    let tested = hub
+        .call(
+            "POST",
+            "/mcp",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "sandbox_test_proposal",
+                    "arguments": {
+                        "sandbox": sb_id,
+                        "ops": ops,
+                        "apply": true
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
+    let tested_json: Value =
+        serde_json::from_str(tested.body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(tested_json["applied"], true);
+
+    let proposed = hub
+        .call(
+            "POST",
+            "/mcp",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "propose",
+                    "arguments": {
+                        "title": "Rename mins -> duration_minutes",
+                        "summary": "Verified in sandbox",
+                        "ops": ops
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(proposed.status, StatusCode::OK, "{}", proposed.body);
+    let prop_json: Value =
+        serde_json::from_str(proposed.body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(prop_json["state"], "open");
+    assert_eq!(prop_json["kind"], "schema_migration");
 }
 
 
