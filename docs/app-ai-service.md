@@ -1,6 +1,6 @@
 # Design: Homestead-Brokered App AI Service (`homestead.ai`)
 
-Status: Approved design — ready for implementation (see [Task 15](./tasks/15-homestead-ai-service.md) and [Task 16](./tasks/16-app-ai-sdk-streaming-and-runtime.md)).
+Status: Implemented (see [Task 15](./tasks/15-homestead-ai-service.md) and [Task 16](./tasks/16-app-ai-sdk-streaming-and-runtime.md)).
 
 ## 1. Two Distinct Kinds of AI in Homestead
 
