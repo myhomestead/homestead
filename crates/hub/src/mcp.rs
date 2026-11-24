@@ -148,6 +148,18 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["sandbox", "app"], "properties": {
             "sandbox": {"type": "string"}, "app": {"type": "string"}, "path": {"type": "string", "description": "Default: the entry page."},
             "as": {"type": "string", "description": "Optional sandbox person for the signed preview link, e.g. people/sandbox-admin (default), people/sam (member), or people/june (guest)."}}}},
+        {"name": "sandbox_test_proposal",
+         "description": "Dry-run (and optionally apply) a unified ops-based Proposal inside a sandbox to verify alter_collection schemas, declarative lenses, additive JS compute() scripts, blast radius, and bindings before proposing on the real Homestead.",
+         "inputSchema": {"type": "object", "required": ["sandbox", "ops"], "properties": {
+            "sandbox": {"type": "string"},
+            "ops": {"type": "array", "items": {"type": "object"}, "description": "Ordered ProposalOp entries (alter_collection, mutate_record, upsert_binding, sync_app_schema, install_app)."},
+            "apply": {"type": "boolean", "description": "If true, also apply the proposal inside the sandbox so subsequent sandbox_call queries see the evolved state. Default: false (SAVEPOINT dry-run only)."}}}},
+        {"name": "propose",
+         "description": "Submit a unified ops-based Proposal (combining alter_collection with declarative lenses or additive JS transforms, upsert_binding, mutate_record, sync_app_schema, and/or install_app) on the real Homestead for admin approval.",
+         "inputSchema": {"type": "object", "required": ["title", "ops"], "properties": {
+            "title": {"type": "string"},
+            "summary": {"type": "string", "description": "What it changes and why, for the admin."},
+            "ops": {"type": "array", "items": {"type": "object"}}}}},
         {"name": "propose_app",
          "description": "Propose installing or upgrading the app on the real Homestead. An admin reviews and approves it.",
          "inputSchema": {"type": "object", "required": ["title", "files"], "properties": {
@@ -198,6 +210,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "sandbox_call",
     "sandbox_open_share",
     "sandbox_preview",
+    "sandbox_test_proposal",
+    "propose",
     "propose_app",
     "propose_changes",
     "get_proposal",
@@ -964,6 +978,55 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                 "url": signed_preview_as(hub, who, sandbox, app, &path, as_person)
                     .unwrap_or_else(|_| format!("{}/", hub.origin())),
             }))
+        }
+        "sandbox_test_proposal" => {
+            let sandbox = s(args, "sandbox")?;
+            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
+            let admin = Principal::Person {
+                id: "sandbox-admin".into(),
+                role: homestead_core::Role::Admin,
+            };
+            let (_, ops_list) = homestead_core::proposal::normalize_proposal_ops(args)?;
+            let op_previews =
+                crate::proposals::preview_ops(&child, &admin, &ops_list).map_err(|e| e.0)?;
+            let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+            if apply {
+                let body = json!({
+                    "title": "Sandbox test proposal",
+                    "summary": "Applied via sandbox_test_proposal",
+                    "ops": ops_list,
+                });
+                let created = crate::proposals::propose(&child, &admin, &body).map_err(|e| e.0)?;
+                let pid = created["id"].as_str().unwrap_or_default().to_string();
+                let payload = child.store.proposal_payload(&pid)?;
+                let applied = crate::proposals::apply_ops_for_test(&child, &admin, &pid, &payload)?;
+                let _ = child.store.decide_proposal(
+                    &pid,
+                    &["open"],
+                    "applied",
+                    &admin.path(),
+                    Some(&applied),
+                    None,
+                );
+                Ok(json!({
+                    "applied": true,
+                    "proposal": format!("proposals/{pid}"),
+                    "ops": op_previews,
+                }))
+            } else {
+                Ok(json!({
+                    "applied": false,
+                    "ops": op_previews,
+                }))
+            }
+        }
+        "propose" => {
+            let body = json!({
+                "title": s(args, "title")?,
+                "summary": args.get("summary").cloned().unwrap_or_else(|| "".into()),
+                "ops": args.get("ops").cloned().unwrap_or(Value::Null),
+            });
+            crate::proposals::propose(hub, who, &body).map_err(|e| e.0)
         }
         "propose_app" | "propose_changes" => {
             let mut body = if name == "propose_app" {

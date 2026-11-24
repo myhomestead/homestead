@@ -758,6 +758,92 @@ fn execute(
     (lines, outcome)
 }
 
+const PURE_COMPUTE_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+const PURE_COMPUTE_TIME_LIMIT: Duration = Duration::from_millis(25);
+
+/// Runs a pure, stateless `js_additive` lens `compute(record)` function in an
+/// isolated QuickJS engine with zero host bindings, a 16 MB memory cap, and a
+/// 25 ms CPU timeout.
+///
+/// Strictly enforces that the returned object only contains keys declared in
+/// `target_fields` (never overwriting or mutating existing source fields).
+pub fn eval_pure_compute(
+    script: &str,
+    target_fields: &[String],
+    record: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>> {
+    let rt = JsRuntime::new().map_err(|e| Error::Internal(format!("js runtime: {e}")))?;
+    rt.set_memory_limit(PURE_COMPUTE_MEMORY_LIMIT);
+    rt.set_max_stack_size(512 * 1024);
+    let started = Instant::now();
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        started.elapsed() > PURE_COMPUTE_TIME_LIMIT
+    })));
+    let ctx = Context::full(&rt).map_err(|e| Error::Internal(format!("js context: {e}")))?;
+
+    // Allow agents to write either `export function compute(record)` or `function compute(record)`.
+    let normalized_script = script
+        .replace("export default function ", "function ")
+        .replace("export function ", "function ")
+        .replace("export const ", "const ")
+        .replace("export let ", "let ");
+
+    let record_json = serde_json::to_string(&Value::Object(record.clone()))
+        .map_err(|e| Error::Internal(format!("serialize record: {e}")))?;
+
+    let raw_out: std::result::Result<Option<String>, String> = ctx.with(|ctx| {
+        if ctx.eval::<(), _>(normalized_script.as_str()).is_err() {
+            return Err(exception_text(&ctx));
+        }
+        let globals = ctx.globals();
+        let compute: Function = globals
+            .get("compute")
+            .map_err(|_| "js_additive script must define a `compute(record)` function".to_string())?;
+        let arg: JsValue = ctx
+            .json_parse(record_json.as_str())
+            .map_err(|_| exception_text(&ctx))?;
+        let result: JsValue = match compute.call((arg,)) {
+            Ok(v) => v,
+            Err(_) => {
+                if started.elapsed() > PURE_COMPUTE_TIME_LIMIT {
+                    return Err(format!(
+                        "js_additive compute() timed out after {} ms",
+                        PURE_COMPUTE_TIME_LIMIT.as_millis()
+                    ));
+                }
+                return Err(exception_text(&ctx));
+            }
+        };
+        if result.is_undefined() || result.is_null() {
+            return Ok(None);
+        }
+        let text = ctx
+            .json_stringify(result)
+            .map_err(|_| exception_text(&ctx))?
+            .and_then(|s| s.to_string().ok());
+        Ok(text)
+    });
+
+    let text = raw_out.map_err(|e| Error::invalid(format!("js_additive compute failed: {e}")))?;
+    let Some(text) = text else {
+        return Ok(serde_json::Map::new());
+    };
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| Error::invalid(format!("js_additive compute returned invalid JSON: {e}")))?;
+    let obj = parsed.as_object().ok_or_else(|| {
+        Error::invalid("js_additive compute() must return a JSON object (or null/undefined)")
+    })?;
+    for key in obj.keys() {
+        if !target_fields.iter().any(|tf| tf == key) {
+            return Err(Error::invalid(format!(
+                "js_additive compute() returned disallowed field \"{key}\" (allowed target_fields: {})",
+                target_fields.join(", ")
+            )));
+        }
+    }
+    Ok(obj.clone())
+}
+
 fn list_params(opts: &Value) -> ListParams {
     let s = |k: &str| opts.get(k).and_then(Value::as_str).map(str::to_string);
     ListParams {
@@ -1689,5 +1775,19 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(slow_done, "slow AI background trigger should eventually succeed");
+    }
+
+    #[test]
+    fn eval_pure_compute_works_and_enforces_target_fields() {
+        let mut rec = serde_json::Map::new();
+        rec.insert("title".into(), json!("Quick Salad"));
+        rec.insert("prep_time".into(), json!("15 min"));
+        let out = eval_pure_compute(
+            "export function compute(r) { return { prep_time_minutes: parseInt(r.prep_time || '0', 10) }; }",
+            &["prep_time_minutes".into()],
+            &rec,
+        )
+        .unwrap();
+        assert_eq!(out.get("prep_time_minutes"), Some(&json!(15)));
     }
 }

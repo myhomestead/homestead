@@ -22,6 +22,7 @@ pub mod examples;
 pub mod feed;
 pub mod filter;
 pub mod ids;
+pub mod lenses;
 pub mod merge;
 pub mod notify;
 pub mod oauth;
@@ -50,5 +51,6 @@ pub use bindings::{
 };
 pub use blob::Blob;
 pub use error::{Error, Result};
+pub use lenses::{CollectionHistoryEntry, LensOp, LensStep, StoredLens};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};

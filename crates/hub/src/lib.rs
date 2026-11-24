@@ -300,7 +300,14 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route(
             "/v1/proposals/{id}",
-            get(proposals::get).post(proposals::method),
+            get(proposals::get)
+                .patch(proposals::amend)
+                .post(proposals::method)
+                .layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/types/{collection}/history",
+            get(proposals::collection_history),
         )
         .route(
             "/sandboxes/{id}/{*rest}",

@@ -32,15 +32,17 @@ use homestead_core::app::decode_files;
 use homestead_core::bindings::{
     self, Binding, CollectionResolution, NewBinding, SchemaMigrationResult,
 };
+use homestead_core::lenses::LensStep;
 use homestead_core::proposal::{
-    diff, editable, Change, Proposal, SchemaMigrationPayload, UpsertBindingPayload,
+    diff, editable, normalize_proposal_ops, AlterCollectionResult, Change, Proposal, ProposalOp,
+    SchemaMigrationPayload, UpsertBindingPayload,
 };
 use homestead_core::{Access, Error, Principal, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::Auth;
-use crate::{ok_json, ops, ApiError, ApiResult, AppState, Hub};
+use crate::{ok_json, ops, runtime, ApiError, ApiResult, AppState, Hub};
 
 fn may_propose(who: &Principal, kind: &str) -> std::result::Result<(), ApiError> {
     let ok = match who {
@@ -73,9 +75,11 @@ fn changes_of(payload: &Value) -> Result<Vec<Change>> {
 
 /// Applies caller-scoped view rules to a proposal before returning it.
 ///
-/// For `upsert_binding` proposals, `preview.sample_projections` is computed
-/// dynamically strictly within `who`'s read permissions and `visible_owners()`,
-/// and cleared to `[]` whenever `who` cannot read `target_collection`.
+/// - For `upsert_binding` previews, `sample_projections` is computed dynamically
+///   strictly within `who`'s read permissions and `visible_owners()`.
+/// - For `alter_collection` op previews, `sample_diffs` is computed dynamically
+///   strictly within `who`'s read permissions and `visible_owners()`, and
+///   cleared to `[]` whenever `who` cannot read that collection.
 pub(crate) fn view_proposal(hub: &Hub, who: &Principal, mut p: Proposal) -> Proposal {
     if p.kind == "upsert_binding" {
         let samples = p
@@ -95,6 +99,55 @@ pub(crate) fn view_proposal(hub: &Hub, who: &Principal, mut p: Proposal) -> Prop
             obj.insert("sample_projections".into(), Value::Array(samples));
         }
     }
+    if let Some(op_previews) = p.preview.get_mut("ops").and_then(Value::as_array_mut) {
+        let owners = who.visible_owners();
+        for op_prev in op_previews.iter_mut() {
+            let op_kind = op_prev.get("op").and_then(Value::as_str).unwrap_or("");
+            if op_kind == "alter_collection" {
+                let coll = op_prev
+                    .get("collection")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let lenses: Vec<LensStep> = op_prev
+                    .get("lenses")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let samples = if !coll.is_empty() && who.can(Access::Read, &coll) {
+                    hub.store
+                        .sample_alter_collection_diffs(
+                            &coll,
+                            &lenses,
+                            5,
+                            owners.as_deref(),
+                            Some(&runtime::eval_pure_compute),
+                        )
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if let Some(obj) = op_prev.as_object_mut() {
+                    obj.insert("sample_diffs".into(), Value::Array(samples));
+                }
+            } else if op_kind == "upsert_binding" {
+                let samples = op_prev
+                    .get("binding")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<NewBinding>(v).ok())
+                    .filter(|nb| who.can(Access::Read, &nb.target_collection))
+                    .and_then(|nb| {
+                        hub.store
+                            .sample_upsert_binding_projections(&nb, 5, owners.as_deref())
+                            .ok()
+                    })
+                    .unwrap_or_default();
+                if let Some(obj) = op_prev.as_object_mut() {
+                    obj.insert("sample_projections".into(), Value::Array(samples));
+                }
+            }
+        }
+    }
     p
 }
 
@@ -107,42 +160,100 @@ pub async fn create(
     ok_json(propose(&hub, &who, &body)?)
 }
 
-/// Makes a proposal. Shared by the API and the MCP tools.
-pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<Value, ApiError> {
-    let kind = body
-        .get("kind")
+/// Amends an `open` proposal (e.g., attaching lenses, additive JS transforms,
+/// or compatibility bindings to a breaking `:syncSchema` proposal) and
+/// recomputes its dry-run preview.
+pub async fn amend(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let body = crate::parse_json(&body)?;
+    let existing = hub.store.proposal(&id)?;
+    if !who.is_admin() && existing.proposer != who.path() {
+        return Err(ApiError(Error::PermissionDenied(
+            "only admins or the proposer can amend an open proposal".into(),
+        )));
+    }
+    if existing.state != "open" {
+        return Err(ApiError(Error::FailedPrecondition(format!(
+            "only open proposals can be amended; proposals/{id} is {}",
+            existing.state
+        ))));
+    }
+    let title = body
+        .get("title")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    may_propose(who, &kind)?;
-    let title = body.get("title").and_then(Value::as_str).unwrap_or("");
-    let summary = body.get("summary").and_then(Value::as_str).unwrap_or("");
-    let (payload, preview) = match kind.as_str() {
-        "app_install" => {
-            let files = decode_files(body)?;
-            let preview = hub.store.preview_install(&files)?;
-            let mut preview_val = serde_json::to_value(preview)
-                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            if let Some(url) = body
-                .get("sandbox_preview_url")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|u| {
-                    !u.is_empty()
-                        && u.len() <= 2048
-                        && (u.starts_with("http://") || u.starts_with("https://"))
-                        && u.contains("--sb")
-                        && u.contains(".apps.")
-                })
-            {
-                preview_val["sandbox_preview_url"] = json!(url);
+        .unwrap_or(&existing.title);
+    let summary = body
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or(&existing.summary);
+    let (kind, ops_list) = normalize_proposal_ops(&body)?;
+    may_propose(&who, &kind)?;
+    let (payload, preview) = build_proposal_payload_and_preview(&hub, &who, &kind, &ops_list, &body)?;
+    let updated = hub
+        .store
+        .amend_proposal(&id, &kind, title, summary, &payload, &preview)?;
+    ok_json(view_proposal(&hub, &who, updated))
+}
+
+/// Returns the schema evolution history for a household collection (backed by
+/// applied proposals and `collection_lenses`).
+pub async fn collection_history(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(collection): Path<String>,
+) -> ApiResult {
+    if !who.is_admin() && !who.can(Access::Read, &collection) && !who.can(Access::Read, "schema") {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "{} can't read schema history for \"{collection}\"",
+            who.path()
+        ))));
+    }
+    // Verify collection exists.
+    hub.store.collection(&collection)?;
+    let schema_version = hub.store.collection_schema_version(&collection)?;
+    let lenses = hub.store.collection_lenses(&collection)?;
+    let history = hub.store.collection_history(&collection)?;
+    ok_json(json!({
+        "collection": collection,
+        "schema_version": schema_version,
+        "lenses": lenses,
+        "history": history,
+    }))
+}
+
+/// Runs dry-run previews for a unified `ops` list without mutating the database.
+/// Shared by `propose`, `amend`, and MCP `sandbox_test_proposal`.
+pub fn preview_ops(
+    hub: &Hub,
+    who: &Principal,
+    ops_list: &[ProposalOp],
+) -> std::result::Result<Vec<Value>, ApiError> {
+    let mut op_previews = Vec::with_capacity(ops_list.len());
+    let mut pending_specs: HashMap<String, homestead_core::Collection> = HashMap::new();
+
+    for op in ops_list {
+        let preview = match op {
+            ProposalOp::AlterCollection {
+                collection,
+                spec,
+                lenses,
+            } => {
+                let prev = hub.store.preview_alter_collection(
+                    collection,
+                    spec,
+                    lenses,
+                    &who.path(),
+                    Some(&runtime::eval_pure_compute),
+                )?;
+                pending_specs.insert(collection.clone(), spec.clone());
+                prev
             }
-            (json!({"files": body["files"]}), preview_val)
-        }
-        "record_changes" => {
-            let changes = changes_of(body)?;
-            for c in &changes {
-                match c {
+            ProposalOp::MutateRecord { change } => {
+                match change {
                     Change::Update { path, .. } | Change::Delete { path } => {
                         let (coll, id) = ops::split_path(path)?;
                         ops::visible(hub, who, coll, id, Access::Read)?;
@@ -151,53 +262,201 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
                         who.check(Access::Read, collection, None)?;
                     }
                 }
+                let mut previews = hub.store.dry_run(std::slice::from_ref(change))?;
+                let mut item = previews.pop().unwrap_or_else(|| json!({}));
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("op".into(), json!("mutate_record"));
+                }
+                item
             }
-            let previews = hub.store.dry_run(&changes)?;
-            (
-                json!({"changes": changes}),
-                json!({"count": previews.len(), "changes": previews}),
-            )
-        }
-        "schema_migration" => {
-            let mut payload: SchemaMigrationPayload =
-                serde_json::from_value(body.clone()).map_err(|e| {
-                    ApiError(Error::invalid(format!(
-                        "schema_migration payload isn't valid: {e}"
-                    )))
-                })?;
-            // Ensure app exists before proposing a migration for it.
-            hub.store.app(&payload.app_id)?;
-            let preview = hub.store.preview_schema_migration(&payload)?;
-            if payload.changes.is_empty() {
-                if let Ok(changes) = serde_json::from_value(preview["changes"].clone()) {
-                    payload.changes = changes;
+            ProposalOp::UpsertBinding { binding } => {
+                if let Some(new_spec) = pending_specs.get(&binding.target_collection) {
+                    // Validate field_map targets against the pending AlterCollection spec.
+                    let valid_fields: std::collections::HashSet<&str> =
+                        new_spec.fields.iter().map(|f| f.name.as_str()).collect();
+                    for target in binding.field_map.values() {
+                        if !target.starts_with("ext.") && !valid_fields.contains(target.as_str()) {
+                            return Err(ApiError(Error::invalid(format!(
+                                "field_map target \"{target}\" must be a field on \"{}\" or ext.<namespace>.<key>",
+                                binding.target_collection
+                            ))));
+                        }
+                    }
+                    let replaces = hub
+                        .store
+                        .resolve_binding(
+                            &binding.app_id,
+                            &binding.app_collection,
+                            Some(binding.schema_version),
+                        )
+                        .ok()
+                        .flatten();
+                    json!({
+                        "op": "upsert_binding",
+                        "binding": binding,
+                        "target_collection": binding.target_collection,
+                        "replaces_binding": replaces,
+                        "sample_projections": [],
+                    })
+                } else {
+                    let mut prev = hub.store.preview_upsert_binding(binding, 0, None)?;
+                    if let Some(obj) = prev.as_object_mut() {
+                        obj.insert("op".into(), json!("upsert_binding"));
+                    }
+                    prev
                 }
             }
-            (
-                serde_json::to_value(&payload)
-                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
-                preview,
-            )
+            ProposalOp::SyncAppSchema { payload } => {
+                hub.store.app(&payload.app_id)?;
+                let mut prev = hub.store.preview_schema_migration(payload)?;
+                if let Some(obj) = prev.as_object_mut() {
+                    obj.insert("op".into(), json!("sync_app_schema"));
+                }
+                prev
+            }
+            ProposalOp::InstallApp {
+                files,
+                sandbox_preview_url,
+            } => {
+                let raw = json!({"files": files});
+                let decoded = decode_files(&raw)?;
+                let preview = hub.store.preview_install(&decoded)?;
+                let mut preview_val = serde_json::to_value(preview)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                if let Some(url) = sandbox_preview_url {
+                    preview_val["sandbox_preview_url"] = json!(url);
+                }
+                if let Some(obj) = preview_val.as_object_mut() {
+                    obj.insert("op".into(), json!("install_app"));
+                }
+                preview_val
+            }
+        };
+        op_previews.push(preview);
+    }
+    Ok(op_previews)
+}
+
+fn build_proposal_payload_and_preview(
+    hub: &Hub,
+    who: &Principal,
+    kind: &str,
+    ops_list: &[ProposalOp],
+    raw_body: &Value,
+) -> std::result::Result<(Value, Value), ApiError> {
+    // If the caller sent a legacy single-kind proposal (no explicit `ops` array),
+    // preserve exact legacy payload and top-level preview keys while also
+    // embedding `ops` so both legacy and unified paths stay cohesive.
+    let is_legacy = raw_body.get("ops").is_none();
+    if is_legacy {
+        match kind {
+            "app_install" => {
+                let files = decode_files(raw_body)?;
+                let preview = hub.store.preview_install(&files)?;
+                let mut preview_val = serde_json::to_value(preview)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                if let Some(url) = raw_body
+                    .get("sandbox_preview_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| {
+                        !u.is_empty()
+                            && u.len() <= 2048
+                            && (u.starts_with("http://") || u.starts_with("https://"))
+                            && u.contains("--sb")
+                            && u.contains(".apps.")
+                    })
+                {
+                    preview_val["sandbox_preview_url"] = json!(url);
+                }
+                return Ok((json!({"files": raw_body["files"]}), preview_val));
+            }
+            "record_changes" => {
+                let changes = changes_of(raw_body)?;
+                for c in &changes {
+                    match c {
+                        Change::Update { path, .. } | Change::Delete { path } => {
+                            let (coll, id) = ops::split_path(path)?;
+                            ops::visible(hub, who, coll, id, Access::Read)?;
+                        }
+                        Change::Create { collection, .. } => {
+                            who.check(Access::Read, collection, None)?;
+                        }
+                    }
+                }
+                let previews = hub.store.dry_run(&changes)?;
+                return Ok((
+                    json!({"changes": changes}),
+                    json!({"count": previews.len(), "changes": previews}),
+                ));
+            }
+            "schema_migration" => {
+                let mut payload: SchemaMigrationPayload =
+                    serde_json::from_value(raw_body.clone()).map_err(|e| {
+                        ApiError(Error::invalid(format!(
+                            "schema_migration payload isn't valid: {e}"
+                        )))
+                    })?;
+                hub.store.app(&payload.app_id)?;
+                let preview = hub.store.preview_schema_migration(&payload)?;
+                if payload.changes.is_empty() {
+                    if let Ok(changes) = serde_json::from_value(preview["changes"].clone()) {
+                        payload.changes = changes;
+                    }
+                }
+                return Ok((
+                    serde_json::to_value(&payload)
+                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
+                    preview,
+                ));
+            }
+            "upsert_binding" => {
+                let nb = parse_upsert_binding_input(raw_body)?;
+                let preview = hub.store.preview_upsert_binding(&nb, 0, None)?;
+                let payload = UpsertBindingPayload { binding: nb };
+                return Ok((
+                    serde_json::to_value(&payload)
+                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
+                    preview,
+                ));
+            }
+            _ => {}
         }
-        "upsert_binding" => {
-            let nb = parse_upsert_binding_input(body)?;
-            // Validate binding metadata without persisting raw record samples
-            // in the database; `view_proposal` populates caller-scoped live
-            // `sample_projections` on every response.
-            let preview = hub.store.preview_upsert_binding(&nb, 0, None)?;
-            let payload = UpsertBindingPayload { binding: nb };
-            (
-                serde_json::to_value(&payload)
-                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
-                preview,
-            )
+    }
+
+    let op_previews = preview_ops(hub, who, ops_list)?;
+    let blast_radius: Vec<Value> = op_previews
+        .iter()
+        .filter_map(|p| p.get("blast_radius").and_then(Value::as_array))
+        .flatten()
+        .cloned()
+        .collect();
+    let payload = json!({ "ops": ops_list });
+    let preview = json!({
+        "ops": op_previews,
+        "op_count": ops_list.len(),
+        "blast_radius": blast_radius,
+    });
+    Ok((payload, preview))
+}
+
+/// Makes a proposal. Shared by the API and the MCP tools.
+pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<Value, ApiError> {
+    if body.get("ops").is_none() {
+        if let Some(raw_kind) = body.get("kind").and_then(Value::as_str) {
+            if matches!(
+                raw_kind,
+                "app_install" | "record_changes" | "schema_migration" | "upsert_binding"
+            ) {
+                may_propose(who, raw_kind)?;
+            }
         }
-        _ => {
-            return Err(ApiError(Error::invalid(
-                "kind must be app_install, record_changes, schema_migration, or upsert_binding",
-            )))
-        }
-    };
+    }
+    let (kind, ops_list) = normalize_proposal_ops(body)?;
+    may_propose(who, &kind)?;
+    let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+    let summary = body.get("summary").and_then(Value::as_str).unwrap_or("");
+    let (payload, preview) = build_proposal_payload_and_preview(hub, who, &kind, &ops_list, body)?;
     let proposal =
         hub.store
             .create_proposal(&kind, title, summary, &who.path(), &payload, &preview)?;
@@ -291,28 +550,33 @@ pub async fn method(
                 ))));
             }
             let payload = hub.store.proposal_payload(id)?;
-            // Pre-validate approve-body overrides for `schema_migration` so typos
+            let is_ops_payload = payload.get("ops").is_some();
+            // Pre-validate approve-body overrides for legacy `schema_migration` so typos
             // return 400 Bad Request and leave the proposal open for retry.
-            let migration_args = if p.kind == "schema_migration" {
+            let migration_args = if !is_ops_payload && p.kind == "schema_migration" {
                 Some(parse_migration_approve_args(&hub, &payload, &body)?)
             } else {
                 None
             };
-            let outcome = match p.kind.as_str() {
-                "app_install" => apply_install(&hub, &who, &payload),
-                "schema_migration" => {
-                    let (mig_payload, explicit_bindings, resolutions) =
-                        migration_args.expect("parsed migration args");
-                    apply_schema_migration(
-                        &hub,
-                        &who,
-                        &mig_payload,
-                        &explicit_bindings,
-                        &resolutions,
-                    )
+            let outcome = if is_ops_payload {
+                apply_ops(&hub, &who, id, &payload)
+            } else {
+                match p.kind.as_str() {
+                    "app_install" => apply_install(&hub, &who, &payload),
+                    "schema_migration" => {
+                        let (mig_payload, explicit_bindings, resolutions) =
+                            migration_args.expect("parsed migration args");
+                        apply_schema_migration(
+                            &hub,
+                            &who,
+                            &mig_payload,
+                            &explicit_bindings,
+                            &resolutions,
+                        )
+                    }
+                    "upsert_binding" => apply_upsert_binding(&hub, &payload),
+                    _ => apply_changes(&hub, &who, &payload),
                 }
-                "upsert_binding" => apply_upsert_binding(&hub, &payload),
-                _ => apply_changes(&hub, &who, &payload),
             };
             let decided = match outcome {
                 Ok(result) => hub.store.decide_proposal(
@@ -367,11 +631,15 @@ pub async fn method(
                 ))));
             }
             let result = p.result.clone().unwrap_or(Value::Null);
-            match p.kind.as_str() {
-                "app_install" => revert_install(&hub, &who, &result)?,
-                "schema_migration" => revert_schema_migration(&hub, &result)?,
-                "upsert_binding" => revert_upsert_binding(&hub, &result)?,
-                _ => revert_changes(&hub, &who, &result)?,
+            if result.get("undo").is_some() {
+                revert_ops(&hub, &who, id, &result)?;
+            } else {
+                match p.kind.as_str() {
+                    "app_install" => revert_install(&hub, &who, &result)?,
+                    "schema_migration" => revert_schema_migration(&hub, &result)?,
+                    "upsert_binding" => revert_upsert_binding(&hub, &result)?,
+                    _ => revert_changes(&hub, &who, &result)?,
+                }
             }
             let done =
                 hub.store
@@ -384,6 +652,120 @@ pub async fn method(
             "no method named \"{other}\""
         )))),
     }
+}
+
+/// Applies a unified `ops: Vec<ProposalOp>` proposal in order, recording a
+/// compact `undo` journal. If any op fails mid-way, all earlier ops are
+/// reverted in reverse order so nothing is left half-applied.
+pub(crate) fn apply_ops_for_test(
+    hub: &Hub,
+    who: &Principal,
+    proposal_id: &str,
+    payload: &Value,
+) -> Result<Value> {
+    apply_ops(hub, who, proposal_id, payload)
+}
+
+fn apply_ops(hub: &Hub, who: &Principal, proposal_id: &str, payload: &Value) -> Result<Value> {
+    let ops_list: Vec<ProposalOp> =
+        serde_json::from_value(payload.get("ops").cloned().unwrap_or(Value::Null))
+            .map_err(|e| Error::Internal(format!("stored proposal ops are invalid: {e}")))?;
+    let actor = format!("proposals/{proposal_id}");
+    let mut undo: Vec<Value> = Vec::with_capacity(ops_list.len());
+
+    for (idx, op) in ops_list.iter().enumerate() {
+        let step: Result<Value> = match op {
+            ProposalOp::AlterCollection {
+                collection,
+                spec,
+                lenses,
+            } => {
+                let res = hub.store.apply_alter_collection(
+                    collection,
+                    spec,
+                    lenses,
+                    Some(proposal_id),
+                    &actor,
+                    Some(&runtime::eval_pure_compute),
+                )?;
+                let data = serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))?;
+                Ok(json!({ "op": "alter_collection", "data": data }))
+            }
+            ProposalOp::MutateRecord { change } => {
+                let res = apply_changes(hub, who, &json!({ "changes": [change] }))?;
+                Ok(json!({ "op": "mutate_record", "data": res }))
+            }
+            ProposalOp::UpsertBinding { binding } => {
+                let payload_val = serde_json::to_value(UpsertBindingPayload {
+                    binding: binding.clone(),
+                })
+                .map_err(|e| Error::Internal(e.to_string()))?;
+                let res = apply_upsert_binding(hub, &payload_val)?;
+                Ok(json!({ "op": "upsert_binding", "data": res }))
+            }
+            ProposalOp::SyncAppSchema { payload } => {
+                let res = apply_schema_migration(
+                    hub,
+                    who,
+                    payload,
+                    &payload.bindings,
+                    &payload.collection_resolutions,
+                )?;
+                Ok(json!({ "op": "sync_app_schema", "data": res }))
+            }
+            ProposalOp::InstallApp { files, .. } => {
+                let res = apply_install(hub, who, &json!({ "files": files }))?;
+                Ok(json!({ "op": "install_app", "data": res }))
+            }
+        };
+
+        match step {
+            Ok(entry) => undo.push(entry),
+            Err(e) => {
+                let rollback_val = json!({ "undo": undo });
+                let _ = revert_ops(hub, who, proposal_id, &rollback_val);
+                return Err(Error::FailedPrecondition(format!(
+                    "op #{idx} failed ({e}); the {} op(s) before it were undone",
+                    undo.len()
+                )));
+            }
+        }
+    }
+
+    Ok(json!({ "undo": undo }))
+}
+
+/// Reverts an applied `ops`-based proposal in reverse order.
+fn revert_ops(hub: &Hub, who: &Principal, proposal_id: &str, result: &Value) -> Result<()> {
+    let entries = result
+        .get("undo")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let revert_actor = format!("proposals/{proposal_id}:revert");
+    for entry in entries.iter().rev() {
+        let op = entry.get("op").and_then(Value::as_str).unwrap_or("");
+        let data = entry.get("data").unwrap_or(&Value::Null);
+        match op {
+            "install_app" => revert_install(hub, who, data)?,
+            "upsert_binding" => revert_upsert_binding(hub, data)?,
+            "sync_app_schema" => revert_schema_migration(hub, data)?,
+            "mutate_record" => revert_changes(hub, who, data)?,
+            "alter_collection" => {
+                let parsed: AlterCollectionResult = serde_json::from_value(data.clone())
+                    .map_err(|e| {
+                        Error::Internal(format!("stored alter_collection result is invalid: {e}"))
+                    })?;
+                hub.store.revert_alter_collection(&parsed, &revert_actor)?;
+            }
+            other => {
+                return Err(Error::Internal(format!(
+                    "unknown undo entry op \"{other}\""
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_install(hub: &Hub, who: &Principal, payload: &Value) -> Result<Value> {

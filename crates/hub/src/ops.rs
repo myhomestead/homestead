@@ -121,7 +121,11 @@ fn visible_raw(
 ) -> Result<Resource> {
     who.check(access, &resolved.scope_collection, None)?;
     check_people_write_guard(who, &resolved.target_collection, access)?;
-    let res = hub.store.get(&resolved.target_collection, id)?;
+    let res = hub.store.get_with_js(
+        &resolved.target_collection,
+        id,
+        Some(&crate::runtime::eval_pure_compute),
+    )?;
     if !who.can_see_owner(&res.owner) {
         return Err(Error::NotFound(format!("{collection}/{id} not found")));
     }
@@ -224,7 +228,11 @@ pub fn list_with_version(
             resolved.target_schema.as_ref(),
         );
     }
-    let mut res = hub.store.list(&resolved.target_collection, &params)?;
+    let mut res = hub.store.list_with_js(
+        &resolved.target_collection,
+        &params,
+        Some(&crate::runtime::eval_pure_compute),
+    )?;
     if resolved.binding.is_some() {
         res.results = res
             .results
@@ -481,7 +489,14 @@ pub fn update_with_version_and_depth(
     }
     let res =
         hub.store
-            .update(&resolved.target_collection, id, translated, if_match, &who.path())?;
+            .update_with_js(
+                &resolved.target_collection,
+                id,
+                translated,
+                if_match,
+                &who.path(),
+                Some(&crate::runtime::eval_pure_compute),
+            )?;
     note(hub, who, &resolved.target_collection, true);
     hub.runtime
         .record_changed_at_depth(hub, "update", &res, who, trigger_depth);
