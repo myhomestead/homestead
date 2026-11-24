@@ -1,6 +1,6 @@
 # Design: App-Defined Schemas, Agent Meshing, and the Homestead App SDK
 
-Status: Approved design — ready for implementation (see [`docs/tasks/README.md`](./tasks/README.md)).
+Status: Implemented (see [`docs/tasks/README.md`](./tasks/README.md)).
 
 ## 1. Core Principles
 

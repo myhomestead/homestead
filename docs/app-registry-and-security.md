@@ -1,6 +1,6 @@
 # Design: GitHub App Registry & App Security Model
 
-Status: Approved design — ready for implementation (see [`docs/tasks/README.md`](./tasks/README.md)).
+Status: Implemented (see [`docs/tasks/README.md`](./tasks/README.md)).
 
 ## 1. Security Model Philosophy
 
