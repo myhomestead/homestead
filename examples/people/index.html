@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>People</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="hs-page hs-stack">
+    <header class="hs-row header-row">
+      <div class="hs-row title-group">
+        <h1>People</h1>
+        <span id="count-pill" class="hs-pill" hidden>0</span>
+      </div>
+      <div class="hs-row header-actions">
+        <span id="live-status" class="hs-pill status-pill">Live sync on</span>
+        <button id="add-primary-btn" class="hs-btn hs-btn-primary small-btn" type="button">+ Add person</button>
+        <div class="menu-wrap">
+          <button
+            id="menu-btn"
+            class="hs-btn icon-btn"
+            type="button"
+            aria-label="More actions"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >⋯</button>
+          <div id="actions-menu" class="actions-menu" role="menu" hidden>
+            <button id="action-import-csv" class="menu-item" type="button" role="menuitem">Import CSV…</button>
+            <button id="action-export-csv" class="menu-item" type="button" role="menuitem">Export CSV…</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <nav class="hs-row tab-bar" aria-label="Views">
+      <button id="tab-people" class="tab-btn active" type="button" aria-pressed="true">People</button>
+      <button id="tab-households" class="tab-btn" type="button" aria-pressed="false">Households</button>
+      <div class="spacer"></div>
+      <button id="favorites-toggle" class="hs-btn small-btn" type="button" aria-pressed="false">★ Favorites</button>
+    </nav>
+
+    <section class="hs-card hs-stack search-card">
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Search
+          <input id="search-input" type="search" placeholder="Search by name, alias, city, email, or phone…" autocomplete="off">
+        </label>
+      </div>
+      <span id="error" class="hs-muted error-text" role="alert"></span>
+    </section>
+
+    <section id="people-view" class="hs-stack">
+      <div id="people-grid" class="card-grid"></div>
+      <p id="people-empty" class="hs-empty" hidden>No people yet. Add family or friends to build your household directory.</p>
+    </section>
+
+    <section id="households-view" class="hs-stack" hidden>
+      <div id="households-grid" class="card-grid"></div>
+      <p id="households-empty" class="hs-empty" hidden>No households yet. Group people who share a home and mailing address.</p>
+    </section>
+  </main>
+
+  <dialog id="person-dialog" class="hs-dialog">
+    <form id="person-form" class="hs-stack" method="dialog">
+      <div class="hs-row header-row">
+        <h2 id="person-dialog-title">Add Person</h2>
+        <button id="person-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <label class="hs-field">
+        Name
+        <input id="pf-name" required autocomplete="off" placeholder="e.g. Sam Rivera">
+      </label>
+      <label class="hs-field">
+        Aliases / nicknames (comma-separated)
+        <input id="pf-aliases" autocomplete="off" placeholder="e.g. Sammy, Uncle Sam">
+      </label>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Email
+          <input id="pf-email" type="email" autocomplete="off" placeholder="sam@example.com">
+        </label>
+        <label class="hs-field grow-field">
+          Phone
+          <input id="pf-phone" type="tel" autocomplete="off" placeholder="(555) 123-4567">
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Birthday
+          <input id="pf-birthday" autocomplete="off" placeholder="YYYY-MM-DD or MM-DD">
+        </label>
+        <label class="hs-field grow-field">
+          Homestead account
+          <select id="pf-account">
+            <option value="">None</option>
+          </select>
+        </label>
+      </div>
+      <label class="hs-field">
+        Notes
+        <textarea id="pf-notes" rows="3" placeholder="Allergies, gift ideas, how you met…"></textarea>
+      </label>
+      <label class="hs-row checkbox-row">
+        <input id="pf-favorite" type="checkbox">
+        <span>Star as favorite</span>
+      </label>
+      <p id="pf-error" class="hs-muted error-text" role="alert"></p>
+      <div class="hs-row dialog-actions">
+        <button id="pf-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="pf-save" class="hs-btn hs-btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="detail-dialog" class="hs-dialog hs-dialog-wide">
+    <div class="hs-stack">
+      <div class="hs-row header-row">
+        <div class="hs-row title-group">
+          <h2 id="detail-name">Person</h2>
+          <button id="detail-fav-btn" class="hs-btn small-btn" type="button" aria-label="Toggle favorite">☆</button>
+        </div>
+        <div class="hs-row">
+          <button id="detail-edit-btn" class="hs-btn small-btn" type="button">Edit</button>
+          <button id="detail-delete-btn" class="hs-btn hs-btn-danger small-btn" type="button">Delete</button>
+          <button id="detail-close" class="hs-btn small-btn" type="button">Close</button>
+        </div>
+      </div>
+
+      <div id="detail-meta" class="hs-stack detail-section"></div>
+
+      <div class="detail-section hs-stack">
+        <div class="hs-row header-row">
+          <h3>Households</h3>
+        </div>
+        <div id="detail-households" class="hs-stack"></div>
+      </div>
+
+      <div class="detail-section hs-stack">
+        <div class="hs-row header-row">
+          <h3>Family &amp; Relationships</h3>
+        </div>
+        <ul id="detail-relationships" class="hs-list"></ul>
+        <p id="detail-relationships-empty" class="hs-muted" hidden>No relationships recorded yet.</p>
+        <form id="add-rel-form" class="hs-row form-row">
+          <label class="hs-field small-field">
+            Relationship
+            <select id="rel-kind">
+              <option value="partner">Partner of</option>
+              <option value="parent">Parent of</option>
+              <option value="child">Child of</option>
+              <option value="sibling">Sibling of</option>
+            </select>
+          </label>
+          <label class="hs-field grow-field">
+            Person
+            <select id="rel-other" required></select>
+          </label>
+          <button class="hs-btn small-btn" type="submit">Add link</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="household-dialog" class="hs-dialog">
+    <form id="household-form" class="hs-stack" method="dialog">
+      <div class="hs-row header-row">
+        <h2 id="household-dialog-title">Add Household</h2>
+        <button id="household-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <label class="hs-field">
+        Household name
+        <input id="hf-name" required autocomplete="off" placeholder="e.g. Rivera Home, Lake Cabin">
+      </label>
+      <div class="hs-field">
+        <span>Members</span>
+        <div id="hf-members" class="members-picker"></div>
+      </div>
+      <label class="hs-field">
+        Address line 1
+        <input id="hf-line1" autocomplete="off" placeholder="123 Maple St">
+      </label>
+      <label class="hs-field">
+        Address line 2
+        <input id="hf-line2" autocomplete="off" placeholder="Apt 4B">
+      </label>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          City
+          <input id="hf-city" autocomplete="off">
+        </label>
+        <label class="hs-field small-field">
+          State / Region
+          <input id="hf-state" autocomplete="off">
+        </label>
+        <label class="hs-field small-field">
+          Postal code
+          <input id="hf-postal" autocomplete="off">
+        </label>
+      </div>
+      <div class="hs-row form-row">
+        <label class="hs-field grow-field">
+          Country
+          <input id="hf-country" autocomplete="off">
+        </label>
+        <label class="hs-field grow-field">
+          Wi-Fi network (SSID)
+          <input id="hf-wifi" autocomplete="off" placeholder="Optional">
+        </label>
+      </div>
+      <p id="hf-error" class="hs-muted error-text" role="alert"></p>
+      <div class="hs-row dialog-actions">
+        <button id="hf-delete" class="hs-btn hs-btn-danger" type="button" hidden>Delete</button>
+        <div class="spacer"></div>
+        <button id="hf-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="hf-save" class="hs-btn hs-btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="import-dialog" class="hs-dialog">
+    <div class="hs-stack">
+      <div class="hs-row header-row">
+        <h2>Import People from CSV</h2>
+        <button id="import-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <p class="hs-muted">
+        Expected columns: <code>name</code> (required), plus optional <code>aliases</code>, <code>email</code>,
+        <code>phone</code>, <code>birthday</code>, <code>partner</code>, <code>household</code>,
+        <code>line1</code>, <code>line2</code>, <code>city</code>, <code>state</code>, <code>postal_code</code>,
+        <code>country</code>, <code>notes</code>.
+      </p>
+      <div class="hs-row">
+        <button id="download-template-btn" class="hs-btn small-btn" type="button">Download CSV template</button>
+      </div>
+      <label class="hs-field">
+        CSV file
+        <input id="import-file" type="file" accept=".csv,text/csv">
+      </label>
+      <p id="import-summary" class="hs-muted" role="status"></p>
+      <div class="hs-row dialog-actions">
+        <button id="import-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="import-submit" class="hs-btn hs-btn-primary" type="button" disabled>Import rows</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="export-dialog" class="hs-dialog">
+    <div class="hs-stack">
+      <div class="hs-row header-row">
+        <h2>Export People to CSV</h2>
+        <button id="export-close" class="hs-btn small-btn" type="button">Close</button>
+      </div>
+      <p class="hs-muted">Download your directory with addresses and partner names joined into a spreadsheet-ready CSV.</p>
+      <label class="hs-row checkbox-row">
+        <input id="export-combine" type="checkbox">
+        <span>Combine household members into one row (great for holiday card mailing lists)</span>
+      </label>
+      <div class="hs-row dialog-actions">
+        <button id="export-cancel" class="hs-btn" type="button">Cancel</button>
+        <button id="export-download" class="hs-btn hs-btn-primary" type="button">Download CSV</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

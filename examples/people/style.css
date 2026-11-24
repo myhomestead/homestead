@@ -1,0 +1,282 @@
+.header-row {
+  justify-content: space-between;
+}
+
+.title-group,
+.header-actions {
+  gap: 8px;
+}
+
+.form-row {
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.grow-field {
+  flex: 2 1 180px;
+}
+
+.small-field {
+  flex: 1 1 120px;
+}
+
+.spacer {
+  flex: 1 1 auto;
+}
+
+.icon-btn {
+  min-width: 44px;
+  padding: 0 12px;
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.small-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 0.875rem;
+}
+
+.tab-bar {
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+
+.tab-btn {
+  min-height: 38px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tab-btn.active {
+  background: var(--accent-soft, #E6F0EC);
+  color: var(--accent, #1F6B52);
+  border-color: var(--accent, #1F6B52);
+}
+
+.menu-wrap {
+  position: relative;
+}
+
+.actions-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 30;
+  min-width: 180px;
+  padding: 6px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 10px 28px rgba(28, 35, 40, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.actions-menu[hidden] {
+  display: none;
+}
+
+.menu-item {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
+.menu-item:hover {
+  background: #F1F3EF;
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  gap: 12px;
+}
+
+.person-card,
+.household-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.person-card:hover,
+.household-card:hover {
+  border-color: var(--accent, #1F6B52);
+}
+
+.card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.star-btn {
+  border: 0;
+  background: transparent;
+  font-size: 1.15rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 4px;
+  color: var(--muted);
+}
+
+.star-btn.starred {
+  color: #D98A1A;
+}
+
+.meta-line {
+  font-size: 0.875rem;
+  color: var(--muted);
+  margin: 0;
+}
+
+.pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.checkbox-row {
+  gap: 8px;
+  align-items: center;
+  cursor: pointer;
+}
+
+.members-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.member-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.detail-section {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.detail-section h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.address-box {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.address-lines {
+  white-space: pre-line;
+  font-size: 0.9rem;
+}
+
+.hs-dialog {
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 20px;
+  background: var(--card);
+  color: var(--ink);
+}
+
+.hs-dialog-wide {
+  width: min(640px, calc(100vw - 24px));
+}
+
+.hs-dialog::backdrop {
+  background: rgba(20, 28, 32, 0.45);
+}
+
+.dialog-actions {
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.error-text {
+  color: var(--danger);
+  font-size: 0.875rem;
+}
+
+.status-pill {
+  font-size: 0.8rem;
+}
+
+.toast-region {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toast {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 0.875rem;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.18);
+}
+
+textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  background: var(--card);
+  color: var(--ink);
+  resize: vertical;
+}

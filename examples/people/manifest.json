@@ -1,0 +1,95 @@
+{
+  "manifest_version": 1,
+  "id": "people",
+  "display_name": "People",
+  "version": "1.0.0",
+  "description": "Keep track of family, friends, households, addresses, and relationships with live sync and CSV import/export.",
+  "schema_version": 1,
+  "collections": [
+    {
+      "name": "contacts",
+      "type_name": "contact",
+      "id_prefix": "ct",
+      "description": "A person tracked by the household (family, friend, or contact)",
+      "fields": [
+        { "name": "name", "kind": "string", "required": true, "description": "Full name" },
+        {
+          "name": "aliases",
+          "kind": "array",
+          "of": { "kind": "string" },
+          "description": "Nicknames, maiden names, or alternate names"
+        },
+        {
+          "name": "account",
+          "kind": "reference",
+          "collection": "people",
+          "description": "Linked Homestead household member account, if they have one"
+        },
+        { "name": "email", "kind": "string", "description": "Email address" },
+        { "name": "phone", "kind": "string", "description": "Phone number" },
+        { "name": "birthday", "kind": "string", "description": "Birthday (YYYY-MM-DD or MM-DD)" },
+        { "name": "notes", "kind": "string", "description": "Additional notes" },
+        { "name": "favorite", "kind": "bool", "description": "Whether this person is starred" }
+      ]
+    },
+    {
+      "name": "households",
+      "type_name": "household",
+      "id_prefix": "hh",
+      "description": "A home shared by a group of people with its mailing address and Wi-Fi network name",
+      "fields": [
+        { "name": "name", "kind": "string", "required": true, "description": "Household name" },
+        {
+          "name": "members",
+          "kind": "array",
+          "of": { "kind": "reference", "collection": "contacts" },
+          "description": "Contacts who belong to this household"
+        },
+        { "name": "line1", "kind": "string", "description": "Street address line 1" },
+        { "name": "line2", "kind": "string", "description": "Street address line 2 (apt, suite)" },
+        { "name": "city", "kind": "string", "description": "City" },
+        { "name": "state", "kind": "string", "description": "State or region" },
+        { "name": "postal_code", "kind": "string", "description": "Postal or ZIP code" },
+        { "name": "country", "kind": "string", "description": "Country" },
+        { "name": "wifi_network", "kind": "string", "description": "Home Wi-Fi network name (SSID)" }
+      ]
+    },
+    {
+      "name": "person_relationships",
+      "type_name": "person_relationship",
+      "id_prefix": "pr",
+      "description": "A family link between two contacts (parent is directional: person_a is parent of person_b; partner and sibling are symmetric)",
+      "fields": [
+        {
+          "name": "person_a",
+          "kind": "reference",
+          "collection": "contacts",
+          "required": true,
+          "description": "First contact (the parent when kind is parent)"
+        },
+        {
+          "name": "person_b",
+          "kind": "reference",
+          "collection": "contacts",
+          "required": true,
+          "description": "Second contact (the child when kind is parent)"
+        },
+        {
+          "name": "kind",
+          "kind": "enum",
+          "values": ["partner", "parent", "sibling"],
+          "required": true,
+          "description": "Relationship kind"
+        }
+      ]
+    }
+  ],
+  "permissions": [
+    "contacts:write",
+    "households:write",
+    "person_relationships:write",
+    "people:read"
+  ],
+  "extensions": [],
+  "pages": { "entry": "index.html" }
+}
