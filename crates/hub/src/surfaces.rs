@@ -380,10 +380,15 @@ const LANDING: &str = r#"<!doctype html>
   <div id="msg" role="status"></div>
 </main>
 <script nonce="__NONCE__">
-  const secret = location.hash.slice(1);
+  const storageKey = "homestead.invite.__INVITE__";
+  let secret = location.hash.slice(1);
+  try {
+    if (secret) sessionStorage.setItem(storageKey, secret);
+    else secret = sessionStorage.getItem(storageKey) || "";
+  } catch {}
   // Works under a path prefix too, as in a sandbox (/sandboxes/sb…/i/…).
   const base = location.pathname.replace(/\/i\/[^/]+$/, "");
-  history.replaceState(null, "", location.pathname);
+  if (location.hash) history.replaceState(null, "", location.pathname);
   const msg = document.getElementById("msg");
   document.getElementById("open").addEventListener("click", async () => {
     msg.textContent = "Opening…";
@@ -396,6 +401,7 @@ const LANDING: &str = r#"<!doctype html>
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) { msg.textContent = body.detail || "This link no longer works. Ask your family for a new one."; return; }
+    try { sessionStorage.removeItem(storageKey); } catch {}
     if (body.share) { location.href = base + "/v1/" + body.share + ":open"; } else { msg.textContent = "Opening your Homestead…"; location.href = (base || "") + "/"; }
   });
 </script>

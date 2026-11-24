@@ -393,6 +393,7 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
                     | "/sw.js"
                     | "/manifest.webmanifest"
                     | "/icon.svg"
+                    | "/apple-touch-icon.png"
                     | "/v1/homestead"
                     | "/v1/sessions/current"
             )

@@ -78,6 +78,8 @@ async fn new_dev_run_and_deploy() {
 
         let files = read_bundle(&app).unwrap();
         assert!(files.contains_key("handlers/hello.js"));
+        assert!(app.join(".gitignore").exists());
+        assert!(!files.contains_key(".gitignore"), "dotfiles stay out of the bundle");
         assert!(!files.contains_key("AGENTS.md") && !files.contains_key("CLAUDE.md"), "agent notes stay out of the bundle");
 
         // Starting from an example renames it, fields and all.
@@ -89,7 +91,7 @@ async fn new_dev_run_and_deploy() {
         assert!(validate(&bundle).is_ok());
         assert!(new_from_example(&dir, "x-app", "nope").is_err());
         let summary = validate(&files).unwrap();
-        assert_eq!(summary[0], "Read events");
+        assert_eq!(summary[0], "Read and change items");
 
         let client = Client::new(&hub, &admin);
         let (state, installed) = dev_install(&client, &app).unwrap();
@@ -100,7 +102,7 @@ async fn new_dev_run_and_deploy() {
 
         let run = dev_run(&client, &app, "hello", json!(null)).unwrap();
         assert_eq!(run["status"], "succeeded", "{run}");
-        assert!(run["result"]["events"].as_array().unwrap().len() > 1, "sample events: {run}");
+        assert!(!run["result"]["items"].as_array().unwrap().is_empty(), "starter items: {run}");
 
         let preview = deploy_preview(&client, &app).unwrap();
         assert_eq!(preview["version"], "0.1.0");
