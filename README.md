@@ -2,54 +2,80 @@
 
 Your family's apps and data, kept at home.
 
-Homestead2 runs on a computer in your house. It keeps the family's data in one
-place, runs personal apps (usually built by an AI agent), and lets the people
-you choose use them. Relatives can open an invite without installing
-anything, as long as you open the front door.
+Homestead2 runs on a computer in your house. It keeps your family's data in one
+place, runs personal apps (ready-made from the registry or built with an AI
+assistant), and lets the people you choose use them. Relatives can open an
+invite without installing anything, as long as you open the front door.
 
-This repo is early. Today it has the core data store, its API and sign-in.
-The desktop app, the relay ("front door"), sharing and agents come next. See
-[docs/architecture.md](docs/architecture.md) for the design.
+## Get started
+
+### Option 1: Desktop app (recommended for families)
+
+Download the native installer for macOS (`.dmg`), Windows (`.msi`/`.exe`), or
+Linux (`.AppImage`/`.deb`) from **GitHub Releases**, or build it from
+[`desktop/`](desktop/README.md).
+
+On first launch, Homestead opens a guided setup wizard in a window—already
+signed in on your computer—to name your Homestead, pick starter apps, connect
+your phone on home Wi-Fi, and set up daily encrypted backups with a recovery
+key.
+
+### Option 2: Run the hub from source
+
+```sh
+cargo run -p homestead-hub -- --db homestead.db --listen 0.0.0.0:8787
+```
+
+On first run it prints a one-time setup link. Open it in your browser to run
+the guided setup wizard. (Use `--listen 127.0.0.1:8787` if you don't want
+phones on your home Wi-Fi to reach it.)
 
 ## Make an app
 
+You can build apps right in the console's **App Studio**, over MCP with an AI
+assistant (see [docs/agents.md](docs/agents.md)), or with the developer CLI:
+
 ```sh
-cargo install --path crates/cli        # puts `homestead` on your PATH
-homestead login --hub http://localhost:8787 --token <admin or builder token>
-homestead new chores && cd chores      # a starter page, handler and manifest
-homestead dev                          # runs it in a sandbox with sample data, reinstalling on save
-homestead run hello                    # runs a handler there
-homestead deploy                       # installs it (admins), or proposes it (agents)
+cargo install --path crates/cli           # puts `homestead` on your PATH
+homestead login --hub http://localhost:8787
+homestead new chores && cd chores         # starter page, handler, schema and manifest
+homestead dev                             # runs in a sandbox, reinstalling on save
+homestead run hello                       # runs a handler there
+homestead deploy                          # installs it (admins), or proposes it (agents)
 ```
 
-Agents do the same over MCP; see [docs/agents.md](docs/agents.md). The full
-app guide is [docs/apps.md](docs/apps.md).
+The full app guide is [docs/apps.md](docs/apps.md).
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
-| `crates/core` | The data store: SQLite, v1 core types, revisions, soft delete, CEL filters |
-| `crates/hub` | `homestead-hub`: the API, sign-in, app runtime, sharing, sandboxes, proposals, MCP, and the console at `/` |
-| `examples` | Working example apps agents start from; tested in a sandbox |
-| `integrations/claude-code` | The Claude Code plugin: `/plugin marketplace add rambleraptor/homestead2`, then `/plugin install homestead@homestead` |
-| `clients/` | The native library for phone, desktop and web apps (`homestead-client`, with Swift and Kotlin bindings): `docs/native-library.md` |
-| `desktop` | The desktop app (Tauri): runs the hub with a tray icon and opens the console. Its own workspace; see `desktop/README.md` |
-| `crates/relay` | `homestead-relay`, the front door: reach a Homestead from anywhere without the relay reading traffic (`docs/frontdoor.md`) |
+| `crates/core` | The data store: SQLite, dynamic app-defined collections, revisions, soft delete, CEL filters |
+| `crates/hub` | `homestead-hub`: the API, sign-in, app runtime, AI service, sharing, sandboxes, proposals, MCP, and the console at `/` |
+| `desktop` | The desktop app (Tauri): runs the hub with a tray icon, Wi-Fi discovery, and opens the console ([`desktop/README.md`](desktop/README.md)) |
+| `crates/relay` | `homestead-relay`, the front door: reach a Homestead from anywhere without the relay reading traffic ([`docs/frontdoor.md`](docs/frontdoor.md)) |
 | `crates/cli` | `homestead`, the developer CLI |
-| `sdk/js` | The JavaScript SDK for app pages, and types for handlers |
-| `docs/` | Architecture and decisions |
+| `examples` | Working example apps (`grocery-list`, `receipts`, `receipt-tagger`, `documents`) |
+| `registry` | Community app registry index and manifests ([`registry/README.md`](registry/README.md)) |
+| `sdk/js` | The JavaScript SDK, shared UI kit, and types for app pages and handlers |
+| `clients/` | Native client library (`homestead-client`) with Swift and Kotlin bindings ([`docs/native-library.md`](docs/native-library.md)) |
+| `integrations/claude-code` | Claude Code plugin: `/plugin marketplace add rambleraptor/homestead2`, then `/plugin install homestead@homestead` |
+| `docs/` | Architecture, app development, front door, backups, AI service, and native app guides |
 
-## Run it
+## Docs
 
-```sh
-cargo run -p homestead-hub -- --db homestead.db --listen 127.0.0.1:8787
-```
+- [Architecture](docs/architecture.md) — how the pieces fit together
+- [Building apps](docs/apps.md) & [App schemas and SDK](docs/app-schemas-and-sdk.md)
+- [AI agents & MCP](docs/agents.md) & [App AI service](docs/app-ai-service.md)
+- [Front door (remote access)](docs/frontdoor.md)
+- [Backups & recovery](docs/backups.md)
+- [App registry & security](docs/app-registry-and-security.md)
+- [Native apps](docs/native-apps.md) & [Native client library](docs/native-library.md)
 
-On first run it prints a one-time setup code and a link to the console that
-sets it up in the browser. Or, by hand: use the code to name the Homestead
-and create the first admin. You get back a short session (1 hour) for adding
-a passkey:
+## Quick API walkthrough
+
+After starting `homestead-hub`, you can also complete setup and interact with
+the API directly:
 
 ```sh
 TOKEN=$(curl -s -X POST localhost:8787/v1/homestead:setup \
@@ -57,51 +83,38 @@ TOKEN=$(curl -s -X POST localhost:8787/v1/homestead:setup \
   -d '{"setup_code":"<code>","homestead_name":"Ellis Homestead",
        "admin_id":"alex","display_name":"Alex"}' | jq -r .token)
 
-# Give an app its own scoped token
-curl -X POST 'localhost:8787/v1/apps?id=shopping' -H "authorization: Bearer $TOKEN" \
+# Install a starter app (which registers its own collections, e.g. grocery_items)
+curl -X POST localhost:8787/v1/apps:installExample \
+  -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"display_name":"Shopping","scopes":["receipts:write"]}'
-APP=$(curl -s -X POST localhost:8787/v1/apps/shopping:issueToken \
-  -H "authorization: Bearer $TOKEN" | jq -r .token)
+  -d '{"id":"grocery-list"}'
 
-# The app creates a receipt
-curl -X POST 'localhost:8787/v1/receipts?id=costco-oct-9' -H "authorization: Bearer $APP" \
+# Create a record in that collection
+curl -X POST 'localhost:8787/v1/grocery_items?id=milk' \
+  -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"merchant":"Costco","purchase_time":"2026-10-09T10:30:00-07:00",
-       "total":{"amount":412.88,"currency_code":"USD"},
-       "ext":{"shopping":{"list":"Weekly groceries"}}}'
-
-# Change it, guarded by the ETag
-curl -X PATCH localhost:8787/v1/receipts/costco-oct-9 -H "authorization: Bearer $TOKEN" \
-  -H 'content-type: application/merge-patch+json' -H 'if-match: "r1"' \
-  -d '{"ext":{"finance":{"category":"Groceries"}}}'
+  -d '{"item":"Milk","aisle":"Dairy","checked":false}'
 
 # Search with a CEL filter
-curl -G localhost:8787/v1/receipts -H "authorization: Bearer $TOKEN" \
-  --data-urlencode 'filter=merchant == "Costco" && total.amount > 100' \
-  --data-urlencode 'order_by=-purchase_time'
+curl -G localhost:8787/v1/grocery_items -H "authorization: Bearer $TOKEN" \
+  --data-urlencode 'filter=aisle == "Dairy"'
 
-# History, delete and restore
-curl localhost:8787/v1/receipts/costco-oct-9/revisions -H "authorization: Bearer $TOKEN"
-curl -X DELETE localhost:8787/v1/receipts/costco-oct-9 -H "authorization: Bearer $TOKEN"
-curl -X POST localhost:8787/v1/receipts/costco-oct-9:undelete -H "authorization: Bearer $TOKEN"
+# History, soft delete, and restore
+curl localhost:8787/v1/grocery_items/milk/revisions -H "authorization: Bearer $TOKEN"
+curl -X DELETE localhost:8787/v1/grocery_items/milk -H "authorization: Bearer $TOKEN"
+curl -X POST localhost:8787/v1/grocery_items/milk:undelete -H "authorization: Bearer $TOKEN"
 ```
-
-Passkeys need a browser or the desktop app. The tests in
-`crates/hub/tests/api.rs` run the whole flow with a software passkey.
 
 ## Test
 
 ```sh
 cargo test
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## API
 
-The API follows the [AEP](https://aep.dev) standard, so AEP's own CLI,
-Terraform provider and MCP server should work with it. That last point is
-still to be tested.
+The API follows the [AEP](https://aep.dev) standard.
 
 | Method | Route |
 | --- | --- |
@@ -139,5 +152,6 @@ Files:
 
 Send tokens as `Authorization: Bearer <token>`.
 
-Collections: `people`, `photos`, `events`, `receipts`, `transactions`,
-`places`, `documents`. Errors are RFC 9457 problem details.
+Built-in platform resources are `people` and `blobs`; apps declare their own
+collections dynamically in `manifest.json`. Errors are RFC 9457 problem
+details.

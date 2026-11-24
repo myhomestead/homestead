@@ -359,7 +359,20 @@ pub fn new_app(dir: &Path, id: &str) -> Result<PathBuf> {
         "display_name": name,
         "version": "0.1.0",
         "description": "What this app does, in a sentence.",
-        "permissions": ["events:read"],
+        "schema_version": 1,
+        "collections": [
+            {
+                "name": "items",
+                "type_name": "item",
+                "id_prefix": "it",
+                "description": format!("Items tracked by {name}"),
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "done", "kind": "bool"}
+                ]
+            }
+        ],
+        "permissions": ["items:write"],
         "pages": {"entry": "index.html"},
         "handlers": [{"id": "hello", "file": "handlers/hello.js"}]
     });
@@ -374,12 +387,17 @@ pub fn new_app(dir: &Path, id: &str) -> Result<PathBuf> {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{name}</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main>
+  <main class="hs-container">
     <h1>{name}</h1>
-    <ul id="events"></ul>
+    <form id="add-form" class="hs-row">
+      <input id="title" placeholder="Add an item…" required>
+      <button type="submit" class="hs-btn hs-btn-primary">Add</button>
+    </form>
+    <ul id="items"></ul>
   </main>
   <script type="module" src="app.js"></script>
 </body>
@@ -392,31 +410,54 @@ pub fn new_app(dir: &Path, id: &str) -> Result<PathBuf> {
             r#"import { connect } from "/_homestead/sdk.js";
 
 const homestead = await connect();
-const { results } = await homestead.records.list("events", { order_by: "start_time", max_page_size: 20 });
-const list = document.getElementById("events");
-for (const event of results) {
-  const item = document.createElement("li");
-  item.textContent = `${event.title} · ${new Date(event.start_time).toLocaleString()}`;
-  list.append(item);
+const list = document.getElementById("items");
+const form = document.getElementById("add-form");
+const input = document.getElementById("title");
+
+async function render() {
+  const { results } = await homestead.records.list("items", { max_page_size: 50 });
+  list.replaceChildren(
+    ...results.map((record) => {
+      const li = document.createElement("li");
+      li.textContent = record.title;
+      return li;
+    }),
+  );
 }
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const title = input.value.trim();
+  if (!title) return;
+  await homestead.records.create("items", { title, done: false });
+  input.value = "";
+  await render();
+});
+
+await render();
 "#
             .to_string(),
         ),
         (
             "style.css",
-            "body { font: 17px/1.5 system-ui, sans-serif; margin: 0; }\nmain { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }\n".to_string(),
+            "main { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }\n#add-form { display: flex; gap: 0.5rem; margin-bottom: 1rem; }\n#add-form input { flex: 1; }\n".to_string(),
         ),
         (
             "handlers/hello.js",
             r#"// Runs in the hub's sandbox. Try: homestead run hello
 function run(event) {
-  const { results } = homestead.records.list("events", { max_page_size: 5 });
-  homestead.log(`there are at least ${results.length} events`);
-  return { event: event.type, events: results.map((e) => e.title) };
+  let { results } = homestead.records.list("items", { max_page_size: 20 });
+  if (results.length === 0) {
+    const created = homestead.records.create("items", { title: "Hello from Homestead", done: false });
+    results = [created];
+  }
+  homestead.log(`found ${results.length} item(s)`);
+  return { event: event.type, items: results.map((item) => item.title) };
 }
 "#
             .to_string(),
         ),
+        (".gitignore", ".homestead-dev.json\n".to_string()),
     ]);
     for (path, content) in files {
         let p = root.join(path);

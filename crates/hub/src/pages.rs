@@ -686,6 +686,7 @@ const CONSOLE_HTML: &str = include_str!("../console/index.html");
 const CONSOLE_JS: &str = include_str!("../console/app.js");
 const CONSOLE_CSS: &str = include_str!("../console/style.css");
 const CONSOLE_SW: &str = include_str!("../console/sw.js");
+const CONSOLE_APPLE_TOUCH_ICON: &[u8] = include_bytes!("../console/apple-touch-icon.png");
 
 /// The console: the hub's own pages for running your Homestead, at `/`.
 fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
@@ -718,6 +719,20 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
             .homestead_accent_color()
             .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
         return Some(icon_svg_response(&name, accent));
+    }
+    if path == "/apple-touch-icon.png" {
+        let mut res = (StatusCode::OK, CONSOLE_APPLE_TOUCH_ICON).into_response();
+        let h = res.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/png"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Some(res);
     }
     let (body, kind) = match path {
         "/" | "/index.html" => (CONSOLE_HTML, "text/html; charset=utf-8"),
