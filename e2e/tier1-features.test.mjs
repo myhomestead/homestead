@@ -2958,31 +2958,29 @@ describe('Task 14 — Wi-Fi Discovery & Desktop Installers', () => {
     );
   });
 
-  it('homestead-client discovery.rs and desktop/src/main.rs implement Wi-Fi discovery and stay-awake tray toggle', () => {
+  it('homestead-client discovery.rs and desktop-macos implement Wi-Fi discovery and stay-awake menu bar toggle', () => {
     const discPath = path.join(REPO_ROOT, 'clients/homestead-client/src/discovery.rs');
     assert.ok(fs.existsSync(discPath), 'missing clients/homestead-client/src/discovery.rs');
     const discSrc = fs.readFileSync(discPath, 'utf8');
     assert.ok(discSrc.includes('discover_local_homesteads'));
     assert.ok(discSrc.includes('DiscoveredHomestead'));
 
-    const desktopMain = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/main.rs'), 'utf8');
-    assert.ok(desktopMain.includes('Keep awake while plugged in'));
-    assert.ok(desktopMain.includes('desktop-prefs.json'));
-    assert.match(desktopMain, /caffeinate|systemd-inhibit/);
+    const hubProc = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/HubProcess.swift'), 'utf8');
+    const menuBar = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/MenuBarView.swift'), 'utf8');
+    assert.ok(menuBar.includes('Keep Mac awake while plugged in'));
+    assert.match(hubProc, /caffeinate/);
   });
 
-  it('.github/workflows/desktop-release.yml defines native macOS/Windows/Linux Tauri releases and desktop/README.md documents Wi-Fi', () => {
+  it('.github/workflows/desktop-release.yml builds native macOS SwiftUI release and desktop-macos/README.md documents Wi-Fi', () => {
     const wfPath = path.join(REPO_ROOT, '.github/workflows/desktop-release.yml');
     assert.ok(fs.existsSync(wfPath), 'missing .github/workflows/desktop-release.yml');
     const yml = fs.readFileSync(wfPath, 'utf8');
-    assert.ok(yml.includes('tauri-apps/tauri-action'));
+    assert.ok(yml.includes('desktop-macos/build-app.sh'));
     assert.ok(yml.includes('macos-latest'));
-    assert.ok(yml.includes('windows-latest'));
-    assert.match(yml, /ubuntu-/);
     assert.equal(/docker/i.test(yml), false);
 
-    const readme = fs.readFileSync(path.join(REPO_ROOT, 'desktop/README.md'), 'utf8');
-    assert.match(readme, /Wi-Fi|LAN|\.local/i);
+    const readme = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/README.md'), 'utf8');
+    assert.match(readme, /Wi-Fi|LAN/i);
   });
 });
 

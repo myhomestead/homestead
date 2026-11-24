@@ -2709,11 +2709,12 @@ describe('Task 14 Boundaries — Wi-Fi Discovery, Desktop & Zero-Docker', () => 
     }
   });
 
-  it('desktop/src/main.rs handles missing OS inhibitor cleanly and terminates inhibitor child on Quit', () => {
-    const src = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/main.rs'), 'utf8');
-    assert.match(src, /kill\(\)/, 'desktop/src/main.rs must terminate child inhibitor process');
-    assert.match(src, /"quit"/, 'desktop/src/main.rs must handle Quit tray action');
-    assert.match(src, /desktop-prefs\.json/, 'desktop/src/main.rs must persist desktop-prefs.json');
+  it('desktop-macos handles stay-awake cleanup and terminates child processes on Quit', () => {
+    const hubProc = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/HubProcess.swift'), 'utf8');
+    const menuBar = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/MenuBarView.swift'), 'utf8');
+    assert.match(hubProc, /terminate\(\)/, 'HubProcess.swift must terminate child processes');
+    assert.match(menuBar, /Quit Homestead/, 'MenuBarView.swift must handle Quit menu action');
+    assert.match(hubProc, /caffeinate/, 'HubProcess.swift must use caffeinate for stay-awake');
   });
 
   it('clients/homestead-client/src/discovery.rs clamps timeout 200..=5000 and guards DNS compression pointers', () => {

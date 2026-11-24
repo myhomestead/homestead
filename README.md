@@ -32,15 +32,14 @@ anything, whenever you choose to open the front door.
 
 ## Quick Start
 
-### For families — Desktop app (recommended)
+### For families — macOS Desktop app (recommended)
 
-1. Download the native installer for **macOS** (`.dmg`), **Windows**
-   (`.msi`/`.exe`), or **Linux** (`.AppImage`/`.deb`) from **GitHub Releases**
-   (or build from [`desktop/`](desktop/README.md)).
-2. Open **Homestead**. It runs in your tray and opens a guided setup wizard
-   already signed in on your computer.
-3. Follow the 4 steps to name your Homestead, pick starter apps, scan a QR code
-   on your phone, and save your encrypted backup & emergency recovery key.
+1. Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
+   [`desktop-macos/`](desktop-macos/README.md)).
+2. Open **Homestead**. It runs in your menu bar and opens a native Setup
+   Assistant already signed in on your Mac.
+3. Enter your name, optionally install starter apps, scan a QR code on your
+   phone, and save your encrypted backup & recovery key.
 
 👉 Read the full **[Getting Started Guide](docs/getting-started.md)** and
 **[User Guide](docs/guide.md)**.
@@ -108,7 +107,7 @@ Using **Claude Code**? Install the built-in plugin:
 | --- | --- |
 | `crates/core` | SQLite data store: dynamic app-defined collections, revisions, soft delete, CEL filters, bindings |
 | `crates/hub` | `homestead-hub`: AEP REST API, passkey & invite auth, QuickJS app runtime, AI service, sharing, sandboxes, proposals, MCP, and console UI at `/` |
-| `desktop` | Tauri desktop app: runs the hub with a tray icon, sleep inhibition, mDNS Wi-Fi discovery, and opens the console ([`desktop/README.md`](desktop/README.md)) |
+| `desktop-macos` | Native SwiftUI macOS menu-bar app & Setup Assistant wrapping `homestead-hub` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
 | `crates/relay` | `homestead-relay`: zero-knowledge TLS relay ("front door") for reaching your Homestead from anywhere |
 | `crates/cli` | `homestead`: developer CLI for scaffolding, sandbox dev loops, deployment, and registry publishing |
 | `examples` | Working starter apps (`grocery-list`, `receipts`, `receipt-tagger`, `documents`) |

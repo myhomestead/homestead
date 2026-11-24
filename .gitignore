@@ -5,4 +5,5 @@ target/
 *.db-wal
 *.db.files/
 *.local-key
-desktop/gen/
+desktop-macos/.build/
+desktop-macos/build/
