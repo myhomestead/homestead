@@ -24,7 +24,7 @@ struct SetupAssistantView: View {
                 footerBar
             }
         }
-        .frame(width: 540, height: 480)
+        .frame(width: 540, height: 520)
         .background(.windowBackground)
         .sheet(isPresented: $showRestoreSheet) {
             RestoreBackupSheet {
@@ -157,7 +157,7 @@ struct SetupAssistantView: View {
         case .welcome: return "Continue"
         case .apps: return "Continue"
         case .phone: return "Continue"
-        case .backups: return "Done"
+        case .backups: return "Open Homestead"
         }
     }
 
@@ -208,6 +208,7 @@ struct SetupAssistantView: View {
             appState.stopPhonePolling()
             await appState.refreshDashboardData()
             dismissWindow(id: "setup")
+            appState.openWebConsole()
         }
     }
 }
@@ -219,27 +220,40 @@ private struct WelcomeStepView: View {
     @Binding var errorMessage: String?
 
     var body: some View {
-        VStack(spacing: 20) {
-            Spacer(minLength: 8)
+        VStack(spacing: 18) {
+            VStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(red: 0.18, green: 0.44, blue: 0.31).gradient)
+                        .frame(width: 52, height: 52)
+                    Image(systemName: "house.fill")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(.white)
+                }
+                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color(red: 0.18, green: 0.44, blue: 0.31).gradient)
-                    .frame(width: 64, height: 64)
-                Image(systemName: "house.fill")
-                    .font(.system(size: 28, weight: .medium))
-                    .foregroundStyle(.white)
-            }
-            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-
-            VStack(spacing: 6) {
-                Text("Set Up Your Homestead")
+                Text("Welcome to Homestead")
                     .font(.title2.weight(.semibold))
-                Text("Your family's apps and data stay right here on this Mac.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
             }
+
+            VStack(alignment: .leading, spacing: 12) {
+                WelcomeFeatureRow(
+                    symbol: "lock.shield",
+                    title: "Private to your home",
+                    detail: "Everything lives on this Mac — no cloud accounts or subscriptions."
+                )
+                WelcomeFeatureRow(
+                    symbol: "square.grid.2x2",
+                    title: "Apps that share data",
+                    detail: "Install starter apps, or create your own in App Studio, on one shared family database."
+                )
+                WelcomeFeatureRow(
+                    symbol: "iphone",
+                    title: "Instant on every phone",
+                    detail: "Scan one code on Wi-Fi to open your apps from any phone, no passwords."
+                )
+            }
+            .frame(maxWidth: 420, alignment: .leading)
 
             Form {
                 TextField("Your name", text: $appState.adminName, prompt: Text("Alex"))
@@ -249,7 +263,7 @@ private struct WelcomeStepView: View {
             }
             .formStyle(.grouped)
             .scrollDisabled(true)
-            .frame(maxWidth: 380)
+            .frame(maxWidth: 420)
 
             if let errorMessage {
                 Text(errorMessage)
@@ -257,11 +271,36 @@ private struct WelcomeStepView: View {
                     .foregroundStyle(.red)
             }
 
-            Spacer()
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 28)
-        .padding(.top, 20)
+        .padding(.top, 22)
         .frame(maxWidth: .infinity)
+    }
+}
+
+private struct WelcomeFeatureRow: View {
+    let symbol: String
+    let title: String
+    let detail: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 24, alignment: .center)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -272,11 +311,11 @@ private struct StarterAppsStepView: View {
     @Binding var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Add Starter Apps")
                     .font(.title2.weight(.semibold))
-                Text("Optional — install what you want now, or add apps anytime later.")
+                Text("Pick one or two so something is ready the moment you connect your phone.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -349,6 +388,14 @@ private struct StarterAppsStepView: View {
                 .padding(.horizontal, 28)
             }
 
+            Label(
+                "Want something specific for your family? You can build custom apps in App Studio anytime.",
+                systemImage: "sparkles"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 28)
+
             if let errorMessage {
                 Text(errorMessage)
                     .font(.footnote)
@@ -356,7 +403,7 @@ private struct StarterAppsStepView: View {
                     .padding(.horizontal, 28)
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
         }
         .task {
             if appState.catalog.isEmpty {
@@ -393,7 +440,7 @@ private struct ConnectPhoneStepView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Phone Connected")
                             .font(.headline)
-                        Text("\(device) is now signed in to your Homestead.")
+                        Text(connectedDetail(for: device))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
@@ -624,6 +671,10 @@ private struct BackupsStepView: View {
                         get: { appState.launchAtLogin },
                         set: { appState.toggleLaunchAtLogin($0) }
                     ))
+                } footer: {
+                    Label("Homestead stays running quietly in your menu bar.", systemImage: "house.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
             .formStyle(.grouped)
