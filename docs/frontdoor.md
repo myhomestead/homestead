@@ -77,6 +77,32 @@ Let's Encrypt account is kept in the hub's settings, and `GET /v1/homestead`
 exposes the recommended `front_door.caa_record` so DNS can pin issuance to
 only this hub's ACME account.
 
+## Optional mTLS (device certificates)
+
+For relay front doors (where the hub terminates TLS directly), you can turn on
+**optional mutual TLS** (`PATCH /v1/homestead/front-door` with
+`{"mtls": "required"}`, home-network only). When enabled, any remote visitor
+must present a non-revoked client certificate signed by this Homestead's
+dedicated Client-Auth CA (`mtls_ca_key_pem`, kept in the `0600` front-door
+sidecar) during the TLS handshake before any HTTP request reaches the hub.
+
+- **Native apps (`homestead-client`), CLI, and MCP:** enroll automatically when
+  signing in on the home network. Once an app has household approval and a
+  non-guest role, it generates a keypair locally (the private key never leaves
+  the device), sends a CSR to `POST /v1/sessions/current:issueClientCert`, and
+  presents the signed cert automatically over the front door.
+- **Web browsers / PWAs:** on Home Wi-Fi, click **Enable remote browser access**
+  under **Settings → Remote access & front door** to download an Apple
+  `.mobileconfig` profile (iOS/iPadOS/macOS) or password-protected `.p12`
+  bundle (Chrome/Firefox/Windows/Android/Linux).
+- **Instant revocation:** revoking a cert
+  (`DELETE /v1/homestead/front-door/client-certs/{id}`), disconnecting an app
+  (`POST /oauth/revoke`), deleting an app, or calling `:revokeAllAccess`
+  immediately invalidates the cert on the next TLS handshake.
+- **Safety guard:** turning `mtls` to `required` requires at least one active
+  enrolled certificate first and is only available for relay front doors
+  (Cloudflare Tunnel terminates TLS at Cloudflare's edge).
+
 ## Through Cloudflare instead
 
 The console can set up a Cloudflare Tunnel instead of a relay. It's free

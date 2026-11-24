@@ -4718,11 +4718,13 @@ async function frontDoorView(query) {
     state.fdProvider = "shared";
     state.fdPrefillUri = deepRelay;
   }
-  const [fd, ts, lanHttps] = await Promise.all([
+  const [fd, ts, lanHttps, clientCertsResp] = await Promise.all([
     api("GET", "homestead/front-door"),
     api("GET", "homestead/tailscale").catch(() => null),
     api("GET", "homestead/lan-https").catch(() => null),
+    api("GET", "homestead/front-door/client-certs").catch(() => ({ results: [] })),
   ]);
+  const clientCerts = (clientCertsResp && clientCertsResp.results) || [];
   const job = fd.job || {};
   const parts = [h("p", {}, h("a", { href: "#/settings" }, "← Settings")), h("h1", {}, "Remote access & front door")];
   parts.push(h("p", { class: "muted" }, "Choose how family and guests reach your Homestead—at home on Wi-Fi, over Tailscale, or from anywhere through a front door."));
@@ -4905,6 +4907,101 @@ async function frontDoorView(query) {
         ? h("div", { class: "banner warn", style: "margin-top: 10px" }, `Remote admin temporarily unlocked until ${when(fd.remote_admin_until)} (sensitive actions still require passkey confirmation).`)
         : null,
       policyOut));
+
+    const mtlsVal = fd.mtls || "off";
+    const mtlsSupported = !!fd.mtls_supported;
+    const mtlsSel = h("select", { disabled: remoteBlocked || !mtlsSupported },
+      h("option", { value: "off", selected: mtlsVal === "off" }, "Off (Default — standard HTTPS + passkeys)"),
+      h("option", { value: "required", selected: mtlsVal === "required" }, "Required (Only enrolled apps and browsers can complete the TLS handshake)"));
+    const mtlsOut = h("div");
+    const certLabelIn = h("input", { value: "This browser", placeholder: "Device or browser name" });
+    const certDownloadOut = h("div");
+
+    const triggerBase64Download = (b64, filename, contentType) => {
+      const raw = atob(b64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const blob = new Blob([bytes], { type: contentType || "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
+
+    const enrollBrowser = (format) => action(async () => {
+      const r = await api("POST", "sessions/current:issueClientCert", {
+        format,
+        label: certLabelIn.value.trim() || "This browser",
+      });
+      triggerBase64Download(r.bundle_base64, r.filename, r.content_type);
+      const note = format === "mobileconfig"
+        ? h("div", { class: "banner", style: "margin-top: 10px" },
+            h("strong", {}, `Downloaded ${r.filename}.`),
+            " Open it in Settings (iOS/iPadOS) or System Settings → Profiles (macOS) to install.")
+        : h("div", { class: "banner", style: "margin-top: 10px" },
+            h("strong", {}, `Downloaded ${r.filename}.`),
+            " Import it into your browser or OS keychain using this one-time passphrase: ",
+            h("code", {}, r.passphrase));
+      certDownloadOut.replaceChildren(note);
+    });
+
+    const certRows = clientCerts.length
+      ? h("ul", { class: "list", style: "margin-top: 10px" }, ...clientCerts.map((c) =>
+          h("li", { class: "row", style: "justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap" },
+            h("div", {},
+              h("strong", {}, c.label),
+              " ",
+              h("span", { class: "pill" }, c.kind === "app" ? "App" : "Browser"),
+              " ",
+              h("span", { class: c.active ? "pill" : "pill warn" }, c.active ? "Active" : (c.revoke_time ? "Revoked" : "Expired")),
+              h("div", { class: "muted", style: "font-size: 12px" },
+                `${c.person}${c.app_id ? ` · ${c.app_id}` : ""} · expires ${when(c.expire_time)}${c.last_used_time ? ` · last used ${when(c.last_used_time)}` : ""}`)),
+            c.active
+              ? h("button", {
+                  class: "danger",
+                  onclick: action(async () => {
+                    await api("DELETE", `homestead/front-door/client-certs/${encodeURIComponent(c.id)}`);
+                    route();
+                  }),
+                }, "Revoke")
+              : null)))
+      : h("p", { class: "muted", style: "margin-top: 8px" }, "No device certificates enrolled yet.");
+
+    parts.push(h("div", { class: "card" },
+      h("h2", { style: "margin-top: 0" }, "Device certificates (mTLS)"),
+      h("p", { class: "muted", style: "margin-top: 0" }, "Optional transport-level lock for the relay front door. Native apps enroll automatically when they sign in on your home Wi-Fi; browsers can install a profile below. Enroll at least one device before turning requirement on."),
+      !mtlsSupported
+        ? h("p", { class: "muted" }, "mTLS requires the relay front door. Cloudflare Tunnel terminates TLS at Cloudflare's edge.")
+        : null,
+      label("Require device certificate on front door", mtlsSel),
+      !remoteBlocked && mtlsSupported
+        ? h("div", { class: "row" },
+            h("button", {
+              class: "primary",
+              onclick: action(async () => {
+                await api("PATCH", "homestead/front-door", { mtls: mtlsSel.value });
+                mtlsOut.replaceChildren(h("p", { class: "muted" }, "Saved."));
+                route();
+              }),
+            }, "Save mTLS setting"))
+        : null,
+      mtlsOut,
+      !remoteBlocked && mtlsSupported
+        ? h("div", { style: "margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border, #ddd)" },
+            h("h3", { style: "margin: 0 0 6px" }, "Enable remote browser access"),
+            h("p", { class: "muted", style: "margin: 0 0 8px" }, "Download a device certificate for this browser while on your home Wi-Fi."),
+            label("Device label", certLabelIn),
+            h("div", { class: "row" },
+              h("button", { onclick: enrollBrowser("mobileconfig") }, "Download Apple profile (.mobileconfig)"),
+              h("button", { onclick: enrollBrowser("p12") }, "Download certificate (.p12)")),
+            certDownloadOut)
+        : null,
+      h("h3", { style: "margin: 14px 0 4px" }, `Enrolled devices (${fd.active_client_certs || 0} active)`),
+      certRows));
 
     show(...parts);
     return;

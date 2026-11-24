@@ -26,6 +26,9 @@ pub async fn get(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
     let settings = Settings::load(&hub)?;
     let policy = crate::frontdoor_policy::PolicyMode::load(&hub);
+    let mtls = crate::frontdoor_mtls::MtlsMode::load(&hub);
+    let active_client_certs = hub.store.active_client_cert_count()?;
+    let mtls_supported = settings.as_ref().is_some_and(|s| s.kind == "relay");
     ok_json(json!({
         "path": "homestead/front-door",
         "kind": settings.as_ref().map(|s| s.kind.clone()),
@@ -33,6 +36,9 @@ pub async fn get(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         "active_origin": hub.origin(),
         "status": hub.front_door.status(),
         "policy": policy.as_str(),
+        "mtls": mtls.as_str(),
+        "mtls_supported": mtls_supported,
+        "active_client_certs": active_client_certs,
         "remote_admin_until": hub.front_door_policy.remote_admin_until(),
         "caa_record": crate::frontdoor::caa_record_for(&hub),
         "job": hub.front_door.job.lock().expect("front door lock").clone(),
@@ -42,7 +48,8 @@ pub async fn get(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
 }
 
 /// `PATCH /v1/homestead/front-door`: updates front-door security policy
-/// (`apps_and_shares`, `shares_only`, or `full_remote`). Home-network only.
+/// (`apps_and_shares`, `shares_only`, or `full_remote`) and optional mTLS
+/// enforcement (`off` or `required`). Home-network only.
 pub async fn update_policy(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -66,6 +73,30 @@ pub async fn update_policy(
             &who.path(),
             "front_door.policy",
             &format!("homestead/front-door:{}", mode.as_str()),
+        )?;
+    }
+    if let Some(raw_mtls) = body.get("mtls").and_then(Value::as_str) {
+        let mode = crate::frontdoor_mtls::MtlsMode::parse(raw_mtls)?;
+        if mode == crate::frontdoor_mtls::MtlsMode::Required {
+            if let Some(settings) = Settings::load(&hub)? {
+                if settings.kind != "relay" {
+                    return Err(ApiError(Error::invalid(
+                        "mTLS requires the relay front door; Cloudflare Tunnel terminates TLS at Cloudflare's edge",
+                    )));
+                }
+            }
+            if hub.store.active_client_cert_count()? == 0 {
+                return Err(ApiError(Error::invalid(
+                    "enroll at least one device or browser certificate on your home network before requiring mTLS",
+                )));
+            }
+        }
+        hub.store
+            .put_setting(crate::frontdoor_mtls::SETTING_MTLS, mode.as_str())?;
+        hub.store.log_auth(
+            &who.path(),
+            "front_door.mtls",
+            &format!("homestead/front-door:mtls:{}", mode.as_str()),
         )?;
     }
     get(State(hub), Auth(who)).await

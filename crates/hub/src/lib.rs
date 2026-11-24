@@ -26,6 +26,7 @@ pub mod frontdoor;
 pub use homestead_core::examples;
 pub mod appclients;
 pub mod frontdoor_api;
+pub mod frontdoor_mtls;
 pub mod frontdoor_policy;
 pub mod harnesses;
 pub mod hosts;
@@ -116,6 +117,18 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/homestead/front-door:remove",
             post(frontdoor_api::remove),
+        )
+        .route(
+            "/v1/homestead/front-door/client-certs",
+            get(frontdoor_mtls::list_client_certs),
+        )
+        .route(
+            "/v1/homestead/front-door/client-certs/{id}",
+            delete(frontdoor_mtls::revoke_client_cert),
+        )
+        .route(
+            "/v1/sessions/current:issueClientCert",
+            post(frontdoor_mtls::issue_client_cert),
         )
         .route("/v1/homestead/tailscale", get(tailscale::get))
         .route(

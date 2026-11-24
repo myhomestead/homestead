@@ -193,7 +193,58 @@ pub(crate) fn finish(h: &Homestead, callback: &str) -> Result<()> {
     // A different Homestead's copy doesn't belong here.
     h.cache.reset_for(&pending.hub)?;
     h.http.save(&session);
+    // Best-effort automatic mTLS device enrollment when signing in locally.
+    ensure_client_cert(h);
     Ok(())
+}
+
+/// Best-effort automatic mTLS client-certificate enrollment.
+///
+/// Generates a fresh keypair locally (private key never leaves this device),
+/// sends a CSR to `POST /v1/sessions/current:issueClientCert`, and stores the
+/// signed leaf cert in `SecureStore` so future remote connections through an
+/// mTLS-protected front door authenticate seamlessly.
+///
+/// Silently no-ops if a cert is already stored, if the app is still pending
+/// admin approval, or if the caller is currently reaching the hub remotely.
+pub(crate) fn ensure_client_cert(h: &Homestead) {
+    if h.http.mtls_identity().is_some() {
+        return;
+    }
+    let Ok(key) = rcgen::KeyPair::generate() else {
+        return;
+    };
+    let Ok(params) = rcgen::CertificateParams::new(Vec::<String>::new()) else {
+        return;
+    };
+    let Ok(csr) = params.serialize_request(&key) else {
+        return;
+    };
+    let Ok(csr_pem) = csr.pem() else {
+        return;
+    };
+    let body = json!({
+        "csr_pem": csr_pem,
+        "label": h.config.client_name,
+    });
+    let Ok(resp) = h
+        .http
+        .call("POST", "v1/sessions/current:issueClientCert", Some(&body), &[])
+    else {
+        return;
+    };
+    let Some(cert_pem) = resp["cert_pem"].as_str().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let expire_time = resp["cert"]["expire_time"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    h.http.save_mtls(&crate::http::MtlsIdentity {
+        cert_pem: cert_pem.to_string(),
+        key_pem: key.serialize_pem(),
+        expire_time,
+    });
 }
 
 pub(crate) fn status(h: &Homestead) -> Status {
@@ -222,6 +273,7 @@ pub(crate) fn status(h: &Homestead) -> Status {
         .collect();
     let has_all = h.config.scopes.iter().all(|w| scopes.contains(w));
     if has_all {
+        ensure_client_cert(h);
         return Status::Connected {
             homestead: s.hub,
             person,
