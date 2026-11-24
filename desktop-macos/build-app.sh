@@ -10,19 +10,26 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DIR="$SCRIPT_DIR/build/Homestead.app"
+ICONSET_DIR="$SCRIPT_DIR/build/AppIcon.iconset"
 
-echo "1/3 Building homestead-hub (release)…"
+echo "1/4 Building homestead-hub (release)…"
 cargo build --release -p homestead-hub --manifest-path "$REPO_ROOT/Cargo.toml"
 
-echo "2/3 Building Homestead SwiftUI app (release)…"
+echo "2/4 Building Homestead SwiftUI app (release)…"
 swift build -c release --package-path "$SCRIPT_DIR"
 
-echo "3/3 Packaging Homestead.app…"
+echo "3/4 Generating AppIcon.icns…"
+rm -rf "$ICONSET_DIR"
+swift "$SCRIPT_DIR/scripts/generate-icon.swift" "$ICONSET_DIR"
+
+echo "4/4 Packaging Homestead.app…"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/Resources"
 
 cp "$SCRIPT_DIR/.build/release/Homestead" "$APP_DIR/Contents/MacOS/Homestead"
 cp "$REPO_ROOT/target/release/homestead-hub" "$APP_DIR/Contents/Helpers/homestead-hub"
+iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+rm -rf "$ICONSET_DIR"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -33,6 +40,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>Homestead</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>dev.myhomestead.homestead2</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -53,6 +62,41 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Homestead listens on your home Wi-Fi so your family's phones can connect.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Homestead Encrypted Backup</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>dev.myhomestead.backup</string>
+      </array>
+    </dict>
+  </array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>dev.myhomestead.backup</string>
+      <key>UTTypeDescription</key>
+      <string>Homestead Encrypted Backup</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>hsbackup</string>
+        </array>
+      </dict>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST

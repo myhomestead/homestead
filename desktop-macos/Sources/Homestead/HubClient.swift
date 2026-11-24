@@ -235,6 +235,22 @@ actor HubClient {
         _ = try await rawRequest("POST", path: "/v1/homestead:backup", body: [:])
     }
 
+    func listBackups() async throws -> BackupListResponse {
+        try await request("GET", path: "/v1/backups")
+    }
+
+    func verifyBackup(recoveryKey: String? = nil) async throws -> BackupVerifyResponse {
+        var body: [String: Any] = [:]
+        if let recoveryKey, !recoveryKey.isEmpty {
+            body["recovery_key"] = recoveryKey
+        }
+        return try await request("POST", path: "/v1/homestead:verifyBackup", body: body)
+    }
+
+    func stats() async throws -> HomesteadStats {
+        try await request("GET", path: "/v1/homestead/stats")
+    }
+
     // MARK: - Helpers
 
     static func idFromName(_ name: String) -> String {

@@ -4,13 +4,14 @@ Native macOS menu bar app and Setup Assistant for Homestead, built with SwiftUI 
 
 ## What's included
 
-- **Setup Assistant (`540 × 480`, hidden title bar)**:
-  - **Welcome**: pre-filled with your macOS user name (no "name your Homestead" prompt), plus a native Finder `Restore from Backup…` flow.
-  - **Starter Apps**: native inset list with one-click install.
-  - **Connect Your Phone**: Retina CoreImage QR code using your Mac's direct home Wi-Fi IP, native `ShareLink` (AirDrop / Messages), clickable link, live connection detection, and native sheets for inviting others or enabling remote access.
-  - **Backups & Recovery**: grouped macOS `Form` with recovery key copy + native Print sheet, detected cloud folders + native Finder folder picker (`NSOpenPanel`), and Launch at Login (`SMAppService`).
-- **Menu Bar Popover (`MenuBarExtra`)**: live status, quick-open installed apps, Connect a Phone, Open Web Console, Keep Mac Awake while plugged in, Settings (`⌘,`), and Quit.
-- **Native Settings (`⌘,`)**: General, Backups, and Network tabs.
+- **Setup Assistant (`540 × 530`, hidden title bar, draggable background)**:
+  - **Welcome**: pre-filled with your macOS user name, signature Homestead emblem, plus a sheet-attached Finder & drag-and-drop `Restore from Backup…` flow (also triggered by double-clicking any `.hsbackup` file in Finder).
+  - **Starter Apps**: native inset list with colored SF Symbol app badges, animated one-click install, and haptic feedback.
+  - **Connect Your Phone**: Retina CoreImage QR code using your Mac's direct home Wi-Fi IP, native `ShareLink` (AirDrop / Messages), animated Copy feedback, live connection detection with bounce animation, and native sheets for inviting others or enabling remote access.
+  - **Backups & Recovery**: grouped macOS `Form` with recovery key copy + typeset Emergency Recovery Kit (`Save PDF…` & `Print…`), detected cloud folders + sheet-attached Finder folder picker, and Launch at Login (`SMAppService`).
+- **Menu Bar Popover (`MenuBarExtra`)**: dynamic state icon, glanceable health line (Wi-Fi/Tailscale + last backup time), one-click address copy, quick-open installed apps with `⌘1`–`⌘9` shortcuts, Back Up Now, Connect a Phone, Keep Mac Awake while plugged in, Option-key (`⌥`) diagnostics menu (Hub Logs, Restart, Reveal Data Folder), Settings (`⌘,`), and Quit (`⌘Q`).
+- **Native Settings (`⌘,`)**: General (with notifications & disk usage), Backups (history, Verify Latest, Reveal Folder), Network (copyable addresses + Phone QR popover), and About tabs.
+- **Mac Craft**: dynamic Dock & `⌘Tab` presence while windows are open, automatic refresh on Mac wake and Wi-Fi changes, live Hub Logs window, and generated multi-resolution `AppIcon.icns`.
 
 Data is stored in `~/Library/Application Support/dev.myhomestead.homestead2/` (the same folder as `desktop/`, so switching preserves your existing database).
 
