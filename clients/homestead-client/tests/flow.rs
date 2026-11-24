@@ -925,3 +925,98 @@ async fn native_app_ai_capabilities_generate_extract_and_stream() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn local_app_sign_in_auto_enrolls_mtls_cert_and_sign_out_revokes_it() {
+    let dir = std::env::temp_dir().join(format!(
+        "hs-client-mtls-{}",
+        homestead_core::ids::random(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (hub, admin) = start_hub().await;
+
+    tokio::task::spawn_blocking(move || {
+        let maya = person(&hub, &admin, "maya");
+        let secrets_path = dir.join("secrets.json");
+        let client = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "ChoreMate".into(),
+                redirect_uri: "app.choremate.test:/oauth".into(),
+                scopes: vec!["tasks:write".into()],
+                data_dir: dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: "[]".into(),
+            },
+            FileStore::new(secrets_path.to_string_lossy().into()),
+        )
+        .unwrap();
+
+        let url = client.start_sign_in(hub.clone()).unwrap();
+        let back = approve_in_browser(&hub, &url, &maya);
+        client.finish_sign_in(back).unwrap();
+
+        // While waiting for admin approval, no mTLS cert is issued yet.
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&secrets_path).unwrap()).unwrap();
+        assert!(
+            saved.get("homestead.mtls").is_none(),
+            "pending app should not enroll mTLS cert before admin approval"
+        );
+        let certs = api(&hub, &admin, "GET", "v1/homestead/front-door/client-certs", None);
+        assert_eq!(certs["results"].as_array().unwrap().len(), 0);
+
+        // Admin approves the app.
+        let approvals = api(&hub, &admin, "GET", "v1/app-approvals", None);
+        let key = approvals["results"][0]["app_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        api(
+            &hub,
+            &admin,
+            "POST",
+            &format!("v1/app-approvals/{key}:approve"),
+            None,
+        );
+
+        // Checking status on the local network automatically enrolls an mTLS cert.
+        assert!(matches!(client.status(), Status::Connected { .. }));
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&secrets_path).unwrap()).unwrap();
+        let mtls: Value =
+            serde_json::from_str(saved["homestead.mtls"].as_str().expect("homestead.mtls saved"))
+                .unwrap();
+        assert!(mtls["cert_pem"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+        assert!(mtls["key_pem"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN PRIVATE KEY"));
+
+        let certs = api(&hub, &admin, "GET", "v1/homestead/front-door/client-certs", None);
+        let list = certs["results"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["kind"], "app");
+        assert_eq!(list[0]["label"], "ChoreMate");
+        assert_eq!(list[0]["active"], true);
+
+        // Signing out revokes the OAuth connection AND the client cert automatically.
+        client.sign_out();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&secrets_path).unwrap()).unwrap();
+        assert!(saved.get("homestead.mtls").is_none());
+        let certs = api(&hub, &admin, "GET", "v1/homestead/front-door/client-certs", None);
+        let list = certs["results"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["active"], false);
+        assert!(list[0]["revoke_time"].is_string());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+    .await
+    .unwrap();
+}
+
+

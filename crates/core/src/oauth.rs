@@ -986,6 +986,10 @@ impl Store {
             "UPDATE tokens SET revoke_time = ?2 WHERE connection = ?1 AND revoke_time IS NULL",
             params![id, now],
         )?;
+        self.conn().execute(
+            "UPDATE client_certs SET revoke_time = ?2 WHERE connection_id = ?1 AND revoke_time IS NULL",
+            params![id, now],
+        )?;
         // An agent's app is its own; a connected app's is the household's.
         if kind == "agent" {
             let _ = self.delete_app(&app);

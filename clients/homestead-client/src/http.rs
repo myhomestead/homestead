@@ -1,7 +1,7 @@
 //! Calls to the Homestead, with the sign-in kept fresh.
 
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::{HomesteadError, Result, SecureStore};
 
 const SESSION_KEY: &str = "homestead.session";
+const MTLS_KEY: &str = "homestead.mtls";
 
 /// What's kept in secure storage while signed in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,9 +21,67 @@ pub(crate) struct Session {
     pub refresh: String,
 }
 
-pub(crate) struct Http {
+/// Device client certificate + private key obtained during local sign-in, used
+/// automatically when connecting through an mTLS-protected front door.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct MtlsIdentity {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub expire_time: String,
+}
+
+struct Agents {
     agent: ureq::Agent,
     long: ureq::Agent,
+}
+
+fn build_tls_config(id: &MtlsIdentity) -> Option<Arc<rustls::ClientConfig>> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(id.cert_pem.as_bytes())
+            .collect::<std::result::Result<_, _>>()
+            .ok()?;
+    if chain.is_empty() {
+        return None;
+    }
+    let key = PrivateKeyDer::from_pem_slice(id.key_pem.as_bytes()).ok()?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_root_certificates(roots)
+    .with_client_auth_cert(chain, key)
+    .ok()?;
+    Some(Arc::new(cfg))
+}
+
+fn build_agents(secrets: &dyn SecureStore) -> Agents {
+    let tls_cfg = secrets
+        .get(MTLS_KEY.into())
+        .and_then(|s| serde_json::from_str::<MtlsIdentity>(&s).ok())
+        .and_then(|id| build_tls_config(&id));
+    let mut short_b = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .redirects(0);
+    let mut long_b = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(70))
+        .redirects(0);
+    if let Some(cfg) = tls_cfg {
+        short_b = short_b.tls_config(cfg.clone());
+        long_b = long_b.tls_config(cfg);
+    }
+    Agents {
+        agent: short_b.build(),
+        long: long_b.build(),
+    }
+}
+
+pub(crate) struct Http {
+    agents: RwLock<Agents>,
     secrets: Arc<dyn SecureStore>,
     schema_version: u32,
     /// Held while refreshing: two refreshes at once would look like a
@@ -74,19 +133,46 @@ pub(crate) fn form(pairs: &[(&str, &str)]) -> String {
 
 impl Http {
     pub fn new(secrets: Arc<dyn SecureStore>, schema_version: u32) -> Http {
+        let agents = build_agents(secrets.as_ref());
         Http {
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(30))
-                .redirects(0)
-                .build(),
-            long: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(70))
-                .redirects(0)
-                .build(),
+            agents: RwLock::new(agents),
             secrets,
             schema_version,
             refreshing: Mutex::new(()),
         }
+    }
+
+    fn agent(&self) -> ureq::Agent {
+        self.agents
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .agent
+            .clone()
+    }
+
+    fn long_agent(&self) -> ureq::Agent {
+        self.agents
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .long
+            .clone()
+    }
+
+    fn reload_tls(&self) {
+        let next = build_agents(self.secrets.as_ref());
+        *self.agents.write().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    pub fn mtls_identity(&self) -> Option<MtlsIdentity> {
+        self.secrets
+            .get(MTLS_KEY.into())
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_mtls(&self, id: &MtlsIdentity) {
+        self.secrets
+            .set(MTLS_KEY.into(), serde_json::to_string(id).expect("json"));
+        self.reload_tls();
     }
 
     fn with_schema_header(&self, req: ureq::Request) -> ureq::Request {
@@ -110,6 +196,8 @@ impl Http {
 
     pub fn clear(&self) {
         self.secrets.remove(SESSION_KEY.into());
+        self.secrets.remove(MTLS_KEY.into());
+        self.reload_tls();
     }
 
     pub fn secrets(&self) -> &Arc<dyn SecureStore> {
@@ -118,7 +206,7 @@ impl Http {
 
     /// An unauthenticated GET, for discovery.
     pub fn get_public(&self, url: &str) -> Result<Value> {
-        match self.agent.get(url).call() {
+        match self.agent().get(url).call() {
             Ok(r) => r.into_json().map_err(|e| unreachable(url, e)),
             Err(ureq::Error::Status(code, r)) => {
                 let v: Value = r.into_json().unwrap_or(Value::Null);
@@ -133,7 +221,7 @@ impl Http {
 
     /// An unauthenticated JSON POST (client registration).
     pub fn post_public(&self, url: &str, body: &Value) -> Result<Value> {
-        match self.agent.post(url).send_json(body.clone()) {
+        match self.agent().post(url).send_json(body.clone()) {
             Ok(r) => r.into_json().map_err(|e| unreachable(url, e)),
             Err(ureq::Error::Status(code, r)) => {
                 let v: Value = r.into_json().unwrap_or(Value::Null);
@@ -149,7 +237,7 @@ impl Http {
     /// A form POST to the token or revocation endpoint.
     pub fn post_form(&self, url: &str, pairs: &[(&str, &str)]) -> Result<Value> {
         match self
-            .agent
+            .agent()
             .post(url)
             .set("content-type", "application/x-www-form-urlencoded")
             .send_string(&form(pairs))
@@ -214,7 +302,11 @@ impl Http {
         let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
         for attempt in 0..2 {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
-            let agent = if long { &self.long } else { &self.agent };
+            let agent = if long {
+                self.long_agent()
+            } else {
+                self.agent()
+            };
             let mut req = self.with_schema_header(
                 agent
                     .request(method, &url)
@@ -267,7 +359,7 @@ impl Http {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
             let req = self
                 .with_schema_header(
-                    self.agent
+                    self.agent()
                         .post(&url)
                         .set("authorization", &format!("Bearer {}", s.access)),
                 )
@@ -301,7 +393,7 @@ impl Http {
         for attempt in 0..2 {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
             let req = self.with_schema_header(
-                self.agent
+                self.agent()
                     .get(&url)
                     .set("authorization", &format!("Bearer {}", s.access)),
             );
@@ -349,7 +441,7 @@ impl Http {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
             let req = self
                 .with_schema_header(
-                    self.long
+                    self.long_agent()
                         .post(&url)
                         .set("authorization", &format!("Bearer {}", s.access)),
                 )

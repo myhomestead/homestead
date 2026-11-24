@@ -365,12 +365,13 @@ fn is_permanently_local_only(method: &Method, path: &str, host: &str) -> bool {
     {
         return true;
     }
-    // Front-door security policy, unlock, setup, removal, and token checks
-    // can NEVER be altered from outside through the front door.
+    // Front-door security policy, unlock, setup, removal, token checks, and
+    // mTLS client-certificate enrollment can NEVER happen through the front door.
     if path == "/v1/homestead/front-door:unlockRemoteAdmin"
         || path == "/v1/homestead/front-door:setUp"
         || path == "/v1/homestead/front-door:remove"
         || path == "/v1/homestead/front-door:checkToken"
+        || path == "/v1/sessions/current:issueClientCert"
         || (path == "/v1/homestead/front-door" && *method != Method::GET)
     {
         return true;

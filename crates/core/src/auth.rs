@@ -87,6 +87,21 @@ CREATE TABLE IF NOT EXISTS passkey_users (
     person TEXT PRIMARY KEY,
     handle TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS client_certs (
+    id             TEXT PRIMARY KEY,
+    person         TEXT NOT NULL,
+    app_id         TEXT,
+    connection_id  TEXT,
+    label          TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    fingerprint    TEXT NOT NULL UNIQUE,
+    create_time    TEXT NOT NULL,
+    expire_time    TEXT NOT NULL,
+    last_used_time TEXT,
+    revoke_time    TEXT
+);
+CREATE INDEX IF NOT EXISTS client_certs_by_person ON client_certs (person);
+CREATE INDEX IF NOT EXISTS client_certs_by_connection ON client_certs (connection_id);
 "#;
 
 /// A session lasts 30 days past its last use.
@@ -960,6 +975,10 @@ impl Store {
             "UPDATE tokens SET revoke_time = ?2 WHERE principal = ?1 AND revoke_time IS NULL",
             params![format!("apps/{id}"), now],
         )?;
+        conn.execute(
+            "UPDATE client_certs SET revoke_time = ?2 WHERE app_id = ?1 AND revoke_time IS NULL",
+            params![id, now],
+        )?;
         conn.execute("DELETE FROM app_grants WHERE app_id = ?1", params![id])?;
         conn.execute(
             "DELETE FROM app_collection_bindings WHERE app_id = ?1",
@@ -1264,6 +1283,10 @@ impl Store {
              WHERE person = ?1 AND revoke_time IS NULL AND kind = 'app'",
             params![person, now],
         )?;
+        conn.execute(
+            "UPDATE client_certs SET revoke_time = ?2 WHERE person = ?1 AND revoke_time IS NULL",
+            params![person, now],
+        )?;
         Ok(())
     }
 
@@ -1420,6 +1443,200 @@ impl Store {
         }
         Ok(())
     }
+
+    // Front-door mTLS client certificates
+
+    /// Records a newly issued front-door mTLS client certificate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_client_cert(
+        &self,
+        person: &str,
+        app_id: Option<&str>,
+        connection_id: Option<&str>,
+        label: &str,
+        kind: &str,
+        fingerprint: &str,
+        expire_time: &str,
+    ) -> Result<ClientCert> {
+        let id = format!("cc_{}", ids::random(12));
+        let now = timefmt::now();
+        let label = label.trim();
+        let label = if label.is_empty() { "Device" } else { label };
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        self.conn().execute(
+            "INSERT INTO client_certs
+                (id, person, app_id, connection_id, label, kind, fingerprint, create_time, expire_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, person, app_id, connection_id, label, kind, fp, now, expire_time],
+        )?;
+        self.get_client_cert(&id)
+    }
+
+    pub fn get_client_cert(&self, id: &str) -> Result<ClientCert> {
+        self.conn()
+            .query_row(
+                "SELECT id, person, app_id, connection_id, label, kind, fingerprint,
+                        create_time, expire_time, last_used_time, revoke_time
+                 FROM client_certs WHERE id = ?1",
+                params![id],
+                row_to_client_cert,
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("client-certs/{id} not found")))
+    }
+
+    /// Lists client certificates, newest first. When `person_filter` is `Some`,
+    /// returns only certs owned by that person (`people/{id}`).
+    pub fn list_client_certs(&self, person_filter: Option<&str>) -> Result<Vec<ClientCert>> {
+        let conn = self.conn();
+        let mut out = Vec::new();
+        if let Some(person) = person_filter {
+            let mut stmt = conn.prepare(
+                "SELECT id, person, app_id, connection_id, label, kind, fingerprint,
+                        create_time, expire_time, last_used_time, revoke_time
+                 FROM client_certs WHERE person = ?1 ORDER BY create_time DESC",
+            )?;
+            let rows = stmt.query_map(params![person], row_to_client_cert)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, person, app_id, connection_id, label, kind, fingerprint,
+                        create_time, expire_time, last_used_time, revoke_time
+                 FROM client_certs ORDER BY create_time DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_client_cert)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Looks up a currently active (non-revoked, non-expired) client cert by its
+    /// lowercase SHA-256 leaf DER fingerprint.
+    pub fn find_active_client_cert_by_fingerprint(&self, fingerprint: &str) -> Result<Option<ClientCert>> {
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        let now = timefmt::now();
+        let cert = self
+            .conn()
+            .query_row(
+                "SELECT id, person, app_id, connection_id, label, kind, fingerprint,
+                        create_time, expire_time, last_used_time, revoke_time
+                 FROM client_certs
+                 WHERE fingerprint = ?1 AND revoke_time IS NULL AND expire_time > ?2",
+                params![fp, now],
+                row_to_client_cert,
+            )
+            .optional()?;
+        Ok(cert)
+    }
+
+    /// Counts currently active (non-revoked, non-expired) client certificates.
+    pub fn active_client_cert_count(&self) -> Result<usize> {
+        let now = timefmt::now();
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM client_certs WHERE revoke_time IS NULL AND expire_time > ?1",
+            params![now],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Revokes a single client certificate immediately.
+    pub fn revoke_client_cert(&self, id: &str) -> Result<ClientCert> {
+        let cert = self.get_client_cert(id)?;
+        if cert.revoke_time.is_none() {
+            let now = timefmt::now();
+            self.conn().execute(
+                "UPDATE client_certs SET revoke_time = ?2 WHERE id = ?1 AND revoke_time IS NULL",
+                params![id, now],
+            )?;
+        }
+        self.get_client_cert(id)
+    }
+
+    /// Records the last time a client certificate was used over the front door.
+    pub fn touch_client_cert(&self, fingerprint: &str) -> Result<()> {
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        let now = timefmt::now();
+        self.conn().execute(
+            "UPDATE client_certs SET last_used_time = ?2 WHERE fingerprint = ?1 AND revoke_time IS NULL",
+            params![fp, now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the OAuth `connection` id associated with an active bearer token, if any.
+    pub fn token_connection_id(&self, raw_token: &str) -> Result<Option<String>> {
+        let hash = hash_secret(raw_token);
+        let id: Option<Option<String>> = self
+            .conn()
+            .query_row(
+                "SELECT connection FROM tokens WHERE hash = ?1 AND revoke_time IS NULL",
+                params![hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id.flatten())
+    }
+}
+
+/// A front-door mTLS client certificate issued by this Homestead's Client-Auth CA.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ClientCert {
+    pub id: String,
+    pub person: String,
+    pub app_id: Option<String>,
+    pub connection_id: Option<String>,
+    pub label: String,
+    pub kind: String,
+    pub fingerprint: String,
+    pub create_time: String,
+    pub expire_time: String,
+    pub last_used_time: Option<String>,
+    pub revoke_time: Option<String>,
+}
+
+impl ClientCert {
+    pub fn is_active(&self) -> bool {
+        self.revoke_time.is_none() && self.expire_time > timefmt::now()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "path": format!("homestead/front-door/client-certs/{}", self.id),
+            "person": self.person,
+            "app_id": self.app_id,
+            "connection_id": self.connection_id,
+            "label": self.label,
+            "kind": self.kind,
+            "fingerprint": self.fingerprint,
+            "create_time": self.create_time,
+            "expire_time": self.expire_time,
+            "last_used_time": self.last_used_time,
+            "revoke_time": self.revoke_time,
+            "active": self.is_active(),
+        })
+    }
+}
+
+fn row_to_client_cert(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClientCert> {
+    Ok(ClientCert {
+        id: r.get(0)?,
+        person: r.get(1)?,
+        app_id: r.get(2)?,
+        connection_id: r.get(3)?,
+        label: r.get(4)?,
+        kind: r.get(5)?,
+        fingerprint: r.get(6)?,
+        create_time: r.get(7)?,
+        expire_time: r.get(8)?,
+        last_used_time: r.get(9)?,
+        revoke_time: r.get(10)?,
+    })
 }
 
 #[cfg(test)]
