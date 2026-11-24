@@ -229,6 +229,66 @@ struct BackupSettings: Codable, Equatable {
     }
 }
 
+struct BackupFileEntry: Codable, Identifiable, Equatable {
+    let name: String
+    let path: String?
+    let createTime: String?
+    let homestead: String?
+    let sizeBytes: UInt64?
+
+    var id: String { name }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case path
+        case createTime = "create_time"
+        case homestead
+        case sizeBytes = "size_bytes"
+    }
+}
+
+struct BackupListResponse: Codable, Equatable {
+    let results: [BackupFileEntry]
+    let folder: String?
+    let lastBackupTime: String?
+
+    enum CodingKeys: String, CodingKey {
+        case results
+        case folder
+        case lastBackupTime = "last_backup_time"
+    }
+}
+
+struct BackupVerifyResponse: Codable, Equatable {
+    let ok: Bool
+    let backupName: String?
+    let sizeBytes: UInt64?
+    let decryptedOK: Bool?
+    let detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case backupName = "backup_name"
+        case sizeBytes = "size_bytes"
+        case decryptedOK = "decrypted_ok"
+        case detail
+    }
+}
+
+struct HomesteadStats: Codable, Equatable {
+    let apps: Int?
+    let openProposals: Int?
+    let pendingNotifications: Int?
+    let files: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case apps
+        case openProposals = "open_proposals"
+        case pendingNotifications = "pending_notifications"
+        case files
+    }
+}
+
 struct RecoveryKeyResponse: Codable {
     let recoveryKey: String
 
@@ -240,4 +300,37 @@ struct RecoveryKeyResponse: Codable {
 struct ProblemDetail: Codable {
     let title: String?
     let detail: String?
+}
+
+// MARK: - Formatting Helpers
+
+enum HomesteadFormatters {
+    static func parseISO8601(_ value: String) -> Date? {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFrac.date(from: value) {
+            return date
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: value)
+    }
+
+    static func relativeTime(fromISO8601 value: String?) -> String? {
+        guard let value, !value.isEmpty, let date = parseISO8601(value) else {
+            return nil
+        }
+        let elapsed = Date().timeIntervalSince(date)
+        if elapsed < 60 {
+            return "just now"
+        }
+        let fmt = RelativeDateTimeFormatter()
+        fmt.unitsStyle = .abbreviated
+        return fmt.localizedString(for: date, relativeTo: Date())
+    }
+
+    static func byteCount(_ bytes: UInt64?) -> String {
+        guard let bytes else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
 }

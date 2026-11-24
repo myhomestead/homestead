@@ -8,6 +8,7 @@ struct SetupAssistantView: View {
 
     @State private var errorMessage: String?
     @State private var isBusy = false
+    @State private var movingForward = true
     @State private var showRestoreSheet = false
     @State private var showInviteSheet = false
     @State private var showRemoteSheet = false
@@ -24,11 +25,13 @@ struct SetupAssistantView: View {
                 footerBar
             }
         }
-        .frame(width: 540, height: 520)
+        .frame(width: 540, height: 530)
         .background(.windowBackground)
+        .background(WindowConfigurator(movableByBackground: true))
         .sheet(isPresented: $showRestoreSheet) {
-            RestoreBackupSheet {
+            RestoreBackupSheet(initialFileURL: appState.pendingRestoreFileURL) {
                 showRestoreSheet = false
+                appState.pendingRestoreFileURL = nil
                 dismissWindow(id: "setup")
             }
             .environmentObject(appState)
@@ -46,16 +49,26 @@ struct SetupAssistantView: View {
             appState.setupOpenedExplicitly = false
         }
         .onChange(of: appState.isStarting) { _, starting in
+            if !starting && appState.pendingRestoreFileURL != nil {
+                showRestoreSheet = true
+                return
+            }
             if !starting && !appState.needsSetup && appState.startupError == nil && !appState.setupOpenedExplicitly {
                 dismissWindow(id: "setup")
+            }
+        }
+        .onChange(of: appState.pendingRestoreFileURL) { _, url in
+            if url != nil && !appState.isStarting {
+                showRestoreSheet = true
             }
         }
     }
 
     private var loadingView: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
+            HomesteadEmblem(size: 48)
             ProgressView()
-                .controlSize(.regular)
+                .controlSize(.small)
             Text("Starting your Homestead…")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -84,25 +97,40 @@ struct SetupAssistantView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var stepTransition: AnyTransition {
+        let insertionEdge: Edge = movingForward ? .trailing : .leading
+        let removalEdge: Edge = movingForward ? .leading : .trailing
+        return .asymmetric(
+            insertion: .move(edge: insertionEdge).combined(with: .opacity),
+            removal: .move(edge: removalEdge).combined(with: .opacity)
+        )
+    }
+
     @ViewBuilder
     private var contentView: some View {
-        Group {
+        ZStack(alignment: .topLeading) {
             switch appState.setupStep {
             case .welcome:
                 WelcomeStepView(errorMessage: $errorMessage)
+                    .transition(stepTransition)
             case .apps:
                 StarterAppsStepView(errorMessage: $errorMessage)
+                    .transition(stepTransition)
             case .phone:
                 ConnectPhoneStepView(
                     errorMessage: $errorMessage,
                     showInviteSheet: $showInviteSheet,
                     showRemoteSheet: $showRemoteSheet
                 )
+                .transition(stepTransition)
             case .backups:
                 BackupsStepView(errorMessage: $errorMessage)
+                    .transition(stepTransition)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .clipped()
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: appState.setupStep)
     }
 
     private var footerBar: some View {
@@ -114,11 +142,12 @@ struct SetupAssistantView: View {
                 }
                 .buttonStyle(.link)
             } else if appState.setupStep == .apps && !appState.needsSetup {
-                Button("Skip") {
+                Button("Close") {
                     dismissWindow(id: "setup")
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
+                .keyboardShortcut("w", modifiers: .command)
             } else {
                 Button("Back") {
                     goBack()
@@ -127,13 +156,20 @@ struct SetupAssistantView: View {
 
             Spacer()
 
-            // Subtle macOS step dots (steps 1..3 after welcome)
+            // Animated macOS step indicator (steps 1..3 after welcome)
             if appState.setupStep != .welcome {
                 HStack(spacing: 6) {
                     ForEach([SetupStep.apps, .phone, .backups], id: \.rawValue) { step in
-                        Circle()
-                            .fill(step == appState.setupStep ? Color.accentColor : Color.secondary.opacity(0.3))
-                            .frame(width: 6, height: 6)
+                        let isCurrent = step == appState.setupStep
+                        let isCompleted = step.rawValue < appState.setupStep.rawValue
+                        Capsule()
+                            .fill(
+                                isCurrent
+                                    ? Color.accentColor
+                                    : (isCompleted ? Color.green.opacity(0.7) : Color.secondary.opacity(0.28))
+                            )
+                            .frame(width: isCurrent ? 18 : 6, height: 6)
+                            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: appState.setupStep)
                     }
                 }
             }
@@ -174,39 +210,49 @@ struct SetupAssistantView: View {
 
     private func goBack() {
         errorMessage = nil
-        switch appState.setupStep {
-        case .welcome, .apps:
-            break
-        case .phone:
-            appState.stopPhonePolling()
-            appState.setupStep = .apps
-        case .backups:
-            appState.setupStep = .phone
-            Task { await appState.preparePhoneStep() }
+        movingForward = false
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            switch appState.setupStep {
+            case .welcome, .apps:
+                break
+            case .phone:
+                appState.stopPhonePolling()
+                appState.setupStep = .apps
+            case .backups:
+                appState.setupStep = .phone
+                Task { await appState.preparePhoneStep() }
+            }
         }
     }
 
     private func handlePrimary() async {
         errorMessage = nil
         isBusy = true
+        movingForward = true
         defer { isBusy = false }
 
         switch appState.setupStep {
         case .welcome:
             do {
                 try await appState.submitWelcome()
+                Haptics.tap(.levelChange)
             } catch {
                 errorMessage = error.localizedDescription
             }
         case .apps:
-            appState.setupStep = .phone
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                appState.setupStep = .phone
+            }
             await appState.preparePhoneStep()
         case .phone:
-            appState.setupStep = .backups
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                appState.setupStep = .backups
+            }
             await appState.prepareBackupsStep()
         case .backups:
             appState.stopPhonePolling()
             await appState.refreshDashboardData()
+            Haptics.tap(.levelChange)
             dismissWindow(id: "setup")
             appState.openWebConsole()
         }
@@ -222,15 +268,7 @@ private struct WelcomeStepView: View {
     var body: some View {
         VStack(spacing: 18) {
             VStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color(red: 0.18, green: 0.44, blue: 0.31).gradient)
-                        .frame(width: 52, height: 52)
-                    Image(systemName: "house.fill")
-                        .font(.system(size: 24, weight: .medium))
-                        .foregroundStyle(.white)
-                }
-                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                HomesteadEmblem(size: 56)
 
                 Text("Welcome to Homestead")
                     .font(.title2.weight(.semibold))
@@ -274,7 +312,7 @@ private struct WelcomeStepView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 28)
-        .padding(.top, 22)
+        .padding(.top, 24)
         .frame(maxWidth: .infinity)
     }
 }
@@ -288,7 +326,7 @@ private struct WelcomeFeatureRow: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(HomesteadPalette.brandGreen)
                 .frame(width: 24, alignment: .center)
                 .padding(.top, 1)
 
@@ -334,6 +372,8 @@ private struct StarterAppsStepView: View {
                     let isInstalling = appState.installingAppIDs.contains(item.id)
 
                     HStack(spacing: 12) {
+                        AppIconBadge(appID: item.id, displayName: item.displayName, size: 30)
+
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.displayName)
                                 .font(.body.weight(.medium))
@@ -355,6 +395,8 @@ private struct StarterAppsStepView: View {
                             Label("Installed", systemImage: "checkmark.circle.fill")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.green)
+                                .symbolEffect(.bounce, value: isInstalled)
+                                .transition(.scale.combined(with: .opacity))
                         } else {
                             Button {
                                 Task {
@@ -378,6 +420,7 @@ private struct StarterAppsStepView: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isInstalled)
                 }
                 .listStyle(.inset(alternatesRowBackgrounds: false))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -433,22 +476,30 @@ private struct ConnectPhoneStepView: View {
             }
 
             if let device = appState.phoneConnectedDevice {
-                HStack(spacing: 12) {
+                HStack(spacing: 14) {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 28))
+                        .font(.system(size: 32))
                         .foregroundStyle(.green)
-                    VStack(alignment: .leading, spacing: 2) {
+                        .symbolEffect(.bounce, value: device)
+
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("Phone Connected")
                             .font(.headline)
                         Text(connectedDetail(for: device))
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                 }
                 .padding(16)
-                .background(Color.green.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color.green.opacity(0.09))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.green.opacity(0.22), lineWidth: 1)
+                )
+                .transition(.scale(scale: 0.94).combined(with: .opacity))
             } else if let endpoint = appState.adminInvite?.bestPhoneEndpoint,
                       let urlString = endpoint.url,
                       let shareURL = URL(string: urlString) {
@@ -466,14 +517,18 @@ private struct ConnectPhoneStepView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                         HStack(spacing: 8) {
-                            Button(copied ? "Copied" : "Copy Link") {
+                            Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(urlString, forType: .string)
+                                Haptics.tap(.generic)
                                 copied = true
                                 Task {
                                     try? await Task.sleep(for: .seconds(2))
                                     copied = false
                                 }
+                            } label: {
+                                Label(copied ? "Copied" : "Copy Link", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                    .contentTransition(.symbolEffect(.replace))
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -544,6 +599,10 @@ private struct ConnectPhoneStepView: View {
         .padding(.top, 24)
     }
 
+    private func connectedDetail(for device: String) -> String {
+        "\(device) signed in and can now open your Homestead apps."
+    }
+
     private var subtitleText: String {
         switch appState.adminInvite?.bestPhoneEndpoint.mode {
         case .remote:
@@ -587,18 +646,31 @@ private struct BackupsStepView: View {
                                 .background(Color.primary.opacity(0.04))
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                            HStack {
-                                Button(copiedKey ? "Copied" : "Copy Key") {
+                            HStack(spacing: 8) {
+                                Button {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(key, forType: .string)
+                                    Haptics.tap(.generic)
                                     copiedKey = true
                                     Task {
                                         try? await Task.sleep(for: .seconds(2))
                                         copiedKey = false
                                     }
+                                } label: {
+                                    Label(copiedKey ? "Copied" : "Copy Key", systemImage: copiedKey ? "checkmark" : "doc.on.doc")
+                                        .contentTransition(.symbolEffect(.replace))
                                 }
-                                Button("Print…") {
+
+                                Button {
+                                    RecoveryKeyPrinter.savePDF(key)
+                                } label: {
+                                    Label("Save PDF…", systemImage: "doc.richtext")
+                                }
+
+                                Button {
                                     RecoveryKeyPrinter.printKey(key)
+                                } label: {
+                                    Label("Print…", systemImage: "printer")
                                 }
                                 Spacer()
                             }
@@ -689,14 +761,8 @@ private struct BackupsStepView: View {
     }
 
     private func pickFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-        panel.prompt = "Choose Backup Folder"
-
-        if panel.runModal() == .OK, let url = panel.url {
+        OpenPanelHelper.chooseFolder(prompt: "Choose Backup Folder") { url in
+            guard let url else { return }
             Task {
                 errorMessage = nil
                 do {
@@ -714,38 +780,67 @@ private struct BackupsStepView: View {
 private struct RestoreBackupSheet: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    let initialFileURL: URL?
     let onRestored: () -> Void
 
     @State private var selectedFile: URL?
     @State private var recoveryKey = ""
     @State private var errorMessage: String?
     @State private var isRestoring = false
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Restore from Backup")
                 .font(.title3.weight(.semibold))
-            Text("Bring back your data, files, apps, and people from an encrypted backup.")
+            Text("Drop a .hsbackup file here or choose one from Finder to restore your data, files, apps, and people.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-            Form {
-                LabeledContent("Backup file") {
-                    HStack {
-                        Text(selectedFile?.lastPathComponent ?? "None selected")
-                            .foregroundStyle(selectedFile == nil ? .secondary : .primary)
-                            .lineLimit(1)
-                        Button("Choose…") {
-                            let panel = NSOpenPanel()
-                            panel.canChooseFiles = true
-                            panel.canChooseDirectories = false
-                            panel.allowedContentTypes = [UTType(filenameExtension: "hsbackup") ?? .data]
-                            if panel.runModal() == .OK {
-                                selectedFile = panel.url
-                            }
+            // Drag-and-drop target
+            HStack(spacing: 12) {
+                Image(systemName: selectedFile == nil ? "arrow.down.doc" : "checkmark.circle.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(selectedFile == nil ? Color.secondary : Color.green)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selectedFile?.lastPathComponent ?? "Drop .hsbackup file here")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    Text(selectedFile?.deletingLastPathComponent().path ?? "or choose a backup file from Finder")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer()
+
+                Button("Choose…") {
+                    OpenPanelHelper.chooseBackupFile { url in
+                        if let url {
+                            selectedFile = url
+                            Haptics.tap(.generic)
                         }
                     }
                 }
+                .controlSize(.small)
+            }
+            .padding(12)
+            .background(isDropTargeted ? Color.accentColor.opacity(0.10) : Color.primary.opacity(0.03))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isDropTargeted ? Color.accentColor : Color.primary.opacity(0.14),
+                        style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: selectedFile == nil ? [5, 4] : [])
+                    )
+            )
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                handleDrop(providers: providers)
+            }
+
+            Form {
                 TextField("Recovery key", text: $recoveryKey, prompt: Text("XXXX-XXXX-XXXX-…"))
                     .font(.system(.body, design: .monospaced))
             }
@@ -769,7 +864,34 @@ private struct RestoreBackupSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: 460)
+        .onAppear {
+            if selectedFile == nil, let initialFileURL {
+                selectedFile = initialFileURL
+            }
+        }
+    }
+
+    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let direct = item as? URL {
+                url = direct
+            } else {
+                url = nil
+            }
+            guard let url else { return }
+            Task { @MainActor in
+                selectedFile = url
+                Haptics.tap(.levelChange)
+            }
+        }
+        return true
     }
 
     private func restore() async {
@@ -782,6 +904,7 @@ private struct RestoreBackupSheet: View {
                 fileURL: file,
                 recoveryKey: recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+            Haptics.tap(.levelChange)
             onRestored()
         } catch {
             errorMessage = error.localizedDescription
@@ -798,6 +921,7 @@ private struct InvitePersonSheet: View {
     @State private var createdInvite: InviteResponse?
     @State private var errorMessage: String?
     @State private var isCreating = false
+    @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -815,9 +939,18 @@ private struct InvitePersonSheet: View {
                             .lineLimit(3)
                             .textSelection(.enabled)
                         HStack {
-                            Button("Copy Link") {
+                            Button {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(urlString, forType: .string)
+                                Haptics.tap(.generic)
+                                copied = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(2))
+                                    copied = false
+                                }
+                            } label: {
+                                Label(copied ? "Copied" : "Copy Link", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                    .contentTransition(.symbolEffect(.replace))
                             }
                             if let url = URL(string: urlString) {
                                 ShareLink(item: url)
@@ -871,6 +1004,7 @@ private struct InvitePersonSheet: View {
                 role: role
             )
             createdInvite = try await appState.client.createInvite(person: "people/\(person.id)")
+            Haptics.tap(.levelChange)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -904,6 +1038,7 @@ private struct RemoteAccessSheet: View {
                                 do {
                                     try await appState.enableTailscale()
                                     statusMessage = "Tailscale enabled."
+                                    Haptics.tap(.levelChange)
                                 } catch {
                                     errorMessage = error.localizedDescription
                                 }
@@ -946,6 +1081,7 @@ private struct RemoteAccessSheet: View {
                             )
                             await appState.refreshCoreState()
                             statusMessage = "Front door connected."
+                            Haptics.tap(.levelChange)
                         } catch {
                             errorMessage = error.localizedDescription
                         }

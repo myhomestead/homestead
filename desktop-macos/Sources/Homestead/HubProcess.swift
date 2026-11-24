@@ -14,10 +14,62 @@ final class HubProcess {
 
     private var process: Process?
     private var caffeinateProcess: Process?
+    private var stdoutPipe: Pipe?
+    private var stderrPipe: Pipe?
+    private var isStoppingIntentionally = false
+
+    private let logLock = NSLock()
+    private var logLines: [String] = []
+    private let maxLogLines = 500
+
     private(set) var setupCode: String?
+    var onLogLine: ((String) -> Void)?
+    var onUnexpectedExit: ((Int32) -> Void)?
 
     var isRunning: Bool {
         process?.isRunning ?? false
+    }
+
+    func recentLogs() -> [String] {
+        logLock.lock()
+        defer { logLock.unlock() }
+        return logLines
+    }
+
+    private func appendLogLine(_ line: String) {
+        let timestamp = Self.logTimeFormatter.string(from: Date())
+        let formatted = "[\(timestamp)] \(line)"
+        logLock.lock()
+        logLines.append(formatted)
+        if logLines.count > maxLogLines {
+            logLines.removeFirst(logLines.count - maxLogLines)
+        }
+        logLock.unlock()
+        onLogLine?(formatted)
+    }
+
+    private static let logTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    static func dataDirectorySizeString() -> String? {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dataDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        var total: UInt64 = 0
+        for case let url as URL in enumerator {
+            if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+               let size = values.fileSize {
+                total += UInt64(max(0, size))
+            }
+        }
+        return ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
     }
 
     var localKey: String? {
@@ -57,6 +109,7 @@ final class HubProcess {
     }
 
     private func launch(binary: URL, listen: String) throws {
+        isStoppingIntentionally = false
         let proc = Process()
         proc.executableURL = binary
         proc.arguments = [
@@ -65,35 +118,75 @@ final class HubProcess {
             "--origin", "http://localhost:8787",
         ]
 
-        let stdoutPipe = Pipe()
-        proc.standardOutput = stdoutPipe
-        proc.standardError = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        self.stdoutPipe = outPipe
+        self.stderrPipe = errPipe
 
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            for line in text.split(separator: "\n") {
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
                 let s = String(line)
                 if let range = s.range(of: "Setup code: ") {
                     let code = String(s[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !code.isEmpty {
                         self?.setupCode = code
                     }
+                    // Avoid echoing the one-time setup code into the visible log viewer.
+                    self?.appendLogLine("Setup code generated (ready for initial setup).")
+                } else {
+                    self?.appendLogLine(s)
                 }
+            }
+        }
+
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                self?.appendLogLine(String(line))
+            }
+        }
+
+        proc.terminationHandler = { [weak self] terminated in
+            guard let self else { return }
+            self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+            self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
+            let status = terminated.terminationStatus
+            self.appendLogLine("homestead-hub exited with status \(status).")
+            if !self.isStoppingIntentionally {
+                self.onUnexpectedExit?(status)
             }
         }
 
         try proc.run()
         self.process = proc
+        appendLogLine("Started homestead-hub on \(listen).")
     }
 
     func stop() {
+        isStoppingIntentionally = true
         setKeepAwake(false)
+        stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+        stderrPipe?.fileHandleForReading.readabilityHandler = nil
         if let proc = process, proc.isRunning {
             proc.terminate()
             proc.waitUntilExit()
         }
         process = nil
+        stdoutPipe = nil
+        stderrPipe = nil
     }
 
     func setKeepAwake(_ enabled: Bool) {
