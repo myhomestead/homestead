@@ -19,7 +19,8 @@ API say "hub" and "relay."
 1. **Hub.** A background service on a Mac, Windows or Linux computer. It holds
    the family SQLite database, manages dynamic collections and bindings, runs
    sandboxed JS handlers, serves isolated web apps and the admin console, and
-   exposes the HTTP and MCP APIs. A Tauri menu-bar app (`desktop/`) wraps it.
+   exposes the HTTP and MCP APIs. A native SwiftUI menu-bar app
+   (`desktop-macos/`) wraps it on macOS.
 2. **Relay, the "front door."** Optional. The hub dials out to it, so nothing
    connects into the house. Traffic is end-to-end encrypted through the relay
    (see `docs/frontdoor.md`). Tailscale and home Wi-Fi (`.local`) are also

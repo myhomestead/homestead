@@ -1582,22 +1582,26 @@ ${minified}
       assert.ok(allTs.text.includes('interface Receipt'), allTs.text);
 
       // 4. Repo-wide packaging & UX invariants audit
-      // Desktop release workflow (native .dmg/.msi/.AppImage/.deb, ZERO Docker)
+      // Desktop release workflow (native macOS .dmg, ZERO Docker)
       const releaseYml = fs.readFileSync(
         path.join(REPO_ROOT, '.github/workflows/desktop-release.yml'),
         'utf8',
       );
-      assert.ok(releaseYml.includes('tauri-apps/tauri-action'));
+      assert.ok(releaseYml.includes('desktop-macos/build-app.sh'));
       assert.ok(releaseYml.includes('macos-latest'));
-      assert.ok(releaseYml.includes('windows-latest'));
-      assert.match(releaseYml, /ubuntu-/);
       assert.equal(/docker/i.test(releaseYml), false);
 
       // Desktop stay-awake toggle & Quit cleanup
-      const desktopRs = fs.readFileSync(path.join(REPO_ROOT, 'desktop/src/main.rs'), 'utf8');
-      assert.ok(desktopRs.includes('Keep awake while plugged in'));
-      assert.ok(desktopRs.includes('desktop-prefs.json'));
-      assert.match(desktopRs, /kill\(\)/);
+      const hubProc = fs.readFileSync(
+        path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/HubProcess.swift'),
+        'utf8',
+      );
+      const menuBar = fs.readFileSync(
+        path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/MenuBarView.swift'),
+        'utf8',
+      );
+      assert.ok(menuBar.includes('Keep Mac awake while plugged in'));
+      assert.match(hubProc, /terminate\(\)/);
 
       // Native client mDNS discovery module
       const discoveryRs = fs.readFileSync(

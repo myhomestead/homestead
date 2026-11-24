@@ -11,19 +11,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            args: "--target universal-apple-darwin"
-          - platform: windows-latest
-            args: ""
-          - platform: ubuntu-22.04
-            args: ""
-
-    runs-on: ${{ matrix.platform }}
+  release-macos:
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -32,37 +21,27 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Add Apple universal targets
-        if: matrix.platform == 'macos-latest'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: desktop -> target
 
-      - name: Install Linux Tauri dependencies
-        if: matrix.platform == 'ubuntu-22.04'
+      - name: Build Homestead.app
+        run: ./desktop-macos/build-app.sh
+
+      - name: Package macOS .dmg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev \
-            pkg-config \
-            build-essential
+          hdiutil create \
+            -volname "Homestead" \
+            -srcfolder desktop-macos/build/Homestead.app \
+            -ov -format UDZO \
+            desktop-macos/build/Homestead-macOS.dmg
 
-      - name: Build and upload native desktop installers
-        uses: tauri-apps/tauri-action@v0
+      - name: Upload release asset
+        if: startsWith(github.ref, 'refs/tags/')
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: "Homestead Desktop ${{ github.ref_name }}"
-          releaseBody: "Native desktop installers for macOS (.dmg), Windows (.msi / setup .exe), and Linux (.AppImage / .deb)."
-          releaseDraft: true
-          prerelease: false
-          args: ${{ matrix.args }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            desktop-macos/build/Homestead-macOS.dmg \
+            --title "Homestead Desktop ${GITHUB_REF_NAME}" \
+            --notes "Native macOS SwiftUI app (.dmg)." \
+            --draft
