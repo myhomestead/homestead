@@ -4351,19 +4351,19 @@ describe('Task 17 — Delightful Setup Wizard Polish', () => {
       assert.deepEqual(findHubCopyViolations(appJs), []);
       assert.deepEqual(findTrustBadgeViolations(appJs), []);
 
-      // Theme application, reordered wizard, wishlist, live celebration & cleanup, Appearance settings
+      // Theme application, streamlined wizard, live connection polling & cleanup, Appearance settings
       assert.ok(appJs.includes('--accent'), 'app.js must set --accent theme token');
       assert.ok(appJs.includes('accent_color'), 'app.js must read/write accent_color');
       assert.ok(appJs.includes('emblem'), 'app.js must read/write emblem');
-      assert.match(appJs, /Make it yours/i);
-      assert.match(appJs, /Pick your first apps/i);
-      assert.match(appJs, /Safety Net/i);
+      assert.match(appJs, /Add starter apps/i);
+      assert.match(appJs, /Connect your phone/i);
+      assert.match(appJs, /Backups & recovery/i);
       assert.match(appJs, /Wish for an app/i);
       assert.ok(appJs.includes('build_app'), 'app.js wishlist must queue build_app task');
-      assert.ok(appJs.includes('onboarding-events'), 'app.js Step 3 must poll onboarding-events');
+      assert.ok(appJs.includes('onboarding-events'), 'app.js phone step must poll onboarding-events');
       assert.ok(appJs.includes('clearInterval'), 'app.js must clear polling interval on leave');
-      assert.match(appJs, /Your phone is connected!/i);
-      assert.match(appJs, /just joined/i);
+      assert.match(appJs, /Phone connected/i);
+      assert.match(appJs, /joined/i);
       assert.match(appJs, /Appearance/);
 
       // CSS reduced-motion guard

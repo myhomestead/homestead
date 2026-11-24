@@ -427,6 +427,17 @@ impl Hub {
         }
     }
 
+    /// Home Wi-Fi direct IP origin (e.g. `http://192.168.1.42:8787`), which works
+    /// on phones without relying on mDNS `.local` resolution.
+    pub fn lan_ip_origin(&self) -> Option<String> {
+        let (ip, port) = (*self.lan_info.lock().expect("lan info lock"))?;
+        if port == 80 {
+            Some(format!("http://{ip}"))
+        } else {
+            Some(format!("http://{ip}:{port}"))
+        }
+    }
+
     /// The local HTTP port the hub is listening on, if known.
     pub fn local_port(&self) -> Option<u16> {
         if let Some((_, port)) = *self.lan_info.lock().expect("lan info lock") {
@@ -729,6 +740,7 @@ pub async fn get_homestead(State(hub): State<AppState>, headers: HeaderMap) -> A
         if let Some(obj) = v.as_object_mut() {
             obj.remove("lan_ip");
             obj.remove("lan_origin");
+            obj.remove("lan_ip_origin");
             obj.remove("lan_https_origin");
             obj.remove("lan_https");
             obj.remove("tailscale_origin");
@@ -791,6 +803,9 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     });
     if let Some(lan_origin) = hub.lan_origin() {
         v["lan_origin"] = lan_origin.into();
+    }
+    if let Some(lan_ip_origin) = hub.lan_ip_origin() {
+        v["lan_ip_origin"] = lan_ip_origin.into();
     }
     if let Some(lan_https_origin) = hub.lan_https_origin() {
         v["lan_https_origin"] = lan_https_origin.into();
@@ -1322,8 +1337,14 @@ fn setup(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
             }
         }
     }
+    let homestead_name = body
+        .get("homestead_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Homestead");
     let token = hub.store.complete_setup(
-        field(body, "homestead_name")?,
+        homestead_name,
         field(body, "admin_id")?,
         field(body, "display_name")?,
     )?;
@@ -2220,6 +2241,19 @@ pub async fn create_invite(
                 .quiet_zone(true)
                 .build();
             out["lan_qr_svg"] = svg.into();
+        }
+    }
+    if let Some(lan_ip_origin) = hub.lan_ip_origin() {
+        let lan_ip_link = format!("{lan_ip_origin}/i/{}#{}", invite.id, secret);
+        out["lan_ip_origin"] = lan_ip_origin.into();
+        out["lan_ip_invite_link"] = lan_ip_link.clone().into();
+        if let Ok(code) = qrcode::QrCode::new(lan_ip_link.as_bytes()) {
+            let svg = code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(200, 200)
+                .quiet_zone(true)
+                .build();
+            out["lan_ip_qr_svg"] = svg.into();
         }
     }
     out["secret"] = secret.into();
