@@ -1388,3 +1388,282 @@ async fn mcp_app_files_patch_registry_remix_and_sandbox_role_preview() {
         .any(|f| f == "index.html"));
 }
 
+#[tokio::test]
+async fn chatgpt_oauth_agent_runs_interactive_studio_session_as_default_without_harness_choice() {
+    let srv = start_live_server().await;
+
+    // Seed an active Sign in with ChatGPT profile (sharing_enabled = true) in the store.
+    srv.hub
+        .store
+        .update_chatgpt_auth(|a| {
+            a.active_client_id = Some("oai_test_studio".into());
+            a.profiles.push(homestead_core::ChatGptProfile {
+                client_id: "oai_test_studio".into(),
+                subject: "sub_studio_1".into(),
+                email: "alex@example.com".into(),
+                access_token: "siwc_studio_tok".into(),
+                refresh_token: "siwc_studio_ref".into(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+                scopes: vec!["chatgpt.tokens.use.direct".into()],
+                sharing_enabled: true,
+                ..Default::default()
+            });
+        })
+        .unwrap();
+
+    // Start a tiny mock OpenAI Responses API SSE server on loopback.
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_tool_output = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cc = call_count.clone();
+    let sto = saw_tool_output.clone();
+
+    let mock_app = axum::Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let cc = cc.clone();
+            let sto = sto.clone();
+            async move {
+                let req_json: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(req_json["store"], false);
+                assert_eq!(req_json["stream"], true);
+                assert!(req_json["tools"].as_array().is_some_and(|a| !a.is_empty()));
+                let step = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                let sse = match step {
+                    0 => {
+                        // First step: ask Homestead to invoke in-process MCP tool `describe_homestead`.
+                        let item = json!({
+                            "type": "function_call",
+                            "call_id": "call_desc_1",
+                            "name": "describe_homestead",
+                            "arguments": "{}"
+                        });
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type": "response.output_item.done", "item": item}),
+                            json!({"type": "response.completed", "response": {"output": [item]}})
+                        )
+                    }
+                    1 => {
+                        // Second step: verify we received the real tool output, then stream text!
+                        let has_tool_out = req_json["input"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|it| {
+                                it["type"] == "function_call_output"
+                                    && it["call_id"] == "call_desc_1"
+                                    && it["output"]
+                                        .as_str()
+                                        .is_some_and(|s| s.contains("collections"))
+                            });
+                        if has_tool_out {
+                            sto.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type": "response.output_text.delta", "delta": "Checked your Homestead and ready to build!"}),
+                            json!({"type": "response.completed", "response": {"output": []}})
+                        )
+                    }
+                    _ => {
+                        // Follow-up turn response.
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type": "response.output_text.delta", "delta": "Applied your tweak."}),
+                            json!({"type": "response.completed", "response": {"output": []}})
+                        )
+                    }
+                };
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+            }
+        }),
+    );
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let _mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+    srv.hub
+        .store
+        .put_setting("openai_siwc_api_base", &format!("http://127.0.0.1:{mock_port}/v1"))
+        .unwrap();
+
+    // GET /v1/homestead/agent-harnesses reports ChatGPT as runnable and auto-selected default_agent.
+    let (st, _, info) = call_json(
+        &srv.router,
+        Method::GET,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["default_agent"], "chatgpt");
+    let chatgpt_h = info["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "chatgpt")
+        .unwrap();
+    assert_eq!(chatgpt_h["runnable"], true);
+    assert_eq!(chatgpt_h["email"], "alex@example.com");
+
+    // Start an interactive Studio run WITHOUT passing `harness` — should auto-use `"chatgpt"`.
+    let (st, _, started) = call_json(
+        &srv.router,
+        Method::POST,
+        "/v1/agent-runs",
+        Some(&srv.admin_token),
+        Some(json!({
+            "prompt": "Build a simple family chores board",
+            "interactive": true
+        })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "start run failed: {started}");
+    assert_eq!(started["harness"], "chatgpt");
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    // Wait for first turn to reach `waiting`.
+    let mut waiting_run = Value::Null;
+    for _ in 0..80 {
+        let (st, _, snap) = call_json(
+            &srv.router,
+            Method::GET,
+            &format!("/v1/agent-runs/{run_id}"),
+            Some(&srv.admin_token),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if snap["state"] == "waiting" || snap["state"] == "failed" {
+            waiting_run = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(waiting_run["state"], "waiting", "run: {waiting_run}");
+    assert!(saw_tool_output.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(waiting_run["output"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Checked your Homestead"));
+    assert!(waiting_run["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "tool" && e["tool"] == "describe_homestead" && e["status"] == "completed"));
+
+    // Send a follow-up reply, then close cleanly.
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::POST,
+        &format!("/v1/agent-runs/{run_id}:reply"),
+        Some(&srv.admin_token),
+        Some(json!({"prompt": "Add weekly rotation"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for _ in 0..80 {
+        let (_, _, snap) = call_json(
+            &srv.router,
+            Method::GET,
+            &format!("/v1/agent-runs/{run_id}"),
+            Some(&srv.admin_token),
+            None,
+            false,
+        )
+        .await;
+        if snap["state"] == "waiting"
+            && snap["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Applied your tweak.")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::POST,
+        &format!("/v1/agent-runs/{run_id}:close"),
+        Some(&srv.admin_token),
+        Some(json!({})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let finished = wait_for_terminal_run(&srv, &run_id).await;
+    assert_eq!(finished["state"], "succeeded");
+}
+
+#[tokio::test]
+async fn patch_default_agent_persists_preference() {
+    let srv = start_live_server().await;
+    let dir = std::env::temp_dir().join(format!(
+        "hs-test-pref-{}",
+        homestead_core::ids::random(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_codex = write_executable_script(&dir, "codex", "#!/bin/sh\necho 'codex 0.99.0'\n");
+
+    // Configure fake codex + active ChatGPT profile so both are runnable.
+    srv.hub
+        .store
+        .update_chatgpt_auth(|a| {
+            a.active_client_id = Some("oai_pref".into());
+            a.profiles.push(homestead_core::ChatGptProfile {
+                client_id: "oai_pref".into(),
+                email: "alex@example.com".into(),
+                access_token: "tok".into(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+                scopes: vec!["chatgpt.tokens.use.direct".into()],
+                sharing_enabled: true,
+                ..Default::default()
+            });
+        })
+        .unwrap();
+
+    // Without explicit default, chatgpt wins by default priority.
+    let (st, _, info) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"codex_bin": fake_codex.to_string_lossy()})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["default_agent"], "chatgpt");
+
+    // Switching default_agent to codex persists and immediately takes effect.
+    let (st, _, info) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"default_agent": "codex"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["default_agent"], "codex");
+    assert_eq!(info["configured_default_agent"], "codex");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

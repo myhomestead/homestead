@@ -48,6 +48,7 @@ public struct SetupAssistantView: View {
         }
         .onDisappear {
             appState.stopPhonePolling()
+            appState.stopAgentAuthPolling()
             appState.setupOpenedExplicitly = false
         }
         .onChange(of: appState.isStarting) { _, starting in
@@ -118,6 +119,9 @@ public struct SetupAssistantView: View {
             case .apps:
                 StarterAppsStepView(errorMessage: $errorMessage)
                     .transition(stepTransition)
+            case .assistant:
+                AssistantStepView(errorMessage: $errorMessage)
+                    .transition(stepTransition)
             case .phone:
                 ConnectPhoneStepView(
                     errorMessage: $errorMessage,
@@ -158,10 +162,10 @@ public struct SetupAssistantView: View {
 
             Spacer()
 
-            // Animated macOS step indicator (steps 1..3 after welcome)
+            // Animated macOS step indicator (steps 1..4 after welcome)
             if appState.setupStep != .welcome {
                 HStack(spacing: 6) {
-                    ForEach([SetupStep.apps, .phone, .backups], id: \.rawValue) { step in
+                    ForEach([SetupStep.apps, .assistant, .phone, .backups], id: \.rawValue) { step in
                         let isCurrent = step == appState.setupStep
                         let isCompleted = step.rawValue < appState.setupStep.rawValue
                         Capsule()
@@ -194,6 +198,7 @@ public struct SetupAssistantView: View {
         switch appState.setupStep {
         case .welcome: return "Continue"
         case .apps: return "Continue"
+        case .assistant: return appState.agentHarnesses?.defaultAgent != nil ? "Continue" : "Skip"
         case .phone: return "Continue"
         case .backups: return "Open Homestead"
         }
@@ -217,9 +222,13 @@ public struct SetupAssistantView: View {
             switch appState.setupStep {
             case .welcome, .apps:
                 break
+            case .assistant:
+                appState.stopAgentAuthPolling()
+                appState.setupStep = .apps
             case .phone:
                 appState.stopPhonePolling()
-                appState.setupStep = .apps
+                appState.setupStep = .assistant
+                Task { await appState.prepareAssistantStep() }
             case .backups:
                 appState.setupStep = .phone
                 Task { await appState.preparePhoneStep() }
@@ -243,6 +252,11 @@ public struct SetupAssistantView: View {
             }
         case .apps:
             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                appState.setupStep = .assistant
+            }
+            await appState.prepareAssistantStep()
+        case .assistant:
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                 appState.setupStep = .phone
             }
             await appState.preparePhoneStep()
@@ -253,6 +267,7 @@ public struct SetupAssistantView: View {
             await appState.prepareBackupsStep()
         case .backups:
             appState.stopPhonePolling()
+            appState.stopAgentAuthPolling()
             await appState.refreshDashboardData()
             Haptics.tap(.levelChange)
             dismissWindow(id: "setup")
@@ -458,7 +473,234 @@ private struct StarterAppsStepView: View {
     }
 }
 
-// MARK: - Step 2: Connect Your Phone
+// MARK: - Step 2: Connect AI Assistant
+
+private struct AssistantStepView: View {
+    @EnvironmentObject private var appState: AppState
+    @Binding var errorMessage: String?
+    @State private var copiedMCP = false
+
+    private var chatgpt: AgentHarnessItem? {
+        appState.agentHarnesses?.harnesses.first(where: { $0.id == "chatgpt" })
+    }
+
+    private var detectedLocalAgents: [AgentHarnessItem] {
+        (appState.agentHarnesses?.harnesses ?? []).filter {
+            ($0.id == "codex" || $0.id == "gemini") && $0.runnable == true
+        }
+    }
+
+    private var mcpURL: String {
+        appState.agentHarnesses?.mcpURL ?? "http://localhost:\(appState.hubProcess.listenPort)/mcp"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Connect Your AI Assistant")
+                    .font(.title2.weight(.semibold))
+                Text("Sign in once with one click so App Studio is ready to build custom family apps without asking again.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Primary 1-click OAuth card: ChatGPT
+            if chatgpt?.sharingEnabled == true {
+                HStack(spacing: 14) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.green)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("ChatGPT Connected")
+                                .font(.headline)
+                            if appState.agentHarnesses?.defaultAgent == "chatgpt" {
+                                Text("Active")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.16))
+                                    .foregroundStyle(.green)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        Text(chatgpt?.email.map { "Signed in as \($0). Ready in App Studio." } ?? "Ready in App Studio and smart app features.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(14)
+                .background(Color.green.opacity(0.09))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.green.opacity(0.22), lineWidth: 1)
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(HomesteadPalette.brandGreen)
+                            .frame(width: 28, height: 28)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("ChatGPT")
+                                .font(.headline)
+                            Text("Use your ChatGPT Plus or Pro plan — no API key or terminal needed.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+
+                        Button {
+                            Task {
+                                errorMessage = nil
+                                do {
+                                    let needsConsent = chatgpt?.connected == true && chatgpt?.sharingEnabled != true
+                                    try await appState.startChatGptSignIn(forceConsent: needsConsent)
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            if appState.isConnectingChatGPT {
+                                ProgressView().controlSize(.small)
+                            } else if chatgpt?.connected == true {
+                                Text("Enable Plan Usage")
+                            } else {
+                                Text("Continue with ChatGPT")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(appState.isConnectingChatGPT)
+                    }
+
+                    if appState.isConnectingChatGPT {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Finish signing in in your browser — this screen updates automatically.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let authURL = appState.chatGPTAuthURL {
+                                Spacer()
+                                Button("Reopen") {
+                                    NSWorkspace.shared.open(authURL)
+                                }
+                                .buttonStyle(.link)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+            }
+
+            // Detected local CLIs (shown only if installed on this Mac)
+            if !detectedLocalAgents.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Detected on this Mac")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(detectedLocalAgents) { agent in
+                        let isActive = appState.agentHarnesses?.defaultAgent == agent.id
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(agent.displayName ?? agent.id)
+                                    .font(.callout.weight(.medium))
+                                if let ver = agent.version, !ver.isEmpty {
+                                    Text(ver)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if isActive {
+                                Label("Active", systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.green)
+                            } else {
+                                Button("Use") {
+                                    Task {
+                                        errorMessage = nil
+                                        do {
+                                            try await appState.selectDefaultAgent(agent.id)
+                                        } catch {
+                                            errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.primary.opacity(0.03))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Prefer Claude or Cursor?")
+                        .font(.caption.weight(.medium))
+                    Text("Add your Homestead MCP address — it signs in via OAuth.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(mcpURL, forType: .string)
+                    Haptics.tap(.generic)
+                    copiedMCP = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedMCP = false
+                    }
+                } label: {
+                    Label(copiedMCP ? "Copied" : "Copy MCP Address", systemImage: copiedMCP ? "checkmark" : "doc.on.doc")
+                        .contentTransition(.symbolEffect(.replace))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 24)
+        .task {
+            if appState.agentHarnesses == nil {
+                await appState.prepareAssistantStep()
+            }
+        }
+    }
+}
+
+// MARK: - Step 3: Connect Your Phone
 
 private struct ConnectPhoneStepView: View {
     @EnvironmentObject private var appState: AppState
