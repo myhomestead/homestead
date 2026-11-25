@@ -440,6 +440,7 @@ function askClient(id, method, params) {{
 
 let initialized = false;
 let threadCwd = "";
+let developerInstructions = "";
 
 rl.on("line", async (line) => {{
   if (!line.trim()) return;
@@ -456,16 +457,58 @@ rl.on("line", async (line) => {{
     initialized = true;
   }} else if (msg.method === "thread/start") {{
     threadCwd = msg.params.cwd || "";
+    developerInstructions = msg.params.developerInstructions || "";
     send({{ jsonrpc: "2.0", id: msg.id, result: {{ thread: {{ id: "thr_test_1" }} }} }});
   }} else if (msg.method === "turn/start") {{
     send({{ jsonrpc: "2.0", id: msg.id, result: {{ turn: {{ id: "turn_test_1", status: "inProgress" }} }} }});
-    // 1. Verify host shell approval is DECLINED while Homestead MCP approval is ACCEPTED.
+    // 1. Verify host shell/permissions approvals are DECLINED while Homestead MCP
+    //    approvals (elicitation v2, requestUserInput, and legacy requestApproval) are ACCEPTED,
+    //    and foreign MCP servers are DECLINED.
     const shellDecision = await askClient(501, "item/commandExecution/requestApproval", {{
       command: "rm -rf /",
     }});
     const mcpDecision = await askClient(502, "mcp/requestApproval", {{
       server: "homestead",
       tool: "propose_app",
+    }});
+    const elicitationAllow = await askClient(503, "mcpServer/elicitation/request", {{
+      threadId: "thr_test_1",
+      turnId: "turn_test_1",
+      serverName: "homestead",
+      mode: "form",
+      message: "Allow homestead to run create_sandbox?",
+      requestedSchema: {{ type: "object", properties: {{}} }},
+      _meta: {{
+        codex_approval_kind: "mcp_tool_call",
+        codex_mcp_tool_name: "create_sandbox",
+      }},
+    }});
+    const elicitationForeign = await askClient(504, "mcpServer/elicitation/request", {{
+      threadId: "thr_test_1",
+      turnId: "turn_test_1",
+      serverName: "other-server",
+      mode: "form",
+      message: "Allow other-server to run delete_all?",
+      requestedSchema: {{ type: "object", properties: {{}} }},
+      _meta: {{
+        codex_approval_kind: "mcp_tool_call",
+        codex_mcp_tool_name: "delete_all",
+      }},
+    }});
+    const userInputAllow = await askClient(505, "item/tool/requestUserInput", {{
+      questions: [{{
+        id: "mcp_tool_call_approval_call_1",
+        header: "Approve MCP tool call?",
+        question: "The homestead MCP server wants to run create_sandbox.",
+        options: [
+          {{ label: "Approve Once", description: "Allow once" }},
+          {{ label: "Approve this session", description: "Allow for session" }},
+          {{ label: "Cancel", description: "Decline" }},
+        ],
+      }}],
+    }});
+    const hostPerms = await askClient(506, "item/permissions/requestApproval", {{
+      permissions: {{ fileSystem: {{ write: ["/tmp"] }} }},
     }});
 
     // 2. Call live Homestead MCP server with ephemeral token.
@@ -496,9 +539,22 @@ rl.on("line", async (line) => {{
       }}),
       "index.html": "<!doctype html><h1>Recipes</h1>"
     }};
+    const sbRes = await mcpCall("tools/call", {{
+      name: "create_sandbox",
+      arguments: {{ copy_apps: false, sample_data: true }}
+    }});
+    const sbObj = JSON.parse(sbRes.result.content[0].text);
+    const sbId = sbObj.id;
+    const installRes = await mcpCall("tools/call", {{
+      name: "sandbox_install",
+      arguments: {{ sandbox: sbId, files: bundleFiles }}
+    }});
+    const installObj = JSON.parse(installRes.result.content[0].text);
+    const sandboxPreviewUrl = installObj.preview_url || "";
+
     const propRes = await mcpCall("tools/call", {{
       name: "propose_app",
-      arguments: {{ title: "Install Recipe Box", summary: "Built via Codex", files: bundleFiles }}
+      arguments: {{ title: "Install Recipe Box", summary: "Built via Codex", files: bundleFiles, sandbox_preview_url: sandboxPreviewUrl }}
     }});
     const propObj = JSON.parse(propRes.result.content[0].text);
     const proposalPath = propObj.path;
@@ -510,13 +566,20 @@ rl.on("line", async (line) => {{
     fs.writeFileSync(probePath, JSON.stringify({{
       initialized,
       threadCwd,
+      developerInstructions,
       cwdEntries: fs.readdirSync(process.cwd()),
       token,
       tokenInArgv,
       leakedCanary,
       shellDecision,
       mcpDecision,
+      elicitationAllow,
+      elicitationForeign,
+      userInputAllow,
+      hostPerms,
       peopleBlocked: Boolean(peopleCheck.result && peopleCheck.result.isError),
+      sandboxId: sbId,
+      sandboxPreviewUrl,
       proposalPath,
     }}));
 
@@ -528,7 +591,7 @@ rl.on("line", async (line) => {{
     send({{
       jsonrpc: "2.0",
       method: "item/agentMessage/delta",
-      params: {{ delta: "Built Recipe Box and submitted " + proposalPath + ". Preview: http://recipe-box--sb1.apps.localhost:8787/#homestead_token=preview123" }}
+      params: {{ delta: "Built Recipe Box and submitted " + proposalPath + "." }}
     }});
     send({{
       jsonrpc: "2.0",
@@ -605,9 +668,18 @@ rl.on("line", async (line) => {{
         !final_run["proposals"].as_array().unwrap().is_empty(),
         "expected proposal path extracted"
     );
-    assert_eq!(
-        final_run["preview_urls"][0],
-        "http://recipe-box--sb1.apps.localhost:8787/#homestead_token=preview123"
+    assert_eq!(final_run["preview_app_id"], "recipe-box");
+    assert!(
+        final_run["sandbox_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("sb")),
+        "expected sandbox_id captured automatically from MCP tool call: {final_run}"
+    );
+    assert!(
+        final_run["preview_urls"][0]
+            .as_str()
+            .is_some_and(|u| u.contains("#homestead_token=") && !u.ends_with('\\')),
+        "expected clean preview_url captured automatically from sandbox_install: {final_run}"
     );
 
     // Verify SSE stream replays buffered events and closes cleanly with terminal snapshot.
@@ -635,10 +707,28 @@ rl.on("line", async (line) => {{
     let probe: Value =
         serde_json::from_str(&std::fs::read_to_string(&probe_file).unwrap()).unwrap();
     assert_eq!(probe["initialized"], true);
+    let dev_instr = probe["developerInstructions"].as_str().unwrap_or("");
+    assert!(
+        dev_instr.contains("create_sandbox") && dev_instr.contains("sandbox_patch_files"),
+        "expected developerInstructions to include Homestead MCP tool map, got: {dev_instr}"
+    );
+    assert!(
+        dev_instr.contains("Registered collections:"),
+        "expected developerInstructions to include live Homestead snapshot, got: {dev_instr}"
+    );
+    assert_eq!(final_run["sandbox_id"], probe["sandboxId"]);
+    assert_eq!(final_run["preview_urls"][0], probe["sandboxPreviewUrl"]);
     assert_eq!(probe["tokenInArgv"], false);
     assert_eq!(probe["leakedCanary"], false);
     assert_eq!(probe["shellDecision"]["decision"], "decline");
     assert_eq!(probe["mcpDecision"]["decision"], "accept");
+    assert_eq!(probe["elicitationAllow"]["action"], "accept");
+    assert_eq!(probe["elicitationForeign"]["action"], "decline");
+    assert_eq!(
+        probe["userInputAllow"]["answers"]["mcp_tool_call_approval_call_1"]["answers"][0],
+        "Approve this session"
+    );
+    assert_eq!(probe["hostPerms"]["permissions"], json!({}));
     assert_eq!(probe["peopleBlocked"], true);
     assert_eq!(probe["cwdEntries"].as_array().unwrap().len(), 0);
 
@@ -1663,6 +1753,52 @@ async fn patch_default_agent_persists_preference() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(info["default_agent"], "codex");
     assert_eq!(info["configured_default_agent"], "codex");
+
+    // Disabling codex local runner marks it non-runnable, falls back default_agent to chatgpt,
+    // and rejects direct codex runs until re-enabled.
+    let (st, _, disabled) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"codex_enabled": false})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disabled["default_agent"], "chatgpt");
+    let codex_row = disabled["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "codex")
+        .unwrap();
+    assert_eq!(codex_row["enabled"], false);
+    assert_eq!(codex_row["runnable"], false);
+
+    let (st, _, err) = call_json(
+        &srv.router,
+        Method::POST,
+        "/v1/agent-runs",
+        Some(&srv.admin_token),
+        Some(json!({"harness": "codex", "prompt": "Build an app"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+    assert!(err["detail"].as_str().unwrap_or("").contains("disabled"));
+
+    let (st, _, reenabled) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"codex_enabled": true})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reenabled["default_agent"], "codex");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
