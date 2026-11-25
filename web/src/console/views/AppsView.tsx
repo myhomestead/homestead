@@ -31,6 +31,14 @@ import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -597,15 +605,26 @@ export function AppsView() {
     }
   };
 
-  const handleRemoveConnected = async (a: any) => {
-    if (!window.confirm(`Remove ${a.display_name}? Everyone's connections to it stop.`)) return;
+  const [confirmRemoveApp, setConfirmRemoveApp] = useState<any | null>(null);
+  const [removingConnected, setRemovingConnected] = useState(false);
+
+  const handleRemoveConnected = (a: any) => {
+    setConfirmRemoveApp(a);
+  };
+
+  const confirmRemoveConnected = async () => {
+    if (!confirmRemoveApp) return;
+    setRemovingConnected(true);
     try {
-      await api("DELETE", `apps/${a.app_key}`);
+      await api("DELETE", `apps/${confirmRemoveApp.app_key}`);
       await refreshTypes();
-      toast.success(`Removed ${a.display_name}`);
+      toast.success(`Removed ${confirmRemoveApp.display_name}`);
+      setConfirmRemoveApp(null);
       await loadData();
     } catch (err: any) {
       toast.error(err?.message || "Could not remove app");
+    } finally {
+      setRemovingConnected(false);
     }
   };
 
@@ -807,9 +826,7 @@ export function AppsView() {
                           )}
                           {a.has_pages && a.url && (
                             <Button asChild size="sm">
-                              <a href={a.url} target="_blank" rel="noopener noreferrer">
-                                Open
-                              </a>
+                              <a href={a.url}>Open</a>
                             </Button>
                           )}
                         </div>
@@ -1104,6 +1121,41 @@ export function AppsView() {
           </CardContent>
         </Card>
       </section>
+
+      <Dialog
+        open={Boolean(confirmRemoveApp)}
+        onOpenChange={(open) => {
+          if (!open) setConfirmRemoveApp(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Remove {confirmRemoveApp?.display_name}?</DialogTitle>
+            <DialogDescription>
+              Everyone&apos;s connections to this external app will stop immediately. Your household
+              records stay safe.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={removingConnected}
+              onClick={() => setConfirmRemoveApp(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={removingConnected}
+              onClick={confirmRemoveConnected}
+            >
+              {removingConnected ? "Removing…" : "Remove app"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

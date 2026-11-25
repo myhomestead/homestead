@@ -1,11 +1,13 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { UserPlus } from "lucide-react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { Copy, Share2, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { idFromName, personInitials, title } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
+import { bestPhoneInvite } from "../components/InviteCard";
 import { PageHeader } from "@/components/shared/page-header";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { QrCode } from "@/components/shared/qr-code";
+import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -14,39 +16,73 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 export function PeopleView() {
   const { navigate } = useHomestead();
   const [people, setPeople] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [dialogOpen, setDialogOpen] = useState(false);
   const [name, setName] = useState("");
   const [role, setRole] = useState("member");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [createdInvite, setCreatedInvite] = useState<{ person: any; invite: any } | null>(null);
+
+  const loadPeople = useCallback(async () => {
+    try {
+      const res = await api<{ results?: any[] }>("GET", "people?max_page_size=200");
+      setPeople(res.results || []);
+    } catch (e: any) {
+      setError(e?.message || String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    api<{ results?: any[] }>("GET", "people?max_page_size=200")
-      .then((res) => setPeople(res.results || []))
-      .catch((e: any) => setError(e?.message || String(e)))
-      .finally(() => setLoading(false));
-  }, []);
+    loadPeople();
+  }, [loadPeople]);
+
+  const openAddDialog = () => {
+    setError("");
+    setName("");
+    setRole("member");
+    setCreatedInvite(null);
+    setDialogOpen(true);
+  };
 
   const handleAdd = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
     setBusy(true);
     try {
-      const p = await api<any>("POST", `people?id=${idFromName(name)}`, {
+      const p = await api<any>("POST", `people?id=${encodeURIComponent(idFromName(name))}`, {
         display_name: name.trim(),
         role,
       });
-      try {
-        sessionStorage.setItem("homestead.justAddedPerson", p.id);
-      } catch {
-        // ignore
-      }
+      const inv = await api<any>("POST", "invites", { person: `people/${p.id}` }).catch(() => null);
       toast.success(`${p.display_name} added`);
-      navigate(`#/people/${p.id}`);
+      await loadPeople();
+      if (inv) {
+        setCreatedInvite({ person: p, invite: inv });
+      } else {
+        setDialogOpen(false);
+        navigate(`#/people/${p.id}`);
+      }
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {
@@ -54,11 +90,30 @@ export function PeopleView() {
     }
   };
 
+  const handleShare = async (url: string, personName: string) => {
+    if (typeof navigator !== "undefined" && navigator.share) {
+      try {
+        await navigator.share({ title: `Invite for ${personName}`, url });
+        return;
+      } catch {
+        // fallback to clipboard
+      }
+    }
+    await navigator.clipboard.writeText(url).catch(() => {});
+    toast.success("Invite link copied");
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="People and sharing"
         description="Manage family members, guests, devices, and invites."
+        actions={
+          <Button onClick={openAddDialog}>
+            <UserPlus className="mr-1.5 size-4" />
+            Add &amp; invite
+          </Button>
+        }
       />
 
       {loading ? (
@@ -111,55 +166,132 @@ export function PeopleView() {
         </Card>
       )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <UserPlus className="size-4 text-primary" />
-            Add someone
-          </CardTitle>
-          <CardDescription>
-            Add a family member or guest, then share an invite link or QR code for their phone.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleAdd} className="space-y-4 max-w-md">
-            <div className="space-y-1.5">
-              <Label htmlFor="person-name">Name</Label>
-              <Input
-                id="person-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="June"
-                required
-              />
-            </div>
+      {/* 1-Step Add & Invite Dialog */}
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent className="sm:max-w-md">
+          {createdInvite ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>Invite ready for {createdInvite.person.display_name}</DialogTitle>
+                <DialogDescription>
+                  Let them scan this QR code on their phone or send them the link below — no
+                  password needed.
+                </DialogDescription>
+              </DialogHeader>
+              {(() => {
+                const picked = bestPhoneInvite(createdInvite.invite);
+                const url = picked.url || createdInvite.invite?.invite_link || "";
+                const svg = picked.svg || createdInvite.invite?.qr_svg || "";
+                return (
+                  <div className="space-y-4">
+                    {svg && (
+                      <div className="flex justify-center">
+                        <QrCode svg={svg} className="size-48" />
+                      </div>
+                    )}
+                    {url && (
+                      <code className="block break-all rounded-lg border border-border bg-muted/60 p-2.5 text-xs">
+                        {url}
+                      </code>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      {url && (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(url).catch(() => {});
+                              toast.success("Invite link copied");
+                            }}
+                          >
+                            <Copy className="mr-1.5 size-3.5" />
+                            Copy link
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleShare(url, createdInvite.person.display_name)}
+                          >
+                            <Share2 className="mr-1.5 size-3.5" />
+                            Share
+                          </Button>
+                        </>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="ml-auto"
+                        onClick={() => {
+                          setDialogOpen(false);
+                          navigate(`#/people/${createdInvite.person.id}`);
+                        }}
+                      >
+                        Manage profile
+                      </Button>
+                      <Button size="sm" onClick={() => setDialogOpen(false)}>
+                        Done
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })()}
+            </>
+          ) : (
+            <>
+              <DialogHeader>
+                <DialogTitle>Add &amp; invite someone</DialogTitle>
+                <DialogDescription>
+                  Add a family member or guest and immediately get a QR code and link for their
+                  phone.
+                </DialogDescription>
+              </DialogHeader>
+              <form onSubmit={handleAdd} className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="person-name">Name</Label>
+                  <Input
+                    id="person-name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="June"
+                    required
+                    autoFocus
+                  />
+                </div>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="person-role">They are a</Label>
-              <select
-                id="person-role"
-                value={role}
-                onChange={(e) => setRole(e.target.value)}
-                className="flex h-9 w-full rounded-md border border-input bg-card px-3 py-1 text-sm text-foreground shadow-xs"
-              >
-                <option value="member">Family member (lives here)</option>
-                <option value="guest">Guest (sees only what's shared)</option>
-                <option value="admin">Admin (runs the Homestead)</option>
-              </select>
-            </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="person-role">They are a</Label>
+                  <Select value={role} onValueChange={setRole}>
+                    <SelectTrigger id="person-role" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="member">Family member (lives here)</SelectItem>
+                      <SelectItem value="guest">Guest (sees only what&apos;s shared)</SelectItem>
+                      <SelectItem value="admin">Admin (runs the Homestead)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
 
-            {error && (
-              <Alert variant="destructive">
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            )}
+                {error && (
+                  <Alert variant="destructive">
+                    <AlertDescription>{error}</AlertDescription>
+                  </Alert>
+                )}
 
-            <Button type="submit" disabled={busy}>
-              {busy ? "Adding…" : "Add"}
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
+                <div className="flex justify-end gap-2">
+                  <Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={busy || !name.trim()}>
+                    {busy ? "Creating invite…" : "Add & create invite"}
+                  </Button>
+                </div>
+              </form>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

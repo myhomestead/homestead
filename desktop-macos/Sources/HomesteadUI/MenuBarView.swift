@@ -178,6 +178,33 @@ public struct MenuBarView: View {
 
     @ViewBuilder
     private var runningSections: some View {
+        if appState.totalPendingAttentionCount > 0 {
+            VStack(alignment: .leading, spacing: 2) {
+                let proposals = appState.pendingProposalsCount
+                let approvals = appState.pendingApprovalsCount
+                let title: String = {
+                    if proposals > 0 && approvals > 0 {
+                        return "\(appState.totalPendingAttentionCount) items awaiting review"
+                    } else if proposals > 0 {
+                        return proposals == 1 ? "1 proposal awaiting review" : "\(proposals) proposals awaiting review"
+                    } else {
+                        return approvals == 1 ? "1 app awaiting approval" : "\(approvals) apps awaiting approval"
+                    }
+                }()
+                let route = proposals > 0 ? "/proposals" : "/apps"
+                MenuRowButton(
+                    title: title,
+                    systemImage: "tray.full.fill",
+                    badgeText: "\(appState.totalPendingAttentionCount)"
+                ) {
+                    appState.openWebConsole(route: route)
+                }
+            }
+            .padding(.vertical, 6)
+
+            Divider()
+        }
+
         let openable = appState.installedApps.filter { $0.hasPages == true && $0.url != nil }
         if !openable.isEmpty {
             VStack(alignment: .leading, spacing: 2) {
@@ -324,6 +351,7 @@ private struct MenuRowButton: View {
     let title: String
     let systemImage: String
     var shortcutLabel: String? = nil
+    var badgeText: String? = nil
     var keyEquivalent: KeyEquivalent? = nil
     var isDisabled: Bool = false
     let action: () -> Void
@@ -335,11 +363,20 @@ private struct MenuRowButton: View {
             HStack(spacing: 8) {
                 Image(systemName: systemImage)
                     .frame(width: 16)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(badgeText != nil ? Color.accentColor : Color.secondary)
                 Text(title)
                     .font(.callout)
+                    .fontWeight(badgeText != nil ? .medium : .regular)
                 Spacer()
-                if let shortcutLabel {
+                if let badgeText {
+                    Text(badgeText)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.accentColor)
+                        .clipShape(Capsule())
+                } else if let shortcutLabel {
                     Text(shortcutLabel)
                         .font(.caption)
                         .foregroundStyle(.tertiary)

@@ -110,14 +110,50 @@ public final class HubProcess {
     }
 
     public var consoleURL: URL {
+        consoleURL(route: nil)
+    }
+
+    public func consoleURL(route: String?) -> URL {
         let origin = "http://localhost:\(listenPort)"
-        if let key = localKey {
-            if let code = setupCode {
-                return URL(string: "\(origin)/#setup=\(code)&local=\(key)")!
-            }
-            return URL(string: "\(origin)/#local=\(key)")!
+        var parts: [String] = []
+        if let code = setupCode, !code.isEmpty {
+            parts.append("setup=\(code)")
         }
-        return URL(string: "\(origin)/")!
+        if let key = localKey, !key.isEmpty {
+            parts.append("local=\(key)")
+        }
+        if let route, route.hasPrefix("/") {
+            if let encoded = route.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                parts.append("route=\(encoded)")
+            }
+        }
+        if parts.isEmpty {
+            if let route, route.hasPrefix("/") {
+                return URL(string: "\(origin)/#\(route)")!
+            }
+            return URL(string: "\(origin)/")!
+        }
+        return URL(string: "\(origin)/#\(parts.joined(separator: "&"))")!
+    }
+
+    public func setupURL(step: SetupStep, restore: Bool = false) -> URL {
+        let origin = "http://localhost:\(listenPort)"
+        var parts: [String] = []
+        if let code = setupCode, !code.isEmpty {
+            parts.append("setup=\(code)")
+        }
+        if let key = localKey, !key.isEmpty {
+            parts.append("local=\(key)")
+        }
+        if restore {
+            parts.append("restore=1")
+        } else if step != .welcome {
+            parts.append("step=\(step.webQueryName)")
+        }
+        if parts.isEmpty {
+            return URL(string: "\(origin)/")!
+        }
+        return URL(string: "\(origin)/#\(parts.joined(separator: "&"))")!
     }
 
     public func start() throws {

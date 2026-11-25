@@ -29,7 +29,9 @@ import { registerPasskey } from "@/lib/webauthn";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
+import { CommandPalette } from "../components/CommandPalette";
 import { DevicePairingBar } from "../components/DevicePairingBar";
+import { bestPhoneInvite } from "../components/InviteCard";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 import { promptForAgentTask } from "../components/WishForAppCard";
 import { QrCode } from "@/components/shared/qr-code";
@@ -57,6 +59,77 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+
+function PersonalPhoneSignInContent({ personId }: { personId: string }) {
+  const [invite, setInvite] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    api("POST", "invites", { person: `people/${personId}`, max_devices: 3 })
+      .then((res) => {
+        if (!cancelled) setInvite(res);
+      })
+      .catch((e: any) => {
+        if (!cancelled) setErr(e?.message || "Could not create phone QR code.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [personId]);
+
+  if (loading) return <Skeleton className="h-44 w-full rounded-lg" />;
+  if (err) return <p className="text-xs text-destructive">{err}</p>;
+
+  const picked = bestPhoneInvite(invite);
+  const url = picked.url || invite?.invite_link || "";
+  const svg = picked.svg || invite?.qr_svg || "";
+
+  if (!svg && !url) {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Ask an admin to turn on Home Wi-Fi HTTPS, Tailscale, or a front door so phones can reach this Homestead.
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <p className="text-xs text-muted-foreground">
+        Scan this personal QR code with your phone&apos;s camera to open your Homestead signed in — no password needed:
+      </p>
+      {svg && (
+        <div className="flex justify-center">
+          <QrCode svg={svg} className="size-44" />
+        </div>
+      )}
+      {url && (
+        <div className="space-y-2">
+          <pre className="overflow-x-auto rounded-lg border border-border bg-muted/50 px-3 py-2 font-mono text-xs text-foreground">
+            {url}
+          </pre>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="w-full"
+            onClick={async () => {
+              await navigator.clipboard.writeText(url).catch(() => {});
+              toast.success("Personal sign-in link copied");
+            }}
+          >
+            <Copy className="mr-1.5 size-3.5" />
+            Copy personal link
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function PhoneConnectContent() {
   const [connectCode, setConnectCode] = useState<any>(null);
@@ -260,13 +333,14 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
   const [scheme, setSchemeState] = useState<ColorSchemeMode>(() => getColorScheme());
   const [addingPasskey, setAddingPasskey] = useState(false);
   const [passkeyMsg, setPasskeyMsg] = useState("");
+  const [myPhoneOpen, setMyPhoneOpen] = useState(false);
   const [phoneOpen, setPhoneOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [conns, setConns] = useState<any[]>([]);
   const [connsLoaded, setConnsLoaded] = useState(false);
 
   const isAdmin = me?.role === "admin";
-  const adminBadgeCount = badges.proposals || 0;
+  const adminBadgeCount = (badges.proposals || 0) + (badges.approvals || 0);
   const personId = String(me?.principal || "").replace(/^people\//, "");
   const who = me?.display_name || personId || "You";
   const roleLabel = isAdmin ? "Admin" : isGuest ? "Guest" : "Family member";
@@ -434,6 +508,35 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
               </div>
             )}
 
+            {!isGuest && personId && (
+              <Collapsible open={myPhoneOpen} onOpenChange={setMyPhoneOpen}>
+                <CollapsibleTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full justify-between"
+                  >
+                    <span className="flex items-center">
+                      <Smartphone className="mr-2 size-4 text-primary" />
+                      Open on my phone (QR sign-in)
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "size-4 text-muted-foreground transition-transform",
+                        myPhoneOpen && "rotate-180",
+                      )}
+                    />
+                  </Button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="pt-2.5">
+                  <div className="rounded-xl border border-border bg-card p-3.5">
+                    {myPhoneOpen && <PersonalPhoneSignInContent personId={personId} />}
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            )}
+
             {!isGuest && (
               <Collapsible open={phoneOpen} onOpenChange={setPhoneOpen}>
                 <CollapsibleTrigger asChild>
@@ -444,8 +547,8 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
                     className="w-full justify-between"
                   >
                     <span className="flex items-center">
-                      <Smartphone className="mr-2 size-4 text-primary" />
-                      Connect a phone app
+                      <Smartphone className="mr-2 size-4 text-muted-foreground" />
+                      Connect a native app (iOS / Android)
                     </span>
                     <ChevronDown
                       className={cn(
@@ -468,37 +571,53 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
             <>
               <Separator />
 
-              {/* Ask an AI assistant */}
+              {/* App Studio (admins) or Wish for an app (family members) */}
               <section className="space-y-2.5">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  AI assistant
+                  Custom apps
                 </h3>
-                <Collapsible open={assistantOpen} onOpenChange={setAssistantOpen}>
-                  <CollapsibleTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="w-full justify-between"
-                    >
-                      <span className="flex items-center">
-                        <Sparkles className="mr-2 size-4 text-primary" />
-                        Ask an AI assistant
-                      </span>
-                      <ChevronDown
-                        className={cn(
-                          "size-4 text-muted-foreground transition-transform",
-                          assistantOpen && "rotate-180",
-                        )}
-                      />
-                    </Button>
-                  </CollapsibleTrigger>
-                  <CollapsibleContent className="pt-2.5">
-                    <div className="rounded-xl border border-border bg-card p-3.5">
-                      <AskAssistantForm />
-                    </div>
-                  </CollapsibleContent>
-                </Collapsible>
+                {isAdmin ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full justify-start"
+                    onClick={() => {
+                      onOpenChange(false);
+                      navigate("#/studio");
+                    }}
+                  >
+                    <Sparkles className="mr-2 size-4 text-primary" />
+                    Build or customize an app in App Studio
+                  </Button>
+                ) : (
+                  <Collapsible open={assistantOpen} onOpenChange={setAssistantOpen}>
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="w-full justify-between"
+                      >
+                        <span className="flex items-center">
+                          <Sparkles className="mr-2 size-4 text-primary" />
+                          Wish for a new app
+                        </span>
+                        <ChevronDown
+                          className={cn(
+                            "size-4 text-muted-foreground transition-transform",
+                            assistantOpen && "rotate-180",
+                          )}
+                        />
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="pt-2.5">
+                      <div className="rounded-xl border border-border bg-card p-3.5">
+                        <AskAssistantForm />
+                      </div>
+                    </CollapsibleContent>
+                  </Collapsible>
+                )}
               </section>
 
               {/* Connected phone apps and assistants */}
@@ -568,12 +687,13 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
 
 interface HomeTopBarProps {
   onOpenAccount: () => void;
+  onOpenQuickJump?: () => void;
 }
 
-function HomeTopBar({ onOpenAccount }: HomeTopBarProps) {
+function HomeTopBar({ onOpenAccount, onOpenQuickJump }: HomeTopBarProps) {
   const { homestead, me, badges } = useHomestead();
   const isAdmin = me?.role === "admin";
-  const adminBadgeCount = badges.proposals || 0;
+  const adminBadgeCount = (badges.proposals || 0) + (badges.approvals || 0);
   const personId = String(me?.principal || "").replace(/^people\//, "");
   const who = me?.display_name || personId || "Account";
   const firstName = who.split(/\s+/)[0] || who;
@@ -589,6 +709,22 @@ function HomeTopBar({ onOpenAccount }: HomeTopBarProps) {
         </a>
 
         <div className="flex shrink-0 items-center gap-2">
+          {onOpenQuickJump && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={onOpenQuickJump}
+              aria-label="Quick jump"
+              className="h-8 gap-2 rounded-full bg-card/80 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+            >
+              <Search className="size-3.5" />
+              <span className="hidden sm:inline">Quick jump</span>
+              <kbd className="hidden rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px] sm:inline">
+                ⌘K
+              </kbd>
+            </Button>
+          )}
           {isAdmin && (
             <Button
               asChild
@@ -642,8 +778,6 @@ function SharesSection({ shares }: { shares: any[] }) {
           <a
             key={s.path || idx}
             href={`v1/${s.path}:open`}
-            target="_blank"
-            rel="noopener noreferrer"
             className="group flex items-center justify-between gap-3 rounded-2xl border border-border bg-card p-4 transition-all hover:border-primary/40 hover:shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <div className="min-w-0">
@@ -670,6 +804,7 @@ export function HomeScreenView() {
   const [shares, setShares] = useState<any[]>([]);
   const [search, setSearch] = useState("");
   const [accountOpen, setAccountOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
 
   const isAdmin = me?.role === "admin";
   const personId = String(me?.principal || "").replace(/^people\//, "");
@@ -702,7 +837,10 @@ export function HomeScreenView() {
   return (
     <div className="flex min-h-dvh flex-col bg-background">
       {isAdmin && <DevicePairingBar />}
-      <HomeTopBar onOpenAccount={() => setAccountOpen(true)} />
+      <HomeTopBar
+        onOpenAccount={() => setAccountOpen(true)}
+        onOpenQuickJump={() => setCmdOpen(true)}
+      />
 
       <main
         id="main"
@@ -791,8 +929,6 @@ export function HomeScreenView() {
                   <a
                     key={a.id}
                     href={a.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
                     title={
                       a.description
                         ? `${a.display_name || a.id} — ${a.description}`
@@ -837,6 +973,7 @@ export function HomeScreenView() {
       </main>
 
       <AccountSheet open={accountOpen} onOpenChange={setAccountOpen} />
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />
     </div>
   );
 }

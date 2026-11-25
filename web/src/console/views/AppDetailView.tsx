@@ -309,10 +309,7 @@ export function AppDetailView({ id }: { id: string }) {
           <>
             {app.has_pages && app.url && (
               <Button asChild>
-                <a href={app.url} target="_blank" rel="noopener noreferrer">
-                  Open
-                  <ExternalLink className="ml-1.5 size-3.5" />
-                </a>
+                <a href={app.url}>Open</a>
               </Button>
             )}
             {app.version && (

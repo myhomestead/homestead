@@ -29,6 +29,18 @@ final class HubProcessTests: XCTestCase {
 
         try "secret-local-key\n".write(to: proc.localKeyFileURL, atomically: true, encoding: .utf8)
         XCTAssertEqual(proc.consoleURL.absoluteString, "http://localhost:19999/#local=secret-local-key")
+        XCTAssertEqual(
+            proc.consoleURL(route: "/proposals").absoluteString,
+            "http://localhost:19999/#local=secret-local-key&route=/proposals"
+        )
+        XCTAssertEqual(
+            proc.setupURL(step: .phone).absoluteString,
+            "http://localhost:19999/#local=secret-local-key&step=phone"
+        )
+        XCTAssertEqual(
+            proc.setupURL(step: .welcome, restore: true).absoluteString,
+            "http://localhost:19999/#local=secret-local-key&restore=1"
+        )
     }
 
     func testDevLaunchOptionsParsing() {
