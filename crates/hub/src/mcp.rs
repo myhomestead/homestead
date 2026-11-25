@@ -41,7 +41,9 @@ and a guest), `sandbox_preview` and `sandbox_open_share`; `validate_app` until t
 warnings; show the person the preview link and what the app may do; then `propose_app` (or `propose_binding`) and \
 `get_proposal`. Ask for the fewest permissions that work, and never install for real yourself.";
 
-fn tools() -> Value {
+pub(crate) const INSTRUCTIONS_TEXT: &str = INSTRUCTIONS;
+
+pub(crate) fn tools() -> Value {
     let files = json!({
         "type": "object",
         "description": "Bundle files by path, as UTF-8 text. Must include manifest.json.",
@@ -490,7 +492,12 @@ async fn sandbox_request_as(
     Ok((status, value))
 }
 
-async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
+pub(crate) async fn call_tool(
+    hub: &Arc<Hub>,
+    who: &Principal,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
     match name {
         "read_docs" => Ok(Value::String(
             match args.get("topic").and_then(Value::as_str) {

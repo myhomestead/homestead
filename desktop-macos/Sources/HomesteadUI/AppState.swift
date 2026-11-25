@@ -19,6 +19,15 @@ public enum SetupStep: Int, CaseIterable, Sendable {
         default: return nil
         }
     }
+
+    public var webQueryName: String {
+        switch self {
+        case .welcome: return "welcome"
+        case .apps: return "apps"
+        case .phone: return "phone"
+        case .backups: return "backups"
+        }
+    }
 }
 
 @MainActor
@@ -98,12 +107,29 @@ public final class AppState: ObservableObject {
         Bundle.main.bundleURL.pathExtension == "app"
     }
 
+    var isPreviewMode: Bool {
+        !observersEnabled
+    }
+
+    public var pendingProposalsCount: Int {
+        stats?.openProposals ?? 0
+    }
+
+    public var pendingApprovalsCount: Int {
+        stats?.pendingAppApprovals ?? 0
+    }
+
+    public var totalPendingAttentionCount: Int {
+        pendingProposalsCount + pendingApprovalsCount
+    }
+
     // MARK: - Glanceable Status Helpers
 
     public var menuBarSymbolName: String {
         if startupError != nil { return "house.badge.exclamationmark" }
         if isBackingUp { return "icloud.and.arrow.up" }
         if needsSetup { return "house.badge.exclamationmark" }
+        if totalPendingAttentionCount > 0 { return "house.badge.exclamationmark" }
         return "house.fill"
     }
 
@@ -457,8 +483,8 @@ public final class AppState: ObservableObject {
         }
     }
 
-    func openWebConsole() {
-        NSWorkspace.shared.open(hubProcess.consoleURL)
+    func openWebConsole(route: String? = nil) {
+        NSWorkspace.shared.open(hubProcess.consoleURL(route: route))
     }
 
     // MARK: - Notifications

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   Check,
+  ChevronDown,
   Copy,
   Download,
   ExternalLink,
@@ -27,6 +28,7 @@ import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 
 const REGIONS = [
   ["sfo3", "San Francisco"],
@@ -977,25 +979,58 @@ export function FrontDoorView({ query }: { query?: string }) {
         </Card>
       )}
 
-      {/* Provider picker */}
+      {/* Guided Provider Picker */}
       {!provider && (
-        <div className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="space-y-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold tracking-tight text-foreground">
+              How do you want your family to connect?
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              Start with the simplest option that fits your household — you can switch anytime.
+            </p>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
             <button
               type="button"
               onClick={() => resetSetupForm("lan_https")}
               className="flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/30"
             >
-              <div className="flex items-center gap-2 font-semibold text-foreground">
-                <Wifi className="size-4 text-primary" />
-                Home Wi-Fi HTTPS (local only)
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="flex items-center gap-2 font-semibold text-foreground">
+                  <Wifi className="size-4 text-primary" />
+                  At home only
+                </span>
+                <Badge variant="secondary" className="text-[10px]">
+                  Private
+                </Badge>
               </div>
               <p className="text-xs text-muted-foreground">
-                Local HTTPS strictly on your home Wi-Fi—enables Face ID passkeys and installable PWAs on
-                phones.
+                Add local HTTPS on your home Wi-Fi for Face ID passkeys and installable phone apps.
               </p>
               <span className="mt-auto text-xs font-medium text-primary">
-                100% of traffic stays inside your home network. Zero cloud relay.
+                100% stays on your home Wi-Fi
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => resetSetupForm("tailscale")}
+              className="flex flex-col items-start gap-2 rounded-xl border border-primary/35 bg-accent/20 p-4 text-left transition-colors hover:border-primary hover:bg-accent/40"
+            >
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="flex items-center gap-2 font-semibold text-foreground">
+                  <Shield className="size-4 text-primary" />
+                  Away from home
+                </span>
+                <Badge variant="default" className="text-[10px]">
+                  Easiest
+                </Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">{tsDetail}</p>
+              <span className="mt-auto text-xs font-medium text-primary">
+                Free private HTTPS via Tailscale — no domain needed
               </span>
             </button>
 
@@ -1004,68 +1039,73 @@ export function FrontDoorView({ query }: { query?: string }) {
               onClick={() => resetSetupForm("shared")}
               className="flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/30"
             >
-              <div className="flex items-center gap-2 font-semibold text-foreground">
-                <Lock className="size-4 text-primary" />
-                Shared front door (easiest remote)
+              <div className="flex w-full items-center justify-between gap-2">
+                <span className="flex items-center gap-2 font-semibold text-foreground">
+                  <Lock className="size-4 text-primary" />
+                  Join a friend&apos;s front door
+                </span>
               </div>
               <p className="text-xs text-muted-foreground">
-                Paste a single homestead-relay:// link from a friend or family member.
+                Paste a single <code className="font-mono text-[11px]">homestead-relay://</code> link
+                from a friend or family member.
               </p>
               <span className="mt-auto text-xs font-medium text-primary">
-                No domain or cloud account needed. Still end-to-end encrypted.
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => resetSetupForm("tailscale")}
-              className="flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/30"
-            >
-              <div className="flex items-center gap-2 font-semibold text-foreground">
-                <Shield className="size-4 text-primary" />
-                Tailscale (no relay)
-              </div>
-              <p className="text-xs text-muted-foreground">{tsDetail}</p>
-              <span className="mt-auto text-xs font-medium text-primary">
-                Free private HTTPS with zero relay or domain purchase.
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => resetSetupForm("digitalocean")}
-              className="flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/30"
-            >
-              <div className="flex items-center gap-2 font-semibold text-foreground">
-                <Server className="size-4 text-primary" />
-                Your own server
-              </div>
-              <p className="text-xs text-muted-foreground">
-                On DigitalOcean. About $4 a month, including 500 GB of traffic.
-              </p>
-              <span className="mt-auto text-xs font-medium text-primary">
-                End-to-end encrypted with automatic certificate locking.
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => resetSetupForm("cloudflare")}
-              className="flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/30"
-            >
-              <div className="flex items-center gap-2 font-semibold text-foreground">
-                <Globe className="size-4 text-primary" />
-                Cloudflare Tunnel
-              </div>
-              <p className="text-xs text-muted-foreground">Free, with no server to look after.</p>
-              <span className="mt-auto text-xs font-medium text-amber-600 dark:text-amber-400">
-                Cloudflare can see everything that passes through, including photos.
+                End-to-end encrypted, no domain or server
               </span>
             </button>
           </div>
-          <p className="text-xs text-muted-foreground">
-            DigitalOcean and Cloudflare need a domain name you own, such as example.com.
-          </p>
+
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <ChevronDown className="size-3.5" />
+                Advanced &amp; self-hosted options (own domain, DigitalOcean, Cloudflare Tunnel)
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => resetSetupForm("digitalocean")}
+                  className="flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/30"
+                >
+                  <div className="flex items-center gap-2 font-semibold text-foreground">
+                    <Server className="size-4 text-primary" />
+                    Your own front door server (DigitalOcean)
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    About $4/month with your own domain. End-to-end encrypted with automatic
+                    certificate locking — ideal if you want guests to open links with zero VPNs.
+                  </p>
+                  <span className="mt-auto text-xs font-medium text-primary">
+                    End-to-end encrypted · requires a domain
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => resetSetupForm("cloudflare")}
+                  className="flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-primary/50 hover:bg-accent/30"
+                >
+                  <div className="flex items-center gap-2 font-semibold text-foreground">
+                    <Globe className="size-4 text-primary" />
+                    Cloudflare Tunnel
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Free with a domain you manage on Cloudflare, with no server to look after.
+                  </p>
+                  <span className="mt-auto text-xs font-medium text-amber-600 dark:text-amber-400">
+                    Note: Cloudflare terminates TLS and can see traffic passing through.
+                  </span>
+                </button>
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
         </div>
       )}
 

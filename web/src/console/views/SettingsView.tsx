@@ -252,6 +252,7 @@ function AgentsSection({
   const geminiCliCmd = `gemini mcp add --transport http --scope user homestead ${mcpUrl}`;
 
   const harnesses = harnessInfo?.harnesses || [];
+  const homesteadAiH = harnesses.find((x) => x.id === "homestead_ai");
   const codexH = harnesses.find((x) => x.id === "codex");
   const geminiH = harnesses.find((x) => x.id === "gemini");
   const claudeH = harnesses.find((x) => x.id === "claude");
@@ -338,6 +339,9 @@ function AgentsSection({
     },
   ];
 
+  const [selectedGuideIdx, setSelectedGuideIdx] = useState(0);
+  const selectedGuide = guides[selectedGuideIdx] || guides[0];
+
   const renderHarnessRow = (item?: AgentHarness) => {
     if (!item) return null;
     const badgeLabel =
@@ -395,40 +399,59 @@ function AgentsSection({
           </Button>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {guides.map((g) => (
-            <div
-              key={g.name}
-              className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-card p-3.5 text-sm"
-            >
-              <div className="space-y-1.5">
-                <strong className="block text-foreground">{g.name}</strong>
-                <ol className="list-decimal space-y-1 pl-4 text-xs text-muted-foreground">
-                  {g.steps.map((step, idx) => (
+        <div className="space-y-3">
+          <div className="text-xs font-medium text-muted-foreground">
+            Choose the assistant you use:
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {guides.map((g, idx) => (
+              <Button
+                key={g.name}
+                type="button"
+                size="sm"
+                variant={selectedGuideIdx === idx ? "default" : "outline"}
+                className="h-7 rounded-full px-3 text-xs"
+                onClick={() => setSelectedGuideIdx(idx)}
+              >
+                {g.name}
+              </Button>
+            ))}
+          </div>
+          {selectedGuide && (
+            <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-muted/25 p-4 text-sm">
+              <div className="space-y-2">
+                <strong className="block text-foreground">{selectedGuide.name}</strong>
+                <ol className="list-decimal space-y-1.5 pl-4 text-xs text-muted-foreground">
+                  {selectedGuide.steps.map((step, idx) => (
                     <li key={idx}>{step}</li>
                   ))}
                 </ol>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="w-fit"
-                onClick={() => copyText(g.copyValue, `${g.name} copied`)}
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                {g.copyLabel}
-              </Button>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <code className="max-w-full truncate rounded-md border border-border bg-card px-2.5 py-1 text-xs">
+                  {selectedGuide.copyValue}
+                </code>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => copyText(selectedGuide.copyValue, `${selectedGuide.name} copied`)}
+                >
+                  <Copy className="mr-1.5 size-3.5" />
+                  {selectedGuide.copyLabel}
+                </Button>
+              </div>
             </div>
-          ))}
+          )}
         </div>
 
         {isAdmin && harnessInfo && Array.isArray(harnessInfo.harnesses) && (
           <div className="space-y-3">
             <h3 className="text-sm font-medium text-muted-foreground">
-              Local CLI runners on this computer (optional)
+              App Studio runners
             </h3>
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className="grid gap-2 sm:grid-cols-2">
+              {renderHarnessRow(homesteadAiH)}
               {renderHarnessRow(codexH)}
               {renderHarnessRow(geminiH)}
               {renderHarnessRow(claudeH)}
@@ -587,7 +610,10 @@ function AgentTasksCard({
   const [runs, setRuns] = useState<AgentRun[]>([]);
 
   const runnableHarnesses = useMemo(
-    () => (harnessInfo?.harnesses || []).filter((x) => x.runnable && (x.id === "codex" || x.id === "gemini")),
+    () =>
+      (harnessInfo?.harnesses || []).filter(
+        (x) => x.runnable && (x.id === "homestead_ai" || x.id === "codex" || x.id === "gemini"),
+      ),
     [harnessInfo?.harnesses],
   );
 

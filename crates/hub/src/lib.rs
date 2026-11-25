@@ -92,6 +92,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/onboarding-events",
             get(auth::onboarding_events),
         )
+        .route("/v1/homestead/nav", get(auth::nav))
         .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/homestead:runSteward", post(steward::run_now))
         .route(

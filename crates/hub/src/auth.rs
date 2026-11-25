@@ -934,6 +934,57 @@ pub async fn onboarding_events(State(hub): State<AppState>, Auth(who): Auth) -> 
     ok_json(hub.store.onboarding_events()?)
 }
 
+/// `GET /v1/homestead/nav`: lightweight household branding, caller role, and
+/// launchable apps for the in-app navigation bar (`sdk/js/homestead.js`).
+/// Accepts both person sessions and app page tokens (which act for a person).
+pub async fn nav(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: HeaderMap,
+) -> ApiResult {
+    let role = match &who {
+        Principal::Person { role, .. } => *role,
+        Principal::App {
+            person: Some((_, role)),
+            ..
+        } => *role,
+        Principal::Share { .. } => Role::Guest,
+        Principal::App { person: None, .. } => {
+            return Err(ApiError(Error::PermissionDenied(
+                "app tokens without a signed-in person cannot read household nav".into(),
+            )));
+        }
+    };
+    let mut apps = Vec::new();
+    if role != Role::Guest {
+        for a in hub.store.apps()? {
+            if a.version.is_some() {
+                let v = app_json(&hub, &a, false, &headers)?;
+                if v["has_pages"].as_bool().unwrap_or(false) {
+                    apps.push(json!({
+                        "id": a.id,
+                        "display_name": a.display_name,
+                        "url": v["url"],
+                        "description": v.get("description").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+            }
+        }
+    }
+    let role_str = match role {
+        Role::Admin => "admin",
+        Role::Member => "member",
+        Role::Guest => "guest",
+    };
+    ok_json(json!({
+        "display_name": hub.store.setting("homestead_name")?,
+        "emblem": hub.store.homestead_emblem()?,
+        "accent_color": hub.store.homestead_accent_color()?,
+        "role": role_str,
+        "apps": apps,
+    }))
+}
+
 /// `GET /v1/homestead/stats`: counts for the overview (admins).
 pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
@@ -941,10 +992,16 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     for c in hub.store.collections()? {
         collections.insert(c.name.clone(), hub.store.count(&c.name)?.into());
     }
+    let pending_approvals = hub
+        .store
+        .app_approvals(Some("pending"))
+        .map(|v| v.len())
+        .unwrap_or(0);
     ok_json(json!({
         "collections": collections,
         "apps": hub.store.apps()?.len(),
         "open_proposals": hub.store.proposals(Some("open"), None)?.len(),
+        "pending_app_approvals": pending_approvals,
         "files": hub.store.blobs(None, 1000)?.len(),
     }))
 }
@@ -1342,11 +1399,35 @@ fn setup(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Homestead");
+    let next_emblem = match body.get("emblem") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("emblem must be a string")))?;
+            Some(homestead_core::validate_emblem(raw)?)
+        }
+    };
+    let next_accent = match body.get("accent_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("accent_color must be a string")))?;
+            Some(homestead_core::validate_accent_color(raw)?)
+        }
+    };
     let token = hub.store.complete_setup(
         homestead_name,
         field(body, "admin_id")?,
         field(body, "display_name")?,
     )?;
+    if let Some(emblem) = next_emblem {
+        hub.store.put_setting("homestead_emblem", emblem)?;
+    }
+    if let Some(accent) = next_accent {
+        hub.store.put_setting("homestead_accent_color", accent)?;
+    }
     *hub.setup_code.lock().expect("setup lock") = None;
     hub.store
         .log_auth("setup", "homestead.setup", &token.principal)?;

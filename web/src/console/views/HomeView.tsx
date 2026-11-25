@@ -385,10 +385,7 @@ export function HomeView() {
                 </CardHeader>
                 <CardContent className="flex items-center gap-2 pt-0">
                   <Button size="sm" asChild className="flex-1">
-                    <a href={a.url} target="_blank" rel="noopener noreferrer">
-                      Open
-                      <ExternalLink className="ml-1.5 size-3.5" />
-                    </a>
+                    <a href={a.url}>Open</a>
                   </Button>
                   <Button size="sm" variant="outline" asChild>
                     <a href={`#/apps/${a.id}`}>Manage</a>
@@ -450,14 +447,23 @@ export function HomeView() {
                     <span aria-hidden="true">{collectionIcon(ev.collection)}</span>
                     {ev.kind === "removed" ? (
                       <span className="truncate text-muted-foreground">
-                        Removed item in {words(ev.collection || "data")}
+                        {ev.label
+                          ? `Removed "${ev.label}" from ${words(ev.collection || "data")}`
+                          : `Removed item in ${words(ev.collection || "data")}`}
                       </span>
                     ) : (
                       <a
                         href={ev.collection && ev.id ? `#/r/${ev.collection}/${ev.id}` : `#/c/${ev.collection}`}
                         className="truncate font-medium text-foreground hover:text-primary hover:underline"
                       >
-                        Updated {words(ev.collection || "record")}
+                        {ev.label
+                          ? `${ev.label} · ${words(ev.collection || "record")}`
+                          : `Updated ${words(ev.collection || "record")}`}
+                        {ev.actor && (
+                          <span className="ml-1.5 font-normal text-muted-foreground">
+                            by {ev.actor}
+                          </span>
+                        )}
                       </a>
                     )}
                   </div>

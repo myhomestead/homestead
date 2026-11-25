@@ -99,6 +99,7 @@ const GEMINI_ENV_ALLOWLIST: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HarnessKind {
+    HomesteadAi,
     Codex,
     Gemini,
 }
@@ -106,19 +107,21 @@ enum HarnessKind {
 impl HarnessKind {
     fn parse(raw: &str) -> Result<Self, ApiError> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "homestead_ai" | "homestead-ai" | "builtin" => Ok(Self::HomesteadAi),
             "codex" | "openai-codex" => Ok(Self::Codex),
             "gemini" | "gemini-cli" => Ok(Self::Gemini),
             "claude" | "claude-code" | "anthropic" => Err(ApiError(Error::invalid(
                 "Claude connects strictly through first-party MCP (Claude Desktop, claude.ai, or Claude Code) and is not spawned as a local CLI runner.",
             ))),
             other => Err(ApiError(Error::invalid(format!(
-                "unknown harness \"{other}\"; supported local harnesses are \"codex\" and \"gemini\""
+                "unknown harness \"{other}\"; supported harnesses are \"homestead_ai\", \"codex\", and \"gemini\""
             )))),
         }
     }
 
     fn id(self) -> &'static str {
         match self {
+            Self::HomesteadAi => "homestead_ai",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
         }
@@ -126,13 +129,19 @@ impl HarnessKind {
 
     fn display_name(self) -> &'static str {
         match self {
+            Self::HomesteadAi => "Homestead AI",
             Self::Codex => "OpenAI Codex",
             Self::Gemini => "Google Gemini CLI",
         }
     }
 
+    fn is_local_cli(self) -> bool {
+        matches!(self, Self::Codex | Self::Gemini)
+    }
+
     fn setting_key(self) -> &'static str {
         match self {
+            Self::HomesteadAi => "",
             Self::Codex => SETTING_CODEX_BIN,
             Self::Gemini => SETTING_GEMINI_BIN,
         }
@@ -140,6 +149,7 @@ impl HarnessKind {
 
     fn default_bin_name(self) -> &'static str {
         match self {
+            Self::HomesteadAi => "",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
         }
@@ -147,10 +157,44 @@ impl HarnessKind {
 
     fn vendor_env_allowlist(self) -> &'static [&'static str] {
         match self {
+            Self::HomesteadAi => &[],
             Self::Codex => CODEX_ENV_ALLOWLIST,
             Self::Gemini => GEMINI_ENV_ALLOWLIST,
         }
     }
+}
+
+fn homestead_ai_studio_status(hub: &Hub) -> (bool, Option<String>) {
+    let admin = Principal::Person {
+        id: "admin".into(),
+        role: homestead_core::Role::Admin,
+    };
+    let Ok(caps) = crate::ai::AiService::capabilities_for_hub(hub, &admin) else {
+        return (false, None);
+    };
+    if !caps.available || (!caps.tiers.smart && !caps.tiers.fast) {
+        return (false, None);
+    }
+    let tier_label = if caps.tiers.smart {
+        "Smart tier"
+    } else {
+        "Fast tier"
+    };
+    let provider_hint = hub
+        .store
+        .ai_settings()
+        .ok()
+        .and_then(|cfg| {
+            let tier = if caps.tiers.smart {
+                &cfg.tiers.smart
+            } else {
+                &cfg.tiers.fast
+            };
+            let model = tier.model.trim();
+            (!model.is_empty()).then(|| format!("{model} · {tier_label}"))
+        })
+        .unwrap_or_else(|| tier_label.to_string());
+    (true, Some(provider_hint))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -481,6 +525,7 @@ pub async fn get_harnesses(
     let mcp_url = format!("{}/mcp", crate::oauth::base_url(&hub, &headers));
     let cmds = cli_mcp_commands(&mcp_url, None);
 
+    let (homestead_ai_ready, homestead_ai_ver) = homestead_ai_studio_status(&hub);
     let (codex_bin, codex_cfg) = resolve_binary(&hub, HarnessKind::Codex);
     let (gemini_bin, gemini_cfg) = resolve_binary(&hub, HarnessKind::Gemini);
     let (codex_ver, gemini_ver) = tokio::join!(
@@ -502,6 +547,20 @@ pub async fn get_harnesses(
         "via_front_door": via_front_door,
         "mcp_url": mcp_url,
         "harnesses": [
+            {
+                "id": "homestead_ai",
+                "display_name": "Homestead AI",
+                "protocol": "builtin-studio",
+                "mode": "builtin",
+                "installed": homestead_ai_ready,
+                "runnable": homestead_ai_ready,
+                "version": homestead_ai_ver,
+                "note": if homestead_ai_ready {
+                    "Runs live in App Studio using the AI provider you already configured in Settings — no terminal tools needed."
+                } else {
+                    "Connect ChatGPT, a local model (Ollama / LM Studio), or an API key in Settings → AI & Assistants to unlock built-in App Studio."
+                },
+            },
             {
                 "id": "codex",
                 "display_name": "OpenAI Codex",
@@ -735,15 +794,28 @@ async fn start_run_inner(
     opts: StartRunOpts<'_>,
 ) -> ApiResult {
     who.require_admin()?;
-    require_not_front_door(&headers, "running local AI harnesses")?;
 
     let kind = HarnessKind::parse(opts.harness)?;
-    let (Some(bin), _) = resolve_binary(&hub, kind) else {
-        return Err(ApiError(Error::FailedPrecondition(format!(
-            "{} (`{}`) was not found on this computer. Install it or configure its path in Assistants settings.",
-            kind.display_name(),
-            kind.default_bin_name()
-        ))));
+    if kind.is_local_cli() {
+        require_not_front_door(&headers, "running local AI harnesses")?;
+    }
+    let bin = if kind.is_local_cli() {
+        let (Some(b), _) = resolve_binary(&hub, kind) else {
+            return Err(ApiError(Error::FailedPrecondition(format!(
+                "{} (`{}`) was not found on this computer. Install it or configure its path in Assistants settings.",
+                kind.display_name(),
+                kind.default_bin_name()
+            ))));
+        };
+        Some(b)
+    } else {
+        let (ready, _) = homestead_ai_studio_status(&hub);
+        if !ready {
+            return Err(ApiError(Error::FailedPrecondition(
+                "No AI provider is configured yet. Connect ChatGPT, Ollama, or an API key in Settings → AI & Assistants.".into(),
+            )));
+        }
+        None
     };
 
     let ai_hint = homestead_ai_hint(&hub);
@@ -882,6 +954,7 @@ async fn start_run_inner(
         .log_auth(&who.path(), "agent_run.start", &run.path)?;
 
     let mcp_url = hub.local_mcp_url();
+    let ephemeral_app_id_for_run = ephemeral_app_id.clone();
     let guard = RunCleanupGuard {
         hub: hub.clone(),
         ephemeral_app_id: Some(ephemeral_app_id),
@@ -900,6 +973,8 @@ async fn start_run_inner(
             scratch_dir,
             mcp_url,
             issued.token,
+            ephemeral_app_id_for_run,
+            who,
             prompt,
             resolved_task_id,
             interactive,
@@ -951,11 +1026,14 @@ pub async fn run_method(
     who.require_admin()?;
     match id_method.split_once(':') {
         Some((id, "cancel")) => {
-            require_not_front_door(&headers, "cancelling local AI harness runs")?;
             let entry = hub
                 .harnesses
                 .get(id)
                 .ok_or_else(|| ApiError(Error::NotFound(format!("agent-runs/{id} not found"))))?;
+            let is_builtin = entry.lock().expect("run lock").run.harness == "homestead_ai";
+            if !is_builtin {
+                require_not_front_door(&headers, "cancelling local AI harness runs")?;
+            }
             let snapshot = {
                 let guard = entry.lock().expect("run lock");
                 guard.cancel.cancel();
@@ -966,7 +1044,14 @@ pub async fn run_method(
             ok_json(snapshot)
         }
         Some((id, "reply")) => {
-            require_not_front_door(&headers, "replying to local AI harness sessions")?;
+            let entry = hub
+                .harnesses
+                .get(id)
+                .ok_or_else(|| ApiError(Error::NotFound(format!("agent-runs/{id} not found"))))?;
+            let is_builtin = entry.lock().expect("run lock").run.harness == "homestead_ai";
+            if !is_builtin {
+                require_not_front_door(&headers, "replying to local AI harness sessions")?;
+            }
             let body = crate::parse_json(&body)?;
             let prompt = body
                 .get("prompt")
@@ -979,10 +1064,6 @@ pub async fn run_method(
                     "prompt must be at most {MAX_PROMPT_CHARS} characters"
                 ))));
             }
-            let entry = hub
-                .harnesses
-                .get(id)
-                .ok_or_else(|| ApiError(Error::NotFound(format!("agent-runs/{id} not found"))))?;
             let (tx, snapshot) = {
                 let guard = entry.lock().expect("run lock");
                 if !guard.run.interactive {
@@ -1009,11 +1090,14 @@ pub async fn run_method(
             ok_json(snapshot)
         }
         Some((id, "close")) => {
-            require_not_front_door(&headers, "closing local AI harness sessions")?;
             let entry = hub
                 .harnesses
                 .get(id)
                 .ok_or_else(|| ApiError(Error::NotFound(format!("agent-runs/{id} not found"))))?;
+            let is_builtin = entry.lock().expect("run lock").run.harness == "homestead_ai";
+            if !is_builtin {
+                require_not_front_door(&headers, "closing local AI harness sessions")?;
+            }
             let (tx, snapshot) = {
                 let guard = entry.lock().expect("run lock");
                 (guard.cmd_tx.clone(), guard.run.clone())
@@ -1324,10 +1408,12 @@ async fn execute_run(
     hub: Arc<Hub>,
     entry: Arc<Mutex<RunEntry>>,
     kind: HarnessKind,
-    bin: PathBuf,
+    bin: Option<PathBuf>,
     scratch_dir: PathBuf,
     mcp_url: String,
     ephemeral_token: String,
+    ephemeral_app_id: String,
+    admin_principal: Principal,
     prompt: String,
     task_id: Option<String>,
     interactive: bool,
@@ -1339,10 +1425,15 @@ async fn execute_run(
 ) {
     let run_id = entry.lock().expect("run lock").run.id.clone();
     set_state(&entry, "running", None);
+    let start_msg = if kind == HarnessKind::HomesteadAi {
+        "Starting Homestead AI Studio session".to_string()
+    } else {
+        format!("Starting {} in isolated scratch directory", kind.display_name())
+    };
     emit_event(
         &entry,
         "status",
-        Some(format!("Starting {} in isolated scratch directory", kind.display_name())),
+        Some(start_msg),
         None,
         Some("running".into()),
         None,
@@ -1350,7 +1441,21 @@ async fn execute_run(
 
     let fut = async {
         match kind {
+            HarnessKind::HomesteadAi => {
+                run_homestead_ai_session(
+                    &hub,
+                    &entry,
+                    &ephemeral_app_id,
+                    &admin_principal,
+                    &prompt,
+                    interactive,
+                    cmd_rx,
+                    &cancel,
+                )
+                .await
+            }
             HarnessKind::Codex => {
+                let bin = bin.ok_or_else(|| "codex binary missing".to_string())?;
                 run_codex_app_server(
                     &entry,
                     &run_id,
@@ -1366,6 +1471,7 @@ async fn execute_run(
                 .await
             }
             HarnessKind::Gemini => {
+                let bin = bin.ok_or_else(|| "gemini binary missing".to_string())?;
                 run_gemini_acp(
                     &entry,
                     &run_id,
@@ -2239,6 +2345,286 @@ async fn run_gemini_acp(
     }
 }
 
+/// Built-in App Studio agent loop backed by Homestead's own configured AI
+/// provider (`crate::ai::AiService`) and in-process sandbox-scoped MCP tools.
+#[allow(clippy::too_many_arguments)]
+async fn run_homestead_ai_session(
+    hub: &Arc<Hub>,
+    entry: &Arc<Mutex<RunEntry>>,
+    ephemeral_app_id: &str,
+    admin_principal: &Principal,
+    initial_prompt: &str,
+    interactive: bool,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
+    cancel: &CancellationToken,
+) -> Result<RunFinish, String> {
+    const MAX_STEPS_PER_TURN: usize = 16;
+    const MAX_TRANSCRIPT_CHARS: usize = 64_000;
+
+    let builder_principal = Principal::App {
+        id: ephemeral_app_id.to_string(),
+        scopes: BUILD_SCOPES.iter().map(|s| (*s).to_string()).collect(),
+        extensions: Vec::new(),
+        person: None,
+        granted: Vec::new(),
+    };
+
+    let caps = crate::ai::AiService::capabilities_for_hub(hub, admin_principal)
+        .map_err(|e| format!("Homestead AI unavailable: {e}"))?;
+    let preferred_tier = if caps.tiers.smart {
+        "smart".to_string()
+    } else if caps.tiers.fast {
+        "fast".to_string()
+    } else {
+        return Err("No Smart or Fast AI tier is configured in Settings → AI & Assistants.".into());
+    };
+
+    // Build compact tool catalog for the system prompt.
+    let tool_catalog = crate::mcp::tools()
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let name = t.get("name")?.as_str()?;
+                    let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+                    let props = t
+                        .get("inputSchema")
+                        .and_then(|s| s.get("properties"))
+                        .and_then(Value::as_object)
+                        .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                        .unwrap_or_default();
+                    Some(format!("- {name}({props}): {desc}"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    let system_prompt = format!(
+        "{instructions}\n\n\
+         You are running inside Homestead's built-in App Studio. You interact by returning ONE JSON object per step matching the required schema:\n\
+         - To invoke a Homestead tool: {{\"action\":\"tool\",\"thought\":\"brief status\",\"tool_name\":\"<name>\",\"tool_args\":{{...}}}}\n\
+         - To answer the user (after building/testing or when you need feedback): {{\"action\":\"reply\",\"message\":\"clear friendly response\"}}\n\n\
+         Available tools:\n{tool_catalog}\n\n\
+         Rules:\n\
+         - Always work inside a sandbox (`create_sandbox`, `sandbox_install` or `sandbox_patch_files`, `sandbox_preview`) so the admin sees a live preview.\n\
+         - Call `sandbox_preview` after installing or updating an app in the sandbox so the live preview iframe refreshes.\n\
+         - Keep `message` friendly and concise for a non-technical household admin.",
+        instructions = crate::mcp::INSTRUCTIONS_TEXT
+    );
+
+    let step_schema = json!({
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+            "action": { "type": "string", "enum": ["tool", "reply"] },
+            "thought": { "type": "string" },
+            "tool_name": { "type": "string" },
+            "tool_args": { "type": "object" },
+            "message": { "type": "string" }
+        }
+    });
+
+    let mut transcript = String::new();
+    let mut current_prompt = initial_prompt.to_string();
+
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(RunFinish::Cancelled);
+        }
+        transcript.push_str(&format!("\nUSER:\n{current_prompt}\n"));
+
+        let mut final_reply = String::new();
+        for _step in 0..MAX_STEPS_PER_TURN {
+            if cancel.is_cancelled() {
+                return Ok(RunFinish::Cancelled);
+            }
+            // Keep transcript bounded from the front if it grows large.
+            if transcript.chars().count() > MAX_TRANSCRIPT_CHARS {
+                let keep_from = transcript
+                    .char_indices()
+                    .rev()
+                    .nth(MAX_TRANSCRIPT_CHARS - 2_000)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                transcript = format!(
+                    "[earlier steps omitted]\n{}",
+                    &transcript[keep_from..]
+                );
+            }
+
+            let hub_clone = hub.clone();
+            let admin_clone = admin_principal.clone();
+            let sys_clone = system_prompt.clone();
+            let prompt_clone = format!(
+                "{transcript}\nRespond with your next JSON step (either action=\"tool\" or action=\"reply\")."
+            );
+            let tier_clone = preferred_tier.clone();
+            let schema_clone = step_schema.clone();
+
+            let ai_future = tokio::task::spawn_blocking(move || {
+                let ctx = crate::ai::AiContext {
+                    principal: &admin_clone,
+                    actor_override: Some("app-studio"),
+                    enforce_app_policy: false,
+                    sandbox_stub: false,
+                    timeout: Some(Duration::from_secs(120)),
+                };
+                let req = crate::ai::AiRequest {
+                    prompt: prompt_clone,
+                    system: Some(sys_clone),
+                    tier: Some(tier_clone),
+                    schema: Some(schema_clone),
+                    blobs: Vec::new(),
+                    max_tokens: Some(4096),
+                    stream: false,
+                };
+                crate::ai::AiService::generate_for_hub(&hub_clone, &ctx, &req)
+            });
+
+            let ai_res = tokio::select! {
+                _ = cancel.cancelled() => return Ok(RunFinish::Cancelled),
+                res = ai_future => match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return Err(format!("Homestead AI error: {e}")),
+                    Err(e) => return Err(format!("Homestead AI task failed: {e}")),
+                }
+            };
+
+            let step_val: Value = if let Some(d) = ai_res.data {
+                d
+            } else if let Some(ref txt) = ai_res.text {
+                let cleaned = crate::ai::strip_code_fences(txt);
+                serde_json::from_str(cleaned).unwrap_or_else(|_| {
+                    json!({ "action": "reply", "message": txt })
+                })
+            } else {
+                json!({ "action": "reply", "message": "Done." })
+            };
+
+            let action = step_val
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("reply");
+
+            if action == "tool" {
+                let tool_name = step_val
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                if tool_name.is_empty() {
+                    let msg = step_val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Ready for your feedback.")
+                        .to_string();
+                    final_reply = msg;
+                    break;
+                }
+                let tool_args = step_val
+                    .get("tool_args")
+                    .cloned()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+
+                emit_event(
+                    entry,
+                    "tool",
+                    step_val.get("thought").and_then(Value::as_str).map(str::to_string),
+                    Some(tool_name.to_string()),
+                    Some("started".into()),
+                    None,
+                );
+
+                let tool_result =
+                    crate::mcp::call_tool(hub, &builder_principal, tool_name, &tool_args).await;
+
+                match tool_result {
+                    Ok(val) => {
+                        let serialized = serde_json::to_string(&val).unwrap_or_default();
+                        emit_event(
+                            entry,
+                            "tool",
+                            None,
+                            Some(tool_name.to_string()),
+                            Some("completed".into()),
+                            Some(val.clone()),
+                        );
+                        // Also extract sandbox_id directly when create_sandbox succeeds.
+                        if tool_name == "create_sandbox" {
+                            if let Some(sb_id) = val.get("id").and_then(Value::as_str) {
+                                let mut g = entry.lock().expect("run lock");
+                                g.run.sandbox_id = Some(sb_id.to_string());
+                            }
+                        }
+                        let snippet: String = serialized.chars().take(12_000).collect();
+                        transcript.push_str(&format!(
+                            "\nASSISTANT TOOL CALL {tool_name}({}):\nRESULT:\n{snippet}\n",
+                            serde_json::to_string(&tool_args).unwrap_or_default()
+                        ));
+                    }
+                    Err(err) => {
+                        let err_msg = err.to_string();
+                        emit_event(
+                            entry,
+                            "tool",
+                            Some(err_msg.clone()),
+                            Some(tool_name.to_string()),
+                            Some("failed".into()),
+                            None,
+                        );
+                        transcript.push_str(&format!(
+                            "\nASSISTANT TOOL CALL {tool_name}:\nERROR: {err_msg}\n"
+                        ));
+                    }
+                }
+            } else {
+                final_reply = step_val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| step_val.get("thought").and_then(Value::as_str))
+                    .unwrap_or("Done! Check the live preview and let me know what you'd like to adjust.")
+                    .to_string();
+                break;
+            }
+        }
+
+        if final_reply.is_empty() {
+            final_reply = "I finished this round of updates. Check the preview and let me know what you'd like to tweak next, or click Ship it when it's ready.".into();
+        }
+        transcript.push_str(&format!("\nASSISTANT:\n{final_reply}\n"));
+        emit_event(entry, "delta", Some(final_reply.clone()), None, None, None);
+
+        if !interactive {
+            record_message(entry, "assistant", final_reply);
+            return Ok(RunFinish::Succeeded);
+        }
+
+        emit_turn_done(entry, final_reply);
+
+        tokio::select! {
+            _ = cancel.cancelled() => return Ok(RunFinish::Cancelled),
+            _ = tokio::time::sleep(IDLE_SESSION_TIMEOUT) => return Ok(RunFinish::Succeeded),
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::Reply(next_prompt)) => {
+                        record_message(entry, "user", next_prompt.clone());
+                        emit_event(entry, "user_message", Some(next_prompt.clone()), None, None, None);
+                        set_state(entry, "running", None);
+                        emit_event(entry, "status", Some("Working on your follow-up…".into()), None, Some("running".into()), None);
+                        current_prompt = next_prompt;
+                    }
+                    Some(SessionCmd::Close) | None => {
+                        return Ok(RunFinish::Succeeded);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2249,6 +2635,10 @@ mod tests {
             let err = HarnessKind::parse(name).unwrap_err();
             assert!(err.0.to_string().contains("first-party MCP"));
         }
+        assert_eq!(
+            HarnessKind::parse("homestead_ai").ok(),
+            Some(HarnessKind::HomesteadAi)
+        );
         assert_eq!(HarnessKind::parse("codex").ok(), Some(HarnessKind::Codex));
         assert_eq!(HarnessKind::parse("gemini").ok(), Some(HarnessKind::Gemini));
     }

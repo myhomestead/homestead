@@ -24,6 +24,15 @@ import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 export interface AgentRunEvent {
   seq?: number;
@@ -92,6 +101,7 @@ export function taskKindLabel(kind?: string): string {
 
 export function harnessDisplayName(id?: string): string {
   const map: Record<string, string> = {
+    homestead_ai: "Homestead AI",
     codex: "OpenAI Codex",
     gemini: "Google Gemini CLI",
     claude: "Claude",
@@ -948,7 +958,8 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
       setActiveRun(runRes);
 
       const runnable = (hInfo?.harnesses || []).filter(
-        (x: AgentHarness) => x.runnable && (x.id === "codex" || x.id === "gemini"),
+        (x: AgentHarness) =>
+          x.runnable && (x.id === "homestead_ai" || x.id === "codex" || x.id === "gemini"),
       );
       if (runnable.length > 0) {
         setSelectedHarness((prev) => prev || runnable[0].id);
@@ -962,7 +973,10 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
   }, [isAdmin, runId]);
 
   const runnableHarnesses = useMemo(
-    () => (harnessInfo.harnesses || []).filter((x) => x.runnable && (x.id === "codex" || x.id === "gemini")),
+    () =>
+      (harnessInfo.harnesses || []).filter(
+        (x) => x.runnable && (x.id === "homestead_ai" || x.id === "codex" || x.id === "gemini"),
+      ),
     [harnessInfo.harnesses],
   );
 
@@ -1148,22 +1162,22 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
           {mode === "change" && (
             <div className="space-y-1.5">
               <Label htmlFor="studio-app-select">Which installed app?</Label>
-              <select
-                id="studio-app-select"
-                value={selectedApp}
-                onChange={(e) => setSelectedApp(e.target.value)}
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <Select
+                value={selectedApp || undefined}
+                onValueChange={setSelectedApp}
+                disabled={installedApps.length === 0}
               >
-                {installedApps.length > 0 ? (
-                  installedApps.map((a) => (
-                    <option key={a.id} value={`installed:${a.id}`}>
+                <SelectTrigger id="studio-app-select" className="w-full">
+                  <SelectValue placeholder="No installed apps yet" />
+                </SelectTrigger>
+                <SelectContent>
+                  {installedApps.map((a) => (
+                    <SelectItem key={a.id} value={`installed:${a.id}`}>
                       {a.display_name} ({a.id} v{a.version})
-                    </option>
-                  ))
-                ) : (
-                  <option value="">No installed apps yet</option>
-                )}
-              </select>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           )}
 
@@ -1171,45 +1185,56 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
             <>
               <div className="space-y-1.5">
                 <Label htmlFor="studio-remix-select">Which app do you want to remix?</Label>
-                <select
-                  id="studio-remix-select"
-                  value={selectedApp}
-                  onChange={(e) => setSelectedApp(e.target.value)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                <Select
+                  value={selectedApp || undefined}
+                  onValueChange={setSelectedApp}
+                  disabled={installedApps.length === 0 && registryApps.length === 0}
                 >
-                  {installedApps.length > 0 && (
-                    <optgroup label="Installed on your Homestead">
-                      {installedApps.map((a) => (
-                        <option key={`installed:${a.id}`} value={`installed:${a.id}`}>
-                          {a.display_name} ({a.id})
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {registryApps.length > 0 && (
-                    <optgroup label="App Registry">
-                      {registryApps.map((r) => (
-                        <option key={`registry:${r.id}`} value={`registry:${r.id}`}>
-                          {r.display_name} ({r.id})
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </select>
+                  <SelectTrigger id="studio-remix-select" className="w-full">
+                    <SelectValue placeholder="Choose an app to remix…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {installedApps.length > 0 && (
+                      <SelectGroup>
+                        <SelectLabel>Installed on your Homestead</SelectLabel>
+                        {installedApps.map((a) => (
+                          <SelectItem key={`installed:${a.id}`} value={`installed:${a.id}`}>
+                            {a.display_name} ({a.id})
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
+                    {registryApps.length > 0 && (
+                      <SelectGroup>
+                        <SelectLabel>App Registry</SelectLabel>
+                        {registryApps.map((r) => (
+                          <SelectItem key={`registry:${r.id}`} value={`registry:${r.id}`}>
+                            {r.display_name} ({r.id})
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
+                  </SelectContent>
+                </Select>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="studio-remix-data">How should the remix handle data?</Label>
-                <select
-                  id="studio-remix-data"
+                <Select
                   value={remixDataMode}
-                  onChange={(e) => setRemixDataMode(e.target.value as "new_app" | "keep_data")}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onValueChange={(v) => setRemixDataMode(v as "new_app" | "keep_data")}
                 >
-                  <option value="new_app">Start fresh as a new app (fork with a new id)</option>
-                  <option value="keep_data">
-                    Keep my existing data (share or bind to the existing collection)
-                  </option>
-                </select>
+                  <SelectTrigger id="studio-remix-data" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="new_app">
+                      Start fresh as a new app (fork with a new id)
+                    </SelectItem>
+                    <SelectItem value="keep_data">
+                      Keep my existing data (share or bind to the existing collection)
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
             </>
           )}
@@ -1240,22 +1265,23 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
             ))}
           </div>
 
-          {/* Local harness selector when multiple are available */}
+          {/* Harness selector when multiple are available */}
           {runnableHarnesses.length > 1 && (
             <div className="space-y-1.5">
-              <Label htmlFor="studio-harness">Local AI assistant</Label>
-              <select
-                id="studio-harness"
-                value={selectedHarness}
-                onChange={(e) => setSelectedHarness(e.target.value)}
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                {runnableHarnesses.map((hr) => (
-                  <option key={hr.id} value={hr.id}>
-                    {harnessDisplayName(hr.id)}
-                  </option>
-                ))}
-              </select>
+              <Label htmlFor="studio-harness">AI builder</Label>
+              <Select value={selectedHarness} onValueChange={setSelectedHarness}>
+                <SelectTrigger id="studio-harness" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {runnableHarnesses.map((hr) => (
+                    <SelectItem key={hr.id} value={hr.id}>
+                      {harnessDisplayName(hr.id)}
+                      {hr.version ? ` (${hr.version})` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           )}
 
@@ -1264,9 +1290,10 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
             {runnableHarnesses.length > 0 && (
               <Button type="button" disabled={submitting !== null} onClick={handleOpenLiveSession}>
                 {submitting === "live" && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                <Sparkles className="mr-1.5 size-4" />
                 Open live session (
                 {runnableHarnesses.length > 1
-                  ? "selected assistant"
+                  ? harnessDisplayName(selectedHarness)
                   : harnessDisplayName(runnableHarnesses[0].id)}
                 )
               </Button>
@@ -1285,11 +1312,20 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
           </div>
 
           {!runnableHarnesses.length && isAdmin && (
-            <p className="text-xs text-muted-foreground">
-              {harnessInfo.via_front_door
-                ? "Live local sessions run on your home network or this computer. You can queue a request above and run it via Claude / MCP remotely."
-                : "Install Codex CLI (`codex`) or Gemini CLI (`gemini`) on this computer for live interactive sessions right here, or connect Claude over MCP in Settings."}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-accent/40 p-3.5 text-sm">
+              <div className="space-y-0.5">
+                <div className="font-medium text-foreground">
+                  Turn on built-in live sessions in one minute
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Sign in with ChatGPT, pick a local Ollama/LM Studio model, or add an API key to
+                  build apps live right here — or queue a prompt above for Claude over MCP.
+                </p>
+              </div>
+              <Button size="sm" asChild>
+                <a href="#/settings?tab=ai">Set up AI in Settings</a>
+              </Button>
+            </div>
           )}
 
           {formError && (

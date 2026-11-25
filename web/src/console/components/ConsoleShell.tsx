@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   Database,
@@ -9,33 +9,20 @@ import {
   LayoutGrid,
   LogOut,
   Menu,
-  Moon,
   Search,
   Settings,
   Sparkles,
-  Sun,
   Users,
 } from "lucide-react";
-import { toast } from "sonner";
-import { api } from "@/lib/api";
-import { collectionIcon, title } from "@/lib/format";
-import { homesteadTitle, isDarkActive, setColorScheme } from "@/lib/theme";
+import { homesteadTitle } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
+import { CommandPalette } from "./CommandPalette";
 import { DevicePairingBar } from "./DevicePairingBar";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import {
-  CommandDialog,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-  CommandSeparator,
-} from "@/components/ui/command";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
 interface ConsoleShellProps {
@@ -44,37 +31,18 @@ interface ConsoleShellProps {
 }
 
 export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps) {
-  const { homestead, types, badges, online, hash, navigate, signOut } = useHomestead();
+  const { homestead, badges, online, hash, signOut } = useHomestead();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const [cmdApps, setCmdApps] = useState<any[]>([]);
 
   const path = (hash.startsWith("#") ? hash.slice(1) : hash).split("?")[0] || "/";
   const brandTitle = homesteadTitle(homestead, "Homestead");
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCmdOpen((open) => !open);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  useEffect(() => {
-    if (!cmdOpen) return;
-    api<{ results?: any[] }>("GET", "apps")
-      .then((res) => setCmdApps((res.results || []).filter((a) => a.has_pages && a.url)))
-      .catch(() => setCmdApps([]));
-  }, [cmdOpen]);
 
   if (hideChrome) {
     return (
       <div className="min-h-dvh bg-background">
         <DevicePairingBar />
-        <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6">{children}</main>
+        <main className="mx-auto max-w-4xl px-4 py-6 sm:px-6">{children}</main>
       </div>
     );
   }
@@ -86,13 +54,12 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     return clean === path || (clean !== "/" && clean !== "/admin" && path.startsWith(clean + "/"));
   };
 
-  const dataCollections = types.filter((t) => t.name !== "people");
-
   const navItems = [
-    { href: "#/apps", label: "Apps", icon: LayoutGrid },
+    { href: "#/apps", label: "Apps", icon: LayoutGrid, badge: badges.approvals },
     { href: "#/studio", label: "App Studio", icon: Sparkles },
     { href: "#/people", label: "People and sharing", icon: Users },
     { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },
+    { href: "#/front-door", label: "Front door", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];
 
@@ -297,105 +264,8 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         </main>
       </div>
 
-      {/* Command Palette (⌘K) */}
-      <CommandDialog open={cmdOpen} onOpenChange={setCmdOpen}>
-        <CommandInput placeholder="Jump to an app, data collection, or action…" />
-        <CommandList>
-          <CommandEmpty>No matching apps, data, or actions.</CommandEmpty>
-          {cmdApps.length > 0 && (
-            <>
-              <CommandGroup heading="Apps">
-                {cmdApps.map((a) => (
-                  <CommandItem
-                    key={a.id}
-                    onSelect={() => {
-                      setCmdOpen(false);
-                      window.open(a.url, "_blank", "noopener");
-                    }}
-                  >
-                    <LayoutGrid className="mr-2 size-4" />
-                    <span>{a.display_name || a.id}</span>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-              <CommandSeparator />
-            </>
-          )}
-          <CommandGroup heading="Navigate">
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/"); }}>
-              <Home className="mr-2 size-4" />
-              Home Screen (Apps)
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/admin"); }}>
-              <LayoutDashboard className="mr-2 size-4" />
-              Admin Overview
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/data"); }}>
-              <Database className="mr-2 size-4" />
-              Data Explorer
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/apps"); }}>
-              <LayoutGrid className="mr-2 size-4" />
-              Apps &amp; Catalog
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/studio"); }}>
-              <Sparkles className="mr-2 size-4" />
-              App Studio
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/people"); }}>
-              <Users className="mr-2 size-4" />
-              People and sharing
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/proposals"); }}>
-              <Inbox className="mr-2 size-4" />
-              Proposals
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/front-door"); }}>
-              <DoorOpen className="mr-2 size-4" />
-              Front door &amp; remote access
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/settings"); }}>
-              <Settings className="mr-2 size-4" />
-              Settings
-            </CommandItem>
-          </CommandGroup>
-
-          {dataCollections.length > 0 && (
-            <>
-              <CommandSeparator />
-              <CommandGroup heading="Your data">
-                {dataCollections.map((t) => (
-                  <CommandItem
-                    key={t.name}
-                    onSelect={() => {
-                      setCmdOpen(false);
-                      navigate(`#/c/${t.name}`);
-                    }}
-                  >
-                    <span className="mr-2">{collectionIcon(t.name)}</span>
-                    {title(t.name)}
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-            </>
-          )}
-
-          <CommandSeparator />
-          <CommandGroup heading="Preferences">
-            <CommandItem
-              onSelect={() => {
-                setCmdOpen(false);
-                const next = isDarkActive() ? "light" : "dark";
-                setColorScheme(next, homestead);
-                toast(next === "dark" ? "Dark mode enabled" : "Light mode enabled");
-              }}
-            >
-              {isDarkActive() ? <Sun className="mr-2 size-4" /> : <Moon className="mr-2 size-4" />}
-              {isDarkActive() ? "Switch to Light Mode" : "Switch to Dark Mode"}
-            </CommandItem>
-          </CommandGroup>
-        </CommandList>
-      </CommandDialog>
+      {/* Shared Command Palette (⌘K) */}
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />
     </div>
   );
 }
