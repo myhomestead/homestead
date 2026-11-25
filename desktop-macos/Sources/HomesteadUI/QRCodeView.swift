@@ -143,22 +143,45 @@ private struct EmergencyRecoveryKitView: View {
 /// Prints or saves a typeset Emergency Recovery Kit using macOS native print/PDF APIs.
 @MainActor
 enum RecoveryKeyPrinter {
-    private static func makeKitHostingView(recoveryKey: String) -> NSView {
+    private static func makeKitView(recoveryKey: String) -> EmergencyRecoveryKitView {
         let macName = Host.current().localizedName ?? "this Mac"
         let dateFormatter = DateFormatter()
         dateFormatter.dateStyle = .long
         dateFormatter.timeStyle = .none
         let dateString = dateFormatter.string(from: Date())
 
-        let root = EmergencyRecoveryKitView(
+        return EmergencyRecoveryKitView(
             recoveryKey: recoveryKey,
             macName: macName,
             createdDate: dateString
         )
-        let hosting = NSHostingView(rootView: root)
+    }
+
+    private static func makeKitHostingView(recoveryKey: String) -> NSView {
+        let hosting = NSHostingView(rootView: makeKitView(recoveryKey: recoveryKey))
         hosting.frame = NSRect(x: 0, y: 0, width: 540, height: 640)
         hosting.layoutSubtreeIfNeeded()
         return hosting
+    }
+
+    static func makePDFData(for recoveryKey: String) -> Data {
+        let renderer = ImageRenderer(content: makeKitView(recoveryKey: recoveryKey))
+        renderer.scale = 2.0
+
+        let pdfData = NSMutableData()
+        guard let consumer = CGDataConsumer(data: pdfData as CFMutableData) else {
+            return Data()
+        }
+
+        renderer.render { size, draw in
+            var box = CGRect(origin: .zero, size: size)
+            guard let pdfContext = CGContext(consumer: consumer, mediaBox: &box, nil) else { return }
+            pdfContext.beginPDFPage(nil)
+            draw(pdfContext)
+            pdfContext.endPDFPage()
+            pdfContext.closePDF()
+        }
+        return pdfData as Data
     }
 
     static func printKey(_ recoveryKey: String) {
@@ -178,8 +201,7 @@ enum RecoveryKeyPrinter {
     }
 
     static func savePDF(_ recoveryKey: String) {
-        let view = makeKitHostingView(recoveryKey: recoveryKey)
-        let pdfData = view.dataWithPDF(inside: view.bounds)
+        let pdfData = makePDFData(for: recoveryKey)
 
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
@@ -200,3 +222,18 @@ enum RecoveryKeyPrinter {
         }
     }
 }
+
+#if DEBUG
+#Preview("QR Code") {
+    QRCodeView(string: "http://192.168.1.42:8787/i/inv_demo#token", size: 152)
+        .padding()
+}
+
+#Preview("Emergency Recovery Kit") {
+    EmergencyRecoveryKitView(
+        recoveryKey: "HOME-7K4P-9X2M-Q8VN-3T6R",
+        macName: "Alex's MacBook Pro",
+        createdDate: "November 24, 2026"
+    )
+}
+#endif

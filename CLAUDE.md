@@ -15,4 +15,6 @@
   "hub." Code and docs say "hub" and "relay." Never show trusted/verified/unverified
   app badges in user-facing UI.
 - Before committing, run `cargo test`, `cargo clippy --all-targets -- -D warnings`,
-  and `node --check` on modified JavaScript files.
+  `node --check` on modified JavaScript files, and (on macOS when changing
+  `desktop-macos/` or hub API shapes) `swift build --package-path desktop-macos`
+  and `swift test --package-path desktop-macos`.

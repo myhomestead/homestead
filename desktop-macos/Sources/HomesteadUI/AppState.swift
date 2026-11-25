@@ -4,65 +4,77 @@ import Network
 import SwiftUI
 import UserNotifications
 
-enum SetupStep: Int, CaseIterable {
+public enum SetupStep: Int, CaseIterable, Sendable {
     case welcome = 0
     case apps = 1
     case phone = 2
     case backups = 3
+
+    public init?(cliName: String) {
+        switch cliName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "welcome", "0": self = .welcome
+        case "apps", "starter-apps", "1": self = .apps
+        case "phone", "connect", "2": self = .phone
+        case "backups", "recovery", "3": self = .backups
+        default: return nil
+        }
+    }
 }
 
 @MainActor
-final class AppState: ObservableObject {
-    let hubProcess = HubProcess()
-    let client = HubClient()
+public final class AppState: ObservableObject {
+    public let hubProcess: HubProcess
+    public let client: any HubAPI
 
-    @Published var isStarting = true
-    @Published var startupError: String?
-    @Published var homestead: HomesteadInfo?
-    @Published var session: CurrentSession?
-    @Published var needsSetup = false
-    @Published var setupOpenedExplicitly = false
+    @Published public var isStarting = true
+    @Published public var startupError: String?
+    @Published public var homestead: HomesteadInfo?
+    @Published public var session: CurrentSession?
+    @Published public var needsSetup = false
+    @Published public var setupOpenedExplicitly = false
 
     // Setup flow
-    @Published var setupStep: SetupStep = .welcome
-    @Published var adminName: String = NSFullUserName().isEmpty ? "" : NSFullUserName()
-    @Published var manualSetupCode: String = ""
-    @Published var pendingRestoreFileURL: URL?
+    @Published public var setupStep: SetupStep = .welcome
+    @Published public var adminName: String = NSFullUserName().isEmpty ? "" : NSFullUserName()
+    @Published public var manualSetupCode: String = ""
+    @Published public var pendingRestoreFileURL: URL?
 
     // Apps & stats
-    @Published var installedApps: [InstalledApp] = []
-    @Published var catalog: [CatalogItem] = []
-    @Published var installingAppIDs: Set<String> = []
-    @Published var stats: HomesteadStats?
+    @Published public var installedApps: [InstalledApp] = []
+    @Published public var catalog: [CatalogItem] = []
+    @Published public var installingAppIDs: Set<String> = []
+    @Published public var stats: HomesteadStats?
 
     // Phone & network
-    @Published var adminInvite: InviteResponse?
-    @Published var phoneConnectedDevice: String?
-    @Published var tailscale: TailscaleStatus?
+    @Published public var adminInvite: InviteResponse?
+    @Published public var phoneConnectedDevice: String?
+    @Published public var tailscale: TailscaleStatus?
 
     // Backups & recovery
-    @Published var backupSettings: BackupSettings?
-    @Published var backups: BackupListResponse?
-    @Published var recoveryKey: String?
-    @Published var recoveryConfirmed = false
-    @Published var backupStatusMessage: String?
-    @Published var isBackingUp = false
-    @Published var isVerifyingBackup = false
-    @Published var lastVerifyResult: BackupVerifyResponse?
+    @Published public var backupSettings: BackupSettings?
+    @Published public var backups: BackupListResponse?
+    @Published public var recoveryKey: String?
+    @Published public var recoveryConfirmed = false
+    @Published public var backupStatusMessage: String?
+    @Published public var isBackingUp = false
+    @Published public var isVerifyingBackup = false
+    @Published public var lastVerifyResult: BackupVerifyResponse?
 
     // Diagnostics
-    @Published var hubLogs: [String] = []
+    @Published public var hubLogs: [String] = []
 
     // Mac preferences
-    @Published var keepAwake = false {
+    @Published public var keepAwake = false {
         didSet {
+            guard observersEnabled else { return }
             hubProcess.setKeepAwake(keepAwake)
             UserDefaults.standard.set(keepAwake, forKey: "homestead.keepAwake")
         }
     }
-    @Published var launchAtLogin = HubProcess.launchAtLoginEnabled
-    @Published var notificationsEnabled = false {
+    @Published public var launchAtLogin = false
+    @Published public var notificationsEnabled = false {
         didSet {
+            guard observersEnabled else { return }
             UserDefaults.standard.set(notificationsEnabled, forKey: "homestead.notifications")
             if notificationsEnabled {
                 requestNotificationPermissionIfBundled()
@@ -70,6 +82,7 @@ final class AppState: ObservableObject {
         }
     }
 
+    private let observersEnabled: Bool
     private var pollTask: Task<Void, Never>?
     private var networkRefreshTask: Task<Void, Never>?
     private var baselineSessionIDs: Set<String> = []
@@ -87,14 +100,14 @@ final class AppState: ObservableObject {
 
     // MARK: - Glanceable Status Helpers
 
-    var menuBarSymbolName: String {
+    public var menuBarSymbolName: String {
         if startupError != nil { return "house.badge.exclamationmark" }
         if isBackingUp { return "icloud.and.arrow.up" }
         if needsSetup { return "house.badge.exclamationmark" }
         return "house.fill"
     }
 
-    var reachabilityLabel: String {
+    public var reachabilityLabel: String {
         if let ts = tailscale, ts.active == true {
             return "Tailscale"
         }
@@ -107,7 +120,7 @@ final class AppState: ObservableObject {
         return "This Mac only"
     }
 
-    var bestReachableURLString: String? {
+    public var bestReachableURLString: String? {
         if let ts = tailscale, ts.active == true, let origin = homestead?.tailscaleOrigin ?? ts.origin {
             return origin
         }
@@ -117,15 +130,15 @@ final class AppState: ObservableObject {
         if let lanMDNS = homestead?.lanOrigin {
             return lanMDNS
         }
-        return "http://localhost:8787"
+        return "http://localhost:\(hubProcess.listenPort)"
     }
 
-    var lastBackupRelativeTime: String? {
+    public var lastBackupRelativeTime: String? {
         let iso = backups?.lastBackupTime ?? backups?.results.first?.createTime
         return HomesteadFormatters.relativeTime(fromISO8601: iso)
     }
 
-    var healthSummaryLine: String {
+    public var healthSummaryLine: String {
         if startupError != nil { return "Not running" }
         if isStarting { return "Starting…" }
         if needsSetup { return "Needs setup" }
@@ -138,32 +151,43 @@ final class AppState: ObservableObject {
         return parts.joined(separator: " · ")
     }
 
-    init() {
-        self.keepAwake = UserDefaults.standard.bool(forKey: "homestead.keepAwake")
-        self.notificationsEnabled = UserDefaults.standard.bool(forKey: "homestead.notifications")
+    public init(
+        client: any HubAPI = HubClient(),
+        hubProcess: HubProcess = HubProcess(),
+        startObservers: Bool = true
+    ) {
+        self.client = client
+        self.hubProcess = hubProcess
+        self.observersEnabled = startObservers
 
-        hubProcess.onLogLine = { [weak self] line in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.hubLogs.append(line)
-                if self.hubLogs.count > 500 {
-                    self.hubLogs.removeFirst(self.hubLogs.count - 500)
+        if startObservers {
+            self.keepAwake = UserDefaults.standard.bool(forKey: "homestead.keepAwake")
+            self.notificationsEnabled = UserDefaults.standard.bool(forKey: "homestead.notifications")
+            self.launchAtLogin = HubProcess.launchAtLoginEnabled
+
+            hubProcess.onLogLine = { [weak self] line in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.hubLogs.append(line)
+                    if self.hubLogs.count > 500 {
+                        self.hubLogs.removeFirst(self.hubLogs.count - 500)
+                    }
                 }
             }
-        }
 
-        hubProcess.onUnexpectedExit = { [weak self] status in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.startupError = "Homestead stopped unexpectedly (exit code \(status))."
-                self.sendNotification(
-                    title: "Homestead Stopped",
-                    body: "The background hub exited unexpectedly. Open the menu bar icon to restart it."
-                )
+            hubProcess.onUnexpectedExit = { [weak self] status in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.startupError = "Homestead stopped unexpectedly (exit code \(status))."
+                    self.sendNotification(
+                        title: "Homestead Stopped",
+                        body: "The background hub exited unexpectedly. Open the menu bar icon to restart it."
+                    )
+                }
             }
-        }
 
-        setupSystemObservers()
+            setupSystemObservers()
+        }
     }
 
     private func setupSystemObservers() {
@@ -197,11 +221,11 @@ final class AppState: ObservableObject {
 
     // MARK: - Boot & Lifecycle
 
-    func boot() async {
+    public func boot() async {
         isStarting = true
         startupError = nil
 
-        // Check if a Homestead is already serving on 8787; otherwise start ours.
+        // Check if a Homestead is already serving on the configured port; otherwise start ours.
         if (try? await client.getHomestead()) == nil {
             do {
                 try hubProcess.start()
@@ -235,14 +259,14 @@ final class AppState: ObservableObject {
         isStarting = false
     }
 
-    func restartHub() async {
+    public func restartHub() async {
         stopPhonePolling()
         hubProcess.stop()
         adminInvite = nil
         await boot()
     }
 
-    func refreshCoreState() async {
+    public func refreshCoreState() async {
         do {
             let info = try await client.getHomestead()
             self.homestead = info
@@ -454,10 +478,12 @@ final class AppState: ObservableObject {
         UNUserNotificationCenter.current().add(request)
     }
 
-    func shutdown() {
+    public func shutdown() {
         stopPhonePolling()
         networkRefreshTask?.cancel()
-        pathMonitor.cancel()
+        if observersEnabled {
+            pathMonitor.cancel()
+        }
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }

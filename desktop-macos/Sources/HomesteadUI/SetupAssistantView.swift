@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct SetupAssistantView: View {
+public struct SetupAssistantView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismissWindow) private var dismissWindow
 
@@ -13,7 +13,9 @@ struct SetupAssistantView: View {
     @State private var showInviteSheet = false
     @State private var showRemoteSheet = false
 
-    var body: some View {
+    public init() {}
+
+    public var body: some View {
         VStack(spacing: 0) {
             if appState.isStarting {
                 loadingView
@@ -1095,3 +1097,30 @@ private struct RemoteAccessSheet: View {
         .frame(width: 460)
     }
 }
+
+#if DEBUG
+#Preview("Welcome") {
+    SetupAssistantView()
+        .environmentObject(AppState.preview(.needsSetup(step: .welcome)))
+}
+
+#Preview("Starter Apps") {
+    SetupAssistantView()
+        .environmentObject(AppState.preview(.needsSetup(step: .apps)))
+}
+
+#Preview("Connect Phone (Wi-Fi QR)") {
+    SetupAssistantView()
+        .environmentObject(AppState.preview(.needsSetup(step: .phone)))
+}
+
+#Preview("Connect Phone (Connected)") {
+    SetupAssistantView()
+        .environmentObject(AppState.preview(.phoneConnected))
+}
+
+#Preview("Backups & Recovery") {
+    SetupAssistantView()
+        .environmentObject(AppState.preview(.needsSetup(step: .backups)))
+}
+#endif

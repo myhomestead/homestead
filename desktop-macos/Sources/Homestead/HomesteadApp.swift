@@ -1,9 +1,11 @@
 import AppKit
+import HomesteadUI
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (() -> Void)?
     var onOpenBackupFile: ((URL) -> Void)?
+    var onDidFinishLaunching: (() -> Void)?
 
     private var windowObservers: [NSObjectProtocol] = []
 
@@ -21,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main, using: updatePolicy),
             center.addObserver(forName: NSWindow.didMiniaturizeNotification, object: nil, queue: .main, using: updatePolicy),
         ]
+
+        onDidFinishLaunching?()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -63,8 +67,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct HomesteadApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var appState = AppState()
+    @StateObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
+    private let launchOptions: DevLaunchOptions
+
+    init() {
+        let options = DevLaunchOptions.current()
+        self.launchOptions = options
+        _appState = StateObject(wrappedValue: AppState.configuredForLaunch(options))
+    }
 
     var body: some Scene {
         MenuBarExtra("Homestead", systemImage: appState.menuBarSymbolName) {
@@ -72,7 +83,7 @@ struct HomesteadApp: App {
                 .environmentObject(appState)
                 .task {
                     wireDelegate()
-                    if appState.isStarting {
+                    if !launchOptions.mockMode, appState.isStarting {
                         await appState.boot()
                     }
                 }
@@ -84,7 +95,7 @@ struct HomesteadApp: App {
                 .environmentObject(appState)
                 .task {
                     wireDelegate()
-                    if appState.isStarting {
+                    if !launchOptions.mockMode, appState.isStarting {
                         await appState.boot()
                     }
                 }
@@ -115,6 +126,7 @@ struct HomesteadApp: App {
 
     private func wireDelegate() {
         let open = openWindow
+        let options = launchOptions
         appDelegate.onTerminate = { [weak appState] in
             Task { @MainActor in
                 appState?.shutdown()
@@ -127,6 +139,18 @@ struct HomesteadApp: App {
                 appState?.setupStep = .welcome
                 open(id: "setup")
                 NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        appDelegate.onDidFinishLaunching = {
+            Task { @MainActor in
+                if options.openSetupOnLaunch {
+                    open(id: "setup")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                if options.openLogsOnLaunch {
+                    open(id: "logs")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
             }
         }
     }

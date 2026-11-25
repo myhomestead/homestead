@@ -1,10 +1,10 @@
 import Foundation
 
-enum HubAPIError: LocalizedError {
+public enum HubAPIError: LocalizedError, Sendable {
     case invalidResponse
     case server(status: Int, message: String)
 
-    var errorDescription: String? {
+    public var errorDescription: String? {
         switch self {
         case .invalidResponse:
             return "Could not reach your Homestead."
@@ -14,12 +14,12 @@ enum HubAPIError: LocalizedError {
     }
 }
 
-actor HubClient {
-    let baseURL: URL
+public actor HubClient: HubAPI {
+    public let baseURL: URL
     private var bearerToken: String?
     private let session: URLSession
 
-    init(baseURL: URL = URL(string: "http://127.0.0.1:8787")!) {
+    public init(baseURL: URL = HubProcess.baseURL) {
         self.baseURL = baseURL
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
@@ -27,7 +27,7 @@ actor HubClient {
         self.session = URLSession(configuration: config)
     }
 
-    func setToken(_ token: String?) {
+    public func setToken(_ token: String?) {
         self.bearerToken = token
     }
 
@@ -90,11 +90,11 @@ actor HubClient {
 
     // MARK: - Setup & Auth
 
-    func getHomestead() async throws -> HomesteadInfo {
+    public func getHomestead() async throws -> HomesteadInfo {
         try await request("GET", path: "/v1/homestead")
     }
 
-    func completeSetup(setupCode: String, displayName: String) async throws -> IssuedToken {
+    public func completeSetup(setupCode: String, displayName: String) async throws -> IssuedToken {
         let adminID = Self.idFromName(displayName)
         let issued: IssuedToken = try await request("POST", path: "/v1/homestead:setup", body: [
             "setup_code": setupCode,
@@ -106,7 +106,7 @@ actor HubClient {
         return issued
     }
 
-    func localSignIn(localKey: String) async throws -> IssuedToken {
+    public func localSignIn(localKey: String) async throws -> IssuedToken {
         let issued: IssuedToken = try await request("POST", path: "/v1/sessions:localSignIn", body: [
             "key": localKey,
         ])
@@ -114,11 +114,11 @@ actor HubClient {
         return issued
     }
 
-    func currentSession() async throws -> CurrentSession {
+    public func currentSession() async throws -> CurrentSession {
         try await request("GET", path: "/v1/sessions/current")
     }
 
-    func restoreBackup(fileURL: URL, setupCode: String, recoveryKey: String) async throws {
+    public func restoreBackup(fileURL: URL, setupCode: String, recoveryKey: String) async throws {
         let data = try Data(contentsOf: fileURL)
         _ = try await rawRequest(
             "POST",
@@ -133,12 +133,12 @@ actor HubClient {
 
     // MARK: - Apps
 
-    func listApps() async throws -> [InstalledApp] {
+    public func listApps() async throws -> [InstalledApp] {
         let res: InstalledAppsResponse = try await request("GET", path: "/v1/apps")
         return res.results
     }
 
-    func listCatalog() async -> [CatalogItem] {
+    public func listCatalog() async -> [CatalogItem] {
         if let registry: RegistryResponse = try? await request("GET", path: "/v1/registry"),
            let apps = registry.apps, !apps.isEmpty {
             return apps.map { app in
@@ -168,7 +168,7 @@ actor HubClient {
         return []
     }
 
-    func installCatalogItem(_ item: CatalogItem) async throws {
+    public func installCatalogItem(_ item: CatalogItem) async throws {
         if item.isFallbackExample {
             _ = try await rawRequest("POST", path: "/v1/apps:installExample", body: ["id": item.id])
         } else {
@@ -179,11 +179,11 @@ actor HubClient {
 
     // MARK: - Phone, Invites & Network
 
-    func createInvite(person: String) async throws -> InviteResponse {
+    public func createInvite(person: String) async throws -> InviteResponse {
         try await request("POST", path: "/v1/invites", body: ["person": person])
     }
 
-    func createPerson(displayName: String, role: String) async throws -> PersonRecord {
+    public func createPerson(displayName: String, role: String) async throws -> PersonRecord {
         let id = Self.idFromName(displayName)
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
         return try await request("POST", path: "/v1/people?id=\(encoded)", body: [
@@ -192,19 +192,19 @@ actor HubClient {
         ])
     }
 
-    func onboardingEvents() async throws -> OnboardingEvents {
+    public func onboardingEvents() async throws -> OnboardingEvents {
         try await request("GET", path: "/v1/homestead/onboarding-events")
     }
 
-    func tailscaleStatus() async throws -> TailscaleStatus {
+    public func tailscaleStatus() async throws -> TailscaleStatus {
         try await request("GET", path: "/v1/homestead/tailscale")
     }
 
-    func enableTailscale() async throws {
+    public func enableTailscale() async throws {
         _ = try await rawRequest("POST", path: "/v1/homestead/tailscale:enable", body: [:])
     }
 
-    func connectSharedFrontDoor(uri: String, name: String) async throws {
+    public func connectSharedFrontDoor(uri: String, name: String) async throws {
         _ = try await rawRequest("POST", path: "/v1/homestead/front-door:setUp", body: [
             "provider": "shared",
             "connect_uri": uri,
@@ -214,16 +214,16 @@ actor HubClient {
 
     // MARK: - Backups & Recovery
 
-    func backupSettings() async throws -> BackupSettings {
+    public func backupSettings() async throws -> BackupSettings {
         try await request("GET", path: "/v1/homestead/backup-settings")
     }
 
-    func createRecoveryKey() async throws -> String {
+    public func createRecoveryKey() async throws -> String {
         let res: RecoveryKeyResponse = try await request("POST", path: "/v1/homestead:createRecoveryKey", body: [:])
         return res.recoveryKey
     }
 
-    func updateBackupSettings(folder: String?, enabled: Bool) async throws -> BackupSettings {
+    public func updateBackupSettings(folder: String?, enabled: Bool) async throws -> BackupSettings {
         var body: [String: Any] = ["enabled": enabled]
         if let folder, !folder.isEmpty {
             body["folder"] = folder
@@ -231,15 +231,15 @@ actor HubClient {
         return try await request("PATCH", path: "/v1/homestead/backup-settings", body: body)
     }
 
-    func runBackupNow() async throws {
+    public func runBackupNow() async throws {
         _ = try await rawRequest("POST", path: "/v1/homestead:backup", body: [:])
     }
 
-    func listBackups() async throws -> BackupListResponse {
+    public func listBackups() async throws -> BackupListResponse {
         try await request("GET", path: "/v1/backups")
     }
 
-    func verifyBackup(recoveryKey: String? = nil) async throws -> BackupVerifyResponse {
+    public func verifyBackup(recoveryKey: String? = nil) async throws -> BackupVerifyResponse {
         var body: [String: Any] = [:]
         if let recoveryKey, !recoveryKey.isEmpty {
             body["recovery_key"] = recoveryKey
@@ -247,13 +247,13 @@ actor HubClient {
         return try await request("POST", path: "/v1/homestead:verifyBackup", body: body)
     }
 
-    func stats() async throws -> HomesteadStats {
+    public func stats() async throws -> HomesteadStats {
         try await request("GET", path: "/v1/homestead/stats")
     }
 
     // MARK: - Helpers
 
-    static func idFromName(_ name: String) -> String {
+    public static func idFromName(_ name: String) -> String {
         let lowered = name.lowercased()
         var out = ""
         var lastDash = true

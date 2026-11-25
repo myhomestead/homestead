@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct MenuBarView: View {
+public struct MenuBarView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
@@ -10,7 +10,9 @@ struct MenuBarView: View {
     @State private var copiedAddress = false
     @State private var statusPulse = false
 
-    var body: some View {
+    public init() {}
+
+    public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
 
@@ -192,7 +194,7 @@ struct MenuBarView: View {
                         MenuAppRowButton(
                             app: app,
                             shortcutLabel: shortcutDigit.map { "⌘\($0)" },
-                            keyEquivalent: shortcutDigit.flatMap { $0.first.map(KeyEquivalent.init) }
+                            keyEquivalent: shortcutDigit.flatMap { $0.first.map { KeyEquivalent($0) } }
                         ) {
                             NSWorkspace.shared.open(url)
                         }
@@ -361,3 +363,25 @@ private struct MenuRowButton: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Running") {
+    MenuBarView()
+        .environmentObject(AppState.preview(.running))
+}
+
+#Preview("Needs Setup") {
+    MenuBarView()
+        .environmentObject(AppState.preview(.needsSetup(step: .welcome)))
+}
+
+#Preview("Backing Up") {
+    MenuBarView()
+        .environmentObject(AppState.preview(.backingUp))
+}
+
+#Preview("Error") {
+    MenuBarView()
+        .environmentObject(AppState.preview(.error("Could not reach homestead-hub on port 8787.")))
+}
+#endif
