@@ -164,7 +164,7 @@ impl Hub {
         } else {
             crate::ai::SandboxAiMode::None
         };
-        Ok(Hub {
+        let hub = Hub {
             store,
             local_origin: Mutex::new(local_origin),
             lan_info: Mutex::new(None),
@@ -188,7 +188,9 @@ impl Hub {
             flat_hosts: Default::default(),
             local_documents: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
-        })
+        };
+        crate::pages::refresh_all_app_ide_files(&hub);
+        Ok(hub)
     }
 
     pub(crate) fn limiter_check(
@@ -1486,6 +1488,13 @@ fn app_json(
                     .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             }
         }
+        if app.version.is_some() {
+            if let Ok(status) = hub.store.app_disk_status(&app.id) {
+                out["disk_path"] = status.disk_path.clone().into();
+                out["disk_status"] = serde_json::to_value(&status)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            }
+        }
         Ok(out)
     } else {
         let mut out = json!({
@@ -1646,6 +1655,7 @@ pub async fn install(
     let app = hub
         .store
         .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
+    crate::pages::refresh_app_ide_files(&hub, &app.id);
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
@@ -1806,9 +1816,37 @@ pub async fn app_method(
             let surface = field(&body, "surface")?;
             ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)
         }
-        Some((id, "syncSchema")) => sync_schema(&hub, &who, id, &body),
+        Some((id, "syncSchema")) => {
+            let res = sync_schema(&hub, &who, id, &body)?;
+            crate::pages::refresh_app_ide_files(&hub, id);
+            Ok(res)
+        }
+        Some((id, "previewSyncFromDisk")) => ok_json(hub.store.preview_sync_from_disk(id)?),
+        Some((id, "syncFromDisk")) => {
+            let resolutions: std::collections::HashMap<
+                String,
+                homestead_core::bindings::CollectionResolution,
+            > = match body.get("collection_resolutions") {
+                None | Some(Value::Null) => Default::default(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    ApiError(Error::invalid(format!(
+                        "collection_resolutions isn't valid: {e}"
+                    )))
+                })?,
+            };
+            let app = hub.store.sync_from_disk(id, &who.path(), &resolutions)?;
+            crate::pages::refresh_app_ide_files(&hub, &app.id);
+            hub.front_door.names_changed.notify_one();
+            hub.store.log_auth(
+                &who.path(),
+                "app.sync_from_disk",
+                &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
+            )?;
+            ok_json(app)
+        }
         Some((id, "rollback")) => {
             let app = hub.store.rollback_app(id, field(&body, "version")?)?;
+            crate::pages::refresh_app_ide_files(&hub, &app.id);
             hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
             ok_json(app)
         }
@@ -2287,6 +2325,7 @@ pub async fn install_example(
         ))));
     }
     let app = hub.store.install_app(&files, &who.path())?;
+    crate::pages::refresh_app_ide_files(&hub, &app.id);
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
@@ -2294,6 +2333,55 @@ pub async fn install_example(
         &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
     )?;
     ok_json(app)
+}
+
+/// `GET /v1/homestead/app-storage-settings`: active Apps folder and provisioned Agent Skills.
+pub async fn get_app_storage_settings(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    app_storage_settings_json(&hub)
+}
+
+fn app_storage_settings_json(hub: &Hub) -> ApiResult {
+    let active = hub.store.apps_dir();
+    let default = hub.store.default_apps_dir();
+    let saved = hub
+        .store
+        .setting(homestead_core::app_disk::APPS_DIR_SETTING)?
+        .filter(|s| !s.trim().is_empty());
+    let skills: Vec<&str> = homestead_core::skills::SKILLS.iter().map(|s| s.id).collect();
+    ok_json(json!({
+        "path": "homestead/app-storage-settings",
+        "folder": active.to_string_lossy(),
+        "default_folder": default.to_string_lossy(),
+        "is_custom": saved.is_some(),
+        "skills": skills,
+    }))
+}
+
+/// `PATCH /v1/homestead/app-storage-settings`: changes the live Apps folder (local admin only).
+pub async fn set_app_storage_settings(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    if let Some(v) = body.get("folder") {
+        let raw = if v.is_null() {
+            ""
+        } else {
+            v.as_str()
+                .ok_or_else(|| ApiError(Error::invalid("folder must be a string")))?
+        };
+        hub.store.set_apps_dir(Some(raw))?;
+        crate::pages::refresh_all_app_ide_files(&hub);
+        hub.store.log_auth(
+            &who.path(),
+            "app_storage_settings.update",
+            "homestead/app-storage-settings",
+        )?;
+    }
+    app_storage_settings_json(&hub)
 }
 
 pub async fn revoke_invite(

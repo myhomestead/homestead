@@ -833,6 +833,7 @@ pub async fn method(
             let app = hub
                 .store
                 .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
+            crate::pages::refresh_app_ide_files(&hub, &app.id);
             hub.front_door.names_changed.notify_one();
             hub.store.log_auth(
                 &who.path(),

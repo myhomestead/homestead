@@ -169,6 +169,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/backup-settings",
             get(backups::get_settings).patch(backups::set_settings),
         )
+        .route(
+            "/v1/homestead/app-storage-settings",
+            get(auth::get_app_storage_settings).patch(auth::set_app_storage_settings),
+        )
         .route("/v1/backups", get(backups::list))
         .route("/v1/changes", get(sync::changes))
         .route("/v1/access-log", get(sync::access_log))

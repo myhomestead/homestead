@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Download, ShieldCheck, Smartphone, Sparkles } from "lucide-react";
+import { Bot, Check, Copy, Download, ShieldCheck, Smartphone, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { downloadText } from "@/lib/format";
@@ -13,14 +13,16 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { QrCode } from "@/components/shared/qr-code";
 import { WishForAppCard } from "../components/WishForAppCard";
 import { bestPhoneInvite } from "../components/InviteCard";
+import { AgentConnectPanel, type AgentHarnessesResponse } from "../components/AgentConnectPanel";
 
 const WIZARD_STEP_KEY = "homestead.wizard.step";
 const WIZARD_DONE_KEY = "homestead.wizard.done";
 
 const STEPS = [
   { n: 1, label: "Apps" },
-  { n: 2, label: "Phone" },
-  { n: 3, label: "Backups" },
+  { n: 2, label: "AI Assistant" },
+  { n: 3, label: "Phone" },
+  { n: 4, label: "Backups" },
 ];
 
 export function wizardIsActive(): boolean {
@@ -47,11 +49,14 @@ export function WelcomeWizardView() {
   const [examples, setExamples] = useState<any[]>([]);
   const [installingId, setInstallingId] = useState<string | null>(null);
 
-  // Step 2: Phone invite
+  // Step 2: AI assistant
+  const [agentInfo, setAgentInfo] = useState<AgentHarnessesResponse | null>(null);
+
+  // Step 3: Phone invite
   const [invite, setInvite] = useState<any>(null);
   const [inviteLoading, setInviteLoading] = useState(false);
 
-  // Step 3: Backups & recovery key
+  // Step 4: Backups & recovery key
   const [backupSettings, setBackupSettings] = useState<any>(null);
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -85,6 +90,10 @@ export function WelcomeWizardView() {
         .then((res) => setExamples(res.results || []))
         .catch(() => {});
     } else if (step === 2) {
+      api<AgentHarnessesResponse>("GET", "homestead/agent-harnesses")
+        .then((res) => setAgentInfo(res))
+        .catch(() => {});
+    } else if (step === 3) {
       if (!invite && me?.principal) {
         const personId = me.principal.replace(/^people\//, "");
         setInviteLoading(true);
@@ -93,7 +102,7 @@ export function WelcomeWizardView() {
           .catch((e: any) => setError(e?.message || String(e)))
           .finally(() => setInviteLoading(false));
       }
-    } else if (step === 3) {
+    } else if (step === 4) {
       api("GET", "homestead/backup-settings")
         .then((res) => setBackupSettings(res))
         .catch(() => {});
@@ -150,7 +159,7 @@ export function WelcomeWizardView() {
       </div>
 
       {/* Stepper */}
-      <div className="flex items-center gap-2">
+      <nav aria-label="Setup progress" className="flex items-center gap-2">
         {STEPS.map((s) => {
           const active = s.n === step;
           const done = s.n < step;
@@ -158,6 +167,7 @@ export function WelcomeWizardView() {
             <button
               key={s.n}
               type="button"
+              aria-current={active ? "step" : undefined}
               onClick={() => goToStep(s.n)}
               className={`flex flex-1 items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
                 active
@@ -174,7 +184,7 @@ export function WelcomeWizardView() {
             </button>
           );
         })}
-      </div>
+      </nav>
 
       {error && (
         <Alert variant="destructive">
@@ -225,7 +235,9 @@ export function WelcomeWizardView() {
                 ))}
               </div>
               <div className="flex justify-end pt-2">
-                <Button onClick={() => goToStep(2)}>Next: Connect your phone</Button>
+                <Button type="button" onClick={() => goToStep(2)}>
+                  Next: Connect your AI assistant
+                </Button>
               </div>
             </CardContent>
           </Card>
@@ -235,6 +247,36 @@ export function WelcomeWizardView() {
       )}
 
       {step === 2 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-lg">
+              <Bot className="size-5 text-primary" />
+              Connect your AI assistant
+            </CardTitle>
+            <CardDescription>
+              Connect once so App Studio is ready to build and customize family apps without asking
+              again. You can skip this and connect anytime in Settings.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <AgentConnectPanel
+              harnessInfo={agentInfo}
+              onChange={(updated) => setAgentInfo(updated)}
+              variant="wizard"
+            />
+            <div className="flex justify-between pt-2">
+              <Button type="button" variant="outline" onClick={() => goToStep(1)}>
+                Back
+              </Button>
+              <Button type="button" onClick={() => goToStep(3)}>
+                {agentInfo?.default_agent ? "Next: Connect your phone" : "Skip for now"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {step === 3 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-lg">
@@ -282,16 +324,18 @@ export function WelcomeWizardView() {
               </p>
             )}
             <div className="flex justify-between pt-2">
-              <Button variant="outline" onClick={() => goToStep(1)}>
+              <Button type="button" variant="outline" onClick={() => goToStep(2)}>
                 Back
               </Button>
-              <Button onClick={() => goToStep(3)}>Next: Encrypted backups</Button>
+              <Button type="button" onClick={() => goToStep(4)}>
+                Next: Encrypted backups
+              </Button>
             </div>
           </CardContent>
         </Card>
       )}
 
-      {step === 3 && (
+      {step === 4 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-lg">
@@ -359,7 +403,7 @@ export function WelcomeWizardView() {
             )}
 
             <div className="flex justify-between pt-2">
-              <Button variant="outline" onClick={() => goToStep(2)}>
+              <Button type="button" variant="outline" onClick={() => goToStep(3)}>
                 Back
               </Button>
               <Button
