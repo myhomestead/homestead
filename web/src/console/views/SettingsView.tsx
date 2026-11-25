@@ -863,10 +863,6 @@ export function SettingsView({ query }: { query?: string }) {
 
   // General form state
   const [displayName, setDisplayName] = useState("");
-  const [remoteAccess, setRemoteAccess] = useState("local");
-  const [relayUri, setRelayUri] = useState("");
-  const [fdName, setFdName] = useState("");
-  const [fdFp, setFdFp] = useState("");
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [generalError, setGeneralError] = useState("");
 
@@ -935,11 +931,6 @@ export function SettingsView({ query }: { query?: string }) {
   useEffect(() => {
     if (homestead) {
       setDisplayName(String(homestead.display_name || ""));
-      setRemoteAccess(String(homestead.remote_access || "local"));
-      const fd = (homestead.front_door as any) || {};
-      setRelayUri(fd.relay || "");
-      setFdName(fd.name || "");
-      setFdFp(fd.fingerprint || "");
       setEmblem(homesteadEmblem(homestead));
       setAccent(String(homestead.accent_color || "#2f6f4e"));
     }
@@ -1237,192 +1228,116 @@ export function SettingsView({ query }: { query?: string }) {
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="text-lg">Your Homestead</CardTitle>
-              <CardDescription>Name and who can reach your Homestead.</CardDescription>
+              <CardDescription>Household name and how family and guests connect.</CardDescription>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="hs-display-name">Name</Label>
-                <Input
-                  id="hs-display-name"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                />
+            <CardContent className="space-y-5">
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="hs-display-name">Name</Label>
+                  <div className="flex flex-wrap gap-2">
+                    <Input
+                      id="hs-display-name"
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      className="max-w-sm"
+                    />
+                    <Button
+                      type="button"
+                      disabled={savingGeneral}
+                      onClick={async () => {
+                        setGeneralError("");
+                        setSavingGeneral(true);
+                        try {
+                          const updated = await api<any>("PATCH", "homestead", {
+                            display_name: displayName.trim(),
+                          });
+                          setHomestead(updated);
+                          applyTheme(updated);
+                          toast.success("Name saved");
+                        } catch (e: any) {
+                          setGeneralError(e?.message || String(e));
+                        } finally {
+                          setSavingGeneral(false);
+                        }
+                      }}
+                    >
+                      {savingGeneral && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                      Save name
+                    </Button>
+                  </div>
+                </div>
+
+                {generalError && (
+                  <Alert variant="destructive">
+                    <AlertDescription>{generalError}</AlertDescription>
+                  </Alert>
+                )}
               </div>
 
-              <div className="space-y-2">
-                <Label className="text-sm text-muted-foreground">Who can reach your Homestead</Label>
-                <div className="space-y-2">
-                  {(
-                    [
-                      {
-                        value: "local",
-                        head: "Just this network",
-                        text: "Phones and computers at home. Nothing leaves the house.",
-                      },
-                      {
-                        value: "lan_https",
-                        head: "Home Wi-Fi over HTTPS",
-                        text: "Phones at home with HTTPS and passkeys, without exposing your Homestead to the internet.",
-                      },
-                      {
-                        value: "tailscale",
-                        head: "This network and Tailscale",
-                        text: "For family members who have Tailscale set up.",
-                      },
-                      {
-                        value: "relay",
-                        head: "Anywhere, through the front door",
-                        text: "Guests open links from anywhere. The front door passes traffic along and can't read it.",
-                      },
-                    ] as const
-                  ).map((opt) => (
-                    <div key={opt.value} className="space-y-2">
-                      <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card p-3 transition-colors hover:bg-muted/40">
-                        <input
-                          type="radio"
-                          name="remote_access"
-                          value={opt.value}
-                          checked={remoteAccess === opt.value}
-                          onChange={() => setRemoteAccess(opt.value)}
-                          className="mt-1 size-4 accent-primary"
-                        />
-                        <span className="text-sm">
-                          <strong className="block text-foreground">{opt.head}</strong>
-                          <span className="text-xs text-muted-foreground">{opt.text}</span>
-                        </span>
-                      </label>
+              <Separator />
 
-                      {opt.value === "lan_https" && remoteAccess === "lan_https" && (
-                        <div className="ml-7 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
-                          {lanHttpsOrigin ? (
-                            <p>
-                              Home Wi-Fi HTTPS is active at <strong>{lanHttpsOrigin}</strong>.{" "}
-                              <a href="#/front-door" className="font-medium text-primary underline underline-offset-4">
-                                Manage Home Wi-Fi HTTPS
-                              </a>
-                            </p>
-                          ) : (
-                            <Button size="sm" asChild>
-                              <a href="#/front-door">Set up Home Wi-Fi HTTPS</a>
-                            </Button>
-                          )}
-                        </div>
-                      )}
+              {/* Consolidated Remote Access Summary */}
+              {(() => {
+                const mode = String(homestead?.remote_access || "local");
+                const tailscaleOrigin =
+                  typeof homestead?.tailscale_origin === "string" ? homestead.tailscale_origin : "";
+                const lanOrigin = typeof homestead?.lan_origin === "string" ? homestead.lan_origin : "";
 
-                      {opt.value === "relay" && remoteAccess === "relay" && (
-                        <div className="ml-7 space-y-3 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
-                          {fd.origin ? (
-                            <p>
-                              Your Homestead is at <strong>{fd.origin}</strong>.{" "}
-                              <a href="#/front-door" className="font-medium text-primary underline underline-offset-4">
-                                Manage the front door
-                              </a>
-                            </p>
-                          ) : (
-                            <>
-                              <Button size="sm" asChild>
-                                <a href="#/front-door">Set up a front door</a>
-                              </Button>
-                              <Collapsible>
-                                <CollapsibleTrigger asChild>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    className="gap-1.5 px-2 text-xs text-muted-foreground"
-                                  >
-                                    <ChevronDown className="size-3.5" />
-                                    Use a front door link someone gave you
-                                  </Button>
-                                </CollapsibleTrigger>
-                                <CollapsibleContent className="mt-2 space-y-3">
-                                  <div className="space-y-1.5">
-                                    <Label htmlFor="relay-in">Front door link or address</Label>
-                                    <Input
-                                      id="relay-in"
-                                      value={relayUri}
-                                      onChange={(e) => setRelayUri(e.target.value)}
-                                      placeholder="homestead-relay://front.example:7835?fp=… or front.example:7835"
-                                    />
-                                    <p className="text-xs text-muted-foreground">
-                                      Paste the homestead-relay://… link printed by the front door, or
-                                      host:port.
-                                    </p>
-                                  </div>
-                                  <div className="space-y-1.5">
-                                    <Label htmlFor="fd-name-in">Your name there</Label>
-                                    <Input
-                                      id="fd-name-in"
-                                      value={fdName}
-                                      onChange={(e) => setFdName(e.target.value)}
-                                      placeholder={idFromName(displayName || "home").replace(/-homestead$/, "")}
-                                    />
-                                    <p className="text-xs text-muted-foreground">
-                                      Lowercase letters, digits and hyphens.
-                                    </p>
-                                  </div>
-                                  <div className="space-y-1.5">
-                                    <Label htmlFor="fd-fp-in">Certificate fingerprint (optional with link)</Label>
-                                    <Input
-                                      id="fd-fp-in"
-                                      autoComplete="off"
-                                      value={fdFp}
-                                      onChange={(e) => setFdFp(e.target.value)}
-                                      placeholder="Filled automatically if you paste a homestead-relay:// link"
-                                    />
-                                    <p className="text-xs text-muted-foreground">
-                                      Only needed if you entered host:port by hand.
-                                    </p>
-                                  </div>
-                                </CollapsibleContent>
-                              </Collapsible>
-                            </>
-                          )}
-                        </div>
+                const summary =
+                  mode === "relay" && fd.origin
+                    ? {
+                        badge: "Front door active",
+                        title: "Reachable anywhere, through the front door",
+                        detail: "Family and invited guests can open links from any browser.",
+                        url: fd.origin as string,
+                        configured: true,
+                      }
+                    : mode === "tailscale"
+                      ? {
+                          badge: "Tailscale active",
+                          title: "Private for family over Tailscale",
+                          detail: "Reachable away from home on your family's Tailscale devices.",
+                          url: tailscaleOrigin,
+                          configured: true,
+                        }
+                      : mode === "lan_https"
+                        ? {
+                            badge: "Home Wi-Fi HTTPS",
+                            title: "Encrypted on your home Wi-Fi",
+                            detail: "100% stays inside your home network with Face ID passkeys and installable apps.",
+                            url: lanHttpsOrigin,
+                            configured: true,
+                          }
+                        : {
+                            badge: "Home Wi-Fi only",
+                            title: "Just this network",
+                            detail: "Phones and computers at home can connect. Nothing leaves the house.",
+                            url: lanOrigin,
+                            configured: false,
+                          };
+
+                return (
+                  <div className="flex flex-col justify-between gap-4 rounded-xl border border-border bg-muted/25 p-4 sm:flex-row sm:items-center">
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-foreground">{summary.title}</span>
+                        <Badge variant={summary.configured ? "default" : "secondary"}>{summary.badge}</Badge>
+                      </div>
+                      <p className="text-xs text-muted-foreground">{summary.detail}</p>
+                      {summary.url && (
+                        <code className="inline-block rounded-md border border-border bg-card px-2 py-0.5 font-mono text-xs text-foreground">
+                          {summary.url}
+                        </code>
                       )}
                     </div>
-                  ))}
-                </div>
-              </div>
-
-              {generalError && (
-                <Alert variant="destructive">
-                  <AlertDescription>{generalError}</AlertDescription>
-                </Alert>
-              )}
-
-              <Button
-                type="button"
-                disabled={savingGeneral}
-                onClick={async () => {
-                  setGeneralError("");
-                  setSavingGeneral(true);
-                  try {
-                    const body: any = {
-                      display_name: displayName.trim(),
-                      remote_access: remoteAccess || "local",
-                    };
-                    if (body.remote_access === "relay" && !fd.origin) {
-                      const raw = relayUri.trim();
-                      if (!raw) throw new Error("Set up a front door first.");
-                      body.front_door = raw.startsWith("homestead-relay://")
-                        ? { connect_uri: raw, name: fdName.trim() }
-                        : { relay: raw, name: fdName.trim(), fingerprint: fdFp.trim() };
-                    }
-                    const updated = await api<any>("PATCH", "homestead", body);
-                    setHomestead(updated);
-                    applyTheme(updated);
-                    toast.success("Settings saved");
-                  } catch (e: any) {
-                    setGeneralError(e?.message || String(e));
-                  } finally {
-                    setSavingGeneral(false);
-                  }
-                }}
-              >
-                {savingGeneral && <Loader2 className="mr-1.5 size-4 animate-spin" />}
-                Save
-              </Button>
+                    <Button size="sm" variant={summary.configured ? "outline" : "default"} asChild className="shrink-0">
+                      <a href="#/front-door">
+                        {summary.configured ? "Manage remote access" : "Choose remote access"}
+                      </a>
+                    </Button>
+                  </div>
+                );
+              })()}
             </CardContent>
           </Card>
 
