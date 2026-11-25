@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   Fingerprint,
+  FolderOpen,
   HardDrive,
   KeyRound,
   Loader2,
@@ -916,6 +917,11 @@ export function SettingsView({ query }: { query?: string }) {
   const [stewardEnabled, setStewardEnabled] = useState(true);
   const [stewardResult, setStewardResult] = useState<{ count: number } | null>(null);
 
+  // Apps folder on disk state
+  const [appStorageSettings, setAppStorageSettings] = useState<any>({});
+  const [appStorageFolder, setAppStorageFolder] = useState("");
+  const [savingAppStorage, setSavingAppStorage] = useState(false);
+
   // Passkey registration state (Security tab)
   const [registeringPasskey, setRegisteringPasskey] = useState(false);
 
@@ -961,6 +967,7 @@ export function SettingsView({ query }: { query?: string }) {
         codeRes,
         connRes,
         hInfoRes,
+        appStorageRes,
       ] = await Promise.all([
         api<any>("GET", "auth-events").catch(() => ({ results: [] })),
         api<any>("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
@@ -981,6 +988,7 @@ export function SettingsView({ query }: { query?: string }) {
         api<any>("GET", "homestead:connectCode").catch(() => null),
         api<any>("GET", "agent-connections").catch(() => ({ results: [] })),
         isAdmin ? api<any>("GET", "homestead/agent-harnesses").catch(() => null) : Promise.resolve(null),
+        isAdmin ? api<any>("GET", "homestead/app-storage-settings").catch(() => ({})) : Promise.resolve({}),
       ]);
 
       setAuthEvents(eventsRes?.results || []);
@@ -1045,6 +1053,8 @@ export function SettingsView({ query }: { query?: string }) {
       setConnectCode(codeRes);
       setAgentConnections(connRes?.results || []);
       setHarnessInfo(hInfoRes);
+      setAppStorageSettings(appStorageRes || {});
+      setAppStorageFolder(appStorageRes?.folder || "");
 
       if (!silent) setLoading(false);
     },
@@ -1462,6 +1472,127 @@ export function SettingsView({ query }: { query?: string }) {
 
           {/* Connect phone */}
           <PhoneConnectCard connectCode={connectCode} />
+
+          {/* Apps folder on disk */}
+          {isAdmin && (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-lg">
+                  <FolderOpen className="size-4 text-primary" />
+                  Apps folder
+                </CardTitle>
+                <CardDescription>
+                  Installed apps live directly in this folder on this computer so you can point
+                  coding agents or editors straight at the code. Code edits take effect immediately;
+                  changes to <code className="font-mono text-xs">manifest.json</code> wait for your
+                  approval.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="apps-folder">Folder path</Label>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Input
+                      id="apps-folder"
+                      value={appStorageFolder}
+                      onChange={(e) => setAppStorageFolder(e.target.value)}
+                      placeholder={appStorageSettings.default_folder || "/path/to/Homestead Apps"}
+                      className="flex-1 font-mono text-xs"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={async () => {
+                        const val = appStorageSettings.folder || appStorageFolder;
+                        if (!val) return;
+                        try {
+                          await navigator.clipboard.writeText(val);
+                          toast.success("Copied apps folder path");
+                        } catch {
+                          window.prompt("Copy path:", val);
+                        }
+                      }}
+                    >
+                      <Copy className="mr-1.5 size-3.5" />
+                      Copy path
+                    </Button>
+                  </div>
+                  {appStorageSettings.default_folder && (
+                    <p className="text-xs text-muted-foreground">
+                      Default: <code className="font-mono">{appStorageSettings.default_folder}</code>
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={savingAppStorage}
+                    onClick={async () => {
+                      setSavingAppStorage(true);
+                      try {
+                        const res = await api<any>("PATCH", "homestead/app-storage-settings", {
+                          folder: appStorageFolder.trim(),
+                        });
+                        setAppStorageSettings(res || {});
+                        setAppStorageFolder(res?.folder || "");
+                        toast.success("Apps folder updated");
+                      } catch (e: any) {
+                        toast.error(e?.message || "Could not update apps folder");
+                      } finally {
+                        setSavingAppStorage(false);
+                      }
+                    }}
+                  >
+                    {savingAppStorage && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                    Save folder
+                  </Button>
+                  {appStorageSettings.is_custom && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={savingAppStorage}
+                      onClick={async () => {
+                        setSavingAppStorage(true);
+                        try {
+                          const res = await api<any>("PATCH", "homestead/app-storage-settings", {
+                            folder: "",
+                          });
+                          setAppStorageSettings(res || {});
+                          setAppStorageFolder(res?.folder || "");
+                          toast.success("Reset apps folder to default");
+                        } catch (e: any) {
+                          toast.error(e?.message || "Could not reset apps folder");
+                        } finally {
+                          setSavingAppStorage(false);
+                        }
+                      }}
+                    >
+                      Reset to default
+                    </Button>
+                  )}
+                </div>
+
+                {Array.isArray(appStorageSettings.skills) && appStorageSettings.skills.length > 0 && (
+                  <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5">
+                    <p className="text-xs font-medium text-foreground">
+                      Included Agent Skills (<code className="font-mono">.agents/skills/</code> &amp;{" "}
+                      <code className="font-mono">.claude/skills/</code>)
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {appStorageSettings.skills.map((s: string) => (
+                        <Badge key={s} variant="secondary" className="font-mono text-[11px]">
+                          {s}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
 
           {/* App registries */}
           <Card>

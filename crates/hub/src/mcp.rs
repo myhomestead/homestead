@@ -523,6 +523,7 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                 .installed_manifests()?
                 .into_iter()
                 .map(|m| {
+                    let disk = hub.store.app_disk_status(&m.id).ok();
                     json!({
                         "id": m.id,
                         "display_name": m.display_name,
@@ -533,11 +534,15 @@ async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) ->
                         "extensions": m.namespaces(),
                         "handlers": m.handlers,
                         "surfaces": m.surfaces,
+                        "disk_path": disk.as_ref().map(|d| d.disk_path.clone()),
+                        "modified_on_disk": disk.as_ref().map(|d| d.modified_on_disk).unwrap_or(false),
+                        "manifest_changed": disk.as_ref().map(|d| d.manifest_changed).unwrap_or(false),
                     })
                 })
                 .collect();
             Ok(json!({
                 "homestead": hub.store.setting("homestead_name")?,
+                "apps_dir": hub.store.apps_dir().to_string_lossy(),
                 "collections": collections,
                 "core_types": collections,
                 "bindings": bindings,

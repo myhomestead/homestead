@@ -20,6 +20,8 @@ public protocol HubAPI: Sendable {
     func backupSettings() async throws -> BackupSettings
     func createRecoveryKey() async throws -> String
     func updateBackupSettings(folder: String?, enabled: Bool) async throws -> BackupSettings
+    func appStorageSettings() async throws -> AppStorageSettings
+    func updateAppStorageSettings(folder: String) async throws -> AppStorageSettings
     func runBackupNow() async throws
     func listBackups() async throws -> BackupListResponse
     func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse
@@ -124,6 +126,7 @@ public actor MockHubClient: HubAPI {
     public var invite: InviteResponse
     public var onboarding: OnboardingEvents
     public var tailscale: TailscaleStatus
+    public var appStorageSettingsValue: AppStorageSettings
     public var backupSettingsValue: BackupSettings
     public var backupsValue: BackupListResponse
     public var verifyResponse: BackupVerifyResponse
@@ -149,6 +152,7 @@ public actor MockHubClient: HubAPI {
         invite: InviteResponse = MockFixtures.lanInvite,
         onboarding: OnboardingEvents = OnboardingEvents(recentSessions: [], invites: []),
         tailscale: TailscaleStatus = TailscaleStatus(active: false, running: true, origin: "https://alex-mac.tail1234.ts.net"),
+        appStorageSettings: AppStorageSettings = MockFixtures.appStorageSettings,
         backupSettings: BackupSettings = MockFixtures.backupSettings,
         backups: BackupListResponse = MockFixtures.backups,
         verifyResponse: BackupVerifyResponse = BackupVerifyResponse(
@@ -168,6 +172,7 @@ public actor MockHubClient: HubAPI {
         self.invite = invite
         self.onboarding = onboarding
         self.tailscale = tailscale
+        self.appStorageSettingsValue = appStorageSettings
         self.backupSettingsValue = backupSettings
         self.backupsValue = backups
         self.verifyResponse = verifyResponse
@@ -308,6 +313,22 @@ public actor MockHubClient: HubAPI {
         backupSettingsValue
     }
 
+    public func appStorageSettings() async throws -> AppStorageSettings {
+        appStorageSettingsValue
+    }
+
+    public func updateAppStorageSettings(folder: String) async throws -> AppStorageSettings {
+        let trimmed = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = trimmed.isEmpty ? appStorageSettingsValue.defaultFolder : trimmed
+        appStorageSettingsValue = AppStorageSettings(
+            folder: effective,
+            defaultFolder: appStorageSettingsValue.defaultFolder,
+            isCustom: !trimmed.isEmpty,
+            skills: appStorageSettingsValue.skills
+        )
+        return appStorageSettingsValue
+    }
+
     public func createRecoveryKey() async throws -> String {
         backupSettingsValue = BackupSettings(
             enabled: backupSettingsValue.enabled,
@@ -432,6 +453,18 @@ public enum MockFixtures {
         maxDevices: 5
     )
 
+    public static let appStorageSettings = AppStorageSettings(
+        folder: "/Users/alex/Homestead Apps",
+        defaultFolder: "/Users/alex/Homestead Apps",
+        isCustom: false,
+        skills: [
+            "homestead-build-app",
+            "homestead-edit-app",
+            "homestead-handlers-and-ai",
+            "homestead-mesh-schemas",
+        ]
+    )
+
     public static let backupSettings = BackupSettings(
         enabled: true,
         folder: "/Users/alex/Library/Mobile Documents/com~apple~CloudDocs/Homestead Backups",
@@ -491,6 +524,7 @@ public extension AppState {
         state.stats = HomesteadStats(apps: 3, openProposals: 0, files: 18)
         state.adminInvite = MockFixtures.lanInvite
         state.tailscale = TailscaleStatus(active: false, running: true, origin: "https://alex-mac.tail1234.ts.net")
+        state.appStorageSettings = MockFixtures.appStorageSettings
         state.backupSettings = MockFixtures.backupSettings
         state.backups = MockFixtures.backups
         state.adminName = "Alex"
