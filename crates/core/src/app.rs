@@ -1119,6 +1119,22 @@ impl Store {
             .ok_or_else(|| Error::NotFound(format!("apps/{app_id} has no file {path}")))
     }
 
+    /// All file paths in the installed version of an app.
+    pub fn app_file_paths(&self, app_id: &str) -> Result<std::collections::BTreeSet<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT f.path FROM apps a JOIN app_files f
+               ON f.app_id = a.id AND f.version = a.version
+             WHERE a.id = ?1 AND a.delete_time IS NULL",
+        )?;
+        let rows = stmt.query_map(params![app_id], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::BTreeSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
     pub fn app_versions(&self, app_id: &str) -> Result<Vec<AppVersion>> {
         let current = self.app(app_id)?.version;
         let conn = self.conn();

@@ -17,7 +17,7 @@
     "github": "rambleraptor/homestead2",
     "path": "examples/receipts"
   },
-  "bundle_sha256": "f8fb42a18238890870d5fc869e2b74ebd99d173560e5c056cfff0744dc91b611",
+  "bundle_sha256": "fa2ffc677f12a82103b6af31adabbcd61f965ad950349941e091350882673ff2",
   "permissions": [
     "hsa_receipts:write",
     "charitable_receipts:write",

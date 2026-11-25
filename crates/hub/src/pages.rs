@@ -22,7 +22,7 @@ use crate::{ApiError, AppState};
 fn content_type(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "js" | "mjs" | "ts" | "tsx" | "jsx" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" => "application/json",
         "svg" => "image/svg+xml",
@@ -46,10 +46,14 @@ pub fn app_from_host(host: &str) -> Option<&str> {
     }
 }
 
-/// The page SDK, served on every app origin at `/_homestead/sdk.js`.
+/// The page SDK and shared React + shadcn/ui runtime, served on every app origin at `/_homestead/*`.
 pub const SDK_JS: &str = include_str!("../../../sdk/js/homestead.js");
 pub const SDK_TYPES: &str = include_str!("../../../sdk/js/homestead.d.ts");
 pub const SDK_UI_CSS: &str = include_str!("../../../sdk/js/ui.css");
+pub const RUNTIME_REACT_JS: &str = include_str!("../runtime/react.js");
+pub const RUNTIME_UI_JS: &str = include_str!("../runtime/ui.js");
+pub const RUNTIME_ICONS_JS: &str = include_str!("../runtime/icons.js");
+pub const RUNTIME_UI_CSS: &str = include_str!("../runtime/ui-runtime.css");
 
 /// Returns `SDK_UI_CSS` with the Homestead's validated accent palette applied
 /// as `:root` custom properties for both light and dark color schemes.
@@ -350,6 +354,18 @@ pub fn app_typescript_collections(
 pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
     match path {
         "/_homestead/sdk.js" => return Ok(sdk_response(SDK_JS, "text/javascript; charset=utf-8")),
+        "/_homestead/react.js" => {
+            return Ok(sdk_response(RUNTIME_REACT_JS, "text/javascript; charset=utf-8"));
+        }
+        "/_homestead/ui.js" => {
+            return Ok(sdk_response(RUNTIME_UI_JS, "text/javascript; charset=utf-8"));
+        }
+        "/_homestead/icons.js" => {
+            return Ok(sdk_response(RUNTIME_ICONS_JS, "text/javascript; charset=utf-8"));
+        }
+        "/_homestead/ui-runtime.css" => {
+            return Ok(sdk_response(RUNTIME_UI_CSS, "text/css; charset=utf-8"));
+        }
         "/_homestead/sdk.d.ts" | "/_homestead/homestead.d.ts" => {
             let collections = app_typescript_collections(hub, app_id)?;
             return Ok(sdk_response(
@@ -414,7 +430,21 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
         .app_versions(app_id)?
         .into_iter()
         .find(|v| v.current);
-    let mut res = (StatusCode::OK, Body::from(bytes)).into_response();
+    let body_bytes = if crate::bundler::needs_compile(&path) {
+        let source = String::from_utf8(bytes)
+            .map_err(|_| ApiError(Error::invalid(format!("{path} is not valid UTF-8"))))?;
+        let available = hub.store.app_file_paths(app_id)?;
+        let digest = version
+            .as_ref()
+            .map(|v| v.digest.as_str())
+            .unwrap_or(app_id);
+        let compiled = crate::bundler::compile_cached(digest, &path, &source, &available)
+            .map_err(|e| ApiError(Error::invalid(e)))?;
+        compiled.as_bytes().to_vec()
+    } else {
+        bytes
+    };
+    let mut res = (StatusCode::OK, Body::from(body_bytes)).into_response();
     let h = res.headers_mut();
     let mut set = |name, value: &str| {
         if let Ok(v) = HeaderValue::from_str(value) {

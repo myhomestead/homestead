@@ -22,6 +22,7 @@ endif
 	mac-dev mac-isolated mac-fresh mac-mock mac-build mac-release mac-dmg \
 	mac-test mac-test-live mac-snapshots mac-xcode \
 	hub hub-release hub-run cli \
+	web-install web-build web-console web-examples web-dev \
 	test test-rust test-js check lint-js registry-validate \
 	clean clean-mac clean-all
 
@@ -88,6 +89,24 @@ hub-run: ## Run homestead-hub locally (DB=homestead.db PORT=8787)
 
 cli: ## Build homestead-cli (debug)
 	cargo build -p homestead-cli
+
+### Web UI (React + Tailwind v4 + shadcn/ui)
+
+web-install: ## Install web frontend dependencies
+	npm --prefix web install
+
+web-console: ## Build Hub admin console into crates/hub/console/
+	npm --prefix web run build:console
+
+web-runtime: ## Build shared React + shadcn/ui + Lucide runtime into crates/hub/runtime/
+	npm --prefix web run build:runtime
+
+web-build: ## Build console and shared hub UI runtime + typecheck
+	npm --prefix web run typecheck
+	npm --prefix web run build
+
+web-dev: ## Run Vite dev server for console (proxies /v1 to 127.0.0.1:8787)
+	npm --prefix web run dev:console
 
 ### Testing & Verification
 

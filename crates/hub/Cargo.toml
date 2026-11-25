@@ -35,6 +35,7 @@ instant-acme.workspace = true
 flate2.workspace = true
 socket2.workspace = true
 ring.workspace = true
+oxc.workspace = true
 homestead-relay = { path = "../relay" }
 
 [dev-dependencies]
