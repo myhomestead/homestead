@@ -21,6 +21,7 @@ import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/shared/empty-state";
+import { AppIcon } from "../components/AppIcon";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 
 export function HomeView() {
@@ -116,11 +117,16 @@ export function HomeView() {
       {/* Hero Greeting */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          {whoName && (
-            <p className="text-sm font-medium text-muted-foreground">
-              {timeOfDayGreeting()}, {whoName}
-            </p>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {whoName && (
+              <p className="text-sm font-medium text-muted-foreground">
+                {timeOfDayGreeting()}, {whoName}
+              </p>
+            )}
+            <Badge variant="secondary" className="h-5 px-2 text-[11px]">
+              Admin
+            </Badge>
+          </div>
           <h1 className="mt-0.5 text-3xl font-semibold tracking-tight text-foreground">
             {homesteadTitle(homestead, "Your Homestead")}
           </h1>
@@ -366,9 +372,7 @@ export function HomeView() {
               <Card key={a.id} className="group flex flex-col justify-between transition-all hover:border-primary/40 hover:shadow-sm">
                 <CardHeader className="pb-3">
                   <div className="flex items-start gap-3">
-                    <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-lg font-semibold text-primary">
-                      {(a.display_name || a.id).slice(0, 1).toUpperCase()}
-                    </div>
+                    <AppIcon app={a} size="sm" />
                     <div className="min-w-0">
                       <CardTitle className="truncate text-base">{a.display_name || a.id}</CardTitle>
                       {a.description && (
