@@ -378,7 +378,7 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
 /// are for builder agents: `sandboxes` (make throwaway Homesteads),
 /// `proposals` (suggest changes for an admin to approve) and `schema`
 /// (read the types and installed apps).
-pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "proposals", "schema", "notifications"];
+pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "proposals", "schema"];
 
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     if scopes.is_empty() {

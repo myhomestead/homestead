@@ -107,7 +107,6 @@ const PRELUDE: &str = r#"
       publish: (surface, options = {}) => call("surfaces.publish", surface, options),
       get: (share) => call("surfaces.get", share),
     }),
-    notify: (people, message, options = {}) => call("notify", people, message, options),
     state: Object.freeze({
       get: () => call("state.get").values,
       update: (patch) => call("state.update", patch).values,
@@ -159,13 +158,7 @@ pub struct Runtime {
     tx: Mutex<Option<UnboundedSender<Job>>>,
     config: Mutex<RuntimeConfig>,
     per_app: Mutex<HashMap<String, Arc<Semaphore>>>,
-    /// When admins were last told a handler keeps failing, so a broken
-    /// trigger doesn't flood their feed.
-    told: Mutex<HashMap<String, Instant>>,
 }
-
-/// How often admins hear about the same failing handler.
-const TELL_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl Runtime {
     pub fn config(&self) -> RuntimeConfig {
@@ -352,8 +345,7 @@ pub fn start(hub: Arc<Hub>) {
     });
 }
 
-/// Runs a queued trigger or schedule. A failed run is tried once more, then
-/// admins get a note.
+/// Runs a queued trigger or schedule. A failed run is tried once more.
 fn run_job(hub: &Arc<Hub>, job: Job) {
     let mut last_error = String::new();
     for attempt in 1..=2 {
@@ -371,14 +363,6 @@ fn run_job(hub: &Arc<Hub>, job: Job) {
             }
         }
     }
-    let key = format!("{}/{}", job.app_id, job.handler);
-    {
-        let mut told = hub.runtime.told.lock().expect("runtime lock");
-        if told.get(&key).is_some_and(|t| t.elapsed() < TELL_EVERY) {
-            return;
-        }
-        told.insert(key, std::time::Instant::now());
-    }
     let first_line: String = last_error
         .lines()
         .next()
@@ -386,17 +370,9 @@ fn run_job(hub: &Arc<Hub>, job: Job) {
         .chars()
         .take(200)
         .collect();
-    let name = hub
-        .store
-        .app(&job.app_id)
-        .map(|a| a.display_name)
-        .unwrap_or_else(|_| job.app_id.clone());
-    crate::proposals::tell_admins(
-        hub,
-        &format!(
-            "{name} failed twice running \"{}\": {first_line}",
-            job.handler
-        ),
+    eprintln!(
+        "apps/{} \"{}\" failed twice: {first_line}",
+        job.app_id, job.handler
     );
 }
 
@@ -1057,9 +1033,6 @@ fn host_call_internal(
         "surfaces.get" => crate::surfaces::get_from_app(hub, who, &text(0, "a share path")?),
         "surfaces.publish" => {
             crate::surfaces::publish_from_app(hub, who, &text(0, "a surface id")?, &arg(1))
-        }
-        "notify" => {
-            crate::notify::send_from_app(hub, who, &arg(0), &text(1, "a message")?, &arg(2))
         }
         "state.get" | "state.update" => {
             let Principal::App { id, .. } = who else {

@@ -460,33 +460,8 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
     let proposal =
         hub.store
             .create_proposal(&kind, title, summary, &who.path(), &payload, &preview)?;
-    tell_admins(
-        hub,
-        &format!("New proposal from {}: {}", who.path(), proposal.title),
-    );
     serde_json::to_value(view_proposal(hub, who, proposal))
         .map_err(|e| ApiError(Error::Internal(e.to_string())))
-}
-
-/// Puts a note in each admin's feed. Best effort.
-pub(crate) fn tell_admins(hub: &Hub, message: &str) {
-    let Ok(page) = hub.store.list(
-        "people",
-        &homestead_core::ListParams {
-            filter: Some(r#"role == "admin""#.into()),
-            ..Default::default()
-        },
-    ) else {
-        return;
-    };
-    for admin in page.results {
-        let _ = hub.store.queue_notification(
-            "homestead",
-            &admin.path(),
-            message,
-            Some(&format!("{}/", hub.origin())),
-        );
-    }
 }
 
 #[derive(Deserialize)]

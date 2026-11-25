@@ -1581,98 +1581,6 @@ async fn app_pages_get_tokens_that_act_for_the_signed_in_person() {
 }
 
 #[tokio::test]
-async fn apps_notify_people_through_the_outbox() {
-    let (hub, admin) = TestHub::set_up().await;
-    let handler = r#"
-        function run(event) {
-          const share = homestead.surfaces.publish("weekly", { people: ["people/june"], data: {} });
-          homestead.notify(["people/june"], "New photos of the kids", { share: share.path });
-          try {
-            homestead.notify("people/june", "Click here", { link: "https://evil.example/" });
-          } catch (e) {
-            homestead.log("refused: " + e.message);
-          }
-          return share.path;
-        }
-    "#;
-    install(
-        &hub,
-        &admin,
-        bundle(
-            "digest",
-            "1.0.0",
-            json!({"permissions": ["notifications:write"], "handlers": [{"id": "send", "file": "send.js"}], "surfaces": [{"id": "weekly", "display_name": "Weekly", "page": "w.html"}]}),
-            &[("send.js", handler), ("w.html", "<p>hi</p>")],
-        ),
-    )
-    .await;
-    hub.call(
-        "POST",
-        "/v1/people?id=june",
-        Some(&admin),
-        &[],
-        Some(json!({"display_name": "June", "role": "guest"})),
-    )
-    .await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/digest:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "send"})),
-        )
-        .await;
-    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
-    assert!(r.body["logs"][0]
-        .as_str()
-        .unwrap()
-        .starts_with("refused: links must point"));
-
-    let r = hub
-        .call(
-            "GET",
-            "/v1/notifications?state=pending",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    let pending = r.body["results"].as_array().unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0]["channel"], "link");
-    assert_eq!(pending[0]["person"], "people/june");
-    // June has never signed in, so she gets an invite that leads to the share.
-    let link = pending[0]["link"].as_str().unwrap();
-    assert!(link.contains("/i/") && link.contains('#'), "{link}");
-    let r = hub
-        .call("GET", "/v1/invites", Some(&admin), &[], None)
-        .await;
-    assert_eq!(r.body["results"][0]["person"], "people/june", "{}", r.body);
-    let id = pending[0]["id"].as_str().unwrap().to_string();
-
-    let r = hub
-        .call(
-            "POST",
-            &format!("/v1/notifications/{id}:markSent"),
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.body["state"], "sent");
-
-    let r = hub
-        .call("PATCH", "/v1/homestead/email-settings", Some(&admin), &[], Some(json!({"smtp_host": "smtp.example.com", "password": "pw", "from_address": "home@example.com"})))
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(
-        r.body["settings"].get("password").is_none(),
-        "passwords are write-only"
-    );
-}
-
-#[tokio::test]
 async fn sandboxes_are_separate_homesteads_with_sample_data() {
     let (hub, admin) = TestHub::set_up().await;
     hub.register_types(&admin, &["events", "receipts"]).await;
@@ -1829,20 +1737,6 @@ async fn agents_propose_changes_and_admins_approve_or_undo_them() {
     assert_eq!(r.body["state"], "open");
     assert_eq!(r.body["preview"]["changes"][1]["op"], "delete");
     let id = r.body["id"].as_str().unwrap().to_string();
-
-    let r = hub
-        .call(
-            "GET",
-            "/v1/notifications?state=pending",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert!(r.body["results"][0]["message"]
-        .as_str()
-        .unwrap()
-        .starts_with("New proposal"));
 
     let r = hub
         .call(
@@ -2438,7 +2332,7 @@ async fn apps_get_tasks_state_and_page_runs() {
             Some(bundle(
                 "chores",
                 "1.0.0",
-                json!({"permissions": ["tasks:extend", "notifications:write", "blobs:read"], "pages": {"entry": "index.html"},
+                json!({"permissions": ["tasks:extend", "blobs:read"], "pages": {"entry": "index.html"},
                        "handlers": [{"id": "open", "file": "open.js", "from_pages": true}]}),
                 &[("open.js", handler), ("index.html", "<h1>Chores</h1>")],
             )),
@@ -2455,7 +2349,6 @@ async fn apps_get_tasks_state_and_page_runs() {
         summary,
         [
             "Read tasks and add notes of its own to them",
-            "Send messages to people in your Homestead",
             "Read files",
             "Keep its own fields on records (chores)",
             "Let people run \"open\" from its pages",
@@ -2467,7 +2360,7 @@ async fn apps_get_tasks_state_and_page_runs() {
         bundle(
             "chores",
             "1.0.0",
-            json!({"permissions": ["tasks:extend", "notifications:write", "blobs:read"], "pages": {"entry": "index.html"},
+            json!({"permissions": ["tasks:extend", "blobs:read"], "pages": {"entry": "index.html"},
                    "handlers": [{"id": "open", "file": "open.js", "from_pages": true}]}),
             &[("open.js", handler), ("index.html", "<h1>Chores</h1>")],
         ),
@@ -2597,7 +2490,7 @@ async fn apps_get_tasks_state_and_page_runs() {
 }
 
 #[tokio::test]
-async fn failing_triggers_retry_once_then_tell_admins() {
+async fn failing_triggers_retry_once() {
     let (hub, admin) = TestHub::set_up().await;
     hub.register_types(&admin, &["receipts"]).await;
     install(
@@ -2614,27 +2507,26 @@ async fn failing_triggers_retry_once_then_tell_admins() {
     .await;
     hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(costco()))
         .await;
-    let mut notes = Vec::new();
+    let mut runs = Vec::new();
     for _ in 0..60 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let r = hub
-            .call("GET", "/v1/notifications", Some(&admin), &[], None)
+            .call("GET", "/v1/apps/flaky/runs", Some(&admin), &[], None)
             .await;
-        notes = r.body["results"].as_array().cloned().unwrap_or_default();
-        if !notes.is_empty() {
+        runs = r.body["results"].as_array().cloned().unwrap_or_default();
+        if runs.len() >= 2 {
             break;
         }
     }
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    let msg = notes[0]["message"].as_str().unwrap();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs.iter().all(|r| r["status"] == "failed"), "{runs:?}");
     assert!(
-        msg.contains("failed twice") && msg.contains("the tax API is down"),
-        "{msg}"
+        runs[0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("the tax API is down"),
+        "{runs:?}"
     );
-    let r = hub
-        .call("GET", "/v1/apps/flaky/runs", Some(&admin), &[], None)
-        .await;
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -3968,7 +3860,7 @@ async fn phone_apps_connect_and_an_admin_allows_each_app_once() {
     hub.register_types(&admin, &["tasks"]).await;
     let maya = hub.person(&admin, "maya", "member").await;
     let sam = hub.person(&admin, "sam", "member").await;
-    let client = publish_app(json!(["tasks:write", "notifications:write"])).await;
+    let client = publish_app(json!(["tasks:write"])).await;
     hub.call(
         "POST",
         "/v1/tasks?id=milk",
@@ -4001,20 +3893,6 @@ async fn phone_apps_connect_and_an_admin_allows_each_app_once() {
     );
     let r = hub.call("GET", "/v1/tasks", Some(&mayas), &[], None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = hub
-        .call(
-            "GET",
-            "/v1/notifications?person=people/alex",
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert!(
-        r.body.to_string().contains("maya wants to use Chorely"),
-        "{}",
-        r.body
-    );
     let r = hub
         .call("GET", "/v1/agent-connections", Some(&maya), &[], None)
         .await;
@@ -4950,7 +4828,6 @@ async fn fresh_homestead_types_only_lists_people_and_admin_registers_custom_coll
         "sandboxes",
         "proposals",
         "schema",
-        "notifications",
     ] {
         let r = hub
             .call(
@@ -9551,13 +9428,13 @@ async fn dynamic_sdk_typescript_and_ui_kit_served_on_app_origins_and_types_endpo
 }
 
 #[tokio::test]
-async fn page_callable_notify_and_publish_surface_enforce_permissions_and_boundaries() {
+async fn page_callable_publish_surface_enforces_permissions_and_boundaries() {
     let (hub, admin) = TestHub::set_up().await;
     let maya = hub.person(&admin, "maya", "member").await;
     let _june = hub.person(&admin, "june", "guest").await;
     let blob_path = upload(&hub, &admin, b"family-photo").await;
 
-    // App with notifications:write + blobs:read + declared surface.
+    // App with blobs:read + declared surface.
     install(
         &hub,
         &admin,
@@ -9565,7 +9442,7 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
             "announcer",
             "1.0.0",
             json!({
-                "permissions": ["notifications:write", "blobs:read", "people:read"],
+                "permissions": ["blobs:read", "people:read"],
                 "pages": {"entry": "index.html"},
                 "surfaces": [{"id": "card", "display_name": "Family Card", "page": "card.html"}]
             }),
@@ -9574,24 +9451,7 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
     )
     .await;
 
-    // App WITHOUT notifications:write.
-    install(
-        &hub,
-        &admin,
-        bundle(
-            "silent-app",
-            "1.0.0",
-            json!({
-                "permissions": ["people:read"],
-                "pages": {"entry": "index.html"},
-                "surfaces": [{"id": "card", "display_name": "Silent Card", "page": "card.html"}]
-            }),
-            &[("index.html", "<h1>Silent</h1>"), ("card.html", "<h1>Card</h1>")],
-        ),
-    )
-    .await;
-
-    // App WITH notifications:write but WITHOUT blobs:read.
+    // App WITHOUT blobs:read.
     install(
         &hub,
         &admin,
@@ -9599,7 +9459,7 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
             "no-blobs",
             "1.0.0",
             json!({
-                "permissions": ["notifications:write", "people:read"],
+                "permissions": ["people:read"],
                 "pages": {"entry": "index.html"},
                 "surfaces": [{"id": "card", "display_name": "No Blobs Card", "page": "card.html"}]
             }),
@@ -9609,7 +9469,6 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
     .await;
 
     let announcer_page = page_token(&hub, "announcer", &maya).await;
-    let silent_page = page_token(&hub, "silent-app", &maya).await;
     let no_blobs_page = page_token(&hub, "no-blobs", &maya).await;
     let standalone_app_token = hub
         .call(
@@ -9642,7 +9501,6 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
         .await;
     assert_eq!(pub_res.status, StatusCode::OK, "{}", pub_res.body);
     let share_id = pub_res.body["id"].as_str().unwrap().to_string();
-    let share_path = pub_res.body["path"].as_str().unwrap().to_string();
     assert!(pub_res.body["open_link"]
         .as_str()
         .unwrap()
@@ -9662,25 +9520,7 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
     assert!(get_share.body["open_link"].as_str().is_some());
     assert!(get_share.body["responses"].is_array());
 
-    // 2. Authorized app page can send notifications directly.
-    let notify_res = hub
-        .call(
-            "POST",
-            "/v1/apps/announcer:notify",
-            Some(&announcer_page),
-            &[],
-            Some(json!({
-                "people": ["people/june"],
-                "message": "Dinner card is ready",
-                "share": share_path
-            })),
-        )
-        .await;
-    assert_eq!(notify_res.status, StatusCode::OK, "{}", notify_res.body);
-    assert_eq!(notify_res.body.as_array().unwrap().len(), 1);
-    assert_eq!(notify_res.body[0]["message"], "Dinner card is ready");
-
-    // 3. Undeclared surface -> 400; external notify link -> 400.
+    // 2. Undeclared surface -> 400.
     let bad_surface = hub
         .call(
             "POST",
@@ -9692,45 +9532,7 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
         .await;
     assert_eq!(bad_surface.status, StatusCode::BAD_REQUEST, "{}", bad_surface.body);
 
-    let bad_link = hub
-        .call(
-            "POST",
-            "/v1/apps/announcer:notify",
-            Some(&announcer_page),
-            &[],
-            Some(json!({
-                "people": ["people/june"],
-                "message": "Phish",
-                "link": "https://evil.example/steal"
-            })),
-        )
-        .await;
-    assert_eq!(bad_link.status, StatusCode::BAD_REQUEST, "{}", bad_link.body);
-
-    // 4. App page WITHOUT notifications:write gets 403 on both endpoints.
-    let denied_notify = hub
-        .call(
-            "POST",
-            "/v1/apps/silent-app:notify",
-            Some(&silent_page),
-            &[],
-            Some(json!({"people": ["people/june"], "message": "Nope"})),
-        )
-        .await;
-    assert_eq!(denied_notify.status, StatusCode::FORBIDDEN, "{}", denied_notify.body);
-
-    let denied_surface = hub
-        .call(
-            "POST",
-            "/v1/apps/silent-app:publishSurface",
-            Some(&silent_page),
-            &[],
-            Some(json!({"surface": "card", "people": ["people/june"], "data": {}})),
-        )
-        .await;
-    assert_eq!(denied_surface.status, StatusCode::FORBIDDEN, "{}", denied_surface.body);
-
-    // 5. App page WITHOUT blobs:read can publish text-only surface but gets 403 when attaching files.
+    // 3. App page WITHOUT blobs:read can publish text-only surface but gets 403 when attaching files.
     let ok_no_files = hub
         .call(
             "POST",
@@ -9758,32 +9560,17 @@ async fn page_callable_notify_and_publish_surface_enforce_permissions_and_bounda
         .await;
     assert_eq!(denied_files.status, StatusCode::FORBIDDEN, "{}", denied_files.body);
 
-    // 6. Cross-app calls and non-page callers (admin, standalone app token) are rejected with 403.
+    // 4. Cross-app calls and non-page callers (admin, standalone app token) are rejected with 403.
     for (uri, tok, payload) in [
         (
-            "/v1/apps/silent-app:notify",
-            announcer_page.as_str(),
-            json!({"people": ["people/june"], "message": "Cross app"}),
-        ),
-        (
-            "/v1/apps/silent-app:publishSurface",
+            "/v1/apps/no-blobs:publishSurface",
             announcer_page.as_str(),
             json!({"surface": "card", "people": ["people/june"], "data": {}}),
-        ),
-        (
-            "/v1/apps/announcer:notify",
-            admin.as_str(),
-            json!({"people": ["people/june"], "message": "Not a page"}),
         ),
         (
             "/v1/apps/announcer:publishSurface",
             admin.as_str(),
             json!({"surface": "card", "people": ["people/june"], "data": {}}),
-        ),
-        (
-            "/v1/apps/announcer:notify",
-            standalone_app_token.as_str(),
-            json!({"people": ["people/june"], "message": "Non-page app token"}),
         ),
         (
             "/v1/apps/announcer:publishSurface",

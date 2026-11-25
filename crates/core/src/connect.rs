@@ -62,9 +62,7 @@ pub fn check_app_scopes(scopes: &[String]) -> Result<()> {
             .split_once(':')
             .ok_or_else(|| Error::invalid(format!("\"{s}\" isn't a permission")))?;
         match (coll, level) {
-            ("blobs", "read" | "write")
-            | ("notifications", "write")
-            | ("ai", "use" | "vision") => {}
+            ("blobs", "read" | "write") | ("ai", "use" | "vision") => {}
             ("ai", _) => return Err(Error::invalid(format!("\"{s}\" isn't a valid AI permission"))),
             ("*" | "proposals" | "sandboxes" | "schema", _) => {
                 return Err(Error::invalid(format!("apps can't ask for {s}")))
@@ -83,7 +81,7 @@ pub fn check_app_scopes(scopes: &[String]) -> Result<()> {
 }
 
 /// Validates app scopes against the app's declared `collections`, platform
-/// primitives (`"people"`, `"blobs"`, `"notifications"`, `"ai"`), and already
+/// primitives (`"people"`, `"blobs"`, `"ai"`), and already
 /// registered household collections.
 pub fn check_app_scopes_for(
     scopes: &[String],
@@ -93,7 +91,7 @@ pub fn check_app_scopes_for(
     check_app_scopes(scopes)?;
     for s in scopes {
         let (coll, _) = s.split_once(':').expect("checked by check_app_scopes");
-        if matches!(coll, "people" | "blobs" | "notifications" | "ai") {
+        if matches!(coll, "people" | "blobs" | "ai") {
             continue;
         }
         let known =
@@ -897,7 +895,6 @@ mod tests {
                 "tasks:read".into(),
                 "people:read".into(),
                 "blobs:write".into(),
-                "notifications:write".into(),
             ],
             &declared,
             &registered,

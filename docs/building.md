@@ -77,7 +77,7 @@ To mesh two apps that already exist on the Homestead:
   records too.
 - **Handlers have no network and no files.** They run JavaScript (QuickJS)
   with the `homestead` object, for up to 10 seconds and 5,000 calls. `fetch`
-  doesn't exist. Do the work with records, links, state, surfaces, and notify.
+  doesn't exist. Do the work with records, links, state, and surfaces.
 - **Pages run under a strict CSP, with built-in Rust TSX/TS compilation.**
   Scripts and styles come from files in the bundle plus the hub's shared
   platform modules (`/_homestead/sdk.js`, `/_homestead/ui.css`,
@@ -98,9 +98,6 @@ To mesh two apps that already exist on the Homestead:
 - **Guests never read records.** Share a snapshot with
   `homestead.surfaces.publish(...)`; the guest page reads it with
   `share.content()` and can answer once with `share.respond(...)`.
-- **Messages need `notifications:write`** and go to an outbox that a family
-  member sends on, unless email is set up. Keep them short and kind; 20 a
-  day per person is the limit.
 - **Settings belong in app state** (`homestead.state`), not in a fake record.
 - **Filters are a CEL subset:** `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`,
   `!`, `timestamp("…")`. There's no `in`; a missing field matches nothing,
@@ -119,7 +116,7 @@ To mesh two apps that already exist on the Homestead:
 | To react when something is added | A `triggers` handler; check `event.actor` if needed; an app never sees its own writes (chained trigger depth max 4) |
 | Two apps sharing one collection with different names | `suggest_bindings` → `propose_binding` (declarative `app_collection_bindings`) |
 | Cross-domain workflow between two collections | A Bridge app with `triggers` and `homestead.links.{create,list,delete}` |
-| Grandparents to see something | A surface page, published with `people` + `files`, plus `notify` with the `share` |
+| Grandparents to see something | A surface page, published with `people` + `files` |
 | A button that does real work | A handler with `"from_pages": true`, run with `hs.handlers.run(id, input)` |
 | To remember settings | `homestead.state.get()` / `state.update(patch)` |
 | Extra details on existing records | `ext.<app>` with `<collection>:extend` |

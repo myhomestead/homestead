@@ -945,7 +945,6 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         "collections": collections,
         "apps": hub.store.apps()?.len(),
         "open_proposals": hub.store.proposals(Some("open"), None)?.len(),
-        "pending_notifications": hub.store.notifications(None, Some("pending"), 500)?.len(),
         "files": hub.store.blobs(None, 1000)?.len(),
     }))
 }
@@ -1727,7 +1726,6 @@ fn authorize_page_action(
 ) -> std::result::Result<(), ApiError> {
     let Principal::App {
         id: app,
-        scopes,
         person: Some((_, role)),
         ..
     } = who
@@ -1753,13 +1751,6 @@ fn authorize_page_action(
             "apps/{id} isn't an installed bundled app"
         ))));
     }
-    if !who.can(homestead_core::Access::Write, "notifications")
-        || !scopes.iter().any(|s| s == "notifications:write")
-    {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "apps/{id} needs the notifications:write permission"
-        ))));
-    }
     Ok(())
 }
 
@@ -1769,10 +1760,9 @@ pub async fn app_method(
     Path(id_method): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    // An app's own page may run its `from_pages` handlers, publish declared
-    // surfaces, or send notifications (with `notifications:write`) for the
-    // person signed in; an app itself (or an admin) may sync its schema;
-    // everything else here is for admins.
+    // An app's own page may run its `from_pages` handlers or publish declared
+    // surfaces for the person signed in; an app itself (or an admin) may sync
+    // its schema; everything else here is for admins.
     let page_person = match (&who, id_method.split_once(':')) {
         (
             Principal::App {
@@ -1784,10 +1774,6 @@ pub async fn app_method(
         ) if app == id => Some(p.clone()),
         (_, Some((id, "publishSurface"))) => {
             authorize_page_action(&hub, &who, id, "publishSurface")?;
-            None
-        }
-        (_, Some((id, "notify"))) => {
-            authorize_page_action(&hub, &who, id, "notify")?;
             None
         }
         (_, Some((id, "syncSchema"))) => {
@@ -1819,14 +1805,6 @@ pub async fn app_method(
         Some((_, "publishSurface")) => {
             let surface = field(&body, "surface")?;
             ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)
-        }
-        Some((_, "notify")) => {
-            let people = body
-                .get("people")
-                .filter(|v| !v.is_null())
-                .ok_or_else(|| ApiError(Error::invalid("people is required")))?;
-            let message = field(&body, "message")?;
-            ok_json(crate::notify::send_from_app(&hub, &who, people, message, &body)?)
         }
         Some((id, "syncSchema")) => sync_schema(&hub, &who, id, &body),
         Some((id, "rollback")) => {
@@ -2162,13 +2140,6 @@ fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult 
                         task_context,
                         &who.path(),
                     )?;
-                    crate::proposals::tell_admins(
-                        hub,
-                        &format!(
-                            "{} requested a breaking schema update (v{}); review it in your Homestead",
-                            app.display_name, req.schema_version
-                        ),
-                    );
                     created
                 }
             };

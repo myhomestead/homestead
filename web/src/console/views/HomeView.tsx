@@ -8,7 +8,6 @@ import {
   Inbox,
   LayoutGrid,
   Plus,
-  Send,
   Sparkles,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -22,6 +21,7 @@ import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/shared/empty-state";
+import { AppIcon } from "../components/AppIcon";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 
 export function HomeView() {
@@ -38,11 +38,10 @@ export function HomeView() {
   const [installingId, setInstallingId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const [stats, proposals, outbox, backupSettings, examples, appsRes, tasksRes, peopleRes, runsRes] =
+    const [stats, proposals, backupSettings, examples, appsRes, tasksRes, peopleRes, runsRes] =
       await Promise.all([
         api<any>("GET", "homestead/stats").catch(() => null),
         api<any>("GET", "proposals?state=open").catch(() => ({ results: [] })),
-        api<any>("GET", "notifications?state=pending").catch(() => ({ results: [] })),
         api<any>("GET", "homestead/backup-settings").catch(() => null),
         api<any>("GET", "examples").catch(() => ({ results: [] })),
         api<any>("GET", "apps").catch(() => ({ results: [] })),
@@ -53,7 +52,6 @@ export function HomeView() {
     setData({
       stats,
       proposals: proposals?.results || [],
-      outbox: outbox?.results || [],
       backupSettings,
       examples: examples?.results || [],
       apps: appsRes?.results || [],
@@ -119,11 +117,16 @@ export function HomeView() {
       {/* Hero Greeting */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          {whoName && (
-            <p className="text-sm font-medium text-muted-foreground">
-              {timeOfDayGreeting()}, {whoName}
-            </p>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {whoName && (
+              <p className="text-sm font-medium text-muted-foreground">
+                {timeOfDayGreeting()}, {whoName}
+              </p>
+            )}
+            <Badge variant="secondary" className="h-5 px-2 text-[11px]">
+              Admin
+            </Badge>
+          </div>
           <h1 className="mt-0.5 text-3xl font-semibold tracking-tight text-foreground">
             {homesteadTitle(homestead, "Your Homestead")}
           </h1>
@@ -175,7 +178,7 @@ export function HomeView() {
       <PwaInstallBanner />
 
       {/* Action Banners */}
-      {(data.proposals.length > 0 || data.openTasks.length > 0 || data.outbox.length > 0) && (
+      {(data.proposals.length > 0 || data.openTasks.length > 0) && (
         <div className="space-y-2.5">
           {data.proposals.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-accent/50 px-4 py-3 text-sm">
@@ -202,20 +205,6 @@ export function HomeView() {
               </div>
               <Button size="sm" variant="outline" asChild>
                 <a href="#/proposals">Open tasks</a>
-              </Button>
-            </div>
-          )}
-          {data.outbox.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warn-ink/25 bg-warn-soft px-4 py-3 text-sm text-warn-ink">
-              <div className="flex items-center gap-2.5">
-                <Send className="size-4" />
-                <span>
-                  <strong className="font-semibold">{data.outbox.length}</strong>{" "}
-                  {data.outbox.length === 1 ? "message is" : "messages are"} ready to send.
-                </span>
-              </div>
-              <Button size="sm" variant="secondary" asChild>
-                <a href="#/outbox">Send</a>
               </Button>
             </div>
           )}
@@ -383,9 +372,7 @@ export function HomeView() {
               <Card key={a.id} className="group flex flex-col justify-between transition-all hover:border-primary/40 hover:shadow-sm">
                 <CardHeader className="pb-3">
                   <div className="flex items-start gap-3">
-                    <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-lg font-semibold text-primary">
-                      {(a.display_name || a.id).slice(0, 1).toUpperCase()}
-                    </div>
+                    <AppIcon app={a} size="sm" />
                     <div className="min-w-0">
                       <CardTitle className="truncate text-base">{a.display_name || a.id}</CardTitle>
                       {a.description && (

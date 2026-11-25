@@ -31,7 +31,7 @@ interface HomesteadContextValue {
   homestead: HomesteadSummary | null;
   me: CurrentSession | null;
   types: CollectionType[];
-  badges: { proposals: number; outbox: number };
+  badges: { proposals: number };
   online: boolean;
   livePulse: number;
   recentActivity: ActivityItem[];
@@ -58,7 +58,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
   const [homestead, setHomesteadState] = useState<HomesteadSummary | null>(null);
   const [me, setMe] = useState<CurrentSession | null>(null);
   const [types, setTypes] = useState<CollectionType[]>([]);
-  const [badges, setBadges] = useState({ proposals: 0, outbox: 0 });
+  const [badges, setBadges] = useState({ proposals: 0 });
   const [online, setOnline] = useState(true);
   const [livePulse, setLivePulse] = useState(0);
   const [recentActivity, setRecentActivity] = useState<ActivityItem[]>([]);
@@ -121,10 +121,9 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
 
   const refreshBadges = useCallback(async () => {
     try {
-      const s = await api<{ open_proposals?: number; pending_notifications?: number }>("GET", "homestead/stats");
+      const s = await api<{ open_proposals?: number }>("GET", "homestead/stats");
       setBadges({
         proposals: s.open_proposals || 0,
-        outbox: s.pending_notifications || 0,
       });
       setOnline(true);
     } catch (e: any) {

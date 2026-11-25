@@ -131,7 +131,7 @@ pub(crate) fn tools() -> Value {
             "sandbox": {"type": "string"}, "app": {"type": "string"}, "handler": {"type": "string"},
             "input": {"description": "Passed as event.input."}}}},
         {"name": "sandbox_call",
-         "description": "Call the sandbox's HTTP API as its admin, e.g. GET types, GET people, GET apps/{id}/runs, GET shares, GET notifications.",
+         "description": "Call the sandbox's HTTP API as its admin, e.g. GET types, GET people, GET apps/{id}/runs, GET shares.",
          "inputSchema": {"type": "object", "required": ["sandbox", "method", "path"], "properties": {
             "sandbox": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "DELETE"]},
             "path": {"type": "string", "description": "After /v1/, e.g. types or people?order_by=display_name"},

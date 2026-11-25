@@ -500,8 +500,7 @@ pub async fn decide(
                         ApiError(Error::invalid(format!("invalid collection_resolutions: {e}")))
                     })?,
                 };
-            let req = hub.store.authorization_request(id)?;
-            let to = hub.store.approve_authorization_with_resolutions(
+            hub.store.approve_authorization_with_resolutions(
                 id,
                 &person,
                 role,
@@ -509,15 +508,7 @@ pub async fn decide(
                 seconds,
                 &issuer,
                 &resolutions,
-            )?;
-            // A member connected an app the household hasn't allowed (yet):
-            // the admins hear about it.
-            if role != homestead_core::Role::Admin
-                && matches!(req.household.as_deref(), Some("new" | "more" | "declined"))
-            {
-                crate::appclients::tell_admins_waiting(&hub, &person, &req.client_name);
-            }
-            to
+            )?
         }
         Some((id, "deny")) => hub.store.deny_authorization(id, &issuer)?,
         _ => return Err(ApiError(Error::NotFound("use :approve or :deny".into()))),

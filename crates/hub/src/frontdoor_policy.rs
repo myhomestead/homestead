@@ -66,7 +66,6 @@ const RESERVED_V1_SEGMENTS: &[&str] = &[
     "auth-events",
     "blobs",
     "shares",
-    "notifications",
     "types",
     "bindings",
     "examples",
@@ -515,7 +514,7 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
         return true;
     }
 
-    // Family app usage, shares, blobs, notifications, sync, AI inference
+    // Family app usage, shares, blobs, sync, AI inference
     if *method == Method::GET
         && matches!(
             path,
@@ -525,7 +524,6 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 | "/v1/shares"
                 | "/v1/changes"
                 | "/v1/blobs"
-                | "/v1/notifications"
                 | "/v1/ai/capabilities"
                 | "/v1/proposals"
                 | "/v1/agent-tasks"
@@ -573,15 +571,6 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
     }
     if let Some(rest) = path.strip_prefix("/v1/blobs/") {
         if !rest.is_empty() && !rest.contains('/') && *method == Method::DELETE {
-            return true;
-        }
-    }
-    if let Some(rest) = path.strip_prefix("/v1/notifications/") {
-        if !rest.is_empty()
-            && !rest.contains('/')
-            && *method == Method::POST
-            && (rest.ends_with(":read") || rest.ends_with(":dismiss"))
-        {
             return true;
         }
     }
@@ -649,7 +638,6 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
             | (&Method::POST, "/v1/invites")
             | (&Method::PATCH, "/v1/homestead/ai-settings")
             | (&Method::PATCH, "/v1/homestead/backup-settings")
-            | (&Method::PATCH, "/v1/homestead/email-settings")
     ) {
         return true;
     }

@@ -77,6 +77,8 @@ export function CollectionView({ name }: { name: string }) {
   return (
     <div className="space-y-6">
       <PageHeader
+        backHref="#/data"
+        backLabel="Data Explorer"
         title={
           <span className="flex items-center gap-2.5">
             <span aria-hidden="true">{collectionIcon(name)}</span>

@@ -9,7 +9,7 @@ data safe.
 Your Home screen is your family's launcher. From here you can:
 
 - Open any installed app in one tap.
-- Browse your household's data collections under **Your data** (each app
+- Browse your household's data collections in **Data Explorer** (each app
   defines the collections it needs—nothing is bloated or locked in).
 - Press `⌘K` (or tap **Quick jump**) to jump directly to any app, collection,
   or setting.
@@ -22,7 +22,7 @@ Open **Apps** in the sidebar to browse starter apps and the community registry.
 Before anything is installed, Homestead shows you in plain language:
 
 - Which data collections the app creates or reads.
-- Whether the app asks to use AI or send notifications.
+- Whether the app asks to use AI.
 
 If an app ever does something you don't like, every app install and change can
 be reversed with **1-click Undo** from the app's page or **Proposals**.
@@ -85,7 +85,7 @@ If someone loses a phone or you want to remove access, open their profile in
 **People and sharing** to remove a single device or revoke all access
 instantly.
 
-## Proposals, the Steward, and Messages to send
+## Proposals and the Steward
 
 - **Proposals:** Whenever an AI assistant, family member, or the Steward
   suggests a new app, an upgrade, or a schema change, it lands in
@@ -95,9 +95,6 @@ instantly.
   overlapping data between apps (for example, two apps tracking similar items)
   and proposes clean ways to connect them—never making changes on its own. See
   [The steward](steward.md).
-- **Messages to send (Outbox):** When an app wants to notify someone (like
-  reminding a family member about a bill or chore), it queues a message here
-  unless you've configured email delivery in **Settings**.
 
 ## Backups & moving to a new computer
 

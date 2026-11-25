@@ -468,7 +468,7 @@ pub(crate) fn readable_collections(scopes: &[String]) -> Vec<String> {
     for s in scopes {
         if let Some((coll, level)) = s.split_once(':') {
             if matches!(level, "read" | "extend" | "write")
-                && !matches!(coll, "blobs" | "notifications" | "*")
+                && !matches!(coll, "blobs" | "*")
                 && !out.iter().any(|c| c == coll)
             {
                 out.push(coll.to_string());
