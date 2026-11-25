@@ -12,6 +12,7 @@
 pub mod agent_tasks;
 pub mod ai;
 pub mod app;
+pub mod app_disk;
 pub mod auth;
 pub mod backup;
 pub mod bindings;
@@ -30,6 +31,7 @@ pub mod registry;
 pub mod schema;
 pub mod seed;
 pub mod share;
+pub mod skills;
 pub mod steward;
 pub mod store;
 pub mod timefmt;
@@ -39,6 +41,7 @@ pub use ai::{
     AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,
     CloudProviderConfig, LocalProviderConfig, TierAssignment, TierMap,
 };
+pub use app_disk::AppDiskStatus;
 pub use auth::{
     validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,
     OnboardingEvents, OnboardingInvite, OnboardingSession, Passkey, Principal, Role,

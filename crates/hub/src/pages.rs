@@ -350,6 +350,34 @@ pub fn app_typescript_collections(
     Ok(out)
 }
 
+/// Writes `.homestead/homestead.d.ts`, `.homestead/modules.d.ts`, and
+/// `tsconfig.json` into a non-ephemeral installed app's live directory on disk.
+pub fn refresh_app_ide_files(hub: &crate::Hub, app_id: &str) {
+    if hub.store.is_ephemeral_apps() {
+        return;
+    }
+    let app_dir = hub.store.app_dir(app_id);
+    if !app_dir.is_dir() {
+        return;
+    }
+    if let Ok(collections) = app_typescript_collections(hub, app_id) {
+        let dts = sdk_typescript(&collections);
+        let _ = homestead_core::app_disk::provision_app_ide_files(&app_dir, &dts);
+    }
+}
+
+/// Refreshes IDE type definitions for every installed app on disk.
+pub fn refresh_all_app_ide_files(hub: &crate::Hub) {
+    if hub.store.is_ephemeral_apps() {
+        return;
+    }
+    if let Ok(apps) = hub.store.apps() {
+        for app in apps.into_iter().filter(|a| a.version.is_some()) {
+            refresh_app_ide_files(hub, &app.id);
+        }
+    }
+}
+
 /// Serves `path` from an app's installed version.
 pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
     match path {
@@ -431,14 +459,11 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
         .into_iter()
         .find(|v| v.current);
     let body_bytes = if crate::bundler::needs_compile(&path) {
+        let available = hub.store.app_file_paths(app_id)?;
+        let cache_key = crate::bundler::live_cache_key(&bytes, &available);
         let source = String::from_utf8(bytes)
             .map_err(|_| ApiError(Error::invalid(format!("{path} is not valid UTF-8"))))?;
-        let available = hub.store.app_file_paths(app_id)?;
-        let digest = version
-            .as_ref()
-            .map(|v| v.digest.as_str())
-            .unwrap_or(app_id);
-        let compiled = crate::bundler::compile_cached(digest, &path, &source, &available)
+        let compiled = crate::bundler::compile_cached(&cache_key, &path, &source, &available)
             .map_err(|e| ApiError(Error::invalid(e)))?;
         compiled.as_bytes().to_vec()
     } else {

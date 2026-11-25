@@ -1235,6 +1235,7 @@ export async function startHub(opts = {}) {
   const ownedTmpDir = !opts.tmpDir;
   const tmpDir = opts.tmpDir || makeTempDir('homestead-hub-');
   const dbPath = opts.dbPath || path.join(tmpDir, 'homestead.db');
+  const appsDir = opts.appsDir || path.join(tmpDir, 'apps');
   const origin = opts.origin || `http://localhost:${port}`;
   const timeoutMs = opts.timeoutMs || DEFAULT_TIMEOUT_MS;
 
@@ -1245,7 +1246,16 @@ export async function startHub(opts = {}) {
   };
 
   const bin = opts.bin || HUB_BIN;
-  const args = opts.args || ['--db', dbPath, '--listen', `${host}:${port}`, '--origin', origin];
+  const args = opts.args || [
+    '--db',
+    dbPath,
+    '--apps-dir',
+    appsDir,
+    '--listen',
+    `${host}:${port}`,
+    '--origin',
+    origin,
+  ];
 
   let child = null;
   let stdout = '';

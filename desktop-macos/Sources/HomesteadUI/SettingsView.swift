@@ -31,6 +31,15 @@ private struct GeneralSettingsTab: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var dataSize: String?
+    @State private var appsFolderError: String?
+
+    private var activeAppsFolderURL: URL? {
+        if let path = appState.appStorageSettings?.folder, !path.isEmpty {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent("Homestead Apps", isDirectory: true)
+    }
 
     var body: some View {
         Form {
@@ -44,6 +53,32 @@ private struct GeneralSettingsTab: View {
             }
 
             Section("Data & Diagnostics") {
+                LabeledContent("Apps folder") {
+                    HStack(spacing: 6) {
+                        Text(activeAppsFolderURL?.path ?? "~/Homestead Apps")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let folderURL = activeAppsFolderURL {
+                            Button("Reveal") {
+                                NSWorkspace.shared.activateFileViewerSelecting([folderURL])
+                            }
+                            .controlSize(.small)
+                        }
+                        Button("Choose…") {
+                            pickAppsFolder()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let appsFolderError {
+                    Text(appsFolderError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
                 LabeledContent("Data folder") {
                     HStack(spacing: 8) {
                         Text(HubProcess.dataDirectory.path)
@@ -81,6 +116,21 @@ private struct GeneralSettingsTab: View {
         .formStyle(.grouped)
         .task {
             dataSize = HubProcess.dataDirectorySizeString()
+            await appState.refreshDashboardData()
+        }
+    }
+
+    private func pickAppsFolder() {
+        OpenPanelHelper.chooseFolder(prompt: "Choose Apps Folder") { url in
+            guard let url else { return }
+            Task {
+                appsFolderError = nil
+                do {
+                    try await appState.chooseAppsFolder(path: url.path)
+                } catch {
+                    appsFolderError = error.localizedDescription
+                }
+            }
         }
     }
 }

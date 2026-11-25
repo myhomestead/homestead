@@ -1,8 +1,8 @@
 # Homestead for Claude Code
 
-Connects Claude Code to your Homestead and teaches it how to build apps
-there: in a sandbox with sample data, tried by you in a preview, and
-proposed for an admin to approve.
+Connects Claude Code to your Homestead and teaches it how to build, edit, and
+mesh apps there — both directly on disk in your Homestead Apps folder and over
+MCP.
 
 ```
 /plugin marketplace add rambleraptor/homestead2
@@ -10,21 +10,24 @@ proposed for an admin to approve.
 ```
 
 When it asks, give it your Homestead's address. Then run `/mcp`, choose
-`homestead`, and sign in: your Homestead asks you to approve the
-connection (with your passkey, or straight away at the computer it runs
-on). After that, ask for what you want, for example "make us a chore chart
-where the kids earn points", or run `/mcp__homestead__build_app`.
+`homestead`, and sign in: your Homestead asks you to approve the connection
+(with your passkey, or straight away at the computer it runs on). After that,
+ask for what you want, for example "make us a chore chart where the kids earn
+points", or run `/mcp__homestead__build_app`.
 
-Approving lets Claude build in practice copies and suggest installs; an
-admin approves those under Proposals. You can disconnect it any time under
-Settings → Agents.
+Approving lets Claude build in practice copies and suggest installs; an admin
+approves those under Proposals. You can disconnect it any time under Settings →
+Agents.
 
 It adds:
 
 - the `homestead` MCP server (tools, the building guide, and example apps);
-- the `build-app` skill, which Claude uses whenever you ask for a Homestead
-  app.
+- four Homestead skills (also automatically provisioned into your Homestead
+  Apps folder under `.agents/skills/` and `.claude/skills/`):
+  - `homestead-build-app` — creating and remixing apps with the zero-build React + TSX + `@homestead/ui` runtime;
+  - `homestead-edit-app` — editing live on-disk apps, type definitions, and syncing manifest updates;
+  - `homestead-handlers-and-ai` — QuickJS handlers, schedules, triggers, guest surfaces, and Homestead AI;
+  - `homestead-mesh-schemas` — connecting apps with declarative bindings and reactive bridges.
 
-For work in a folder, install the `homestead` CLI too: `homestead new <id>
---from grocery-list` writes an `AGENTS.md` that Claude Code (and other
-agents) read.
+For terminal workflows, install the `homestead` CLI too: `homestead dev`,
+`homestead run <handler>`, `homestead validate`, and `homestead deploy`.

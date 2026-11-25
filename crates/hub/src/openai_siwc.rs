@@ -108,6 +108,109 @@ pub(crate) fn has_active_plan_sharing(store: &homestead_core::Store) -> bool {
         .is_some_and(|p| p.sharing_enabled && p.has_tokens())
 }
 
+/// Returns the preferred OpenAI model slug for built-in ChatGPT App Studio sessions.
+pub(crate) fn preferred_studio_model(hub: &Hub) -> String {
+    if let Ok(settings) = hub.store.ai_settings() {
+        let using_siwc = settings
+            .cloud_provider
+            .as_ref()
+            .is_some_and(|c| c.kind == "openai" && c.auth_mode == "chatgpt_signin");
+        if using_siwc {
+            for tier in [&settings.tiers.smart, &settings.tiers.fast] {
+                if tier.provider == "cloud" && !tier.model.trim().is_empty() {
+                    return tier.model.trim().to_string();
+                }
+            }
+        }
+    }
+    "gpt-4o".to_string()
+}
+
+fn pick_default_chatgpt_model(hub: &Hub) -> String {
+    if let Ok(models) = fetch_chatgpt_models(hub) {
+        let ids: Vec<&str> = models
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .collect();
+        for preferred in ["gpt-5", "gpt-5-mini", "gpt-4o", "gpt-4.1"] {
+            if let Some(found) = ids.iter().find(|id| **id == preferred || id.starts_with(&format!("{preferred}-"))) {
+                return (*found).to_string();
+            }
+        }
+        if let Some(first) = ids.first() {
+            return (*first).to_string();
+        }
+    }
+    "gpt-4o".to_string()
+}
+
+/// After a successful Sign in with ChatGPT OAuth flow with plan usage enabled,
+/// automatically wire up default AI tiers (if still off) and select `"chatgpt"`
+/// as the default agent (if none is explicitly chosen yet) so setup is truly 1-click.
+fn auto_configure_after_connect(hub: &Hub) {
+    if let Ok(mut settings) = hub.store.ai_settings() {
+        let should_configure_cloud = settings.mode == "off"
+            || settings.cloud_provider.is_none()
+            || settings
+                .cloud_provider
+                .as_ref()
+                .is_some_and(|c| c.kind == "openai" && c.auth_mode == "chatgpt_signin");
+        if should_configure_cloud {
+            let needs_any_tier = settings.tiers.fast.provider == "off"
+                || settings.tiers.fast.model.trim().is_empty()
+                || settings.tiers.smart.provider == "off"
+                || settings.tiers.smart.model.trim().is_empty()
+                || settings.tiers.vision.provider == "off"
+                || settings.tiers.vision.model.trim().is_empty();
+            if settings.cloud_provider.is_none() || needs_any_tier {
+                let model = pick_default_chatgpt_model(hub);
+                settings.cloud_provider = Some(homestead_core::ai::CloudProviderConfig {
+                    kind: "openai".to_string(),
+                    auth_mode: "chatgpt_signin".to_string(),
+                    base_url: None,
+                    has_api_key: false,
+                });
+                for tier in [
+                    &mut settings.tiers.fast,
+                    &mut settings.tiers.smart,
+                    &mut settings.tiers.vision,
+                ] {
+                    if tier.provider == "off" || tier.model.trim().is_empty() {
+                        tier.provider = "cloud".to_string();
+                        tier.model = model.clone();
+                    }
+                }
+                let has_local = [
+                    &settings.tiers.fast,
+                    &settings.tiers.smart,
+                    &settings.tiers.vision,
+                ]
+                .iter()
+                .any(|t| t.provider == "local" && !t.model.trim().is_empty());
+                settings.mode = if has_local {
+                    "hybrid".to_string()
+                } else {
+                    "cloud".to_string()
+                };
+                let _ = hub.store.set_ai_settings(&settings, None);
+            }
+        }
+    }
+    let current_default = hub
+        .store
+        .setting(crate::harnesses::SETTING_DEFAULT_AGENT)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if current_default.is_empty() {
+        let _ = hub
+            .store
+            .put_setting(crate::harnesses::SETTING_DEFAULT_AGENT, "chatgpt");
+    }
+}
+
 fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -493,6 +596,19 @@ pub async fn sign_out(
             "openai_signin.sign_out",
             "homestead/ai-settings",
         )?;
+        if !has_active_plan_sharing(&hub.store)
+            && hub
+                .store
+                .setting(crate::harnesses::SETTING_DEFAULT_AGENT)
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("chatgpt")
+        {
+            let _ = hub
+                .store
+                .put_setting(crate::harnesses::SETTING_DEFAULT_AGENT, "");
+        }
     }
     let mut out = status_json(&hub)?;
     out["remote_revoked"] = remote_revoked.into();
@@ -915,6 +1031,9 @@ fn exchange_and_verify(
         "openai_signin.connect",
         "homestead/ai-settings",
     );
+    if profile.sharing_enabled {
+        auto_configure_after_connect(hub);
+    }
     Ok(profile)
 }
 

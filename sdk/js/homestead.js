@@ -520,7 +520,7 @@ export async function connect(options = {}) {
   }
   if (options.nav !== false && typeof globalThis.document !== "undefined" && globalThis.document && globalThis.document.body) {
     ensurePwaHead(globalThis.document);
-    mountHomeBar(globalThis.document, hub, doFetch, storage);
+    mountHomeBar(globalThis.document, hub, doFetch, storage, token, loc);
   }
   return homestead;
 }
@@ -540,34 +540,55 @@ function ensurePwaHead(doc) {
   add('meta[name="apple-mobile-web-app-capable"]', "meta", { name: "apple-mobile-web-app-capable", content: "yes" });
 }
 
-function mountHomeBar(doc, hub, doFetch, storage) {
+function mountHomeBar(doc, hub, doFetch, storage, token, loc) {
   const HIDE_KEY = "homestead_nav_hidden";
-  try {
-    if (storage && storage.getItem(HIDE_KEY) === "1") return;
-  } catch (_) { /* ignore */ }
   if (doc.getElementById("homestead-nav-bar")) return;
+  const parsed = parseHost(loc || (doc.defaultView && doc.defaultView.location) || { host: "" });
+  const currentApp = parsed ? parsed.app : null;
+  const isSandbox = Boolean(parsed && parsed.sandbox);
+  const isShare = Boolean(loc && new URLSearchParams(loc.search || "").get("share"));
+
   const host = doc.createElement("div");
   host.id = "homestead-nav-bar";
   const root = host.attachShadow ? host.attachShadow({ mode: "open" }) : host;
   const style = doc.createElement("style");
   style.textContent =
     ":host{display:block;position:sticky;top:0;z-index:2147483647;font:14px/1.3 -apple-system,system-ui,sans-serif;--hs-bar-accent:#2f6f4e;}" +
-    ".bar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 14px;" +
+    ".bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 14px;" +
     "background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);border-bottom:1px solid #E2E5DF;color:#1C2328;}" +
-    ".left,.actions{display:flex;align-items:center;gap:10px;min-width:0;}" +
+    ".bar.hidden{display:none;}" +
+    ".left,.actions{display:flex;align-items:center;gap:8px;min-width:0;}" +
     "a{color:var(--hs-bar-accent);text-decoration:none;font-weight:600;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}" +
     "a:hover{opacity:0.82;}" +
-    ".apps-link,.tweak{font-size:13px;font-weight:500;color:#5A6470;padding:3px 9px;border-radius:999px;background:#F1F3EF;}" +
-    ".apps-link:hover,.tweak:hover{color:#1C2328;opacity:1;}" +
-    "button{background:none;border:0;color:#5A6470;font:inherit;cursor:pointer;padding:2px 6px;border-radius:6px;}" +
-    "button:hover{background:#F1F3EF;color:#1C2328;}" +
+    ".pill{font-size:13px;font-weight:500;color:#5A6470;padding:3px 9px;border-radius:999px;background:#F1F3EF;border:0;cursor:pointer;display:inline-flex;align-items:center;gap:4px;font-family:inherit;white-space:nowrap;}" +
+    ".pill:hover{color:#1C2328;background:#E6EAE3;opacity:1;}" +
+    ".switcher{position:relative;}" +
+    ".menu{position:absolute;top:calc(100% + 6px);left:0;min-width:210px;max-width:280px;max-height:70vh;overflow:auto;" +
+    "background:#FFFFFF;border:1px solid #E2E5DF;border-radius:12px;box-shadow:0 10px 28px rgba(0,0,0,0.12);padding:5px;display:none;z-index:10;}" +
+    ".menu.open{display:block;}" +
+    ".menu a{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;color:#1C2328;font-size:13px;font-weight:500;}" +
+    ".menu a:hover{background:#F1F3EF;opacity:1;}" +
+    ".menu a.current{background:#E4F1EA;color:var(--hs-bar-accent);font-weight:600;}" +
+    ".menu-sep{height:1px;background:#E2E5DF;margin:4px 6px;}" +
+    ".close-btn{background:none;border:0;color:#5A6470;font:inherit;cursor:pointer;padding:2px 6px;border-radius:6px;}" +
+    ".close-btn:hover{background:#F1F3EF;color:#1C2328;}" +
+    ".restore-pill{position:fixed;top:8px;left:8px;display:none;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;" +
+    "background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);border:1px solid #E2E5DF;box-shadow:0 2px 8px rgba(0,0,0,0.08);" +
+    "color:var(--hs-bar-accent);font:600 12px/1.2 -apple-system,system-ui,sans-serif;cursor:pointer;}" +
+    ".restore-pill.visible{display:inline-flex;}" +
     "@media (prefers-color-scheme: dark){" +
-    ".bar{background:rgba(28,34,31,0.92);border-bottom-color:#2C3530;color:#EEF2EE;}" +
-    ".apps-link,.tweak{background:#242B27;color:#9BA6A0;}" +
-    ".apps-link:hover,.tweak:hover{color:#EEF2EE;}" +
-    "button{color:#9BA6A0;}" +
-    "button:hover{background:#242B27;color:#EEF2EE;}" +
+    ".bar,.restore-pill{background:rgba(28,34,31,0.92);border-color:#2C3530;color:#EEF2EE;}" +
+    ".pill{background:#242B27;color:#9BA6A0;}" +
+    ".pill:hover{background:#2E3833;color:#EEF2EE;}" +
+    ".menu{background:#1F2623;border-color:#2C3530;box-shadow:0 10px 28px rgba(0,0,0,0.45);}" +
+    ".menu a{color:#EEF2EE;}" +
+    ".menu a:hover{background:#29332E;}" +
+    ".menu a.current{background:#1A3025;}" +
+    ".menu-sep{background:#2C3530;}" +
+    ".close-btn{color:#9BA6A0;}" +
+    ".close-btn:hover{background:#242B27;color:#EEF2EE;}" +
     "}";
+
   const bar = doc.createElement("div");
   bar.className = "bar";
   const left = doc.createElement("div");
@@ -575,54 +596,139 @@ function mountHomeBar(doc, hub, doFetch, storage) {
   const link = doc.createElement("a");
   link.href = `${hub}/`;
   link.textContent = "← Your Homestead";
-  const appsLink = doc.createElement("a");
-  appsLink.className = "apps-link";
-  appsLink.href = `${hub}/#/apps`;
-  appsLink.textContent = "Apps";
+
+  const switcherWrap = doc.createElement("div");
+  switcherWrap.className = "switcher";
+  switcherWrap.style.display = "none";
+  const switcherBtn = doc.createElement("button");
+  switcherBtn.type = "button";
+  switcherBtn.className = "pill";
+  switcherBtn.setAttribute("aria-haspopup", "menu");
+  switcherBtn.setAttribute("aria-expanded", "false");
+  switcherBtn.textContent = "Switch app ▾";
+  const switcherMenu = doc.createElement("div");
+  switcherMenu.className = "menu";
+  switcherMenu.setAttribute("role", "menu");
+  switcherBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const next = !switcherMenu.classList.contains("open");
+    switcherMenu.classList.toggle("open", next);
+    switcherBtn.setAttribute("aria-expanded", String(next));
+  });
+  doc.addEventListener("click", () => {
+    if (switcherMenu.classList.contains("open")) {
+      switcherMenu.classList.remove("open");
+      switcherBtn.setAttribute("aria-expanded", "false");
+    }
+  });
+  switcherWrap.append(switcherBtn, switcherMenu);
+
   const actions = doc.createElement("div");
   actions.className = "actions";
-  try {
-    const loc = doc.defaultView && doc.defaultView.location;
-    const host = (loc && loc.hostname) || "";
-    const sub = host.split(".apps.")[0] || "";
-    const isSandbox = sub.includes("--sb");
-    const isShare = Boolean(loc && new URLSearchParams(loc.search || "").get("share"));
-    if (sub && host.includes(".apps.") && !isSandbox && !isShare) {
-      const tweak = doc.createElement("a");
-      tweak.className = "tweak";
-      const curPath = (loc && loc.pathname) || "/";
-      tweak.href = `${hub}/#/studio?mode=change&app=${encodeURIComponent(sub)}&path=${encodeURIComponent(curPath)}`;
-      tweak.textContent = "Tweak";
-      tweak.title = "Customize or fix this app with AI";
-      actions.append(tweak);
-    }
-  } catch (_) { /* ignore */ }
+
   const close = doc.createElement("button");
   close.type = "button";
-  close.title = "Hide bar";
-  close.setAttribute("aria-label", "Hide Homestead bar");
+  close.className = "close-btn";
+  close.title = "Collapse bar";
+  close.setAttribute("aria-label", "Collapse Homestead bar");
   close.textContent = "×";
-  close.addEventListener("click", () => {
-    try { storage && storage.setItem(HIDE_KEY, "1"); } catch (_) { /* ignore */ }
-    host.remove();
-  });
-  left.append(link, appsLink);
+
+  const restorePill = doc.createElement("button");
+  restorePill.type = "button";
+  restorePill.className = "restore-pill";
+  restorePill.title = "Show Homestead bar";
+  restorePill.textContent = "🏡 Home";
+
+  const setCollapsed = (collapsed) => {
+    bar.classList.toggle("hidden", collapsed);
+    restorePill.classList.toggle("visible", collapsed);
+    try {
+      if (storage) {
+        if (collapsed) storage.setItem(HIDE_KEY, "1");
+        else storage.removeItem(HIDE_KEY);
+      }
+    } catch (_) { /* ignore */ }
+  };
+
+  close.addEventListener("click", () => setCollapsed(true));
+  restorePill.addEventListener("click", () => setCollapsed(false));
+
+  try {
+    if (storage && storage.getItem(HIDE_KEY) === "1") {
+      setCollapsed(true);
+    }
+  } catch (_) { /* ignore */ }
+
+  left.append(link, switcherWrap);
   actions.append(close);
   bar.append(left, actions);
-  root.append(style, bar);
+  root.append(style, bar, restorePill);
   doc.body.prepend(host);
-  // Fill in the household's real name, emblem, and accent asynchronously without blocking app render.
+
+  const applyBranding = (h) => {
+    if (!h) return;
+    const emblem = typeof h.emblem === "string" && h.emblem.trim() ? `${h.emblem.trim()} ` : "";
+    if (h.display_name) {
+      link.textContent = `← ${emblem}${h.display_name}`;
+      restorePill.textContent = `${emblem || "🏡 "}${h.display_name}`;
+    }
+    if (typeof h.accent_color === "string" && /^#[0-9a-fA-F]{6}$/.test(h.accent_color)) {
+      host.style.setProperty("--hs-bar-accent", h.accent_color);
+      const meta = doc.head && doc.head.querySelector('meta[name="theme-color"]');
+      if (meta) meta.setAttribute("content", h.accent_color);
+    }
+  };
+
+  const navHeaders = token ? { authorization: `Bearer ${token}` } : {};
   Promise.resolve()
-    .then(() => doFetch("/v1/homestead"))
+    .then(() => doFetch("/v1/homestead/nav", { headers: navHeaders }))
     .then((r) => (r && r.ok ? r.json() : null))
-    .then((h) => {
-      if (!h) return;
-      const emblem = typeof h.emblem === "string" && h.emblem.trim() ? `${h.emblem.trim()} ` : "";
-      if (h.display_name) link.textContent = `← ${emblem}${h.display_name}`;
-      if (typeof h.accent_color === "string" && /^#[0-9a-fA-F]{6}$/.test(h.accent_color)) {
-        host.style.setProperty("--hs-bar-accent", h.accent_color);
-        const meta = doc.head && doc.head.querySelector('meta[name="theme-color"]');
-        if (meta) meta.setAttribute("content", h.accent_color);
+    .then((nav) => {
+      if (!nav) {
+        return doFetch("/v1/homestead")
+          .then((r) => (r && r.ok ? r.json() : null))
+          .then(applyBranding);
+      }
+      applyBranding(nav);
+
+      const isAdmin = nav.role === "admin";
+      const apps = Array.isArray(nav.apps) ? nav.apps : [];
+      if (!isSandbox && !isShare && apps.length > 0) {
+        switcherMenu.textContent = "";
+        for (const a of apps) {
+          if (!a || !a.url) continue;
+          const item = doc.createElement("a");
+          item.href = a.url;
+          item.setAttribute("role", "menuitem");
+          if (currentApp && a.id === currentApp) item.className = "current";
+          item.textContent = a.display_name || a.id;
+          switcherMenu.append(item);
+        }
+        const sep = doc.createElement("div");
+        sep.className = "menu-sep";
+        const homeItem = doc.createElement("a");
+        homeItem.href = `${hub}/`;
+        homeItem.setAttribute("role", "menuitem");
+        homeItem.textContent = "All apps (Home)";
+        switcherMenu.append(sep, homeItem);
+        if (isAdmin) {
+          const manageItem = doc.createElement("a");
+          manageItem.href = `${hub}/#/apps`;
+          manageItem.setAttribute("role", "menuitem");
+          manageItem.textContent = "Manage & install apps";
+          switcherMenu.append(manageItem);
+        }
+        switcherWrap.style.display = "block";
+      }
+
+      if (isAdmin && currentApp && !isSandbox && !isShare) {
+        const tweak = doc.createElement("a");
+        tweak.className = "pill";
+        const curPath = (loc && loc.pathname) || "/";
+        tweak.href = `${hub}/#/studio?mode=change&app=${encodeURIComponent(currentApp)}&path=${encodeURIComponent(curPath)}`;
+        tweak.textContent = "Tweak";
+        tweak.title = "Customize or fix this app in App Studio";
+        actions.insertBefore(tweak, close);
       }
     })
     .catch(() => {});

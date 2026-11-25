@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   Fingerprint,
+  FolderOpen,
   HardDrive,
   KeyRound,
   Loader2,
@@ -21,12 +22,9 @@ import { applyTheme, homesteadEmblem } from "@/lib/theme";
 import { registerPasskey } from "@/lib/webauthn";
 import { useHomestead } from "../context/HomesteadContext";
 import {
-  AgentRunCard,
-  promptForAgentTask,
-  taskKindLabel,
-  type AgentHarness,
-  type AgentRun,
-} from "./StudioView";
+  AgentConnectPanel,
+  type AgentHarnessesResponse,
+} from "../components/AgentConnectPanel";
 import { AppearancePicker } from "@/components/shared/appearance-picker";
 import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
@@ -43,7 +41,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 
 type SettingsTab = "general" | "backups" | "ai" | "security";
 
@@ -243,18 +240,12 @@ function AgentsSection({
 }: {
   isAdmin: boolean;
   connections: any[];
-  harnessInfo: { via_front_door?: boolean; harnesses?: AgentHarness[] } | null;
+  harnessInfo: AgentHarnessesResponse | null;
   onReload: () => void;
 }) {
-  const mcpUrl = `${window.location.origin}/mcp`;
-  const claudeCliCmd = `claude mcp add --transport http --scope user homestead ${mcpUrl}`;
-  const codexCliCmd = `codex mcp add homestead --url ${mcpUrl}`;
-  const geminiCliCmd = `gemini mcp add --transport http --scope user homestead ${mcpUrl}`;
-
   const harnesses = harnessInfo?.harnesses || [];
   const codexH = harnesses.find((x) => x.id === "codex");
   const geminiH = harnesses.find((x) => x.id === "gemini");
-  const claudeH = harnesses.find((x) => x.id === "claude");
 
   const [codexPath, setCodexPath] = useState(codexH?.configured_path || "");
   const [geminiPath, setGeminiPath] = useState(geminiH?.configured_path || "");
@@ -265,553 +256,149 @@ function AgentsSection({
     setGeminiPath(geminiH?.configured_path || "");
   }, [codexH?.configured_path, geminiH?.configured_path]);
 
-  const guides = [
-    {
-      name: "Claude (Desktop & claude.ai)",
-      steps: [
-        "Open Settings → Connectors in Claude.",
-        "Add a custom connector and paste your Homestead MCP address.",
-        "Click Connect and sign in to your Homestead when prompted.",
-      ],
-      copyLabel: "Copy MCP address",
-      copyValue: mcpUrl,
-    },
-    {
-      name: "Claude Code (CLI)",
-      steps: [
-        "Run the command below in your terminal (first-party Claude Code MCP).",
-        "Start Claude Code and run /mcp to sign in to your Homestead.",
-        "Ask it to check list_agent_tasks or build an app.",
-      ],
-      copyLabel: "Copy Claude Code command",
-      copyValue: claudeCliCmd,
-    },
-    {
-      name: "ChatGPT (OpenAI)",
-      steps: [
-        "Open Settings → Connectors (or Apps) in ChatGPT.",
-        "Add a new MCP server using your Homestead MCP address.",
-        "Sign in to your Homestead when prompted to approve access.",
-      ],
-      copyLabel: "Copy MCP address",
-      copyValue: mcpUrl,
-    },
-    {
-      name: "Codex CLI (OpenAI)",
-      steps: [
-        "Run the command below to connect Codex CLI over MCP.",
-        "Sign in to your Homestead when prompted (or launch Codex locally from Agent Tasks).",
-        "Ask it to check list_agent_tasks or propose an app.",
-      ],
-      copyLabel: "Copy Codex CLI command",
-      copyValue: codexCliCmd,
-    },
-    {
-      name: "Gemini (Connected Apps)",
-      steps: [
-        "Open Connected Apps / MCP extensions in Gemini.",
-        "Add a custom MCP server with your Homestead MCP address.",
-        "Sign in to your Homestead to approve build-only access.",
-      ],
-      copyLabel: "Copy MCP address",
-      copyValue: mcpUrl,
-    },
-    {
-      name: "Gemini CLI (Google)",
-      steps: [
-        "Run the command below to register Homestead in Gemini CLI.",
-        "Sign in to your Homestead when prompted (or launch Gemini CLI locally from Agent Tasks).",
-        "Ask it to check list_agent_tasks or build an app.",
-      ],
-      copyLabel: "Copy Gemini CLI command",
-      copyValue: geminiCliCmd,
-    },
-    {
-      name: "Cursor",
-      steps: [
-        "Open Cursor Settings → MCP Servers.",
-        "Add an HTTP server with your Homestead MCP address.",
-        "Approve sign-in in your browser when Cursor connects.",
-      ],
-      copyLabel: "Copy MCP address",
-      copyValue: mcpUrl,
-    },
-  ];
-
-  const renderHarnessRow = (item?: AgentHarness) => {
-    if (!item) return null;
-    const badgeLabel =
-      item.mode === "first_party_mcp_only"
-        ? "First-party MCP only"
-        : item.runnable
-          ? item.version
-            ? `Ready · ${item.version}`
-            : "Ready"
-          : item.installed && harnessInfo?.via_front_door
-            ? "Installed (home network only)"
-            : "Not installed";
-    return (
-      <div
-        key={item.id}
-        className="flex flex-col gap-1 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-sm"
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-medium">{item.display_name}</span>
-          <Badge variant={item.runnable ? "default" : "secondary"}>{badgeLabel}</Badge>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          {item.note ||
-            (item.binary_path
-              ? `Detected at ${item.binary_path} (${item.protocol})`
-              : item.install_hint || "")}
-        </p>
-      </div>
-    );
-  };
-
   return (
     <Card id="agents">
       <CardHeader className="pb-3">
-        <CardTitle className="text-lg">AI assistants</CardTitle>
+        <CardTitle className="text-lg">AI assistant</CardTitle>
         <CardDescription>
-          Connect the AI assistant you already use — no developer API key required. Your assistant signs in
-          to your Homestead over MCP, works in a practice copy, and suggests changes you approve under
-          Proposals.
+          Connect once and your assistant is ready automatically in App Studio — no API keys or
+          repeated prompts. Changes always happen in a practice copy and wait for your approval.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
-        <div className="flex flex-wrap items-center gap-2">
-          <code className="rounded-md border border-border bg-muted/60 px-2.5 py-1.5 text-xs">
-            {mcpUrl}
-          </code>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => copyText(mcpUrl, "Homestead MCP address copied")}
-          >
-            <Copy className="mr-1.5 size-3.5" />
-            Copy Homestead MCP address
-          </Button>
-        </div>
+        <AgentConnectPanel
+          harnessInfo={harnessInfo}
+          onChange={() => onReload()}
+          variant="settings"
+        />
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {guides.map((g) => (
-            <div
-              key={g.name}
-              className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-card p-3.5 text-sm"
-            >
-              <div className="space-y-1.5">
-                <strong className="block text-foreground">{g.name}</strong>
-                <ol className="list-decimal space-y-1 pl-4 text-xs text-muted-foreground">
-                  {g.steps.map((step, idx) => (
-                    <li key={idx}>{step}</li>
-                  ))}
-                </ol>
+        {connections.length > 0 && (
+          <>
+            <Separator />
+            <div className="space-y-2.5">
+              <h3 className="text-sm font-medium text-muted-foreground">
+                Connected MCP assistants and apps
+              </h3>
+              <div className="rounded-lg border border-border">
+                <Table>
+                  <TableBody>
+                    {connections.map((c) => (
+                      <TableRow key={c.path || c.client_name}>
+                        <TableCell className="font-medium">{c.client_name}</TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          by {String(c.person || "").replace("people/", "")} ·{" "}
+                          {c.last_used_time
+                            ? `used ${when(c.last_used_time)}`
+                            : `connected ${when(c.create_time)}`}
+                        </TableCell>
+                        <TableCell className="text-xs">
+                          {c.kind === "app"
+                            ? ({
+                                ready: "App · working",
+                                waiting: "App · waiting for you, under Apps",
+                                declined: "App · not allowed",
+                              } as Record<string, string>)[c.access] || c.access
+                            : c.read_until && new Date(c.read_until) > new Date()
+                              ? `Can read ${(c.read_scopes || [])
+                                  .map((sc: string) => words(sc.replace(":read", "")))
+                                  .join(", ")} until ${when(c.read_until)}`
+                              : "Builds only"}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="destructive"
+                            onClick={async () => {
+                              try {
+                                await api("DELETE", c.path);
+                                toast.success("Disconnected");
+                                onReload();
+                              } catch (e: any) {
+                                toast.error(e?.message || "Could not disconnect");
+                              }
+                            }}
+                          >
+                            Disconnect
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="w-fit"
-                onClick={() => copyText(g.copyValue, `${g.name} copied`)}
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                {g.copyLabel}
-              </Button>
             </div>
-          ))}
-        </div>
-
-        {isAdmin && harnessInfo && Array.isArray(harnessInfo.harnesses) && (
-          <div className="space-y-3">
-            <h3 className="text-sm font-medium text-muted-foreground">
-              Local CLI runners on this computer (optional)
-            </h3>
-            <div className="grid gap-2 sm:grid-cols-3">
-              {renderHarnessRow(codexH)}
-              {renderHarnessRow(geminiH)}
-              {renderHarnessRow(claudeH)}
-            </div>
-
-            {!harnessInfo.via_front_door && (
-              <Collapsible>
-                <CollapsibleTrigger asChild>
-                  <Button type="button" variant="ghost" size="sm" className="gap-1.5 px-2 text-xs text-muted-foreground">
-                    <ChevronDown className="size-3.5" />
-                    Custom Codex / Gemini CLI paths
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="mt-2 space-y-3 rounded-lg border border-border bg-muted/30 p-4">
-                  <p className="text-xs text-muted-foreground">
-                    Leave blank to auto-detect on PATH. Each local run uses an empty scratch folder and a
-                    temporary build-only token revoked when the run finishes.
-                  </p>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="codex-path">Codex CLI path (`codex`)</Label>
-                      <Input
-                        id="codex-path"
-                        value={codexPath}
-                        onChange={(e) => setCodexPath(e.target.value)}
-                        placeholder={codexH?.binary_path || "Auto-detect `codex` on PATH"}
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="gemini-path">Gemini CLI path (`gemini`)</Label>
-                      <Input
-                        id="gemini-path"
-                        value={geminiPath}
-                        onChange={(e) => setGeminiPath(e.target.value)}
-                        placeholder={geminiH?.binary_path || "Auto-detect `gemini` on PATH"}
-                      />
-                    </div>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={savingPaths}
-                    onClick={async () => {
-                      setSavingPaths(true);
-                      try {
-                        await api("PATCH", "homestead/agent-harnesses", {
-                          codex_bin: codexPath.trim(),
-                          gemini_bin: geminiPath.trim(),
-                        });
-                        toast.success("CLI paths saved");
-                        onReload();
-                      } catch (e: any) {
-                        toast.error(e?.message || "Could not save paths");
-                      } finally {
-                        setSavingPaths(false);
-                      }
-                    }}
-                  >
-                    {savingPaths && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
-                    Save paths
-                  </Button>
-                </CollapsibleContent>
-              </Collapsible>
-            )}
-          </div>
+          </>
         )}
-
-        <Separator />
-
-        <div className="space-y-2.5">
-          <h3 className="text-sm font-medium text-muted-foreground">Connected assistants and apps</h3>
-          {connections.length > 0 ? (
-            <div className="rounded-lg border border-border">
-              <Table>
-                <TableBody>
-                  {connections.map((c) => (
-                    <TableRow key={c.path || c.client_name}>
-                      <TableCell className="font-medium">{c.client_name}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        by {String(c.person || "").replace("people/", "")} ·{" "}
-                        {c.last_used_time
-                          ? `used ${when(c.last_used_time)}`
-                          : `connected ${when(c.create_time)}`}
-                      </TableCell>
-                      <TableCell className="text-xs">
-                        {c.kind === "app"
-                          ? ({
-                              ready: "App · working",
-                              waiting: "App · waiting for you, under Apps",
-                              declined: "App · not allowed",
-                            } as Record<string, string>)[c.access] || c.access
-                          : c.read_until && new Date(c.read_until) > new Date()
-                            ? `Can read ${(c.read_scopes || [])
-                                .map((sc: string) => words(sc.replace(":read", "")))
-                                .join(", ")} until ${when(c.read_until)}`
-                            : "Builds only"}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="destructive"
-                          onClick={async () => {
-                            try {
-                              await api("DELETE", c.path);
-                              toast.success("Disconnected");
-                              onReload();
-                            } catch (e: any) {
-                              toast.error(e?.message || "Could not disconnect");
-                            }
-                          }}
-                        >
-                          Disconnect
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">No AI assistants connected yet.</p>
-          )}
-        </div>
 
         <Collapsible>
           <CollapsibleTrigger asChild>
-            <Button type="button" variant="ghost" size="sm" className="gap-1.5 px-2 text-xs text-muted-foreground">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="gap-1.5 px-2 text-xs text-muted-foreground"
+            >
               <ChevronDown className="size-3.5" />
-              For assistants that can&apos;t sign in: make a token
+              Advanced: custom CLI paths &amp; manual tokens
             </Button>
           </CollapsibleTrigger>
-          <CollapsibleContent className="mt-2">
+          <CollapsibleContent className="mt-2 space-y-4">
+            {isAdmin && harnessInfo && !harnessInfo.via_front_door && (
+              <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-4">
+                <p className="text-xs text-muted-foreground">
+                  Optional: override auto-detected paths for local Codex or Gemini CLIs. Each run
+                  uses an isolated scratch folder and a temporary token revoked on exit.
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="codex-path">Codex CLI path (`codex`)</Label>
+                    <Input
+                      id="codex-path"
+                      value={codexPath}
+                      onChange={(e) => setCodexPath(e.target.value)}
+                      placeholder={codexH?.binary_path || "Auto-detect `codex` on PATH"}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="gemini-path">Gemini CLI path (`gemini`)</Label>
+                    <Input
+                      id="gemini-path"
+                      value={geminiPath}
+                      onChange={(e) => setGeminiPath(e.target.value)}
+                      placeholder={geminiH?.binary_path || "Auto-detect `gemini` on PATH"}
+                    />
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={savingPaths}
+                  onClick={async () => {
+                    setSavingPaths(true);
+                    try {
+                      await api("PATCH", "homestead/agent-harnesses", {
+                        codex_bin: codexPath.trim(),
+                        gemini_bin: geminiPath.trim(),
+                      });
+                      toast.success("CLI paths saved");
+                      onReload();
+                    } catch (e: any) {
+                      toast.error(e?.message || "Could not save paths");
+                    } finally {
+                      setSavingPaths(false);
+                    }
+                  }}
+                >
+                  {savingPaths && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
+                  Save paths
+                </Button>
+              </div>
+            )}
+
             <AgentTokenCard />
           </CollapsibleContent>
         </Collapsible>
-      </CardContent>
-    </Card>
-  );
-}
-
-function AgentTasksCard({
-  isAdmin,
-  harnessInfo,
-}: {
-  isAdmin: boolean;
-  harnessInfo: { via_front_door?: boolean; harnesses?: AgentHarness[] } | null;
-}) {
-  const [kind, setKind] = useState("build_app");
-  const [titleText, setTitleText] = useState("");
-  const [detail, setDetail] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [formError, setFormError] = useState("");
-  const [createdTask, setCreatedTask] = useState<any>(null);
-  const [tasks, setTasks] = useState<any[]>([]);
-  const [runs, setRuns] = useState<AgentRun[]>([]);
-
-  const runnableHarnesses = useMemo(
-    () => (harnessInfo?.harnesses || []).filter((x) => x.runnable && (x.id === "codex" || x.id === "gemini")),
-    [harnessInfo?.harnesses],
-  );
-
-  const loadTasks = useCallback(async () => {
-    const res = await api<any>("GET", "agent-tasks").catch(() => ({ agent_tasks: [] }));
-    const all = Array.isArray(res.agent_tasks) ? res.agent_tasks : res.results || [];
-    setTasks(all.filter((t: any) => t.state === "open" || t.state === "claimed"));
-  }, []);
-
-  const loadRuns = useCallback(async () => {
-    if (!isAdmin) return;
-    const res = await api<any>("GET", "agent-runs").catch(() => ({ agent_runs: [] }));
-    const list = Array.isArray(res.agent_runs) ? res.agent_runs : res.results || [];
-    setRuns(list.slice(0, 5));
-  }, [isAdmin]);
-
-  useEffect(() => {
-    loadTasks();
-    loadRuns();
-  }, [loadTasks, loadRuns]);
-
-  const launchTaskRun = async (task: any, harnessId: string) => {
-    try {
-      const started = await api<AgentRun>("POST", `agent-tasks/${encodeURIComponent(task.id)}:run`, {
-        harness: harnessId,
-      });
-      setRuns((prev) => [started, ...prev.filter((r) => r.id !== started.id)].slice(0, 5));
-      toast.success(`Started run with ${harnessId === "codex" ? "Codex" : "Gemini CLI"}`);
-    } catch (e: any) {
-      toast.error(e?.message || "Could not start run");
-    }
-  };
-
-  const handleAddTask = async () => {
-    setFormError("");
-    const trimmed = titleText.trim();
-    if (!trimmed) {
-      setFormError("Type a short request first.");
-      return;
-    }
-    setSubmitting(true);
-    try {
-      const created = await api("POST", "agent-tasks", {
-        kind,
-        title: trimmed,
-        detail: detail.trim(),
-        context: {},
-      });
-      setTitleText("");
-      setDetail("");
-      setCreatedTask(created);
-      await loadTasks();
-    } catch (e: any) {
-      setFormError(e?.message || String(e));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  return (
-    <Card>
-      <CardHeader className="pb-3">
-        <CardTitle className="text-lg">Agent tasks</CardTitle>
-        <CardDescription>
-          Describe what you want in plain English, then run it with Codex or Gemini CLI on this computer,
-          or copy the prompt into Claude, ChatGPT, Gemini, or Cursor.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {harnessInfo?.via_front_door && isAdmin && (
-          <p className="text-xs text-muted-foreground">
-            Local CLI runners are only available on your home network or this computer. Copy a prompt below
-            to use your connected assistant remotely.
-          </p>
-        )}
-
-        <div className="grid gap-3">
-          <div className="space-y-1.5">
-            <Label htmlFor="task-kind">What would you like help with?</Label>
-            <select
-              id="task-kind"
-              value={kind}
-              onChange={(e) => setKind(e.target.value)}
-              className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs"
-            >
-              <option value="build_app">Build a new app</option>
-              <option value="change_app">Change an existing app</option>
-              <option value="remix_app">Remix an app</option>
-              <option value="mesh_schemas">Connect two apps together</option>
-              <option value="custom">Something else</option>
-            </select>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="task-title">Request</Label>
-            <Input
-              id="task-title"
-              value={titleText}
-              onChange={(e) => setTitleText(e.target.value)}
-              placeholder='e.g. "Build a family recipe book" or "Connect MealPlanner to GroceryGo"'
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="task-detail">Extra details (optional)</Label>
-            <Textarea
-              id="task-detail"
-              value={detail}
-              onChange={(e) => setDetail(e.target.value)}
-              placeholder="Optional details (what fields, pages, or connections you want)…"
-              className="min-h-[76px]"
-            />
-          </div>
-          <div>
-            <Button type="button" disabled={submitting} onClick={handleAddTask}>
-              {submitting && <Loader2 className="mr-1.5 size-4 animate-spin" />}
-              Add task
-            </Button>
-          </div>
-        </div>
-
-        {formError && (
-          <Alert variant="destructive">
-            <AlertDescription>{formError}</AlertDescription>
-          </Alert>
-        )}
-
-        {createdTask && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3.5 py-2.5 text-sm">
-            <span>Added &ldquo;{createdTask.title}&rdquo; to your assistant&apos;s task queue.</span>
-            <div className="flex flex-wrap gap-2">
-              {runnableHarnesses.map((hr) => (
-                <Button key={hr.id} type="button" size="sm" onClick={() => launchTaskRun(createdTask, hr.id)}>
-                  Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
-                </Button>
-              ))}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => copyText(promptForAgentTask(createdTask), "Prompt copied")}
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                Copy prompt (Claude / MCP)
-              </Button>
-            </div>
-          </div>
-        )}
-
-        <Separator />
-
-        {tasks.length > 0 ? (
-          <div className="space-y-2.5">
-            {tasks.map((t) => (
-              <div
-                key={t.id}
-                className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-card p-3.5 sm:flex-row sm:items-start"
-              >
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant={t.kind === "schema_migration" ? "destructive" : "secondary"}>
-                      {taskKindLabel(t.kind)}
-                    </Badge>
-                    <strong className="text-sm text-foreground">{t.title}</strong>
-                  </div>
-                  {t.detail && (
-                    <p className="whitespace-pre-wrap text-xs text-muted-foreground">{t.detail}</p>
-                  )}
-                  <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
-                    <Badge variant="outline" className="font-normal">
-                      {t.state === "claimed" ? `In progress (${t.claimed_by || "assistant"})` : "Waiting"}
-                    </Badge>
-                    <span>Asked by {String(t.created_by || "").replace("people/", "")}</span>
-                    {t.create_time && <span>{when(t.create_time)}</span>}
-                  </div>
-                </div>
-                <div className="flex shrink-0 flex-wrap gap-1.5">
-                  {runnableHarnesses.map((hr) => (
-                    <Button key={hr.id} type="button" size="sm" onClick={() => launchTaskRun(t, hr.id)}>
-                      Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
-                    </Button>
-                  ))}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={runnableHarnesses.length ? "outline" : "default"}
-                    onClick={() => copyText(promptForAgentTask(t), "Prompt copied")}
-                  >
-                    <Copy className="mr-1.5 size-3.5" />
-                    Copy prompt (Claude / MCP)
-                  </Button>
-                  {isAdmin && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="destructive"
-                      onClick={async () => {
-                        try {
-                          await api("POST", `agent-tasks/${encodeURIComponent(t.id)}:dismiss`, {});
-                          await loadTasks();
-                        } catch (e: any) {
-                          toast.error(e?.message || "Could not dismiss task");
-                        }
-                      }}
-                    >
-                      Dismiss
-                    </Button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            No open tasks right now. Add a request above and hand it off to your AI assistant.
-          </p>
-        )}
-
-        {isAdmin && runs.length > 0 && (
-          <div className="space-y-2.5 pt-2">
-            <h3 className="text-sm font-medium text-muted-foreground">Local assistant runs</h3>
-            {runs.map((r) => (
-              <AgentRunCard key={r.id} initialRun={r} onFinished={() => loadTasks()} />
-            ))}
-          </div>
-        )}
       </CardContent>
     </Card>
   );
@@ -857,16 +444,12 @@ export function SettingsView({ query }: { query?: string }) {
   const [regSources, setRegSources] = useState<string[]>(["rambleraptor/homestead2"]);
   const [connectCode, setConnectCode] = useState<any>(null);
   const [agentConnections, setAgentConnections] = useState<any[]>([]);
-  const [harnessInfo, setHarnessInfo] = useState<{ via_front_door?: boolean; harnesses?: AgentHarness[] } | null>(
+  const [harnessInfo, setHarnessInfo] = useState<AgentHarnessesResponse | null>(
     null,
   );
 
   // General form state
   const [displayName, setDisplayName] = useState("");
-  const [remoteAccess, setRemoteAccess] = useState("local");
-  const [relayUri, setRelayUri] = useState("");
-  const [fdName, setFdName] = useState("");
-  const [fdFp, setFdFp] = useState("");
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [generalError, setGeneralError] = useState("");
 
@@ -916,6 +499,11 @@ export function SettingsView({ query }: { query?: string }) {
   const [stewardEnabled, setStewardEnabled] = useState(true);
   const [stewardResult, setStewardResult] = useState<{ count: number } | null>(null);
 
+  // Apps folder on disk state
+  const [appStorageSettings, setAppStorageSettings] = useState<any>({});
+  const [appStorageFolder, setAppStorageFolder] = useState("");
+  const [savingAppStorage, setSavingAppStorage] = useState(false);
+
   // Passkey registration state (Security tab)
   const [registeringPasskey, setRegisteringPasskey] = useState(false);
 
@@ -935,11 +523,6 @@ export function SettingsView({ query }: { query?: string }) {
   useEffect(() => {
     if (homestead) {
       setDisplayName(String(homestead.display_name || ""));
-      setRemoteAccess(String(homestead.remote_access || "local"));
-      const fd = (homestead.front_door as any) || {};
-      setRelayUri(fd.relay || "");
-      setFdName(fd.name || "");
-      setFdFp(fd.fingerprint || "");
       setEmblem(homesteadEmblem(homestead));
       setAccent(String(homestead.accent_color || "#2f6f4e"));
     }
@@ -961,6 +544,7 @@ export function SettingsView({ query }: { query?: string }) {
         codeRes,
         connRes,
         hInfoRes,
+        appStorageRes,
       ] = await Promise.all([
         api<any>("GET", "auth-events").catch(() => ({ results: [] })),
         api<any>("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
@@ -981,6 +565,7 @@ export function SettingsView({ query }: { query?: string }) {
         api<any>("GET", "homestead:connectCode").catch(() => null),
         api<any>("GET", "agent-connections").catch(() => ({ results: [] })),
         isAdmin ? api<any>("GET", "homestead/agent-harnesses").catch(() => null) : Promise.resolve(null),
+        isAdmin ? api<any>("GET", "homestead/app-storage-settings").catch(() => ({})) : Promise.resolve({}),
       ]);
 
       setAuthEvents(eventsRes?.results || []);
@@ -1045,6 +630,8 @@ export function SettingsView({ query }: { query?: string }) {
       setConnectCode(codeRes);
       setAgentConnections(connRes?.results || []);
       setHarnessInfo(hInfoRes);
+      setAppStorageSettings(appStorageRes || {});
+      setAppStorageFolder(appStorageRes?.folder || "");
 
       if (!silent) setLoading(false);
     },
@@ -1237,192 +824,116 @@ export function SettingsView({ query }: { query?: string }) {
           <Card>
             <CardHeader className="pb-3">
               <CardTitle className="text-lg">Your Homestead</CardTitle>
-              <CardDescription>Name and who can reach your Homestead.</CardDescription>
+              <CardDescription>Household name and how family and guests connect.</CardDescription>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="hs-display-name">Name</Label>
-                <Input
-                  id="hs-display-name"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                />
+            <CardContent className="space-y-5">
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="hs-display-name">Name</Label>
+                  <div className="flex flex-wrap gap-2">
+                    <Input
+                      id="hs-display-name"
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      className="max-w-sm"
+                    />
+                    <Button
+                      type="button"
+                      disabled={savingGeneral}
+                      onClick={async () => {
+                        setGeneralError("");
+                        setSavingGeneral(true);
+                        try {
+                          const updated = await api<any>("PATCH", "homestead", {
+                            display_name: displayName.trim(),
+                          });
+                          setHomestead(updated);
+                          applyTheme(updated);
+                          toast.success("Name saved");
+                        } catch (e: any) {
+                          setGeneralError(e?.message || String(e));
+                        } finally {
+                          setSavingGeneral(false);
+                        }
+                      }}
+                    >
+                      {savingGeneral && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                      Save name
+                    </Button>
+                  </div>
+                </div>
+
+                {generalError && (
+                  <Alert variant="destructive">
+                    <AlertDescription>{generalError}</AlertDescription>
+                  </Alert>
+                )}
               </div>
 
-              <div className="space-y-2">
-                <Label className="text-sm text-muted-foreground">Who can reach your Homestead</Label>
-                <div className="space-y-2">
-                  {(
-                    [
-                      {
-                        value: "local",
-                        head: "Just this network",
-                        text: "Phones and computers at home. Nothing leaves the house.",
-                      },
-                      {
-                        value: "lan_https",
-                        head: "Home Wi-Fi over HTTPS",
-                        text: "Phones at home with HTTPS and passkeys, without exposing your Homestead to the internet.",
-                      },
-                      {
-                        value: "tailscale",
-                        head: "This network and Tailscale",
-                        text: "For family members who have Tailscale set up.",
-                      },
-                      {
-                        value: "relay",
-                        head: "Anywhere, through the front door",
-                        text: "Guests open links from anywhere. The front door passes traffic along and can't read it.",
-                      },
-                    ] as const
-                  ).map((opt) => (
-                    <div key={opt.value} className="space-y-2">
-                      <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card p-3 transition-colors hover:bg-muted/40">
-                        <input
-                          type="radio"
-                          name="remote_access"
-                          value={opt.value}
-                          checked={remoteAccess === opt.value}
-                          onChange={() => setRemoteAccess(opt.value)}
-                          className="mt-1 size-4 accent-primary"
-                        />
-                        <span className="text-sm">
-                          <strong className="block text-foreground">{opt.head}</strong>
-                          <span className="text-xs text-muted-foreground">{opt.text}</span>
-                        </span>
-                      </label>
+              <Separator />
 
-                      {opt.value === "lan_https" && remoteAccess === "lan_https" && (
-                        <div className="ml-7 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
-                          {lanHttpsOrigin ? (
-                            <p>
-                              Home Wi-Fi HTTPS is active at <strong>{lanHttpsOrigin}</strong>.{" "}
-                              <a href="#/front-door" className="font-medium text-primary underline underline-offset-4">
-                                Manage Home Wi-Fi HTTPS
-                              </a>
-                            </p>
-                          ) : (
-                            <Button size="sm" asChild>
-                              <a href="#/front-door">Set up Home Wi-Fi HTTPS</a>
-                            </Button>
-                          )}
-                        </div>
-                      )}
+              {/* Consolidated Remote Access Summary */}
+              {(() => {
+                const mode = String(homestead?.remote_access || "local");
+                const tailscaleOrigin =
+                  typeof homestead?.tailscale_origin === "string" ? homestead.tailscale_origin : "";
+                const lanOrigin = typeof homestead?.lan_origin === "string" ? homestead.lan_origin : "";
 
-                      {opt.value === "relay" && remoteAccess === "relay" && (
-                        <div className="ml-7 space-y-3 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
-                          {fd.origin ? (
-                            <p>
-                              Your Homestead is at <strong>{fd.origin}</strong>.{" "}
-                              <a href="#/front-door" className="font-medium text-primary underline underline-offset-4">
-                                Manage the front door
-                              </a>
-                            </p>
-                          ) : (
-                            <>
-                              <Button size="sm" asChild>
-                                <a href="#/front-door">Set up a front door</a>
-                              </Button>
-                              <Collapsible>
-                                <CollapsibleTrigger asChild>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    className="gap-1.5 px-2 text-xs text-muted-foreground"
-                                  >
-                                    <ChevronDown className="size-3.5" />
-                                    Use a front door link someone gave you
-                                  </Button>
-                                </CollapsibleTrigger>
-                                <CollapsibleContent className="mt-2 space-y-3">
-                                  <div className="space-y-1.5">
-                                    <Label htmlFor="relay-in">Front door link or address</Label>
-                                    <Input
-                                      id="relay-in"
-                                      value={relayUri}
-                                      onChange={(e) => setRelayUri(e.target.value)}
-                                      placeholder="homestead-relay://front.example:7835?fp=… or front.example:7835"
-                                    />
-                                    <p className="text-xs text-muted-foreground">
-                                      Paste the homestead-relay://… link printed by the front door, or
-                                      host:port.
-                                    </p>
-                                  </div>
-                                  <div className="space-y-1.5">
-                                    <Label htmlFor="fd-name-in">Your name there</Label>
-                                    <Input
-                                      id="fd-name-in"
-                                      value={fdName}
-                                      onChange={(e) => setFdName(e.target.value)}
-                                      placeholder={idFromName(displayName || "home").replace(/-homestead$/, "")}
-                                    />
-                                    <p className="text-xs text-muted-foreground">
-                                      Lowercase letters, digits and hyphens.
-                                    </p>
-                                  </div>
-                                  <div className="space-y-1.5">
-                                    <Label htmlFor="fd-fp-in">Certificate fingerprint (optional with link)</Label>
-                                    <Input
-                                      id="fd-fp-in"
-                                      autoComplete="off"
-                                      value={fdFp}
-                                      onChange={(e) => setFdFp(e.target.value)}
-                                      placeholder="Filled automatically if you paste a homestead-relay:// link"
-                                    />
-                                    <p className="text-xs text-muted-foreground">
-                                      Only needed if you entered host:port by hand.
-                                    </p>
-                                  </div>
-                                </CollapsibleContent>
-                              </Collapsible>
-                            </>
-                          )}
-                        </div>
+                const summary =
+                  mode === "relay" && fd.origin
+                    ? {
+                        badge: "Front door active",
+                        title: "Reachable anywhere, through the front door",
+                        detail: "Family and invited guests can open links from any browser.",
+                        url: fd.origin as string,
+                        configured: true,
+                      }
+                    : mode === "tailscale"
+                      ? {
+                          badge: "Tailscale active",
+                          title: "Private for family over Tailscale",
+                          detail: "Reachable away from home on your family's Tailscale devices.",
+                          url: tailscaleOrigin,
+                          configured: true,
+                        }
+                      : mode === "lan_https"
+                        ? {
+                            badge: "Home Wi-Fi HTTPS",
+                            title: "Encrypted on your home Wi-Fi",
+                            detail: "100% stays inside your home network with Face ID passkeys and installable apps.",
+                            url: lanHttpsOrigin,
+                            configured: true,
+                          }
+                        : {
+                            badge: "Home Wi-Fi only",
+                            title: "Just this network",
+                            detail: "Phones and computers at home can connect. Nothing leaves the house.",
+                            url: lanOrigin,
+                            configured: false,
+                          };
+
+                return (
+                  <div className="flex flex-col justify-between gap-4 rounded-xl border border-border bg-muted/25 p-4 sm:flex-row sm:items-center">
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-foreground">{summary.title}</span>
+                        <Badge variant={summary.configured ? "default" : "secondary"}>{summary.badge}</Badge>
+                      </div>
+                      <p className="text-xs text-muted-foreground">{summary.detail}</p>
+                      {summary.url && (
+                        <code className="inline-block rounded-md border border-border bg-card px-2 py-0.5 font-mono text-xs text-foreground">
+                          {summary.url}
+                        </code>
                       )}
                     </div>
-                  ))}
-                </div>
-              </div>
-
-              {generalError && (
-                <Alert variant="destructive">
-                  <AlertDescription>{generalError}</AlertDescription>
-                </Alert>
-              )}
-
-              <Button
-                type="button"
-                disabled={savingGeneral}
-                onClick={async () => {
-                  setGeneralError("");
-                  setSavingGeneral(true);
-                  try {
-                    const body: any = {
-                      display_name: displayName.trim(),
-                      remote_access: remoteAccess || "local",
-                    };
-                    if (body.remote_access === "relay" && !fd.origin) {
-                      const raw = relayUri.trim();
-                      if (!raw) throw new Error("Set up a front door first.");
-                      body.front_door = raw.startsWith("homestead-relay://")
-                        ? { connect_uri: raw, name: fdName.trim() }
-                        : { relay: raw, name: fdName.trim(), fingerprint: fdFp.trim() };
-                    }
-                    const updated = await api<any>("PATCH", "homestead", body);
-                    setHomestead(updated);
-                    applyTheme(updated);
-                    toast.success("Settings saved");
-                  } catch (e: any) {
-                    setGeneralError(e?.message || String(e));
-                  } finally {
-                    setSavingGeneral(false);
-                  }
-                }}
-              >
-                {savingGeneral && <Loader2 className="mr-1.5 size-4 animate-spin" />}
-                Save
-              </Button>
+                    <Button size="sm" variant={summary.configured ? "outline" : "default"} asChild className="shrink-0">
+                      <a href="#/front-door">
+                        {summary.configured ? "Manage remote access" : "Choose remote access"}
+                      </a>
+                    </Button>
+                  </div>
+                );
+              })()}
             </CardContent>
           </Card>
 
@@ -1462,6 +973,127 @@ export function SettingsView({ query }: { query?: string }) {
 
           {/* Connect phone */}
           <PhoneConnectCard connectCode={connectCode} />
+
+          {/* Apps folder on disk */}
+          {isAdmin && (
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-lg">
+                  <FolderOpen className="size-4 text-primary" />
+                  Apps folder
+                </CardTitle>
+                <CardDescription>
+                  Installed apps live directly in this folder on this computer so you can point
+                  coding agents or editors straight at the code. Code edits take effect immediately;
+                  changes to <code className="font-mono text-xs">manifest.json</code> wait for your
+                  approval.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="apps-folder">Folder path</Label>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <Input
+                      id="apps-folder"
+                      value={appStorageFolder}
+                      onChange={(e) => setAppStorageFolder(e.target.value)}
+                      placeholder={appStorageSettings.default_folder || "/path/to/Homestead Apps"}
+                      className="flex-1 font-mono text-xs"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={async () => {
+                        const val = appStorageSettings.folder || appStorageFolder;
+                        if (!val) return;
+                        try {
+                          await navigator.clipboard.writeText(val);
+                          toast.success("Copied apps folder path");
+                        } catch {
+                          window.prompt("Copy path:", val);
+                        }
+                      }}
+                    >
+                      <Copy className="mr-1.5 size-3.5" />
+                      Copy path
+                    </Button>
+                  </div>
+                  {appStorageSettings.default_folder && (
+                    <p className="text-xs text-muted-foreground">
+                      Default: <code className="font-mono">{appStorageSettings.default_folder}</code>
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={savingAppStorage}
+                    onClick={async () => {
+                      setSavingAppStorage(true);
+                      try {
+                        const res = await api<any>("PATCH", "homestead/app-storage-settings", {
+                          folder: appStorageFolder.trim(),
+                        });
+                        setAppStorageSettings(res || {});
+                        setAppStorageFolder(res?.folder || "");
+                        toast.success("Apps folder updated");
+                      } catch (e: any) {
+                        toast.error(e?.message || "Could not update apps folder");
+                      } finally {
+                        setSavingAppStorage(false);
+                      }
+                    }}
+                  >
+                    {savingAppStorage && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                    Save folder
+                  </Button>
+                  {appStorageSettings.is_custom && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={savingAppStorage}
+                      onClick={async () => {
+                        setSavingAppStorage(true);
+                        try {
+                          const res = await api<any>("PATCH", "homestead/app-storage-settings", {
+                            folder: "",
+                          });
+                          setAppStorageSettings(res || {});
+                          setAppStorageFolder(res?.folder || "");
+                          toast.success("Reset apps folder to default");
+                        } catch (e: any) {
+                          toast.error(e?.message || "Could not reset apps folder");
+                        } finally {
+                          setSavingAppStorage(false);
+                        }
+                      }}
+                    >
+                      Reset to default
+                    </Button>
+                  )}
+                </div>
+
+                {Array.isArray(appStorageSettings.skills) && appStorageSettings.skills.length > 0 && (
+                  <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5">
+                    <p className="text-xs font-medium text-foreground">
+                      Included Agent Skills (<code className="font-mono">.agents/skills/</code> &amp;{" "}
+                      <code className="font-mono">.claude/skills/</code>)
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {appStorageSettings.skills.map((s: string) => (
+                        <Badge key={s} variant="secondary" className="font-mono text-[11px]">
+                          {s}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
 
           {/* App registries */}
           <Card>
@@ -1781,8 +1413,6 @@ export function SettingsView({ query }: { query?: string }) {
             harnessInfo={harnessInfo}
             onReload={() => loadAll(true)}
           />
-
-          <AgentTasksCard isAdmin={isAdmin} harnessInfo={harnessInfo} />
 
           {/* AI models */}
           <Card>

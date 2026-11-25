@@ -332,6 +332,27 @@ public struct SuggestedFolder: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct AppStorageSettings: Codable, Equatable, Sendable {
+    public let folder: String
+    public let defaultFolder: String
+    public let isCustom: Bool
+    public let skills: [String]
+
+    public init(folder: String, defaultFolder: String, isCustom: Bool, skills: [String]) {
+        self.folder = folder
+        self.defaultFolder = defaultFolder
+        self.isCustom = isCustom
+        self.skills = skills
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case folder
+        case defaultFolder = "default_folder"
+        case isCustom = "is_custom"
+        case skills
+    }
+}
+
 public struct BackupSettings: Codable, Equatable, Sendable {
     public let enabled: Bool
     public let folder: String
@@ -424,17 +445,20 @@ public struct BackupVerifyResponse: Codable, Equatable, Sendable {
 public struct HomesteadStats: Codable, Equatable, Sendable {
     public let apps: Int?
     public let openProposals: Int?
+    public let pendingAppApprovals: Int?
     public let files: Int?
 
-    public init(apps: Int?, openProposals: Int?, files: Int?) {
+    public init(apps: Int?, openProposals: Int?, pendingAppApprovals: Int? = nil, files: Int?) {
         self.apps = apps
         self.openProposals = openProposals
+        self.pendingAppApprovals = pendingAppApprovals
         self.files = files
     }
 
     enum CodingKeys: String, CodingKey {
         case apps
         case openProposals = "open_proposals"
+        case pendingAppApprovals = "pending_app_approvals"
         case files
     }
 }
@@ -450,6 +474,139 @@ public struct RecoveryKeyResponse: Codable, Sendable {
 public struct ProblemDetail: Codable, Sendable {
     public let title: String?
     public let detail: String?
+}
+
+// MARK: - AI Assistants & OAuth
+
+public struct AgentHarnessItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let displayName: String?
+    public let runnable: Bool?
+    public let installed: Bool?
+    public let connected: Bool?
+    public let sharingEnabled: Bool?
+    public let email: String?
+    public let version: String?
+
+    public init(
+        id: String,
+        displayName: String?,
+        runnable: Bool?,
+        installed: Bool?,
+        connected: Bool?,
+        sharingEnabled: Bool?,
+        email: String?,
+        version: String?
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.runnable = runnable
+        self.installed = installed
+        self.connected = connected
+        self.sharingEnabled = sharingEnabled
+        self.email = email
+        self.version = version
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName = "display_name"
+        case runnable
+        case installed
+        case connected
+        case sharingEnabled = "sharing_enabled"
+        case email
+        case version
+    }
+}
+
+public struct AgentHarnessesStatus: Codable, Equatable, Sendable {
+    public let defaultAgent: String?
+    public let mcpURL: String?
+    public let connectedMCPCount: Int?
+    public let harnesses: [AgentHarnessItem]
+
+    public init(
+        defaultAgent: String?,
+        mcpURL: String?,
+        connectedMCPCount: Int?,
+        harnesses: [AgentHarnessItem]
+    ) {
+        self.defaultAgent = defaultAgent
+        self.mcpURL = mcpURL
+        self.connectedMCPCount = connectedMCPCount
+        self.harnesses = harnesses
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case defaultAgent = "default_agent"
+        case mcpURL = "mcp_url"
+        case connectedMCPCount = "connected_mcp_count"
+        case harnesses
+    }
+}
+
+public struct ChatGptSignInStart: Codable, Equatable, Sendable {
+    public let attemptID: String
+    public let authorizeURL: String
+
+    public init(attemptID: String, authorizeURL: String) {
+        self.attemptID = attemptID
+        self.authorizeURL = authorizeURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case attemptID = "attempt_id"
+        case authorizeURL = "authorize_url"
+    }
+}
+
+public struct ChatGptSignInAttempt: Codable, Equatable, Sendable {
+    public let attemptID: String
+    public let state: String
+    public let error: String?
+    public let email: String?
+    public let sharingEnabled: Bool?
+
+    public init(
+        attemptID: String,
+        state: String,
+        error: String?,
+        email: String?,
+        sharingEnabled: Bool?
+    ) {
+        self.attemptID = attemptID
+        self.state = state
+        self.error = error
+        self.email = email
+        self.sharingEnabled = sharingEnabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case attemptID = "attempt_id"
+        case state
+        case error
+        case email
+        case sharingEnabled = "sharing_enabled"
+    }
+}
+
+public struct ChatGptSignInStatus: Codable, Equatable, Sendable {
+    public let connected: Bool
+    public let sharingEnabled: Bool
+    public let attempt: ChatGptSignInAttempt?
+
+    public init(connected: Bool, sharingEnabled: Bool, attempt: ChatGptSignInAttempt?) {
+        self.connected = connected
+        self.sharingEnabled = sharingEnabled
+        self.attempt = attempt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case connected
+        case sharingEnabled = "sharing_enabled"
+        case attempt
+    }
 }
 
 // MARK: - Formatting Helpers

@@ -80,7 +80,7 @@ function ProposalsTable({ items }: { items: any[] }) {
 }
 
 function ProposalsAgentTasks() {
-  const { me } = useHomestead();
+  const { me, navigate } = useHomestead();
   const isAdmin = me?.role === "admin";
   const [kind, setKind] = useState("build_app");
   const [taskTitle, setTaskTitle] = useState("");
@@ -88,9 +88,12 @@ function ProposalsAgentTasks() {
   const [saving, setSaving] = useState(false);
   const [created, setCreated] = useState<any>(null);
   const [tasks, setTasks] = useState<any[]>([]);
-  const [harnessInfo, setHarnessInfo] = useState<{ via_front_door?: boolean; harnesses?: any[] }>({
+  const [harnessInfo, setHarnessInfo] = useState<{
+    via_front_door?: boolean;
+    default_agent?: string | null;
+  }>({
     via_front_door: false,
-    harnesses: [],
+    default_agent: null,
   });
 
   const loadTasks = useCallback(async () => {
@@ -103,18 +106,12 @@ function ProposalsAgentTasks() {
     loadTasks();
     if (isAdmin) {
       api("GET", "homestead/agent-harnesses")
-        .then((res) => setHarnessInfo(res || { via_front_door: false, harnesses: [] }))
+        .then((res) => setHarnessInfo(res || { via_front_door: false, default_agent: null }))
         .catch(() => {});
     }
   }, [isAdmin, loadTasks]);
 
-  const runnableHarnesses = useMemo(
-    () =>
-      (harnessInfo.harnesses || []).filter(
-        (x: any) => x.runnable && (x.id === "codex" || x.id === "gemini"),
-      ),
-    [harnessInfo],
-  );
+  const hasDefaultAgent = Boolean(harnessInfo.default_agent);
 
   const handleAddTask = async () => {
     const trimmed = taskTitle.trim();
@@ -142,10 +139,18 @@ function ProposalsAgentTasks() {
     }
   };
 
-  const handleRunTask = async (task: any, harnessId: string) => {
+  const handleRunTask = async (task: any) => {
     try {
-      await api("POST", `agent-tasks/${encodeURIComponent(task.id)}:run`, { harness: harnessId });
-      toast.success(`Started with ${harnessId === "codex" ? "Codex" : "Gemini CLI"}`);
+      const started = await api<{ id?: string }>(
+        "POST",
+        `agent-tasks/${encodeURIComponent(task.id)}:run`,
+        { interactive: true },
+      );
+      if (started?.id) {
+        navigate(`/studio/${encodeURIComponent(started.id)}`);
+        return;
+      }
+      toast.success("Started in App Studio");
       await loadTasks();
     } catch (err: any) {
       toast.error(err?.message || "Could not start assistant run");
@@ -166,15 +171,12 @@ function ProposalsAgentTasks() {
     <Card>
       <CardHeader className="pb-3">
         <CardDescription>
-          Describe what you want in plain English, then run it with Codex or Gemini CLI on this
-          computer, or copy the prompt into Claude, ChatGPT, Gemini, or Cursor.
+          Queue a request for your AI assistant, or open{" "}
+          <a href="#/studio" className="font-medium text-primary underline underline-offset-4">
+            App Studio
+          </a>{" "}
+          to build interactively.
         </CardDescription>
-        {harnessInfo.via_front_door && isAdmin && (
-          <p className="text-xs text-muted-foreground">
-            Local CLI runners are only available on your home network or this computer. Copy a prompt
-            below to use your connected assistant remotely.
-          </p>
-        )}
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2">
@@ -225,26 +227,22 @@ function ProposalsAgentTasks() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3 py-2.5 text-sm">
             <span>Added &ldquo;{created.title}&rdquo; to your assistant&apos;s task queue.</span>
             <div className="flex flex-wrap gap-2">
-              {runnableHarnesses.map((hr: any) => (
+              {hasDefaultAgent ? (
+                <Button type="button" size="sm" onClick={() => handleRunTask(created)}>
+                  <Play className="mr-1.5 size-3.5" />
+                  Run now
+                </Button>
+              ) : (
                 <Button
-                  key={hr.id}
                   type="button"
                   size="sm"
-                  onClick={() => handleRunTask(created, hr.id)}
+                  variant="outline"
+                  onClick={() => copyPrompt(promptForAgentTask(created))}
                 >
-                  <Play className="mr-1.5 size-3.5" />
-                  Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
+                  <Copy className="mr-1.5 size-3.5" />
+                  Copy prompt
                 </Button>
-              ))}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => copyPrompt(promptForAgentTask(created))}
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                Copy prompt (Claude / MCP)
-              </Button>
+              )}
             </div>
           </div>
         )}
@@ -281,25 +279,17 @@ function ProposalsAgentTasks() {
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2 shrink-0">
-                  {runnableHarnesses.map((hr: any) => (
-                    <Button
-                      key={hr.id}
-                      type="button"
-                      size="sm"
-                      onClick={() => handleRunTask(t, hr.id)}
-                    >
-                      Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
+                  {hasDefaultAgent ? (
+                    <Button type="button" size="sm" onClick={() => handleRunTask(t)}>
+                      <Play className="mr-1.5 size-3.5" />
+                      Run
                     </Button>
-                  ))}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={runnableHarnesses.length ? "outline" : "default"}
-                    onClick={() => copyPrompt(promptForAgentTask(t))}
-                  >
-                    <Copy className="mr-1.5 size-3.5" />
-                    Copy prompt (Claude / MCP)
-                  </Button>
+                  ) : (
+                    <Button type="button" size="sm" onClick={() => copyPrompt(promptForAgentTask(t))}>
+                      <Copy className="mr-1.5 size-3.5" />
+                      Copy prompt
+                    </Button>
+                  )}
                   {isAdmin && (
                     <Button
                       type="button"
