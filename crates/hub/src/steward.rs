@@ -153,16 +153,6 @@ pub fn run(hub: &Hub) -> Result<Value> {
         "steward_seen",
         &serde_json::to_string(&seen).map_err(|e| Error::Internal(e.to_string()))?,
     )?;
-    if !proposed.is_empty() {
-        let n = proposed.len();
-        crate::proposals::tell_admins(
-            hub,
-            &format!(
-                "The steward found {n} possible duplicate{} to merge.",
-                if n == 1 { "" } else { "s" }
-            ),
-        );
-    }
     Ok(json!({"duplicates_found": dups.len(), "proposed": proposed}))
 }
 

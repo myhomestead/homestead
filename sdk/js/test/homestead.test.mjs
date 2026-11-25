@@ -311,14 +311,13 @@ test("blobs.download, blobs.downloadText, and blobs.delete call the blob API wit
   assert.equal(calls[2].url, "/v1/blobs/bl123");
 });
 
-test("handlers.run, runHandler alias, surfaces.publish/get, and notify call expected routes", async () => {
+test("handlers.run, runHandler alias, and surfaces.publish/get call expected routes", async () => {
   const loc = fakeLocation("http://digest.apps.localhost:8787/");
   const fetch = fakeFetch([
     [200, { status: "succeeded", result: { ok: 1 } }],
     [200, { status: "succeeded", result: { ok: 2 } }],
     [200, { path: "shares/sh1", id: "sh1", open_link: "http://localhost:8787/v1/shares/sh1:open" }],
     [200, { path: "shares/sh1", id: "sh1", responses: [] }],
-    [200, [{ path: "notifications/n1", person: "people/june", message: "Hi" }]],
   ]);
   const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_d" });
 
@@ -348,15 +347,6 @@ test("handlers.run, runHandler alias, surfaces.publish/get, and notify call expe
   const fetched = await hs.surfaces.get("shares/sh1");
   assert.equal(fetched.id, "sh1");
   assert.equal(fetch.calls[3].url, "/v1/shares/sh1");
-
-  const notes = await hs.notify(["people/june"], "New digest!", { share: "shares/sh1" });
-  assert.equal(notes.length, 1);
-  assert.equal(fetch.calls[4].url, "/v1/apps/digest:notify");
-  assert.deepEqual(JSON.parse(fetch.calls[4].body), {
-    people: ["people/june"],
-    message: "New digest!",
-    share: "shares/sh1",
-  });
 });
 
 test("ai.capabilities, ai.available, ai.generate, ai.classify, and ai.extract call the AI API", async () => {

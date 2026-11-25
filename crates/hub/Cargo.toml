@@ -14,7 +14,6 @@ chrono.workspace = true
 axum.workspace = true
 tokio.workspace = true
 webauthn-rs.workspace = true
-lettre.workspace = true
 tower.workspace = true
 base64.workspace = true
 sha2.workspace = true

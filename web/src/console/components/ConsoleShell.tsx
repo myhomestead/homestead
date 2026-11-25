@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
+  Database,
   DoorOpen,
   Home,
   Inbox,
@@ -8,7 +9,6 @@ import {
   Menu,
   Moon,
   Search,
-  Send,
   Settings,
   Sparkles,
   Sun,
@@ -208,8 +208,10 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     );
   }
 
+  const isDataRoute = path === "/data" || path.startsWith("/c/") || path.startsWith("/r/");
   const isActive = (href: string) => {
     const clean = href.slice(1);
+    if (clean === "/data") return isDataRoute;
     return clean === path || (clean !== "/" && path.startsWith(clean + "/"));
   };
 
@@ -220,7 +222,6 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     { href: "#/studio", label: "App Studio", icon: Sparkles },
     { href: "#/people", label: "People and sharing", icon: Users },
     { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },
-    { href: "#/outbox", label: "Messages to send", icon: Send, badge: badges.outbox },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];
 
@@ -275,37 +276,19 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             <span>Home</span>
           </a>
 
-          {dataCollections.length > 0 && (
-            <div className="pt-4">
-              <div className="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Your data
-              </div>
-              <div className="space-y-0.5">
-                {dataCollections.map((t) => {
-                  const href = `#/c/${t.name}`;
-                  const active = isActive(href);
-                  return (
-                    <a
-                      key={t.name}
-                      href={href}
-                      onClick={() => setMobileOpen(false)}
-                      className={cn(
-                        "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors",
-                        active
-                          ? "bg-primary/12 text-primary"
-                          : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-                      )}
-                    >
-                      <span aria-hidden="true" className="text-sm">
-                        {collectionIcon(t.name)}
-                      </span>
-                      <span className="truncate">{title(t.name)}</span>
-                    </a>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          <a
+            href="#/data"
+            onClick={() => setMobileOpen(false)}
+            className={cn(
+              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+              isActive("#/data")
+                ? "bg-primary/12 text-primary"
+                : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+            )}
+          >
+            <Database className="size-4 shrink-0" />
+            <span>Data Explorer</span>
+          </a>
 
           <div className="pt-4">
             <div className="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -447,6 +430,10 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
               <Home className="mr-2 size-4" />
               Home
             </CommandItem>
+            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/data"); }}>
+              <Database className="mr-2 size-4" />
+              Data Explorer
+            </CommandItem>
             <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/apps"); }}>
               <LayoutGrid className="mr-2 size-4" />
               Apps & Catalog
@@ -462,10 +449,6 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/proposals"); }}>
               <Inbox className="mr-2 size-4" />
               Proposals
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/outbox"); }}>
-              <Send className="mr-2 size-4" />
-              Messages to send
             </CommandItem>
             <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/front-door"); }}>
               <DoorOpen className="mr-2 size-4" />

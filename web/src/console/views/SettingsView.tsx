@@ -8,7 +8,6 @@ import {
   HardDrive,
   KeyRound,
   Loader2,
-  Mail,
   Plus,
   ShieldCheck,
   Smartphone,
@@ -841,7 +840,6 @@ export function SettingsView({ query }: { query?: string }) {
   const [loading, setLoading] = useState(true);
 
   // Loaded data
-  const [emailSettings, setEmailSettings] = useState<any>({});
   const [authEvents, setAuthEvents] = useState<any[]>([]);
   const [stewardSettings, setStewardSettings] = useState<any>({ enabled: true, model: { where: "off" } });
   const [aiSettings, setAiSettings] = useState<any>({
@@ -879,14 +877,6 @@ export function SettingsView({ query }: { query?: string }) {
   // Registry state
   const [newRegSource, setNewRegSource] = useState("");
   const [regError, setRegError] = useState("");
-
-  // Email form state
-  const [smtpHost, setSmtpHost] = useState("");
-  const [smtpPort, setSmtpPort] = useState("587");
-  const [smtpUser, setSmtpUser] = useState("");
-  const [smtpPass, setSmtpPass] = useState("");
-  const [smtpFrom, setSmtpFrom] = useState("");
-  const [savingEmail, setSavingEmail] = useState(false);
 
   // Backups state
   const [backupFolder, setBackupFolder] = useState("");
@@ -959,7 +949,6 @@ export function SettingsView({ query }: { query?: string }) {
     async (silent = false) => {
       if (!silent) setLoading(true);
       const [
-        emailRes,
         eventsRes,
         stewardRes,
         aiRes,
@@ -973,7 +962,6 @@ export function SettingsView({ query }: { query?: string }) {
         connRes,
         hInfoRes,
       ] = await Promise.all([
-        api<any>("GET", "homestead/email-settings").catch(() => ({})),
         api<any>("GET", "auth-events").catch(() => ({ results: [] })),
         api<any>("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
         api<any>("GET", "homestead/ai-settings").catch(() => ({
@@ -994,13 +982,6 @@ export function SettingsView({ query }: { query?: string }) {
         api<any>("GET", "agent-connections").catch(() => ({ results: [] })),
         isAdmin ? api<any>("GET", "homestead/agent-harnesses").catch(() => null) : Promise.resolve(null),
       ]);
-
-      setEmailSettings(emailRes || {});
-      const s = emailRes?.settings || {};
-      setSmtpHost(s.smtp_host || "");
-      setSmtpPort(String(s.smtp_port || 587));
-      setSmtpUser(s.username || "");
-      setSmtpFrom(s.from_address || "");
 
       setAuthEvents(eventsRes?.results || []);
       setStewardSettings(stewardRes || { enabled: true });
@@ -1539,97 +1520,6 @@ export function SettingsView({ query }: { query?: string }) {
                   <AlertDescription>{regError}</AlertDescription>
                 </Alert>
               )}
-            </CardContent>
-          </Card>
-
-          {/* Email / Notifications */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="flex items-center gap-2 text-lg">
-                <Mail className="size-4 text-primary" />
-                Email
-              </CardTitle>
-              <CardDescription>
-                Optional. With email set up, messages to people with an email address are sent for you.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="smtp-host">Mail server</Label>
-                  <Input
-                    id="smtp-host"
-                    value={smtpHost}
-                    onChange={(e) => setSmtpHost(e.target.value)}
-                    placeholder="smtp.example.com"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="smtp-port">Port</Label>
-                  <Input
-                    id="smtp-port"
-                    inputMode="numeric"
-                    value={smtpPort}
-                    onChange={(e) => setSmtpPort(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="smtp-user">Username</Label>
-                  <Input
-                    id="smtp-user"
-                    autoComplete="off"
-                    value={smtpUser}
-                    onChange={(e) => setSmtpUser(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="smtp-pass">Password</Label>
-                  <Input
-                    id="smtp-pass"
-                    type="password"
-                    autoComplete="new-password"
-                    value={smtpPass}
-                    onChange={(e) => setSmtpPass(e.target.value)}
-                    placeholder={emailSettings?.settings?.smtp_host ? "Unchanged" : ""}
-                  />
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="smtp-from">Send from</Label>
-                <Input
-                  id="smtp-from"
-                  value={smtpFrom}
-                  onChange={(e) => setSmtpFrom(e.target.value)}
-                  placeholder="home@example.com"
-                />
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={savingEmail}
-                onClick={async () => {
-                  setSavingEmail(true);
-                  try {
-                    const body: any = {
-                      smtp_host: smtpHost.trim(),
-                      smtp_port: Number(smtpPort) || 587,
-                      username: smtpUser.trim(),
-                      from_address: smtpFrom.trim(),
-                    };
-                    if (smtpPass) body.password = smtpPass;
-                    await api("PATCH", "homestead/email-settings", body);
-                    setSmtpPass("");
-                    toast.success("Email settings saved");
-                  } catch (e: any) {
-                    toast.error(e?.message || "Could not save email settings");
-                  } finally {
-                    setSavingEmail(false);
-                  }
-                }}
-              >
-                {savingEmail && <Loader2 className="mr-1.5 size-4 animate-spin" />}
-                Save email settings
-              </Button>
             </CardContent>
           </Card>
         </TabsContent>

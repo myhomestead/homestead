@@ -6,6 +6,7 @@ import { SetupView } from "./views/SetupView";
 import { SignInView, safeSignInNext } from "./views/SignInView";
 import { WelcomeWizardView, wizardIsActive } from "./views/WelcomeWizardView";
 import { HomeView } from "./views/HomeView";
+import { DataExplorerView } from "./views/DataExplorerView";
 import { CollectionView } from "./views/CollectionView";
 import { RecordView } from "./views/RecordView";
 import { PeopleView } from "./views/PeopleView";
@@ -14,7 +15,6 @@ import { AppsView } from "./views/AppsView";
 import { AppDetailView } from "./views/AppDetailView";
 import { ProposalsView } from "./views/ProposalsView";
 import { ProposalDetailView } from "./views/ProposalDetailView";
-import { OutboxView } from "./views/OutboxView";
 import { AuthorizeView } from "./views/AuthorizeView";
 import { GuestView, MemberView } from "./views/MemberGuestViews";
 import { SettingsView } from "./views/SettingsView";
@@ -174,6 +174,8 @@ function ConsoleRouter() {
     content = <HomeView />;
   } else if (path === "/welcome") {
     content = <WelcomeWizardView />;
+  } else if (path === "/data") {
+    content = <DataExplorerView />;
   } else if ((m = path.match(/^\/c\/([a-z_-]+)$/))) {
     content = <CollectionView name={m[1]} />;
   } else if ((m = path.match(/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/))) {
@@ -194,8 +196,6 @@ function ConsoleRouter() {
     content = <ProposalsView />;
   } else if ((m = path.match(/^\/proposals\/([a-z0-9-]+)$/))) {
     content = <ProposalDetailView id={m[1]} />;
-  } else if (path === "/outbox") {
-    content = <OutboxView />;
   } else if ((m = path.match(/^\/settings(?:\?(.*))?$/))) {
     content = <SettingsView query={m[1]} />;
   } else if ((m = path.match(/^\/front-door(?:\?(.*))?$/))) {

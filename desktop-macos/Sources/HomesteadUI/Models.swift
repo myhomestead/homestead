@@ -416,20 +416,17 @@ public struct BackupVerifyResponse: Codable, Equatable, Sendable {
 public struct HomesteadStats: Codable, Equatable, Sendable {
     public let apps: Int?
     public let openProposals: Int?
-    public let pendingNotifications: Int?
     public let files: Int?
 
-    public init(apps: Int?, openProposals: Int?, pendingNotifications: Int?, files: Int?) {
+    public init(apps: Int?, openProposals: Int?, files: Int?) {
         self.apps = apps
         self.openProposals = openProposals
-        self.pendingNotifications = pendingNotifications
         self.files = files
     }
 
     enum CodingKeys: String, CodingKey {
         case apps
         case openProposals = "open_proposals"
-        case pendingNotifications = "pending_notifications"
         case files
     }
 }

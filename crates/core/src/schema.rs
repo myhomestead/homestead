@@ -36,7 +36,6 @@ pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
     "invites",
     "sessions",
     "shares",
-    "notifications",
     "proposals",
     "sandboxes",
     "schema",

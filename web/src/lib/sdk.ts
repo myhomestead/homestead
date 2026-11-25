@@ -118,7 +118,6 @@ export interface HomesteadClient {
     publish(surface: any, opts?: Record<string, any>): Promise<any>;
     get?(share: string): Promise<any>;
   };
-  notify(people: string[], message: string, opts?: Record<string, any>): Promise<any>;
   ai: {
     capabilities(): Promise<HomesteadAiCapabilities>;
     available(): Promise<boolean>;

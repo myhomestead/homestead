@@ -129,24 +129,6 @@ export interface PublishSurfaceOptions {
   share?: string;
 }
 
-export interface NotifyOptions {
-  share?: string;
-  link?: string;
-}
-
-export interface Notification {
-  path: string;
-  id: string;
-  app: string;
-  person: string;
-  message: string;
-  link?: string;
-  channel: string;
-  state: string;
-  create_time: string;
-  sent_time?: string;
-}
-
 export interface Records<R> {
   list(collection: string, options?: ListOptions): R extends Promise<unknown> ? Promise<ListResult> : ListResult;
   get(path: string): R extends Promise<unknown> ? Promise<Resource> : Resource;
@@ -294,13 +276,11 @@ export interface PageClient {
     delete(path: string): Promise<Record<string, unknown>>;
   };
   surfaces: {
-    /** Publishes or updates a declared surface (requires `notifications:write`). */
+    /** Publishes or updates a declared surface. */
     publish(surface: string, options: PublishSurfaceOptions): Promise<Share>;
     /** Fetches one of this app's published shares and its responses. */
     get(share: string): Promise<Share>;
   };
-  /** Sends a notification to household members or guests (requires `notifications:write`). */
-  notify(people: string | string[], message: string, options?: NotifyOptions): Promise<Notification[]>;
   /** Homestead-brokered AI helpers (requires `ai:use`, plus `ai:vision` & `blobs:read` for blobs). */
   ai: PageAiClient;
   /** Set on a shared page (opened with ?share=). */
@@ -355,7 +335,6 @@ export interface HandlerAPI {
     publish(surface: string, options: PublishSurfaceOptions): Share;
     get(share: string): Share;
   };
-  notify(people: string | string[], message: string, options?: NotifyOptions): Notification[];
   state: {
     get(): Record<string, unknown>;
     update(patch: Record<string, unknown>): Record<string, unknown>;

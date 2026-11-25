@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
-  Bell,
   Camera,
   ChevronDown,
   ChevronUp,
@@ -136,7 +135,6 @@ export function App() {
 
   // Busy flags
   const [isSorting, setIsSorting] = useState(false);
-  const [isNotifying, setIsNotifying] = useState(false);
   const [busyPaths, setBusyPaths] = useState<Set<string>>(() => new Set());
   const [clearingStoreKey, setClearingStoreKey] = useState<string | null>(null);
 
@@ -773,31 +771,6 @@ export function App() {
     }
   };
 
-  // Notify household
-  const handleNotifyHousehold = async () => {
-    if (!hs || isNotifying) return;
-    setIsNotifying(true);
-    setError("");
-    try {
-      const people = await hs.records.listAll("people");
-      const targets = people.map((p) => p.path).filter(Boolean);
-      if (targets.length === 0) {
-        toast("No household members found to notify.");
-        return;
-      }
-      const msg =
-        remainingCount > 0
-          ? `The grocery list was updated (${remainingCount} ${remainingCount === 1 ? "item" : "items"} left).`
-          : "The grocery list has been updated.";
-      await hs.notify(targets, msg);
-      toast.success(`Notified ${targets.length} ${targets.length === 1 ? "person" : "people"}`);
-    } catch (err: any) {
-      setError(err?.message || "Could not send notification.");
-    } finally {
-      setIsNotifying(false);
-    }
-  };
-
   // New list (clear all)
   const handleNewListRequest = () => {
     const count = itemsMap.size;
@@ -1052,10 +1025,6 @@ export function App() {
                 <DropdownMenuItem onClick={handleOpenUploadDialog}>
                   <Camera className="size-4" />
                   Upload list photo
-                </DropdownMenuItem>
-                <DropdownMenuItem disabled={isNotifying} onClick={handleNotifyHousehold}>
-                  <Bell className="size-4" />
-                  {isNotifying ? "Notifying household…" : "Notify household"}
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem

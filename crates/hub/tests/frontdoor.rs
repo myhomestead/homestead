@@ -843,25 +843,22 @@ async fn front_door_security_audit_hardening() {
     .await
     .unwrap();
     assert!(bad_res.starts_with("HTTP/1.1 403"), "{bad_res}");
-    let (st, notes) = local_call(
+    let (st, events) = local_call(
         running.addr,
         "GET",
-        "/v1/notifications",
+        "/v1/auth-events",
         Some(&admin),
         None,
     )
     .await;
-    assert_eq!(st, 200, "{notes}");
+    assert_eq!(st, 200, "{events}");
     assert!(
-        notes["results"]
+        events["results"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|n| n["message"]
-                .as_str()
-                .unwrap_or("")
-                .contains("incorrect recovery key")),
-        "failed recovery attempt must notify admins: {notes}"
+            .any(|e| e["action"].as_str() == Some("recovery.fail")),
+        "failed recovery attempt must be logged in auth-events: {events}"
     );
     let ok_res = https(
         tls_addr,

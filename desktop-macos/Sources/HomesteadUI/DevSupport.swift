@@ -158,7 +158,7 @@ public actor MockHubClient: HubAPI {
             decryptedOK: true,
             detail: "Verified latest backup (4.8 MB)."
         ),
-        stats: HomesteadStats = HomesteadStats(apps: 3, openProposals: 0, pendingNotifications: 0, files: 18),
+        stats: HomesteadStats = HomesteadStats(apps: 3, openProposals: 0, files: 18),
         generatedRecoveryKey: String = "HOME-7K4P-9X2M-Q8VN-3T6R"
     ) {
         self.homestead = homestead
@@ -488,7 +488,7 @@ public extension AppState {
         state.session = MockFixtures.adminSession
         state.installedApps = MockFixtures.installedApps
         state.catalog = MockFixtures.catalog
-        state.stats = HomesteadStats(apps: 3, openProposals: 0, pendingNotifications: 0, files: 18)
+        state.stats = HomesteadStats(apps: 3, openProposals: 0, files: 18)
         state.adminInvite = MockFixtures.lanInvite
         state.tailscale = TailscaleStatus(active: false, running: true, origin: "https://alex-mac.tail1234.ts.net")
         state.backupSettings = MockFixtures.backupSettings

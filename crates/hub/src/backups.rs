@@ -184,10 +184,8 @@ pub fn start(hub: Arc<Hub>) {
                     && settings(&hub).is_ok_and(|s| s.enabled);
                 if ready {
                     if let Err(e) = back_up(&hub) {
-                        crate::proposals::tell_admins(
-                            &hub,
-                            &format!("Last night's backup didn't work: {e}"),
-                        );
+                        let _ = hub.store.log_auth("homestead", "backup.fail", "homestead");
+                        eprintln!("scheduled backup failed: {e}");
                     }
                 }
             })
@@ -313,10 +311,6 @@ pub(crate) fn recover(
     if !hub.store.check_recovery_key(key)? {
         hub.store
             .log_auth("unknown", "recovery.fail", "homestead")?;
-        crate::proposals::tell_admins(
-            hub,
-            "Someone tried an incorrect recovery key to sign in to your Homestead.",
-        );
         return Err(ApiError(Error::PermissionDenied(
             "that recovery key isn't right".into(),
         )));
@@ -344,10 +338,6 @@ pub(crate) fn recover(
     let session = hub.store.start_session(&person, Some("Recovery key"))?;
     hub.store
         .log_auth(&person, "session.start_recovery", &person)?;
-    crate::proposals::tell_admins(
-        hub,
-        "Someone signed in with the recovery key. If it wasn't you, make a new one in Settings.",
-    );
     if body.get("set_cookie").and_then(Value::as_bool) == Some(true) {
         let token = session.token.clone();
         return crate::auth::with_cookie(
