@@ -261,6 +261,27 @@ public actor HubClient: HubAPI {
         try await request("GET", path: "/v1/homestead/stats")
     }
 
+    // MARK: - AI Assistants & OAuth
+
+    public func agentHarnesses() async throws -> AgentHarnessesStatus {
+        try await request("GET", path: "/v1/homestead/agent-harnesses")
+    }
+
+    public func setDefaultAgent(_ agentID: String) async throws -> AgentHarnessesStatus {
+        try await request("PATCH", path: "/v1/homestead/agent-harnesses", body: [
+            "default_agent": agentID,
+        ])
+    }
+
+    public func startChatGptSignIn(forceConsent: Bool = false) async throws -> ChatGptSignInStart {
+        let body: [String: Any] = forceConsent ? ["force_consent": true] : [:]
+        return try await request("POST", path: "/v1/homestead/ai-settings/openai-signin:start", body: body)
+    }
+
+    public func chatGptSignInStatus() async throws -> ChatGptSignInStatus {
+        try await request("GET", path: "/v1/homestead/ai-settings/openai-signin")
+    }
+
     // MARK: - Helpers
 
     public static func idFromName(_ name: String) -> String {
