@@ -93,6 +93,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     { href: "#/studio", label: "App Studio", icon: Sparkles },
     { href: "#/people", label: "People and sharing", icon: Users },
     { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },
+    { href: "#/front-door", label: "Remote access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];
 
