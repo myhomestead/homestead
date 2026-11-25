@@ -8,6 +8,13 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
+const WISH_EXAMPLES = [
+  "Track our dog's meds",
+  "Babysitter info sheet",
+  "Kids' chore chart",
+  "Home maintenance log",
+];
+
 export function promptForAgentTask(task: any): string {
   const id = task?.id || "";
   const title = task?.title || "this Homestead task";
@@ -25,9 +32,8 @@ export function WishForAppCard({ source = "wizard", onWishCreated }: WishForAppC
   const [error, setError] = useState("");
   const [created, setCreated] = useState<any>(null);
 
-  const onSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = text.trim();
+  const submitWish = async (raw: string) => {
+    const trimmed = raw.trim();
     if (!trimmed) {
       setError("Type a short idea for an app first.");
       return;
@@ -52,15 +58,20 @@ export function WishForAppCard({ source = "wizard", onWishCreated }: WishForAppC
     }
   };
 
+  const onSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitWish(text);
+  };
+
   return (
-    <Card>
+    <Card className="border-dashed border-primary/30 bg-card/90">
       <CardHeader className="pb-3">
         <CardTitle className="flex items-center gap-2 text-base">
           <Sparkles className="size-4 text-primary" />
           Wish for an app
         </CardTitle>
         <CardDescription>
-          Tell your AI assistant what you'd love for your Homestead. No API key needed — just paste the prompt whenever you're ready.
+          Want something tailored to your family? Save an idea here for App Studio or your AI assistant—no API key needed.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -68,7 +79,7 @@ export function WishForAppCard({ source = "wizard", onWishCreated }: WishForAppC
           <Input
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder="Missing something? Describe an app you wish you had, like 'Track our dog's meds'"
+            placeholder="Describe an app you wish you had, like 'Track our dog's meds'"
             autoComplete="off"
             className="flex-1"
           />
@@ -76,15 +87,30 @@ export function WishForAppCard({ source = "wizard", onWishCreated }: WishForAppC
             {saving ? "Saving…" : "Save wish"}
           </Button>
         </form>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] text-muted-foreground">Try an idea:</span>
+          {WISH_EXAMPLES.map((example) => (
+            <button
+              key={example}
+              type="button"
+              onClick={() => setText(example)}
+              className="rounded-full border border-border bg-background/80 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-accent hover:text-accent-foreground"
+            >
+              {example}
+            </button>
+          ))}
+        </div>
+
         {error && (
           <Alert variant="destructive">
             <AlertDescription>{error}</AlertDescription>
           </Alert>
         )}
         {created && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3 py-2.5 text-sm">
+          <div className="hs-anim-pop flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3 py-2.5 text-sm">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="secondary">Added to your AI assistant's wishlist</Badge>
+              <Badge variant="secondary">Added to your AI assistant&apos;s wishlist</Badge>
               <span className="font-medium text-foreground">{created.title}</span>
             </div>
             <Button

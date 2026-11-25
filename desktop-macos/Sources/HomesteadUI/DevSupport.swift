@@ -4,7 +4,9 @@ import Foundation
 
 public protocol HubAPI: Sendable {
     func getHomestead() async throws -> HomesteadInfo
-    func completeSetup(setupCode: String, displayName: String) async throws -> IssuedToken
+    func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken
+    func updateHomestead(displayName: String?, emblem: String?, accentColor: String?) async throws -> HomesteadInfo
+    func createAppWish(title: String) async throws
     func localSignIn(localKey: String) async throws -> IssuedToken
     func currentSession() async throws -> CurrentSession
     func restoreBackup(fileURL: URL, setupCode: String, recoveryKey: String) async throws
@@ -24,6 +26,12 @@ public protocol HubAPI: Sendable {
     func listBackups() async throws -> BackupListResponse
     func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse
     func stats() async throws -> HomesteadStats
+}
+
+public extension HubAPI {
+    func completeSetup(setupCode: String, displayName: String) async throws -> IssuedToken {
+        try await completeSetup(setupCode: setupCode, displayName: displayName, homesteadName: "Homestead")
+    }
 }
 
 // MARK: - Developer Launch Options
@@ -137,6 +145,8 @@ public actor MockHubClient: HubAPI {
     public var failVerifyBackup: Error?
 
     public private(set) var completedSetupDisplayName: String?
+    public private(set) var completedSetupHomesteadName: String?
+    public private(set) var savedAppWishes: [String] = []
     public private(set) var backupNowCount = 0
     public private(set) var installedCatalogIDs: [String] = []
     public private(set) var createdPeople: [(name: String, role: String)] = []
@@ -186,11 +196,14 @@ public actor MockHubClient: HubAPI {
         return homestead
     }
 
-    public func completeSetup(setupCode: String, displayName: String) async throws -> IssuedToken {
+    public func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken {
         if let err = failCompleteSetup { throw err }
         completedSetupDisplayName = displayName
+        completedSetupHomesteadName = homesteadName
         homestead = HomesteadInfo(
-            displayName: homestead.displayName ?? "Homestead",
+            displayName: homesteadName.isEmpty ? (homestead.displayName ?? "Homestead") : homesteadName,
+            emblem: homestead.emblem,
+            accentColor: homestead.accentColor,
             setupComplete: true,
             remoteAccess: homestead.remoteAccess,
             lanOrigin: homestead.lanOrigin,
@@ -201,6 +214,25 @@ public actor MockHubClient: HubAPI {
         let id = HubClient.idFromName(displayName)
         session = CurrentSession(principal: "people/\(id)", displayName: displayName, role: "admin")
         return IssuedToken(token: "mock-token-\(id)", principal: "people/\(id)")
+    }
+
+    public func updateHomestead(displayName: String?, emblem: String?, accentColor: String?) async throws -> HomesteadInfo {
+        homestead = HomesteadInfo(
+            displayName: displayName ?? homestead.displayName,
+            emblem: emblem ?? homestead.emblem,
+            accentColor: accentColor ?? homestead.accentColor,
+            setupComplete: homestead.setupComplete,
+            remoteAccess: homestead.remoteAccess,
+            lanOrigin: homestead.lanOrigin,
+            lanIPOrigin: homestead.lanIPOrigin,
+            lanIP: homestead.lanIP,
+            tailscaleOrigin: homestead.tailscaleOrigin
+        )
+        return homestead
+    }
+
+    public func createAppWish(title: String) async throws {
+        savedAppWishes.append(title)
     }
 
     public func localSignIn(localKey: String) async throws -> IssuedToken {

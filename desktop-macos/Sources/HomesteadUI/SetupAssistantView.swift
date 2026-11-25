@@ -22,14 +22,32 @@ public struct SetupAssistantView: View {
             } else if let startupError = appState.startupError {
                 startupErrorView(startupError)
             } else {
-                contentView
+                HStack(spacing: 0) {
+                    contentView
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    Divider()
+
+                    LiveHomePreviewView(
+                        homesteadName: appState.effectiveHomesteadName,
+                        emblem: appState.selectedEmblem,
+                        accent: appState.activeAccentPreset,
+                        installedApps: appState.installedApps,
+                        wishes: appState.appWishes,
+                        memberNames: previewMemberNames,
+                        phoneConnectedDevice: appState.phoneConnectedDevice,
+                        backupReady: appState.recoveryConfirmed || appState.lastVerifyResult?.ok == true
+                    )
+                    .frame(width: 268)
+                }
                 Divider()
                 footerBar
             }
         }
-        .frame(width: 540, height: 530)
+        .frame(width: 800, height: 610)
         .background(.windowBackground)
         .background(WindowConfigurator(movableByBackground: true))
+        .tint(appState.activeAccentPreset.color)
         .sheet(isPresented: $showRestoreSheet) {
             RestoreBackupSheet(initialFileURL: appState.pendingRestoreFileURL) {
                 showRestoreSheet = false
@@ -64,6 +82,20 @@ public struct SetupAssistantView: View {
                 showRestoreSheet = true
             }
         }
+    }
+
+    private var previewMemberNames: [String] {
+        var names: [String] = []
+        let admin = appState.adminName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !admin.isEmpty {
+            names.append(admin)
+        } else if let sessionName = appState.session?.displayName, !sessionName.isEmpty {
+            names.append(sessionName)
+        }
+        for member in appState.invitedMemberNames where !names.contains(member) {
+            names.append(member)
+        }
+        return names
     }
 
     private var loadingView: some View {
@@ -167,7 +199,7 @@ public struct SetupAssistantView: View {
                         Capsule()
                             .fill(
                                 isCurrent
-                                    ? Color.accentColor
+                                    ? appState.activeAccentPreset.color
                                     : (isCompleted ? Color.green.opacity(0.7) : Color.secondary.opacity(0.28))
                             )
                             .frame(width: isCurrent ? 18 : 6, height: 6)
@@ -268,78 +300,148 @@ private struct WelcomeStepView: View {
     @Binding var errorMessage: String?
 
     var body: some View {
-        VStack(spacing: 18) {
-            VStack(spacing: 10) {
-                HomesteadEmblem(size: 56)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Welcome to Homestead")
+                        .font(.title2.weight(.semibold))
+                    Text("Your family's private apps and data, kept at home on this Mac.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
 
-                Text("Welcome to Homestead")
-                    .font(.title2.weight(.semibold))
-            }
+                HomeTopologyDiagramView(
+                    emblem: appState.selectedEmblem,
+                    homesteadName: appState.effectiveHomesteadName,
+                    accent: appState.activeAccentPreset
+                )
 
-            VStack(alignment: .leading, spacing: 12) {
-                WelcomeFeatureRow(
-                    symbol: "lock.shield",
-                    title: "Private to your home",
-                    detail: "Everything lives on this Mac — no cloud accounts or subscriptions."
-                )
-                WelcomeFeatureRow(
-                    symbol: "square.grid.2x2",
-                    title: "Apps that share data",
-                    detail: "Install starter apps, or create your own in App Studio, on one shared family database."
-                )
-                WelcomeFeatureRow(
-                    symbol: "iphone",
-                    title: "Instant on every phone",
-                    detail: "Scan one code on Wi-Fi to open your apps from any phone, no passwords."
-                )
-            }
-            .frame(maxWidth: 420, alignment: .leading)
+                // Compact name + personalization card
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Your name")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField("Alex", text: $appState.adminName)
+                                .textFieldStyle(.roundedBorder)
+                        }
 
-            Form {
-                TextField("Your name", text: $appState.adminName, prompt: Text("Alex"))
-                if !appState.hasSetupCodeFromProcess {
-                    TextField("Setup code", text: $appState.manualSetupCode, prompt: Text("One-time setup code"))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Homestead name")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField(
+                                appState.effectiveHomesteadName,
+                                text: Binding(
+                                    get: {
+                                        appState.homesteadNameEdited ? appState.homesteadName : appState.effectiveHomesteadName
+                                    },
+                                    set: { newValue in
+                                        appState.homesteadNameEdited = true
+                                        appState.homesteadName = newValue
+                                    }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
+                    if !appState.hasSetupCodeFromProcess {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Setup code")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            TextField("One-time setup code", text: $appState.manualSetupCode)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 10) {
+                        Text("Emblem")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .leading)
+
+                        HStack(spacing: 5) {
+                            ForEach(HomesteadAppearance.emblems, id: \.self) { emoji in
+                                let active = appState.selectedEmblem == emoji
+                                Button {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
+                                        appState.selectedEmblem = emoji
+                                    }
+                                    Haptics.tap(.generic)
+                                } label: {
+                                    Text(emoji)
+                                        .font(.system(size: 15))
+                                        .frame(width: 28, height: 28)
+                                        .background(active ? appState.activeAccentPreset.color.opacity(0.16) : Color(nsColor: .controlBackgroundColor))
+                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .stroke(active ? appState.activeAccentPreset.color : Color.primary.opacity(0.1), lineWidth: active ? 1.6 : 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Text("Color")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 56, alignment: .leading)
+
+                        HStack(spacing: 8) {
+                            ForEach(HomesteadAppearance.accents) { preset in
+                                let active = appState.selectedAccentHex.lowercased() == preset.hex
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        appState.selectedAccentHex = preset.hex
+                                    }
+                                    Haptics.tap(.generic)
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(preset.color)
+                                            .frame(width: 22, height: 22)
+                                        if active {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.white)
+                                        }
+                                    }
+                                    .padding(2)
+                                    .overlay(
+                                        Circle()
+                                            .stroke(active ? Color.primary.opacity(0.6) : Color.clear, lineWidth: 1.5)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help(preset.label)
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.03))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
                 }
             }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .frame(maxWidth: 420)
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 28)
-        .padding(.top, 24)
-        .frame(maxWidth: .infinity)
-    }
-}
-
-private struct WelcomeFeatureRow: View {
-    let symbol: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(HomesteadPalette.brandGreen)
-                .frame(width: 24, alignment: .center)
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.callout.weight(.semibold))
-                Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
         }
     }
 }
@@ -350,105 +452,163 @@ private struct StarterAppsStepView: View {
     @EnvironmentObject private var appState: AppState
     @Binding var errorMessage: String?
 
+    @State private var wishInput = ""
+    @State private var savingWish = false
+
+    private let wishExamples = ["Track our dog's meds", "Babysitter info", "Kids' chores"]
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Add Starter Apps")
-                    .font(.title2.weight(.semibold))
-                Text("Pick one or two so something is ready the moment you connect your phone.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 28)
-            .padding(.top, 24)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Add Starter Apps")
+                        .font(.title2.weight(.semibold))
+                    Text("Pick one or two so something is ready the moment you connect your phone.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
 
-            if appState.catalog.isEmpty {
-                ContentUnavailableView(
-                    "No Starter Apps",
-                    systemImage: "square.grid.2x2",
-                    description: Text("You can install apps anytime from the web console.")
+                AppMeshDiagramView(
+                    installedIDs: Set(appState.installedApps.map(\.id)),
+                    accent: appState.activeAccentPreset
                 )
-            } else {
-                List(appState.catalog) { item in
-                    let isInstalled = appState.installedApps.contains(where: { $0.id == item.id })
-                    let isInstalling = appState.installingAppIDs.contains(item.id)
 
-                    HStack(spacing: 12) {
-                        AppIconBadge(appID: item.id, displayName: item.displayName, size: 30)
+                if appState.catalog.isEmpty {
+                    ContentUnavailableView(
+                        "No Starter Apps",
+                        systemImage: "square.grid.2x2",
+                        description: Text("You can install apps anytime from the web console.")
+                    )
+                    .frame(height: 160)
+                } else {
+                    VStack(spacing: 8) {
+                        ForEach(appState.catalog) { item in
+                            let isInstalled = appState.installedApps.contains(where: { $0.id == item.id })
+                            let isInstalling = appState.installingAppIDs.contains(item.id)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.displayName)
-                                .font(.body.weight(.medium))
-                            if !item.summary.isEmpty {
-                                Text(item.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                        }
+                            HStack(spacing: 11) {
+                                AppIconBadge(appID: item.id, displayName: item.displayName, size: 34)
 
-                        Spacer()
-
-                        if item.isNative, let url = item.externalURL {
-                            Link("Get App", destination: url)
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        } else if isInstalled {
-                            Label("Installed", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.green)
-                                .symbolEffect(.bounce, value: isInstalled)
-                                .transition(.scale.combined(with: .opacity))
-                        } else {
-                            Button {
-                                Task {
-                                    errorMessage = nil
-                                    do {
-                                        try await appState.installApp(item)
-                                    } catch {
-                                        errorMessage = error.localizedDescription
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.displayName)
+                                        .font(.callout.weight(.semibold))
+                                    if !item.summary.isEmpty {
+                                        Text(item.summary)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
                                     }
                                 }
-                            } label: {
-                                if isInstalling {
-                                    ProgressView().controlSize(.small)
+
+                                Spacer()
+
+                                if item.isNative, let url = item.externalURL {
+                                    Link("Get App", destination: url)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                } else if isInstalled {
+                                    Label("Installed", systemImage: "checkmark.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                        .symbolEffect(.bounce, value: isInstalled)
+                                        .transition(.scale.combined(with: .opacity))
                                 } else {
-                                    Text("Install")
+                                    Button {
+                                        Task {
+                                            errorMessage = nil
+                                            do {
+                                                try await appState.installApp(item)
+                                            } catch {
+                                                errorMessage = error.localizedDescription
+                                            }
+                                        }
+                                    } label: {
+                                        if isInstalling {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Text("Install")
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(isInstalling)
                                 }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(isInstalling)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(isInstalled ? Color.green.opacity(0.07) : Color(nsColor: .controlBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isInstalled ? Color.green.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isInstalled)
                         }
                     }
-                    .padding(.vertical, 4)
-                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isInstalled)
                 }
-                .listStyle(.inset(alternatesRowBackgrounds: false))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                // Inline "Wish for an app" box
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Wish for a custom app", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(appState.activeAccentPreset.color)
+
+                    HStack(spacing: 8) {
+                        TextField("Describe an app you'd love (built with AI in App Studio)", text: $wishInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+
+                        Button(savingWish ? "Saving…" : "Save") {
+                            Task {
+                                savingWish = true
+                                errorMessage = nil
+                                defer { savingWish = false }
+                                do {
+                                    try await appState.saveAppWish(wishInput)
+                                    wishInput = ""
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(wishInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingWish)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("Ideas:")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        ForEach(wishExamples, id: \.self) { idea in
+                            Button(idea) {
+                                wishInput = idea
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.05))
+                            .clipShape(Capsule())
+                        }
+                    }
+                }
+                .padding(11)
+                .background(Color.primary.opacity(0.025))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(appState.activeAccentPreset.color.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                 )
-                .padding(.horizontal, 28)
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
             }
-
-            Label(
-                "Want something specific for your family? You can build custom apps in App Studio anytime.",
-                systemImage: "sparkles"
-            )
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 28)
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 28)
-            }
-
-            Spacer(minLength: 6)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
         }
         .task {
             if appState.catalog.isEmpty {
@@ -469,23 +629,45 @@ private struct ConnectPhoneStepView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Connect Your Phone")
-                    .font(.title2.weight(.semibold))
-                Text(subtitleText)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Connect Your Phone")
+                        .font(.title2.weight(.semibold))
+                    Text(subtitleText)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if appState.phoneConnectedDevice == nil && appState.adminInvite?.bestPhoneEndpoint.url != nil {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(appState.activeAccentPreset.color)
+                            .frame(width: 6, height: 6)
+                        Text("Listening on Wi-Fi")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(appState.activeAccentPreset.color)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(appState.activeAccentPreset.color.opacity(0.12))
+                    .clipShape(Capsule())
+                }
             }
 
             if let device = appState.phoneConnectedDevice {
                 HStack(spacing: 14) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.green)
-                        .symbolEffect(.bounce, value: device)
+                    ZStack {
+                        Circle()
+                            .fill(Color.green.opacity(0.18))
+                            .frame(width: 48, height: 48)
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.green)
+                            .symbolEffect(.bounce, value: device)
+                    }
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Phone Connected")
+                        Text("Phone Connected!")
                             .font(.headline)
                         Text(connectedDetail(for: device))
                             .font(.callout)
@@ -494,26 +676,42 @@ private struct ConnectPhoneStepView: View {
                     }
                     Spacer()
                 }
-                .padding(16)
-                .background(Color.green.opacity(0.09))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(18)
+                .background(Color.green.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.green.opacity(0.22), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.green.opacity(0.30), lineWidth: 1.2)
                 )
                 .transition(.scale(scale: 0.94).combined(with: .opacity))
             } else if let endpoint = appState.adminInvite?.bestPhoneEndpoint,
                       let urlString = endpoint.url,
                       let shareURL = URL(string: urlString) {
-                HStack(alignment: .center, spacing: 20) {
-                    QRCodeView(string: urlString, size: 152)
+                HStack(alignment: .center, spacing: 18) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.white)
+                            .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+                        QRCodeView(string: urlString, size: 148)
+                            .padding(8)
+                    }
+                    .frame(width: 164, height: 164)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(appState.activeAccentPreset.color.opacity(0.4), lineWidth: 1.5)
+                    )
 
                     VStack(alignment: .leading, spacing: 10) {
+                        Text("Scan with your phone's camera. This screen updates automatically the instant you connect.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
                         Link(urlString, destination: shareURL)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(.caption2, design: .monospaced))
                             .lineLimit(3)
                             .truncationMode(.middle)
-                            .padding(10)
+                            .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color.primary.opacity(0.04))
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -543,6 +741,13 @@ private struct ConnectPhoneStepView: View {
                         }
                     }
                 }
+                .padding(14)
+                .background(Color.primary.opacity(0.025))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Right now your Homestead is only listening on this Mac, so phones can't reach it yet.")
@@ -597,8 +802,8 @@ private struct ConnectPhoneStepView: View {
 
             Spacer()
         }
-        .padding(.horizontal, 28)
-        .padding(.top, 24)
+        .padding(.horizontal, 24)
+        .padding(.top, 20)
     }
 
     private func connectedDetail(for device: String) -> String {
@@ -617,36 +822,78 @@ private struct ConnectPhoneStepView: View {
     }
 }
 
-// MARK: - Step 3: Backups & Recovery
+// MARK: - Step 3: Your Safety Net (Backups & Recovery)
 
 private struct BackupsStepView: View {
     @EnvironmentObject private var appState: AppState
     @Binding var errorMessage: String?
     @State private var copiedKey = false
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Backups & Recovery")
-                    .font(.title2.weight(.semibold))
-                Text("Save your recovery key somewhere safe. It unlocks your encrypted backups.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 28)
-            .padding(.top, 22)
+    private var activeFolderLabel: String {
+        let folder = appState.backupSettings?.folder ?? ""
+        if let match = appState.backupSettings?.suggestedFolders?.first(where: { $0.path == folder }) {
+            return match.name
+        }
+        if !folder.isEmpty {
+            return URL(fileURLWithPath: folder).lastPathComponent
+        }
+        return "Backup folder"
+    }
 
-            Form {
-                Section("Recovery Key") {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Your Safety Net")
+                        .font(.title2.weight(.semibold))
+                    Text("All Homestead data and backups are encrypted—only your recovery key unlocks them.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                SafetyNetDiagramView(
+                    folderLabel: activeFolderLabel,
+                    keySaved: appState.recoveryConfirmed || (appState.backupSettings?.recoveryKeySet == true && appState.recoveryKey == nil),
+                    backupDone: appState.lastVerifyResult?.ok == true || appState.backupStatusMessage?.contains("verified") == true,
+                    accent: appState.activeAccentPreset
+                )
+
+                // 1. Recovery Key passcard
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("1. SAVE YOUR RECOVERY KEY")
+                            .font(.system(size: 10, weight: .bold))
+                            .tracking(0.5)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if appState.recoveryConfirmed {
+                            Label("Key saved", systemImage: "checkmark.seal.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .transition(.scale.combined(with: .opacity))
+                        }
+                    }
+
                     if let key = appState.recoveryKey {
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 7) {
                             Text(key)
-                                .font(.system(.body, design: .monospaced).weight(.semibold))
+                                .font(.system(.callout, design: .monospaced).weight(.bold))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 8)
-                                .background(Color.primary.opacity(0.04))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .padding(.vertical, 7)
+                                .padding(.horizontal, 10)
+                                .background(Color(nsColor: .windowBackgroundColor))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+                                )
+
+                            Text("Shown once. Save it in a password manager or print it with important papers so you never get locked out.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
 
                             HStack(spacing: 8) {
                                 Button {
@@ -676,89 +923,122 @@ private struct BackupsStepView: View {
                                 }
                                 Spacer()
                             }
+                            .buttonStyle(.bordered)
                             .controlSize(.small)
 
-                            Toggle("I've saved my recovery key", isOn: $appState.recoveryConfirmed)
+                            Toggle("I've saved my recovery key somewhere safe", isOn: $appState.recoveryConfirmed)
+                                .font(.caption.weight(.medium))
                         }
+                        .padding(10)
+                        .background(appState.activeAccentPreset.color.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(appState.activeAccentPreset.color.opacity(0.28), lineWidth: 1.2)
+                        )
                     } else {
-                        LabeledContent("Status", value: appState.backupSettings?.recoveryKeySet == true ? "Already set" : "Not created yet")
+                        HStack {
+                            Image(systemName: "checkmark.shield.fill")
+                                .foregroundStyle(.green)
+                            Text(appState.backupSettings?.recoveryKeySet == true ? "Recovery key is already configured." : "Not created yet")
+                                .font(.callout)
+                            Spacer()
+                        }
+                        .padding(11)
+                        .background(Color.primary.opacity(0.03))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
 
-                Section("Daily Backup Folder") {
-                    if let suggested = appState.backupSettings?.suggestedFolders, !suggested.isEmpty {
-                        ForEach(suggested) { sf in
-                            let selected = appState.backupSettings?.folder == sf.path
-                            HStack {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(sf.name)
-                                    Text(sf.path)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                                Spacer()
-                                if selected {
-                                    Label("Selected", systemImage: "checkmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
-                                } else {
-                                    Button("Use") {
-                                        Task {
-                                            errorMessage = nil
-                                            do {
-                                                try await appState.chooseBackupFolder(path: sf.path, label: sf.name)
-                                            } catch {
-                                                errorMessage = error.localizedDescription
-                                            }
-                                        }
-                                    }
-                                    .controlSize(.small)
-                                }
-                            }
-                        }
-                    }
-
+                // 2. Daily Backup Folder
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text(appState.backupSettings?.folder.isEmpty == false ? appState.backupSettings!.folder : "On this Mac")
-                            .font(.caption)
+                        Text("2. DAILY ENCRYPTED BACKUPS")
+                            .font(.system(size: 10, weight: .bold))
+                            .tracking(0.5)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
                         Spacer()
                         Button("Choose Folder…") {
                             pickFolder()
                         }
-                        .controlSize(.small)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                    }
+
+                    if let suggested = appState.backupSettings?.suggestedFolders, !suggested.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(suggested.prefix(2)) { sf in
+                                let selected = appState.backupSettings?.folder == sf.path
+                                Button {
+                                    Task {
+                                        errorMessage = nil
+                                        do {
+                                            try await appState.chooseBackupFolder(path: sf.path, label: sf.name)
+                                        } catch {
+                                            errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: sf.name.lowercased().contains("icloud") ? "icloud.fill" : "folder.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(selected ? .green : appState.activeAccentPreset.color)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(sf.name)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text(selected ? "Active" : "Use folder")
+                                                .font(.caption2)
+                                                .foregroundStyle(selected ? .green : .secondary)
+                                        }
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(selected ? Color.green.opacity(0.09) : Color(nsColor: .controlBackgroundColor))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(selected ? Color.green.opacity(0.35) : Color.primary.opacity(0.09), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
 
                     if let status = appState.backupStatusMessage {
-                        Text(status)
-                            .font(.caption)
+                        Label(status, systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.green)
                     }
                 }
 
-                Section {
+                // Launch at login
+                HStack {
                     Toggle("Start Homestead when I log in", isOn: Binding(
                         get: { appState.launchAtLogin },
                         set: { appState.toggleLaunchAtLogin($0) }
                     ))
-                } footer: {
-                    Label("Homestead stays running quietly in your menu bar.", systemImage: "house.fill")
-                        .font(.caption)
+                    .font(.caption)
+                    Spacer()
+                    Label("Runs quietly in menu bar", systemImage: "house.fill")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-            }
-            .formStyle(.grouped)
+                .padding(.top, 2)
 
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 28)
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 18)
         }
     }
 
@@ -1001,11 +1281,15 @@ private struct InvitePersonSheet: View {
         errorMessage = nil
         defer { isCreating = false }
         do {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             let person = try await appState.client.createPerson(
-                displayName: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                displayName: trimmed,
                 role: role
             )
             createdInvite = try await appState.client.createInvite(person: "people/\(person.id)")
+            if !appState.invitedMemberNames.contains(trimmed) {
+                appState.invitedMemberNames.append(trimmed)
+            }
             Haptics.tap(.levelChange)
         } catch {
             errorMessage = error.localizedDescription
