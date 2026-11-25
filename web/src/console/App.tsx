@@ -16,7 +16,7 @@ import { AppDetailView } from "./views/AppDetailView";
 import { ProposalsView } from "./views/ProposalsView";
 import { ProposalDetailView } from "./views/ProposalDetailView";
 import { AuthorizeView } from "./views/AuthorizeView";
-import { GuestView, MemberView } from "./views/MemberGuestViews";
+import { GuestView, HomeScreenView } from "./views/HomeScreenView";
 import { SettingsView } from "./views/SettingsView";
 import { FrontDoorView } from "./views/FrontDoorView";
 import { StudioView } from "./views/StudioView";
@@ -139,12 +139,12 @@ function ConsoleRouter() {
     );
   }
 
-  if (me.role === "member") return <MemberView />;
+  if (me.role === "member") return <HomeScreenView />;
   if (me.role === "guest") return <GuestView />;
 
   if (me.role !== "admin") {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-background px-4 text-center">
+      <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-4 text-center">
         <h1 className="text-2xl font-semibold">This is for admins</h1>
         <p className="mt-2 max-w-md text-sm text-muted-foreground">
           The admins of your Homestead run it from here. Your apps work as usual.
@@ -156,21 +156,29 @@ function ConsoleRouter() {
     );
   }
 
+  // Everyone (including admins) lands on the User Home Screen at #/
+  if (path === "/") {
+    return <HomeScreenView />;
+  }
+
   const hideChrome = path === "/welcome";
 
   let content = (
     <div className="space-y-2 py-8">
       <h1 className="text-2xl font-semibold">Not found</h1>
-      <p className="text-sm text-muted-foreground">
+      <p className="flex flex-wrap gap-4 text-sm text-muted-foreground">
         <a href="#/" className="text-primary underline underline-offset-4">
-          Go home
+          Go to Home Screen
+        </a>
+        <a href="#/admin" className="text-primary underline underline-offset-4">
+          Go to Admin Overview
         </a>
       </p>
     </div>
   );
 
   let m: RegExpMatchArray | null;
-  if (path === "/") {
+  if (path === "/admin") {
     content = <HomeView />;
   } else if (path === "/welcome") {
     content = <WelcomeWizardView />;
