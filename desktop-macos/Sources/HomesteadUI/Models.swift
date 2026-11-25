@@ -324,6 +324,27 @@ public struct SuggestedFolder: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct AppStorageSettings: Codable, Equatable, Sendable {
+    public let folder: String
+    public let defaultFolder: String
+    public let isCustom: Bool
+    public let skills: [String]
+
+    public init(folder: String, defaultFolder: String, isCustom: Bool, skills: [String]) {
+        self.folder = folder
+        self.defaultFolder = defaultFolder
+        self.isCustom = isCustom
+        self.skills = skills
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case folder
+        case defaultFolder = "default_folder"
+        case isCustom = "is_custom"
+        case skills
+    }
+}
+
 public struct BackupSettings: Codable, Equatable, Sendable {
     public let enabled: Bool
     public let folder: String

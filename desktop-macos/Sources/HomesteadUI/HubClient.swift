@@ -212,6 +212,16 @@ public actor HubClient: HubAPI {
         ])
     }
 
+    // MARK: - App Storage
+
+    public func appStorageSettings() async throws -> AppStorageSettings {
+        try await request("GET", path: "/v1/homestead/app-storage-settings")
+    }
+
+    public func updateAppStorageSettings(folder: String) async throws -> AppStorageSettings {
+        try await request("PATCH", path: "/v1/homestead/app-storage-settings", body: ["folder": folder])
+    }
+
     // MARK: - Backups & Recovery
 
     public func backupSettings() async throws -> BackupSettings {

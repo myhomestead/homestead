@@ -58,6 +58,7 @@ public final class AppState: ObservableObject {
     @Published public var tailscale: TailscaleStatus?
 
     // Backups & recovery
+    @Published public var appStorageSettings: AppStorageSettings?
     @Published public var backupSettings: BackupSettings?
     @Published public var backups: BackupListResponse?
     @Published public var recoveryKey: String?
@@ -296,12 +297,14 @@ public final class AppState: ObservableObject {
     func refreshDashboardData() async {
         async let apps = try? client.listApps()
         async let ts = try? client.tailscaleStatus()
+        async let appStorage = try? client.appStorageSettings()
         async let settings = try? client.backupSettings()
         async let backupList = try? client.listBackups()
         async let hubStats = try? client.stats()
 
         if let apps = await apps { self.installedApps = apps }
         self.tailscale = await ts
+        self.appStorageSettings = await appStorage
         self.backupSettings = await settings
         self.backups = await backupList
         self.stats = await hubStats
@@ -473,6 +476,11 @@ public final class AppState: ObservableObject {
         if recoveryKey == nil, settings?.recoveryKeySet == false {
             self.recoveryKey = try? await client.createRecoveryKey()
         }
+    }
+
+    func chooseAppsFolder(path: String) async throws {
+        let updated = try await client.updateAppStorageSettings(folder: path)
+        self.appStorageSettings = updated
     }
 
     func chooseBackupFolder(path: String, label: String) async throws {

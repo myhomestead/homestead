@@ -142,11 +142,21 @@ public final class HubProcess {
         isStoppingIntentionally = false
         let proc = Process()
         proc.executableURL = binary
-        proc.arguments = [
+        var args = [
             "--db", dbFileURL.path,
             "--listen", listen,
             "--origin", "http://localhost:\(listenPort)",
         ]
+        let env = ProcessInfo.processInfo.environment
+        if let customAppsDir = env["HOMESTEAD_APPS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customAppsDir.isEmpty {
+            args.append(contentsOf: ["--apps-dir", (customAppsDir as NSString).expandingTildeInPath])
+        } else if let rawDataDir = env["HOMESTEAD_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawDataDir.isEmpty {
+            // Keep isolated/dev launches separate from the user's real ~/Homestead Apps folder.
+            args.append(contentsOf: ["--apps-dir", dataDir.appendingPathComponent("apps", isDirectory: true).path])
+        }
+        proc.arguments = args
 
         let outPipe = Pipe()
         let errPipe = Pipe()

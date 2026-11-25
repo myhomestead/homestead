@@ -170,12 +170,15 @@ impl Client {
 const SKIP: &[&str] = &[
     ".git",
     "node_modules",
+    ".homestead",
     ".homestead-dev.json",
     ".DS_Store",
     "AGENTS.md",
     "CLAUDE.md",
+    ".agents",
     ".claude",
     ".mcp.json",
+    "tsconfig.json",
 ];
 
 /// Reads an app folder into bundle files.

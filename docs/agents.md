@@ -85,7 +85,15 @@ claude mcp add --transport http homestead http://localhost:8787/mcp \
 - **Prompts:** `build_app {idea}`, `change_app {app, change}`, and
   `mesh_apps {goal}`. Claude Code shows them as `/mcp__homestead__build_app`
   and `/mcp__homestead__mesh_apps`.
-- **In a folder,** `homestead new <id>` (or `--from <example>`) writes
+- **In your live Homestead Apps folder** (`~/Homestead Apps` by default,
+  configurable in Settings → General → Apps folder or `--apps-dir`), the hub
+  automatically writes `AGENTS.md`, `CLAUDE.md`, and four Agent Skills under
+  `.agents/skills/` and `.claude/skills/` (`homestead-build-app`,
+  `homestead-edit-app`, `homestead-handlers-and-ai`, `homestead-mesh-schemas`),
+  plus `.homestead/homestead.d.ts` and `tsconfig.json` inside each installed app
+  folder. Point any coding agent directly at the folder — code edits take effect
+  immediately, while `manifest.json` changes wait for admin approval.
+- **In a standalone folder,** `homestead new <id>` (or `--from <example>`) writes
   `AGENTS.md`, with the CLI loop, rules and patterns, and a `CLAUDE.md` that
   imports it. Neither file goes into the bundle.
 
