@@ -57,6 +57,7 @@ final class SnapshotRenderTests: XCTestCase {
             ("menubar-error", AnyView(MenuBarView().environmentObject(AppState.preview(.error("Hub failed to bind.")))), nil),
             ("setup-welcome", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .welcome)))), NSSize(width: 540, height: 530)),
             ("setup-apps", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .apps)))), NSSize(width: 540, height: 530)),
+            ("setup-assistant", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .assistant)))), NSSize(width: 540, height: 530)),
             ("setup-phone", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .phone)))), NSSize(width: 540, height: 530)),
             ("setup-phone-connected", AnyView(SetupAssistantView().environmentObject(AppState.preview(.phoneConnected))), NSSize(width: 540, height: 530)),
             ("setup-backups", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .backups)))), NSSize(width: 540, height: 530)),

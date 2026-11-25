@@ -11,6 +11,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+use sha2::{Digest, Sha256};
+
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
     ExportAllDeclaration, Expression, ImportDeclaration, ImportExpression, StringLiteral,
@@ -30,7 +32,24 @@ pub fn needs_compile(path: &str) -> bool {
     )
 }
 
-/// Global content-addressed compilation cache keyed by `(bundle_digest, path)`.
+/// Computes a content-based cache key for live compilation from disk so edits
+/// to a `.tsx`/`.ts`/`.jsx` file or sibling imports invalidate immediately.
+pub fn live_cache_key(source_bytes: &[u8], available_files: &BTreeSet<String>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(source_bytes);
+    hasher.update([0]);
+    for file in available_files {
+        hasher.update(file.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Global content-addressed compilation cache keyed by `(content_key, path)`.
 static GLOBAL_CACHE: std::sync::OnceLock<BundleCache> = std::sync::OnceLock::new();
 
 pub fn compile_cached(

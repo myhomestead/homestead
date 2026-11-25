@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Copy,
   Download,
   ExternalLink,
+  FolderOpen,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -55,6 +58,13 @@ export function AppDetailView({ id }: { id: string }) {
     | { phase: "preview"; data: any }
     | { phase: "undoing" }
     | { phase: "done"; message: string }
+  >({ phase: "idle" });
+
+  const [diskSyncState, setDiskSyncState] = useState<
+    | { phase: "idle" }
+    | { phase: "checking" }
+    | { phase: "preview"; data: any }
+    | { phase: "syncing" }
   >({ phase: "idle" });
 
   const loadData = useCallback(async () => {
@@ -193,6 +203,31 @@ export function AppDetailView({ id }: { id: string }) {
     }
   };
 
+  const handlePreviewSyncFromDisk = async () => {
+    setDiskSyncState({ phase: "checking" });
+    try {
+      const preview = await api("POST", `apps/${encodeURIComponent(id)}:previewSyncFromDisk`, {});
+      setDiskSyncState({ phase: "preview", data: preview });
+    } catch (err: any) {
+      setDiskSyncState({ phase: "idle" });
+      toast.error(err?.message || "Could not inspect changes on disk");
+    }
+  };
+
+  const handleConfirmSyncFromDisk = async () => {
+    setDiskSyncState({ phase: "syncing" });
+    try {
+      const updated = await api("POST", `apps/${encodeURIComponent(id)}:syncFromDisk`, {});
+      await refreshTypes();
+      setDiskSyncState({ phase: "idle" });
+      toast.success(`Synced version ${updated?.version || ""} from disk`);
+      await loadData();
+    } catch (err: any) {
+      setDiskSyncState({ phase: "idle" });
+      toast.error(err?.message || "Could not sync from disk");
+    }
+  };
+
   const handleExportData = async () => {
     try {
       const data = await api("GET", `apps/${id}:exportData`);
@@ -297,6 +332,143 @@ export function AppDetailView({ id }: { id: string }) {
       />
 
       {app.description && <p className="text-sm text-foreground">{app.description}</p>}
+
+      {/* Files on disk */}
+      {isAdmin && app.disk_path && (
+        <section className="space-y-2.5">
+          <h2 className="text-lg font-semibold tracking-tight">Files on disk</h2>
+          <Card>
+            <CardContent className="space-y-3 pt-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <FolderOpen className="size-4 shrink-0 text-primary" />
+                  <code className="truncate rounded bg-muted px-2 py-1 font-mono text-xs">
+                    {app.disk_path}
+                  </code>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(app.disk_path);
+                        toast.success("Copied app folder path");
+                      } catch {
+                        window.prompt("Copy path:", app.disk_path);
+                      }
+                    }}
+                  >
+                    <Copy className="mr-1.5 size-3.5" />
+                    Copy path
+                  </Button>
+                  {app.disk_status?.modified_on_disk && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={app.disk_status?.manifest_changed ? "default" : "outline"}
+                      disabled={
+                        diskSyncState.phase === "checking" ||
+                        diskSyncState.phase === "syncing" ||
+                        Boolean(app.disk_status?.manifest_error)
+                      }
+                      onClick={handlePreviewSyncFromDisk}
+                    >
+                      <RefreshCw className="mr-1.5 size-3.5" />
+                      {app.disk_status?.manifest_changed
+                        ? "Review & sync manifest"
+                        : "Save version snapshot"}
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {app.disk_status?.manifest_error ? (
+                <Alert variant="destructive">
+                  <AlertTriangle className="size-4" />
+                  <AlertTitle>manifest.json on disk has an issue</AlertTitle>
+                  <AlertDescription>{app.disk_status.manifest_error}</AlertDescription>
+                </Alert>
+              ) : app.disk_status?.manifest_changed ? (
+                <Alert>
+                  <AlertTitle>manifest.json was edited on disk</AlertTitle>
+                  <AlertDescription>
+                    Code edits are already live, but permission, schema, and handler changes in{" "}
+                    <code className="font-mono text-xs">manifest.json</code> wait for your review.
+                  </AlertDescription>
+                </Alert>
+              ) : app.disk_status?.modified_on_disk ? (
+                <p className="text-xs text-muted-foreground">
+                  Live edits on disk are active immediately (
+                  {[
+                    app.disk_status.added_files?.length
+                      ? `${app.disk_status.added_files.length} added`
+                      : "",
+                    app.disk_status.modified_files?.length
+                      ? `${app.disk_status.modified_files.length} modified`
+                      : "",
+                    app.disk_status.removed_files?.length
+                      ? `${app.disk_status.removed_files.length} removed`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(", ")}
+                  ). Save a snapshot anytime to record a rollback version.
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Point any coding agent or editor at this folder — edits to code files take effect
+                  immediately. Live TypeScript types are in{" "}
+                  <code className="font-mono">.homestead/homestead.d.ts</code>.
+                </p>
+              )}
+
+              {diskSyncState.phase === "preview" && (
+                <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3.5">
+                  <div className="text-sm font-medium text-foreground">
+                    Sync {diskSyncState.data.display_name} to version {diskSyncState.data.version}
+                  </div>
+                  {Array.isArray(diskSyncState.data.new_scopes) &&
+                    diskSyncState.data.new_scopes.length > 0 && (
+                      <div className="space-y-1 text-xs">
+                        <div className="font-medium text-foreground">New permissions requested:</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {diskSyncState.data.new_scopes.map((s: string) => (
+                            <Badge key={s} variant="secondary" className="font-mono text-[11px]">
+                              {s}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  {Array.isArray(diskSyncState.data.review) &&
+                    diskSyncState.data.review.length > 0 && (
+                      <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+                        {diskSyncState.data.review.map((n: any, idx: number) => (
+                          <li key={idx}>{n.message}</li>
+                        ))}
+                      </ul>
+                    )}
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="button" size="sm" onClick={handleConfirmSyncFromDisk}>
+                      Apply update
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setDiskSyncState({ phase: "idle" })}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </section>
+      )}
 
       {/* Permissions */}
       <section className="space-y-2.5">

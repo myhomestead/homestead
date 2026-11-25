@@ -22,7 +22,7 @@ interface SetupViewProps {
   onComplete: () => Promise<void>;
 }
 
-const STEP_LABELS = ["Make it yours", "Apps", "Phone", "Backups"] as const;
+const STEP_LABELS = ["Make it yours", "Apps", "AI", "Phone", "Backups"] as const;
 
 export function SetupView({
   setupCode,

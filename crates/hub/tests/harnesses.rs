@@ -440,6 +440,7 @@ function askClient(id, method, params) {{
 
 let initialized = false;
 let threadCwd = "";
+let developerInstructions = "";
 
 rl.on("line", async (line) => {{
   if (!line.trim()) return;
@@ -456,16 +457,58 @@ rl.on("line", async (line) => {{
     initialized = true;
   }} else if (msg.method === "thread/start") {{
     threadCwd = msg.params.cwd || "";
+    developerInstructions = msg.params.developerInstructions || "";
     send({{ jsonrpc: "2.0", id: msg.id, result: {{ thread: {{ id: "thr_test_1" }} }} }});
   }} else if (msg.method === "turn/start") {{
     send({{ jsonrpc: "2.0", id: msg.id, result: {{ turn: {{ id: "turn_test_1", status: "inProgress" }} }} }});
-    // 1. Verify host shell approval is DECLINED while Homestead MCP approval is ACCEPTED.
+    // 1. Verify host shell/permissions approvals are DECLINED while Homestead MCP
+    //    approvals (elicitation v2, requestUserInput, and legacy requestApproval) are ACCEPTED,
+    //    and foreign MCP servers are DECLINED.
     const shellDecision = await askClient(501, "item/commandExecution/requestApproval", {{
       command: "rm -rf /",
     }});
     const mcpDecision = await askClient(502, "mcp/requestApproval", {{
       server: "homestead",
       tool: "propose_app",
+    }});
+    const elicitationAllow = await askClient(503, "mcpServer/elicitation/request", {{
+      threadId: "thr_test_1",
+      turnId: "turn_test_1",
+      serverName: "homestead",
+      mode: "form",
+      message: "Allow homestead to run create_sandbox?",
+      requestedSchema: {{ type: "object", properties: {{}} }},
+      _meta: {{
+        codex_approval_kind: "mcp_tool_call",
+        codex_mcp_tool_name: "create_sandbox",
+      }},
+    }});
+    const elicitationForeign = await askClient(504, "mcpServer/elicitation/request", {{
+      threadId: "thr_test_1",
+      turnId: "turn_test_1",
+      serverName: "other-server",
+      mode: "form",
+      message: "Allow other-server to run delete_all?",
+      requestedSchema: {{ type: "object", properties: {{}} }},
+      _meta: {{
+        codex_approval_kind: "mcp_tool_call",
+        codex_mcp_tool_name: "delete_all",
+      }},
+    }});
+    const userInputAllow = await askClient(505, "item/tool/requestUserInput", {{
+      questions: [{{
+        id: "mcp_tool_call_approval_call_1",
+        header: "Approve MCP tool call?",
+        question: "The homestead MCP server wants to run create_sandbox.",
+        options: [
+          {{ label: "Approve Once", description: "Allow once" }},
+          {{ label: "Approve this session", description: "Allow for session" }},
+          {{ label: "Cancel", description: "Decline" }},
+        ],
+      }}],
+    }});
+    const hostPerms = await askClient(506, "item/permissions/requestApproval", {{
+      permissions: {{ fileSystem: {{ write: ["/tmp"] }} }},
     }});
 
     // 2. Call live Homestead MCP server with ephemeral token.
@@ -496,9 +539,22 @@ rl.on("line", async (line) => {{
       }}),
       "index.html": "<!doctype html><h1>Recipes</h1>"
     }};
+    const sbRes = await mcpCall("tools/call", {{
+      name: "create_sandbox",
+      arguments: {{ copy_apps: false, sample_data: true }}
+    }});
+    const sbObj = JSON.parse(sbRes.result.content[0].text);
+    const sbId = sbObj.id;
+    const installRes = await mcpCall("tools/call", {{
+      name: "sandbox_install",
+      arguments: {{ sandbox: sbId, files: bundleFiles }}
+    }});
+    const installObj = JSON.parse(installRes.result.content[0].text);
+    const sandboxPreviewUrl = installObj.preview_url || "";
+
     const propRes = await mcpCall("tools/call", {{
       name: "propose_app",
-      arguments: {{ title: "Install Recipe Box", summary: "Built via Codex", files: bundleFiles }}
+      arguments: {{ title: "Install Recipe Box", summary: "Built via Codex", files: bundleFiles, sandbox_preview_url: sandboxPreviewUrl }}
     }});
     const propObj = JSON.parse(propRes.result.content[0].text);
     const proposalPath = propObj.path;
@@ -510,13 +566,20 @@ rl.on("line", async (line) => {{
     fs.writeFileSync(probePath, JSON.stringify({{
       initialized,
       threadCwd,
+      developerInstructions,
       cwdEntries: fs.readdirSync(process.cwd()),
       token,
       tokenInArgv,
       leakedCanary,
       shellDecision,
       mcpDecision,
+      elicitationAllow,
+      elicitationForeign,
+      userInputAllow,
+      hostPerms,
       peopleBlocked: Boolean(peopleCheck.result && peopleCheck.result.isError),
+      sandboxId: sbId,
+      sandboxPreviewUrl,
       proposalPath,
     }}));
 
@@ -528,7 +591,7 @@ rl.on("line", async (line) => {{
     send({{
       jsonrpc: "2.0",
       method: "item/agentMessage/delta",
-      params: {{ delta: "Built Recipe Box and submitted " + proposalPath + ". Preview: http://recipe-box--sb1.apps.localhost:8787/#homestead_token=preview123" }}
+      params: {{ delta: "Built Recipe Box and submitted " + proposalPath + "." }}
     }});
     send({{
       jsonrpc: "2.0",
@@ -605,9 +668,18 @@ rl.on("line", async (line) => {{
         !final_run["proposals"].as_array().unwrap().is_empty(),
         "expected proposal path extracted"
     );
-    assert_eq!(
-        final_run["preview_urls"][0],
-        "http://recipe-box--sb1.apps.localhost:8787/#homestead_token=preview123"
+    assert_eq!(final_run["preview_app_id"], "recipe-box");
+    assert!(
+        final_run["sandbox_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("sb")),
+        "expected sandbox_id captured automatically from MCP tool call: {final_run}"
+    );
+    assert!(
+        final_run["preview_urls"][0]
+            .as_str()
+            .is_some_and(|u| u.contains("#homestead_token=") && !u.ends_with('\\')),
+        "expected clean preview_url captured automatically from sandbox_install: {final_run}"
     );
 
     // Verify SSE stream replays buffered events and closes cleanly with terminal snapshot.
@@ -635,10 +707,28 @@ rl.on("line", async (line) => {{
     let probe: Value =
         serde_json::from_str(&std::fs::read_to_string(&probe_file).unwrap()).unwrap();
     assert_eq!(probe["initialized"], true);
+    let dev_instr = probe["developerInstructions"].as_str().unwrap_or("");
+    assert!(
+        dev_instr.contains("create_sandbox") && dev_instr.contains("sandbox_patch_files"),
+        "expected developerInstructions to include Homestead MCP tool map, got: {dev_instr}"
+    );
+    assert!(
+        dev_instr.contains("Registered collections:"),
+        "expected developerInstructions to include live Homestead snapshot, got: {dev_instr}"
+    );
+    assert_eq!(final_run["sandbox_id"], probe["sandboxId"]);
+    assert_eq!(final_run["preview_urls"][0], probe["sandboxPreviewUrl"]);
     assert_eq!(probe["tokenInArgv"], false);
     assert_eq!(probe["leakedCanary"], false);
     assert_eq!(probe["shellDecision"]["decision"], "decline");
     assert_eq!(probe["mcpDecision"]["decision"], "accept");
+    assert_eq!(probe["elicitationAllow"]["action"], "accept");
+    assert_eq!(probe["elicitationForeign"]["action"], "decline");
+    assert_eq!(
+        probe["userInputAllow"]["answers"]["mcp_tool_call_approval_call_1"]["answers"][0],
+        "Approve this session"
+    );
+    assert_eq!(probe["hostPerms"]["permissions"], json!({}));
     assert_eq!(probe["peopleBlocked"], true);
     assert_eq!(probe["cwdEntries"].as_array().unwrap().len(), 0);
 
@@ -1387,4 +1477,329 @@ async fn mcp_app_files_patch_registry_remix_and_sandbox_role_preview() {
         .iter()
         .any(|f| f == "index.html"));
 }
+
+#[tokio::test]
+async fn chatgpt_oauth_agent_runs_interactive_studio_session_as_default_without_harness_choice() {
+    let srv = start_live_server().await;
+
+    // Seed an active Sign in with ChatGPT profile (sharing_enabled = true) in the store.
+    srv.hub
+        .store
+        .update_chatgpt_auth(|a| {
+            a.active_client_id = Some("oai_test_studio".into());
+            a.profiles.push(homestead_core::ChatGptProfile {
+                client_id: "oai_test_studio".into(),
+                subject: "sub_studio_1".into(),
+                email: "alex@example.com".into(),
+                access_token: "siwc_studio_tok".into(),
+                refresh_token: "siwc_studio_ref".into(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+                scopes: vec!["chatgpt.tokens.use.direct".into()],
+                sharing_enabled: true,
+                ..Default::default()
+            });
+        })
+        .unwrap();
+
+    // Start a tiny mock OpenAI Responses API SSE server on loopback.
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let saw_tool_output = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cc = call_count.clone();
+    let sto = saw_tool_output.clone();
+
+    let mock_app = axum::Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let cc = cc.clone();
+            let sto = sto.clone();
+            async move {
+                let req_json: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(req_json["store"], false);
+                assert_eq!(req_json["stream"], true);
+                assert!(req_json["tools"].as_array().is_some_and(|a| !a.is_empty()));
+                let step = cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                let sse = match step {
+                    0 => {
+                        // First step: ask Homestead to invoke in-process MCP tool `describe_homestead`.
+                        let item = json!({
+                            "type": "function_call",
+                            "call_id": "call_desc_1",
+                            "name": "describe_homestead",
+                            "arguments": "{}"
+                        });
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type": "response.output_item.done", "item": item}),
+                            json!({"type": "response.completed", "response": {"output": [item]}})
+                        )
+                    }
+                    1 => {
+                        // Second step: verify we received the real tool output, then stream text!
+                        let has_tool_out = req_json["input"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|it| {
+                                it["type"] == "function_call_output"
+                                    && it["call_id"] == "call_desc_1"
+                                    && it["output"]
+                                        .as_str()
+                                        .is_some_and(|s| s.contains("collections"))
+                            });
+                        if has_tool_out {
+                            sto.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type": "response.output_text.delta", "delta": "Checked your Homestead and ready to build!"}),
+                            json!({"type": "response.completed", "response": {"output": []}})
+                        )
+                    }
+                    _ => {
+                        // Follow-up turn response.
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type": "response.output_text.delta", "delta": "Applied your tweak."}),
+                            json!({"type": "response.completed", "response": {"output": []}})
+                        )
+                    }
+                };
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+            }
+        }),
+    );
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let _mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+    srv.hub
+        .store
+        .put_setting("openai_siwc_api_base", &format!("http://127.0.0.1:{mock_port}/v1"))
+        .unwrap();
+
+    // GET /v1/homestead/agent-harnesses reports ChatGPT as runnable and auto-selected default_agent.
+    let (st, _, info) = call_json(
+        &srv.router,
+        Method::GET,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["default_agent"], "chatgpt");
+    let chatgpt_h = info["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "chatgpt")
+        .unwrap();
+    assert_eq!(chatgpt_h["runnable"], true);
+    assert_eq!(chatgpt_h["email"], "alex@example.com");
+
+    // Start an interactive Studio run WITHOUT passing `harness` — should auto-use `"chatgpt"`.
+    let (st, _, started) = call_json(
+        &srv.router,
+        Method::POST,
+        "/v1/agent-runs",
+        Some(&srv.admin_token),
+        Some(json!({
+            "prompt": "Build a simple family chores board",
+            "interactive": true
+        })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "start run failed: {started}");
+    assert_eq!(started["harness"], "chatgpt");
+    let run_id = started["id"].as_str().unwrap().to_string();
+
+    // Wait for first turn to reach `waiting`.
+    let mut waiting_run = Value::Null;
+    for _ in 0..80 {
+        let (st, _, snap) = call_json(
+            &srv.router,
+            Method::GET,
+            &format!("/v1/agent-runs/{run_id}"),
+            Some(&srv.admin_token),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if snap["state"] == "waiting" || snap["state"] == "failed" {
+            waiting_run = snap;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(waiting_run["state"], "waiting", "run: {waiting_run}");
+    assert!(saw_tool_output.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(waiting_run["output"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Checked your Homestead"));
+    assert!(waiting_run["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "tool" && e["tool"] == "describe_homestead" && e["status"] == "completed"));
+
+    // Send a follow-up reply, then close cleanly.
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::POST,
+        &format!("/v1/agent-runs/{run_id}:reply"),
+        Some(&srv.admin_token),
+        Some(json!({"prompt": "Add weekly rotation"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for _ in 0..80 {
+        let (_, _, snap) = call_json(
+            &srv.router,
+            Method::GET,
+            &format!("/v1/agent-runs/{run_id}"),
+            Some(&srv.admin_token),
+            None,
+            false,
+        )
+        .await;
+        if snap["state"] == "waiting"
+            && snap["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Applied your tweak.")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (st, _, _) = call_json(
+        &srv.router,
+        Method::POST,
+        &format!("/v1/agent-runs/{run_id}:close"),
+        Some(&srv.admin_token),
+        Some(json!({})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let finished = wait_for_terminal_run(&srv, &run_id).await;
+    assert_eq!(finished["state"], "succeeded");
+}
+
+#[tokio::test]
+async fn patch_default_agent_persists_preference() {
+    let srv = start_live_server().await;
+    let dir = std::env::temp_dir().join(format!(
+        "hs-test-pref-{}",
+        homestead_core::ids::random(8)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_codex = write_executable_script(&dir, "codex", "#!/bin/sh\necho 'codex 0.99.0'\n");
+
+    // Configure fake codex + active ChatGPT profile so both are runnable.
+    srv.hub
+        .store
+        .update_chatgpt_auth(|a| {
+            a.active_client_id = Some("oai_pref".into());
+            a.profiles.push(homestead_core::ChatGptProfile {
+                client_id: "oai_pref".into(),
+                email: "alex@example.com".into(),
+                access_token: "tok".into(),
+                expires_at: chrono::Utc::now().timestamp() + 3600,
+                scopes: vec!["chatgpt.tokens.use.direct".into()],
+                sharing_enabled: true,
+                ..Default::default()
+            });
+        })
+        .unwrap();
+
+    // Without explicit default, chatgpt wins by default priority.
+    let (st, _, info) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"codex_bin": fake_codex.to_string_lossy()})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["default_agent"], "chatgpt");
+
+    // Switching default_agent to codex persists and immediately takes effect.
+    let (st, _, info) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"default_agent": "codex"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["default_agent"], "codex");
+    assert_eq!(info["configured_default_agent"], "codex");
+
+    // Disabling codex local runner marks it non-runnable, falls back default_agent to chatgpt,
+    // and rejects direct codex runs until re-enabled.
+    let (st, _, disabled) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"codex_enabled": false})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(disabled["default_agent"], "chatgpt");
+    let codex_row = disabled["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "codex")
+        .unwrap();
+    assert_eq!(codex_row["enabled"], false);
+    assert_eq!(codex_row["runnable"], false);
+
+    let (st, _, err) = call_json(
+        &srv.router,
+        Method::POST,
+        "/v1/agent-runs",
+        Some(&srv.admin_token),
+        Some(json!({"harness": "codex", "prompt": "Build an app"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+    assert!(err["detail"].as_str().unwrap_or("").contains("disabled"));
+
+    let (st, _, reenabled) = call_json(
+        &srv.router,
+        Method::PATCH,
+        "/v1/homestead/agent-harnesses",
+        Some(&srv.admin_token),
+        Some(json!({"codex_enabled": true})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reenabled["default_agent"], "codex");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

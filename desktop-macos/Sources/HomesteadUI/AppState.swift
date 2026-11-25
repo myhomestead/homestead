@@ -7,15 +7,17 @@ import UserNotifications
 public enum SetupStep: Int, CaseIterable, Sendable {
     case welcome = 0
     case apps = 1
-    case phone = 2
-    case backups = 3
+    case assistant = 2
+    case phone = 3
+    case backups = 4
 
     public init?(cliName: String) {
         switch cliName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "welcome", "0": self = .welcome
         case "apps", "starter-apps", "1": self = .apps
-        case "phone", "connect", "2": self = .phone
-        case "backups", "recovery", "3": self = .backups
+        case "assistant", "agent", "ai", "2": self = .assistant
+        case "phone", "connect", "3": self = .phone
+        case "backups", "recovery", "4": self = .backups
         default: return nil
         }
     }
@@ -24,6 +26,7 @@ public enum SetupStep: Int, CaseIterable, Sendable {
         switch self {
         case .welcome: return "welcome"
         case .apps: return "apps"
+        case .assistant: return "assistant"
         case .phone: return "phone"
         case .backups: return "backups"
         }
@@ -54,12 +57,18 @@ public final class AppState: ObservableObject {
     @Published public var installingAppIDs: Set<String> = []
     @Published public var stats: HomesteadStats?
 
+    // AI Assistant
+    @Published public var agentHarnesses: AgentHarnessesStatus?
+    @Published public var isConnectingChatGPT = false
+    @Published public var chatGPTAuthURL: URL?
+
     // Phone & network
     @Published public var adminInvite: InviteResponse?
     @Published public var phoneConnectedDevice: String?
     @Published public var tailscale: TailscaleStatus?
 
     // Backups & recovery
+    @Published public var appStorageSettings: AppStorageSettings?
     @Published public var backupSettings: BackupSettings?
     @Published public var backups: BackupListResponse?
     @Published public var recoveryKey: String?
@@ -93,6 +102,7 @@ public final class AppState: ObservableObject {
 
     private let observersEnabled: Bool
     private var pollTask: Task<Void, Never>?
+    private var agentAuthPollTask: Task<Void, Never>?
     private var networkRefreshTask: Task<Void, Never>?
     private var baselineSessionIDs: Set<String> = []
     private var wakeObserver: NSObjectProtocol?
@@ -314,12 +324,14 @@ public final class AppState: ObservableObject {
     func refreshDashboardData() async {
         async let apps = try? client.listApps()
         async let ts = try? client.tailscaleStatus()
+        async let appStorage = try? client.appStorageSettings()
         async let settings = try? client.backupSettings()
         async let backupList = try? client.listBackups()
         async let hubStats = try? client.stats()
 
         if let apps = await apps { self.installedApps = apps }
         self.tailscale = await ts
+        self.appStorageSettings = await appStorage
         self.backupSettings = await settings
         self.backups = await backupList
         self.stats = await hubStats
@@ -380,7 +392,62 @@ public final class AppState: ObservableObject {
         return adminInvite
     }
 
+    func prepareAssistantStep() async {
+        stopPhonePolling()
+        self.agentHarnesses = try? await client.agentHarnesses()
+    }
+
+    func startChatGptSignIn(forceConsent: Bool = false) async throws {
+        stopAgentAuthPolling()
+        isConnectingChatGPT = true
+        do {
+            let started = try await client.startChatGptSignIn(forceConsent: forceConsent)
+            let authURL = URL(string: started.authorizeURL)
+            self.chatGPTAuthURL = authURL
+            if let authURL {
+                NSWorkspace.shared.open(authURL)
+            }
+            let attemptID = started.attemptID
+            agentAuthPollTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard let self, !Task.isCancelled else { break }
+                    guard let st = try? await self.client.chatGptSignInStatus() else { continue }
+                    if st.attempt?.attemptID == attemptID {
+                        if st.attempt?.state == "completed" {
+                            self.isConnectingChatGPT = false
+                            self.chatGPTAuthURL = nil
+                            self.agentHarnesses = try? await self.client.agentHarnesses()
+                            Haptics.tap(.levelChange)
+                            break
+                        } else if st.attempt?.state == "failed" {
+                            self.isConnectingChatGPT = false
+                            self.chatGPTAuthURL = nil
+                            break
+                        }
+                    }
+                }
+            }
+        } catch {
+            isConnectingChatGPT = false
+            chatGPTAuthURL = nil
+            throw error
+        }
+    }
+
+    func selectDefaultAgent(_ agentID: String) async throws {
+        self.agentHarnesses = try await client.setDefaultAgent(agentID)
+        Haptics.tap(.levelChange)
+    }
+
+    func stopAgentAuthPolling() {
+        agentAuthPollTask?.cancel()
+        agentAuthPollTask = nil
+        isConnectingChatGPT = false
+    }
+
     func preparePhoneStep() async {
+        stopAgentAuthPolling()
         self.homestead = (try? await client.getHomestead()) ?? self.homestead
         self.tailscale = try? await client.tailscaleStatus()
 
@@ -436,6 +503,11 @@ public final class AppState: ObservableObject {
         if recoveryKey == nil, settings?.recoveryKeySet == false {
             self.recoveryKey = try? await client.createRecoveryKey()
         }
+    }
+
+    func chooseAppsFolder(path: String) async throws {
+        let updated = try await client.updateAppStorageSettings(folder: path)
+        self.appStorageSettings = updated
     }
 
     func chooseBackupFolder(path: String, label: String) async throws {
@@ -506,6 +578,7 @@ public final class AppState: ObservableObject {
 
     public func shutdown() {
         stopPhonePolling()
+        stopAgentAuthPolling()
         networkRefreshTask?.cancel()
         if observersEnabled {
             pathMonitor.cancel()

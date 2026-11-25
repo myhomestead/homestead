@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  Bot,
   Check,
   CheckCircle2,
   Copy,
@@ -22,6 +23,7 @@ import { downloadText, idFromName } from "@/lib/format";
 import { registerPasskey } from "@/lib/webauthn";
 import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
+import { AgentConnectPanel, type AgentHarnessesResponse } from "../components/AgentConnectPanel";
 import { bestPhoneInvite } from "../components/InviteCard";
 import { QrCode } from "@/components/shared/qr-code";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -55,8 +57,9 @@ const RECOMMENDED_STARTER_IDS = ["grocery-list", "receipts", "documents"];
 const ALL_STEPS = [
   { n: 1, key: "welcome", label: "Make it yours" },
   { n: 2, key: "apps", label: "Apps" },
-  { n: 3, key: "phone", label: "Phone" },
-  { n: 4, key: "backups", label: "Backups" },
+  { n: 3, key: "assistant", label: "AI" },
+  { n: 4, key: "phone", label: "Phone" },
+  { n: 5, key: "backups", label: "Backups" },
 ] as const;
 
 export function wizardIsActive(): boolean {
@@ -71,8 +74,9 @@ function stepFromQuery(query?: string): number | null {
   const params = new URLSearchParams(query || "");
   const raw = (params.get("step") || "").trim().toLowerCase();
   if (raw === "apps" || raw === "2") return 2;
-  if (raw === "phone" || raw === "connect" || raw === "3") return 3;
-  if (raw === "backups" || raw === "recovery" || raw === "4") return 4;
+  if (raw === "assistant" || raw === "agent" || raw === "ai" || raw === "3") return 3;
+  if (raw === "phone" || raw === "connect" || raw === "4") return 4;
+  if (raw === "backups" || raw === "recovery" || raw === "5") return 5;
   return null;
 }
 
@@ -86,7 +90,7 @@ export function WelcomeWizardView({ query }: { query?: string }) {
     if (fromQ) return fromQ;
     try {
       const raw = Number(localStorage.getItem(WIZARD_STEP_KEY) || "2");
-      if (Number.isInteger(raw) && raw >= 2 && raw <= 4) return raw;
+      if (Number.isInteger(raw) && raw >= 2 && raw <= 5) return raw;
     } catch {
       // ignore
     }
@@ -103,7 +107,10 @@ export function WelcomeWizardView({ query }: { query?: string }) {
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [installingPack, setInstallingPack] = useState(false);
 
-  // Step 3: Phone invite + live sign-in detection + Tailscale + quick family invite
+  // Step 3: AI assistant (1-click OAuth / default agent)
+  const [agentInfo, setAgentInfo] = useState<AgentHarnessesResponse | null>(null);
+
+  // Step 4: Phone invite + live sign-in detection + Tailscale + quick family invite
   const [invite, setInvite] = useState<any>(null);
   const [inviteLoading, setInviteLoading] = useState(false);
   const [phoneConnectedDevice, setPhoneConnectedDevice] = useState<string | null>(null);
@@ -116,7 +123,7 @@ export function WelcomeWizardView({ query }: { query?: string }) {
   const [familyBusy, setFamilyBusy] = useState(false);
   const [familyInvite, setFamilyInvite] = useState<{ name: string; invite: any } | null>(null);
 
-  // Step 4: Backups, cloud folders, recovery key, passkey, macOS Launch at Login
+  // Step 5: Backups, cloud folders, recovery key, passkey, macOS Launch at Login
   const [backupSettings, setBackupSettings] = useState<any>(null);
   const [customFolder, setCustomFolder] = useState("");
   const [folderBusy, setFolderBusy] = useState(false);
@@ -135,7 +142,7 @@ export function WelcomeWizardView({ query }: { query?: string }) {
   );
 
   const goToStep = useCallback((n: number) => {
-    const clamped = Math.max(2, Math.min(4, n));
+    const clamped = Math.max(2, Math.min(5, n));
     setStep(clamped);
     setError("");
     try {
@@ -166,6 +173,10 @@ export function WelcomeWizardView({ query }: { query?: string }) {
         .then((res) => setExamples(res.results || []))
         .catch(() => {});
     } else if (step === 3) {
+      api<AgentHarnessesResponse>("GET", "homestead/agent-harnesses")
+        .then((res) => setAgentInfo(res))
+        .catch(() => {});
+    } else if (step === 4) {
       api("GET", "homestead/tailscale")
         .then((ts) => setTailscale(ts))
         .catch(() => {});
@@ -177,12 +188,11 @@ export function WelcomeWizardView({ query }: { query?: string }) {
           .catch((e: any) => setError(e?.message || String(e)))
           .finally(() => setInviteLoading(false));
       }
-    } else if (step === 4) {
+    } else if (step === 5) {
       api<any>("GET", "homestead/backup-settings")
         .then((res) => {
           setBackupSettings(res);
           setCustomFolder(res?.folder || "");
-          // Auto-create recovery key on first visit to Step 4 if not set yet, matching macOS polish.
           if (res && !res.recovery_key_set && !recoveryKey) {
             setBackupBusy(true);
             api<{ recovery_key: string }>("POST", "homestead:createRecoveryKey", {})
@@ -198,9 +208,9 @@ export function WelcomeWizardView({ query }: { query?: string }) {
     }
   }, [step, invite, me?.principal, recoveryKey]);
 
-  // Live phone-connected polling on Step 3
+  // Live phone-connected polling on Step 4
   useEffect(() => {
-    if (step !== 3 || phoneConnectedDevice) return;
+    if (step !== 4 || phoneConnectedDevice) return;
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -208,7 +218,11 @@ export function WelcomeWizardView({ query }: { query?: string }) {
       try {
         const res = await api<any>("GET", "homestead/onboarding-events");
         if (cancelled) return;
-        const sessions: any[] = Array.isArray(res?.sessions) ? res.sessions : [];
+        const sessions: any[] = Array.isArray(res?.recent_sessions)
+          ? res.recent_sessions
+          : Array.isArray(res?.sessions)
+            ? res.sessions
+            : [];
         const ids = new Set<string>(sessions.map((s) => String(s.id || s.token_id || "")).filter(Boolean));
         if (baselineSessionsRef.current === null) {
           baselineSessionsRef.current = ids;
@@ -219,7 +233,7 @@ export function WelcomeWizardView({ query }: { query?: string }) {
           return id && !baselineSessionsRef.current!.has(id);
         });
         if (newlyJoined) {
-          setPhoneConnectedDevice(newlyJoined.device_name || "Your phone");
+          setPhoneConnectedDevice(newlyJoined.display_name || newlyJoined.device_name || "Your phone");
           toast.success("Phone connected!");
           desktopBridge.notifyStateChanged();
         }
@@ -282,7 +296,6 @@ export function WelcomeWizardView({ query }: { query?: string }) {
       await refreshHomestead();
       const updated = await api("GET", "homestead/tailscale").catch(() => null);
       setTailscale(updated);
-      // Refresh invite so QR uses the new Tailscale HTTPS origin.
       if (me?.principal) {
         const personId = me.principal.replace(/^people\//, "");
         const fresh = await api("POST", "invites", { person: `people/${personId}`, max_devices: 3 });
@@ -446,8 +459,8 @@ export function WelcomeWizardView({ query }: { query?: string }) {
         </Button>
       </div>
 
-      {/* Unified 4-step stepper */}
-      <div className="flex items-center gap-2">
+      {/* Unified 5-step stepper */}
+      <div className="flex items-center gap-1.5 sm:gap-2">
         {ALL_STEPS.map((s) => {
           const active = s.n === step;
           const done = s.n < step;
@@ -552,20 +565,46 @@ export function WelcomeWizardView({ query }: { query?: string }) {
               ))}
             </div>
 
-            <p className="text-xs text-muted-foreground">
-              Want something tailored to your family? You can describe and build custom apps anytime in{" "}
-              <strong className="font-medium text-foreground">App Studio</strong>.
-            </p>
-
             <div className="flex justify-end pt-1">
-              <Button onClick={() => goToStep(3)}>Next: Connect your phone</Button>
+              <Button onClick={() => goToStep(3)}>Next: Connect AI assistant</Button>
             </div>
           </CardContent>
         </Card>
       )}
 
-      {/* Step 3: Connect Phone & Invite Family */}
+      {/* Step 3: Connect your AI assistant */}
       {step === 3 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-lg">
+              <Bot className="size-5 text-primary" />
+              Connect your AI assistant
+            </CardTitle>
+            <CardDescription>
+              Connect once so App Studio is ready to build and customize family apps without asking
+              again. You can skip this and connect anytime in Settings.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <AgentConnectPanel
+              harnessInfo={agentInfo}
+              onChange={(updated) => setAgentInfo(updated)}
+              variant="wizard"
+            />
+            <div className="flex justify-between pt-2">
+              <Button type="button" variant="outline" onClick={() => goToStep(2)}>
+                Back
+              </Button>
+              <Button type="button" onClick={() => goToStep(4)}>
+                {agentInfo?.default_agent ? "Next: Connect your phone" : "Skip for now"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Step 4: Connect Phone & Invite Family */}
+      {step === 4 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-lg">
@@ -628,13 +667,12 @@ export function WelcomeWizardView({ query }: { query?: string }) {
             ) : (
               <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
                 <p>
-                  Right now your Homestead is only reachable on this computer. Turn on Tailscale or a
-                  front door so phones can connect.
+                  Right now your Homestead is only reachable on this computer. Turn on Tailscale or
+                  remote access so phones can connect.
                 </p>
               </div>
             )}
 
-            {/* Tailscale one-click if detected and inactive */}
             {tailscale?.running && !tailscale?.active && tailscale?.origin && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-accent/40 p-3.5">
                 <div className="text-sm">
@@ -673,17 +711,17 @@ export function WelcomeWizardView({ query }: { query?: string }) {
             </div>
 
             <div className="flex justify-between pt-1">
-              <Button variant="outline" onClick={() => goToStep(2)}>
+              <Button variant="outline" onClick={() => goToStep(3)}>
                 Back
               </Button>
-              <Button onClick={() => goToStep(4)}>Next: Backups &amp; recovery</Button>
+              <Button onClick={() => goToStep(5)}>Next: Backups &amp; recovery</Button>
             </div>
           </CardContent>
         </Card>
       )}
 
-      {/* Step 4: Safety Net (Backups, Cloud Folders, Recovery Key, Passkey / Launch at Login) */}
-      {step === 4 && (
+      {/* Step 5: Safety Net */}
+      {step === 5 && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-lg">
@@ -696,7 +734,6 @@ export function WelcomeWizardView({ query }: { query?: string }) {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
-            {/* Recovery Key */}
             <div className="space-y-3">
               <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                 Emergency recovery key
@@ -771,7 +808,6 @@ export function WelcomeWizardView({ query }: { query?: string }) {
               )}
             </div>
 
-            {/* Cloud / Local Backup Folder */}
             <div className="space-y-2.5 border-t border-border pt-4">
               <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                 Daily backup folder
@@ -851,7 +887,6 @@ export function WelcomeWizardView({ query }: { query?: string }) {
               )}
             </div>
 
-            {/* Optional Passkey (web secure context) or Launch at Login (macOS desktop) */}
             {(isDesktop || passkeysOk) && (
               <div className="space-y-3 border-t border-border pt-4">
                 {isDesktop && (
@@ -907,7 +942,7 @@ export function WelcomeWizardView({ query }: { query?: string }) {
             )}
 
             <div className="flex justify-between pt-2">
-              <Button variant="outline" onClick={() => goToStep(3)}>
+              <Button variant="outline" onClick={() => goToStep(4)}>
                 Back
               </Button>
               <Button onClick={() => finish(true)} disabled={Boolean(recoveryKey && !confirmed)}>

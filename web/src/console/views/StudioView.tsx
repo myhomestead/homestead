@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
@@ -8,6 +8,7 @@ import {
   Send,
   Sparkles,
   Square,
+  X,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -15,6 +16,11 @@ import { api } from "@/lib/api";
 import { when, words } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
+import {
+  AgentConnectPanel,
+  type AgentHarnessInfo,
+  type AgentHarnessesResponse,
+} from "../components/AgentConnectPanel";
 import { PageHeader } from "@/components/shared/page-header";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -24,15 +30,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 
 export interface AgentRunEvent {
   seq?: number;
@@ -67,19 +64,7 @@ export interface AgentRun {
   [key: string]: any;
 }
 
-export interface AgentHarness {
-  id: string;
-  display_name?: string;
-  runnable?: boolean;
-  installed?: boolean;
-  version?: string;
-  binary_path?: string;
-  configured_path?: string;
-  protocol?: string;
-  mode?: string;
-  note?: string;
-  install_hint?: string;
-}
+export type AgentHarness = AgentHarnessInfo;
 
 export function promptForAgentTask(task: { id?: string; title?: string }): string {
   const id = task.id || "";
@@ -101,7 +86,7 @@ export function taskKindLabel(kind?: string): string {
 
 export function harnessDisplayName(id?: string): string {
   const map: Record<string, string> = {
-    homestead_ai: "Homestead AI",
+    chatgpt: "ChatGPT",
     codex: "OpenAI Codex",
     gemini: "Google Gemini CLI",
     claude: "Claude",
@@ -142,6 +127,22 @@ export function studioMilestoneForTool(toolName?: string): { key: string; label:
   if (t.includes("validate_app")) return { key: "validate", label: "Checked with steward" };
   if (t.includes("propose_app") || t.includes("propose_binding")) return { key: "propose", label: "Submitted proposal" };
   return null;
+}
+
+function liveToolActivityLabel(toolName?: string): string {
+  const t = String(toolName || "").toLowerCase();
+  if (t.includes("read_docs")) return "Reading Homestead guide…";
+  if (t.includes("describe_homestead") || t.includes("list_schemas")) return "Checking household schemas…";
+  if (t.includes("get_example")) return "Inspecting starter example…";
+  if (t.includes("get_app_files") || t.includes("get_registry_app_files")) return "Reading app source files…";
+  if (t.includes("create_sandbox")) return "Creating sandbox…";
+  if (t.includes("sandbox_install")) return "Installing draft in sandbox…";
+  if (t.includes("sandbox_patch_files")) return "Updating sandbox files…";
+  if (t.includes("sandbox_preview")) return "Generating live preview…";
+  if (t.includes("sandbox_call") || t.includes("sandbox_run_handler")) return "Testing in sandbox…";
+  if (t.includes("validate_app")) return "Checking with steward…";
+  if (t.includes("propose_app") || t.includes("propose_binding") || t === "propose") return "Submitting proposal…";
+  return toolName ? `Running ${toolName}…` : "Working…";
 }
 
 export async function streamAgentRun(
@@ -418,54 +419,17 @@ const STUDIO_ROLES = [
   { id: "people/june", label: "Guest" },
 ] as const;
 
-const STUDIO_MODES = [
-  {
-    id: "build",
-    label: "Build a new app",
-    placeholder: 'e.g. "A family recipe book with tags, prep time, and a weekly meal plan view"',
-  },
-  {
-    id: "change",
-    label: "Change an existing app",
-    placeholder: 'e.g. "Add a filter by person and highlight overdue items in red"',
-  },
-  {
-    id: "remix",
-    label: "Remix an app",
-    placeholder: 'e.g. "Turn this grocery list into a camping packing checklist with gear categories"',
-  },
-  {
-    id: "mesh",
-    label: "Connect two apps",
-    placeholder: 'e.g. "When I add a meal to Meal Planner, automatically add its ingredients to Grocery List"',
-  },
-] as const;
+const STUDIO_IDEAS = [
+  "Family recipe box with tags, prep time, and servings",
+  "Track household chores with a weekly rotation",
+  "Reading list with ratings and notes",
+];
 
-type StudioModeId = (typeof STUDIO_MODES)[number]["id"];
-
-const CHIPS_BY_MODE: Record<StudioModeId, string[]> = {
-  build: [
-    "Track household chores with weekly rotation",
-    "Family recipe box with tags & servings",
-    "Reading list with ratings and notes",
-    "Use Homestead AI to summarize notes",
-  ],
-  change: [
-    "Add search and category filter",
-    "Make the layout cleaner on mobile phones",
-    "Add an export or print-friendly view",
-    "Fix a layout or data bug",
-  ],
-  remix: [
-    "Turn Grocery List into a Camping Packing List",
-    "Customize fields and categories for our family",
-    "Add a shared guest view for relatives",
-  ],
-  mesh: [
-    "Connect two apps that track similar items",
-    "Auto-create records in one app when another changes",
-  ],
-};
+const CHANGE_IDEAS = [
+  "Add search and category filter",
+  "Make the layout cleaner on mobile phones",
+  "Add a print-friendly view",
+];
 
 function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
   const { refreshBadges } = useHomestead();
@@ -488,6 +452,18 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
     return map;
   });
   const [error, setError] = useState(initialRun.error || "");
+  const [activeTool, setActiveTool] = useState<string | null>(null);
+  const [toolErrors, setToolErrors] = useState<string[]>(() => {
+    const errs: string[] = [];
+    for (const ev of initialRun.events || []) {
+      if (ev.kind === "tool" && ev.status === "error" && ev.text) {
+        errs.push(ev.tool ? `${ev.tool}: ${ev.text}` : ev.text);
+      } else if (ev.kind === "permission" && ev.status === "rejected" && ev.text) {
+        errs.push(ev.text);
+      }
+    }
+    return errs.slice(-5);
+  });
   const [proposals, setProposals] = useState<string[]>(
     Array.isArray(initialRun.proposals) ? [...initialRun.proposals] : [],
   );
@@ -574,13 +550,23 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
         if (evKind === "user_message" && data?.text) {
           liveTextRef.current = "";
           setLiveAssistantText("");
+          setToolErrors([]);
           setMessages((prev) => [...prev, { role: "user", text: data.text }]);
         } else if (evKind === "delta" && data?.text) {
           liveTextRef.current += data.text;
           setLiveAssistantText(liveTextRef.current);
         } else if (evKind === "tool" && data?.tool) {
+          if (data.status === "in_progress" || data.status === "started") {
+            setActiveTool(liveToolActivityLabel(data.tool));
+          } else {
+            setActiveTool(null);
+          }
+          if (data.status === "error" || data.status === "failed") {
+            const msg = data.text ? `${data.tool}: ${data.text}` : `${data.tool} failed`;
+            setToolErrors((prev) => (prev.includes(msg) ? prev : [...prev, msg].slice(-5)));
+          }
           const m = studioMilestoneForTool(data.tool);
-          if (m) {
+          if (m && data.status !== "error" && data.status !== "failed") {
             const done = data.status === "completed" || data.status === "allowed";
             setMilestones((prev) => {
               const next = new Map(prev);
@@ -589,8 +575,21 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
               return next;
             });
           }
+          const detail = data?.detail && typeof data.detail === "object" ? data.detail : null;
+          if (detail) {
+            if (detail.sandbox_id) setSandboxId(detail.sandbox_id);
+            if (detail.preview_app_id) setPreviewAppId(detail.preview_app_id);
+            if (detail.preview_url) setPreviewUrl(detail.preview_url, true);
+            if (detail.proposal) {
+              setProposals((prev) => (prev.includes(detail.proposal) ? prev : [...prev, detail.proposal]));
+            }
+          }
           const t = String(data.tool).toLowerCase();
-          if (data.status === "completed" && (t.includes("sandbox_install") || t.includes("sandbox_patch_files"))) {
+          if (
+            data.status === "completed" &&
+            !detail?.preview_url &&
+            (t.includes("sandbox_install") || t.includes("sandbox_patch_files"))
+          ) {
             api<AgentRun>("GET", `agent-runs/${encodeURIComponent(initialRun.id)}`)
               .then((snap) => {
                 if (!snap) return;
@@ -605,9 +604,12 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
               })
               .catch(() => {});
           }
+        } else if (evKind === "permission" && data?.status === "rejected" && data?.text) {
+          setToolErrors((prev) => (prev.includes(data.text) ? prev : [...prev, data.text].slice(-5)));
         } else if (evKind === "status" && data?.status) {
           setRunState(data.status);
         } else if (evKind === "turn_done" || evKind === "done" || evKind === "error" || evKind === "snapshot") {
+          setActiveTool(null);
           if (liveTextRef.current) {
             const committed = liveTextRef.current;
             liveTextRef.current = "";
@@ -743,12 +745,28 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
                   {liveAssistantText}
                 </div>
               )}
-              {messages.length === 0 && !liveAssistantText && (
+              {(runState === "starting" || runState === "running") && (
+                <div className="inline-flex items-center gap-2 self-start rounded-md px-1 py-1 text-xs text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin" />
+                  <span>{activeTool || "Working in Homestead…"}</span>
+                </div>
+              )}
+              {messages.length === 0 && !liveAssistantText && runState !== "starting" && runState !== "running" && (
                 <p className="py-8 text-center text-sm text-muted-foreground">
                   Waiting for the assistant to start…
                 </p>
               )}
             </div>
+
+            {toolErrors.length > 0 && (
+              <Alert variant="destructive">
+                <AlertDescription className="space-y-1 text-xs">
+                  {toolErrors.map((msg, idx) => (
+                    <div key={`${msg}-${idx}`}>{msg}</div>
+                  ))}
+                </AlertDescription>
+              </Alert>
+            )}
 
             {error && (
               <Alert variant="destructive">
@@ -886,11 +904,6 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
 
   const params = useMemo(() => new URLSearchParams(query || ""), [query]);
   const initialModeParam = params.get("mode") || "build";
-  const initialMode: StudioModeId = (["build", "change", "remix", "mesh"] as const).includes(
-    initialModeParam as StudioModeId,
-  )
-    ? (initialModeParam as StudioModeId)
-    : "build";
   const preApp = params.get("app") || "";
   const preSourceParam = params.get("source") || "";
   const prePath = params.get("path") || "";
@@ -898,27 +911,45 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
 
   const [loading, setLoading] = useState(true);
   const [installedApps, setInstalledApps] = useState<any[]>([]);
-  const [registryApps, setRegistryApps] = useState<any[]>([]);
-  const [harnessInfo, setHarnessInfo] = useState<{ via_front_door?: boolean; harnesses?: AgentHarness[] }>({
+  const [harnessInfo, setHarnessInfo] = useState<AgentHarnessesResponse>({
     via_front_door: false,
+    default_agent: null,
+    connected_mcp_count: 0,
     harnesses: [],
   });
   const [recentRuns, setRecentRuns] = useState<AgentRun[]>([]);
   const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
 
-  // Launcher form state
-  const [mode, setMode] = useState<StudioModeId>(initialMode);
-  const [selectedApp, setSelectedApp] = useState("");
-  const [remixDataMode, setRemixDataMode] = useState<"new_app" | "keep_data">("new_app");
+  // Minimal composer state
+  const [targetApp, setTargetApp] = useState<{
+    id: string;
+    mode: "change" | "remix";
+    source: string;
+  } | null>(() =>
+    preApp
+      ? {
+          id: preApp,
+          mode: initialModeParam === "remix" ? "remix" : "change",
+          source: preSourceParam || "installed",
+        }
+      : null,
+  );
   const [prompt, setPrompt] = useState(() => prePrompt || (prePath ? `On page ${prePath}: ` : ""));
-  const [selectedHarness, setSelectedHarness] = useState("");
-  const [submitting, setSubmitting] = useState<"live" | "queue" | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
   const [queuedTask, setQueuedTask] = useState<any>(null);
 
   useEffect(() => {
-    setMode(initialMode);
-  }, [initialMode]);
+    if (preApp) {
+      setTargetApp({
+        id: preApp,
+        mode: initialModeParam === "remix" ? "remix" : "change",
+        source: preSourceParam || "installed",
+      });
+    } else {
+      setTargetApp(null);
+    }
+  }, [preApp, initialModeParam, preSourceParam]);
 
   useEffect(() => {
     if (prePrompt) setPrompt(prePrompt);
@@ -932,38 +963,35 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
 
     Promise.all([
       api<{ results?: any[] }>("GET", "apps").catch(() => ({ results: [] })),
-      isAdmin ? api<{ apps?: any[] }>("GET", "registry").catch(() => ({ apps: [] })) : Promise.resolve({ apps: [] }),
       isAdmin
-        ? api<{ via_front_door?: boolean; harnesses?: AgentHarness[] }>("GET", "homestead/agent-harnesses").catch(
-            () => ({ via_front_door: false, harnesses: [] }),
-          )
-        : Promise.resolve({ via_front_door: false, harnesses: [] }),
+        ? api<AgentHarnessesResponse>("GET", "homestead/agent-harnesses").catch(() => ({
+            via_front_door: false,
+            default_agent: null,
+            connected_mcp_count: 0,
+            harnesses: [],
+          }))
+        : Promise.resolve({
+            via_front_door: false,
+            default_agent: null,
+            connected_mcp_count: 0,
+            harnesses: [],
+          }),
       isAdmin
         ? api<{ agent_runs?: AgentRun[]; results?: AgentRun[] }>("GET", "agent-runs").catch(() => ({
             agent_runs: [],
           }))
         : Promise.resolve({ agent_runs: [] }),
       runId ? api<AgentRun>("GET", `agent-runs/${encodeURIComponent(runId)}`).catch(() => null) : Promise.resolve(null),
-    ]).then(([appsRes, regRes, hInfo, runsRes, runRes]) => {
+    ]).then(([appsRes, hInfo, runsRes, runRes]) => {
       if (cancelled) return;
       const inst = (appsRes.results || []).filter((a: any) => a.version);
-      const reg = (regRes.apps || []).filter((a: any) => a.kind !== "native");
       const runs = Array.isArray((runsRes as any).agent_runs)
         ? (runsRes as any).agent_runs
         : (runsRes as any).results || [];
       setInstalledApps(inst);
-      setRegistryApps(reg);
-      setHarnessInfo(hInfo || { via_front_door: false, harnesses: [] });
+      setHarnessInfo(hInfo || { via_front_door: false, default_agent: null, harnesses: [] });
       setRecentRuns(runs);
       setActiveRun(runRes);
-
-      const runnable = (hInfo?.harnesses || []).filter(
-        (x: AgentHarness) =>
-          x.runnable && (x.id === "homestead_ai" || x.id === "codex" || x.id === "gemini"),
-      );
-      if (runnable.length > 0) {
-        setSelectedHarness((prev) => prev || runnable[0].id);
-      }
       setLoading(false);
     });
 
@@ -972,47 +1000,11 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
     };
   }, [isAdmin, runId]);
 
-  const runnableHarnesses = useMemo(
-    () =>
-      (harnessInfo.harnesses || []).filter(
-        (x) => x.runnable && (x.id === "homestead_ai" || x.id === "codex" || x.id === "gemini"),
-      ),
-    [harnessInfo.harnesses],
-  );
-
-  // Sync default app selection when mode or loaded apps change
-  useEffect(() => {
-    const preSource = preSourceParam || (installedApps.some((a) => a.id === preApp) ? "installed" : "registry");
-    if (mode === "change") {
-      if (preApp && installedApps.some((a) => a.id === preApp)) {
-        setSelectedApp(`installed:${preApp}`);
-      } else if (installedApps.length > 0) {
-        setSelectedApp((prev) =>
-          prev.startsWith("installed:") && installedApps.some((a) => `installed:${a.id}` === prev)
-            ? prev
-            : `installed:${installedApps[0].id}`,
-        );
-      } else {
-        setSelectedApp("");
-      }
-    } else if (mode === "remix") {
-      if (preApp) {
-        setSelectedApp(`${preSource}:${preApp}`);
-      } else if (installedApps.length > 0) {
-        setSelectedApp((prev) => prev || `installed:${installedApps[0].id}`);
-      } else if (registryApps.length > 0) {
-        setSelectedApp((prev) => prev || `registry:${registryApps[0].id}`);
-      } else {
-        setSelectedApp("");
-      }
-    }
-  }, [mode, installedApps, registryApps, preApp, preSourceParam]);
-
   if (loading) {
     return (
       <div className="space-y-4">
         <Skeleton className="h-9 w-48" />
-        <Skeleton className="h-64 w-full" />
+        <Skeleton className="h-56 w-full" />
       </div>
     );
   }
@@ -1021,50 +1013,38 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
     return <ActiveStudioSession key={activeRun.id} initialRun={activeRun} />;
   }
 
-  const buildComposedPrompt = () => {
-    const idea = prompt.trim();
-    if (!idea) throw new Error("Describe what you want first.");
-    const selVal = selectedApp || "";
-    const [srcKind, appId] = selVal.includes(":") ? selVal.split(":", 2) : ["installed", selVal];
+  const defaultAgent = harnessInfo.default_agent || null;
+  const hasMcpAssistant = (harnessInfo.connected_mcp_count || 0) > 0;
+  const needsSetup = isAdmin && !defaultAgent && !hasMcpAssistant && !harnessInfo.via_front_door;
+  const targetAppDisplay = targetApp
+    ? installedApps.find((a) => a.id === targetApp.id)?.display_name || targetApp.id
+    : null;
 
-    if (mode === "change") {
-      if (!appId) throw new Error("Choose an installed app to change.");
-      return {
-        mode: "change",
-        appId,
-        taskKind: "change_app",
-        title: `Change ${appId}: ${idea.slice(0, 120)}`,
-        context: { app_id: appId, ...(prePath ? { path: prePath } : {}) },
-        prompt: `Change the installed app "${appId}": ${idea}`,
-      };
-    }
-    if (mode === "remix") {
-      if (!appId) throw new Error("Choose an app to remix.");
+  const composeSpec = () => {
+    const idea = prompt.trim();
+    if (!idea) throw new Error("Describe what you'd like to build or change first.");
+    if (targetApp?.mode === "remix") {
       const srcNote =
-        srcKind === "registry"
-          ? `Fetch it from the App Registry using get_registry_app_files("${appId}").`
-          : `Read its current files using get_app_files("${appId}").`;
-      const dataNote =
-        remixDataMode === "keep_data"
-          ? "Keep our existing data accessible by reusing or binding to the existing collection."
-          : "Fork this as a separate new app with a fresh lowercase id and set manifest.remixed_from.";
+        targetApp.source === "registry"
+          ? `Fetch it from the App Registry using get_registry_app_files("${targetApp.id}").`
+          : `Read its current files using get_app_files("${targetApp.id}").`;
       return {
         mode: "remix",
-        appId,
+        appId: targetApp.id,
         taskKind: "remix_app",
-        title: `Remix ${appId}: ${idea.slice(0, 120)}`,
-        context: { source_app: appId, source: srcKind, remix_mode: remixDataMode },
-        prompt: `Remix the app "${appId}": ${idea}\n\n${srcNote} ${dataNote}`,
+        title: `Remix ${targetApp.id}: ${idea.slice(0, 120)}`,
+        context: { source_app: targetApp.id, source: targetApp.source },
+        prompt: `Remix the app "${targetApp.id}": ${idea}\n\n${srcNote} Fork this as a new app with a fresh lowercase id and set manifest.remixed_from unless keeping existing data makes more sense.`,
       };
     }
-    if (mode === "mesh") {
+    if (targetApp) {
       return {
-        mode: "mesh",
-        appId: null,
-        taskKind: "mesh_schemas",
-        title: idea.slice(0, 140),
-        context: {},
-        prompt: `Connect apps on our Homestead: ${idea}`,
+        mode: "change",
+        appId: targetApp.id,
+        taskKind: "change_app",
+        title: `Change ${targetApp.id}: ${idea.slice(0, 120)}`,
+        context: { app_id: targetApp.id, ...(prePath ? { path: prePath } : {}) },
+        prompt: `Change the installed app "${targetApp.id}": ${idea}`,
       };
     }
     return {
@@ -1073,286 +1053,219 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
       taskKind: "build_app",
       title: idea.slice(0, 140),
       context: {},
-      prompt: `Build a new Homestead app: ${idea}`,
+      prompt: idea,
     };
   };
 
-  const handleOpenLiveSession = async () => {
+  const handleSubmit = async (e?: FormEvent) => {
+    e?.preventDefault();
     setFormError("");
     setQueuedTask(null);
-    let spec: ReturnType<typeof buildComposedPrompt>;
+    let spec: ReturnType<typeof composeSpec>;
     try {
-      spec = buildComposedPrompt();
-    } catch (e: any) {
-      setFormError(e?.message || String(e));
+      spec = composeSpec();
+    } catch (err: any) {
+      setFormError(err?.message || String(err));
       return;
     }
-    setSubmitting("live");
+
+    setSubmitting(true);
     try {
-      const harness = runnableHarnesses.length > 1 ? selectedHarness : runnableHarnesses[0].id;
-      const started = await api<AgentRun>("POST", "agent-runs", {
-        harness,
-        prompt: spec.prompt,
-        interactive: true,
-        mode: spec.mode,
-        app_id: spec.appId || undefined,
-      });
-      navigate(`/studio/${encodeURIComponent(started.id)}`);
-    } catch (e: any) {
-      setFormError(e?.message || String(e));
+      if (defaultAgent) {
+        const started = await api<AgentRun>("POST", "agent-runs", {
+          prompt: spec.prompt,
+          interactive: true,
+          mode: spec.mode,
+          app_id: spec.appId || undefined,
+        });
+        navigate(`/studio/${encodeURIComponent(started.id)}`);
+      } else {
+        const created = await api("POST", "agent-tasks", {
+          kind: spec.taskKind,
+          title: spec.title,
+          detail: spec.prompt,
+          context: spec.context,
+        });
+        setQueuedTask(created);
+        setPrompt("");
+        toast.success(`Sent "${created.title}" to your assistant`);
+      }
+    } catch (err: any) {
+      setFormError(err?.message || String(err));
     } finally {
-      setSubmitting(null);
+      setSubmitting(false);
     }
   };
 
-  const handleQueueTask = async () => {
-    setFormError("");
-    setQueuedTask(null);
-    let spec: ReturnType<typeof buildComposedPrompt>;
-    try {
-      spec = buildComposedPrompt();
-    } catch (e: any) {
-      setFormError(e?.message || String(e));
-      return;
-    }
-    setSubmitting("queue");
-    try {
-      const created = await api("POST", "agent-tasks", {
-        kind: spec.taskKind,
-        title: spec.title,
-        detail: spec.prompt,
-        context: spec.context,
-      });
-      setQueuedTask(created);
-      toast.success(`Queued "${created.title}" for your assistant`);
-    } catch (e: any) {
-      setFormError(e?.message || String(e));
-    } finally {
-      setSubmitting(null);
-    }
-  };
-
-  const currentModeMeta = STUDIO_MODES.find((m) => m.id === mode) || STUDIO_MODES[0];
+  const chips = targetApp ? CHANGE_IDEAS : STUDIO_IDEAS;
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="App Studio"
-        description="Build new apps, customize installed ones, or remix community apps in a live sandbox before installing."
+        description="Describe what you want to build or change — your assistant tests it in a private sandbox before you approve."
       />
 
-      <Card>
-        <CardContent className="space-y-4 pt-6">
-          {/* Mode picker */}
-          <div className="flex flex-wrap gap-2">
-            {STUDIO_MODES.map((m) => (
-              <Button
-                key={m.id}
-                type="button"
-                size="sm"
-                variant={mode === m.id ? "default" : "outline"}
-                onClick={() => setMode(m.id)}
-              >
-                {m.label}
-              </Button>
-            ))}
-          </div>
-
-          {/* App picker for change / remix */}
-          {mode === "change" && (
-            <div className="space-y-1.5">
-              <Label htmlFor="studio-app-select">Which installed app?</Label>
-              <Select
-                value={selectedApp || undefined}
-                onValueChange={setSelectedApp}
-                disabled={installedApps.length === 0}
-              >
-                <SelectTrigger id="studio-app-select" className="w-full">
-                  <SelectValue placeholder="No installed apps yet" />
-                </SelectTrigger>
-                <SelectContent>
-                  {installedApps.map((a) => (
-                    <SelectItem key={a.id} value={`installed:${a.id}`}>
-                      {a.display_name} ({a.id} v{a.version})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          )}
-
-          {mode === "remix" && (
-            <>
-              <div className="space-y-1.5">
-                <Label htmlFor="studio-remix-select">Which app do you want to remix?</Label>
-                <Select
-                  value={selectedApp || undefined}
-                  onValueChange={setSelectedApp}
-                  disabled={installedApps.length === 0 && registryApps.length === 0}
-                >
-                  <SelectTrigger id="studio-remix-select" className="w-full">
-                    <SelectValue placeholder="Choose an app to remix…" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {installedApps.length > 0 && (
-                      <SelectGroup>
-                        <SelectLabel>Installed on your Homestead</SelectLabel>
-                        {installedApps.map((a) => (
-                          <SelectItem key={`installed:${a.id}`} value={`installed:${a.id}`}>
-                            {a.display_name} ({a.id})
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    )}
-                    {registryApps.length > 0 && (
-                      <SelectGroup>
-                        <SelectLabel>App Registry</SelectLabel>
-                        {registryApps.map((r) => (
-                          <SelectItem key={`registry:${r.id}`} value={`registry:${r.id}`}>
-                            {r.display_name} ({r.id})
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    )}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="studio-remix-data">How should the remix handle data?</Label>
-                <Select
-                  value={remixDataMode}
-                  onValueChange={(v) => setRemixDataMode(v as "new_app" | "keep_data")}
-                >
-                  <SelectTrigger id="studio-remix-data" className="w-full">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="new_app">
-                      Start fresh as a new app (fork with a new id)
-                    </SelectItem>
-                    <SelectItem value="keep_data">
-                      Keep my existing data (share or bind to the existing collection)
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </>
-          )}
-
-          {/* Prompt textarea */}
-          <div className="space-y-1.5">
-            <Label htmlFor="studio-prompt">What would you like to do?</Label>
-            <Textarea
-              id="studio-prompt"
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder={currentModeMeta.placeholder}
-              className="min-h-[110px]"
+      {needsSetup ? (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-lg">Connect your AI assistant</CardTitle>
+            <CardDescription>
+              Connect once with one click and App Studio will be ready every time you open it.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <AgentConnectPanel
+              harnessInfo={harnessInfo}
+              onChange={(updated) => setHarnessInfo(updated)}
+              variant="inline"
             />
-          </div>
-
-          {/* Quick suggestion chips */}
-          <div className="flex flex-wrap gap-1.5">
-            {(CHIPS_BY_MODE[mode] || []).map((text) => (
-              <button
-                key={text}
-                type="button"
-                onClick={() => setPrompt(text)}
-                className="rounded-full border border-border bg-muted/50 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              >
-                {text}
-              </button>
-            ))}
-          </div>
-
-          {/* Harness selector when multiple are available */}
-          {runnableHarnesses.length > 1 && (
-            <div className="space-y-1.5">
-              <Label htmlFor="studio-harness">AI builder</Label>
-              <Select value={selectedHarness} onValueChange={setSelectedHarness}>
-                <SelectTrigger id="studio-harness" className="w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {runnableHarnesses.map((hr) => (
-                    <SelectItem key={hr.id} value={hr.id}>
-                      {harnessDisplayName(hr.id)}
-                      {hr.version ? ` (${hr.version})` : ""}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          )}
-
-          {/* Action buttons */}
-          <div className="flex flex-wrap gap-2">
-            {runnableHarnesses.length > 0 && (
-              <Button type="button" disabled={submitting !== null} onClick={handleOpenLiveSession}>
-                {submitting === "live" && <Loader2 className="mr-1.5 size-4 animate-spin" />}
-                <Sparkles className="mr-1.5 size-4" />
-                Open live session (
-                {runnableHarnesses.length > 1
-                  ? harnessDisplayName(selectedHarness)
-                  : harnessDisplayName(runnableHarnesses[0].id)}
-                )
-              </Button>
-            )}
-            <Button
-              type="button"
-              variant={runnableHarnesses.length > 0 ? "outline" : "default"}
-              disabled={submitting !== null}
-              onClick={handleQueueTask}
-            >
-              {submitting === "queue" && <Loader2 className="mr-1.5 size-4 animate-spin" />}
-              {runnableHarnesses.length > 0
-                ? "Queue for Claude / MCP instead"
-                : "Queue & copy prompt (Claude / MCP)"}
-            </Button>
-          </div>
-
-          {!runnableHarnesses.length && isAdmin && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-accent/40 p-3.5 text-sm">
-              <div className="space-y-0.5">
-                <div className="font-medium text-foreground">
-                  Turn on built-in live sessions in one minute
+          </CardContent>
+        </Card>
+      ) : (
+        <Card>
+          <CardContent className="pt-6">
+            <form onSubmit={handleSubmit} className="space-y-4">
+              {targetApp && (
+                <div className="flex items-center gap-2">
+                  <Badge variant="secondary" className="gap-1.5 py-1 pr-1.5 pl-2.5 text-xs">
+                    <span>
+                      {targetApp.mode === "remix" ? "Remixing" : "Changing"}:{" "}
+                      <strong>{targetAppDisplay}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Clear ${targetAppDisplay}`}
+                      onClick={() => setTargetApp(null)}
+                      className="rounded-full p-0.5 hover:bg-muted"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </Badge>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  Sign in with ChatGPT, pick a local Ollama/LM Studio model, or add an API key to
-                  build apps live right here — or queue a prompt above for Claude over MCP.
-                </p>
+              )}
+
+              <div className="space-y-1.5">
+                <Label htmlFor="studio-prompt">
+                  {targetApp
+                    ? `What would you like to change in ${targetAppDisplay}?`
+                    : "What would you like to build or change?"}
+                </Label>
+                <Textarea
+                  id="studio-prompt"
+                  name="prompt"
+                  value={prompt}
+                  onChange={(e) => {
+                    setPrompt(e.target.value);
+                    if (formError) setFormError("");
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !submitting) {
+                      e.preventDefault();
+                      handleSubmit();
+                    }
+                  }}
+                  placeholder={
+                    targetApp
+                      ? 'e.g. "Add search and a filter by person"'
+                      : 'e.g. "A family recipe book with tags, prep time, and a weekly meal plan"'
+                  }
+                  className="min-h-[110px]"
+                  autoFocus
+                />
               </div>
-              <Button size="sm" asChild>
-                <a href="#/settings?tab=ai">Set up AI in Settings</a>
-              </Button>
-            </div>
-          )}
 
-          {formError && (
-            <Alert variant="destructive">
-              <AlertDescription>{formError}</AlertDescription>
-            </Alert>
-          )}
+              <div className="flex flex-wrap gap-1.5">
+                {chips.map((text) => (
+                  <button
+                    key={text}
+                    type="button"
+                    onClick={() => setPrompt(text)}
+                    className="rounded-full border border-border bg-muted/50 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    {text}
+                  </button>
+                ))}
+              </div>
 
-          {queuedTask && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3.5 py-2.5 text-sm">
-              <span>Queued &ldquo;{queuedTask.title}&rdquo; for your assistant.</span>
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => copyToClipboard(promptForAgentTask(queuedTask), "Prompt copied to clipboard")}
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                Copy prompt (Claude / MCP)
-              </Button>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+              {formError && (
+                <Alert variant="destructive" role="alert">
+                  <AlertDescription>{formError}</AlertDescription>
+                </Alert>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <Button type="submit" disabled={submitting}>
+                  {submitting ? (
+                    <Loader2 className="mr-1.5 size-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="mr-1.5 size-4" />
+                  )}
+                  {targetApp ? "Apply changes" : "Build"}
+                </Button>
+
+                {isAdmin && (
+                  <p className="text-xs text-muted-foreground">
+                    {defaultAgent ? (
+                      <>
+                        Using <strong className="font-medium text-foreground">{harnessDisplayName(defaultAgent)}</strong>
+                        {defaultAgent === "codex" || defaultAgent === "gemini"
+                          ? " (local CLI on this computer)"
+                          : ""}{" "}
+                        ·{" "}
+                        <a
+                          href="#/settings?tab=ai"
+                          className="underline underline-offset-4 hover:text-foreground"
+                        >
+                          Change
+                        </a>
+                      </>
+                    ) : harnessInfo.via_front_door ? (
+                      "Sending to your connected MCP assistant (live sessions run at home)."
+                    ) : (
+                      <>
+                        Sending to your connected MCP assistant ·{" "}
+                        <a
+                          href="#/settings?tab=ai"
+                          className="underline underline-offset-4 hover:text-foreground"
+                        >
+                          Settings
+                        </a>
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
+
+              {queuedTask && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3.5 py-2.5 text-sm"
+                >
+                  <span>Queued &ldquo;{queuedTask.title}&rdquo; for your assistant.</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      copyToClipboard(promptForAgentTask(queuedTask), "Prompt copied to clipboard")
+                    }
+                  >
+                    <Copy className="mr-1.5 size-3.5" />
+                    Copy prompt
+                  </Button>
+                </div>
+              )}
+            </form>
+          </CardContent>
+        </Card>
+      )}
 
       {recentRuns.length > 0 && (
         <div className="space-y-3">
-          <h2 className="text-lg font-semibold tracking-tight">Recent Studio sessions</h2>
+          <h2 className="text-lg font-semibold tracking-tight">Recent sessions</h2>
           <Card>
             <CardContent className="p-0">
               <Table>

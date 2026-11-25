@@ -235,3 +235,144 @@
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 }
+
+/*
+ * Remote access architecture diagram animations.
+ * Motion is strictly opt-in under prefers-reduced-motion: no-preference,
+ * and every animated diagram provides a visible Pause / Play control
+ * (data-paused="true") per WCAG 2.2.2.
+ */
+@keyframes hs-flow-forward {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes hs-flow-reverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 28;
+  }
+}
+
+@keyframes hs-beacon-pulse {
+  0%,
+  100% {
+    opacity: 0.16;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes hs-packet-travel {
+  0% {
+    opacity: 0;
+    transform: translateX(0px);
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(var(--hs-travel, 130px));
+  }
+}
+
+@keyframes hs-packet-return {
+  0% {
+    opacity: 0;
+    transform: translateX(0px);
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(var(--hs-return, -130px));
+  }
+}
+
+@keyframes hs-panel-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.hs-diagram-flow {
+  stroke-dasharray: 6 8;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-flow-forward 1.8s linear infinite;
+  }
+}
+
+.hs-diagram-flow-reverse {
+  stroke-dasharray: 5 9;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-flow-reverse 2.2s linear infinite;
+  }
+}
+
+.hs-diagram-beacon {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0.22;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-beacon-pulse 3.2s ease-in-out infinite;
+  }
+}
+
+.hs-diagram-packet {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-packet-travel 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+}
+
+.hs-diagram-packet-delayed {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-packet-travel 2.8s cubic-bezier(0.4, 0, 0.2, 1) 1.4s infinite;
+  }
+}
+
+.hs-diagram-packet-return {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-packet-return 3.4s cubic-bezier(0.4, 0, 0.2, 1) 0.7s infinite;
+  }
+}
+
+[data-paused="true"] .hs-diagram-flow,
+[data-paused="true"] .hs-diagram-flow-reverse,
+[data-paused="true"] .hs-diagram-beacon,
+[data-paused="true"] .hs-diagram-packet,
+[data-paused="true"] .hs-diagram-packet-delayed,
+[data-paused="true"] .hs-diagram-packet-return {
+  animation-play-state: paused !important;
+}
+
+.hs-panel-enter {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-panel-enter 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+

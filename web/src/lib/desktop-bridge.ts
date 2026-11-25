@@ -11,7 +11,7 @@ export interface DesktopInitialState {
   launchAtLogin: boolean;
   defaultAdminName?: string;
   pendingRestoreName?: string;
-  initialStep?: "welcome" | "apps" | "phone" | "backups";
+  initialStep?: "welcome" | "apps" | "assistant" | "phone" | "backups";
 }
 
 interface PendingRequest {
