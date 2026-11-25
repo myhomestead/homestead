@@ -180,7 +180,6 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::app::SCHEMA)?;
     conn.execute_batch(crate::app::RUNS_SCHEMA)?;
     conn.execute_batch(crate::share::SCHEMA)?;
-    conn.execute_batch(crate::notify::SCHEMA)?;
     conn.execute_batch(crate::proposal::SCHEMA)?;
     conn.execute_batch(crate::lenses::SCHEMA)?;
     conn.execute_batch(crate::agent_tasks::SCHEMA)?;

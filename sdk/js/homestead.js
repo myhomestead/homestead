@@ -448,8 +448,6 @@ export async function connect(options = {}) {
       },
       get: (share) => request("GET", sharePath(share)),
     },
-    notify: (people, message, opts = {}) =>
-      request("POST", `apps/${app}:notify`, { people, message, ...(opts || {}) }),
     ai: {
       capabilities: () => request("GET", "ai/capabilities"),
       available: async () => Boolean((await request("GET", "ai/capabilities")).available),

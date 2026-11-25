@@ -173,17 +173,6 @@ pub fn standing(hub: &Hub, who: &Principal) -> Option<Value> {
     }))
 }
 
-/// Tells admins someone is waiting on them.
-pub fn tell_admins_waiting(hub: &Hub, person: &str, app: &str) {
-    crate::proposals::tell_admins(
-        hub,
-        &format!(
-            "{} wants to use {app} with the family's records. Approve it under Apps.",
-            person.trim_start_matches("people/")
-        ),
-    );
-}
-
 /// `GET /v1/homestead:connectCode`: the address phones should use, as a QR
 /// code to scan. Phones need the front door: on this computer's own
 /// address they can't reach the Homestead, or use passkeys.

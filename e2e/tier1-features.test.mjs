@@ -1591,7 +1591,7 @@ describe('Task 07 — Web SDK, Dynamic .d.ts & UI Kit', () => {
       'manifest.json': makeManifest({
         id: 'notes-web',
         display_name: 'Notes Web',
-        permissions: ['notes:write', 'blobs:write', 'notifications:write', 'people:read'],
+        permissions: ['notes:write', 'blobs:write', 'people:read'],
         collections: [
           {
             name: 'notes',
@@ -1670,7 +1670,7 @@ describe('Task 07 — Web SDK, Dynamic .d.ts & UI Kit', () => {
     assert.ok(res.text.includes('budget?: Money'), res.text);
   });
 
-  it('app page token directly calls POST /v1/apps/{id}:publishSurface, GET /v1/shares/{id}, and POST /v1/apps/{id}:notify', async () => {
+  it('app page token directly calls POST /v1/apps/{id}:publishSurface and GET /v1/shares/{id}', async () => {
     const pub = await hub.json('/v1/apps/notes-web:publishSurface', {
       method: 'POST',
       token: pageToken,
@@ -1687,22 +1687,9 @@ describe('Task 07 — Web SDK, Dynamic .d.ts & UI Kit', () => {
     const share = await hub.json(`/v1/${pub.data.path}`, { token: pageToken });
     assert.equal(share.status, 200, share.text);
     assert.equal(share.data.data.headline, 'Weekend plan');
-
-    const notif = await hub.json('/v1/apps/notes-web:notify', {
-      method: 'POST',
-      token: pageToken,
-      body: {
-        people: ['people/alex'],
-        message: 'Check out the weekend plan',
-        share: pub.data.path,
-      },
-    });
-    assert.equal(notif.status, 200, notif.text);
-    assert.ok(Array.isArray(notif.data));
-    assert.equal(notif.data.length, 1);
   });
 
-  it('real sdk/js/homestead.js exercises info, types, listAll, undelete, watch, blobs, handlers, surfaces, and notify against live hub', async () => {
+  it('real sdk/js/homestead.js exercises info, types, listAll, undelete, watch, blobs, handlers, and surfaces against live hub', async () => {
     const sdkUrl = pathToFileURL(path.join(REPO_ROOT, 'sdk/js/homestead.js')).href;
     const { connect } = await import(sdkUrl);
 
@@ -1755,7 +1742,7 @@ describe('Task 07 — Web SDK, Dynamic .d.ts & UI Kit', () => {
     assert.equal(dlText, 'hello sdk blob');
     await hs.blobs.delete(blobMeta.path);
 
-    // handlers.run, surfaces.publish/get, notify
+    // handlers.run, surfaces.publish/get
     const run = await hs.handlers.run('ping', { msg: 'from-sdk' });
     assert.equal(run.status, 'succeeded');
     assert.equal(run.result.pong, 'from-sdk');
@@ -1767,9 +1754,6 @@ describe('Task 07 — Web SDK, Dynamic .d.ts & UI Kit', () => {
     assert.ok(sh.path.startsWith('shares/'));
     const fetchedShare = await hs.surfaces.get(sh.path);
     assert.equal(fetchedShare.data.via, 'sdk');
-
-    const sent = await hs.notify(['people/alex'], 'SDK hello');
-    assert.equal(sent.length, 1);
   });
 });
 

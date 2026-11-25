@@ -1,6 +1,6 @@
 // Shared family grocery list with multiple stores, walking-order sections,
-// batch AI sorting, photo-to-list vision import, household notifications,
-// live sync with change narration, undo toasts, and store completion confetti.
+// batch AI sorting, photo-to-list vision import, live sync with change
+// narration, undo toasts, and store completion confetti.
 import { connect } from "/_homestead/sdk.js";
 
 const hs = await connect();
@@ -62,7 +62,6 @@ const actionsMenu = document.getElementById("actions-menu");
 const actionManageStores = document.getElementById("action-manage-stores");
 const actionSortSections = document.getElementById("action-sort-sections");
 const actionUploadPhoto = document.getElementById("action-upload-photo");
-const actionNotify = document.getElementById("action-notify");
 const actionNewList = document.getElementById("action-new-list");
 
 const storePanel = document.getElementById("store-panel");
@@ -122,7 +121,6 @@ let userPickedStore = null; // null = follow defaultStorePath; "" = explicit No 
 let selectedUploadFile = null;
 let uploadPreviewUrl = null;
 let isSorting = false;
-let isNotifying = false;
 let confirmAction = null;
 
 // Remote change toast batching
@@ -708,8 +706,6 @@ function render() {
 
   actionSortSections.disabled = isSorting || all.length === 0;
   actionSortSections.textContent = isSorting ? "Sorting by section…" : "Sort by section";
-  actionNotify.disabled = isNotifying;
-  actionNotify.textContent = isNotifying ? "Notifying household…" : "Notify household";
   actionNewList.disabled = all.length === 0;
 
   const groups = buildStoreGroups();
@@ -815,33 +811,6 @@ actionSortSections.addEventListener("click", async () => {
     errorEl.textContent = err.message || "Could not sort items by section.";
   } finally {
     isSorting = false;
-    render();
-  }
-});
-
-actionNotify.addEventListener("click", async () => {
-  closeMenu();
-  if (isNotifying) return;
-  isNotifying = true;
-  errorEl.textContent = "";
-  render();
-  try {
-    const people = await hs.records.listAll("people");
-    const targets = people.map((p) => p.path).filter(Boolean);
-    if (targets.length === 0) {
-      showToast("No household members found to notify.");
-      return;
-    }
-    const remaining = [...itemsByPath.values()].filter((r) => !r.checked).length;
-    const msg = remaining > 0
-      ? `The grocery list was updated (${remaining} ${remaining === 1 ? "item" : "items"} left).`
-      : "The grocery list has been updated.";
-    await hs.notify(targets, msg);
-    showToast(`Notified ${targets.length} ${targets.length === 1 ? "person" : "people"}`);
-  } catch (err) {
-    errorEl.textContent = err.message || "Could not send notification.";
-  } finally {
-    isNotifying = false;
     render();
   }
 });

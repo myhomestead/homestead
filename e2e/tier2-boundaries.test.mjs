@@ -1391,7 +1391,7 @@ describe('Task 07 Boundaries — Web SDK, Dynamic .d.ts & UI Kit', () => {
     hub = await startHub();
     adminToken = (await hub.setup({ homestead_name: 'T07 Bounds' })).token;
 
-    // App 1: NO notifications:write permission, NO surfaces declared
+    // App 1: NO surfaces declared
     await hub.installApp(adminToken, {
       'manifest.json': makeManifest({
         id: 'restricted-ui',
@@ -1414,7 +1414,7 @@ describe('Task 07 Boundaries — Web SDK, Dynamic .d.ts & UI Kit', () => {
       'manifest.json': makeManifest({
         id: 'other-ui',
         display_name: 'Other UI',
-        permissions: ['notifications:write'],
+        permissions: ['people:read'],
         pages: { entry: 'index.html' },
         surfaces: [{ id: 'card', display_name: 'Card', page: 'card.html' }],
       }),
@@ -1428,15 +1428,6 @@ describe('Task 07 Boundaries — Web SDK, Dynamic .d.ts & UI Kit', () => {
 
   after(async () => {
     if (hub) await hub.stop();
-  });
-
-  it('page calling POST /v1/apps/{id}:notify without notifications:write returns 403', async () => {
-    const res = await hub.json('/v1/apps/restricted-ui:notify', {
-      method: 'POST',
-      token: app1PageToken,
-      body: { people: ['people/alex'], message: 'Unauthorized ping' },
-    });
-    assert.equal(res.status, 403, res.text);
   });
 
   it('page calling POST /v1/apps/{id}:publishSurface for undeclared surface returns 400 and wrong app ID returns 403', async () => {

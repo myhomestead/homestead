@@ -84,7 +84,7 @@ document at an HTTPS `client_id` URL:
   "logo_uri": "https://chorely.app/icon.png",
   "redirect_uris": ["https://chorely.app/homestead/callback", "app.chorely:/oauth"],
   "homestead": {
-    "permissions": ["chores:write", "people:read", "notifications:write"],
+    "permissions": ["chores:write", "people:read"],
     "extensions": ["chorely"],
     "schema_version": 1,
     "collections": [ ... ]
@@ -95,7 +95,7 @@ document at an HTTPS `client_id` URL:
 - `redirect_uris`: HTTPS Universal/App Links, a reverse-domain scheme
   (`app.chorely:/oauth`), or loopback `http://127.0.0.1:<port>` for desktop apps.
 - `homestead.permissions`: collection scopes (`<collection>:read|extend|write`),
-  `blobs:read`, `blobs:write`, and `notifications:write`. Builder scopes and `*`
+  `blobs:read`, and `blobs:write`. Builder scopes and `*`
   are not allowed.
 
 ## Schema updates across app releases

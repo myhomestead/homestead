@@ -3,7 +3,7 @@
   "id": "grocery-list",
   "display_name": "Grocery List",
   "version": "1.0.0",
-  "description": "The family's shared grocery list with stores, walking-order sections, photo import, live sync, and household notifications.",
+  "description": "The family's shared grocery list with stores, walking-order sections, photo import, and live sync.",
   "schema_version": 1,
   "collections": [
     {
@@ -37,8 +37,6 @@
     "stores:write",
     "blobs:write",
     "blobs:read",
-    "people:read",
-    "notifications:write",
     "ai:use",
     "ai:vision"
   ],

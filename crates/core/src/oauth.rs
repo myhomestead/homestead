@@ -1157,8 +1157,7 @@ pub fn server_metadata(issuer: &str) -> Value {
             "people:read",
             "people:write",
             "blobs:read",
-            "blobs:write",
-            "notifications:write"
+            "blobs:write"
         ],
         "authorization_response_iss_parameter_supported": true,
         "client_id_metadata_document_supported": true,

@@ -81,8 +81,7 @@ const FORBIDDEN_REGISTRY_SYSTEM_SCOPES: &[&str] = &[
 /// Validates that a scope list obeys GitHub App Registry security policy:
 /// rejects wildcard scopes (`*:*`, `*:read`, `*:write`, `*:extend`, `foo:*`),
 /// `people:write`, and reserved/admin system scopes while permitting normal
-/// collection scopes plus `people:read`, `blobs:read`, `blobs:write`, and
-/// `notifications:write`.
+/// collection scopes plus `people:read`, `blobs:read`, and `blobs:write`.
 pub fn validate_registry_permissions(permissions: &[String]) -> Result<()> {
     for scope in permissions {
         let Some((resource, action)) = scope.split_once(':') else {
@@ -115,7 +114,7 @@ pub fn validate_registry_permissions(permissions: &[String]) -> Result<()> {
         }
         let is_reserved_system = FORBIDDEN_REGISTRY_SYSTEM_SCOPES.contains(&resource)
             || (crate::schema::RESERVED_COLLECTION_NAMES.contains(&resource)
-                && !matches!(resource, "people" | "blobs" | "notifications"));
+                && !matches!(resource, "people" | "blobs"));
         if is_reserved_system {
             return Err(Error::invalid(format!(
                 "registry apps may not request reserved system scope \"{scope}\""
@@ -368,19 +367,8 @@ pub fn review(manifest: &Manifest, files: &Files) -> Vec<Note> {
             _ => {}
         }
     }
-    let shares = !manifest.surfaces.is_empty();
-    let messages = manifest
-        .permissions
-        .iter()
-        .any(|p| p == "notifications:write");
-    if shares && messages {
-        notes.push(info(
-            "It can share pages with people you invite and send them messages about them.",
-        ));
-    } else if messages {
-        notes.push(info(
-            "It can send messages to people in your Homestead, up to 20 a day each.",
-        ));
+    if !manifest.surfaces.is_empty() {
+        notes.push(info("It can share pages with people you invite."));
     }
     for h in &manifest.handlers {
         if h.schedule
@@ -1622,7 +1610,6 @@ if (location.href === '/home') {
             "people:read",
             "blobs:read",
             "blobs:write",
-            "notifications:write",
         ]);
         validate_registry_policy(&good).unwrap();
 

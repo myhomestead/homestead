@@ -24,7 +24,6 @@ pub mod filter;
 pub mod ids;
 pub mod lenses;
 pub mod merge;
-pub mod notify;
 pub mod oauth;
 pub mod proposal;
 pub mod registry;

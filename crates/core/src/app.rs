@@ -397,7 +397,6 @@ impl Manifest {
                 continue;
             };
             let line = match (coll, level) {
-                ("notifications", _) => "Send messages to people in your Homestead".to_string(),
                 ("sandboxes", _) => {
                     "Make practice copies of your Homestead with made-up data".to_string()
                 }

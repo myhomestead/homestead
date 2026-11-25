@@ -73,7 +73,7 @@ Used identically in `manifest.json` (bundled apps), `POST /oauth/register` (nati
 - `object` (`fields: Field[]` — enables rich structured/nested data without abusing untyped JSON)
 
 ### Identifier Rules (AEP-122)
-- Collection `name`: lowercase ASCII, starts with a letter, `[a-z0-9_]`, max 48 chars. Reserved names: `people`, `blobs`, `apps`, `invites`, `sessions`, `shares`, `notifications`, `proposals`, `sandboxes`, `backups`, `changes`, `types`, `examples`, `bindings`, `homestead`, `oauth`, `auth-events`, `access-log`, `app-approvals`, `agent-connections`, `oauth-requests`.
+- Collection `name`: lowercase ASCII, starts with a letter, `[a-z0-9_]`, max 48 chars. Reserved names: `people`, `blobs`, `apps`, `invites`, `sessions`, `shares`, `proposals`, `sandboxes`, `backups`, `changes`, `types`, `examples`, `bindings`, `homestead`, `oauth`, `auth-events`, `access-log`, `app-approvals`, `agent-connections`, `oauth-requests`.
 - `id_prefix`: optional 2 lowercase letters; defaults to first 2 letters of `name`.
 
 ---
@@ -203,7 +203,7 @@ When an app upgrades (bundled `apps:install` or native `POST /v1/apps/{id}:syncS
 - **Files / Blobs:** `hs.blobs.{get, url, upload, download, delete}`
 - **App state:** `hs.state.{get, update}`
 - **Handlers:** `hs.handlers.run(id, input)` (keeping `hs.runHandler` as an alias)
-- **Surfaces & notifications (permission-gated):** `hs.surfaces.{publish, get}`, `hs.notify(people, message, opts)`
+- **Surfaces:** `hs.surfaces.{publish, get}`
 - **Guest share mode:** `hs.share.{id, content, respond}`
 - **Dynamic TypeScript definitions:** `GET /_homestead/homestead.d.ts` generates exact interfaces for the app's bound collections (and `people`) directly from the live schema registry.
 - **Optional shared UI kit:** `GET /_homestead/ui.css` provides Homestead CSS tokens and responsive primitives (`.hs-page`, `.hs-card`, `.hs-btn`, `.hs-btn-primary`, `.hs-field`, `.hs-list`, `.hs-empty`).

@@ -76,7 +76,7 @@ Every domain collection (`grocery_items`, `receipts`, `events`, `tasks`, `photos
 - `array` (`of: Kind`)
 - `object` (`fields: Field[]` — structured nested objects validated recursively)
 
-Collection names follow AEP-122 (lowercase ASCII starting with a letter, `[a-z0-9_]`, max 48 chars). `id_prefix` is an optional 2-letter prefix (defaults to the first 2 letters of `name`). Reserved names (`people`, `blobs`, `apps`, `invites`, `sessions`, `shares`, `notifications`, `proposals`, `sandboxes`, `backups`, `changes`, `types`, `examples`, `bindings`, `homestead`, `oauth`, `auth-events`, `access-log`, `app-approvals`, `agent-connections`, `oauth-requests`) cannot be declared.
+Collection names follow AEP-122 (lowercase ASCII starting with a letter, `[a-z0-9_]`, max 48 chars). `id_prefix` is an optional 2-letter prefix (defaults to the first 2 letters of `name`). Reserved names (`people`, `blobs`, `apps`, `invites`, `sessions`, `shares`, `proposals`, `sandboxes`, `backups`, `changes`, `types`, `examples`, `bindings`, `homestead`, `oauth`, `auth-events`, `access-log`, `app-approvals`, `agent-connections`, `oauth-requests`) cannot be declared.
 
 ### Bindings and two-tier schema evolution
 
@@ -99,7 +99,6 @@ Apps always address their own declared collection and field names. When installe
 | `<collection>:write` | Reading, creating, changing and deleting |
 | `*:read` | Reading every collection |
 | `blobs:read`, `blobs:write` | Files |
-| `notifications:write` | `homestead.notify` / `hs.notify` |
 | `ai:use` | Homestead-brokered text generation, classification, and structured JSON extraction (`fast` / `smart` tiers) |
 | `ai:vision` | Passing `blobs/{id}` images or PDFs to the `vision` tier (also requires `ai:use` and `blobs:read`) |
 | `proposals:read/write`, `sandboxes:write`, `schema:read` | For builder agents; see the API reference |
@@ -204,7 +203,6 @@ The `homestead` object inside handlers:
 | `links.delete(from, kind, to)` | Removes a typed link |
 | `blobs.get(path)`, `blobs.readText(path)` | File metadata, or a text file's content (up to 5 MB) |
 | `surfaces.publish(surface, opts)`, `surfaces.get(share)` | Publishes or inspects a guest share |
-| `notify(people, message, opts)` | Queues notifications (needs `notifications:write`) |
 | `state.get()`, `state.update(patch)` | The app's own JSON object (up to 256 KB) for settings and bookkeeping. JSON Merge Patch; also at `GET/PATCH /v1/apps/{id}/state` |
 | `ai.available()`, `ai.capabilities()` | Checks whether at least one usable AI tier is configured and within quota under this app's `local_only` policy |
 | `ai.generate({ prompt, system?, tier?, schema?, blobs?, max_tokens? })` | Generates text or schema-validated JSON via the Homestead AI service (`blobs` passed by `"blobs/..."` path reference) |
@@ -228,8 +226,7 @@ bounded concurrent worker pool (4 workers, max 2 concurrent background runs per
 app) while interactive `from_pages` runs execute directly without queueing
 behind background triggers. Runs are listed at `GET /v1/apps/{id}/runs` (the
 latest 200 per app). A trigger or schedule run that fails is tried once more
-(`event.attempt` is 2); if that fails too, admins get a note in their feed, at
-most once a day per handler.
+(`event.attempt` is 2).
 
 ## The page SDK and UI kit
 
@@ -263,7 +260,6 @@ img.src = hs.blobs.url(blob.path);   // signed, so it works in <img>
 | `records.watch(collection, onChange, opts)` | Long-polls `/v1/changes` with automatic exponential backoff and returns `unsubscribe()` |
 | `blobs.get(path)`, `blobs.url(path)`, `blobs.upload(file)`, `blobs.download(path)`, `blobs.downloadText(path)`, `blobs.delete(path)` | Full file metadata, signed URLs, uploads, downloads, and deletion |
 | `surfaces.publish(surface, opts)`, `surfaces.get(share)` | Publish or inspect guest shares directly from pages |
-| `notify(people, message, opts)` | Queue notifications from pages (requires `notifications:write`) |
 | `ai.capabilities()`, `ai.available()` | Check live AI availability, tiers, `local_only`, and `remaining_today` (`GET /v1/ai/capabilities`) |
 | `ai.generate(req)`, `ai.stream(req, onDelta?, opts?)` | Run JSON or SSE streaming AI generation (`POST /v1/ai:generate`; supports `AbortSignal`) |
 | `ai.classify(req)`, `ai.extract(req)` | Structured enum classification and JSON schema extraction built on `POST /v1/ai:generate` |
@@ -344,28 +340,6 @@ The hub's own pages sign in with an `HttpOnly`, `SameSite=Lax` cookie
 to read, but anything that changes data also needs the
 `X-Homestead-Request` header, which other sites can't send. The cookie is
 host-only, so app origins (`*.apps.<host>`) never receive it.
-
-## Notifications
-
-```js
-homestead.notify(["people/june", "people/lou"], "New photos of the kids", { share: "shares/sh…" });
-homestead.notify("people/sam", "Groceries updated", { link: "<app origin>/index.html" });
-```
-
-Each message lands in the outbox, `GET /v1/notifications`:
-
-- **`link` (the default):** the message waits as `pending`, and a family
-  member copies it into whatever they already use with that person, then
-  marks it sent (`POST /v1/notifications/{id}:markSent`).
-- **First time:** someone who has never signed in can't open a share link
-  yet, so a `share` notification carries a fresh invite that leads to the
-  share instead.
-- **`email`:** used automatically when the Homestead has SMTP settings
-  (`PATCH /v1/homestead/email-settings`) and the person has an `email`.
-
-Rules: apps need `notifications:write`; messages are 1–500 characters; an app
-may send one person 20 a day; links must point at this Homestead or the app's
-own pages.
 
 ## Sandboxes
 
@@ -450,8 +424,8 @@ Apps may send `X-Homestead-Schema-Version: <N>` to target a specific schema
 version binding.
 
 **The app itself** (its token or its pages): `GET/PATCH /v1/apps/{id}/state`,
-`POST /v1/apps/{id}:syncSchema`, `POST /v1/apps/{id}:runHandler`,
-`POST /v1/apps/{id}:publishSurface`, and `POST /v1/apps/{id}:notify`.
+`POST /v1/apps/{id}:syncSchema`, `POST /v1/apps/{id}:runHandler`, and
+`POST /v1/apps/{id}:publishSurface`.
 
 **Files:** `POST /v1/blobs` (raw body; `blobs:write`), `GET /v1/blobs`,
 `GET /v1/blobs/{id}`, `GET /v1/blobs/{id}:download` (`blobs:read`),
@@ -475,7 +449,7 @@ version binding.
 `/v1/apps…` (install, preview, versions, runs, rollback, uninstall, export,
 issue tokens), `/v1/bindings…`, `/v1/types` (POST), `/v1/invites`,
 `/v1/people/{p}/devices` and `/passkeys`, `GET /v1/auth-events`,
-`/v1/homestead/email-settings`, `POST /v1/proposals/{id}:approve|reject|revert`,
+`POST /v1/proposals/{id}:approve|reject|revert`,
 and `GET /v1/shares`.
 
 **Sync:** `GET /v1/changes?since=&wait=`, for anyone signed in, filtered and

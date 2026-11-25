@@ -2,7 +2,7 @@
   "id": "grocery-list",
   "kind": "bundle",
   "display_name": "Grocery List",
-  "summary": "The family's shared grocery list with stores, walking-order sections, photo import, live sync, and household notifications.",
+  "summary": "The family's shared grocery list with stores, walking-order sections, photo import, and live sync.",
   "author": "homestead",
   "category": "kitchen",
   "tags": [
@@ -15,14 +15,12 @@
     "github": "rambleraptor/homestead2",
     "path": "examples/grocery-list"
   },
-  "bundle_sha256": "b2fcff564dcbb4199439540f4e82402cbd0620548396cf1d39cad94e21a2e8cf",
+  "bundle_sha256": "5faf702936a81ecaf26f4a602f3406d0dc7e6c4e02fec5aaa26a18f1d84d4af5",
   "permissions": [
     "grocery_items:write",
     "stores:write",
     "blobs:write",
     "blobs:read",
-    "people:read",
-    "notifications:write",
     "ai:use",
     "ai:vision"
   ],

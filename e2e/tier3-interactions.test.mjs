@@ -1049,10 +1049,10 @@ describe('Tier 3 — Native OAuth, Examples, Surfaces & Registry Interactions', 
   });
 
   // 10. T07 + T06
-  it('T07+T06: App page publishes surface and notifies recipient; owner reads /v1/shares/{id} and recipient reads /v1/notifications', async () => {
+  it('T07+T06: App page publishes surface; owner reads /v1/shares/{id} and recipient sees it in /v1/shares', async () => {
     const hub = await startHub();
     try {
-      const adminToken = (await hub.setup({ homestead_name: 'T3 Surfaces Notify' })).token;
+      const adminToken = (await hub.setup({ homestead_name: 'T3 Surfaces Share' })).token;
       const maya = await hub.createPersonAndClaim(adminToken, {
         id: 'maya',
         display_name: 'Maya',
@@ -1063,7 +1063,7 @@ describe('Tier 3 — Native OAuth, Examples, Surfaces & Registry Interactions', 
         'manifest.json': makeManifest({
           id: 'family-bulletin',
           display_name: 'Family Bulletin',
-          permissions: ['notifications:write', 'people:read'],
+          permissions: ['people:read'],
           pages: { entry: 'index.html' },
           surfaces: [{ id: 'announcement', display_name: 'Family Update', page: 'surface.html' }],
         }),
@@ -1087,19 +1087,6 @@ describe('Tier 3 — Native OAuth, Examples, Surfaces & Registry Interactions', 
       assert.equal(pub.status, 200, pub.text);
       assert.ok(pub.data.path.startsWith('shares/'));
 
-      // Notify Maya referencing the published share
-      const sent = await hub.json('/v1/apps/family-bulletin:notify', {
-        method: 'POST',
-        token: pageToken,
-        body: {
-          people: ['people/maya'],
-          message: 'New family update posted',
-          share: pub.data.path,
-        },
-      });
-      assert.equal(sent.status, 200, sent.text);
-      assert.equal(sent.data.length, 1);
-
       // Owner app & admin read GET /v1/shares/{id}
       const shareAsApp = await hub.json(`/v1/${pub.data.path}`, { token: pageToken });
       assert.equal(shareAsApp.status, 200, shareAsApp.text);
@@ -1109,14 +1096,12 @@ describe('Tier 3 — Native OAuth, Examples, Surfaces & Registry Interactions', 
       assert.equal(shareAsAdmin.status, 200, shareAsAdmin.text);
       assert.equal(shareAsAdmin.data.id, pub.data.id);
 
-      // Recipient Maya reads GET /v1/notifications
-      const mayaNotifs = await hub.json('/v1/notifications', { token: maya.token });
-      assert.equal(mayaNotifs.status, 200, mayaNotifs.text);
+      // Recipient Maya sees the share in GET /v1/shares
+      const mayaShares = await hub.json('/v1/shares', { token: maya.token });
+      assert.equal(mayaShares.status, 200, mayaShares.text);
       assert.ok(
-        mayaNotifs.data.results.some(
-          (n) => n.person === 'people/maya' && n.message === 'New family update posted',
-        ),
-        `expected notification for Maya in ${mayaNotifs.text}`,
+        mayaShares.data.results.some((s) => s.id === pub.data.id),
+        `expected share for Maya in ${mayaShares.text}`,
       );
     } finally {
       await hub.stop();

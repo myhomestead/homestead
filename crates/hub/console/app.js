@@ -1016,11 +1016,11 @@ async function openCommandPalette() {
     }
     items.push(
       { label: "Home", sub: "Dashboard", icon: "🏡", run: () => { location.hash = "#/"; } },
+      { label: "Data Explorer", sub: "Browse all collections", icon: "🗄️", run: () => { location.hash = "#/data"; } },
       { label: "Apps & Catalog", sub: "Install or manage apps", icon: "🧩", run: () => { location.hash = "#/apps"; } },
       { label: "Wish for an app", sub: "Ask your AI assistant to build an app", icon: "✨", run: () => { location.hash = "#/apps"; } },
       { label: "People and sharing", sub: "Invite family or guests", icon: "👥", run: () => { location.hash = "#/people"; } },
       { label: "Proposals", sub: "Review suggested changes", icon: "📥", run: () => { location.hash = "#/proposals"; } },
-      { label: "Messages to send", sub: "Outbox", icon: "✉️", run: () => { location.hash = "#/outbox"; } },
       { label: "Settings", sub: "Appearance, backups, AI & security", icon: "⚙️", run: () => { location.hash = "#/settings"; } },
       { label: "Front door & remote access", sub: "Reach your Homestead away from home", icon: "🚪", run: () => { location.hash = "#/front-door"; } },
       {
@@ -1036,7 +1036,7 @@ async function openCommandPalette() {
     for (const t of state.types || []) {
       items.push({
         label: title(t.name),
-        sub: "Your data",
+        sub: "Data Explorer",
         icon: collectionIcon(t.name),
         run: () => { location.hash = `#/c/${t.name}`; },
       });
@@ -1112,29 +1112,10 @@ function initCommandPalette() {
   });
 }
 
-function renderCollectionNav() {
-  const nav = $("#nav-collections");
-  if (!nav) return;
-  const path = location.hash.slice(1) || "/";
-  nav.replaceChildren(
-    ...state.types
-      .filter((t) => t.name !== "people")
-      .map((t) => {
-        const href = `#/c/${t.name}`;
-        const active = path === `/c/${t.name}` || path.startsWith(`/c/${t.name}/`);
-        return h("a", { href, class: active ? "active" : null },
-          h("span", { class: "nav-label" },
-            h("span", { "aria-hidden": "true" }, collectionIcon(t.name)),
-            h("span", {}, title(t.name))));
-      }),
-  );
-}
-
 async function refreshTypes() {
   try {
     const res = await api("GET", "types");
     state.types = res.results || [];
-    renderCollectionNav();
   } catch {
     // Keep existing types if refresh fails.
   }
@@ -1144,7 +1125,6 @@ async function refreshBadges() {
   try {
     const s = await api("GET", "homestead/stats");
     badge("#nav-proposals", s.open_proposals);
-    badge("#nav-outbox", s.pending_notifications);
     $("#status-text").textContent = "Online";
   } catch (e) {
     if (e && (e.status === 401 || e.status === 403)) {
@@ -1164,6 +1144,7 @@ function badge(sel, n) {
 const routes = [
   [/^\/$/, homeView],
   [/^\/welcome$/, welcomeView],
+  [/^\/data$/, dataExplorerView],
   [/^\/c\/([a-z_-]+)$/, collectionView],
   [/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/, recordView],
   [/^\/people$/, peopleView],
@@ -1174,7 +1155,6 @@ const routes = [
   [/^\/studio\/([a-z0-9-]+)(?:\?(.*))?$/, (id, q) => studioView(id, q)],
   [/^\/proposals$/, proposalsView],
   [/^\/proposals\/([a-z0-9-]+)$/, proposalView],
-  [/^\/outbox$/, outboxView],
   [/^\/settings(?:\?(.*))?$/, settingsView],
   [/^\/front-door(?:\?(.*))?$/, frontDoorView],
 ];
@@ -1188,9 +1168,13 @@ async function route() {
     const mobileBar = $("#mobile-bar");
     if (mobileBar) mobileBar.hidden = hideChrome;
   }
+  const isDataRoute = path === "/data" || path.startsWith("/c/") || path.startsWith("/r/");
   for (const a of document.querySelectorAll(".side a")) {
     const href = a.getAttribute("href").slice(1);
-    a.classList.toggle("active", href === path || (href !== "/" && path.startsWith(href + "/")));
+    const active = href === "/data"
+      ? isDataRoute
+      : (href === path || (href !== "/" && path.startsWith(href + "/")));
+    a.classList.toggle("active", active);
   }
   for (const [re, view] of routes) {
     const m = path.match(re);
@@ -2123,10 +2107,9 @@ function sharesGrid(shares) {
 }
 
 async function homeView() {
-  const [stats, proposals, outbox, backupSettings, examples, appsRes, tasksRes, peopleRes, runsRes] = await Promise.all([
+  const [stats, proposals, backupSettings, examples, appsRes, tasksRes, peopleRes, runsRes] = await Promise.all([
     api("GET", "homestead/stats").catch(() => null),
     api("GET", "proposals?state=open").catch(() => ({ results: [] })),
-    api("GET", "notifications?state=pending").catch(() => ({ results: [] })),
     api("GET", "homestead/backup-settings").catch(() => null),
     api("GET", "examples").catch(() => ({ results: [] })),
     api("GET", "apps").catch(() => ({ results: [] })),
@@ -2148,9 +2131,6 @@ async function homeView() {
   }
   if (openTasks.length) {
     banners.push(h("div", { class: "banner" }, `${openTasks.length} ${openTasks.length === 1 ? "task is" : "tasks are"} waiting for your AI assistant.`, h("a", { class: "button", href: "#/proposals" }, "Open tasks")));
-  }
-  if (outbox.results.length) {
-    banners.push(h("div", { class: "banner warn" }, `${outbox.results.length} ${outbox.results.length === 1 ? "message is" : "messages are"} ready to send.`, h("a", { class: "button", href: "#/outbox" }, "Send")));
   }
   const dismissed = (() => { try { return localStorage.getItem("homestead.checklist.dismissed") === "1"; } catch { return false; } })();
   const hasRemote = state.homestead.remote_access === "lan_https"
@@ -2278,6 +2258,84 @@ async function homeView() {
 
 function typeOf(name) {
   return state.types.find((t) => t.name === name);
+}
+
+async function dataExplorerView() {
+  const [, stats] = await Promise.all([
+    refreshTypes(),
+    api("GET", "homestead/stats").catch(() => null),
+  ]);
+  const counts = (stats && stats.collections) || {};
+  const ordered = [...(state.types || [])].sort((a, b) => {
+    if (a.name === "people" && b.name !== "people") return 1;
+    if (b.name === "people" && a.name !== "people") return -1;
+    return a.name.localeCompare(b.name);
+  });
+  const totalRecords = ordered.reduce((sum, t) => sum + (Number(counts[t.name]) || 0), 0);
+  const searchIn = h("input", {
+    type: "search",
+    placeholder: "Filter collections…",
+    style: "max-width: 360px; width: 100%",
+  });
+  const gridWrap = h("div");
+
+  function render() {
+    const q = searchIn.value.trim().toLowerCase();
+    const visible = q
+      ? ordered.filter((t) => {
+          const haystack = `${t.name} ${title(t.name)} ${t.description || ""} ${(t.fields || []).map((f) => f.name).join(" ")}`.toLowerCase();
+          return haystack.includes(q);
+        })
+      : ordered;
+    if (!visible.length) {
+      gridWrap.replaceChildren(emptyState({
+        icon: "🗄️",
+        title: q ? "No matching collections" : "No collections yet",
+        detail: q
+          ? "Try a different search term or clear the filter."
+          : "Install an app from the catalog to start keeping household data here.",
+        cta: q
+          ? h("button", { type: "button", onclick: () => { searchIn.value = ""; render(); } }, "Clear filter")
+          : h("a", { class: "button primary", href: "#/apps" }, "Browse apps"),
+      }));
+      return;
+    }
+    gridWrap.replaceChildren(
+      h(
+        "div",
+        { class: "data-grid" },
+        ...visible.map((t) => {
+          const count = counts[t.name] ?? 0;
+          const fieldNames = (t.fields || []).slice(0, 4).map((f) => words(f.name)).join(", ");
+          const extra = (t.fields || []).length > 4 ? ` +${t.fields.length - 4}` : "";
+          const subtitle = t.description || (fieldNames ? `Fields: ${fieldNames}${extra}` : "");
+          return h(
+            "a",
+            { class: "tile data-card", href: `#/c/${t.name}` },
+            h("div", { class: "tile-head" },
+              h("span", { class: "data-card-title" },
+                h("span", { class: "tile-icon", "aria-hidden": "true" }, collectionIcon(t.name)),
+                title(t.name)),
+              h("span", { class: "pill" }, `${count} ${count === 1 ? "item" : "items"}`)),
+            subtitle ? h("p", { class: "muted data-card-desc" }, subtitle) : null,
+          );
+        }),
+      ),
+    );
+  }
+
+  searchIn.addEventListener("input", render);
+
+  show(
+    h("div", { class: "home-head" },
+      h("div", {},
+        h("h1", {}, "Data Explorer"),
+        h("p", { class: "muted", style: "margin: 4px 0 0" },
+          `${ordered.length} ${ordered.length === 1 ? "collection" : "collections"} · ${totalRecords} ${totalRecords === 1 ? "record" : "records"}`))),
+    ordered.length > 5 ? h("div", { class: "row", style: "margin: 0 0 16px" }, searchIn) : null,
+    gridWrap,
+  );
+  render();
 }
 
 function looksLikeCel(q) {
@@ -2433,6 +2491,7 @@ async function collectionView(name, pageToken) {
     : null;
 
   show(
+    h("p", { style: "margin: 0 0 8px" }, h("a", { href: "#/data" }, "← Data Explorer")),
     h("div", { class: "home-head" },
       h("h1", {}, `${collectionIcon(name)} ${title(name)}`),
       h("div", { class: "row", style: "margin-top: 0" },
@@ -3879,39 +3938,10 @@ async function proposalView(id) {
   );
 }
 
-// ---------- outbox ----------
-
-async function outboxView() {
-  const [pending, recent, people] = await Promise.all([
-    api("GET", "notifications?state=pending"),
-    api("GET", "notifications"),
-    api("GET", "people?max_page_size=200"),
-  ]);
-  const names = Object.fromEntries(people.results.map((p) => [p.path, p.display_name]));
-  const sent = recent.results.filter((n) => n.state !== "pending").slice(0, 20);
-  show(
-    h("h1", {}, "Messages to send"),
-    h("p", { class: "muted" }, "Apps leave messages here. Copy each one into the text or chat you already use with that person, then mark it sent."),
-    pending.results.length
-      ? pending.results.map((n) => {
-          const text = n.link ? `${n.message}\n${n.link}` : n.message;
-          return h("div", { class: "card" },
-            h("p", {}, h("strong", {}, `To ${names[n.person] || n.person}`), h("span", { class: "muted" }, ` · from ${n.app.replace("apps/", "")} · ${when(n.create_time)}`)),
-            h("pre", {}, text),
-            h("div", { class: "row" },
-              h("button", { class: "primary", onclick: (e) => copy(text, e.currentTarget) }, "Copy"),
-              h("button", { onclick: action(async () => { await api("POST", `notifications/${n.id}:markSent`, {}); refreshBadges(); route(); }) }, "Mark sent")));
-        })
-      : h("p", {}, "Nothing to send."),
-    sent.length ? [h("h2", {}, "Sent"), h("div", { class: "table" }, h("table", {}, h("tbody", {}, ...sent.map((n) => h("tr", {}, h("td", {}, names[n.person] || n.person), h("td", {}, n.message), h("td", {}, h("span", { class: `pill ${n.state === "failed" ? "failed" : ""}` }, n.state === "sent" ? (n.channel === "email" ? "emailed" : "sent") : n.state)))))))] : null,
-  );
-}
-
 // ---------- settings ----------
 
 async function settingsView(query) {
-  const [email, events, steward, aiSettings, aiModels, backupSettings, backups, access, registrySettings] = await Promise.all([
-    api("GET", "homestead/email-settings").catch(() => ({})),
+  const [events, steward, aiSettings, aiModels, backupSettings, backups, access, registrySettings] = await Promise.all([
     api("GET", "auth-events").catch(() => ({ results: [] })),
     api("GET", "homestead/steward-settings").catch(() => ({ enabled: true, model: { where: "off" } })),
     api("GET", "homestead/ai-settings").catch(() => ({ mode: "off", tiers: { fast: { provider: "off", model: "" }, smart: { provider: "off", model: "" }, vision: { provider: "off", model: "" } } })),
@@ -4084,12 +4114,6 @@ async function settingsView(query) {
   const nameIn = h("input", { value: state.homestead.display_name || "" });
   const choice = (value, head, text) =>
     h("label", { class: "choice" }, h("input", { type: "radio", name: "access", value, checked: state.homestead.remote_access === value, onchange: () => onAccess() }), h("span", {}, h("strong", {}, head), h("br"), h("span", { class: "muted" }, text)));
-  const s = email.settings || {};
-  const host = h("input", { value: s.smtp_host || "", placeholder: "smtp.example.com" });
-  const port = h("input", { value: s.smtp_port || 587, inputmode: "numeric" });
-  const user = h("input", { value: s.username || "", autocomplete: "off" });
-  const pass = h("input", { type: "password", placeholder: s.smtp_host ? "Unchanged" : "", autocomplete: "new-password" });
-  const from = h("input", { value: s.from_address || "", placeholder: "home@example.com" });
   const saved = h("div");
   const fd = state.homestead.front_door || {};
   const relayIn = h("input", { value: fd.relay || "", placeholder: "homestead-relay://front.example:7835?fp=… or front.example:7835" });
@@ -4194,19 +4218,6 @@ async function settingsView(query) {
           }),
         }, "Add registry")),
       regOut),
-    h("h2", {}, "Email"),
-    h("div", { class: "card" },
-      h("p", { class: "muted" }, "Optional. With email set up, messages to people with an email address are sent for you."),
-      label("Mail server", host), label("Port", port), label("Username", user), label("Password", pass), label("Send from", from),
-      h("div", { class: "row" }, h("button", {
-        onclick: action(async (ev) => {
-          const body = { smtp_host: host.value.trim(), smtp_port: Number(port.value) || 587, username: user.value.trim(), from_address: from.value.trim() };
-          if (pass.value) body.password = pass.value;
-          await api("PATCH", "homestead/email-settings", body);
-          ev.currentTarget.textContent = "Saved";
-          toast("Email settings saved", { tone: "ok", duration: 2200 });
-        }),
-      }, "Save email settings"))),
   );
 
   const backupsPanel = h("div", { "data-settings-panel": "backups", hidden: activeTab !== "backups" },
