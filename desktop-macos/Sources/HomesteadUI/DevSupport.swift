@@ -24,6 +24,10 @@ public protocol HubAPI: Sendable {
     func listBackups() async throws -> BackupListResponse
     func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse
     func stats() async throws -> HomesteadStats
+    func agentHarnesses() async throws -> AgentHarnessesStatus
+    func setDefaultAgent(_ agentID: String) async throws -> AgentHarnessesStatus
+    func startChatGptSignIn(forceConsent: Bool) async throws -> ChatGptSignInStart
+    func chatGptSignInStatus() async throws -> ChatGptSignInStatus
 }
 
 // MARK: - Developer Launch Options
@@ -129,6 +133,8 @@ public actor MockHubClient: HubAPI {
     public var verifyResponse: BackupVerifyResponse
     public var statsValue: HomesteadStats
     public var generatedRecoveryKey: String
+    public var agentHarnessesValue: AgentHarnessesStatus
+    public var chatGptStatusValue: ChatGptSignInStatus
 
     public var failGetHomestead: Error?
     public var failCompleteSetup: Error?
@@ -159,7 +165,9 @@ public actor MockHubClient: HubAPI {
             detail: "Verified latest backup (4.8 MB)."
         ),
         stats: HomesteadStats = HomesteadStats(apps: 3, openProposals: 0, files: 18),
-        generatedRecoveryKey: String = "HOME-7K4P-9X2M-Q8VN-3T6R"
+        generatedRecoveryKey: String = "HOME-7K4P-9X2M-Q8VN-3T6R",
+        agentHarnesses: AgentHarnessesStatus = MockFixtures.agentHarnessesDisconnected,
+        chatGptStatus: ChatGptSignInStatus = ChatGptSignInStatus(connected: false, sharingEnabled: false, attempt: nil)
     ) {
         self.homestead = homestead
         self.session = session
@@ -173,6 +181,8 @@ public actor MockHubClient: HubAPI {
         self.verifyResponse = verifyResponse
         self.statsValue = stats
         self.generatedRecoveryKey = generatedRecoveryKey
+        self.agentHarnessesValue = agentHarnesses
+        self.chatGptStatusValue = chatGptStatus
     }
 
     public func setHomestead(_ value: HomesteadInfo) { self.homestead = value }
@@ -358,6 +368,40 @@ public actor MockHubClient: HubAPI {
     public func stats() async throws -> HomesteadStats {
         statsValue
     }
+
+    public func agentHarnesses() async throws -> AgentHarnessesStatus {
+        agentHarnessesValue
+    }
+
+    public func setDefaultAgent(_ agentID: String) async throws -> AgentHarnessesStatus {
+        agentHarnessesValue = AgentHarnessesStatus(
+            defaultAgent: agentID,
+            mcpURL: agentHarnessesValue.mcpURL,
+            connectedMCPCount: agentHarnessesValue.connectedMCPCount,
+            harnesses: agentHarnessesValue.harnesses
+        )
+        return agentHarnessesValue
+    }
+
+    public func startChatGptSignIn(forceConsent: Bool) async throws -> ChatGptSignInStart {
+        let attempt = ChatGptSignInAttempt(
+            attemptID: "siwc_mock",
+            state: "completed",
+            error: nil,
+            email: "alex@example.com",
+            sharingEnabled: true
+        )
+        chatGptStatusValue = ChatGptSignInStatus(connected: true, sharingEnabled: true, attempt: attempt)
+        agentHarnessesValue = MockFixtures.agentHarnessesConnected
+        return ChatGptSignInStart(
+            attemptID: "siwc_mock",
+            authorizeURL: "https://auth.openai.com/api/accounts/authorize?mock=1"
+        )
+    }
+
+    public func chatGptSignInStatus() async throws -> ChatGptSignInStatus {
+        chatGptStatusValue
+    }
 }
 
 // MARK: - Preview Fixtures
@@ -456,6 +500,62 @@ public enum MockFixtures {
         lastBackupTime: ISO8601DateFormatter().string(from: Date().addingTimeInterval(-3600 * 3))
     )
 
+    public static let agentHarnessesDisconnected = AgentHarnessesStatus(
+        defaultAgent: nil,
+        mcpURL: "http://localhost:8787/mcp",
+        connectedMCPCount: 0,
+        harnesses: [
+            AgentHarnessItem(
+                id: "chatgpt",
+                displayName: "ChatGPT",
+                runnable: false,
+                installed: false,
+                connected: false,
+                sharingEnabled: false,
+                email: nil,
+                version: nil
+            ),
+            AgentHarnessItem(
+                id: "codex",
+                displayName: "OpenAI Codex",
+                runnable: false,
+                installed: false,
+                connected: nil,
+                sharingEnabled: nil,
+                email: nil,
+                version: nil
+            ),
+            AgentHarnessItem(
+                id: "gemini",
+                displayName: "Google Gemini CLI",
+                runnable: false,
+                installed: false,
+                connected: nil,
+                sharingEnabled: nil,
+                email: nil,
+                version: nil
+            ),
+        ]
+    )
+
+    public static let agentHarnessesConnected = AgentHarnessesStatus(
+        defaultAgent: "chatgpt",
+        mcpURL: "http://localhost:8787/mcp",
+        connectedMCPCount: 0,
+        harnesses: [
+            AgentHarnessItem(
+                id: "chatgpt",
+                displayName: "ChatGPT",
+                runnable: true,
+                installed: true,
+                connected: true,
+                sharingEnabled: true,
+                email: "alex@example.com",
+                version: nil
+            ),
+        ]
+    )
+
     public static let sampleLogs: [String] = [
         "[09:00:01] Started homestead-hub on 0.0.0.0:8787.",
         "[09:00:01] Listening on http://0.0.0.0:8787 (LAN: http://192.168.1.42:8787)",
@@ -493,6 +593,7 @@ public extension AppState {
         state.tailscale = TailscaleStatus(active: false, running: true, origin: "https://alex-mac.tail1234.ts.net")
         state.backupSettings = MockFixtures.backupSettings
         state.backups = MockFixtures.backups
+        state.agentHarnesses = MockFixtures.agentHarnessesDisconnected
         state.adminName = "Alex"
 
         switch preset {

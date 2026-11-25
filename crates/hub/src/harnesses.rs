@@ -42,12 +42,14 @@ use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 
 const SETTING_CODEX_BIN: &str = "harness_codex_bin";
 const SETTING_GEMINI_BIN: &str = "harness_gemini_bin";
+pub(crate) const SETTING_DEFAULT_AGENT: &str = "default_agent_harness";
 
 const MAX_CONCURRENT_RUNS: usize = 3;
 const MAX_STORED_RUNS: usize = 25;
 const MAX_EVENTS_PER_RUN: usize = 500;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_PROMPT_CHARS: usize = 16_000;
+const MAX_CHATGPT_TOOL_STEPS: usize = 24;
 const EPHEMERAL_TOKEN_TTL_SECS: i64 = 3600;
 const RUN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -99,6 +101,7 @@ const GEMINI_ENV_ALLOWLIST: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HarnessKind {
+    ChatGpt,
     Codex,
     Gemini,
 }
@@ -106,19 +109,21 @@ enum HarnessKind {
 impl HarnessKind {
     fn parse(raw: &str) -> Result<Self, ApiError> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "chatgpt" | "openai" | "openai-chatgpt" => Ok(Self::ChatGpt),
             "codex" | "openai-codex" => Ok(Self::Codex),
             "gemini" | "gemini-cli" => Ok(Self::Gemini),
             "claude" | "claude-code" | "anthropic" => Err(ApiError(Error::invalid(
                 "Claude connects strictly through first-party MCP (Claude Desktop, claude.ai, or Claude Code) and is not spawned as a local CLI runner.",
             ))),
             other => Err(ApiError(Error::invalid(format!(
-                "unknown harness \"{other}\"; supported local harnesses are \"codex\" and \"gemini\""
+                "unknown harness \"{other}\"; supported harnesses are \"chatgpt\", \"codex\", and \"gemini\""
             )))),
         }
     }
 
     fn id(self) -> &'static str {
         match self {
+            Self::ChatGpt => "chatgpt",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
         }
@@ -126,20 +131,23 @@ impl HarnessKind {
 
     fn display_name(self) -> &'static str {
         match self {
+            Self::ChatGpt => "ChatGPT",
             Self::Codex => "OpenAI Codex",
             Self::Gemini => "Google Gemini CLI",
         }
     }
 
-    fn setting_key(self) -> &'static str {
+    fn setting_key(self) -> Option<&'static str> {
         match self {
-            Self::Codex => SETTING_CODEX_BIN,
-            Self::Gemini => SETTING_GEMINI_BIN,
+            Self::ChatGpt => None,
+            Self::Codex => Some(SETTING_CODEX_BIN),
+            Self::Gemini => Some(SETTING_GEMINI_BIN),
         }
     }
 
     fn default_bin_name(self) -> &'static str {
         match self {
+            Self::ChatGpt => "",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
         }
@@ -147,6 +155,7 @@ impl HarnessKind {
 
     fn vendor_env_allowlist(self) -> &'static [&'static str] {
         match self {
+            Self::ChatGpt => &[],
             Self::Codex => CODEX_ENV_ALLOWLIST,
             Self::Gemini => GEMINI_ENV_ALLOWLIST,
         }
@@ -354,9 +363,12 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn resolve_binary(hub: &Hub, kind: HarnessKind) -> (Option<PathBuf>, Option<String>) {
+    let Some(key) = kind.setting_key() else {
+        return (None, None);
+    };
     let configured = hub
         .store
-        .setting(kind.setting_key())
+        .setting(key)
         .ok()
         .flatten()
         .map(|s| s.trim().to_string())
@@ -369,6 +381,43 @@ fn resolve_binary(hub: &Hub, kind: HarnessKind) -> (Option<PathBuf>, Option<Stri
         return (None, configured);
     }
     (find_in_path(kind.default_bin_name()), None)
+}
+
+fn configured_default_agent(hub: &Hub) -> Option<String> {
+    hub.store
+        .setting(SETTING_DEFAULT_AGENT)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "chatgpt" | "codex" | "gemini"))
+}
+
+fn resolve_default_agent(hub: &Hub, via_front_door: bool) -> (Option<String>, Option<String>) {
+    let configured = configured_default_agent(hub);
+    if via_front_door {
+        return (None, configured);
+    }
+    let chatgpt_ready = crate::openai_siwc::has_active_plan_sharing(&hub.store);
+    let codex_ready = resolve_binary(hub, HarnessKind::Codex).0.is_some();
+    let gemini_ready = resolve_binary(hub, HarnessKind::Gemini).0.is_some();
+
+    let is_ready = |id: &str| match id {
+        "chatgpt" => chatgpt_ready,
+        "codex" => codex_ready,
+        "gemini" => gemini_ready,
+        _ => false,
+    };
+
+    if let Some(ref pref) = configured {
+        if is_ready(pref) {
+            return (Some(pref.clone()), configured);
+        }
+    }
+    let auto = ["chatgpt", "codex", "gemini"]
+        .into_iter()
+        .find(|id| is_ready(id))
+        .map(str::to_string);
+    (auto, configured)
 }
 
 async fn probe_version(bin: &Path) -> Option<String> {
@@ -481,6 +530,22 @@ pub async fn get_harnesses(
     let mcp_url = format!("{}/mcp", crate::oauth::base_url(&hub, &headers));
     let cmds = cli_mcp_commands(&mcp_url, None);
 
+    let chatgpt_signin = crate::openai_siwc::status_json(&hub).unwrap_or_else(|_| json!({}));
+    let chatgpt_connected = chatgpt_signin
+        .get("connected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chatgpt_sharing = chatgpt_signin
+        .get("sharing_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let chatgpt_email = chatgpt_signin
+        .pointer("/active_profile/email")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let chatgpt_runnable = chatgpt_sharing && !via_front_door;
+
     let (codex_bin, codex_cfg) = resolve_binary(&hub, HarnessKind::Codex);
     let (gemini_bin, gemini_cfg) = resolve_binary(&hub, HarnessKind::Gemini);
     let (codex_ver, gemini_ver) = tokio::join!(
@@ -498,10 +563,39 @@ pub async fn get_harnesses(
         }
     );
 
+    let (default_agent, configured_default) = resolve_default_agent(&hub, via_front_door);
+    let connected_mcp_count = hub
+        .store
+        .agent_connections(None)
+        .map(|list| list.iter().filter(|c| c.kind != "app").count())
+        .unwrap_or(0);
+
     ok_json(json!({
         "via_front_door": via_front_door,
         "mcp_url": mcp_url,
+        "default_agent": default_agent,
+        "configured_default_agent": configured_default,
+        "chatgpt_signin": chatgpt_signin,
+        "connected_mcp_count": connected_mcp_count,
         "harnesses": [
+            {
+                "id": "chatgpt",
+                "display_name": "ChatGPT",
+                "protocol": "openai-responses-oauth",
+                "mode": "oauth_builtin",
+                "installed": chatgpt_connected,
+                "connected": chatgpt_connected,
+                "sharing_enabled": chatgpt_sharing,
+                "email": chatgpt_email,
+                "runnable": chatgpt_runnable,
+                "note": if chatgpt_runnable {
+                    "Signed in with your ChatGPT plan — works directly in App Studio and in-app AI."
+                } else if chatgpt_connected {
+                    "Signed in, but ChatGPT plan usage is off. Enable plan usage to build in App Studio."
+                } else {
+                    "Connect with 1-click Sign in with ChatGPT — no CLI install or API key required."
+                },
+            },
             {
                 "id": "codex",
                 "display_name": "OpenAI Codex",
@@ -550,8 +644,25 @@ pub async fn patch_harnesses(
     body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
-    require_not_front_door(&headers, "changing local harness paths")?;
+    require_not_front_door(&headers, "changing agent settings")?;
     let body = crate::parse_json(&body)?;
+    if let Some(val) = body.get("default_agent") {
+        if val.is_null() {
+            hub.store.put_setting(SETTING_DEFAULT_AGENT, "")?;
+        } else if let Some(s) = val.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                hub.store.put_setting(SETTING_DEFAULT_AGENT, "")?;
+            } else {
+                let kind = HarnessKind::parse(trimmed)?;
+                hub.store.put_setting(SETTING_DEFAULT_AGENT, kind.id())?;
+            }
+        } else {
+            return Err(ApiError(Error::invalid(
+                "default_agent must be a string or null",
+            )));
+        }
+    }
     for (field, setting) in [
         ("codex_bin", SETTING_CODEX_BIN),
         ("gemini_bin", SETTING_GEMINI_BIN),
@@ -626,7 +737,7 @@ pub async fn issue_task_mcp_grant(
 }
 
 struct StartRunOpts<'a> {
-    harness: &'a str,
+    harness: Option<&'a str>,
     task_id: Option<&'a str>,
     extra_prompt: Option<&'a str>,
     interactive: bool,
@@ -650,7 +761,8 @@ pub async fn start_run(
     let harness = body
         .get("harness")
         .and_then(Value::as_str)
-        .ok_or_else(|| ApiError(Error::invalid("harness is required (\"codex\" or \"gemini\")")))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let extra_prompt = body
         .get("prompt")
         .and_then(Value::as_str)
@@ -702,7 +814,8 @@ pub async fn start_task_run(
     let harness = body
         .get("harness")
         .and_then(Value::as_str)
-        .ok_or_else(|| ApiError(Error::invalid("harness is required (\"codex\" or \"gemini\")")))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let extra_prompt = body
         .get("prompt")
         .and_then(Value::as_str)
@@ -735,15 +848,36 @@ async fn start_run_inner(
     opts: StartRunOpts<'_>,
 ) -> ApiResult {
     who.require_admin()?;
-    require_not_front_door(&headers, "running local AI harnesses")?;
+    require_not_front_door(&headers, "running AI studio sessions")?;
 
-    let kind = HarnessKind::parse(opts.harness)?;
-    let (Some(bin), _) = resolve_binary(&hub, kind) else {
-        return Err(ApiError(Error::FailedPrecondition(format!(
-            "{} (`{}`) was not found on this computer. Install it or configure its path in Assistants settings.",
-            kind.display_name(),
-            kind.default_bin_name()
-        ))));
+    let resolved_name = match opts.harness {
+        Some(h) => h.to_string(),
+        None => resolve_default_agent(&hub, false).0.ok_or_else(|| {
+            ApiError(Error::FailedPrecondition(
+                "No AI assistant is connected yet. Connect ChatGPT or a local assistant in Setup or Settings.".into(),
+            ))
+        })?,
+    };
+    let kind = HarnessKind::parse(&resolved_name)?;
+    let bin = match kind {
+        HarnessKind::ChatGpt => {
+            if !crate::openai_siwc::has_active_plan_sharing(&hub.store) {
+                return Err(ApiError(Error::FailedPrecondition(
+                    "ChatGPT is not connected with plan usage enabled. Click Continue with ChatGPT in Setup or Settings.".into(),
+                )));
+            }
+            None
+        }
+        HarnessKind::Codex | HarnessKind::Gemini => {
+            let (Some(bin), _) = resolve_binary(&hub, kind) else {
+                return Err(ApiError(Error::FailedPrecondition(format!(
+                    "{} (`{}`) was not found on this computer. Install it or configure its path in Assistants settings.",
+                    kind.display_name(),
+                    kind.default_bin_name()
+                ))));
+            };
+            Some(bin)
+        }
     };
 
     let ai_hint = homestead_ai_hint(&hub);
@@ -882,6 +1016,7 @@ async fn start_run_inner(
         .log_auth(&who.path(), "agent_run.start", &run.path)?;
 
     let mcp_url = hub.local_mcp_url();
+    let ephemeral_id_for_run = ephemeral_app_id.clone();
     let guard = RunCleanupGuard {
         hub: hub.clone(),
         ephemeral_app_id: Some(ephemeral_app_id),
@@ -897,6 +1032,7 @@ async fn start_run_inner(
             entry,
             kind,
             bin,
+            ephemeral_id_for_run,
             scratch_dir,
             mcp_url,
             issued.token,
@@ -1324,7 +1460,8 @@ async fn execute_run(
     hub: Arc<Hub>,
     entry: Arc<Mutex<RunEntry>>,
     kind: HarnessKind,
-    bin: PathBuf,
+    bin: Option<PathBuf>,
+    ephemeral_app_id: String,
     scratch_dir: PathBuf,
     mcp_url: String,
     ephemeral_token: String,
@@ -1339,10 +1476,14 @@ async fn execute_run(
 ) {
     let run_id = entry.lock().expect("run lock").run.id.clone();
     set_state(&entry, "running", None);
+    let start_msg = match kind {
+        HarnessKind::ChatGpt => "Starting ChatGPT in isolated Homestead sandbox".to_string(),
+        _ => format!("Starting {} in isolated scratch directory", kind.display_name()),
+    };
     emit_event(
         &entry,
         "status",
-        Some(format!("Starting {} in isolated scratch directory", kind.display_name())),
+        Some(start_msg),
         None,
         Some("running".into()),
         None,
@@ -1350,11 +1491,26 @@ async fn execute_run(
 
     let fut = async {
         match kind {
+            HarnessKind::ChatGpt => {
+                run_chatgpt_agent(
+                    &hub,
+                    &entry,
+                    &ephemeral_app_id,
+                    &prompt,
+                    interactive,
+                    cmd_rx,
+                    &cancel,
+                )
+                .await
+            }
             HarnessKind::Codex => {
+                let Some(ref bin) = bin else {
+                    return Err("Codex CLI binary not configured".to_string());
+                };
                 run_codex_app_server(
                     &entry,
                     &run_id,
-                    &bin,
+                    bin,
                     &scratch_dir,
                     &mcp_url,
                     &ephemeral_token,
@@ -1366,10 +1522,13 @@ async fn execute_run(
                 .await
             }
             HarnessKind::Gemini => {
+                let Some(ref bin) = bin else {
+                    return Err("Gemini CLI binary not configured".to_string());
+                };
                 run_gemini_acp(
                     &entry,
                     &run_id,
-                    &bin,
+                    bin,
                     &scratch_dir,
                     &mcp_url,
                     &ephemeral_token,
@@ -2231,6 +2390,392 @@ async fn run_gemini_acp(
                     }
                     Some(SessionCmd::Close) | None => {
                         kill_child_cleanly(&mut child).await;
+                        return Ok(RunFinish::Succeeded);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Converts Homestead's MCP tool catalog into OpenAI Responses API function tool schemas.
+fn openai_responses_mcp_tools() -> Vec<Value> {
+    crate::mcp::tools()
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| {
+            let name = t.get("name")?.as_str()?.to_string();
+            let description = t
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let parameters = t
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            Some(json!({
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            }))
+        })
+        .collect()
+}
+
+struct ChatGptStepResult {
+    text: String,
+    output_items: Vec<Value>,
+    tool_calls: Vec<(String, String, String)>,
+}
+
+fn stream_chatgpt_responses_step(
+    base_url: &str,
+    access_token: &str,
+    model: &str,
+    input: &[Value],
+    tools: &[Value],
+    entry: &Arc<Mutex<RunEntry>>,
+    stream_cancel: &crate::ai::StreamCancel,
+) -> Result<ChatGptStepResult, String> {
+    let url = crate::ai::openai_responses_url(base_url);
+    // Per OpenAI SIWC contract: store=false, stream=true, omit excluded fields.
+    let payload = json!({
+        "model": model,
+        "input": input,
+        "tools": tools,
+        "store": false,
+        "stream": true,
+    });
+    let auth_header = format!("Bearer {access_token}");
+    let extra_headers = [("Authorization", auth_header.as_str())];
+    let mut reader = crate::ai::open_http_sse_reader(
+        &url,
+        &extra_headers,
+        &payload,
+        Some(access_token),
+        Duration::from_secs(120),
+        Some(stream_cancel),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut step_text = String::new();
+    let mut output_items: Vec<Value> = Vec::new();
+    let mut seen_call_ids: Vec<String> = Vec::new();
+    let mut tool_calls: Vec<(String, String, String)> = Vec::new();
+    let mut line = String::new();
+
+    let push_output_item = |item: Value,
+                            items: &mut Vec<Value>,
+                            seen_calls: &mut Vec<String>,
+                            calls: &mut Vec<(String, String, String)>| {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "function_call" {
+            let call_id = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let arguments = match item.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                None => "{}".to_string(),
+            };
+            if !call_id.is_empty() && !name.is_empty() && !seen_calls.iter().any(|c| c == &call_id) {
+                seen_calls.push(call_id.clone());
+                calls.push((call_id.clone(), name.clone(), arguments.clone()));
+                items.push(json!({
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                }));
+            }
+        } else if kind == "message" {
+            items.push(item);
+        }
+    };
+
+    loop {
+        if stream_cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) if stream_cancel.is_cancelled() => return Err("cancelled".into()),
+            Err(e) => return Err(format!("ChatGPT stream read failed: {e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+            "response.output_text.delta" => {
+                if let Some(delta) = v.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        step_text.push_str(delta);
+                        emit_event(entry, "delta", Some(delta.to_string()), None, None, None);
+                    }
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = v.get("item").cloned() {
+                    push_output_item(item, &mut output_items, &mut seen_call_ids, &mut tool_calls);
+                }
+            }
+            "response.completed" => {
+                if let Some(outputs) = v
+                    .get("response")
+                    .and_then(|r| r.get("output"))
+                    .and_then(Value::as_array)
+                {
+                    let had_items = !output_items.is_empty();
+                    for item in outputs {
+                        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                            push_output_item(
+                                item.clone(),
+                                &mut output_items,
+                                &mut seen_call_ids,
+                                &mut tool_calls,
+                            );
+                        } else if !had_items && item.get("type").and_then(Value::as_str) == Some("message") {
+                            if step_text.is_empty() {
+                                if let Some(content) = item.get("content").and_then(Value::as_array) {
+                                    for part in content {
+                                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                            if !t.is_empty() {
+                                                step_text.push_str(t);
+                                                emit_event(
+                                                    entry,
+                                                    "delta",
+                                                    Some(t.to_string()),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            output_items.push(item.clone());
+                        }
+                    }
+                }
+            }
+            "response.failed" => {
+                let err = v.get("response").and_then(|r| r.get("error"));
+                let code = err
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let msg = err
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed");
+                return Err(crate::ai::map_openai_responses_error(code, msg).to_string());
+            }
+            "response.incomplete" => {
+                let reason = v
+                    .get("response")
+                    .and_then(|r| r.get("incomplete_details"))
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("incomplete");
+                return Err(format!("ChatGPT response was incomplete ({reason})"));
+            }
+            _ => {}
+        }
+    }
+
+    if output_items.is_empty() && !step_text.is_empty() {
+        output_items.push(json!({
+            "role": "assistant",
+            "content": step_text,
+        }));
+    }
+
+    Ok(ChatGptStepResult {
+        text: step_text,
+        output_items,
+        tool_calls,
+    })
+}
+
+/// Runs a built-in interactive App Studio agent loop backed by OpenAI's official
+/// "Sign in with ChatGPT" OAuth token and Homestead's in-process MCP tools.
+/// Uses an ephemeral least-privilege builder principal (`BUILD_SCOPES`) with
+/// zero real household data read access.
+#[allow(clippy::too_many_arguments)]
+async fn run_chatgpt_agent(
+    hub: &Arc<Hub>,
+    entry: &Arc<Mutex<RunEntry>>,
+    ephemeral_app_id: &str,
+    prompt: &str,
+    interactive: bool,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
+    cancel: &CancellationToken,
+) -> Result<RunFinish, String> {
+    let ephemeral_principal = Principal::App {
+        id: ephemeral_app_id.to_string(),
+        scopes: BUILD_SCOPES.iter().map(|s| (*s).to_string()).collect(),
+        extensions: Vec::new(),
+        person: None,
+        granted: Vec::new(),
+    };
+    let tools = openai_responses_mcp_tools();
+    let mut input: Vec<Value> = vec![
+        json!({"role": "developer", "content": crate::mcp::INSTRUCTIONS}),
+        json!({"role": "user", "content": prompt}),
+    ];
+
+    loop {
+        let mut turn_output = String::new();
+        for step in 0..MAX_CHATGPT_TOOL_STEPS {
+            if cancel.is_cancelled() {
+                return Ok(RunFinish::Cancelled);
+            }
+            let hub_tok = hub.clone();
+            let access_token = tokio::task::spawn_blocking(move || {
+                crate::openai_siwc::ensure_valid_access_token(&hub_tok)
+            })
+            .await
+            .map_err(|e| format!("token lookup failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+            let base_url = crate::openai_siwc::api_base(hub);
+            let model = crate::openai_siwc::preferred_studio_model(hub);
+
+            let stream_cancel = Arc::new(crate::ai::StreamCancel::new());
+            let sc_watcher = stream_cancel.clone();
+            let cancel_watcher = cancel.clone();
+            let watcher = tokio::spawn(async move {
+                cancel_watcher.cancelled().await;
+                sc_watcher.cancel();
+            });
+
+            let input_clone = input.clone();
+            let tools_clone = tools.clone();
+            let entry_clone = entry.clone();
+            let sc_run = stream_cancel.clone();
+            let step_res = tokio::task::spawn_blocking(move || {
+                stream_chatgpt_responses_step(
+                    &base_url,
+                    &access_token,
+                    &model,
+                    &input_clone,
+                    &tools_clone,
+                    &entry_clone,
+                    &sc_run,
+                )
+            })
+            .await
+            .map_err(|e| format!("ChatGPT agent step failed: {e}"))?;
+            watcher.abort();
+
+            if cancel.is_cancelled() {
+                return Ok(RunFinish::Cancelled);
+            }
+            let step_res = step_res?;
+            if !step_res.text.is_empty() {
+                if !turn_output.is_empty() {
+                    turn_output.push('\n');
+                }
+                turn_output.push_str(&step_res.text);
+            }
+            input.extend(step_res.output_items);
+
+            if step_res.tool_calls.is_empty() {
+                break;
+            }
+            if step + 1 == MAX_CHATGPT_TOOL_STEPS {
+                return Err("ChatGPT reached the maximum tool steps for this turn".into());
+            }
+
+            for (call_id, name, args_str) in step_res.tool_calls {
+                if cancel.is_cancelled() {
+                    return Ok(RunFinish::Cancelled);
+                }
+                emit_event(
+                    entry,
+                    "tool",
+                    None,
+                    Some(name.clone()),
+                    Some("started".into()),
+                    None,
+                );
+                let args: Value = if args_str.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}))
+                };
+                let (result_text, status) =
+                    match crate::mcp::call_tool(hub, &ephemeral_principal, &name, &args).await {
+                        Ok(v) => (
+                            serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()),
+                            "completed",
+                        ),
+                        Err(e) => (format!("Error: {e}"), "failed"),
+                    };
+                emit_event(
+                    entry,
+                    "tool",
+                    None,
+                    Some(name),
+                    Some(status.into()),
+                    Some(json!({"output": result_text.chars().take(4000).collect::<String>()})),
+                );
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": result_text,
+                }));
+            }
+        }
+
+        if !interactive {
+            record_message(entry, "assistant", turn_output);
+            return Ok(RunFinish::Succeeded);
+        }
+
+        emit_turn_done(entry, turn_output);
+
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Ok(RunFinish::Cancelled);
+            }
+            _ = tokio::time::sleep(IDLE_SESSION_TIMEOUT) => {
+                return Ok(RunFinish::Succeeded);
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::Reply(next_prompt)) => {
+                        record_message(entry, "user", next_prompt.clone());
+                        emit_event(entry, "user_message", Some(next_prompt.clone()), None, None, None);
+                        set_state(entry, "running", None);
+                        emit_event(entry, "status", Some("Working on your follow-up…".into()), None, Some("running".into()), None);
+                        input.push(json!({"role": "user", "content": next_prompt}));
+                    }
+                    Some(SessionCmd::Close) | None => {
                         return Ok(RunFinish::Succeeded);
                     }
                 }

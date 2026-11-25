@@ -124,4 +124,16 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(running.reachabilityLabel, "Tailscale")
         XCTAssertEqual(running.bestReachableURLString, "https://ellis.ts.net")
     }
+
+    func testPrepareAssistantStepAndSelectDefaultAgent() async throws {
+        let mock = MockHubClient()
+        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
+
+        await state.prepareAssistantStep()
+        XCTAssertNil(state.agentHarnesses?.defaultAgent)
+        XCTAssertEqual(state.agentHarnesses?.mcpURL, "http://localhost:8787/mcp")
+
+        try await state.selectDefaultAgent("codex")
+        XCTAssertEqual(state.agentHarnesses?.defaultAgent, "codex")
+    }
 }
