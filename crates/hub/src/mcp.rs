@@ -35,11 +35,15 @@ breaking schema migration: claim a task with `claim_agent_task`, build or propos
 `complete_agent_task` linked to your proposal. \
 You build apps for them in a sandbox with sample data and propose installs or bindings; an admin approves. \
 Before building, call `read_docs` (the building guide: how to work, rules, patterns and a checklist), \
-`describe_homestead`, and `list_schemas`, and start from the closest `get_example`. The loop: `create_sandbox`, \
-`sandbox_install`, then prove it works with `sandbox_run_handler`, `sandbox_call` (also `as` a member \
-and a guest), `sandbox_preview` and `sandbox_open_share`; `validate_app` until the steward has no \
-warnings; show the person the preview link and what the app may do; then `propose_app` (or `propose_binding`) and \
-`get_proposal`. Ask for the fewest permissions that work, and never install for real yourself.";
+`describe_homestead`, and `list_schemas`; start from the closest `get_example` (or inspect existing/community \
+apps with `get_app_files`, `list_registry_apps`, and `get_registry_app_files`). The loop: `create_sandbox`, \
+`sandbox_install` (returns a signed `preview_url`), then iterate cleanly in the same sandbox with \
+`sandbox_patch_files` (auto-bumps patch version and returns an updated `preview_url`). Prove it works with \
+`sandbox_run_handler`, `sandbox_call` (also `as` `people/sam` member and `people/june` guest), \
+`sandbox_preview`, `sandbox_open_share`, and `sandbox_test_proposal` (for ops/schema evolution); run \
+`validate_app` until the steward has no warnings; show the person the preview link and what the app may do; \
+then `propose_app` (passing `sandbox_preview_url`), `propose_binding`, or `propose`, and check `get_proposal`. \
+Ask for the fewest permissions that work, and never install for real yourself.";
 
 pub(crate) fn tools() -> Value {
     let files = json!({
@@ -52,7 +56,18 @@ pub(crate) fn tools() -> Value {
         "description": "Optional binary files by path, base64-encoded (images, fonts).",
         "additionalProperties": {"type": "string"}
     });
-    json!([
+    let read_only = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
+    let local_write = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+    });
+    let mut list = json!([
         {"name": "read_docs",
          "description": "Read this first. topic \"guide\" (default): how to build a Homestead app, the rules that get proposals approved, common patterns and a checklist. topic \"reference\": the full manifest, handler, page SDK, sharing and API reference.",
          "inputSchema": {"type": "object", "properties": {
@@ -186,7 +201,33 @@ pub(crate) fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["id"], "properties": {
             "id": {"type": "string", "description": "Agent task id (e.g. at12345678 or agent-tasks/at12345678)."},
             "proposal": {"type": "string", "description": "Optional linked proposal path (e.g. proposals/pr12345678)."}}}}
-    ])
+    ]);
+    if let Some(items) = list.as_array_mut() {
+        for item in items {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let is_read_only = matches!(
+                name,
+                "read_docs"
+                    | "get_example"
+                    | "describe_homestead"
+                    | "list_schemas"
+                    | "suggest_bindings"
+                    | "list_records"
+                    | "validate_app"
+                    | "get_app_files"
+                    | "list_registry_apps"
+                    | "get_registry_app_files"
+                    | "get_proposal"
+                    | "list_agent_tasks"
+            );
+            item["annotations"] = if is_read_only {
+                read_only.clone()
+            } else {
+                local_write.clone()
+            };
+        }
+    }
+    list
 }
 
 /// Canonical list of MCP tool names served by Homestead, used by local harness
@@ -357,7 +398,17 @@ pub async fn handle(
                 .unwrap_or("")
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let harness_app_id = match &who {
+                Principal::App { id, .. } => Some(id.as_str()),
+                _ => None,
+            };
+            if let Some(app_id) = harness_app_id {
+                hub.harnesses.on_mcp_tool_start(app_id, &name);
+            }
             let result = call_tool(&hub, &who, &name, &args).await;
+            if let Some(app_id) = harness_app_id {
+                hub.harnesses.on_mcp_tool_finish(app_id, &name, &args, &result);
+            }
             let (text, is_error) = match result {
                 Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                 Err(e) => (e.to_string(), true),

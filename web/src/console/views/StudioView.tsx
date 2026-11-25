@@ -129,6 +129,22 @@ export function studioMilestoneForTool(toolName?: string): { key: string; label:
   return null;
 }
 
+function liveToolActivityLabel(toolName?: string): string {
+  const t = String(toolName || "").toLowerCase();
+  if (t.includes("read_docs")) return "Reading Homestead guide…";
+  if (t.includes("describe_homestead") || t.includes("list_schemas")) return "Checking household schemas…";
+  if (t.includes("get_example")) return "Inspecting starter example…";
+  if (t.includes("get_app_files") || t.includes("get_registry_app_files")) return "Reading app source files…";
+  if (t.includes("create_sandbox")) return "Creating sandbox…";
+  if (t.includes("sandbox_install")) return "Installing draft in sandbox…";
+  if (t.includes("sandbox_patch_files")) return "Updating sandbox files…";
+  if (t.includes("sandbox_preview")) return "Generating live preview…";
+  if (t.includes("sandbox_call") || t.includes("sandbox_run_handler")) return "Testing in sandbox…";
+  if (t.includes("validate_app")) return "Checking with steward…";
+  if (t.includes("propose_app") || t.includes("propose_binding") || t === "propose") return "Submitting proposal…";
+  return toolName ? `Running ${toolName}…` : "Working…";
+}
+
 export async function streamAgentRun(
   runId: string,
   { onEvent, signal }: { onEvent: (evKind: string, data: any) => void; signal?: AbortSignal },
@@ -436,6 +452,18 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
     return map;
   });
   const [error, setError] = useState(initialRun.error || "");
+  const [activeTool, setActiveTool] = useState<string | null>(null);
+  const [toolErrors, setToolErrors] = useState<string[]>(() => {
+    const errs: string[] = [];
+    for (const ev of initialRun.events || []) {
+      if (ev.kind === "tool" && ev.status === "error" && ev.text) {
+        errs.push(ev.tool ? `${ev.tool}: ${ev.text}` : ev.text);
+      } else if (ev.kind === "permission" && ev.status === "rejected" && ev.text) {
+        errs.push(ev.text);
+      }
+    }
+    return errs.slice(-5);
+  });
   const [proposals, setProposals] = useState<string[]>(
     Array.isArray(initialRun.proposals) ? [...initialRun.proposals] : [],
   );
@@ -522,13 +550,23 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
         if (evKind === "user_message" && data?.text) {
           liveTextRef.current = "";
           setLiveAssistantText("");
+          setToolErrors([]);
           setMessages((prev) => [...prev, { role: "user", text: data.text }]);
         } else if (evKind === "delta" && data?.text) {
           liveTextRef.current += data.text;
           setLiveAssistantText(liveTextRef.current);
         } else if (evKind === "tool" && data?.tool) {
+          if (data.status === "in_progress" || data.status === "started") {
+            setActiveTool(liveToolActivityLabel(data.tool));
+          } else {
+            setActiveTool(null);
+          }
+          if (data.status === "error" || data.status === "failed") {
+            const msg = data.text ? `${data.tool}: ${data.text}` : `${data.tool} failed`;
+            setToolErrors((prev) => (prev.includes(msg) ? prev : [...prev, msg].slice(-5)));
+          }
           const m = studioMilestoneForTool(data.tool);
-          if (m) {
+          if (m && data.status !== "error" && data.status !== "failed") {
             const done = data.status === "completed" || data.status === "allowed";
             setMilestones((prev) => {
               const next = new Map(prev);
@@ -537,8 +575,21 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
               return next;
             });
           }
+          const detail = data?.detail && typeof data.detail === "object" ? data.detail : null;
+          if (detail) {
+            if (detail.sandbox_id) setSandboxId(detail.sandbox_id);
+            if (detail.preview_app_id) setPreviewAppId(detail.preview_app_id);
+            if (detail.preview_url) setPreviewUrl(detail.preview_url, true);
+            if (detail.proposal) {
+              setProposals((prev) => (prev.includes(detail.proposal) ? prev : [...prev, detail.proposal]));
+            }
+          }
           const t = String(data.tool).toLowerCase();
-          if (data.status === "completed" && (t.includes("sandbox_install") || t.includes("sandbox_patch_files"))) {
+          if (
+            data.status === "completed" &&
+            !detail?.preview_url &&
+            (t.includes("sandbox_install") || t.includes("sandbox_patch_files"))
+          ) {
             api<AgentRun>("GET", `agent-runs/${encodeURIComponent(initialRun.id)}`)
               .then((snap) => {
                 if (!snap) return;
@@ -553,9 +604,12 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
               })
               .catch(() => {});
           }
+        } else if (evKind === "permission" && data?.status === "rejected" && data?.text) {
+          setToolErrors((prev) => (prev.includes(data.text) ? prev : [...prev, data.text].slice(-5)));
         } else if (evKind === "status" && data?.status) {
           setRunState(data.status);
         } else if (evKind === "turn_done" || evKind === "done" || evKind === "error" || evKind === "snapshot") {
+          setActiveTool(null);
           if (liveTextRef.current) {
             const committed = liveTextRef.current;
             liveTextRef.current = "";
@@ -691,12 +745,28 @@ function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
                   {liveAssistantText}
                 </div>
               )}
-              {messages.length === 0 && !liveAssistantText && (
+              {(runState === "starting" || runState === "running") && (
+                <div className="inline-flex items-center gap-2 self-start rounded-md px-1 py-1 text-xs text-muted-foreground">
+                  <Loader2 className="size-3.5 animate-spin" />
+                  <span>{activeTool || "Working in Homestead…"}</span>
+                </div>
+              )}
+              {messages.length === 0 && !liveAssistantText && runState !== "starting" && runState !== "running" && (
                 <p className="py-8 text-center text-sm text-muted-foreground">
                   Waiting for the assistant to start…
                 </p>
               )}
             </div>
+
+            {toolErrors.length > 0 && (
+              <Alert variant="destructive">
+                <AlertDescription className="space-y-1 text-xs">
+                  {toolErrors.map((msg, idx) => (
+                    <div key={`${msg}-${idx}`}>{msg}</div>
+                  ))}
+                </AlertDescription>
+              </Alert>
+            )}
 
             {error && (
               <Alert variant="destructive">
@@ -1139,7 +1209,10 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
                   <p className="text-xs text-muted-foreground">
                     {defaultAgent ? (
                       <>
-                        Using <strong className="font-medium text-foreground">{harnessDisplayName(defaultAgent)}</strong>{" "}
+                        Using <strong className="font-medium text-foreground">{harnessDisplayName(defaultAgent)}</strong>
+                        {defaultAgent === "codex" || defaultAgent === "gemini"
+                          ? " (local CLI on this computer)"
+                          : ""}{" "}
                         ·{" "}
                         <a
                           href="#/settings?tab=ai"

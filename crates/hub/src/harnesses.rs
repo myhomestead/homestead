@@ -42,6 +42,8 @@ use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 
 const SETTING_CODEX_BIN: &str = "harness_codex_bin";
 const SETTING_GEMINI_BIN: &str = "harness_gemini_bin";
+const SETTING_CODEX_ENABLED: &str = "harness_codex_enabled";
+const SETTING_GEMINI_ENABLED: &str = "harness_gemini_enabled";
 pub(crate) const SETTING_DEFAULT_AGENT: &str = "default_agent_harness";
 
 const MAX_CONCURRENT_RUNS: usize = 3;
@@ -145,6 +147,14 @@ impl HarnessKind {
         }
     }
 
+    fn enabled_setting_key(self) -> Option<&'static str> {
+        match self {
+            Self::ChatGpt => None,
+            Self::Codex => Some(SETTING_CODEX_ENABLED),
+            Self::Gemini => Some(SETTING_GEMINI_ENABLED),
+        }
+    }
+
     fn default_bin_name(self) -> &'static str {
         match self {
             Self::ChatGpt => "",
@@ -239,6 +249,7 @@ struct RunEntry {
 pub struct AgentHarnesses {
     runs: Mutex<HashMap<String, Arc<Mutex<RunEntry>>>>,
     order: Mutex<Vec<String>>,
+    by_ephemeral_app: Mutex<HashMap<String, Arc<Mutex<RunEntry>>>>,
 }
 
 impl AgentHarnesses {
@@ -272,6 +283,166 @@ impl AgentHarnesses {
         Ok(())
     }
 
+    fn register_ephemeral_app(&self, app_id: &str, entry: Arc<Mutex<RunEntry>>) {
+        self.by_ephemeral_app
+            .lock()
+            .expect("harnesses ephemeral map lock")
+            .insert(app_id.to_string(), entry);
+    }
+
+    fn unregister_ephemeral_app(&self, app_id: &str) {
+        self.by_ephemeral_app
+            .lock()
+            .expect("harnesses ephemeral map lock")
+            .remove(app_id);
+    }
+
+    fn by_app(&self, app_id: &str) -> Option<Arc<Mutex<RunEntry>>> {
+        self.by_ephemeral_app
+            .lock()
+            .expect("harnesses ephemeral map lock")
+            .get(app_id)
+            .cloned()
+    }
+
+    /// Called by the Hub's `/mcp` handler (and in-process ChatGPT loop) when an
+    /// ephemeral harness app starts a tool call.
+    pub fn on_mcp_tool_start(&self, app_id: &str, tool_name: &str) {
+        let Some(entry) = self.by_app(app_id) else {
+            return;
+        };
+        emit_event(
+            &entry,
+            "tool",
+            None,
+            Some(tool_name.to_string()),
+            Some("in_progress".into()),
+            None,
+        );
+    }
+
+    /// Called when an ephemeral harness app finishes a Homestead MCP tool call.
+    /// Directly captures sandbox IDs, signed preview URLs, proposals, and tool
+    /// errors without relying on vendor CLI stdout formatting or prose links.
+    pub fn on_mcp_tool_finish(
+        &self,
+        app_id: &str,
+        tool_name: &str,
+        args: &Value,
+        result: &homestead_core::Result<Value>,
+    ) {
+        let Some(entry) = self.by_app(app_id) else {
+            return;
+        };
+        match result {
+            Ok(val) => {
+                let sandbox_id = if tool_name == "create_sandbox" {
+                    val.get("id").and_then(Value::as_str)
+                } else {
+                    args.get("sandbox").and_then(Value::as_str)
+                }
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+                let preview_app_id = match tool_name {
+                    "sandbox_install" => val
+                        .pointer("/installed/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    "sandbox_patch_files" => val
+                        .get("id")
+                        .or_else(|| args.get("app"))
+                        .and_then(Value::as_str)
+                        .map(|s| s.strip_prefix("apps/").unwrap_or(s).trim().to_string()),
+                    "sandbox_preview" => args
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .map(|s| s.strip_prefix("apps/").unwrap_or(s).trim().to_string()),
+                    _ => None,
+                }
+                .filter(|s| !s.is_empty());
+
+                let preview_url = val
+                    .get("preview_url")
+                    .or_else(|| val.get("url"))
+                    .and_then(Value::as_str)
+                    .filter(|u| u.contains("#homestead_token="))
+                    .map(str::to_string);
+
+                let proposal = if tool_name.starts_with("propose") {
+                    val.get("path")
+                        .and_then(Value::as_str)
+                        .filter(|p| p.starts_with("proposals/"))
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+
+                {
+                    let mut g = entry.lock().expect("run lock");
+                    if let Some(ref sb) = sandbox_id {
+                        g.run.sandbox_id = Some(sb.clone());
+                    }
+                    if let Some(ref aid) = preview_app_id {
+                        g.run.preview_app_id = Some(aid.clone());
+                    }
+                    if let Some(ref url) = preview_url {
+                        if !g.run.preview_urls.iter().any(|u| u == url) {
+                            g.run.preview_urls.push(url.clone());
+                        }
+                        if let Some((app, sb)) = parse_sandbox_preview_host(url) {
+                            g.run.preview_app_id = Some(app);
+                            g.run.sandbox_id = Some(sb);
+                        }
+                    }
+                    if let Some(ref prop) = proposal {
+                        if !g.run.proposals.iter().any(|p| p == prop) {
+                            g.run.proposals.push(prop.clone());
+                        }
+                    }
+                }
+
+                let mut detail = serde_json::Map::new();
+                if let Some(sb) = sandbox_id {
+                    detail.insert("sandbox_id".into(), json!(sb));
+                }
+                if let Some(aid) = preview_app_id {
+                    detail.insert("preview_app_id".into(), json!(aid));
+                }
+                if let Some(url) = preview_url {
+                    detail.insert("preview_url".into(), json!(url));
+                }
+                if let Some(prop) = proposal {
+                    detail.insert("proposal".into(), json!(prop));
+                }
+
+                emit_event(
+                    &entry,
+                    "tool",
+                    None,
+                    Some(tool_name.to_string()),
+                    Some("completed".into()),
+                    if detail.is_empty() {
+                        None
+                    } else {
+                        Some(Value::Object(detail))
+                    },
+                );
+            }
+            Err(e) => {
+                emit_event(
+                    &entry,
+                    "tool",
+                    Some(e.to_string()),
+                    Some(tool_name.to_string()),
+                    Some("error".into()),
+                    None,
+                );
+            }
+        }
+    }
+
     fn get(&self, id: &str) -> Option<Arc<Mutex<RunEntry>>> {
         let id = id.trim().strip_prefix("agent-runs/").unwrap_or(id.trim());
         self.runs.lock().expect("harnesses runs lock").get(id).cloned()
@@ -301,6 +472,7 @@ struct RunCleanupGuard {
 impl RunCleanupGuard {
     fn cleanup(&mut self) {
         if let Some(app_id) = self.ephemeral_app_id.take() {
+            self.hub.harnesses.unregister_ephemeral_app(&app_id);
             let _ = self.hub.store.delete_app(&app_id);
         }
         if let Some(dir) = self.scratch_dir.take() {
@@ -383,6 +555,19 @@ fn resolve_binary(hub: &Hub, kind: HarnessKind) -> (Option<PathBuf>, Option<Stri
     (find_in_path(kind.default_bin_name()), None)
 }
 
+fn is_harness_enabled(hub: &Hub, kind: HarnessKind) -> bool {
+    let Some(key) = kind.enabled_setting_key() else {
+        return true;
+    };
+    match hub.store.setting(key).ok().flatten() {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off" | "disabled"
+        ),
+        None => true,
+    }
+}
+
 fn configured_default_agent(hub: &Hub) -> Option<String> {
     hub.store
         .setting(SETTING_DEFAULT_AGENT)
@@ -398,8 +583,10 @@ fn resolve_default_agent(hub: &Hub, via_front_door: bool) -> (Option<String>, Op
         return (None, configured);
     }
     let chatgpt_ready = crate::openai_siwc::has_active_plan_sharing(&hub.store);
-    let codex_ready = resolve_binary(hub, HarnessKind::Codex).0.is_some();
-    let gemini_ready = resolve_binary(hub, HarnessKind::Gemini).0.is_some();
+    let codex_ready =
+        is_harness_enabled(hub, HarnessKind::Codex) && resolve_binary(hub, HarnessKind::Codex).0.is_some();
+    let gemini_ready = is_harness_enabled(hub, HarnessKind::Gemini)
+        && resolve_binary(hub, HarnessKind::Gemini).0.is_some();
 
     let is_ready = |id: &str| match id {
         "chatgpt" => chatgpt_ready,
@@ -480,6 +667,145 @@ fn homestead_ai_hint(hub: &Hub) -> String {
     }
 }
 
+/// Builds a compact live snapshot of this Homestead's schemas, installed apps,
+/// and bindings so agents don't need extra discovery round-trips before building.
+fn homestead_context_snapshot(hub: &Hub) -> String {
+    let mut out = String::new();
+    if let Ok(Some(name)) = hub.store.setting("homestead_name") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            out.push_str(&format!("Homestead name: {trimmed}\n"));
+        }
+    }
+    if let Ok(colls) = hub.store.collections() {
+        if !colls.is_empty() {
+            out.push_str("Registered collections:\n");
+            for c in colls.iter().take(40) {
+                let fields: Vec<&str> = c.fields.iter().take(12).map(|f| f.name.as_str()).collect();
+                if fields.is_empty() {
+                    out.push_str(&format!("- {}\n", c.name));
+                } else {
+                    out.push_str(&format!("- {} (fields: {})\n", c.name, fields.join(", ")));
+                }
+            }
+        }
+    }
+    if let Ok(apps) = hub.store.installed_manifests() {
+        if apps.is_empty() {
+            out.push_str("Installed apps: none yet.\n");
+        } else {
+            out.push_str("Installed apps:\n");
+            for app in apps.iter().take(30) {
+                out.push_str(&format!(
+                    "- {} (\"{}\", v{}, permissions: [{}])\n",
+                    app.id,
+                    app.display_name,
+                    app.version,
+                    app.permissions.join(", ")
+                ));
+            }
+        }
+    }
+    if let Ok(bindings) = hub.store.bindings(None, None) {
+        if !bindings.is_empty() {
+            out.push_str("Active collection bindings:\n");
+            for b in bindings.iter().take(20) {
+                out.push_str(&format!(
+                    "- {}.{} -> {}\n",
+                    b.app_id, b.app_collection, b.target_collection
+                ));
+            }
+        }
+    }
+    let ai_hint = homestead_ai_hint(hub);
+    if !ai_hint.is_empty() {
+        out.push_str(ai_hint.trim());
+        out.push('\n');
+    }
+    out
+}
+
+/// Builds structured developer/system instructions for App Studio and task
+/// sessions so the assistant immediately knows the Homestead MCP toolset,
+/// sandbox-only rules, and live Homestead shape.
+fn build_developer_instructions(
+    hub: &Hub,
+    interactive: bool,
+    mode: Option<&str>,
+    app_id: Option<&str>,
+    has_task: bool,
+) -> String {
+    let mut s = String::from(
+        "You are building or customizing apps for a family's Homestead through the `homestead` MCP server.\n\
+         \n\
+         Environment rules:\n\
+         - Your local working directory is an empty, read-only scratch folder. Do NOT run host shell commands or read/write local host files.\n\
+         - Perform all discovery, building, testing, previewing, and proposing strictly using the `homestead` MCP server tools.\n\
+         \n\
+         Homestead MCP tool map:\n\
+         - Docs & inspection: `read_docs` (topic \"guide\" or \"reference\"), `get_example` (working starter apps), `describe_homestead`, `list_schemas`, `get_app_files`, `list_registry_apps`, `get_registry_app_files`, `suggest_bindings`.\n\
+         - Sandbox build & iterate: `create_sandbox`, `sandbox_install` (returns a signed `preview_url`), `sandbox_patch_files` (fast incremental edits with automatic patch version bump + `preview_url`), `sandbox_call` (test API as admin, `people/sam` member, or `people/june` guest), `sandbox_run_handler`, `sandbox_preview`, `sandbox_open_share`, `sandbox_test_proposal`.\n\
+         - Validate & propose: `validate_app` (checks steward warnings & plain-language permissions), `propose_app` (always pass `sandbox_preview_url`), `propose_binding`, `propose`, `get_proposal`.\n",
+    );
+    if has_task {
+        s.push_str(
+            "- Agent tasks: `list_agent_tasks`, `claim_agent_task`, `complete_agent_task` (link your proposal path when done).\n",
+        );
+    }
+
+    match mode {
+        Some("change") | Some("change_app") => {
+            s.push_str("\nMode: Change an existing installed app");
+            if let Some(aid) = app_id {
+                s.push_str(&format!(" (`{aid}`)"));
+            }
+            s.push_str(
+                ". First call `get_app_files` for the target app, then `create_sandbox` (`copy_apps: true`) and iterate with `sandbox_patch_files`.\n",
+            );
+        }
+        Some("remix") | Some("remix_app") => {
+            s.push_str("\nMode: Remix an app");
+            if let Some(aid) = app_id {
+                s.push_str(&format!(" (`{aid}`)"));
+            }
+            s.push_str(
+                ". Load the source bundle via `get_app_files` (if installed) or `get_registry_app_files` (if from the registry). If forking as a new app, choose a fresh lowercase id and set `manifest.remixed_from`; if keeping existing data, reuse or bind to the existing collection.\n",
+            );
+        }
+        Some("mesh") | Some("mesh_schemas") => {
+            s.push_str(
+                "\nMode: Connect two apps. Inspect schemas with `list_schemas` and `suggest_bindings`, test with `sandbox_test_proposal`, and use `propose_binding` (or a small bridge app with `triggers` + `homestead.links`).\n",
+            );
+        }
+        _ => {}
+    }
+
+    if interactive {
+        s.push_str(
+            "\nInteractive App Studio workflow:\n\
+             1. Call `read_docs` (topic: \"guide\") and `get_example` for the closest starter if building from scratch.\n\
+             2. Create ONE sandbox with `create_sandbox`, install your first working draft with `sandbox_install`, and reuse that same sandbox with `sandbox_patch_files` for every follow-up tweak.\n\
+             3. Verify handlers/API (`sandbox_call`, `sandbox_run_handler`) and run `validate_app` to fix any steward warnings.\n\
+             4. Share the signed `sandbox_preview` URL along with a short plain-language summary of what the app does and what permissions it uses, then wait for the admin's feedback.\n\
+             5. Do NOT call `propose_app` until the admin asks to ship/propose it (unless they explicitly asked to propose right away). When you do call `propose_app`, always pass `sandbox_preview_url`.\n",
+        );
+    } else {
+        s.push_str(
+            "\nOne-shot build workflow:\n\
+             1. Call `read_docs` (topic: \"guide\") and start from the closest `get_example` when building from scratch.\n\
+             2. Build and verify in a sandbox (`create_sandbox`, `sandbox_install`/`sandbox_patch_files`, `sandbox_call`, `sandbox_preview`, `validate_app`).\n\
+             3. Submit the proposal (`propose_app` passing `sandbox_preview_url`, or `propose_binding`) and include both the proposal path and preview URL in your final summary.\n",
+        );
+    }
+
+    let snapshot = homestead_context_snapshot(hub);
+    if !snapshot.trim().is_empty() {
+        s.push_str("\nCurrent Homestead snapshot:\n");
+        s.push_str(&snapshot);
+    }
+    s
+}
+
 pub fn prompt_for_task(task: &homestead_core::AgentTask, extra: Option<&str>) -> String {
     let mut prompt = format!(
         "Work on Homestead agent task {} ({}): \"{}\".",
@@ -548,6 +874,8 @@ pub async fn get_harnesses(
 
     let (codex_bin, codex_cfg) = resolve_binary(&hub, HarnessKind::Codex);
     let (gemini_bin, gemini_cfg) = resolve_binary(&hub, HarnessKind::Gemini);
+    let codex_enabled = is_harness_enabled(&hub, HarnessKind::Codex);
+    let gemini_enabled = is_harness_enabled(&hub, HarnessKind::Gemini);
     let (codex_ver, gemini_ver) = tokio::join!(
         async {
             match codex_bin.as_deref() {
@@ -602,7 +930,8 @@ pub async fn get_harnesses(
                 "protocol": "codex-app-server",
                 "mode": "local_harness_and_mcp",
                 "installed": codex_bin.is_some(),
-                "runnable": codex_bin.is_some() && !via_front_door,
+                "enabled": codex_enabled,
+                "runnable": codex_bin.is_some() && codex_enabled && !via_front_door,
                 "binary_path": codex_bin.as_ref().map(|p| p.display().to_string()),
                 "configured_path": codex_cfg,
                 "version": codex_ver,
@@ -615,7 +944,8 @@ pub async fn get_harnesses(
                 "protocol": "acp-v1",
                 "mode": "local_harness_and_mcp",
                 "installed": gemini_bin.is_some(),
-                "runnable": gemini_bin.is_some() && !via_front_door,
+                "enabled": gemini_enabled,
+                "runnable": gemini_bin.is_some() && gemini_enabled && !via_front_door,
                 "binary_path": gemini_bin.as_ref().map(|p| p.display().to_string()),
                 "configured_path": gemini_cfg,
                 "version": gemini_ver,
@@ -628,6 +958,7 @@ pub async fn get_harnesses(
                 "protocol": "mcp-first-party",
                 "mode": "first_party_mcp_only",
                 "installed": false,
+                "enabled": false,
                 "runnable": false,
                 "mcp_cli_command": cmds["claude_code"],
                 "note": "Claude connects strictly through first-party MCP (Claude Desktop, claude.ai Custom Connector, or Claude Code).",
@@ -693,6 +1024,18 @@ pub async fn patch_harnesses(
                     "{field} must be a string or null"
                 ))));
             }
+        }
+    }
+    for (field, setting) in [
+        ("codex_enabled", SETTING_CODEX_ENABLED),
+        ("gemini_enabled", SETTING_GEMINI_ENABLED),
+    ] {
+        if let Some(val) = body.get(field) {
+            let b = val.as_bool().ok_or_else(|| {
+                ApiError(Error::invalid(format!("{field} must be a boolean")))
+            })?;
+            hub.store
+                .put_setting(setting, if b { "true" } else { "false" })?;
         }
     }
     hub.store
@@ -869,6 +1212,12 @@ async fn start_run_inner(
             None
         }
         HarnessKind::Codex | HarnessKind::Gemini => {
+            if !is_harness_enabled(&hub, kind) {
+                return Err(ApiError(Error::FailedPrecondition(format!(
+                    "{} local runner is disabled in Settings → AI assistants.",
+                    kind.display_name()
+                ))));
+            }
             let (Some(bin), _) = resolve_binary(&hub, kind) else {
                 return Err(ApiError(Error::FailedPrecondition(format!(
                     "{} (`{}`) was not found on this computer. Install it or configure its path in Assistants settings.",
@@ -881,18 +1230,17 @@ async fn start_run_inner(
     };
 
     let ai_hint = homestead_ai_hint(&hub);
-    let interactive_note = if opts.interactive {
-        " This is an interactive App Studio session: build and iterate in a single sandbox, share the sandbox_preview URL early so the admin can try it live while chatting with you, and only call propose_app when ready (passing sandbox_preview_url)."
-    } else {
-        ""
-    };
 
     let (resolved_task_id, resolved_mode, resolved_app_id, display_user_msg, prompt) =
         if let Some(tid) = opts.task_id {
             let task = hub.store.agent_task(tid)?;
             let mut p = prompt_for_task(&task, opts.extra_prompt);
             p.push_str(&ai_hint);
-            p.push_str(interactive_note);
+            if opts.interactive {
+                p.push_str(
+                    " This is an interactive App Studio session: build and iterate in a single sandbox, share the sandbox_preview URL early so the admin can try it live while chatting with you, and only call propose_app when ready (passing sandbox_preview_url).",
+                );
+            }
             let ctx_app = task
                 .context
                 .get("app_id")
@@ -924,17 +1272,29 @@ async fn start_run_inner(
                 }
                 _ => "",
             };
+            let ending = if opts.interactive {
+                " Build and iterate in one Homestead sandbox (`create_sandbox`, `sandbox_install`, `sandbox_patch_files`), verify with `validate_app`, share the signed `sandbox_preview` link, and wait for feedback before calling `propose_app`."
+            } else {
+                " Work in a Homestead sandbox, validate the bundle with `validate_app`, and submit a proposal (`propose_app` passing `sandbox_preview_url`) for an admin to approve."
+            };
             (
                 None,
                 opts.mode.map(str::to_string),
                 opts.app_id.map(str::to_string),
                 raw.to_string(),
                 format!(
-                    "{raw}\n\nUse ONLY the Homestead MCP server tools (do not modify local host files or run host shell commands).{mode_hint}{ai_hint}{interactive_note} \
-                     Work in a Homestead sandbox, validate the bundle, and submit a proposal (passing sandbox_preview_url) for an admin to approve."
+                    "{raw}\n\nUse ONLY the Homestead MCP server tools (do not modify local host files or run host shell commands).{mode_hint}{ai_hint}{ending}"
                 ),
             )
         };
+
+    let developer_instructions = build_developer_instructions(
+        &hub,
+        opts.interactive,
+        resolved_mode.as_deref(),
+        resolved_app_id.as_deref(),
+        resolved_task_id.is_some(),
+    );
 
     let run_id = ids::generate("ar");
     let now = timefmt::now();
@@ -1011,6 +1371,8 @@ async fn start_run_inner(
         let _ = std::fs::remove_dir_all(&scratch_dir);
         return Err(e);
     }
+    hub.harnesses
+        .register_ephemeral_app(&ephemeral_app_id, entry.clone());
 
     hub.store
         .log_auth(&who.path(), "agent_run.start", &run.path)?;
@@ -1036,6 +1398,7 @@ async fn start_run_inner(
             scratch_dir,
             mcp_url,
             issued.token,
+            developer_instructions,
             prompt,
             resolved_task_id,
             interactive,
@@ -1312,9 +1675,7 @@ fn emit_event(
         extract_links_into(t, &mut run.proposals, &mut run.preview_urls);
     }
     if let Some(ref d) = detail {
-        if let Ok(serialized) = serde_json::to_string(d) {
-            extract_links_into(&serialized, &mut run.proposals, &mut run.preview_urls);
-        }
+        extract_links_from_value(d, &mut run.proposals, &mut run.preview_urls);
     }
     if let Some(last_preview) = run.preview_urls.last() {
         if let Some((app, sb)) = parse_sandbox_preview_host(last_preview) {
@@ -1410,6 +1771,27 @@ fn set_state(entry: &Arc<Mutex<RunEntry>>, state: &str, error: Option<String>) {
     }
 }
 
+fn extract_links_from_value(
+    val: &Value,
+    proposals: &mut Vec<String>,
+    preview_urls: &mut Vec<String>,
+) {
+    match val {
+        Value::String(s) => extract_links_into(s, proposals, preview_urls),
+        Value::Array(arr) => {
+            for item in arr {
+                extract_links_from_value(item, proposals, preview_urls);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                extract_links_from_value(v, proposals, preview_urls);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn extract_links_into(text: &str, proposals: &mut Vec<String>, preview_urls: &mut Vec<String>) {
     // Extract proposal paths (`proposals/pr...`).
     let mut rest = text;
@@ -1431,7 +1813,8 @@ fn extract_links_into(text: &str, proposals: &mut Vec<String>, preview_urls: &mu
             let after = &s[idx..];
             let end = after
                 .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '`')
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '`' | '\\')
                 })
                 .unwrap_or(after.len());
             let candidate = after[..end].trim_end_matches(['.', ',', ';']);
@@ -1465,6 +1848,7 @@ async fn execute_run(
     scratch_dir: PathBuf,
     mcp_url: String,
     ephemeral_token: String,
+    developer_instructions: String,
     prompt: String,
     task_id: Option<String>,
     interactive: bool,
@@ -1496,6 +1880,7 @@ async fn execute_run(
                     &hub,
                     &entry,
                     &ephemeral_app_id,
+                    &developer_instructions,
                     &prompt,
                     interactive,
                     cmd_rx,
@@ -1514,6 +1899,7 @@ async fn execute_run(
                     &scratch_dir,
                     &mcp_url,
                     &ephemeral_token,
+                    &developer_instructions,
                     &prompt,
                     interactive,
                     cmd_rx,
@@ -1532,6 +1918,7 @@ async fn execute_run(
                     &scratch_dir,
                     &mcp_url,
                     &ephemeral_token,
+                    &developer_instructions,
                     &prompt,
                     interactive,
                     cmd_rx,
@@ -1743,6 +2130,216 @@ fn toml_quote(s: &str) -> String {
     out
 }
 
+/// Outcome of handling a server-initiated JSON-RPC request from `codex app-server`.
+#[derive(Debug, PartialEq)]
+struct CodexServerRequestOutcome {
+    /// JSON-RPC `result` object to send back, or `None` to reply with `-32601`.
+    result: Option<Value>,
+    /// Human-readable permission log entry for the run event stream.
+    event_text: String,
+    tool: Option<String>,
+    status: String,
+}
+
+/// Evaluates a server-initiated JSON-RPC request from `codex app-server`.
+///
+/// Allows ONLY Homestead MCP tool calls (via `mcpServer/elicitation/request`,
+/// `item/tool/requestUserInput` for `mcp_tool_call_approval_*`, or legacy
+/// `*mcp*requestApproval`). Always declines host shell commands, host file
+/// edits, host permission grants, and any non-Homestead MCP server.
+fn resolve_codex_server_request(method: &str, params: &Value) -> CodexServerRequestOutcome {
+    if method == "mcpServer/elicitation/request" {
+        let server_name = params
+            .get("serverName")
+            .or_else(|| params.get("server"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mode = params
+            .get("mode")
+            .or_else(|| params.pointer("/request/mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("form");
+        let meta = params
+            .get("_meta")
+            .or_else(|| params.pointer("/request/_meta"))
+            .or_else(|| params.get("meta"));
+        let approval_kind = meta
+            .and_then(|m| {
+                m.get("codex_approval_kind")
+                    .or_else(|| m.get("approvalKind"))
+            })
+            .and_then(Value::as_str);
+        let tool_name = meta
+            .and_then(|m| {
+                m.get("codex_mcp_tool_name")
+                    .or_else(|| m.get("tool_name"))
+                    .or_else(|| m.get("toolName"))
+                    .or_else(|| m.get("tool"))
+            })
+            .or_else(|| params.get("toolName"))
+            .or_else(|| params.get("tool"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let is_url_mode = mode.eq_ignore_ascii_case("url");
+        let approval_kind_ok = approval_kind.is_none() || approval_kind == Some("mcp_tool_call");
+        let is_homestead_server = server_name.eq_ignore_ascii_case("homestead");
+        let tool_ok = tool_name.is_empty() || is_homestead_mcp_tool(tool_name);
+        let allowed = !is_url_mode
+            && approval_kind_ok
+            && ((is_homestead_server && tool_ok)
+                || (server_name.is_empty()
+                    && !tool_name.is_empty()
+                    && is_homestead_mcp_tool(tool_name)));
+
+        let action = if allowed { "accept" } else { "decline" };
+        let content = if allowed { json!({}) } else { Value::Null };
+        let label = if !tool_name.is_empty() {
+            format!("{method} ({tool_name}): {action}")
+        } else if !server_name.is_empty() {
+            format!("{method} ({server_name}): {action}")
+        } else {
+            format!("{method}: {action}")
+        };
+        return CodexServerRequestOutcome {
+            result: Some(json!({ "action": action, "content": content })),
+            event_text: label,
+            tool: (!tool_name.is_empty()).then(|| tool_name.to_string()),
+            status: action.to_string(),
+        };
+    }
+
+    if method == "item/tool/requestUserInput" {
+        let questions = params
+            .get("questions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut answers = serde_json::Map::new();
+        let mut any_allowed = false;
+        let mut any_denied = false;
+        let mut first_tool: Option<String> = None;
+
+        for q in &questions {
+            let qid = q.get("id").and_then(Value::as_str).unwrap_or("");
+            if qid.is_empty() {
+                continue;
+            }
+            let header = q.get("header").and_then(Value::as_str).unwrap_or("");
+            let question_text = q.get("question").and_then(Value::as_str).unwrap_or("");
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            let is_mcp_approval = qid.starts_with("mcp_tool_call_approval")
+                || header.to_ascii_lowercase().contains("mcp");
+
+            if is_mcp_approval {
+                let combined_lower = format!("{header}\n{question_text}").to_ascii_lowercase();
+                let mentions_homestead = combined_lower.contains("homestead");
+                let matched_tool = crate::mcp::TOOL_NAMES
+                    .iter()
+                    .find(|t| combined_lower.contains(**t))
+                    .copied();
+                if first_tool.is_none() {
+                    first_tool = matched_tool.map(str::to_string);
+                }
+                let allowed = mentions_homestead;
+                let chosen = if allowed {
+                    any_allowed = true;
+                    options
+                        .iter()
+                        .filter_map(|o| o.get("label").and_then(Value::as_str))
+                        .find(|l| {
+                            let lo = l.to_ascii_lowercase();
+                            (lo.contains("approve") || lo.contains("allow"))
+                                && lo.contains("session")
+                        })
+                        .or_else(|| {
+                            options
+                                .iter()
+                                .filter_map(|o| o.get("label").and_then(Value::as_str))
+                                .find(|l| {
+                                    let lo = l.to_ascii_lowercase();
+                                    lo.starts_with("approve") || lo.starts_with("allow")
+                                })
+                        })
+                        .unwrap_or("Approve Once")
+                } else {
+                    any_denied = true;
+                    options
+                        .iter()
+                        .filter_map(|o| o.get("label").and_then(Value::as_str))
+                        .find(|l| {
+                            let lo = l.to_ascii_lowercase();
+                            lo.contains("cancel") || lo.contains("decline") || lo.contains("deny")
+                        })
+                        .unwrap_or("Cancel")
+                };
+                answers.insert(qid.to_string(), json!({ "answers": [chosen] }));
+            } else {
+                any_denied = true;
+                answers.insert(qid.to_string(), json!({ "answers": [] }));
+            }
+        }
+
+        let status = if any_allowed && !any_denied {
+            "accept"
+        } else {
+            "decline"
+        };
+        return CodexServerRequestOutcome {
+            result: Some(json!({ "answers": answers })),
+            event_text: format!("{method}: {status}"),
+            tool: first_tool,
+            status: status.to_string(),
+        };
+    }
+
+    if method == "item/permissions/requestApproval" {
+        return CodexServerRequestOutcome {
+            result: Some(json!({ "permissions": {}, "scope": "turn" })),
+            event_text: format!("{method}: decline"),
+            tool: None,
+            status: "decline".to_string(),
+        };
+    }
+
+    if method.contains("requestApproval") {
+        let server_name = params
+            .get("server")
+            .or_else(|| params.get("serverName"))
+            .or_else(|| params.pointer("/toolCall/server"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let tool_name = params
+            .get("tool")
+            .or_else(|| params.get("toolName"))
+            .or_else(|| params.pointer("/toolCall/name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_mcp_homestead = method.to_ascii_lowercase().contains("mcp")
+            && (server_name.eq_ignore_ascii_case("homestead")
+                || is_homestead_mcp_tool(tool_name));
+        let decision = if is_mcp_homestead { "accept" } else { "decline" };
+        return CodexServerRequestOutcome {
+            result: Some(json!({ "decision": decision })),
+            event_text: format!("{method}: {decision}"),
+            tool: (!tool_name.is_empty()).then(|| tool_name.to_string()),
+            status: decision.to_string(),
+        };
+    }
+
+    CodexServerRequestOutcome {
+        result: None,
+        event_text: format!("unsupported request {method}: rejected"),
+        tool: None,
+        status: "rejected".to_string(),
+    }
+}
+
 /// Runs OpenAI's official `codex app-server` protocol (JSON-RPC NDJSON over stdio).
 #[allow(clippy::too_many_arguments)]
 async fn run_codex_app_server(
@@ -1752,6 +2349,7 @@ async fn run_codex_app_server(
     scratch_dir: &Path,
     mcp_url: &str,
     ephemeral_token: &str,
+    developer_instructions: &str,
     prompt: &str,
     interactive: bool,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
@@ -1759,6 +2357,8 @@ async fn run_codex_app_server(
 ) -> Result<RunFinish, String> {
     let mut cmd = Command::new(bin);
     cmd.arg("app-server")
+        .arg("-c")
+        .arg("mcp_servers.homestead.enabled=true")
         .arg("-c")
         .arg(format!("mcp_servers.homestead.url={}", toml_quote(mcp_url)))
         .arg("-c")
@@ -1830,7 +2430,8 @@ async fn run_codex_app_server(
             "params": {
                 "cwd": scratch_dir.to_string_lossy(),
                 "sandbox": "read-only",
-                "approvalPolicy": "on-request"
+                "approvalPolicy": "on-request",
+                "developerInstructions": developer_instructions
             }
         }),
     )
@@ -1871,7 +2472,8 @@ async fn run_codex_app_server(
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        let mut saw_delta = false;
+        let mut saw_any_output = false;
+        let mut saw_delta_in_item = false;
         let mut turn_output = String::new();
 
         let turn_finished = loop {
@@ -1895,7 +2497,7 @@ async fn run_codex_app_server(
                 next = lines.next_line() => {
                     let Some(line) = next.map_err(|e| format!("read codex stdout: {e}"))? else {
                         let status = child.wait().await.ok();
-                        if status.is_some_and(|s| s.success()) && saw_delta {
+                        if status.is_some_and(|s| s.success()) && saw_any_output {
                             record_message(entry, "assistant", turn_output);
                             return Ok(RunFinish::Succeeded);
                         }
@@ -1912,35 +2514,20 @@ async fn run_codex_app_server(
                     // Server-initiated JSON-RPC request (has both `id` and `method`).
                     if let (Some(req_id), Some(method)) = (msg.get("id").cloned(), msg.get("method").and_then(Value::as_str)) {
                         let params = msg.get("params").cloned().unwrap_or(json!({}));
-                        if method.contains("requestApproval") {
-                            let server_name = params
-                                .get("server")
-                                .or_else(|| params.get("serverName"))
-                                .or_else(|| params.pointer("/toolCall/server"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let tool_name = params
-                                .get("tool")
-                                .or_else(|| params.get("toolName"))
-                                .or_else(|| params.pointer("/toolCall/name"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let is_mcp_homestead = method.to_ascii_lowercase().contains("mcp")
-                                && (server_name.eq_ignore_ascii_case("homestead")
-                                    || is_homestead_mcp_tool(tool_name));
-                            let decision = if is_mcp_homestead { "accept" } else { "decline" };
-                            emit_event(
-                                entry,
-                                "permission",
-                                Some(format!("{method}: {decision}")),
-                                if tool_name.is_empty() { None } else { Some(tool_name.to_string()) },
-                                Some(decision.into()),
-                                None,
-                            );
+                        let outcome = resolve_codex_server_request(method, &params);
+                        emit_event(
+                            entry,
+                            "permission",
+                            Some(outcome.event_text),
+                            outcome.tool,
+                            Some(outcome.status),
+                            None,
+                        );
+                        if let Some(result) = outcome.result {
                             let _ = send_json_line(&mut stdin, &json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": { "decision": decision }
+                                "result": result
                             })).await;
                         } else {
                             let _ = send_json_line(&mut stdin, &json!({
@@ -1963,7 +2550,8 @@ async fn run_codex_app_server(
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
                                 if !delta.is_empty() {
-                                    saw_delta = true;
+                                    saw_any_output = true;
+                                    saw_delta_in_item = true;
                                     turn_output.push_str(delta);
                                     emit_event(entry, "delta", Some(delta.to_string()), None, None, None);
                                 }
@@ -1972,11 +2560,18 @@ async fn run_codex_app_server(
                                 let item = params.get("item").unwrap_or(&params);
                                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                                 let status = if method == "item/started" { "in_progress" } else { "completed" };
-                                if item_type == "agentMessage" && method == "item/completed" {
-                                    if !saw_delta {
+                                if item_type == "agentMessage" && method == "item/started" {
+                                    saw_delta_in_item = false;
+                                    if !turn_output.is_empty() && !turn_output.ends_with('\n') {
+                                        turn_output.push_str("\n\n");
+                                        emit_event(entry, "delta", Some("\n\n".to_string()), None, None, None);
+                                    }
+                                } else if item_type == "agentMessage" && method == "item/completed" {
+                                    if !saw_delta_in_item {
                                         if let Some(text) = item.get("text").and_then(Value::as_str) {
                                             if !text.is_empty() {
-                                                saw_delta = true;
+                                                saw_any_output = true;
+                                                saw_delta_in_item = true;
                                                 turn_output.push_str(text);
                                                 emit_event(entry, "delta", Some(text.to_string()), None, None, None);
                                             }
@@ -2083,6 +2678,7 @@ async fn run_gemini_acp(
     scratch_dir: &Path,
     mcp_url: &str,
     ephemeral_token: &str,
+    developer_instructions: &str,
     prompt: &str,
     interactive: bool,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
@@ -2174,7 +2770,13 @@ async fn run_gemini_acp(
         .to_string();
 
     let mut next_rpc_id: u64 = 3;
-    let mut current_prompt = prompt.to_string();
+    let mut current_prompt = if developer_instructions.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!(
+            "[Homestead App Studio instructions]\n{developer_instructions}\n[End instructions]\n\n{prompt}"
+        )
+    };
 
     loop {
         let prompt_rpc_id = next_rpc_id;
@@ -2631,6 +3233,7 @@ async fn run_chatgpt_agent(
     hub: &Arc<Hub>,
     entry: &Arc<Mutex<RunEntry>>,
     ephemeral_app_id: &str,
+    developer_instructions: &str,
     prompt: &str,
     interactive: bool,
     mut cmd_rx: mpsc::Receiver<SessionCmd>,
@@ -2644,8 +3247,13 @@ async fn run_chatgpt_agent(
         granted: Vec::new(),
     };
     let tools = openai_responses_mcp_tools();
+    let dev_content = if developer_instructions.trim().is_empty() {
+        crate::mcp::INSTRUCTIONS.to_string()
+    } else {
+        format!("{}\n\n{developer_instructions}", crate::mcp::INSTRUCTIONS)
+    };
     let mut input: Vec<Value> = vec![
-        json!({"role": "developer", "content": crate::mcp::INSTRUCTIONS}),
+        json!({"role": "developer", "content": dev_content}),
         json!({"role": "user", "content": prompt}),
     ];
 
@@ -2715,35 +3323,19 @@ async fn run_chatgpt_agent(
                 if cancel.is_cancelled() {
                     return Ok(RunFinish::Cancelled);
                 }
-                emit_event(
-                    entry,
-                    "tool",
-                    None,
-                    Some(name.clone()),
-                    Some("started".into()),
-                    None,
-                );
+                hub.harnesses.on_mcp_tool_start(ephemeral_app_id, &name);
                 let args: Value = if args_str.trim().is_empty() {
                     json!({})
                 } else {
                     serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}))
                 };
-                let (result_text, status) =
-                    match crate::mcp::call_tool(hub, &ephemeral_principal, &name, &args).await {
-                        Ok(v) => (
-                            serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()),
-                            "completed",
-                        ),
-                        Err(e) => (format!("Error: {e}"), "failed"),
-                    };
-                emit_event(
-                    entry,
-                    "tool",
-                    None,
-                    Some(name),
-                    Some(status.into()),
-                    Some(json!({"output": result_text.chars().take(4000).collect::<String>()})),
-                );
+                let tool_res = crate::mcp::call_tool(hub, &ephemeral_principal, &name, &args).await;
+                hub.harnesses
+                    .on_mcp_tool_finish(ephemeral_app_id, &name, &args, &tool_res);
+                let result_text = match tool_res {
+                    Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()),
+                    Err(e) => format!("Error: {e}"),
+                };
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
@@ -2812,6 +3404,20 @@ mod tests {
             previews,
             vec!["http://recipes--sb99.apps.localhost:8787/#homestead_token=tok123"]
         );
+
+        let mut p2 = Vec::new();
+        let mut u2 = Vec::new();
+        let detail = json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"preview_url\":\"http://recipes--sb77.apps.localhost:8787/#homestead_token=clean_tok\"}"
+            }]
+        });
+        extract_links_from_value(&detail, &mut p2, &mut u2);
+        assert_eq!(
+            u2,
+            vec!["http://recipes--sb77.apps.localhost:8787/#homestead_token=clean_tok"]
+        );
     }
 
     #[test]
@@ -2821,5 +3427,143 @@ mod tests {
         assert!(is_homestead_mcp_tool("read_docs"));
         assert!(!is_homestead_mcp_tool("run_shell_command"));
         assert!(!is_homestead_mcp_tool("write_file"));
+    }
+
+    #[test]
+    fn codex_elicitation_accepts_homestead_and_declines_others() {
+        let homestead_req = resolve_codex_server_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "threadId": "thr_1",
+                "turnId": "turn_1",
+                "serverName": "homestead",
+                "mode": "form",
+                "message": "Allow homestead to run create_sandbox?",
+                "requestedSchema": { "type": "object", "properties": {} },
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "codex_mcp_tool_name": "create_sandbox"
+                }
+            }),
+        );
+        assert_eq!(homestead_req.status, "accept");
+        assert_eq!(
+            homestead_req.result,
+            Some(json!({ "action": "accept", "content": {} }))
+        );
+        assert_eq!(homestead_req.tool.as_deref(), Some("create_sandbox"));
+
+        let nested_req = resolve_codex_server_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "serverName": "homestead",
+                "request": { "mode": "form", "message": "Allow tool?" }
+            }),
+        );
+        assert_eq!(nested_req.status, "accept");
+        assert_eq!(
+            nested_req.result,
+            Some(json!({ "action": "accept", "content": {} }))
+        );
+
+        let other_mcp = resolve_codex_server_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "serverName": "github",
+                "mode": "form",
+                "_meta": {
+                    "codex_approval_kind": "mcp_tool_call",
+                    "codex_mcp_tool_name": "create_issue"
+                }
+            }),
+        );
+        assert_eq!(other_mcp.status, "decline");
+        assert_eq!(
+            other_mcp.result,
+            Some(json!({ "action": "decline", "content": null }))
+        );
+
+        let url_req = resolve_codex_server_request(
+            "mcpServer/elicitation/request",
+            &json!({
+                "serverName": "homestead",
+                "mode": "url",
+                "url": "https://example.com/auth"
+            }),
+        );
+        assert_eq!(url_req.status, "decline");
+        assert_eq!(
+            url_req.result,
+            Some(json!({ "action": "decline", "content": null }))
+        );
+    }
+
+    #[test]
+    fn codex_request_user_input_and_permissions_gate_mcp_and_host() {
+        let user_input = resolve_codex_server_request(
+            "item/tool/requestUserInput",
+            &json!({
+                "questions": [{
+                    "id": "mcp_tool_call_approval_call_1",
+                    "header": "Approve app tool call?",
+                    "question": "The homestead MCP server wants to run the tool \"create_sandbox\".",
+                    "options": [
+                        { "label": "Approve Once", "description": "Run once" },
+                        { "label": "Approve this session", "description": "Allow for session" },
+                        { "label": "Cancel", "description": "Decline" }
+                    ]
+                }]
+            }),
+        );
+        assert_eq!(user_input.status, "accept");
+        assert_eq!(
+            user_input.result,
+            Some(json!({
+                "answers": {
+                    "mcp_tool_call_approval_call_1": { "answers": ["Approve this session"] }
+                }
+            }))
+        );
+
+        let foreign_input = resolve_codex_server_request(
+            "item/tool/requestUserInput",
+            &json!({
+                "questions": [{
+                    "id": "mcp_tool_call_approval_call_2",
+                    "header": "Approve app tool call?",
+                    "question": "The github MCP server wants to run the tool \"delete_repo\".",
+                    "options": [
+                        { "label": "Approve Once", "description": "Run once" },
+                        { "label": "Cancel", "description": "Decline" }
+                    ]
+                }]
+            }),
+        );
+        assert_eq!(foreign_input.status, "decline");
+        assert_eq!(
+            foreign_input.result,
+            Some(json!({
+                "answers": {
+                    "mcp_tool_call_approval_call_2": { "answers": ["Cancel"] }
+                }
+            }))
+        );
+
+        let host_perms = resolve_codex_server_request(
+            "item/permissions/requestApproval",
+            &json!({ "permissions": { "fileSystem": { "write": ["/etc"] } } }),
+        );
+        assert_eq!(host_perms.status, "decline");
+        assert_eq!(
+            host_perms.result,
+            Some(json!({ "permissions": {}, "scope": "turn" }))
+        );
+
+        let shell_req = resolve_codex_server_request(
+            "item/commandExecution/requestApproval",
+            &json!({ "command": "rm -rf /" }),
+        );
+        assert_eq!(shell_req.status, "decline");
+        assert_eq!(shell_req.result, Some(json!({ "decision": "decline" })));
     }
 }

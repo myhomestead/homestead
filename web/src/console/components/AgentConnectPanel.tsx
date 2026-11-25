@@ -16,12 +16,14 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { Switch } from "@/components/ui/switch";
 
 export interface AgentHarnessInfo {
   id: string;
   display_name?: string;
   runnable?: boolean;
   installed?: boolean;
+  enabled?: boolean;
   connected?: boolean;
   sharing_enabled?: boolean;
   email?: string | null;
@@ -95,6 +97,7 @@ export function AgentConnectPanel({
   const [info, setInfo] = useState<AgentHarnessesResponse | null>(externalInfo ?? null);
   const [loading, setLoading] = useState(!externalInfo);
   const [savingDefault, setSavingDefault] = useState<string | null>(null);
+  const [togglingLocal, setTogglingLocal] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
   const [siwcStatus, setSiwcStatus] = useState<{
@@ -205,6 +208,24 @@ export function AgentConnectPanel({
     }
   };
 
+  const toggleLocalEnabled = async (hr: AgentHarnessInfo, enabled: boolean) => {
+    const field = hr.id === "codex" ? "codex_enabled" : hr.id === "gemini" ? "gemini_enabled" : null;
+    if (!field) return;
+    setTogglingLocal(hr.id);
+    try {
+      const updated = await api<AgentHarnessesResponse>("PATCH", "homestead/agent-harnesses", {
+        [field]: enabled,
+      });
+      setInfo(updated);
+      onChange?.(updated);
+      toast.success(`${hr.display_name || agentDisplayName(hr.id)} local runner ${enabled ? "enabled" : "disabled"}`);
+    } catch (e: any) {
+      toast.error(e?.message || "Could not update local runner setting");
+    } finally {
+      setTogglingLocal(null);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
@@ -216,19 +237,22 @@ export function AgentConnectPanel({
 
   const harnesses = info?.harnesses || [];
   const chatgptH = harnesses.find((h) => h.id === "chatgpt");
+  const viaFrontDoor = Boolean(info?.via_front_door);
   const localDetected = harnesses.filter(
-    (h) => (h.id === "codex" || h.id === "gemini") && h.runnable,
+    (h) => (h.id === "codex" || h.id === "gemini") && h.installed && !viaFrontDoor && (variant === "settings" || h.runnable),
   );
+  const localRunnableCount = harnesses.filter(
+    (h) => (h.id === "codex" || h.id === "gemini") && h.runnable,
+  ).length;
   const siwc = info?.chatgpt_signin;
   const chatgptConnected = Boolean(siwc?.connected ?? chatgptH?.connected);
   const chatgptSharing = Boolean(siwc?.sharing_enabled ?? chatgptH?.sharing_enabled);
   const chatgptEmail = siwc?.active_profile?.email || chatgptH?.email || "";
   const defaultAgent = info?.default_agent || null;
-  const viaFrontDoor = Boolean(info?.via_front_door);
   const mcpUrl = info?.mcp_url || `${window.location.origin}/mcp`;
   const connectedMcpCount = info?.connected_mcp_count || 0;
   const hasMultipleRunnable =
-    (chatgptSharing && !viaFrontDoor ? 1 : 0) + localDetected.length > 1;
+    (chatgptSharing && !viaFrontDoor ? 1 : 0) + localRunnableCount > 1;
 
   return (
     <div className="space-y-4">
@@ -382,7 +406,8 @@ export function AgentConnectPanel({
           </p>
           <div className="grid gap-2">
             {localDetected.map((hr) => {
-              const isActive = defaultAgent === hr.id;
+              const isEnabled = hr.enabled !== false;
+              const isActive = defaultAgent === hr.id && isEnabled;
               return (
                 <div
                   key={hr.id}
@@ -397,31 +422,47 @@ export function AgentConnectPanel({
                       <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-foreground">
                         <span>{hr.display_name || agentDisplayName(hr.id)}</span>
                         {isActive && <Badge variant="default">Active assistant</Badge>}
+                        {!isEnabled && <Badge variant="secondary">Disabled</Badge>}
                       </div>
-                      {hr.version && (
-                        <p className="text-xs text-muted-foreground">{hr.version}</p>
-                      )}
+                      <p className="text-xs text-muted-foreground">
+                        {[
+                          hr.version,
+                          "Uses this CLI's own sign-in on this computer",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </p>
                     </div>
                   </div>
-                  {isActive ? (
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-primary">
-                      <CheckCircle2 className="size-4" />
-                      Ready
-                    </span>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={savingDefault !== null}
-                      onClick={() => selectDefault(hr.id)}
-                    >
-                      {savingDefault === hr.id && (
-                        <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                      )}
-                      Use as default
-                    </Button>
-                  )}
+                  <div className="flex items-center gap-2.5">
+                    {isActive ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-primary">
+                        <CheckCircle2 className="size-4" />
+                        Ready
+                      </span>
+                    ) : isEnabled ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={savingDefault !== null}
+                        onClick={() => selectDefault(hr.id)}
+                      >
+                        {savingDefault === hr.id && (
+                          <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                        )}
+                        Use as default
+                      </Button>
+                    ) : null}
+                    {variant === "settings" && (
+                      <Switch
+                        checked={isEnabled}
+                        disabled={togglingLocal === hr.id}
+                        aria-label={`Enable ${hr.display_name || agentDisplayName(hr.id)} local runner`}
+                        onCheckedChange={(checked) => toggleLocalEnabled(hr, checked)}
+                      />
+                    )}
+                  </div>
                 </div>
               );
             })}
