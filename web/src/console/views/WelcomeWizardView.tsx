@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  ArrowLeft,
+  ArrowRight,
   Bot,
   Check,
   CheckCircle2,
   Copy,
   Download,
+  FolderCheck,
   FolderOpen,
   Globe,
   KeyRound,
@@ -20,11 +23,22 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { desktopBridge } from "@/lib/desktop-bridge";
 import { downloadText, idFromName } from "@/lib/format";
+import { accentEntry, homesteadEmblem } from "@/lib/theme";
+import { cn } from "@/lib/utils";
 import { registerPasskey } from "@/lib/webauthn";
 import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
 import { AgentConnectPanel, type AgentHarnessesResponse } from "../components/AgentConnectPanel";
 import { bestPhoneInvite } from "../components/InviteCard";
+import { WishForAppCard } from "../components/WishForAppCard";
+import {
+  AppMeshDiagram,
+  BackupCloudIcon,
+  CelebrationBurst,
+  SafetyNetDiagram,
+  WifiListeningPill,
+} from "../components/SetupDiagrams";
+import { HomeLauncherPreview, type PreviewMember } from "../components/HomeLauncherPreview";
 import { QrCode } from "@/components/shared/qr-code";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -51,6 +65,7 @@ import {
 
 const WIZARD_STEP_KEY = "homestead.wizard.step";
 const WIZARD_DONE_KEY = "homestead.wizard.done";
+const WELCOME_BANNER_KEY = "homestead.welcome.banner";
 
 const RECOMMENDED_STARTER_IDS = ["grocery-list", "receipts", "documents"];
 
@@ -59,8 +74,27 @@ const ALL_STEPS = [
   { n: 2, key: "apps", label: "Apps" },
   { n: 3, key: "assistant", label: "AI" },
   { n: 4, key: "phone", label: "Phone" },
-  { n: 5, key: "backups", label: "Backups" },
+  { n: 5, key: "backups", label: "Safety Net" },
 ] as const;
+
+function appSnippetPreview(id: string): string {
+  const key = id.toLowerCase();
+  if (key.includes("grocery")) return "✓ Milk · ○ Sourdough · ○ Avocados";
+  if (key.includes("recipe")) return "Weeknight Pasta → Send to Grocery";
+  if (key.includes("tagger")) return "Auto-tags: #Groceries · #Home";
+  if (key.includes("receipt")) return "$42.80 · Farmer's Market · Today";
+  if (key.includes("document")) return "Passports · Warranties · Insurance";
+  if (key.includes("people")) return "Birthdays · Allergies · Addresses";
+  return "Private family app on your Homestead";
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 export function wizardIsActive(): boolean {
   try {
@@ -102,10 +136,11 @@ export function WelcomeWizardView({ query }: { query?: string }) {
     if (fromQ) setStep(fromQ);
   }, [query]);
 
-  // Step 2: Starter apps
+  // Step 2: Starter apps + wishes
   const [examples, setExamples] = useState<any[]>([]);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [installingPack, setInstallingPack] = useState(false);
+  const [wishes, setWishes] = useState<string[]>([]);
 
   // Step 3: AI assistant (1-click OAuth / default agent)
   const [agentInfo, setAgentInfo] = useState<AgentHarnessesResponse | null>(null);
@@ -122,11 +157,13 @@ export function WelcomeWizardView({ query }: { query?: string }) {
   const [familyRole, setFamilyRole] = useState("member");
   const [familyBusy, setFamilyBusy] = useState(false);
   const [familyInvite, setFamilyInvite] = useState<{ name: string; invite: any } | null>(null);
+  const [invitedMembers, setInvitedMembers] = useState<Array<{ id: string; name: string; joined?: boolean }>>([]);
 
-  // Step 5: Backups, cloud folders, recovery key, passkey, macOS Launch at Login
+  // Step 5: Safety Net — Backups, cloud folders, recovery key, passkey, macOS Launch at Login
   const [backupSettings, setBackupSettings] = useState<any>(null);
   const [customFolder, setCustomFolder] = useState("");
   const [folderBusy, setFolderBusy] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const [backupStatusMsg, setBackupStatusMsg] = useState("");
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -134,8 +171,13 @@ export function WelcomeWizardView({ query }: { query?: string }) {
   const [launchAtLogin, setLaunchAtLogin] = useState(Boolean(desktopInfo?.launchAtLogin));
   const [passkeySaved, setPasskeySaved] = useState(false);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [finishing, setFinishing] = useState(false);
 
   const [error, setError] = useState("");
+
+  const homesteadName = (homestead?.display_name as string) || "Your Homestead";
+  const emblem = homesteadEmblem(homestead);
+  const accent = accentEntry(homestead?.accent_color).hex;
 
   const passkeysOk = Boolean(
     !isDesktop && typeof window !== "undefined" && window.isSecureContext && window.PublicKeyCredential,
@@ -152,12 +194,21 @@ export function WelcomeWizardView({ query }: { query?: string }) {
     }
   }, []);
 
-  const finish = async (openConsole = true) => {
+  const finish = async (openConsole = true, showFinale = false) => {
     try {
       localStorage.setItem(WIZARD_DONE_KEY, "1");
       localStorage.removeItem(WIZARD_STEP_KEY);
+      localStorage.setItem(WELCOME_BANNER_KEY, "1");
     } catch {
       // ignore
+    }
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (showFinale && !reduced && !isDesktop) {
+      setFinishing(true);
+      window.setTimeout(() => {
+        navigate("#/");
+      }, 900);
+      return;
     }
     if (isDesktop) {
       await desktopBridge.finishSetup(openConsole);
@@ -169,9 +220,18 @@ export function WelcomeWizardView({ query }: { query?: string }) {
   // Load step-specific data
   useEffect(() => {
     if (step === 2) {
-      api<{ results?: any[] }>("GET", "examples")
-        .then((res) => setExamples(res.results || []))
-        .catch(() => {});
+      Promise.all([
+        api<{ results?: any[] }>("GET", "examples").catch(() => ({ results: [] })),
+        api<{ results?: any[] }>("GET", "apps").catch(() => ({ results: [] })),
+      ]).then(([exRes, appRes]) => {
+        const installedSet = new Set((appRes.results || []).map((a: any) => a.id));
+        setExamples(
+          (exRes.results || []).map((ex: any) => ({
+            ...ex,
+            installed: Boolean(ex.installed || installedSet.has(ex.id)),
+          })),
+        );
+      });
     } else if (step === 3) {
       api<AgentHarnessesResponse>("GET", "homestead/agent-harnesses")
         .then((res) => setAgentInfo(res))
@@ -208,9 +268,9 @@ export function WelcomeWizardView({ query }: { query?: string }) {
     }
   }, [step, invite, me?.principal, recoveryKey]);
 
-  // Live phone-connected polling on Step 4
+  // Live phone-connected & invite-claim polling on Step 4
   useEffect(() => {
-    if (step !== 4 || phoneConnectedDevice) return;
+    if (step !== 4) return;
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -233,9 +293,28 @@ export function WelcomeWizardView({ query }: { query?: string }) {
           return id && !baselineSessionsRef.current!.has(id);
         });
         if (newlyJoined) {
-          setPhoneConnectedDevice(newlyJoined.display_name || newlyJoined.device_name || "Your phone");
-          toast.success("Phone connected!");
-          desktopBridge.notifyStateChanged();
+          const deviceLabel = newlyJoined.display_name || newlyJoined.device_name || "Your phone";
+          setPhoneConnectedDevice((prev) => {
+            if (!prev) {
+              toast.success("Phone connected!");
+              desktopBridge.notifyStateChanged();
+            }
+            return prev || deviceLabel;
+          });
+        }
+        const evInvites: any[] = Array.isArray(res?.invites) ? res.invites : [];
+        if (evInvites.length > 0) {
+          setInvitedMembers((prev) =>
+            prev.map((m) => {
+              if (m.joined) return m;
+              const match = evInvites.find((inv) => inv.id === m.id);
+              if (match && Number(match.claimed_devices || 0) > 0) {
+                toast.success(`${m.name} just joined ${homesteadName}!`);
+                return { ...m, joined: true };
+              }
+              return m;
+            }),
+          );
         }
       } catch {
         // ignore transient poll errors
@@ -248,7 +327,7 @@ export function WelcomeWizardView({ query }: { query?: string }) {
       cancelled = true;
       if (timer) clearInterval(timer);
     };
-  }, [step, phoneConnectedDevice]);
+  }, [step, homesteadName]);
 
   const installExample = async (ex: any) => {
     setInstallingId(ex.id);
@@ -321,9 +400,11 @@ export function WelcomeWizardView({ query }: { query?: string }) {
         role: familyRole,
       });
       const inv = await api<any>("POST", "invites", { person: `people/${person.id}` });
-      setFamilyInvite({ name: person.display_name || trimmed, invite: inv });
+      const personLabel = person.display_name || trimmed;
+      setFamilyInvite({ name: personLabel, invite: inv });
+      setInvitedMembers((prev) => [{ id: inv.id, name: personLabel, joined: false }, ...prev]);
       setFamilyName("");
-      toast.success(`${person.display_name || trimmed} added`);
+      toast.success(`${personLabel} added`);
     } catch (err: any) {
       toast.error(err?.message || "Could not invite person");
     } finally {
@@ -342,13 +423,50 @@ export function WelcomeWizardView({ query }: { query?: string }) {
       });
       setBackupSettings(updated);
       setCustomFolder(updated?.folder || folderPath);
-      setBackupStatusMsg(`Daily backups will save to ${label || folderPath}.`);
+      if (updated?.recovery_key_set || recoveryKey) {
+        await api("POST", "homestead:backup", {}).catch(() => {});
+        const v = await api<any>(
+          "POST",
+          "homestead:verifyBackup",
+          recoveryKey ? { recovery_key: recoveryKey } : {},
+        ).catch(() => null);
+        if (v?.ok) {
+          setBackupStatusMsg(v.detail || `First encrypted backup verified in ${label || folderPath}.`);
+        } else {
+          setBackupStatusMsg(`Daily encrypted backups will save to ${label || folderPath}.`);
+        }
+      } else {
+        setBackupStatusMsg(`Daily encrypted backups will save to ${label || folderPath}.`);
+      }
       desktopBridge.notifyStateChanged();
       toast.success("Backup folder saved");
     } catch (e: any) {
       setError(e?.message || String(e));
     } finally {
       setFolderBusy(false);
+    }
+  };
+
+  const handleTestLatestBackup = async () => {
+    setVerifyBusy(true);
+    setError("");
+    try {
+      await api("POST", "homestead:backup", {});
+      const v = await api<any>(
+        "POST",
+        "homestead:verifyBackup",
+        recoveryKey ? { recovery_key: recoveryKey } : {},
+      );
+      if (v?.ok) {
+        setBackupStatusMsg(v.detail || "Latest encrypted backup verified.");
+        toast.success("Latest encrypted backup verified");
+      } else {
+        setError(v?.detail || "Backup check did not succeed.");
+      }
+    } catch (e: any) {
+      setError(e?.message || String(e));
+    } finally {
+      setVerifyBusy(false);
     }
   };
 
@@ -391,9 +509,10 @@ export function WelcomeWizardView({ query }: { query?: string }) {
       window.print();
       return;
     }
-    const home = (homestead?.display_name as string) || "Your Homestead";
+    const safeHome = escapeHtml(homesteadName);
+    const safeKey = escapeHtml(recoveryKey);
     w.document.write(
-      `<!doctype html><html><head><title>${home} — Recovery Key</title><style>body{font-family:-apple-system,system-ui,sans-serif;padding:40px;color:#111}h1{font-size:22px;margin:0 0 8px}p{color:#444;line-height:1.5}.key{margin:24px 0;padding:18px;border:2px solid #222;border-radius:10px;font-family:ui-monospace,monospace;font-size:20px;font-weight:700;letter-spacing:0.12em;text-align:center;word-break:break-all}</style></head><body><h1>${home} — Emergency Recovery Key</h1><p>Keep this paper somewhere safe (like with your passports). It unlocks your encrypted backups and lets you regain access if you lose every device.</p><div class="key">${recoveryKey}</div><p>Saved on ${new Date().toLocaleDateString()}.</p></body></html>`,
+      `<!doctype html><html><head><title>${safeHome} — Recovery Key</title><style>body{font-family:-apple-system,system-ui,sans-serif;padding:40px;color:#111}h1{font-size:22px;margin:0 0 8px}p{color:#444;line-height:1.5}.key{margin:24px 0;padding:18px;border:2px solid #2f6f4e;border-radius:10px;font-family:ui-monospace,monospace;font-size:20px;font-weight:700;letter-spacing:0.12em;text-align:center;word-break:break-all}</style></head><body><h1>${safeHome} — Emergency Recovery Key</h1><p>All Homestead data and backups are encrypted. Keep this paper somewhere safe (like with your passports) so you never get locked out and can restore encrypted backups on a new computer.</p><div class="key">${safeKey}</div><p>Saved on ${new Date().toLocaleDateString()}.</p></body></html>`,
     );
     w.document.close();
     w.focus();
@@ -407,7 +526,7 @@ export function WelcomeWizardView({ query }: { query?: string }) {
     }
     if (typeof navigator !== "undefined" && navigator.share) {
       try {
-        await navigator.share({ title: (homestead?.display_name as string) || "Homestead", url });
+        await navigator.share({ title: homesteadName, url });
         return;
       } catch {
         // fallback to clipboard
@@ -443,515 +562,702 @@ export function WelcomeWizardView({ query }: { query?: string }) {
     ? backupSettings.suggested_folders
     : [];
 
+  const installedApps = useMemo(
+    () => examples.filter((ex) => ex.installed).map((ex) => ({ id: ex.id, display_name: ex.display_name || ex.id })),
+    [examples],
+  );
+  const installedIds = useMemo(() => installedApps.map((a) => a.id), [installedApps]);
+
+  const previewMembers = useMemo<PreviewMember[]>(() => {
+    const out: PreviewMember[] = [];
+    const meName = me?.display_name || String(me?.principal || "").replace(/^people\//, "") || "You";
+    out.push({ name: meName, connected: Boolean(phoneConnectedDevice) });
+    for (const m of invitedMembers) {
+      out.push({ name: m.name, connected: Boolean(m.joined) });
+    }
+    return out;
+  }, [me, phoneConnectedDevice, invitedMembers]);
+
+  const activeFolderLabel = useMemo(() => {
+    const current = String(backupSettings?.folder || "");
+    const match = suggestedFolders.find((sf) => sf.path === current);
+    if (match) return match.name;
+    if (current) {
+      const seg = current.split("/").filter(Boolean).pop();
+      return seg || "Backup folder";
+    }
+    return "This computer";
+  }, [backupSettings?.folder, suggestedFolders]);
+
   return (
-    <div className="mx-auto max-w-2xl space-y-5 py-2 sm:py-4">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            Welcome to {(homestead?.display_name as string) || "Your Homestead"}
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Let&apos;s get a few essentials ready. You can skip any step and come back later.
-          </p>
+    <div className="hs-ambient-stage relative min-h-[calc(100vh-2rem)] rounded-3xl px-2 py-3 sm:px-4 sm:py-4">
+      {/* Grand finale transition overlay */}
+      {finishing && (
+        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-background/95 backdrop-blur-md">
+          <div className="hs-anim-pop relative flex flex-col items-center gap-3 text-center">
+            <CelebrationBurst />
+            <div className="flex size-20 items-center justify-center rounded-3xl bg-primary text-4xl shadow-lg">
+              {emblem}
+            </div>
+            <h2 className="text-2xl font-semibold tracking-tight text-foreground">
+              Welcome home to {homesteadName}
+            </h2>
+            <p className="text-sm text-muted-foreground">Opening your Home Screen…</p>
+          </div>
         </div>
-        <Button variant="ghost" size="sm" onClick={() => finish(true)}>
-          {isDesktop ? "Open Homestead" : "Skip setup"}
-        </Button>
-      </div>
-
-      {/* Unified 5-step stepper */}
-      <div className="flex items-center gap-1.5 sm:gap-2">
-        {ALL_STEPS.map((s) => {
-          const active = s.n === step;
-          const done = s.n < step;
-          const clickable = s.n >= 2;
-          return (
-            <button
-              key={s.n}
-              type="button"
-              disabled={!clickable}
-              onClick={() => clickable && goToStep(s.n)}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-xs font-medium transition-colors ${
-                active
-                  ? "border-primary bg-primary/10 text-primary"
-                  : done
-                    ? "border-border bg-card text-foreground"
-                    : "border-border bg-muted/40 text-muted-foreground"
-              } ${!clickable ? "cursor-default opacity-80" : ""}`}
-            >
-              <span className="flex size-5 items-center justify-center rounded-full bg-background text-[11px] font-semibold">
-                {done ? <Check className="size-3 text-primary" /> : s.n}
-              </span>
-              <span className="hidden sm:inline">{s.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {error && (
-        <Alert variant="destructive">
-          <AlertDescription>{error}</AlertDescription>
-        </Alert>
       )}
 
-      {/* Step 2: Starter Apps */}
-      {step === 2 && (
-        <Card>
-          <CardHeader>
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <CardTitle className="flex items-center gap-2 text-lg">
-                  <Sparkles className="size-5 text-primary" />
-                  Pick starter apps
-                </CardTitle>
-                <CardDescription>
-                  Pick one or two so something is ready the moment you connect your phone.
-                </CardDescription>
-              </div>
-              {uninstalledRecommendedCount > 1 && (
-                <Button
-                  size="sm"
-                  disabled={installingPack || installingId !== null}
-                  onClick={installRecommendedPack}
-                >
-                  {installingPack ? (
-                    <>
-                      <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                      Installing…
-                    </>
-                  ) : (
-                    `Install starter pack (${uninstalledRecommendedCount})`
-                  )}
-                </Button>
-              )}
+      <div className="mx-auto max-w-5xl space-y-5">
+        {/* Top bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className="flex size-11 items-center justify-center rounded-2xl bg-primary/12 text-2xl ring-1 ring-primary/20">
+              {emblem}
+            </span>
+            <div>
+              <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+                Welcome to {homesteadName}
+              </h1>
+              <p className="text-xs text-muted-foreground sm:text-sm">
+                Let&apos;s get a few essentials ready. You can skip any step and come back later.
+              </p>
             </div>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-3 sm:grid-cols-2">
-              {examples.map((ex) => (
-                <div
-                  key={ex.id}
-                  className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-background/60 p-3.5"
+          </div>
+          <Button variant="ghost" size="sm" onClick={() => finish(true, false)}>
+            {isDesktop ? "Open Homestead" : "Skip to Home"}
+          </Button>
+        </div>
+
+        {/* Unified 5-step stepper */}
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          {ALL_STEPS.map((s) => {
+            const active = s.n === step;
+            const done = s.n < step;
+            const clickable = s.n >= 2;
+            return (
+              <button
+                key={s.n}
+                type="button"
+                disabled={!clickable}
+                onClick={() => clickable && goToStep(s.n)}
+                className={cn(
+                  "flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-2 py-2 text-xs font-medium transition-all",
+                  active
+                    ? "border-primary bg-accent text-accent-foreground shadow-xs"
+                    : done
+                      ? "border-border bg-card text-foreground"
+                      : "border-border bg-card/55 text-muted-foreground hover:bg-card",
+                  !clickable && "cursor-default opacity-80",
+                )}
+              >
+                <span
+                  className={cn(
+                    "flex size-5 items-center justify-center rounded-full text-[11px] font-semibold",
+                    active
+                      ? "bg-primary text-primary-foreground"
+                      : done
+                        ? "bg-ok-soft text-ok-ink"
+                        : "bg-muted text-muted-foreground",
+                  )}
                 >
-                  <div className="flex items-start gap-3">
-                    <AppIcon app={ex} size="sm" />
-                    <div className="min-w-0">
-                      <div className="font-medium text-foreground">{ex.display_name || ex.id}</div>
-                      {ex.description && (
-                        <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
-                          {ex.description}
-                        </p>
+                  {done ? <Check className="size-3" /> : s.n}
+                </span>
+                <span className="hidden sm:inline">{s.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        {/* Two-column split stage with persistent live phone preview */}
+        <div className="grid items-start gap-7 lg:grid-cols-[minmax(0,1fr)_286px]">
+          <div key={step} className="hs-anim-step space-y-4">
+            {/* Step 2: Starter Apps */}
+            {step === 2 && (
+              <>
+                <Card className="border-border/80 shadow-xs">
+                  <CardHeader className="pb-3">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <CardTitle className="flex items-center gap-2 text-lg">
+                          <Sparkles className="size-5 text-primary" />
+                          Add starter apps
+                        </CardTitle>
+                        <CardDescription>
+                          Pick one or two so something is ready the moment you connect your phone.
+                        </CardDescription>
+                      </div>
+                      {uninstalledRecommendedCount > 1 && (
+                        <Button
+                          size="sm"
+                          disabled={installingPack || installingId !== null}
+                          onClick={installRecommendedPack}
+                        >
+                          {installingPack ? (
+                            <>
+                              <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                              Installing…
+                            </>
+                          ) : (
+                            `Install starter pack (${uninstalledRecommendedCount})`
+                          )}
+                        </Button>
                       )}
                     </div>
-                  </div>
-                  <div className="flex justify-end">
-                    {ex.installed ? (
-                      <Badge variant="secondary" className="gap-1">
-                        <Check className="size-3 text-primary" />
-                        Installed
-                      </Badge>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={installingId === ex.id || installingPack}
-                        onClick={() => installExample(ex)}
-                      >
-                        {installingId === ex.id ? "Installing…" : "Install"}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <AppMeshDiagram installedIds={installedIds} />
 
-            <div className="flex justify-end pt-1">
-              <Button onClick={() => goToStep(3)}>Next: Connect AI assistant</Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      {examples.map((ex) => (
+                        <div
+                          key={ex.id}
+                          className={cn(
+                            "flex flex-col justify-between gap-2.5 rounded-xl border p-3.5 transition-all",
+                            ex.installed
+                              ? "border-ok/40 bg-ok-soft/35"
+                              : "border-border bg-background/70 hover:border-primary/35",
+                          )}
+                        >
+                          <div className="flex items-start gap-3">
+                            <AppIcon app={ex} size="sm" />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-foreground">{ex.display_name || ex.id}</div>
+                              {ex.description && (
+                                <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
+                                  {ex.description}
+                                </p>
+                              )}
+                            </div>
+                          </div>
 
-      {/* Step 3: Connect your AI assistant */}
-      {step === 3 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-lg">
-              <Bot className="size-5 text-primary" />
-              Connect your AI assistant
-            </CardTitle>
-            <CardDescription>
-              Connect once so App Studio is ready to build and customize family apps without asking
-              again. You can skip this and connect anytime in Settings.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <AgentConnectPanel
-              harnessInfo={agentInfo}
-              onChange={(updated) => setAgentInfo(updated)}
-              variant="wizard"
-            />
-            <div className="flex justify-between pt-2">
-              <Button type="button" variant="outline" onClick={() => goToStep(2)}>
-                Back
-              </Button>
-              <Button type="button" onClick={() => goToStep(4)}>
-                {agentInfo?.default_agent ? "Next: Connect your phone" : "Skip for now"}
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+                          <div className="rounded-lg border border-border/60 bg-card/80 px-2.5 py-1.5 font-mono text-[10.5px] text-muted-foreground">
+                            {appSnippetPreview(ex.id)}
+                          </div>
 
-      {/* Step 4: Connect Phone & Invite Family */}
-      {step === 4 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-lg">
-              <Smartphone className="size-5 text-primary" />
-              Connect your phone
-            </CardTitle>
-            <CardDescription>
-              Scan this QR code with your phone camera on the same Wi-Fi to sign in without a password.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {phoneConnectedDevice ? (
-              <div className="flex items-center gap-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4">
-                <CheckCircle2 className="size-8 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <div>
-                  <div className="font-semibold text-foreground">Phone connected!</div>
-                  <p className="text-sm text-muted-foreground">
-                    {phoneConnectedDevice} signed in and can now open your Homestead apps.
-                  </p>
-                </div>
-              </div>
-            ) : inviteLoading ? (
-              <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
-                <Loader2 className="size-4 animate-spin" />
-                Creating your personal phone QR code…
-              </div>
-            ) : inviteSvg ? (
-              <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
-                <QrCode svg={inviteSvg} className="size-44 shrink-0" />
-                <div className="min-w-0 flex-1 space-y-3">
-                  <p className="text-sm text-foreground">
-                    Point your phone&apos;s camera at the QR code, or send yourself the link below.
-                  </p>
-                  <code className="block break-all rounded-lg border border-border bg-muted/60 p-2.5 text-xs">
-                    {inviteUrl}
-                  </code>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={async () => {
-                        await navigator.clipboard.writeText(inviteUrl).catch(() => {});
-                        toast.success("Invite link copied");
-                      }}
-                    >
-                      <Copy className="mr-1.5 size-3.5" />
-                      Copy link
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => handleShareUrl(inviteUrl)}
-                    >
-                      <Share2 className="mr-1.5 size-3.5" />
-                      Share
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
-                <p>
-                  Right now your Homestead is only reachable on this computer. Turn on Tailscale or
-                  remote access so phones can connect.
-                </p>
-              </div>
-            )}
-
-            {tailscale?.running && !tailscale?.active && tailscale?.origin && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-accent/40 p-3.5">
-                <div className="text-sm">
-                  <div className="font-medium text-foreground">Tailscale detected</div>
-                  <p className="text-xs text-muted-foreground">
-                    Turn on Tailscale HTTPS ({tailscale.origin}) to reach your Homestead from anywhere.
-                  </p>
-                </div>
-                <Button size="sm" disabled={tailscaleBusy} onClick={handleEnableTailscale}>
-                  {tailscaleBusy ? "Enabling…" : "Turn on Tailscale"}
-                </Button>
-              </div>
-            )}
-
-            <div className="flex flex-wrap gap-2 border-t border-border pt-3">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setFamilyInvite(null);
-                  setFamilyModalOpen(true);
-                }}
-              >
-                <UserPlus className="mr-1.5 size-3.5" />
-                Invite family member…
-              </Button>
-              {!isDesktop && (
-                <Button asChild size="sm" variant="outline">
-                  <a href="#/front-door">
-                    <Globe className="mr-1.5 size-3.5" />
-                    Reach away from home
-                  </a>
-                </Button>
-              )}
-            </div>
-
-            <div className="flex justify-between pt-1">
-              <Button variant="outline" onClick={() => goToStep(3)}>
-                Back
-              </Button>
-              <Button onClick={() => goToStep(5)}>Next: Backups &amp; recovery</Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Step 5: Safety Net */}
-      {step === 5 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-lg">
-              <ShieldCheck className="size-5 text-primary" />
-              Set up your Safety Net
-            </CardTitle>
-            <CardDescription>
-              Daily encrypted backups protect your household&apos;s data. Your recovery key is the only
-              way to unlock them.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            <div className="space-y-3">
-              <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Emergency recovery key
-              </div>
-              {backupSettings?.recovery_key_set && !recoveryKey ? (
-                <Alert>
-                  <AlertDescription>
-                    Your recovery key is already set and encrypted backups are active.
-                  </AlertDescription>
-                </Alert>
-              ) : recoveryKey ? (
-                <div className="space-y-3">
-                  <div className="rounded-xl border border-primary/30 bg-accent/50 p-3.5 text-center font-mono text-sm font-semibold tracking-wider text-foreground break-all select-all">
-                    {recoveryKey}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={async () => {
-                        await navigator.clipboard.writeText(recoveryKey).catch(() => {});
-                        toast.success("Recovery key copied");
-                      }}
-                    >
-                      <Copy className="mr-1.5 size-3.5" />
-                      Copy key
-                    </Button>
-                    {isDesktop ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => desktopBridge.saveRecoveryPdf(recoveryKey).catch(() => {})}
-                      >
-                        <Download className="mr-1.5 size-3.5" />
-                        Save PDF…
-                      </Button>
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          downloadText(
-                            "homestead-recovery-key.txt",
-                            `Homestead Recovery Key\n\n${recoveryKey}\n\nKeep this in a safe place (like a password manager or printed with your passports).`,
-                          )
-                        }
-                      >
-                        <Download className="mr-1.5 size-3.5" />
-                        Download
-                      </Button>
-                    )}
-                    <Button size="sm" variant="outline" onClick={handlePrintRecoveryKey}>
-                      <Printer className="mr-1.5 size-3.5" />
-                      Print…
-                    </Button>
-                  </div>
-                  <div className="flex items-center gap-2 pt-1">
-                    <Checkbox
-                      id="wizard-rec-confirm"
-                      checked={confirmed}
-                      onCheckedChange={(v) => setConfirmed(Boolean(v))}
-                    />
-                    <Label htmlFor="wizard-rec-confirm" className="text-sm font-normal">
-                      I saved my recovery key somewhere safe.
-                    </Label>
-                  </div>
-                </div>
-              ) : (
-                <Button onClick={generateRecoveryKey} disabled={backupBusy}>
-                  {backupBusy ? "Creating recovery key…" : "Create recovery key"}
-                </Button>
-              )}
-            </div>
-
-            <div className="space-y-2.5 border-t border-border pt-4">
-              <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Daily backup folder
-              </div>
-              {suggestedFolders.length > 0 && (
-                <div className="space-y-2">
-                  {suggestedFolders.map((sf) => {
-                    const selected = backupSettings?.folder === sf.path;
-                    return (
-                      <div
-                        key={sf.path}
-                        className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-foreground">{sf.name}</div>
-                          <div className="truncate font-mono text-xs text-muted-foreground">
-                            {sf.path}
+                          <div className="flex justify-end">
+                            {ex.installed ? (
+                              <span className="hs-anim-pop inline-flex items-center gap-1 text-xs font-semibold text-ok-ink">
+                                <CheckCircle2 className="size-4 text-ok" />
+                                Installed
+                              </span>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={installingId === ex.id || installingPack}
+                                onClick={() => installExample(ex)}
+                              >
+                                {installingId === ex.id ? "Installing…" : "Install"}
+                              </Button>
+                            )}
                           </div>
                         </div>
-                        {selected ? (
-                          <Badge variant="secondary" className="shrink-0 gap-1">
-                            <Check className="size-3 text-primary" />
-                            Selected
-                          </Badge>
-                        ) : (
+                      ))}
+                    </div>
+
+                    <div className="flex justify-end pt-1">
+                      <Button onClick={() => goToStep(3)}>
+                        Next: Connect AI assistant
+                        <ArrowRight className="ml-1.5 size-4" />
+                      </Button>
+                    </div>
+                  </CardContent>
+                </Card>
+
+                <WishForAppCard
+                  source="wizard"
+                  onWishCreated={(created) => {
+                    if (created?.title) {
+                      setWishes((prev) => [created.title, ...prev]);
+                    }
+                  }}
+                />
+              </>
+            )}
+
+            {/* Step 3: Connect your AI assistant */}
+            {step === 3 && (
+              <Card className="border-border/80 shadow-xs">
+                <CardHeader>
+                  <CardTitle className="flex items-center gap-2 text-lg">
+                    <Bot className="size-5 text-primary" />
+                    Connect your AI assistant
+                  </CardTitle>
+                  <CardDescription>
+                    Connect once so App Studio can build and customize family apps right on your Homestead. You can skip this and connect anytime in Settings.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <AgentConnectPanel
+                    harnessInfo={agentInfo}
+                    onChange={(updated) => setAgentInfo(updated)}
+                    variant="wizard"
+                  />
+                  <div className="flex justify-between pt-2">
+                    <Button type="button" variant="outline" onClick={() => goToStep(2)}>
+                      <ArrowLeft className="mr-1.5 size-4" />
+                      Back
+                    </Button>
+                    <Button type="button" onClick={() => goToStep(4)}>
+                      {agentInfo?.default_agent ? "Next: Connect your phone" : "Skip for now"}
+                      <ArrowRight className="ml-1.5 size-4" />
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Step 4: Connect Phone & Invite Family */}
+            {step === 4 && (
+              <Card className="border-border/80 shadow-xs">
+                <CardHeader className="pb-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <CardTitle className="flex items-center gap-2 text-lg">
+                      <Smartphone className="size-5 text-primary" />
+                      Connect your phone
+                    </CardTitle>
+                    {!phoneConnectedDevice && <WifiListeningPill />}
+                  </div>
+                  <CardDescription>
+                    Scan this QR code with your phone camera on home Wi-Fi to sign in without a password.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  {phoneConnectedDevice ? (
+                    <div className="hs-anim-pop relative overflow-hidden rounded-2xl border border-ok/35 bg-ok-soft/80 p-5">
+                      <CelebrationBurst />
+                      <div className="flex items-center gap-4">
+                        <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl bg-ok text-white shadow-xs">
+                          <CheckCircle2 className="size-7" />
+                        </div>
+                        <div>
+                          <div className="text-base font-semibold text-ok-ink">Phone connected!</div>
+                          <p className="mt-0.5 text-sm text-ok-ink/85">
+                            {phoneConnectedDevice} signed in and can now open your Homestead apps.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  ) : inviteLoading ? (
+                    <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
+                      <Loader2 className="size-4 animate-spin" />
+                      Creating your personal phone QR code…
+                    </div>
+                  ) : inviteSvg ? (
+                    <div className="flex flex-col items-center gap-5 rounded-2xl border border-border/80 bg-muted/25 p-4 sm:flex-row sm:items-center">
+                      <div className="relative shrink-0 rounded-2xl bg-white p-3 shadow-xs ring-1 ring-border">
+                        <span className="pointer-events-none absolute top-1.5 left-1.5 size-4 rounded-tl-md border-t-2 border-l-2 border-primary" />
+                        <span className="pointer-events-none absolute top-1.5 right-1.5 size-4 rounded-tr-md border-t-2 border-r-2 border-primary" />
+                        <span className="pointer-events-none absolute bottom-1.5 left-1.5 size-4 rounded-bl-md border-b-2 border-l-2 border-primary" />
+                        <span className="pointer-events-none absolute right-1.5 bottom-1.5 size-4 rounded-br-md border-r-2 border-b-2 border-primary" />
+                        <span
+                          aria-hidden="true"
+                          className="hs-anim-scan pointer-events-none absolute inset-x-3 top-2 h-0.5 rounded-full bg-primary/55"
+                        />
+                        <QrCode svg={inviteSvg} className="size-40 border-0 p-0" />
+                      </div>
+
+                      <div className="min-w-0 flex-1 space-y-3">
+                        <p className="text-sm text-foreground">
+                          Point your phone&apos;s camera at the QR code, or send yourself the link below. This screen celebrates automatically once you connect.
+                        </p>
+                        <code className="block break-all rounded-lg border border-border bg-card p-2.5 text-xs">
+                          {inviteUrl}
+                        </code>
+                        <div className="flex flex-wrap gap-2">
                           <Button
                             size="sm"
                             variant="outline"
-                            disabled={folderBusy}
-                            onClick={() => chooseBackupFolderPath(sf.path, sf.name)}
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(inviteUrl).catch(() => {});
+                              toast.success("Invite link copied");
+                            }}
                           >
-                            Use
+                            <Copy className="mr-1.5 size-3.5" />
+                            Copy link
                           </Button>
-                        )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleShareUrl(inviteUrl)}
+                          >
+                            <Share2 className="mr-1.5 size-3.5" />
+                            Share
+                          </Button>
+                        </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {isDesktop ? (
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 px-3 py-2">
-                  <span className="truncate font-mono text-xs text-muted-foreground">
-                    {backupSettings?.folder || "On this Mac"}
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={folderBusy}
-                    onClick={handleNativeFolderPick}
-                  >
-                    <FolderOpen className="mr-1.5 size-3.5" />
-                    Choose Folder…
-                  </Button>
-                </div>
-              ) : (
-                <div className="flex gap-2">
-                  <Input
-                    value={customFolder}
-                    onChange={(e) => setCustomFolder(e.target.value)}
-                    placeholder="Custom folder path (optional)"
-                    className="font-mono text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={folderBusy || !customFolder.trim() || customFolder.trim() === backupSettings?.folder}
-                    onClick={() => chooseBackupFolderPath(customFolder.trim())}
-                  >
-                    Save folder
-                  </Button>
-                </div>
-              )}
-              {backupStatusMsg && (
-                <p className="text-xs text-emerald-700 dark:text-emerald-400">{backupStatusMsg}</p>
-              )}
-            </div>
-
-            {(isDesktop || passkeysOk) && (
-              <div className="space-y-3 border-t border-border pt-4">
-                {isDesktop && (
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <Label htmlFor="wizard-launch-login" className="text-sm font-medium">
-                        Start Homestead when I log in
-                      </Label>
-                      <p className="text-xs text-muted-foreground">
-                        Stays running quietly in your menu bar so phones stay connected.
+                    </div>
+                  ) : (
+                    <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
+                      <p>
+                        Right now your Homestead is only reachable on this computer. Turn on Tailscale or
+                        remote access so phones can connect.
                       </p>
                     </div>
-                    <Switch
-                      id="wizard-launch-login"
-                      checked={launchAtLogin}
-                      onCheckedChange={async (checked) => {
-                        setLaunchAtLogin(checked);
-                        const actual = await desktopBridge.setLaunchAtLogin(checked).catch(() => !checked);
-                        setLaunchAtLogin(actual);
+                  )}
+
+                  {tailscale?.running && !tailscale?.active && tailscale?.origin && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-accent/40 p-3.5">
+                      <div className="text-sm">
+                        <div className="font-medium text-foreground">Tailscale detected</div>
+                        <p className="text-xs text-muted-foreground">
+                          Turn on Tailscale HTTPS ({tailscale.origin}) to reach your Homestead from anywhere.
+                        </p>
+                      </div>
+                      <Button size="sm" disabled={tailscaleBusy} onClick={handleEnableTailscale}>
+                        {tailscaleBusy ? "Enabling…" : "Turn on Tailscale"}
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2 border-t border-border pt-3">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setFamilyInvite(null);
+                        setFamilyModalOpen(true);
                       }}
-                    />
-                  </div>
-                )}
-
-                {passkeysOk && (
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <div className="text-sm font-medium text-foreground">Quick sign-in with Passkey</div>
-                      <p className="text-xs text-muted-foreground">
-                        Save Face ID, Touch ID, or your browser passkey for one-tap sign-in.
-                      </p>
-                    </div>
-                    {passkeySaved ? (
-                      <Badge variant="secondary" className="gap-1">
-                        <Check className="size-3 text-primary" />
-                        Saved
-                      </Badge>
-                    ) : (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={passkeyBusy}
-                        onClick={handleAddPasskey}
-                      >
-                        <KeyRound className="mr-1.5 size-3.5" />
-                        {passkeyBusy ? "Saving…" : "Add passkey"}
+                    >
+                      <UserPlus className="mr-1.5 size-3.5" />
+                      Invite family member…
+                    </Button>
+                    {!isDesktop && (
+                      <Button asChild size="sm" variant="outline">
+                        <a href="#/front-door">
+                          <Globe className="mr-1.5 size-3.5" />
+                          Reach away from home
+                        </a>
                       </Button>
                     )}
                   </div>
-                )}
-              </div>
+
+                  <div className="flex justify-between pt-1">
+                    <Button variant="outline" onClick={() => goToStep(3)}>
+                      <ArrowLeft className="mr-1.5 size-4" />
+                      Back
+                    </Button>
+                    <Button onClick={() => goToStep(5)}>
+                      Next: Your Safety Net
+                      <ArrowRight className="ml-1.5 size-4" />
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
             )}
 
-            <div className="flex justify-between pt-2">
-              <Button variant="outline" onClick={() => goToStep(4)}>
-                Back
-              </Button>
-              <Button onClick={() => finish(true)} disabled={Boolean(recoveryKey && !confirmed)}>
-                Finish &amp; open your Homestead
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+            {/* Step 5: Safety Net (Backups & recovery) */}
+            {step === 5 && (
+              <Card className="border-border/80 shadow-xs">
+                <CardHeader className="pb-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <CardTitle className="flex items-center gap-2 text-lg">
+                      <ShieldCheck className="size-5 text-primary" />
+                      Your Safety Net
+                    </CardTitle>
+                    <Badge variant="secondary" className="text-[11px]">
+                      Backups &amp; recovery
+                    </Badge>
+                  </div>
+                  <CardDescription>
+                    All Homestead data and backups are encrypted—only your recovery key unlocks them.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-5">
+                  <SafetyNetDiagram
+                    folderLabel={activeFolderLabel}
+                    keySaved={confirmed || Boolean(backupSettings?.recovery_key_set && !recoveryKey)}
+                    backupDone={Boolean(backupStatusMsg)}
+                  />
+
+                  {/* 1. Recovery key passcard */}
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        1. Save your Recovery Key
+                      </span>
+                      {confirmed && (
+                        <span className="hs-anim-pop inline-flex items-center gap-1 rounded-full bg-ok-soft px-2.5 py-0.5 text-xs font-semibold text-ok-ink">
+                          <CheckCircle2 className="size-3.5 text-ok" />
+                          Key saved
+                        </span>
+                      )}
+                    </div>
+
+                    {backupSettings?.recovery_key_set && !recoveryKey ? (
+                      <Alert>
+                        <AlertDescription>
+                          Your recovery key is already set and encrypted backups are active.
+                        </AlertDescription>
+                      </Alert>
+                    ) : recoveryKey ? (
+                      <div className="hs-keycard-surface space-y-3 rounded-2xl border border-primary/30 p-4 shadow-xs">
+                        <div className="flex items-center justify-between text-xs text-muted-foreground">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                            <KeyRound className="size-3.5 text-primary" />
+                            {homesteadName} Recovery Key
+                          </span>
+                          <span>Shown once</span>
+                        </div>
+
+                        <div className="select-all rounded-xl border border-border/80 bg-background/90 px-4 py-3 text-center font-mono text-sm font-bold tracking-widest text-foreground break-all sm:text-base">
+                          {recoveryKey}
+                        </div>
+
+                        <p className="text-xs text-muted-foreground">
+                          Keep it somewhere safe—like a password manager or printed with important papers—so you never get locked out.
+                        </p>
+
+                        <div className="flex flex-wrap gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(recoveryKey).catch(() => {});
+                              toast.success("Recovery key copied");
+                            }}
+                          >
+                            <Copy className="mr-1.5 size-3.5" />
+                            Copy key
+                          </Button>
+                          {isDesktop ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => desktopBridge.saveRecoveryPdf(recoveryKey).catch(() => {})}
+                            >
+                              <Download className="mr-1.5 size-3.5" />
+                              Save PDF…
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                downloadText(
+                                  "homestead-recovery-key.txt",
+                                  `${homesteadName} — Recovery Key\n\n${recoveryKey}\n\nAll Homestead data and backups are encrypted. Keep this key somewhere safe so you never get locked out and can restore backups on a new computer.`,
+                                )
+                              }
+                            >
+                              <Download className="mr-1.5 size-3.5" />
+                              Download
+                            </Button>
+                          )}
+                          <Button size="sm" variant="outline" onClick={handlePrintRecoveryKey}>
+                            <Printer className="mr-1.5 size-3.5" />
+                            Print…
+                          </Button>
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <Checkbox
+                            id="wizard-rec-confirm"
+                            checked={confirmed}
+                            onCheckedChange={(v) => setConfirmed(Boolean(v))}
+                          />
+                          <Label htmlFor="wizard-rec-confirm" className="cursor-pointer text-sm font-medium">
+                            I&apos;ve saved my recovery key somewhere safe
+                          </Label>
+                        </div>
+                      </div>
+                    ) : (
+                      <Button onClick={generateRecoveryKey} disabled={backupBusy}>
+                        {backupBusy ? "Creating recovery key…" : "Create recovery key"}
+                      </Button>
+                    )}
+                  </div>
+
+                  {/* 2. Daily backup folder */}
+                  <div className="space-y-2.5 border-t border-border pt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                        2. Daily encrypted backups
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 text-xs"
+                        disabled={verifyBusy || (!recoveryKey && !backupSettings?.recovery_key_set)}
+                        onClick={handleTestLatestBackup}
+                      >
+                        {verifyBusy ? "Checking backup…" : "Test latest backup"}
+                      </Button>
+                    </div>
+
+                    {suggestedFolders.length > 0 && (
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {suggestedFolders.map((sf) => {
+                          const selected = backupSettings?.folder === sf.path;
+                          return (
+                            <button
+                              key={sf.path}
+                              type="button"
+                              disabled={folderBusy}
+                              onClick={() => chooseBackupFolderPath(sf.path, sf.name)}
+                              className={cn(
+                                "flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-left transition-all",
+                                selected
+                                  ? "border-ok/50 bg-ok-soft/50"
+                                  : "border-border bg-background/70 hover:border-primary/40 hover:bg-accent/35",
+                              )}
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <BackupCloudIcon name={sf.name} />
+                                <div className="min-w-0">
+                                  <div className="truncate text-xs font-semibold text-foreground">{sf.name}</div>
+                                  <div className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                    {sf.path}
+                                  </div>
+                                </div>
+                              </div>
+                              {selected ? (
+                                <FolderCheck className="size-4 shrink-0 text-ok" />
+                              ) : (
+                                <span className="shrink-0 text-[11px] font-medium text-primary">Use</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {isDesktop ? (
+                      <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/30 px-3 py-2">
+                        <span className="truncate font-mono text-xs text-muted-foreground">
+                          {backupSettings?.folder || "On this Mac"}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={folderBusy}
+                          onClick={handleNativeFolderPick}
+                        >
+                          <FolderOpen className="mr-1.5 size-3.5" />
+                          Choose Folder…
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex gap-2">
+                        <Input
+                          value={customFolder}
+                          onChange={(e) => setCustomFolder(e.target.value)}
+                          placeholder="Custom folder path (optional)"
+                          className="font-mono text-xs"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={folderBusy || !customFolder.trim() || customFolder.trim() === backupSettings?.folder}
+                          onClick={() => chooseBackupFolderPath(customFolder.trim())}
+                        >
+                          Save folder
+                        </Button>
+                      </div>
+                    )}
+
+                    {backupStatusMsg && (
+                      <div className="hs-anim-pop flex items-center gap-2 rounded-xl border border-ok/35 bg-ok-soft px-3 py-2 text-xs font-medium text-ok-ink">
+                        <CheckCircle2 className="size-4 shrink-0 text-ok" />
+                        <span>{backupStatusMsg}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {(isDesktop || passkeysOk) && (
+                    <div className="space-y-3 border-t border-border pt-4">
+                      {isDesktop && (
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <Label htmlFor="wizard-launch-login" className="text-sm font-medium">
+                              Start Homestead when I log in
+                            </Label>
+                            <p className="text-xs text-muted-foreground">
+                              Stays running quietly in your menu bar so phones stay connected.
+                            </p>
+                          </div>
+                          <Switch
+                            id="wizard-launch-login"
+                            checked={launchAtLogin}
+                            onCheckedChange={async (checked) => {
+                              setLaunchAtLogin(checked);
+                              const actual = await desktopBridge.setLaunchAtLogin(checked).catch(() => !checked);
+                              setLaunchAtLogin(actual);
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {passkeysOk && (
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-medium text-foreground">Quick sign-in with Passkey</div>
+                            <p className="text-xs text-muted-foreground">
+                              Save Face ID, Touch ID, or your browser passkey for one-tap sign-in.
+                            </p>
+                          </div>
+                          {passkeySaved ? (
+                            <Badge variant="secondary" className="gap-1">
+                              <Check className="size-3 text-primary" />
+                              Saved
+                            </Badge>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={passkeyBusy}
+                              onClick={handleAddPasskey}
+                            >
+                              <KeyRound className="mr-1.5 size-3.5" />
+                              {passkeyBusy ? "Saving…" : "Add passkey"}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex justify-between pt-2">
+                    <Button variant="outline" onClick={() => goToStep(4)}>
+                      <ArrowLeft className="mr-1.5 size-4" />
+                      Back
+                    </Button>
+                    <Button onClick={() => finish(true, true)} disabled={Boolean(recoveryKey && !confirmed)}>
+                      Finish &amp; open your Homestead
+                      <Sparkles className="ml-1.5 size-4" />
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+          </div>
+
+          {/* Persistent Live Home Screen Preview */}
+          <div className="hidden lg:sticky lg:top-6 lg:block">
+            <HomeLauncherPreview
+              homesteadName={homesteadName}
+              emblem={emblem}
+              accentColor={accent}
+              installedApps={installedApps}
+              wishes={wishes}
+              members={previewMembers}
+              phoneConnected={Boolean(phoneConnectedDevice)}
+              connectedDeviceName={phoneConnectedDevice}
+              backupReady={Boolean(backupStatusMsg || confirmed)}
+            />
+          </div>
+        </div>
+      </div>
 
       {/* Quick Invite Family Modal */}
       <Dialog open={familyModalOpen} onOpenChange={setFamilyModalOpen}>

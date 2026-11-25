@@ -4,6 +4,8 @@ import Foundation
 
 public struct HomesteadInfo: Codable, Equatable, Sendable {
     public let displayName: String?
+    public let emblem: String?
+    public let accentColor: String?
     public let setupComplete: Bool
     public let remoteAccess: String?
     public let lanOrigin: String?
@@ -13,6 +15,8 @@ public struct HomesteadInfo: Codable, Equatable, Sendable {
 
     public init(
         displayName: String?,
+        emblem: String? = nil,
+        accentColor: String? = nil,
         setupComplete: Bool,
         remoteAccess: String?,
         lanOrigin: String?,
@@ -21,6 +25,8 @@ public struct HomesteadInfo: Codable, Equatable, Sendable {
         tailscaleOrigin: String?
     ) {
         self.displayName = displayName
+        self.emblem = emblem
+        self.accentColor = accentColor
         self.setupComplete = setupComplete
         self.remoteAccess = remoteAccess
         self.lanOrigin = lanOrigin
@@ -31,6 +37,8 @@ public struct HomesteadInfo: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case displayName = "display_name"
+        case emblem
+        case accentColor = "accent_color"
         case setupComplete = "setup_complete"
         case remoteAccess = "remote_access"
         case lanOrigin = "lan_origin"

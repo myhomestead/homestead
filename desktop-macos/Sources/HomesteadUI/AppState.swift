@@ -48,8 +48,37 @@ public final class AppState: ObservableObject {
     // Setup flow
     @Published public var setupStep: SetupStep = .welcome
     @Published public var adminName: String = NSFullUserName().isEmpty ? "" : NSFullUserName()
+    @Published public var homesteadName: String = ""
+    @Published public var homesteadNameEdited: Bool = false
+    @Published public var selectedEmblem: String = HomesteadAppearance.defaultEmblem
+    @Published public var selectedAccentHex: String = HomesteadAppearance.defaultAccentHex
     @Published public var manualSetupCode: String = ""
     @Published public var pendingRestoreFileURL: URL?
+    @Published public var appWishes: [String] = []
+    @Published public var invitedMemberNames: [String] = []
+
+    public var effectiveHomesteadName: String {
+        let manual = homesteadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if homesteadNameEdited && !manual.isEmpty {
+            return manual
+        }
+        if !needsSetup, let existing = homestead?.displayName, !existing.isEmpty {
+            return existing
+        }
+        let first = adminName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .first
+            .map(String.init) ?? ""
+        if first.isEmpty {
+            return "Our Homestead"
+        }
+        return first.lowercased().hasSuffix("s") ? "\(first)' Homestead" : "\(first)'s Homestead"
+    }
+
+    public var activeAccentPreset: HomesteadAccentPreset {
+        HomesteadAppearance.preset(forHex: selectedAccentHex)
+    }
 
     // Apps & stats
     @Published public var installedApps: [InstalledApp] = []
@@ -306,6 +335,12 @@ public final class AppState: ObservableObject {
         do {
             let info = try await client.getHomestead()
             self.homestead = info
+            if let emblem = info.emblem, !emblem.isEmpty {
+                self.selectedEmblem = emblem
+            }
+            if let accent = info.accentColor, !accent.isEmpty {
+                self.selectedAccentHex = accent
+            }
             self.needsSetup = !info.setupComplete
             self.startupError = nil
 
@@ -349,12 +384,30 @@ public final class AppState: ObservableObject {
             throw HubAPIError.server(status: 400, message: "Enter the setup code to continue.")
         }
 
-        _ = try await client.completeSetup(setupCode: code, displayName: trimmedName)
+        let homeName = effectiveHomesteadName
+        _ = try await client.completeSetup(setupCode: code, displayName: trimmedName, homesteadName: homeName)
+        _ = try? await client.updateHomestead(
+            displayName: homeName,
+            emblem: selectedEmblem,
+            accentColor: selectedAccentHex
+        )
         self.homestead = try await client.getHomestead()
         self.session = try await client.currentSession()
         self.needsSetup = false
         self.setupStep = .apps
         await loadStarterApps()
+    }
+
+    func saveAppWish(_ title: String) async throws {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try await client.createAppWish(title: trimmed)
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.8)) {
+            if !appWishes.contains(trimmed) {
+                appWishes.insert(trimmed, at: 0)
+            }
+        }
+        Haptics.tap(.levelChange)
     }
 
     func restoreFromBackup(fileURL: URL, recoveryKey: String) async throws {
@@ -516,7 +569,12 @@ public final class AppState: ObservableObject {
         self.backupSettings = updated
         if updated.recoveryKeySet {
             try await runBackupNow()
-            backupStatusMessage = "Backing up to \(label). First encrypted backup complete."
+            if let res = try? await client.verifyBackup(recoveryKey: recoveryKey), res.ok {
+                self.lastVerifyResult = res
+                backupStatusMessage = "First encrypted backup verified in \(label)."
+            } else {
+                backupStatusMessage = "Backing up to \(label). First encrypted backup complete."
+            }
         } else {
             backupStatusMessage = "Backup folder set to \(label)."
         }

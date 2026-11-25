@@ -14,6 +14,70 @@ enum HomesteadPalette {
     )
 }
 
+public struct HomesteadAccentPreset: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let hex: String
+    public let color: Color
+    public let lightColor: Color
+}
+
+public enum HomesteadAppearance {
+    public static let defaultEmblem = "🏡"
+    public static let defaultAccentHex = "#2f6f4e"
+    public static let emblems: [String] = ["🏡", "🌲", "☀️", "🐝", "🌊", "🏔️", "🌻", "🦉"]
+
+    public static let accents: [HomesteadAccentPreset] = [
+        HomesteadAccentPreset(
+            id: "forest",
+            label: "Forest",
+            hex: "#2f6f4e",
+            color: Color(red: 0.184, green: 0.435, blue: 0.306),
+            lightColor: Color(red: 0.26, green: 0.56, blue: 0.40)
+        ),
+        HomesteadAccentPreset(
+            id: "terracotta",
+            label: "Terracotta",
+            hex: "#b85437",
+            color: Color(red: 0.722, green: 0.329, blue: 0.216),
+            lightColor: Color(red: 0.84, green: 0.44, blue: 0.32)
+        ),
+        HomesteadAccentPreset(
+            id: "ocean",
+            label: "Ocean",
+            hex: "#25638f",
+            color: Color(red: 0.145, green: 0.388, blue: 0.561),
+            lightColor: Color(red: 0.24, green: 0.52, blue: 0.72)
+        ),
+        HomesteadAccentPreset(
+            id: "plum",
+            label: "Plum",
+            hex: "#6d458a",
+            color: Color(red: 0.427, green: 0.271, blue: 0.541),
+            lightColor: Color(red: 0.56, green: 0.38, blue: 0.69)
+        ),
+        HomesteadAccentPreset(
+            id: "amber",
+            label: "Amber",
+            hex: "#a6631b",
+            color: Color(red: 0.651, green: 0.388, blue: 0.106),
+            lightColor: Color(red: 0.80, green: 0.52, blue: 0.20)
+        ),
+        HomesteadAccentPreset(
+            id: "slate",
+            label: "Slate",
+            hex: "#3f556b",
+            color: Color(red: 0.247, green: 0.333, blue: 0.420),
+            lightColor: Color(red: 0.36, green: 0.47, blue: 0.58)
+        ),
+    ]
+
+    public static func preset(forHex hex: String?) -> HomesteadAccentPreset {
+        let norm = (hex ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return accents.first(where: { $0.hex == norm }) ?? accents[0]
+    }
+}
+
 /// The signature Homestead squircle emblem used in Welcome, About, and Emergency Recovery Kit.
 struct HomesteadEmblem: View {
     var size: CGFloat = 56

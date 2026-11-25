@@ -798,13 +798,29 @@ function SharesSection({ shares }: { shares: any[] }) {
 }
 
 export function HomeScreenView() {
-  const { me } = useHomestead();
+  const { me, homestead } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [apps, setApps] = useState<any[]>([]);
   const [shares, setShares] = useState<any[]>([]);
   const [search, setSearch] = useState("");
   const [accountOpen, setAccountOpen] = useState(false);
+  const [showWelcomeBanner, setShowWelcomeBanner] = useState(() => {
+    try {
+      return localStorage.getItem("homestead.welcome.banner") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [cmdOpen, setCmdOpen] = useState(false);
+
+  const dismissWelcomeBanner = () => {
+    setShowWelcomeBanner(false);
+    try {
+      localStorage.removeItem("homestead.welcome.banner");
+    } catch {
+      // ignore
+    }
+  };
 
   const isAdmin = me?.role === "admin";
   const personId = String(me?.principal || "").replace(/^people\//, "");
@@ -848,6 +864,27 @@ export function HomeScreenView() {
         className="mx-auto w-full max-w-4xl flex-1 px-4 pt-8 pb-16 sm:px-6 sm:pt-12"
       >
         <PwaInstallBanner />
+
+        {showWelcomeBanner && (
+          <div className="hs-anim-pop mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/25 bg-accent/60 px-4 py-3 text-sm">
+            <div className="flex items-center gap-2.5">
+              <Sparkles className="size-4 shrink-0 text-primary" />
+              <div>
+                <span className="font-semibold text-foreground">
+                  Welcome home to {(homestead?.display_name as string) || "your Homestead"}!
+                </span>{" "}
+                <span className="text-muted-foreground">
+                  {apps.length > 0
+                    ? `Try opening ${apps[0].display_name || "an app"}—any change syncs right to your family's phones.`
+                    : "Install a starter app or describe a custom one in App Studio whenever you're ready."}
+                </span>
+              </div>
+            </div>
+            <Button size="sm" variant="ghost" onClick={dismissWelcomeBanner} className="h-7 text-xs">
+              Got it
+            </Button>
+          </div>
+        )}
 
         <div className="space-y-10">
           {/* Greeting + Search */}
