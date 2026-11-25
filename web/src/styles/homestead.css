@@ -1,0 +1,237 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, .dark, .dark *));
+
+/*
+ * Homestead Design System mapped onto shadcn/ui CSS tokens.
+ * Warm sage-neutral surfaces + dynamic household accent color (--accent / --primary)
+ * with full light and dark mode support.
+ */
+@layer base {
+  :root {
+    --accent: #2f6f4e;
+    --accent-ink: #1f4f36;
+    --accent-soft: #e4f1ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --accent: #52a87c;
+      --accent-ink: #7ec9a2;
+      --accent-soft: #1a3025;
+    }
+  }
+  :root[data-theme="dark"] {
+    --accent: #52a87c;
+    --accent-ink: #7ec9a2;
+    --accent-soft: #1a3025;
+  }
+}
+
+:root {
+  color-scheme: light dark;
+
+  /* shadcn/ui semantic tokens mapped to Homestead's warm sage-neutral palette */
+  --background: #f6f7f4;
+  --foreground: #1c2328;
+
+  --card: #ffffff;
+  --card-foreground: #1c2328;
+
+  --popover: #ffffff;
+  --popover-foreground: #1c2328;
+
+  --primary: var(--accent);
+  --primary-foreground: #ffffff;
+
+  --secondary: #f1f3ef;
+  --secondary-foreground: #1c2328;
+
+  --muted: #f1f3ef;
+  --muted-foreground: #5a6470;
+
+  --accent-surface: var(--accent-soft);
+  --accent-surface-foreground: var(--accent-ink);
+
+  --destructive: #9b2c20;
+  --destructive-foreground: #ffffff;
+
+  --border: #e2e5df;
+  --input: #d5d9d1;
+  --ring: var(--accent);
+
+  --radius: 0.75rem;
+
+  /* Status tokens */
+  --ok: #2e8b57;
+  --ok-soft: #e7f6ed;
+  --ok-ink: #165031;
+  --warn-soft: #fdf1dc;
+  --warn-ink: #7a4a00;
+  --danger-soft: #fdeceb;
+  --danger-line: #e2b4ae;
+
+  /* Sidebar tokens */
+  --sidebar: #f1f3ef;
+  --sidebar-foreground: #1c2328;
+  --sidebar-primary: var(--accent);
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e5e9e2;
+  --sidebar-accent-foreground: #1c2328;
+  --sidebar-border: #e2e5df;
+  --sidebar-ring: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --background: #141816;
+    --foreground: #eef2ee;
+
+    --card: #1c221f;
+    --card-foreground: #eef2ee;
+
+    --popover: #1c221f;
+    --popover-foreground: #eef2ee;
+
+    --primary: var(--accent);
+    --primary-foreground: #0d1410;
+
+    --secondary: #242b27;
+    --secondary-foreground: #eef2ee;
+
+    --muted: #242b27;
+    --muted-foreground: #9ba6a0;
+
+    --accent-surface: var(--accent-soft);
+    --accent-surface-foreground: var(--accent-ink);
+
+    --destructive: #f08074;
+    --destructive-foreground: #1c100f;
+
+    --border: #2c3530;
+    --input: #34403a;
+    --ring: var(--accent);
+
+    --ok: #4eba7e;
+    --ok-soft: #193224;
+    --ok-ink: #8ee0b0;
+    --warn-soft: #362812;
+    --warn-ink: #f2c478;
+    --danger-soft: #331b19;
+    --danger-line: #6e322c;
+
+    --sidebar: #181d1a;
+    --sidebar-foreground: #eef2ee;
+    --sidebar-primary: var(--accent);
+    --sidebar-primary-foreground: #0d1410;
+    --sidebar-accent: #242b27;
+    --sidebar-accent-foreground: #eef2ee;
+    --sidebar-border: #2c3530;
+    --sidebar-ring: var(--accent);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #141816;
+  --foreground: #eef2ee;
+
+  --card: #1c221f;
+  --card-foreground: #eef2ee;
+
+  --popover: #1c221f;
+  --popover-foreground: #eef2ee;
+
+  --primary: var(--accent);
+  --primary-foreground: #0d1410;
+
+  --secondary: #242b27;
+  --secondary-foreground: #eef2ee;
+
+  --muted: #242b27;
+  --muted-foreground: #9ba6a0;
+
+  --accent-surface: var(--accent-soft);
+  --accent-surface-foreground: var(--accent-ink);
+
+  --destructive: #f08074;
+  --destructive-foreground: #1c100f;
+
+  --border: #2c3530;
+  --input: #34403a;
+  --ring: var(--accent);
+
+  --ok: #4eba7e;
+  --ok-soft: #193224;
+  --ok-ink: #8ee0b0;
+  --warn-soft: #362812;
+  --warn-ink: #f2c478;
+  --danger-soft: #331b19;
+  --danger-line: #6e322c;
+
+  --sidebar: #181d1a;
+  --sidebar-foreground: #eef2ee;
+  --sidebar-primary: var(--accent);
+  --sidebar-primary-foreground: #0d1410;
+  --sidebar-accent: #242b27;
+  --sidebar-accent-foreground: #eef2ee;
+  --sidebar-border: #2c3530;
+  --sidebar-ring: var(--accent);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent-surface);
+  --color-accent-foreground: var(--accent-surface-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-ok-ink: var(--ok-ink);
+  --color-warn-soft: var(--warn-soft);
+  --color-warn-ink: var(--warn-ink);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-line: var(--danger-line);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}

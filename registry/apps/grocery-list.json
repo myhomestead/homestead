@@ -15,7 +15,7 @@
     "github": "rambleraptor/homestead2",
     "path": "examples/grocery-list"
   },
-  "bundle_sha256": "5faf702936a81ecaf26f4a602f3406d0dc7e6c4e02fec5aaa26a18f1d84d4af5",
+  "bundle_sha256": "ee58cd063d36d69b84c0d012af216def7802efd392b5aa3a6ccf67f3e83441a4",
   "permissions": [
     "grocery_items:write",
     "stores:write",

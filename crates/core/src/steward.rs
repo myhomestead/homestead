@@ -335,7 +335,13 @@ fn is_opaque_script(text: &str) -> bool {
 /// screen beside its permissions.
 pub fn review(manifest: &Manifest, files: &Files) -> Vec<Note> {
     let mut notes = Vec::new();
-    let is_script = |p: &str| p.ends_with(".js") || p.ends_with(".mjs");
+    let is_script = |p: &str| {
+        p.ends_with(".js")
+            || p.ends_with(".mjs")
+            || p.ends_with(".ts")
+            || p.ends_with(".tsx")
+            || p.ends_with(".jsx")
+    };
     let is_code = |p: &str| is_script(p) || p.ends_with(".html");
     let code: String = files
         .iter()

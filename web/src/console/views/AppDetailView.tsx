@@ -1,0 +1,652 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Download,
+  ExternalLink,
+  RotateCcw,
+  Sparkles,
+  Trash2,
+  Unlink,
+} from "lucide-react";
+import { toast } from "sonner";
+import { api } from "@/lib/api";
+import { downloadText, formatKind, when, words } from "@/lib/format";
+import { useHomestead } from "../context/HomesteadContext";
+import { BindingSummary } from "../components/InstallCard";
+import { PageHeader } from "@/components/shared/page-header";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+
+function countLabel(n: number, verb: string): string {
+  return `${verb} ${n} ${n === 1 ? "record" : "records"}`;
+}
+
+function undoSummary(res: { restored?: number; deleted?: number }): string {
+  const parts: string[] = [];
+  if (res.restored) parts.push(countLabel(res.restored, "restore"));
+  if (res.deleted) parts.push(countLabel(res.deleted, "remove"));
+  return parts.join(" and ");
+}
+
+export function AppDetailView({ id }: { id: string }) {
+  const { me, refreshTypes, navigate } = useHomestead();
+  const isAdmin = me?.role === "admin";
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [app, setApp] = useState<any>(null);
+  const [versions, setVersions] = useState<any[]>([]);
+  const [runs, setRuns] = useState<any[]>([]);
+  const [bindings, setBindings] = useState<any[]>([]);
+  const [aiPolicy, setAiPolicy] = useState<any>(null);
+  const [aiSettings, setAiSettings] = useState<any>(null);
+  const [aiPolicyStatus, setAiPolicyStatus] = useState("");
+
+  const [undoState, setUndoState] = useState<
+    | { phase: "idle" }
+    | { phase: "checking" }
+    | { phase: "empty" }
+    | { phase: "preview"; data: any }
+    | { phase: "undoing" }
+    | { phase: "done"; message: string }
+  >({ phase: "idle" });
+
+  const loadData = useCallback(async () => {
+    setError("");
+    try {
+      const [appData, versionsRes, runsRes, bindingsRes] = await Promise.all([
+        api("GET", `apps/${id}`),
+        api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
+        api("GET", `apps/${id}/runs`).catch(() => ({ results: [] })),
+        api("GET", `bindings?app=${encodeURIComponent(id)}`).catch(() => ({ results: [] })),
+      ]);
+      setApp(appData);
+      setVersions(versionsRes.results || []);
+      setRuns(runsRes.results || []);
+      setBindings(Array.isArray(bindingsRes.results) ? bindingsRes.results : []);
+
+      const usesAi =
+        Array.isArray(appData.scopes) &&
+        appData.scopes.some((s: string) => s === "ai:use" || s === "ai:vision");
+      if (isAdmin && usesAi) {
+        const [pol, settings] = await Promise.all([
+          api("GET", `apps/${encodeURIComponent(id)}/ai-policy`).catch(() => null),
+          api("GET", "homestead/ai-settings").catch(() => ({
+            mode: "off",
+            default_daily_calls_local: 100,
+            default_daily_calls_cloud: 50,
+          })),
+        ]);
+        setAiPolicy(pol);
+        setAiSettings(settings);
+      } else {
+        setAiPolicy(null);
+        setAiSettings(null);
+      }
+    } catch (err: any) {
+      setError(err?.message || String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [id, isAdmin]);
+
+  useEffect(() => {
+    setLoading(true);
+    setUndoState({ phase: "idle" });
+    loadData();
+  }, [loadData]);
+
+  const handleToggleLocalOnly = async (checked: boolean) => {
+    setAiPolicyStatus("Saving…");
+    try {
+      const updated = await api("PATCH", `apps/${encodeURIComponent(id)}/ai-policy`, {
+        local_only: checked,
+      });
+      setAiPolicy((prev: any) => (prev ? { ...prev, local_only: updated.local_only } : updated));
+      setAiPolicyStatus(
+        updated.local_only
+          ? "Locked to local AI on this computer."
+          : "Allowed to use your Homestead's configured AI provider.",
+      );
+    } catch (err: any) {
+      setAiPolicyStatus("");
+      toast.error(err?.message || "Could not update AI policy");
+    }
+  };
+
+  const handleUnlink = async (b: any) => {
+    if (
+      !window.confirm(
+        `Unlink ${app.display_name}'s "${b.app_collection}" from "${b.target_collection}"? Your household records stay safe, and the app will stop reading or writing through this link.`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await api("DELETE", `bindings/${encodeURIComponent(b.id)}`);
+      await refreshTypes();
+      toast.success("Collection unlinked");
+      await loadData();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not unlink collection");
+    }
+  };
+
+  const handleRollback = async (version: string) => {
+    try {
+      await api("POST", `apps/${id}:rollback`, { version });
+      await refreshTypes();
+      toast.success(`Switched to version ${version}`);
+      await loadData();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not switch version");
+    }
+  };
+
+  const handleStartUndo = async () => {
+    setUndoState({ phase: "checking" });
+    try {
+      const preview = await api("POST", `apps/${encodeURIComponent(id)}:undoChanges`, {
+        dry_run: true,
+      });
+      const total = (preview.restored || 0) + (preview.deleted || 0);
+      if (!total) {
+        setUndoState({ phase: "empty" });
+      } else {
+        setUndoState({ phase: "preview", data: preview });
+      }
+    } catch (err: any) {
+      setUndoState({ phase: "idle" });
+      toast.error(err?.message || "Could not check changes");
+    }
+  };
+
+  const handleConfirmUndo = async () => {
+    setUndoState({ phase: "undoing" });
+    try {
+      const result = await api("POST", `apps/${encodeURIComponent(id)}:undoChanges`, {
+        dry_run: false,
+      });
+      await refreshTypes();
+      const doneParts: string[] = [];
+      if (result.restored) {
+        doneParts.push(`restored ${result.restored} ${result.restored === 1 ? "record" : "records"}`);
+      }
+      if (result.deleted) {
+        doneParts.push(`removed ${result.deleted} ${result.deleted === 1 ? "record" : "records"}`);
+      }
+      setUndoState({
+        phase: "done",
+        message: doneParts.length
+          ? `Done — ${doneParts.join(" and ")}.`
+          : "No changes from this app to undo.",
+      });
+    } catch (err: any) {
+      setUndoState({ phase: "idle" });
+      toast.error(err?.message || "Could not undo changes");
+    }
+  };
+
+  const handleExportData = async () => {
+    try {
+      const data = await api("GET", `apps/${id}:exportData`);
+      downloadText(`${id}-data.json`, JSON.stringify(data, null, 2));
+      toast.success("Exported app data");
+    } catch (err: any) {
+      toast.error(err?.message || "Could not export data");
+    }
+  };
+
+  const handleUninstall = async (dataMode: "keep" | "delete") => {
+    const prompt =
+      dataMode === "keep"
+        ? `Uninstall ${app.display_name}? Its notes on your records stay.`
+        : `Uninstall ${app.display_name} and remove everything it added?`;
+    if (!window.confirm(prompt)) return;
+    try {
+      await api("POST", `apps/${id}:uninstall`, { data: dataMode });
+      await refreshTypes();
+      toast.success(`Uninstalled ${app.display_name}`);
+      navigate("/apps");
+    } catch (err: any) {
+      toast.error(err?.message || "Could not uninstall app");
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="App" backHref="#/apps" backLabel="Apps" />
+        <Skeleton className="h-32 w-full rounded-xl" />
+        <Skeleton className="h-48 w-full rounded-xl" />
+      </div>
+    );
+  }
+
+  if (error || !app) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title="App" backHref="#/apps" backLabel="Apps" />
+        <Alert variant="destructive">
+          <AlertDescription>{error || "App not found."}</AlertDescription>
+        </Alert>
+      </div>
+    );
+  }
+
+  const declared: any[] = Array.isArray(app.collections) ? app.collections : [];
+  const usesAi =
+    Array.isArray(app.scopes) &&
+    app.scopes.some((s: string) => s === "ai:use" || s === "ai:vision");
+  const usedCalls = aiPolicy?.usage_today?.call_count ?? 0;
+  const defaultLimit =
+    aiPolicy?.local_only || aiSettings?.mode === "local"
+      ? (aiSettings?.default_daily_calls_local ?? 100)
+      : (aiSettings?.default_daily_calls_cloud ?? 50);
+  const effectiveLimit = aiPolicy?.daily_call_limit ?? defaultLimit;
+  const totalTokens =
+    (aiPolicy?.usage_today?.input_tokens ?? 0) + (aiPolicy?.usage_today?.output_tokens ?? 0);
+
+  return (
+    <div className="space-y-8">
+      <PageHeader
+        backHref="#/apps"
+        backLabel="Apps"
+        title={app.display_name}
+        description={
+          <span className="flex flex-wrap items-center gap-2">
+            <span>{app.version ? `Version ${app.version}` : "Connected app"}</span>
+            {app.remixed_from?.app_id && (
+              <Badge variant="secondary">
+                Remixed from {app.remixed_from.app_id}
+                {app.remixed_from.version ? ` (${app.remixed_from.version})` : ""}
+              </Badge>
+            )}
+          </span>
+        }
+        actions={
+          <>
+            {app.has_pages && app.url && (
+              <Button asChild>
+                <a href={app.url} target="_blank" rel="noopener noreferrer">
+                  Open
+                  <ExternalLink className="ml-1.5 size-3.5" />
+                </a>
+              </Button>
+            )}
+            {app.version && (
+              <Button asChild variant="outline">
+                <a href={`#/studio?mode=change&app=${encodeURIComponent(id)}`}>
+                  <Sparkles className="mr-1.5 size-3.5" />
+                  Customize with AI
+                </a>
+              </Button>
+            )}
+            {app.version && (
+              <Button asChild variant="outline">
+                <a href={`#/studio?mode=remix&source=installed&app=${encodeURIComponent(id)}`}>
+                  Remix
+                </a>
+              </Button>
+            )}
+          </>
+        }
+      />
+
+      {app.description && <p className="text-sm text-foreground">{app.description}</p>}
+
+      {/* Permissions */}
+      <section className="space-y-2.5">
+        <h2 className="text-lg font-semibold tracking-tight">It can</h2>
+        <Card>
+          <CardContent className="pt-5">
+            {Array.isArray(app.scopes) && app.scopes.length > 0 ? (
+              <ul className="list-disc space-y-1.5 pl-5 text-sm">
+                {app.scopes.map((s: string) => (
+                  <li key={s}>
+                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{s}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-sm text-muted-foreground">No permissions listed.</p>
+            )}
+          </CardContent>
+        </Card>
+      </section>
+
+      {/* AI privacy & usage */}
+      {isAdmin && usesAi && aiPolicy && (
+        <section className="space-y-2.5">
+          <h2 className="text-lg font-semibold tracking-tight">AI privacy &amp; usage</h2>
+          <Card>
+            <CardContent className="space-y-3 pt-5">
+              <div className="flex items-start gap-3">
+                <Checkbox
+                  id="ai-local-only"
+                  checked={Boolean(aiPolicy.local_only)}
+                  onCheckedChange={(checked) => handleToggleLocalOnly(Boolean(checked))}
+                  className="mt-0.5"
+                />
+                <Label htmlFor="ai-local-only" className="cursor-pointer space-y-1 font-normal">
+                  <div className="text-sm font-medium text-foreground">
+                    Keep AI on this computer only (local-only)
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    Blocks this app from ever using cloud AI models. If no local model is set up,
+                    its AI requests will be refused instead of falling back to the cloud.
+                  </div>
+                </Label>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Today&apos;s usage: {usedCalls} / {effectiveLimit} calls
+                {totalTokens > 0 ? ` (${totalTokens.toLocaleString()} tokens)` : ""}
+                {aiPolicyStatus && <span className="ml-2 text-foreground">{aiPolicyStatus}</span>}
+              </p>
+            </CardContent>
+          </Card>
+        </section>
+      )}
+
+      {/* Data & connections */}
+      <section className="space-y-2.5">
+        <h2 className="text-lg font-semibold tracking-tight">Data &amp; connections</h2>
+        <Card>
+          <CardContent className="space-y-5 pt-5">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-foreground">
+                  Collections this app defines
+                </span>
+                {app.schema_version && (
+                  <Badge variant="secondary">Schema v{app.schema_version}</Badge>
+                )}
+              </div>
+              {declared.length > 0 ? (
+                <ul className="space-y-2 pl-5 list-disc text-sm">
+                  {declared.map((c: any) => {
+                    const fieldSummary = (c.fields || [])
+                      .map((f: any) => `${f.name} (${formatKind(f)})`)
+                      .join(", ");
+                    return (
+                      <li key={c.name}>
+                        <span className="font-medium text-foreground">{c.name}</span>
+                        {c.description ? ` — ${c.description}` : ""}
+                        {fieldSummary && (
+                          <div className="text-xs text-muted-foreground">
+                            Fields: {fieldSummary}
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  This app uses existing collections and doesn&apos;t define its own.
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2 border-t border-border pt-4">
+              <p className="text-sm font-semibold text-foreground">Connected collections</p>
+              {bindings.length > 0 ? (
+                <div className="space-y-2.5">
+                  {bindings.map((b: any) => (
+                    <div
+                      key={b.id}
+                      className="flex flex-col gap-3 rounded-lg border border-border bg-muted/25 p-3 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <BindingSummary appLabel={app.display_name} binding={b} />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        className="shrink-0"
+                        onClick={() => handleUnlink(b)}
+                      >
+                        <Unlink className="mr-1.5 size-3.5" />
+                        Unlink
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-sm text-muted-foreground">No collection connections right now.</p>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      </section>
+
+      {/* Versions */}
+      {versions.length > 1 && (
+        <section className="space-y-2.5">
+          <h2 className="text-lg font-semibold tracking-tight">Versions</h2>
+          <Card>
+            <Table>
+              <TableBody>
+                {versions.map((v: any) => (
+                  <TableRow key={v.version}>
+                    <TableCell className="font-medium">{v.version}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {when(v.install_time || v.create_time)}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      {v.version === app.version ? (
+                        <Badge variant="secondary">Installed</Badge>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleRollback(v.version)}
+                        >
+                          Switch to this
+                        </Button>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </Card>
+        </section>
+      )}
+
+      {/* Recent runs */}
+      <section className="space-y-2.5">
+        <h2 className="text-lg font-semibold tracking-tight">Recent runs</h2>
+        {runs.length > 0 ? (
+          <Card>
+            <Table>
+              <TableBody>
+                {runs.slice(0, 20).map((r: any, idx: number) => {
+                  const fixPrompt =
+                    r.status === "failed"
+                      ? `Fix the failing "${r.handler}" handler in ${id}.\nError: ${r.error || "unknown error"}${
+                          Array.isArray(r.logs) && r.logs.length
+                            ? `\nLogs:\n${r.logs.slice(0, 10).join("\n")}`
+                            : ""
+                        }`
+                      : null;
+                  const detailsText = [
+                    r.error,
+                    ...(r.logs || []),
+                    r.result !== undefined ? JSON.stringify(r.result, null, 2) : "",
+                  ]
+                    .filter(Boolean)
+                    .join("\n");
+
+                  return (
+                    <TableRow key={r.id || idx}>
+                      <TableCell className="font-medium">{r.handler}</TableCell>
+                      <TableCell>
+                        <Badge variant={r.status === "failed" ? "destructive" : "secondary"}>
+                          {r.status}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {words(r.event_type)} · {when(r.start_time)}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                          {fixPrompt && (
+                            <Button asChild size="sm" variant="outline">
+                              <a
+                                href={`#/studio?mode=change&app=${encodeURIComponent(id)}&prompt=${encodeURIComponent(fixPrompt)}`}
+                              >
+                                Fix with AI
+                              </a>
+                            </Button>
+                          )}
+                          <details className="text-xs">
+                            <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
+                              Details
+                            </summary>
+                            <pre className="mt-2 max-w-md overflow-x-auto rounded-md bg-muted p-2.5 font-mono text-[11px] whitespace-pre-wrap">
+                              {detailsText || "No details."}
+                            </pre>
+                          </details>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </Card>
+        ) : (
+          <p className="text-sm text-muted-foreground">No runs yet.</p>
+        )}
+      </section>
+
+      {/* 1-click Undo changes */}
+      {isAdmin && (
+        <section className="space-y-2.5">
+          <h2 className="text-lg font-semibold tracking-tight">Undo changes</h2>
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-normal text-muted-foreground">
+                Revert records created, edited, or deleted by {app.display_name}. You&apos;ll see
+                what will change before anything is undone.
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={undoState.phase === "checking" || undoState.phase === "undoing"}
+                  onClick={handleStartUndo}
+                >
+                  <RotateCcw className="mr-1.5 size-4" />
+                  Undo recent changes
+                </Button>
+              </div>
+
+              {undoState.phase === "checking" && (
+                <p className="text-sm text-muted-foreground">Checking changes from this app…</p>
+              )}
+              {undoState.phase === "empty" && (
+                <p className="text-sm text-muted-foreground">
+                  No changes from this app to undo.
+                </p>
+              )}
+              {undoState.phase === "undoing" && (
+                <p className="text-sm text-muted-foreground">Undoing changes…</p>
+              )}
+              {undoState.phase === "done" && (
+                <Alert className="border-primary/25 bg-accent/50">
+                  <AlertDescription className="text-foreground">
+                    {undoState.message}
+                  </AlertDescription>
+                </Alert>
+              )}
+              {undoState.phase === "preview" && (() => {
+                const records: string[] = Array.isArray(undoState.data.records)
+                  ? undoState.data.records
+                  : [];
+                const shown = records.slice(0, 15);
+                const extra = records.length - shown.length;
+                return (
+                  <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-950 dark:text-amber-200">
+                    <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+                    <AlertTitle>Ready to {undoSummary(undoState.data)}</AlertTitle>
+                    <AlertDescription className="mt-1 space-y-2 text-amber-900/90 dark:text-amber-200/90">
+                      <p>
+                        This will {undoSummary(undoState.data)} touched by {app.display_name}. Every
+                        undo step is saved in your Homestead&apos;s history.
+                      </p>
+                      {shown.length > 0 && (
+                        <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                          {shown.map((rec) => (
+                            <li key={rec}>
+                              <code className="font-mono">{rec}</code>
+                            </li>
+                          ))}
+                          {extra > 0 && <li className="opacity-80">…and {extra} more</li>}
+                        </ul>
+                      )}
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="destructive"
+                          onClick={handleConfirmUndo}
+                        >
+                          Confirm undo
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setUndoState({ phase: "idle" })}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </AlertDescription>
+                  </Alert>
+                );
+              })()}
+            </CardContent>
+          </Card>
+        </section>
+      )}
+
+      {/* Remove */}
+      <section className="space-y-2.5">
+        <h2 className="text-lg font-semibold tracking-tight">Remove</h2>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" onClick={handleExportData}>
+            <Download className="mr-1.5 size-4" />
+            Download its data
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            onClick={() => handleUninstall("keep")}
+          >
+            <Trash2 className="mr-1.5 size-4" />
+            Uninstall
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            onClick={() => handleUninstall("delete")}
+          >
+            <Trash2 className="mr-1.5 size-4" />
+            Uninstall and remove its data
+          </Button>
+        </div>
+      </section>
+    </div>
+  );
+}

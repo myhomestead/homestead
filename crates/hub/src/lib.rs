@@ -20,6 +20,7 @@ pub mod ai;
 pub mod auth;
 pub mod backups;
 pub mod blobs;
+pub mod bundler;
 pub mod cloudflare;
 pub mod digitalocean;
 pub mod frontdoor;

@@ -2545,7 +2545,7 @@ async fn the_console_is_served_at_the_root_but_not_on_app_origins() {
     .await;
     for (host, path, want) in [
         ("localhost:8787", "/", "<title>Your Homestead</title>"),
-        ("localhost:8787", "/console/app.js", "function boot()"),
+        ("localhost:8787", "/console/app.js", "Your Homestead"),
         ("chores.apps.localhost:8787", "/", "<h1>Chores</h1>"),
     ] {
         let req = Request::builder()

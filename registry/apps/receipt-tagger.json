@@ -15,7 +15,7 @@
     "github": "rambleraptor/homestead2",
     "path": "examples/receipt-tagger"
   },
-  "bundle_sha256": "c6d2397dd723e46a3b809c6e659f048592549e5665212c0c5841de5d460b3b23",
+  "bundle_sha256": "0e932beb716a0efe824eec9421201cabe166b5a8e0b5e6faf2450345fee265f5",
   "permissions": [
     "receipts:extend"
   ],

@@ -78,9 +78,23 @@ To mesh two apps that already exist on the Homestead:
 - **Handlers have no network and no files.** They run JavaScript (QuickJS)
   with the `homestead` object, for up to 10 seconds and 5,000 calls. `fetch`
   doesn't exist. Do the work with records, links, state, and surfaces.
-- **Pages run under a strict CSP.** Scripts and styles come from files in the
-  bundle (plus `/_homestead/sdk.js` and `/_homestead/ui.css`): no inline
-  `<script>`, no `style="…"` attributes, no external CDNs, no `eval`/`Function`.
+- **Pages run under a strict CSP, with built-in Rust TSX/TS compilation.**
+  Scripts and styles come from files in the bundle plus the hub's shared
+  platform modules (`/_homestead/sdk.js`, `/_homestead/ui.css`,
+  `/_homestead/ui-runtime.css`, `/_homestead/react.js`, `/_homestead/ui.js`,
+  `/_homestead/icons.js`): no inline `<script>`, no external CDNs, no
+  `eval`/`Function`.
+- **Write modern React + TypeScript + shadcn/ui directly in `.tsx` files.**
+  The hub compiles `.tsx`, `.ts`, and `.jsx` files automatically in Rust (zero
+  Node or Vite needed) and maps bare imports:
+  - `react` / `react-dom/client` → `/_homestead/react.js`
+  - `@homestead/ui` (`Button`, `Card`, `Badge`, `Input`, `Dialog`, `Tabs`,
+    `Table`, `Select`, `Checkbox`, `Switch`, `Toaster`, `toast`, `cn`,
+    `EmptyState`, `PageHeader`, etc.) → `/_homestead/ui.js`
+  - `lucide-react` → `/_homestead/icons.js`
+  - `@homestead/sdk` (`connect`) → `/_homestead/sdk.js`
+  Load `/_homestead/ui.css` and `/_homestead/ui-runtime.css` in `index.html`
+  and reference `<script type="module" src="./main.tsx"></script>`.
 - **Guests never read records.** Share a snapshot with
   `homestead.surfaces.publish(...)`; the guest page reads it with
   `share.content()` and can answer once with `share.respond(...)`.
@@ -88,9 +102,9 @@ To mesh two apps that already exist on the Homestead:
 - **Filters are a CEL subset:** `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`,
   `!`, `timestamp("…")`. There's no `in`; a missing field matches nothing,
   so set booleans like `checked: false` explicitly when you create records.
-- **Write for phones and non-technical people:** import `/_homestead/ui.css`
-  for 44px tap targets and Homestead tokens, use plain words, avoid jargon,
-  and show something sensible when the list is empty.
+- **Write for phones and non-technical people:** use `@homestead/ui` shadcn/ui
+  components (or `/_homestead/ui.css` for plain HTML/JS apps), use plain words,
+  avoid jargon, and show something sensible when the list is empty.
 
 ## Patterns
 
