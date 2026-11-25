@@ -1,0 +1,41 @@
+import React from "react";
+export {
+  Children,
+  Component,
+  PureComponent,
+  StrictMode,
+  Suspense,
+  Fragment,
+  cloneElement,
+  createContext,
+  createElement,
+  createRef,
+  forwardRef,
+  isValidElement,
+  lazy,
+  memo,
+  startTransition,
+  use,
+  useActionState,
+  useCallback,
+  useContext,
+  useDebugValue,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useInsertionEffect,
+  useLayoutEffect,
+  useMemo,
+  useOptimistic,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  useTransition,
+  version,
+} from "react";
+export { createRoot, hydrateRoot } from "react-dom/client";
+export { createPortal, flushSync } from "react-dom";
+export { jsx, jsxs } from "react/jsx-runtime";
+export default React;

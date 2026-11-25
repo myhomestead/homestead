@@ -3,59 +3,14 @@
 /// The example apps in `examples/`, built in so agents can start from them.
 pub const EXAMPLES: &[(&str, &str, &str)] = &[
     (
-        "grocery-list",
-        "app.js",
-        include_str!("../../../examples/grocery-list/app.js"),
-    ),
-    (
-        "grocery-list",
-        "index.html",
-        include_str!("../../../examples/grocery-list/index.html"),
-    ),
-    (
-        "grocery-list",
-        "manifest.json",
-        include_str!("../../../examples/grocery-list/manifest.json"),
-    ),
-    (
-        "grocery-list",
-        "style.css",
-        include_str!("../../../examples/grocery-list/style.css"),
-    ),
-    (
-        "grocery-list",
-        "handlers/categorize.js",
-        include_str!("../../../examples/grocery-list/handlers/categorize.js"),
-    ),
-    (
-        "receipt-tagger",
-        "app.js",
-        include_str!("../../../examples/receipt-tagger/app.js"),
-    ),
-    (
-        "receipt-tagger",
-        "index.html",
-        include_str!("../../../examples/receipt-tagger/index.html"),
-    ),
-    (
-        "receipt-tagger",
-        "manifest.json",
-        include_str!("../../../examples/receipt-tagger/manifest.json"),
-    ),
-    (
-        "receipt-tagger",
-        "style.css",
-        include_str!("../../../examples/receipt-tagger/style.css"),
-    ),
-    (
-        "receipt-tagger",
-        "handlers/retag.js",
-        include_str!("../../../examples/receipt-tagger/handlers/retag.js"),
+        "documents",
+        "App.tsx",
+        include_str!("../../../examples/documents/App.tsx"),
     ),
     (
         "documents",
-        "app.js",
-        include_str!("../../../examples/documents/app.js"),
+        "handlers/classify.js",
+        include_str!("../../../examples/documents/handlers/classify.js"),
     ),
     (
         "documents",
@@ -64,18 +19,88 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "documents",
+        "main.tsx",
+        include_str!("../../../examples/documents/main.tsx"),
+    ),
+    (
+        "documents",
         "manifest.json",
         include_str!("../../../examples/documents/manifest.json"),
     ),
     (
-        "documents",
-        "style.css",
-        include_str!("../../../examples/documents/style.css"),
+        "grocery-list",
+        "App.tsx",
+        include_str!("../../../examples/grocery-list/App.tsx"),
     ),
     (
-        "documents",
-        "handlers/classify.js",
-        include_str!("../../../examples/documents/handlers/classify.js"),
+        "grocery-list",
+        "confetti.css",
+        include_str!("../../../examples/grocery-list/confetti.css"),
+    ),
+    (
+        "grocery-list",
+        "constants.ts",
+        include_str!("../../../examples/grocery-list/constants.ts"),
+    ),
+    (
+        "grocery-list",
+        "handlers/categorize.js",
+        include_str!("../../../examples/grocery-list/handlers/categorize.js"),
+    ),
+    (
+        "grocery-list",
+        "index.html",
+        include_str!("../../../examples/grocery-list/index.html"),
+    ),
+    (
+        "grocery-list",
+        "main.tsx",
+        include_str!("../../../examples/grocery-list/main.tsx"),
+    ),
+    (
+        "grocery-list",
+        "manifest.json",
+        include_str!("../../../examples/grocery-list/manifest.json"),
+    ),
+    (
+        "people",
+        "App.tsx",
+        include_str!("../../../examples/people/App.tsx"),
+    ),
+    (
+        "people",
+        "csv.ts",
+        include_str!("../../../examples/people/csv.ts"),
+    ),
+    (
+        "people",
+        "index.html",
+        include_str!("../../../examples/people/index.html"),
+    ),
+    (
+        "people",
+        "main.tsx",
+        include_str!("../../../examples/people/main.tsx"),
+    ),
+    (
+        "people",
+        "manifest.json",
+        include_str!("../../../examples/people/manifest.json"),
+    ),
+    (
+        "people",
+        "types.ts",
+        include_str!("../../../examples/people/types.ts"),
+    ),
+    (
+        "receipt-tagger",
+        "App.tsx",
+        include_str!("../../../examples/receipt-tagger/App.tsx"),
+    ),
+    (
+        "receipt-tagger",
+        "handlers/retag.js",
+        include_str!("../../../examples/receipt-tagger/handlers/retag.js"),
     ),
     (
         "receipt-tagger",
@@ -83,24 +108,24 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../../../examples/receipt-tagger/handlers/tag.js"),
     ),
     (
-        "receipts",
-        "app.js",
-        include_str!("../../../examples/receipts/app.js"),
-    ),
-    (
-        "receipts",
+        "receipt-tagger",
         "index.html",
-        include_str!("../../../examples/receipts/index.html"),
+        include_str!("../../../examples/receipt-tagger/index.html"),
     ),
     (
-        "receipts",
+        "receipt-tagger",
+        "main.tsx",
+        include_str!("../../../examples/receipt-tagger/main.tsx"),
+    ),
+    (
+        "receipt-tagger",
         "manifest.json",
-        include_str!("../../../examples/receipts/manifest.json"),
+        include_str!("../../../examples/receipt-tagger/manifest.json"),
     ),
     (
         "receipts",
-        "style.css",
-        include_str!("../../../examples/receipts/style.css"),
+        "App.tsx",
+        include_str!("../../../examples/receipts/App.tsx"),
     ),
     (
         "receipts",
@@ -113,29 +138,34 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../../../examples/receipts/handlers/sync-documents.js"),
     ),
     (
-        "people",
-        "app.js",
-        include_str!("../../../examples/people/app.js"),
-    ),
-    (
-        "people",
+        "receipts",
         "index.html",
-        include_str!("../../../examples/people/index.html"),
+        include_str!("../../../examples/receipts/index.html"),
     ),
     (
-        "people",
+        "receipts",
+        "main.tsx",
+        include_str!("../../../examples/receipts/main.tsx"),
+    ),
+    (
+        "receipts",
         "manifest.json",
-        include_str!("../../../examples/people/manifest.json"),
+        include_str!("../../../examples/receipts/manifest.json"),
     ),
     (
-        "people",
-        "style.css",
-        include_str!("../../../examples/people/style.css"),
+        "receipts",
+        "types.ts",
+        include_str!("../../../examples/receipts/types.ts"),
     ),
     (
         "recipes",
-        "app.js",
-        include_str!("../../../examples/recipes/app.js"),
+        "App.tsx",
+        include_str!("../../../examples/recipes/App.tsx"),
+    ),
+    (
+        "recipes",
+        "handlers/extract.js",
+        include_str!("../../../examples/recipes/handlers/extract.js"),
     ),
     (
         "recipes",
@@ -144,17 +174,22 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "recipes",
+        "main.tsx",
+        include_str!("../../../examples/recipes/main.tsx"),
+    ),
+    (
+        "recipes",
         "manifest.json",
         include_str!("../../../examples/recipes/manifest.json"),
     ),
     (
         "recipes",
-        "style.css",
-        include_str!("../../../examples/recipes/style.css"),
+        "parser.ts",
+        include_str!("../../../examples/recipes/parser.ts"),
     ),
     (
         "recipes",
-        "handlers/extract.js",
-        include_str!("../../../examples/recipes/handlers/extract.js"),
+        "types.ts",
+        include_str!("../../../examples/recipes/types.ts"),
     ),
 ];

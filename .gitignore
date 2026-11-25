@@ -7,3 +7,4 @@ target/
 *.local-key
 desktop-macos/.build/
 desktop-macos/build/
+node_modules/

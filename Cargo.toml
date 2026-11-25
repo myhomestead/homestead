@@ -43,3 +43,4 @@ webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }
 flate2 = "1"
 socket2 = { version = "0.6", features = ["all"] }
 ring = "0.17"
+oxc = { version = "0.160", features = ["semantic", "transformer", "codegen", "ast_visit"] }

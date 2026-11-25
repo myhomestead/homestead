@@ -18,7 +18,7 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/documents"
       },
-      "bundle_sha256": "54f719788f46eb92df099206893e81a1a5b2f6d41f4ff848df58ee0210edac2c",
+      "bundle_sha256": "28ba7a70b71f4ce87092be2a9ad5cc4e62ca8dd0e31bc804f7cbbb01e2662962",
       "permissions": [
         "documents:write",
         "document_collections:write",
@@ -51,7 +51,7 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/grocery-list"
       },
-      "bundle_sha256": "b2fcff564dcbb4199439540f4e82402cbd0620548396cf1d39cad94e21a2e8cf",
+      "bundle_sha256": "5e1cdb6d67966ad61bb787575413ed628208b4ba29d2d0f4b2f732b38edb9fa2",
       "permissions": [
         "grocery_items:write",
         "stores:write",
@@ -86,7 +86,7 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/people"
       },
-      "bundle_sha256": "325f4e763f1951f4b01af3ea6ed9f2d51f22b795243b834e61ff04a6b9beadc2",
+      "bundle_sha256": "fc97c96c1974699ac16b3710a0752c0819e26c2bd724c14af9518b87ca704905",
       "permissions": [
         "contacts:write",
         "households:write",
@@ -117,7 +117,7 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/receipt-tagger"
       },
-      "bundle_sha256": "c6d2397dd723e46a3b809c6e659f048592549e5665212c0c5841de5d460b3b23",
+      "bundle_sha256": "0e932beb716a0efe824eec9421201cabe166b5a8e0b5e6faf2450345fee265f5",
       "permissions": [
         "receipts:extend"
       ],
@@ -145,7 +145,7 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/receipts"
       },
-      "bundle_sha256": "f8fb42a18238890870d5fc869e2b74ebd99d173560e5c056cfff0744dc91b611",
+      "bundle_sha256": "fa2ffc677f12a82103b6af31adabbcd61f965ad950349941e091350882673ff2",
       "permissions": [
         "hsa_receipts:write",
         "charitable_receipts:write",
@@ -180,7 +180,7 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/recipes"
       },
-      "bundle_sha256": "e587e6bcc4990e42ad8f3389bd1827b4ab7f8e39760b52673f59ed42ed68bab0",
+      "bundle_sha256": "b8be605e6d59efd82e10c1f4fa59688fe4773ed677a5a405ba1fa5896298966e",
       "permissions": [
         "recipes:write",
         "cookbooks:write",
