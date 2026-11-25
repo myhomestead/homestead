@@ -1,10 +1,12 @@
 import AppKit
 import SwiftUI
 
-struct SettingsView: View {
+public struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
 
-    var body: some View {
+    public init() {}
+
+    public var body: some View {
         TabView {
             GeneralSettingsTab()
                 .tabItem { Label("General", systemImage: "gear") }
@@ -430,3 +432,10 @@ private struct AboutSettingsTab: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Settings") {
+    SettingsView()
+        .environmentObject(AppState.preview(.running))
+}
+#endif

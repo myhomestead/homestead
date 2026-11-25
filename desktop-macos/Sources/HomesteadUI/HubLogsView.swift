@@ -1,10 +1,12 @@
 import AppKit
 import SwiftUI
 
-struct HubLogsView: View {
+public struct HubLogsView: View {
     @EnvironmentObject private var appState: AppState
     @State private var filterText = ""
     @State private var copied = false
+
+    public init() {}
 
     private var filteredLogs: [String] {
         let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -12,7 +14,7 @@ struct HubLogsView: View {
         return appState.hubLogs.filter { $0.localizedCaseInsensitiveContains(query) }
     }
 
-    var body: some View {
+    public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
@@ -128,3 +130,10 @@ struct HubLogsView: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Hub Logs") {
+    HubLogsView()
+        .environmentObject(AppState.preview(.running))
+}
+#endif

@@ -7,12 +7,23 @@ let package = Package(
         .macOS(.v14),
     ],
     products: [
+        .library(name: "HomesteadUI", targets: ["HomesteadUI"]),
         .executable(name: "Homestead", targets: ["Homestead"]),
     ],
     targets: [
+        .target(
+            name: "HomesteadUI",
+            path: "Sources/HomesteadUI"
+        ),
         .executableTarget(
             name: "Homestead",
+            dependencies: ["HomesteadUI"],
             path: "Sources/Homestead"
+        ),
+        .testTarget(
+            name: "HomesteadTests",
+            dependencies: ["HomesteadUI"],
+            path: "Tests/HomesteadTests"
         ),
     ]
 )

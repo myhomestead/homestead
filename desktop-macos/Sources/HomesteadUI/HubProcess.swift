@@ -3,14 +3,38 @@ import ServiceManagement
 
 /// Manages the bundled `homestead-hub` child process, keep-awake (`caffeinate`),
 /// and Launch at Login (`SMAppService`).
-final class HubProcess {
-    static let dataDirectory: URL = {
+public final class HubProcess {
+    public static func resolvePort(environment: [String: String] = ProcessInfo.processInfo.environment) -> UInt16 {
+        if let raw = environment["HOMESTEAD_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = UInt16(raw), parsed > 0 {
+            return parsed
+        }
+        return 8787
+    }
+
+    public static func resolveDataDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let raw = environment["HOMESTEAD_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            let expanded = (raw as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return base.appendingPathComponent("dev.myhomestead.homestead2", isDirectory: true)
-    }()
+    }
 
-    static var dbURL: URL { dataDirectory.appendingPathComponent("homestead.db") }
-    static var localKeyURL: URL { dataDirectory.appendingPathComponent("homestead.db.local-key") }
+    public static var port: UInt16 { resolvePort() }
+    public static var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
+    public static var localOrigin: String { "http://localhost:\(port)" }
+
+    public static var dataDirectory: URL { resolveDataDirectory() }
+
+    public static var dbURL: URL { dataDirectory.appendingPathComponent("homestead.db") }
+    public static var localKeyURL: URL { dataDirectory.appendingPathComponent("homestead.db.local-key") }
+
+    public let dataDir: URL
+    public let listenPort: UInt16
+    public var dbFileURL: URL { dataDir.appendingPathComponent("homestead.db") }
+    public var localKeyFileURL: URL { dataDir.appendingPathComponent("homestead.db.local-key") }
 
     private var process: Process?
     private var caffeinateProcess: Process?
@@ -22,11 +46,16 @@ final class HubProcess {
     private var logLines: [String] = []
     private let maxLogLines = 500
 
-    private(set) var setupCode: String?
-    var onLogLine: ((String) -> Void)?
-    var onUnexpectedExit: ((Int32) -> Void)?
+    public private(set) var setupCode: String?
+    public var onLogLine: ((String) -> Void)?
+    public var onUnexpectedExit: ((Int32) -> Void)?
 
-    var isRunning: Bool {
+    public init(dataDir: URL = HubProcess.dataDirectory, port: UInt16 = HubProcess.port) {
+        self.dataDir = dataDir
+        self.listenPort = port
+    }
+
+    public var isRunning: Bool {
         process?.isRunning ?? false
     }
 
@@ -72,39 +101,40 @@ final class HubProcess {
         return ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
     }
 
-    var localKey: String? {
-        guard let raw = try? String(contentsOf: Self.localKeyURL, encoding: .utf8) else {
+    public var localKey: String? {
+        guard let raw = try? String(contentsOf: localKeyFileURL, encoding: .utf8) else {
             return nil
         }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    var consoleURL: URL {
+    public var consoleURL: URL {
+        let origin = "http://localhost:\(listenPort)"
         if let key = localKey {
             if let code = setupCode {
-                return URL(string: "http://localhost:8787/#setup=\(code)&local=\(key)")!
+                return URL(string: "\(origin)/#setup=\(code)&local=\(key)")!
             }
-            return URL(string: "http://localhost:8787/#local=\(key)")!
+            return URL(string: "\(origin)/#local=\(key)")!
         }
-        return URL(string: "http://localhost:8787/")!
+        return URL(string: "\(origin)/")!
     }
 
-    func start() throws {
-        try FileManager.default.createDirectory(at: Self.dataDirectory, withIntermediateDirectories: true)
+    public func start() throws {
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
 
         guard let binary = Self.locateHubBinary() else {
             throw HubAPIError.server(
                 status: 0,
-                message: "Could not find the homestead-hub binary. Run `cargo build -p homestead-hub` or `./build-app.sh` first."
+                message: "Could not find the homestead-hub binary. Run `cargo build -p homestead-hub` or `./desktop-macos/dev.sh` first."
             )
         }
 
-        // Try LAN-accessible 0.0.0.0:8787 first; fall back to loopback if blocked.
+        // Try LAN-accessible 0.0.0.0:<port> first; fall back to loopback if blocked.
         do {
-            try launch(binary: binary, listen: "0.0.0.0:8787")
+            try launch(binary: binary, listen: "0.0.0.0:\(listenPort)")
         } catch {
-            try launch(binary: binary, listen: "127.0.0.1:8787")
+            try launch(binary: binary, listen: "127.0.0.1:\(listenPort)")
         }
     }
 
@@ -113,9 +143,9 @@ final class HubProcess {
         let proc = Process()
         proc.executableURL = binary
         proc.arguments = [
-            "--db", Self.dbURL.path,
+            "--db", dbFileURL.path,
             "--listen", listen,
-            "--origin", "http://localhost:8787",
+            "--origin", "http://localhost:\(listenPort)",
         ]
 
         let outPipe = Pipe()
@@ -221,7 +251,7 @@ final class HubProcess {
 
     // MARK: - Binary lookup
 
-    static func locateHubBinary() -> URL? {
+    public static func locateHubBinary() -> URL? {
         let fm = FileManager.default
 
         if let env = ProcessInfo.processInfo.environment["HOMESTEAD_HUB_BIN"],
@@ -244,21 +274,42 @@ final class HubProcess {
             }
         }
 
-        // 3. Repo checkout dev paths (when running via `swift run` or Xcode)
-        var dir = URL(fileURLWithPath: fm.currentDirectoryPath)
-        for _ in 0..<5 {
-            for profile in ["release", "debug"] {
-                let candidate = dir
-                    .appendingPathComponent("target")
-                    .appendingPathComponent(profile)
-                    .appendingPathComponent("homestead-hub")
-                if fm.isExecutableFile(atPath: candidate.path) {
-                    return candidate
+        // 3. Repo checkout dev paths (works from both `swift run` and Xcode DerivedData via #filePath).
+        //    When both debug and release binaries exist, prefer the most recently built one (debug on tie)
+        //    so a stale release build never shadows fresh debug changes.
+        let searchRoots = [
+            URL(fileURLWithPath: fm.currentDirectoryPath),
+            URL(fileURLWithPath: #filePath).deletingLastPathComponent(),
+        ]
+        for startDir in searchRoots {
+            var dir = startDir
+            for _ in 0..<6 {
+                let candidates = ["debug", "release"].compactMap { profile -> URL? in
+                    let candidate = dir
+                        .appendingPathComponent("target")
+                        .appendingPathComponent(profile)
+                        .appendingPathComponent("homestead-hub")
+                    return fm.isExecutableFile(atPath: candidate.path) ? candidate : nil
                 }
+                if let best = newestExecutable(among: candidates) {
+                    return best
+                }
+                let parent = dir.deletingLastPathComponent()
+                if parent.path == dir.path { break }
+                dir = parent
             }
-            dir.deleteLastPathComponent()
         }
 
         return nil
+    }
+
+    private static func newestExecutable(among urls: [URL]) -> URL? {
+        guard !urls.isEmpty else { return nil }
+        return urls.max { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            // Strictly less-than preserves array order on ties (debug comes first).
+            return lDate < rDate
+        }
     }
 }
