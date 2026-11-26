@@ -30,6 +30,7 @@ import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
 import { DevicePairingBar } from "../components/DevicePairingBar";
+import { InboxBar } from "../components/InboxBar";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 import { promptForAgentTask } from "../components/WishForAppCard";
 import { QrCode } from "@/components/shared/qr-code";
@@ -743,6 +744,9 @@ export function HomeScreenView() {
               </div>
             )}
           </div>
+
+          {/* Universal Household Inbox drop-zone */}
+          <InboxBar />
 
           {/* Home Screen App Launcher Grid */}
           <section aria-label="Apps">

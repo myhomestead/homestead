@@ -210,10 +210,6 @@ function InlineAgentTasksCard() {
   const [saving, setSaving] = useState(false);
   const [created, setCreated] = useState<any>(null);
   const [tasks, setTasks] = useState<any[]>([]);
-  const [harnessInfo, setHarnessInfo] = useState<{ via_front_door?: boolean; harnesses?: any[] }>({
-    via_front_door: false,
-    harnesses: [],
-  });
 
   const loadTasks = useCallback(async () => {
     const res = await api("GET", "agent-tasks").catch(() => ({ agent_tasks: [] }));
@@ -223,20 +219,7 @@ function InlineAgentTasksCard() {
 
   useEffect(() => {
     loadTasks();
-    if (isAdmin) {
-      api("GET", "homestead/agent-harnesses")
-        .then((res) => setHarnessInfo(res || { via_front_door: false, harnesses: [] }))
-        .catch(() => {});
-    }
-  }, [isAdmin, loadTasks]);
-
-  const runnableHarnesses = useMemo(
-    () =>
-      (harnessInfo.harnesses || []).filter(
-        (x: any) => x.runnable && (x.id === "codex" || x.id === "gemini"),
-      ),
-    [harnessInfo],
-  );
+  }, [loadTasks]);
 
   const handleAddTask = async () => {
     const trimmed = taskTitle.trim();
@@ -264,16 +247,6 @@ function InlineAgentTasksCard() {
     }
   };
 
-  const handleRunTask = async (task: any, harnessId: string) => {
-    try {
-      await api("POST", `agent-tasks/${encodeURIComponent(task.id)}:run`, { harness: harnessId });
-      toast.success(`Started with ${harnessId === "codex" ? "Codex" : "Gemini CLI"}`);
-      await loadTasks();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not start assistant run");
-    }
-  };
-
   const handleDismiss = async (task: any) => {
     try {
       await api("POST", `agent-tasks/${encodeURIComponent(task.id)}:dismiss`, {});
@@ -288,15 +261,9 @@ function InlineAgentTasksCard() {
     <Card>
       <CardHeader className="pb-3">
         <CardDescription>
-          Describe what you want in plain English, then run it with Codex or Gemini CLI on this
-          computer, or copy the prompt into Claude, ChatGPT, Gemini, or Cursor.
+          Describe what you want in plain English, then hand it off to your connected AI assistant
+          (Claude, ChatGPT, Gemini, or Cursor) over MCP.
         </CardDescription>
-        {harnessInfo.via_front_door && isAdmin && (
-          <p className="text-xs text-muted-foreground">
-            Local CLI runners are only available on your home network or this computer. Copy a prompt
-            below to use your connected assistant remotely.
-          </p>
-        )}
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2">
@@ -345,27 +312,15 @@ function InlineAgentTasksCard() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3 py-2.5 text-sm">
             <span>Added &ldquo;{created.title}&rdquo; to your assistant&apos;s task queue.</span>
             <div className="flex flex-wrap gap-2">
-              {runnableHarnesses.map((hr: any) => (
-                <Button
-                  key={hr.id}
-                  type="button"
-                  size="sm"
-                  onClick={() => handleRunTask(created, hr.id)}
-                >
-                  <Play className="mr-1.5 size-3.5" />
-                  Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
-                </Button>
-              ))}
               <Button
                 type="button"
                 size="sm"
-                variant="outline"
                 onClick={() =>
                   copyToClipboard(promptForAgentTask(created), "Prompt copied to clipboard")
                 }
               >
                 <Copy className="mr-1.5 size-3.5" />
-                Copy prompt (Claude / MCP)
+                Copy prompt for your assistant
               </Button>
             </div>
           </div>
@@ -403,26 +358,15 @@ function InlineAgentTasksCard() {
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2 shrink-0">
-                  {runnableHarnesses.map((hr: any) => (
-                    <Button
-                      key={hr.id}
-                      type="button"
-                      size="sm"
-                      onClick={() => handleRunTask(t, hr.id)}
-                    >
-                      Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
-                    </Button>
-                  ))}
                   <Button
                     type="button"
                     size="sm"
-                    variant={runnableHarnesses.length ? "outline" : "default"}
                     onClick={() =>
                       copyToClipboard(promptForAgentTask(t), "Prompt copied to clipboard")
                     }
                   >
                     <Copy className="mr-1.5 size-3.5" />
-                    Copy prompt (Claude / MCP)
+                    Copy prompt for your assistant
                   </Button>
                   {isAdmin && (
                     <Button

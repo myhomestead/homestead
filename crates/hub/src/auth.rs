@@ -142,8 +142,6 @@ pub struct Hub {
     pub front_door_policy: crate::frontdoor_policy::PolicyState,
     pub pairings: crate::pairing::DevicePairings,
     pub lan_https: crate::lan_https::LanHttps,
-    pub harnesses: crate::harnesses::AgentHarnesses,
-    pub openai_siwc: crate::openai_siwc::OpenAiSiwcState,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
@@ -182,8 +180,6 @@ impl Hub {
             front_door_policy: Default::default(),
             pairings: Default::default(),
             lan_https: Default::default(),
-            harnesses: Default::default(),
-            openai_siwc: Default::default(),
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),

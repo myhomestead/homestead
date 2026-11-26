@@ -22,20 +22,18 @@ pub mod backups;
 pub mod blobs;
 pub mod bundler;
 pub mod cloudflare;
-pub mod digitalocean;
 pub mod frontdoor;
 pub use homestead_core::examples;
 pub mod appclients;
 pub mod frontdoor_api;
 pub mod frontdoor_mtls;
 pub mod frontdoor_policy;
-pub mod harnesses;
 pub mod hosts;
+pub mod inbox;
 pub mod lan;
 pub mod lan_https;
 pub mod mcp;
 pub mod oauth;
-pub mod openai_siwc;
 pub mod ops;
 pub mod pages;
 pub mod pairing;
@@ -82,6 +80,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         runtime::start(hub.clone());
         steward::start(hub.clone());
         backups::start(hub.clone());
+        inbox::start(hub.clone());
     }
     Router::new()
         .route(
@@ -93,6 +92,8 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(auth::onboarding_events),
         )
         .route("/v1/homestead/stats", get(auth::stats))
+        .route("/v1/homestead/mesh", get(homestead_mesh))
+        .route("/v1/homestead/backend-prompt", get(homestead_backend_prompt))
         .route("/v1/homestead:runSteward", post(steward::run_now))
         .route(
             "/v1/homestead/front-door",
@@ -108,6 +109,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route(
             "/v1/homestead/front-door:checkToken",
+            post(frontdoor_api::check_token),
+        )
+        .route(
+            "/v1/homestead/front-door:listZones",
             post(frontdoor_api::check_token),
         )
         .route(
@@ -184,28 +189,21 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/homestead/ai-models", get(ai::list_models))
         .route("/v1/homestead/ai-settings:test", post(ai::test_settings))
-        .route(
-            "/v1/homestead/ai-settings/openai-signin",
-            get(openai_siwc::get_status),
-        )
-        .route(
-            "/v1/homestead/ai-settings/openai-signin:start",
-            post(openai_siwc::start_signin),
-        )
-        .route(
-            "/v1/homestead/ai-settings/openai-signin:select",
-            post(openai_siwc::select_profile),
-        )
-        .route(
-            "/v1/homestead/ai-settings/openai-signin:signOut",
-            post(openai_siwc::sign_out),
-        )
-        .route(
-            "/v1/homestead/ai-settings/cloud-models",
-            get(openai_siwc::cloud_models),
-        )
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
         .route("/v1/ai:generate", post(ai::post_generate))
+        .route("/v1/search", get(search_records))
+        .route(
+            "/v1/inbox",
+            get(inbox::list)
+                .post(inbox::submit)
+                .layer(DefaultBodyLimit::max(homestead_core::blob::MAX_BLOB_BYTES)),
+        )
+        .route("/v1/inbox/handlers", get(inbox::list_handlers))
+        .route("/v1/inbox/{id}", post(inbox::method))
+        .route(
+            "/v1/homestead/inbox-settings",
+            get(inbox::get_settings).patch(inbox::patch_settings),
+        )
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
         .route(
@@ -262,21 +260,8 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/agent-connections", get(oauth::list_connections))
         .route(
             "/v1/agent-connections/{id}",
-            delete(oauth::delete_connection),
+            delete(oauth::delete_connection).patch(oauth::patch_connection),
         )
-        .route(
-            "/v1/homestead/agent-harnesses",
-            get(harnesses::get_harnesses).patch(harnesses::patch_harnesses),
-        )
-        .route(
-            "/v1/agent-runs",
-            get(harnesses::list_runs).post(harnesses::start_run),
-        )
-        .route(
-            "/v1/agent-runs/{id}",
-            get(harnesses::get_run).post(harnesses::run_method),
-        )
-        .route("/v1/agent-runs/{id}/stream", get(harnesses::stream_run))
         .route(
             "/v1/agent-tasks",
             get(agent_tasks::list).post(agent_tasks::create),
@@ -612,6 +597,242 @@ pub(crate) fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
 
 pub(crate) fn ok_json(value: impl serde::Serialize) -> ApiResult {
     Ok(Json(value).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct SearchQuery {
+    q: Option<String>,
+    collection: Option<String>,
+    max_page_size: Option<usize>,
+}
+
+async fn search_records(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<SearchQuery>,
+) -> ApiResult {
+    let query = q.q.as_deref().unwrap_or("").trim();
+    if query.is_empty() {
+        return ok_json(json!({ "results": [] }));
+    }
+    let collections: Option<Vec<String>> = q.collection.as_deref().and_then(|raw| {
+        let list: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        (!list.is_empty()).then_some(list)
+    });
+    let limit = q
+        .max_page_size
+        .unwrap_or(homestead_core::search::DEFAULT_SEARCH_LIMIT);
+    let results = hub
+        .store
+        .search(&who, query, collections.as_deref(), limit)?;
+    ok_json(json!({ "results": results }))
+}
+
+async fn homestead_mesh(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let collections = hub.store.collections()?;
+    let bindings = hub.store.bindings(None, None)?;
+    let manifests = hub.store.installed_manifests()?;
+    let connections = hub.store.agent_connections(None)?;
+
+    let mut coll_nodes = Vec::with_capacity(collections.len());
+    for c in &collections {
+        let count = hub.store.count(&c.name).unwrap_or(0);
+        let schema_version = hub.store.collection_schema_version(&c.name).unwrap_or(1);
+        let lenses = hub.store.collection_lenses(&c.name).unwrap_or_default();
+        let readers_writers: Vec<Value> = manifests
+            .iter()
+            .filter_map(|m| {
+                let matching: Vec<&str> = m
+                    .permissions
+                    .iter()
+                    .filter_map(|p| {
+                        let (scope_coll, mode) = p.split_once(':')?;
+                        if scope_coll == "*" || scope_coll == c.name {
+                            Some(mode)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let bound = bindings
+                    .iter()
+                    .any(|b| b.app_id == m.id && b.target_collection == c.name);
+                if matching.is_empty() && !bound {
+                    return None;
+                }
+                Some(json!({
+                    "app_id": m.id,
+                    "display_name": m.display_name,
+                    "modes": matching,
+                    "bound": bound,
+                }))
+            })
+            .collect();
+        let agents: Vec<Value> = connections
+            .iter()
+            .filter(|conn| conn.kind == "agent")
+            .filter_map(|conn| {
+                let write_key = format!("{}:write", c.name);
+                let read_key = format!("{}:read", c.name);
+                let level = if conn.write_scopes.iter().any(|s| s == &write_key) {
+                    "write"
+                } else if conn.propose_scopes.iter().any(|s| s == &c.name) {
+                    "propose"
+                } else if conn.read_scopes.iter().any(|s| s == &read_key) {
+                    "read"
+                } else {
+                    return None;
+                };
+                Some(json!({
+                    "id": conn.id,
+                    "client_name": conn.client_name,
+                    "level": level,
+                }))
+            })
+            .collect();
+        coll_nodes.push(json!({
+            "name": c.name,
+            "type_name": c.type_name,
+            "description": c.description,
+            "field_count": c.fields.len(),
+            "record_count": count,
+            "schema_version": schema_version,
+            "lens_count": lenses.len(),
+            "apps": readers_writers,
+            "agents": agents,
+        }));
+    }
+
+    let app_nodes: Vec<Value> = manifests
+        .iter()
+        .map(|m| {
+            let triggers: Vec<Value> = m
+                .handlers
+                .iter()
+                .flat_map(|h| {
+                    h.triggers.iter().map(move |t| {
+                        json!({
+                            "handler": h.id,
+                            "collection": t.collection,
+                            "on": t.on,
+                        })
+                    })
+                })
+                .collect();
+            let inbox_handlers: Vec<Value> = m
+                .handlers
+                .iter()
+                .filter_map(|h| {
+                    let ib = h.inbox.as_ref()?;
+                    Some(json!({
+                        "handler": h.id,
+                        "description": ib.description,
+                        "mime_types": ib.mime_types,
+                    }))
+                })
+                .collect();
+            json!({
+                "id": m.id,
+                "display_name": m.display_name,
+                "version": m.version,
+                "permissions": m.permissions,
+                "triggers": triggers,
+                "inbox_handlers": inbox_handlers,
+            })
+        })
+        .collect();
+
+    ok_json(json!({
+        "collections": coll_nodes,
+        "apps": app_nodes,
+        "bindings": bindings,
+        "agent_connections": connections,
+    }))
+}
+
+async fn homestead_backend_prompt(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let name = hub
+        .store
+        .setting("homestead_name")?
+        .unwrap_or_else(|| "My Homestead".into());
+    let origin = hub.origin();
+    let collections = hub.store.collections()?;
+    let manifests = hub.store.installed_manifests()?;
+    let bindings = hub.store.bindings(None, None)?;
+
+    let mut md = format!(
+        "# Homestead Personal Backend Context ({name})\n\n\
+         Build against my private Homestead server instead of spinning up a separate database, auth system, or cloud hosting.\n\n\
+         - **Homestead URL:** `{origin}`\n\
+         - **MCP Server:** `{origin}/mcp`\n\
+         - **Web SDK:** `/_homestead/sdk.js` (TypeScript types at `{origin}/_homestead/homestead.d.ts`, shared UI kit at `/_homestead/ui.css`)\n\
+         - **Deploy CLI:** `homestead new <app-id> --template react` (or default vanilla JS), `homestead dev`, `homestead deploy`\n\n\
+         ## Existing Household Collections (Reuse or Mesh via Bindings)\n"
+    );
+    for c in &collections {
+        let fields: Vec<String> = c
+            .fields
+            .iter()
+            .map(|f| {
+                let req = if f.required { "*" } else { "" };
+                format!("{}{req}", f.name)
+            })
+            .collect();
+        md.push_str(&format!(
+            "- **`{}`** (`{}`): {} — fields: {}\n",
+            c.name,
+            c.type_name,
+            if c.description.is_empty() {
+                "Household collection"
+            } else {
+                &c.description
+            },
+            fields.join(", ")
+        ));
+    }
+    if !manifests.is_empty() {
+        md.push_str("\n## Installed Apps\n");
+        for m in &manifests {
+            md.push_str(&format!(
+                "- **{}** (`{}` v{}): scopes [{}]\n",
+                m.display_name,
+                m.id,
+                m.version,
+                m.permissions.join(", ")
+            ));
+        }
+    }
+    if !bindings.is_empty() {
+        md.push_str(&format!("\n## Active Bindings ({})\n", bindings.len()));
+        for b in &bindings {
+            md.push_str(&format!(
+                "- `{}`.`{}` → `{}`\n",
+                b.app_id, b.app_collection, b.target_collection
+            ));
+        }
+    }
+    md.push_str(
+        "\n## Key Conventions\n\
+         1. Reuse existing collections above when possible, or declare new `collections` in `manifest.json` (never hardcode external API keys or cloud databases).\n\
+         2. Bundled apps run on isolated zero-network origins and use `homestead.ai` for vision/classification/extraction.\n\
+         3. Add an optional `handlers[].inbox` descriptor in `manifest.json` if this app should receive files or quick notes dropped into the Universal Household Inbox.\n\
+         4. Connect via MCP (`describe_homestead`, `create_sandbox`, `sandbox_install`, `validate_app`, `propose_app`) or deploy with `homestead deploy`.\n",
+    );
+
+    ok_json(json!({
+        "homestead": name,
+        "origin": origin,
+        "mcp_url": format!("{origin}/mcp"),
+        "typescript_url": format!("{origin}/_homestead/homestead.d.ts"),
+        "prompt": md,
+    }))
 }
 
 async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {

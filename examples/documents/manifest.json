@@ -102,6 +102,15 @@
       "file": "handlers/classify.js",
       "triggers": [{ "collection": "documents", "on": ["create"] }],
       "from_pages": true
+    },
+    {
+      "id": "inbox",
+      "file": "handlers/inbox.js",
+      "inbox": {
+        "description": "Household PDFs, scanned bills, medical or charitable receipts, tax forms, insurance cards, and warranties",
+        "mime_types": ["application/pdf", "image/*"],
+        "examples": ["dentist-bill.pdf", "charity-donation-2026.pdf", "warranty-receipt.jpg"]
+      }
     }
   ]
 }

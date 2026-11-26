@@ -1,8 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
+  Bot,
   Database,
   DoorOpen,
+  FileText,
   Home,
   Inbox,
   LayoutDashboard,
@@ -12,7 +14,6 @@ import {
   Moon,
   Search,
   Settings,
-  Sparkles,
   Sun,
   Users,
 } from "lucide-react";
@@ -48,6 +49,8 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdApps, setCmdApps] = useState<any[]>([]);
+  const [cmdQuery, setCmdQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<any[]>([]);
 
   const path = (hash.startsWith("#") ? hash.slice(1) : hash).split("?")[0] || "/";
   const brandTitle = homesteadTitle(homestead, "Homestead");
@@ -64,11 +67,38 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   }, []);
 
   useEffect(() => {
-    if (!cmdOpen) return;
+    if (!cmdOpen) {
+      setCmdQuery("");
+      setSearchHits([]);
+      return;
+    }
     api<{ results?: any[] }>("GET", "apps")
       .then((res) => setCmdApps((res.results || []).filter((a) => a.has_pages && a.url)))
       .catch(() => setCmdApps([]));
   }, [cmdOpen]);
+
+  useEffect(() => {
+    if (!cmdOpen) return;
+    const q = cmdQuery.trim();
+    if (q.length < 2) {
+      setSearchHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api<{ results?: any[] }>("GET", `search?q=${encodeURIComponent(q)}&max_page_size=8`)
+        .then((res) => {
+          if (!cancelled) setSearchHits(res.results || []);
+        })
+        .catch(() => {
+          if (!cancelled) setSearchHits([]);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [cmdOpen, cmdQuery]);
 
   if (hideChrome) {
     return (
@@ -90,9 +120,10 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
 
   const navItems = [
     { href: "#/apps", label: "Apps", icon: LayoutGrid },
-    { href: "#/studio", label: "App Studio", icon: Sparkles },
+    { href: "#/ai", label: "AI & Agents", icon: Bot },
     { href: "#/people", label: "People and sharing", icon: Users },
     { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },
+    { href: "#/front-door", label: "Remote access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];
 
@@ -170,7 +201,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             )}
           >
             <Database className="size-4 shrink-0" />
-            <span>Data Explorer</span>
+            <span>Data &amp; Mesh</span>
           </a>
 
           <div className="pt-4">
@@ -297,11 +328,41 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         </main>
       </div>
 
-      {/* Command Palette (⌘K) */}
+      {/* Command Palette (⌘K) with live FTS5 record search */}
       <CommandDialog open={cmdOpen} onOpenChange={setCmdOpen}>
-        <CommandInput placeholder="Jump to an app, data collection, or action…" />
+        <CommandInput
+          value={cmdQuery}
+          onValueChange={setCmdQuery}
+          placeholder="Search household records, apps, or collections…"
+        />
         <CommandList>
-          <CommandEmpty>No matching apps, data, or actions.</CommandEmpty>
+          <CommandEmpty>No matching records, apps, or actions.</CommandEmpty>
+          {searchHits.length > 0 && (
+            <>
+              <CommandGroup heading="Matching records">
+                {searchHits.map((hit) => (
+                  <CommandItem
+                    key={hit.path}
+                    value={`${hit.title} ${hit.collection} ${hit.snippet || ""}`}
+                    onSelect={() => {
+                      setCmdOpen(false);
+                      navigate(`#/r/${hit.collection}/${hit.id}`);
+                    }}
+                  >
+                    <FileText className="mr-2 size-4 shrink-0 text-primary" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-medium">{hit.title}</div>
+                      <div className="truncate text-xs text-muted-foreground">
+                        {title(hit.collection)}
+                        {hit.snippet ? ` · ${hit.snippet}` : ""}
+                      </div>
+                    </div>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+              <CommandSeparator />
+            </>
+          )}
           {cmdApps.length > 0 && (
             <>
               <CommandGroup heading="Apps">
@@ -332,15 +393,15 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             </CommandItem>
             <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/data"); }}>
               <Database className="mr-2 size-4" />
-              Data Explorer
+              Data &amp; Mesh
             </CommandItem>
             <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/apps"); }}>
               <LayoutGrid className="mr-2 size-4" />
               Apps &amp; Catalog
             </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/studio"); }}>
-              <Sparkles className="mr-2 size-4" />
-              App Studio
+            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/ai"); }}>
+              <Bot className="mr-2 size-4" />
+              AI &amp; Agents
             </CommandItem>
             <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/people"); }}>
               <Users className="mr-2 size-4" />

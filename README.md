@@ -1,77 +1,88 @@
 # Homestead2
 
-**Your family's apps and data, kept at home.**
+**Home Assistant for your family's data — and the private personal backend for your apps and AI agents.**
 
-Homestead runs on a computer in your house. It keeps your household's data in
-one private place, runs small personal apps (installed from the registry or
-built with an AI assistant), and lets the people you choose use them from their
-phones. Relatives can open a shared page from an invite link without installing
-anything, whenever you choose to open the front door.
+Homestead runs on a computer in your house. It keeps your household's records
+and files in one private SQLite vault, runs small meshed personal apps on your
+family's phones, routes incoming PDFs/photos/notes through a **Universal
+Household Inbox**, and exposes a persistent, permissioned **MCP + OAuth
+backend** so Claude, ChatGPT, Gemini, Cursor, and your own vibe-coded or native
+apps all share the exact same household data — with zero cloud databases, zero
+silos, and 1-click Undo.
 
 ## Why Homestead?
 
-- **Yours, at home:** One SQLite database and files folder on your own computer,
-  with automatic daily encrypted backups to iCloud Drive, Dropbox, Google
-  Drive, OneDrive, or an external drive.
-- **Built for non-technical families:** A 4-step guided setup wizard, one-tap
-  QR phone sign-in on home Wi-Fi, automatic Wi-Fi discovery (`_homestead._tcp`),
-  passkeys, and 1-click Undo on every app change.
-- **Personal apps, not bloated SaaS:** Apps declare their own data collections
-  dynamically and can be meshed together safely. Start with ready-made apps
-  (**Grocery List**, **Receipts**, **Receipt Tagger**, **Documents**) or
-  describe what you want in **App Studio**.
-- **Privacy-first AI:** Use local models (Ollama / LM Studio auto-detected),
-  sign in with ChatGPT (no API key needed), or bring your own OpenAI / Claude /
-  Gemini keys—with per-app permissions, quotas, and a **Local only** privacy
-  lock.
-- **Optional remote access:** Stay 100% on home Wi-Fi, turn on Tailscale in
-  one click, or open an end-to-end encrypted **front door** so family and
-  guests can connect from anywhere.
+- **One private household vault, not 10 vibe-coded silos:** Instead of spinning
+  up a separate Supabase DB, login, and cloud host for every personal tool,
+  Homestead holds your family's SQLite database + content-addressed files in
+  one place you own forever, with automatic daily encrypted backups to iCloud
+  Drive, Dropbox, Google Drive, OneDrive, or an external drive.
+- **Composable apps & safe schema evolution:** Apps declare their own dynamic
+  collections, run on zero-network isolated origins, and mesh automatically via
+  declarative bindings, reactive Bridges (`Documents → Receipts`, `Recipes ↔
+  Grocery List`), and O(1) **lazy bidirectional schema lenses** with atomic
+  1-click Undo.
+- **Household Assistant MCP + Global FTS5 Search:** Connect Claude Desktop,
+  Claude Code, ChatGPT, Gemini, or Cursor once over OAuth 2.1 MCP. Grant
+  persistent per-collection **Read**, **Direct Write** (for daily lists like
+  `grocery_items`), or **Propose Only** (for sensitive records like
+  `hsa_receipts` and `documents`) — plus full-text `search_records`,
+  `get_record`, `read_blob`, and sandboxed App Builder tools.
+- **Universal Household Inbox & Local Watched Folder:** Drop any PDF bill,
+  receipt photo, recipe link, or quick note on the Home Screen, into a local
+  watched folder (e.g. `~/Documents/Homestead Inbox`), or from an iOS Share
+  Sheet shortcut. Local-first `homestead.ai` routes it to the right app
+  automatically (with 1-click Undo), and downstream Bridges fire automatically.
+- **Simple Remote Access (Wi-Fi, Tailscale, or Free Cloudflare Tunnel):** Stay
+  100% on home Wi-Fi with QR pairing, enable **Tailscale** in 1 click for
+  private mesh access, or connect a free **Cloudflare Tunnel** front door on
+  your own domain (with automatic zone detection) for family phones, guest
+  invite links, and cloud AI assistants (`claude.ai`, `chatgpt.com`).
 
 ---
 
 ## Quick Start
 
-### For families — macOS Desktop app (recommended)
+### 1. Run Homestead at home (macOS menu-bar app — recommended)
 
 1. Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
    [`desktop-macos/`](desktop-macos/README.md)).
-2. Open **Homestead**. It runs in your menu bar and opens a native Setup
+2. Open **Homestead**. It runs quietly in your menu bar and opens the Setup
    Assistant already signed in on your Mac.
-3. Enter your name, optionally install starter apps, scan a QR code on your
-   phone, and save your encrypted backup & recovery key.
+3. Install a meshed starter pack (**Paperwork Autopilot:** `Documents →
+   Receipts` and/or **Kitchen:** `Recipes ↔ Grocery List`), scan the QR code on
+   your partner's phone, and save your encrypted backup recovery key.
 
-👉 Read the full **[Getting Started Guide](docs/getting-started.md)** and
+👉 Read the **[Getting Started Guide](docs/getting-started.md)** and
 **[User Guide](docs/guide.md)**.
 
-### For self-hosters — Run from source
+### 2. Or run from source
 
 ```sh
 cargo run -p homestead-hub -- --db homestead.db --listen 0.0.0.0:8787
 ```
 
-Open the one-time setup link printed in the terminal to run the guided setup
-wizard. (Use `--listen 127.0.0.1:8787` to keep it strictly on localhost.)
+Open the one-time setup link printed in the terminal to finish setup.
 
-### For app builders & AI agents
+### 3. Plug in your AI assistant or build on your personal backend
 
-Build apps visually in **App Studio**, connect an AI assistant over MCP (see
-[docs/agents.md](docs/agents.md)), or use the CLI:
+Connect Claude Code, Claude Desktop, Cursor, ChatGPT, or Gemini over MCP (see
+[docs/agents.md](docs/agents.md)):
 
 ```sh
-cargo install --path crates/cli           # puts `homestead` on your PATH
-homestead login --hub http://localhost:8787
-homestead new chores && cd chores         # starter page, handler, schema, and manifest
-homestead dev                             # runs in a sandbox, reinstalling on save
-homestead run hello                       # runs a handler there
-homestead deploy                          # installs (admins) or proposes (agents)
+claude mcp add --transport http homestead http://localhost:8787/mcp
 ```
 
-Using **Claude Code**? Install the built-in plugin:
+Or scaffold a zero-build React + TypeScript app backed by your Homestead using
+the CLI (or copy your live **Backend Prompt** from **AI & Agents → Personal
+Backend Kit**):
 
-```text
-/plugin marketplace add rambleraptor/homestead2
-/plugin install homestead@homestead
+```sh
+cargo install --path crates/cli
+homestead login --hub http://localhost:8787
+homestead new chores --template react && cd chores
+homestead dev           # live sandbox preview with sample data
+homestead deploy        # installs (admins) or proposes (agents)
 ```
 
 ---
@@ -81,23 +92,23 @@ Using **Claude Code**? Install the built-in plugin:
 ### Using Homestead
 | Guide | What's inside |
 | --- | --- |
-| [Getting Started](docs/getting-started.md) | Installing, the 4-step setup wizard, connecting phones, and choosing remote access |
-| [User Guide](docs/guide.md) | Apps, App Studio, AI models, people & roles, invites, proposals, and backups |
-| [Troubleshooting & FAQ](docs/troubleshooting.md) | Home Wi-Fi, passkeys & HTTPS, lost devices, recovery keys, and port/AI issues |
+| [Getting Started](docs/getting-started.md) | Installing, guided setup, connecting phones via QR, and choosing remote access |
+| [User Guide](docs/guide.md) | Universal Inbox, Data & Mesh, AI & Agents, People & Sharing, Proposals, and Backups |
+| [Remote Access (Tailscale & Cloudflare)](docs/frontdoor.md) | Home Wi-Fi, 1-click Tailscale, free Cloudflare Tunnel front door, and advanced self-hosted relay |
 | [Backups & Recovery](docs/backups.md) | Encrypted backups, verification, recovery keys, and moving to a new computer |
-| [The Front Door](docs/frontdoor.md) | Home Wi-Fi HTTPS, Tailscale, Cloudflare Tunnel, and self-hosted E2E relay |
+| [Troubleshooting & FAQ](docs/troubleshooting.md) | Home Wi-Fi, passkeys, lost devices, recovery keys, and port/AI issues |
 
-### Building Apps & Extending Homestead
+### Building Apps & Connecting Agents
 | Guide | What's inside |
 | --- | --- |
-| [Architecture](docs/architecture.md) | How the hub, core store, runtime, front door, and clients fit together |
-| [Building Apps](docs/apps.md) | App bundles, manifests, dynamic collections, pages, handlers, and triggers |
-| [App Schemas & SDK](docs/app-schemas-and-sdk.md) | Dynamic collections, schema evolution, bindings, JS SDK, and shared UI kit |
-| [AI Agents & MCP](docs/agents.md) | Connecting Claude, ChatGPT, Gemini, Codex, or Cursor over MCP |
-| [App AI Service](docs/app-ai-service.md) | Using `homestead.ai` from apps with capability tiers, quotas, and privacy locks |
-| [App Registry & Security](docs/app-registry-and-security.md) | Publishing apps, permissions, sandboxing, and 1-click Undo |
-| [Native Apps](docs/native-apps.md) & [Native Client Library](docs/native-library.md) | Building iOS/Android/desktop apps with `homestead-client` (Swift & Kotlin bindings) |
-| [The Steward](docs/steward.md) | How Homestead's caretaker proposes schema merges safely |
+| [Architecture](docs/architecture.md) | How the hub, SQLite store, FTS5 search, Inbox, QuickJS runtime, and clients fit together |
+| [AI Agents & MCP](docs/agents.md) | Household Assistant MCP, tiered per-collection OAuth grants, and sandboxed App Builder tools |
+| [Building Apps](docs/apps.md) | App bundles, manifests, dynamic collections, `inbox` handlers, triggers, and React/TSX pages |
+| [App Schemas & SDK](docs/app-schemas-and-sdk.md) | Dynamic collections, bindings, bidirectional schema lenses, JS SDK, and shared UI kit |
+| [App AI Service](docs/app-ai-service.md) | Using `homestead.ai` from apps with local-first privacy locks and budgets |
+| [App Registry & Security](docs/app-registry-and-security.md) | Publishing apps, zero-network sandboxing, and 1-click Undo |
+| [Native Apps](docs/native-apps.md) & [Native Client Library](docs/native-library.md) | Building iOS/Android/desktop apps with `homestead-client` (Swift & Kotlin UniFFI bindings) |
+| [The Steward](docs/steward.md) | How Homestead's caretaker proposes duplicate merges and install reviews safely |
 
 ---
 
@@ -105,72 +116,24 @@ Using **Claude Code**? Install the built-in plugin:
 
 | Path | What it is |
 | --- | --- |
-| `crates/core` | SQLite data store: dynamic app-defined collections, revisions, soft delete, CEL filters, bindings |
-| `crates/hub` | `homestead-hub`: AEP REST API, passkey & invite auth, QuickJS app runtime, AI service, sharing, sandboxes, proposals, MCP, and console UI at `/` |
+| `crates/core` | SQLite store: dynamic collections, FTS5 global search, lazy bidirectional schema lenses, unified Proposals, Inbox queue, revisions, CEL filters, bindings |
+| `crates/hub` | `homestead-hub`: AEP REST API, passkey & OAuth 2.1 auth, QuickJS + OXC TSX app runtime, Universal Inbox & Watched Folder, `homestead.ai`, Cloudflare Tunnel & Tailscale, MCP, and React console UI |
 | `desktop-macos` | Native SwiftUI macOS menu-bar app & Setup Assistant wrapping `homestead-hub` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
-| `crates/relay` | `homestead-relay`: zero-knowledge TLS relay ("front door") for reaching your Homestead from anywhere |
-| `crates/cli` | `homestead`: developer CLI for scaffolding, sandbox dev loops, deployment, and registry publishing |
-| `examples` | Working starter apps (`grocery-list`, `receipts`, `receipt-tagger`, `documents`, `people`, `recipes`) |
-| `registry` | Community app registry index and manifests ([`registry/README.md`](registry/README.md)) |
-| `sdk/js` | JavaScript SDK, shared UI kit (`/_homestead/ui.css`), and TypeScript definitions |
+| `crates/cli` | `homestead`: developer CLI for React/vanilla scaffolding, sandbox dev loops, deployment, and registry publishing |
+| `crates/relay` | Optional advanced CLI `homestead-relay` binary for self-hosted E2E TLS relays |
+| `examples` | Meshed starter apps with Inbox handlers (`documents`, `receipts`, `recipes`, `grocery-list`, `people`, `receipt-tagger`) |
+| `registry` | Community app registry index and verified manifests ([`registry/README.md`](registry/README.md)) |
+| `sdk/js` | JavaScript SDK, shared UI kit (`/_homestead/ui.css`), and dynamic TypeScript definitions (`/_homestead/homestead.d.ts`) |
 | `clients/` | Native client library (`homestead-client`) with Swift and Kotlin UniFFI bindings |
-| `integrations/claude-code` | Claude Code plugin & skills for building Homestead apps |
+| `integrations/claude-code` | Claude Code plugin & skills for building on Homestead |
 
 ---
 
-## API & Development
-
-Homestead's HTTP API follows the [AEP](https://aep.dev) standard. Built-in
-platform resources are `people` and `blobs`; apps register their own
-collections dynamically in `manifest.json`. Errors use RFC 9457 problem
-details.
-
-<details>
-<summary>Quick API walkthrough (curl)</summary>
-
-```sh
-TOKEN=$(curl -s -X POST localhost:8787/v1/homestead:setup \
-  -H 'content-type: application/json' \
-  -d '{"setup_code":"<code>","homestead_name":"Ellis Homestead",
-       "admin_id":"alex","display_name":"Alex"}' | jq -r .token)
-
-# Install a starter app (registers its own collections, e.g. grocery_items)
-curl -X POST localhost:8787/v1/apps:installExample \
-  -H "authorization: Bearer $TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"id":"grocery-list"}'
-
-# Create, filter, inspect history, soft-delete, and restore a record
-curl -X POST 'localhost:8787/v1/grocery_items?id=milk' \
-  -H "authorization: Bearer $TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"item":"Milk","aisle":"Dairy","checked":false}'
-
-curl -G localhost:8787/v1/grocery_items -H "authorization: Bearer $TOKEN" \
-  --data-urlencode 'filter=aisle == "Dairy"'
-
-curl localhost:8787/v1/grocery_items/milk/revisions -H "authorization: Bearer $TOKEN"
-curl -X DELETE localhost:8787/v1/grocery_items/milk -H "authorization: Bearer $TOKEN"
-curl -X POST localhost:8787/v1/grocery_items/milk:undelete -H "authorization: Bearer $TOKEN"
-```
-
-</details>
-
-<details>
-<summary>Core API routes</summary>
-
-| Area | Routes |
-| --- | --- |
-| Records | `GET/POST /v1/{collection}`, `GET/PATCH/DELETE /v1/{collection}/{id}`, `:undelete`, `/revisions`, `GET /v1/types` |
-| Setup & Auth | `GET /v1/homestead`, `POST /v1/homestead:setup`, passkeys (`:startPasskeyRegistration` / `:finishPasskeyRegistration`, `:startPasskeySignIn` / `:finishPasskeySignIn`), `/v1/sessions/current`, `:signOut` |
-| People & Invites | `/v1/people`, `/v1/invites`, `POST /v1/invites/{id}:claim`, `/v1/people/{id}/devices`, `/v1/people/{id}/passkeys`, `:revokeAllAccess` |
-| Apps & Files | `/v1/apps`, `POST /v1/apps/{id}:issueToken`, `POST /v1/blobs?owner=`, `GET/DELETE /v1/blobs/{id}`, `GET /v1/blobs/{id}:download` |
-
-</details>
-
-### Running tests
+### Running checks & tests
 
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
+npm --prefix web run typecheck && npm --prefix web run build
+cargo run -p homestead-cli -- registry validate
 ```

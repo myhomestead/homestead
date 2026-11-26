@@ -16,7 +16,7 @@
     "github": "rambleraptor/homestead2",
     "path": "examples/documents"
   },
-  "bundle_sha256": "28ba7a70b71f4ce87092be2a9ad5cc4e62ca8dd0e31bc804f7cbbb01e2662962",
+  "bundle_sha256": "8da3ed9ee51a680b5da7f0ce042fbd14935c5c1957bbccefbe167fc3a5fa9bbb",
   "permissions": [
     "documents:write",
     "document_collections:write",

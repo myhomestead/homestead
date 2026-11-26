@@ -100,6 +100,26 @@ export function WelcomeWizardView() {
     }
   }, [step, invite, me?.principal]);
 
+  const installPack = async (ids: string[], packLabel: string) => {
+    setInstallingId(packLabel);
+    setError("");
+    try {
+      for (const id of ids) {
+        const match = examples.find((x) => x.id === id);
+        if (match && !match.installed) {
+          await api("POST", "apps:installExample", { id });
+        }
+      }
+      await refreshTypes();
+      setExamples((prev) => prev.map((x) => (ids.includes(x.id) ? { ...x, installed: true } : x)));
+      toast.success(`${packLabel} installed! Drop your first item into the Home Screen Inbox.`);
+    } catch (e: any) {
+      setError(e?.message || String(e));
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
   const installExample = async (ex: any) => {
     setInstallingId(ex.id);
     setError("");
@@ -188,13 +208,55 @@ export function WelcomeWizardView() {
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-lg">
                 <Sparkles className="size-5 text-primary" />
-                Pick starter apps
+                Pick a meshed starter pack
               </CardTitle>
               <CardDescription>
-                Everything runs privately on your Homestead. Install any apps you'd like to try right away.
+                Everything stays in one private SQLite vault on your computer. Starter packs connect
+                automatically — drop a PDF or recipe into your Home Screen Inbox and watch it file
+                and mesh across apps.
               </CardDescription>
             </CardHeader>
-            <CardContent className="space-y-3">
+            <CardContent className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="flex flex-col justify-between gap-3 rounded-xl border border-primary/25 bg-accent/30 p-4">
+                  <div>
+                    <div className="font-semibold text-sm text-foreground">
+                      Paperwork Autopilot Pack
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      <strong>Documents → Receipts:</strong> Drop any bill, scan, or tax PDF once;
+                      local AI classifies it and mirrors medical/charitable receipts automatically.
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    disabled={installingId !== null}
+                    onClick={() => installPack(["documents", "receipts"], "Paperwork Pack")}
+                  >
+                    {installingId === "Paperwork Pack" ? "Installing…" : "Install Paperwork Pack"}
+                  </Button>
+                </div>
+
+                <div className="flex flex-col justify-between gap-3 rounded-xl border border-primary/25 bg-accent/30 p-4">
+                  <div>
+                    <div className="font-semibold text-sm text-foreground">
+                      Kitchen &amp; Groceries Pack
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      <strong>Recipes ↔ Grocery List:</strong> Save recipes from text or photos, push
+                      ingredients to the live shared grocery list, and drop quick items in the Inbox.
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    disabled={installingId !== null}
+                    onClick={() => installPack(["recipes", "grocery-list"], "Kitchen Pack")}
+                  >
+                    {installingId === "Kitchen Pack" ? "Installing…" : "Install Kitchen Pack"}
+                  </Button>
+                </div>
+              </div>
+
               <div className="grid gap-3 sm:grid-cols-2">
                 {examples.map((ex) => (
                   <div

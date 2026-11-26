@@ -27,6 +27,10 @@ Design references:
 | 16 | [App AI Runtime (`homestead.ai`), Streaming HTTP/SDK/Native APIs & Example Integration](./16-app-ai-sdk-streaming-and-runtime.md) | `homestead-hub`, `sdk/js`, `clients/homestead-client`, `examples`, `docs` | Done |
 | 17 | [Delightful Setup Wizard Polish (Personalization, Live Preview, Cross-Device Celebration & App Wishlist)](./17-delightful-setup-wizard-polish.md) | `homestead-core`, `homestead-hub`, console | Done |
 | 18 | [Schema Lenses, Additive JS Transforms & Unified Proposals](./18-schema-lenses-and-unified-proposals.md) | `homestead-core`, `homestead-hub`, console | Done |
+| 19 | [Global Full-Text Search (FTS5) & Household Assistant MCP](./19-global-search-and-assistant-mcp.md) | `homestead-core`, `homestead-hub`, console | Done |
+| 20 | [Universal Household Inbox & Local Watched Folder](./20-universal-household-inbox.md) | `homestead-core`, `homestead-hub`, console | Done |
+| 21 | [Prune App Studio & Multi-Cloud Bloat + Console IA Overhaul](./21-prune-and-console-ia-overhaul.md) | `homestead-hub`, console | Done |
+| 22 | [Personal Backend DX Kit, Starter App Mesh & Positioning Rewrite](./22-backend-dx-starter-mesh-and-positioning.md) | `homestead-hub`, `homestead-cli`, `examples`, `registry`, console, `docs` | Done |
 
 ## Dependency Flow
 

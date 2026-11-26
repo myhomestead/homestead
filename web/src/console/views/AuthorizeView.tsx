@@ -221,12 +221,15 @@ function ConnectAppFlow({ id, req }: { id: string; req: any }) {
   );
 }
 
+type CollectionGrantLevel = "none" | "read" | "propose" | "write";
+
 function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
   const { homestead, me, types: ctxTypes } = useHomestead();
   const [types, setTypes] = useState<CollectionType[]>(ctxTypes);
-  const [allowRead, setAllowRead] = useState(false);
-  const [selectedCollections, setSelectedCollections] = useState<Record<string, boolean>>({});
-  const [readSeconds, setReadSeconds] = useState("3600");
+  const [includeBuilder, setIncludeBuilder] = useState(true);
+  const [blobsRead, setBlobsRead] = useState(false);
+  const [levels, setLevels] = useState<Record<string, CollectionGrantLevel>>({});
+  const [duration, setDuration] = useState<string>("persistent");
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [error, setError] = useState("");
@@ -248,15 +251,26 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
     setError("");
     try {
       const body: Record<string, unknown> = {};
-      if (what === "approve" && allowRead) {
-        body.read = selectableTypes
-          .filter((t) => selectedCollections[t.name])
-          .map((t) => t.name);
-        body.read_seconds = Number(readSeconds);
+      if (what === "approve") {
+        const read: string[] = [];
+        const propose: string[] = [];
+        const write: string[] = [];
+        for (const t of selectableTypes) {
+          const lvl = levels[t.name] || "none";
+          if (lvl === "read") read.push(t.name);
+          else if (lvl === "propose") propose.push(t.name);
+          else if (lvl === "write") write.push(t.name);
+        }
+        body.read = read;
+        body.propose = propose;
+        body.write = write;
+        body.blobs_read = blobsRead;
+        body.include_builder = includeBuilder;
+        body.read_seconds = duration === "persistent" ? null : Number(duration);
       }
       const r = await api("POST", `oauth-requests/${id}:${what}`, body);
       setStatusMsg(
-        what === "approve" ? "Connected. You can go back to the agent." : "Not connected.",
+        what === "approve" ? "Connected. You can go back to your assistant." : "Not connected.",
       );
       if (r?.redirect_uri) {
         window.location.href = r.redirect_uri;
@@ -278,74 +292,113 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
       <Card>
         <CardContent className="space-y-4 pt-6">
           <p className="text-sm text-foreground">
-            <strong>{req.client_name}</strong> wants to build apps for{" "}
-            <strong>{(homestead?.display_name as string) || "your Homestead"}</strong>.
+            <strong>{req.client_name}</strong> wants to connect to{" "}
+            <strong>{(homestead?.display_name as string) || "your Homestead"}</strong> over MCP.
+            Choose what it can do — you can change these permissions or disconnect anytime under{" "}
+            <strong>AI &amp; Agents</strong>.
           </p>
 
-          <div className="space-y-1.5">
-            <p className="text-sm font-medium text-foreground">It will be able to:</p>
-            <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
-              <li>See what kinds of records your Homestead keeps, and which apps are installed</li>
-              <li>Build and test apps in practice copies with made-up data</li>
-              <li>Suggest installing apps, which an admin approves under Proposals</li>
-            </ul>
+          <div className="space-y-2.5 rounded-lg border border-border bg-muted/25 p-3.5">
+            <div className="flex items-start gap-2.5">
+              <Checkbox
+                id="agent-builder-tools"
+                checked={includeBuilder}
+                onCheckedChange={(v) => setIncludeBuilder(Boolean(v))}
+                className="mt-0.5"
+              />
+              <div>
+                <Label htmlFor="agent-builder-tools" className="cursor-pointer text-sm font-medium">
+                  App builder &amp; schema tools
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  Inspect schemas, build and test apps in isolated sandboxes with sample data, and
+                  propose installs or schema meshes for admin approval.
+                </p>
+              </div>
+            </div>
           </div>
 
-          <p className="text-sm text-foreground">
-            It won&apos;t see your family&apos;s real data unless you allow it below.
-          </p>
-
-          <div className="space-y-3 rounded-lg border border-border bg-muted/25 p-3">
-            <div className="flex items-center gap-2.5">
-              <Checkbox
-                id="agent-allow-read"
-                checked={allowRead}
-                onCheckedChange={(v) => setAllowRead(Boolean(v))}
-              />
-              <Label htmlFor="agent-allow-read" className="cursor-pointer text-sm font-normal">
-                Also let it read some real records for a while
-              </Label>
+          <div className="space-y-3 rounded-lg border border-border bg-muted/25 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-sm font-medium text-foreground">Household data access</p>
+                <p className="text-xs text-muted-foreground">
+                  Direct writes are audited with 1-click Undo; Propose requires admin approval.
+                </p>
+              </div>
+              <Select value={duration} onValueChange={setDuration}>
+                <SelectTrigger className="h-8 w-40 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="persistent">Until disconnected</SelectItem>
+                  <SelectItem value="3600">For 1 hour</SelectItem>
+                  <SelectItem value="14400">For 4 hours</SelectItem>
+                  <SelectItem value="86400">For 1 day</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
 
-            {allowRead && (
-              <div className="space-y-3 pl-6 pt-1">
-                <div className="flex flex-wrap gap-3">
-                  {selectableTypes.map((t) => (
-                    <label
+            {selectableTypes.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                No household collections installed yet. Install starter apps to grant data access.
+              </p>
+            ) : (
+              <div className="divide-y divide-border rounded-md border border-border bg-background">
+                {selectableTypes.map((t) => {
+                  const lvl = levels[t.name] || "none";
+                  return (
+                    <div
                       key={t.name}
-                      className="flex cursor-pointer items-center gap-2 text-sm text-foreground"
+                      className="flex items-center justify-between gap-3 px-3 py-2 text-sm"
                     >
-                      <Checkbox
-                        checked={Boolean(selectedCollections[t.name])}
-                        onCheckedChange={(v) =>
-                          setSelectedCollections((prev) => ({ ...prev, [t.name]: Boolean(v) }))
+                      <span className="font-medium text-foreground">{title(t.name)}</span>
+                      <Select
+                        value={lvl}
+                        onValueChange={(v) =>
+                          setLevels((prev) => ({
+                            ...prev,
+                            [t.name]: v as CollectionGrantLevel,
+                          }))
                         }
-                      />
-                      <span>{title(t.name)}</span>
-                    </label>
-                  ))}
-                </div>
-
-                <div className="space-y-1.5 max-w-44">
-                  <Label htmlFor="agent-read-duration">For</Label>
-                  <Select value={readSeconds} onValueChange={setReadSeconds}>
-                    <SelectTrigger id="agent-read-duration" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="3600">1 hour</SelectItem>
-                      <SelectItem value="14400">4 hours</SelectItem>
-                      <SelectItem value="86400">1 day</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
+                      >
+                        <SelectTrigger className="h-8 w-40 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="none">No access</SelectItem>
+                          <SelectItem value="read">Read only</SelectItem>
+                          <SelectItem value="propose">Read &amp; propose</SelectItem>
+                          <SelectItem value="write">Direct write</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  );
+                })}
               </div>
             )}
+
+            <div className="flex items-start gap-2.5 pt-1">
+              <Checkbox
+                id="agent-blobs-read"
+                checked={blobsRead}
+                onCheckedChange={(v) => setBlobsRead(Boolean(v))}
+                className="mt-0.5"
+              />
+              <div>
+                <Label htmlFor="agent-blobs-read" className="cursor-pointer text-sm font-normal">
+                  Allow reading attached files (<code>read_blob</code>)
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  Lets your assistant inspect text files and photos referenced by permitted records.
+                </p>
+              </div>
+            </div>
           </div>
 
           <p className="text-xs text-muted-foreground">
             {req.loopback
-              ? "Signing in finishes in the agent on this computer. Only continue if you just started connecting an agent here."
+              ? "Signing in finishes in the assistant on this computer. Only continue if you just started connecting it here."
               : `Signing in finishes at ${req.redirect_host}. Only continue if you trust that address.`}
           </p>
 
