@@ -23,6 +23,7 @@ pub mod examples;
 pub mod feed;
 pub mod filter;
 pub mod ids;
+pub mod inbox;
 pub mod ingest;
 pub mod lenses;
 pub mod merge;
@@ -30,6 +31,7 @@ pub mod oauth;
 pub mod proposal;
 pub mod registry;
 pub mod schema;
+pub mod search;
 pub mod seed;
 pub mod share;
 pub mod skills;
@@ -54,6 +56,7 @@ pub use bindings::{
 };
 pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
+pub use inbox::{InboxItem, InboxSettings};
 pub use ingest::{
     FinishSourceRun, IngestBlob, IngestHints, IngestItem, IngestedItemRecord, InstalledSource,
     NewPipeline, Pipeline, SourceAuthStatus, SourceCapabilities, SourceConfigField,
@@ -62,4 +65,5 @@ pub use ingest::{
 };
 pub use lenses::{CollectionHistoryEntry, LensOp, LensStep, StoredLens};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
+pub use search::SearchHit;
 pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};

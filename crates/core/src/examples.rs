@@ -14,6 +14,11 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "documents",
+        "handlers/inbox.js",
+        include_str!("../../../examples/documents/handlers/inbox.js"),
+    ),
+    (
+        "documents",
         "handlers/intake.js",
         include_str!("../../../examples/documents/handlers/intake.js"),
     ),
@@ -66,6 +71,11 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         "grocery-list",
         "handlers/categorize.js",
         include_str!("../../../examples/grocery-list/handlers/categorize.js"),
+    ),
+    (
+        "grocery-list",
+        "handlers/inbox.js",
+        include_str!("../../../examples/grocery-list/handlers/inbox.js"),
     ),
     (
         "grocery-list",
@@ -184,8 +194,18 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "recipes",
+        "handlers/add-to-groceries.js",
+        include_str!("../../../examples/recipes/handlers/add-to-groceries.js"),
+    ),
+    (
+        "recipes",
         "handlers/extract.js",
         include_str!("../../../examples/recipes/handlers/extract.js"),
+    ),
+    (
+        "recipes",
+        "handlers/inbox.js",
+        include_str!("../../../examples/recipes/handlers/inbox.js"),
     ),
     (
         "recipes",

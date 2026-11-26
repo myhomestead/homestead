@@ -559,6 +559,203 @@ function run(event) {
     Ok(root)
 }
 
+/// Scaffolds a zero-build React + TypeScript + Tailwind/shadcn app using
+/// Homestead's built-in TSX bundler and shared UI runtime (`/_homestead/ui-runtime.css`),
+/// plus a starter Universal Household Inbox handler.
+pub fn new_react_app(dir: &Path, id: &str) -> Result<PathBuf> {
+    homestead_core::ids::validate(id).map_err(|e| e.to_string())?;
+    let root = dir.join(id);
+    if root.exists() {
+        return Err(format!("{} already exists", root.display()));
+    }
+    let name: String = id
+        .split('-')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let manifest = json!({
+        "manifest_version": 1,
+        "id": id,
+        "display_name": name,
+        "version": "0.1.0",
+        "description": format!("{name} — personal household app built on Homestead."),
+        "schema_version": 1,
+        "collections": [
+            {
+                "name": "items",
+                "type_name": "item",
+                "id_prefix": "it",
+                "description": format!("Items tracked by {name}"),
+                "fields": [
+                    {"name": "title", "kind": "string", "required": true},
+                    {"name": "done", "kind": "bool"}
+                ]
+            }
+        ],
+        "permissions": ["items:write"],
+        "pages": {"entry": "index.html"},
+        "handlers": [
+            {
+                "id": "inbox",
+                "file": "handlers/inbox.js",
+                "inbox": {
+                    "description": format!("Quick notes or items for {name}"),
+                    "mime_types": ["text/*"],
+                    "examples": ["add a new item"]
+                }
+            }
+        ]
+    });
+    let files: BTreeMap<&str, String> = BTreeMap::from([
+        (
+            "manifest.json",
+            serde_json::to_string_pretty(&manifest).expect("json") + "\n",
+        ),
+        (
+            "index.html",
+            format!(
+                r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{name}</title>
+  <link rel="stylesheet" href="/_homestead/ui.css">
+  <link rel="stylesheet" href="/_homestead/ui-runtime.css">
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="./main.tsx"></script>
+</body>
+</html>
+"#
+            ),
+        ),
+        (
+            "main.tsx",
+            r#"import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import { App } from "./App";
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
+"#
+            .to_string(),
+        ),
+        (
+            "App.tsx",
+            format!(
+                r#"import {{ useEffect, useState, type FormEvent }} from "react";
+import {{ connect }} from "/_homestead/sdk.js";
+
+interface ItemRecord {{
+  id: string;
+  path: string;
+  title: string;
+  done?: boolean;
+}}
+
+export function App() {{
+  const [hs, setHs] = useState<any>(null);
+  const [items, setItems] = useState<ItemRecord[]>([]);
+  const [draft, setDraft] = useState("");
+
+  const refresh = async (client: any) => {{
+    const page = await client.records.list("items", {{ max_page_size: 100 }});
+    setItems(page.results || []);
+  }};
+
+  useEffect(() => {{
+    let stop: (() => void) | null = null;
+    connect().then(async (client: any) => {{
+      setHs(client);
+      await refresh(client);
+      stop = client.records.watch("items", () => refresh(client));
+    }});
+    return () => {{
+      if (stop) stop();
+    }};
+  }}, []);
+
+  const add = async (e: FormEvent) => {{
+    e.preventDefault();
+    if (!hs || !draft.trim()) return;
+    await hs.records.create("items", {{ title: draft.trim(), done: false }});
+    setDraft("");
+    await refresh(hs);
+  }};
+
+  const toggle = async (item: ItemRecord) => {{
+    if (!hs) return;
+    await hs.records.update(item.path, {{ done: !item.done }});
+    await refresh(hs);
+  }};
+
+  return (
+    <main className="mx-auto max-w-xl p-6 space-y-5">
+      <h1 className="text-2xl font-semibold tracking-tight">{name}</h1>
+      <form onSubmit={{add}} className="flex gap-2">
+        <input
+          value={{draft}}
+          onChange={{(e) => setDraft(e.target.value)}}
+          placeholder="Add an item…"
+          className="flex-1 rounded-lg border px-3 py-2 text-sm"
+        />
+        <button
+          type="submit"
+          className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
+        >
+          Add
+        </button>
+      </form>
+      <ul className="divide-y rounded-xl border">
+        {{items.map((item) => (
+          <li key={{item.id}} className="flex items-center gap-3 px-4 py-3 text-sm">
+            <input
+              type="checkbox"
+              checked={{Boolean(item.done)}}
+              onChange={{() => toggle(item)}}
+            />
+            <span className={{item.done ? "line-through opacity-60" : ""}}>{{item.title}}</span>
+          </li>
+        ))}}
+      </ul>
+    </main>
+  );
+}}
+"#
+            ),
+        ),
+        (
+            "handlers/inbox.js",
+            r#"function run(event) {
+  const input = (event && event.input) || {};
+  const title = (input.text || input.file_name || "New item").trim();
+  if (!title) return { skipped: "empty" };
+  return homestead.records.create("items", { title, done: false });
+}
+"#
+            .to_string(),
+        ),
+        (".gitignore", ".homestead-dev.json\n".to_string()),
+    ]);
+    for (path, content) in files {
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().expect("parent")).map_err(|e| e.to_string())?;
+        std::fs::write(&p, content).map_err(|e| e.to_string())?;
+    }
+    write_agent_files(&root, id, &name)?;
+    Ok(root)
+}
+
 /// The dev sandbox remembered for a folder.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DevState {
@@ -687,5 +884,26 @@ pub fn deploy(client: &Client, dir: &Path) -> Result<Value> {
             Ok(json!({"proposed": client.call("POST", "v1/proposals", Some(&body))?}))
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn react_template_scaffolds_valid_bundle() {
+        let base = std::env::temp_dir().join(format!(
+            "homestead-cli-react-{}",
+            homestead_core::ids::random(10)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let root = new_react_app(&base, "family-chores").unwrap();
+        let files = read_bundle(&root).unwrap();
+        let perms = validate(&files).unwrap();
+        assert!(!perms.is_empty());
+        assert!(files.contains_key("App.tsx"));
+        assert!(files.contains_key("handlers/inbox.js"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

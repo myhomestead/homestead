@@ -373,31 +373,8 @@ fn resolve_tier_target_from_store(
             let cloud = settings.cloud_provider.as_ref().ok_or_else(|| {
                 AiError::Unavailable("cloud AI provider is not configured".into())
             })?;
-            let auth_mode = if cloud.auth_mode.trim().is_empty() {
-                "api_key".to_string()
-            } else {
-                cloud.auth_mode.clone()
-            };
-            let (api_key, base_url) = if cloud.kind == "openai" && auth_mode == "chatgpt_signin" {
-                let token = if resolve_oauth_token {
-                    crate::openai_siwc::ensure_valid_access_token_for_store(store)?
-                } else {
-                    if !crate::openai_siwc::has_active_plan_sharing(store) {
-                        return Err(AiError::Unavailable(
-                            "Sign in with ChatGPT is not connected with plan usage enabled".into(),
-                        ));
-                    }
-                    String::new()
-                };
-                let url = cloud
-                    .base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|u| u.trim_end_matches('/').to_string())
-                    .unwrap_or_else(|| crate::openai_siwc::api_base_for_store(store));
-                (token, url)
-            } else {
+            let _ = resolve_oauth_token;
+            let (api_key, base_url) = {
                 let key = store
                     .ai_provider_api_key(&cloud.kind)?
                     .map(|s| s.trim().to_string())
@@ -427,7 +404,7 @@ fn resolve_tier_target_from_store(
             };
             Ok(ResolvedTarget::Cloud {
                 kind: cloud.kind.clone(),
-                auth_mode,
+                auth_mode: "api_key".into(),
                 base_url,
                 api_key,
                 model: assignment.model.trim().to_string(),
@@ -2763,6 +2740,63 @@ pub fn generate_for_steward(hub: &Hub, prompt: &str, max_tokens: u32) -> Option<
     (!text.is_empty() && text.len() < 600).then_some(text)
 }
 
+/// Calls Homestead's configured AI model (`vision` if blobs are attached and
+/// vision is available, otherwise `fast`) to route an incoming Universal Inbox
+/// item to the single best matching app. Returns `None` when AI is off or
+/// unavailable so the caller can fall back cleanly to `needs_review`.
+pub fn classify_for_inbox(
+    hub: &Hub,
+    prompt: &str,
+    blobs: Vec<String>,
+    schema: Value,
+) -> Option<Value> {
+    let admin = Principal::Person {
+        id: "inbox".into(),
+        role: homestead_core::Role::Admin,
+    };
+    let ctx = AiContext {
+        principal: &admin,
+        actor_override: Some("inbox"),
+        enforce_app_policy: false,
+        sandbox_stub: false,
+        timeout: Some(Duration::from_secs(20)),
+    };
+    let use_vision = !blobs.is_empty();
+    let req = AiRequest {
+        system: Some(
+            "You route incoming household files, links, and quick notes to the single best installed Homestead app. Return strict JSON matching the schema."
+                .into(),
+        ),
+        prompt: prompt.to_string(),
+        tier: Some(if use_vision { "vision" } else { "fast" }.into()),
+        blobs: if use_vision { blobs } else { Vec::new() },
+        schema: Some(schema.clone()),
+        max_tokens: Some(300),
+        ..AiRequest::default()
+    };
+    if let Ok(resp) = AiService::generate(&hub.store, &ctx, &req) {
+        if let Some(data) = resp.data {
+            return Some(data);
+        }
+    }
+    // If vision failed or isn't configured, fall back to text-only fast tier.
+    if use_vision {
+        let fallback = AiRequest {
+            system: req.system,
+            prompt: prompt.to_string(),
+            tier: Some("fast".into()),
+            blobs: Vec::new(),
+            schema: Some(schema),
+            max_tokens: Some(300),
+            ..AiRequest::default()
+        };
+        if let Ok(resp) = AiService::generate(&hub.store, &ctx, &fallback) {
+            return resp.data;
+        }
+    }
+    None
+}
+
 // ---------- Local Model Discovery ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2911,7 +2945,6 @@ fn settings_response(hub: &Hub, settings: &AiSettings) -> std::result::Result<Va
         serde_json::to_value(settings).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
     v["path"] = "homestead/ai-settings".into();
     v["configured_key_providers"] = hub.store.ai_configured_key_providers()?.into();
-    v["openai_signin"] = crate::openai_siwc::status_json(hub)?;
     Ok(v)
 }
 

@@ -21,7 +21,6 @@ import { homesteadEmblem } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
-import { AgentConnectPanel, type AgentHarnessesResponse } from "../components/AgentConnectPanel";
 import { bestPhoneInvite } from "../components/InviteCard";
 import { SetupLayout } from "../components/SetupLayout";
 import { QrCode } from "@/components/shared/qr-code";
@@ -122,9 +121,6 @@ export function WelcomeWizardView({ query }: { query?: string }) {
   const [folderBusy, setFolderBusy] = useState(false);
   const [backupStatusMsg, setBackupStatusMsg] = useState("");
 
-  // Optional deep-linked AI assistant view
-  const [agentInfo, setAgentInfo] = useState<AgentHarnessesResponse | null>(null);
-
   const [error, setError] = useState("");
 
   const goToView = useCallback((next: WizardViewMode) => {
@@ -199,10 +195,6 @@ export function WelcomeWizardView({ query }: { query?: string }) {
           }
         })
         .catch(() => {});
-    } else if (view === "assistant") {
-      api<AgentHarnessesResponse>("GET", "homestead/agent-harnesses")
-        .then((res) => setAgentInfo(res))
-        .catch(() => {});
     }
   }, [view, invite, me?.principal, recoveryKey]);
 
@@ -257,6 +249,16 @@ export function WelcomeWizardView({ query }: { query?: string }) {
       else next.add(id);
       return next;
     });
+  };
+
+  const selectStarterPack = (ids: string[], label: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.add(id);
+      return next;
+    });
+    setShowMoreApps(true);
+    toast.success(`Selected ${label}`);
   };
 
   const handleInstallAndContinue = async () => {
@@ -471,7 +473,32 @@ export function WelcomeWizardView({ query }: { query?: string }) {
                 Loading starter apps…
               </div>
             ) : (
-              <div className="divide-y divide-border/70 border-y border-border/70">
+              <>
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={installingApps}
+                    onClick={() => selectStarterPack(["documents", "receipts"], "Paperwork Autopilot Pack")}
+                    className="rounded-xl border border-primary/25 bg-accent/30 p-3 text-left transition-colors hover:bg-accent/55"
+                  >
+                    <div className="text-sm font-semibold text-foreground">Paperwork Autopilot</div>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Documents → Receipts: drop bills or PDFs into Inbox and auto-file them.
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={installingApps}
+                    onClick={() => selectStarterPack(["recipes", "grocery-list"], "Kitchen & Groceries Pack")}
+                    className="rounded-xl border border-primary/25 bg-accent/30 p-3 text-left transition-colors hover:bg-accent/55"
+                  >
+                    <div className="text-sm font-semibold text-foreground">Kitchen &amp; Groceries</div>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Recipes ↔ Grocery List: save recipes and push ingredients to the shared list.
+                    </p>
+                  </button>
+                </div>
+                <div className="divide-y divide-border/70 border-y border-border/70">
                 {visibleExamples.map((ex) => {
                   const installed = Boolean(ex.installed);
                   const checked = installed || selectedIds.has(ex.id);
@@ -523,7 +550,8 @@ export function WelcomeWizardView({ query }: { query?: string }) {
                     </button>
                   );
                 })}
-              </div>
+                </div>
+              </>
             )}
 
             {extraExamples.length > 0 && (
@@ -891,27 +919,31 @@ export function WelcomeWizardView({ query }: { query?: string }) {
           step={null}
           topRight={skipLink}
           emblem={<Sparkles className="size-5 text-primary" />}
-          title="Connect an AI assistant"
-          subtitle="Optional. Connect once so App Studio can build custom apps for your household."
+          title="Connect your AI assistant"
+          subtitle="Connect Claude, ChatGPT, Gemini, or Cursor once over MCP with scoped household permissions."
         >
           <div className="space-y-5">
-            <AgentConnectPanel
-              harnessInfo={agentInfo}
-              onChange={(updated) => setAgentInfo(updated)}
-              variant="wizard"
-            />
+            <div className="rounded-xl border border-border bg-muted/30 p-4 text-sm text-muted-foreground">
+              Manage your MCP endpoint, per-collection agent grants, and copyable Backend Prompt
+              anytime from <strong>AI &amp; Agents</strong>.
+            </div>
             <div className="flex items-center justify-between gap-3 pt-1">
               <Button type="button" variant="ghost" onClick={() => goToView("apps")}>
                 <ArrowLeft className="mr-1.5 size-4" />
                 Back
               </Button>
-              <Button
-                type="button"
-                className="h-11 px-6 text-[15px] font-medium"
-                onClick={() => goToView("phone")}
-              >
-                Continue
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" onClick={() => navigate("/ai")}>
+                  Open AI &amp; Agents
+                </Button>
+                <Button
+                  type="button"
+                  className="h-11 px-6 text-[15px] font-medium"
+                  onClick={() => goToView("phone")}
+                >
+                  Continue
+                </Button>
+              </div>
             </div>
           </div>
         </SetupLayout>

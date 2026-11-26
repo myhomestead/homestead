@@ -90,13 +90,6 @@ function ProposalsAgentTasks() {
   const [composerOpen, setComposerOpen] = useState(false);
   const [created, setCreated] = useState<any>(null);
   const [tasks, setTasks] = useState<any[]>([]);
-  const [harnessInfo, setHarnessInfo] = useState<{
-    via_front_door?: boolean;
-    default_agent?: string | null;
-  }>({
-    via_front_door: false,
-    default_agent: null,
-  });
 
   const loadTasks = useCallback(async () => {
     const res = await api("GET", "agent-tasks").catch(() => ({ agent_tasks: [] }));
@@ -106,14 +99,7 @@ function ProposalsAgentTasks() {
 
   useEffect(() => {
     loadTasks();
-    if (isAdmin) {
-      api("GET", "homestead/agent-harnesses")
-        .then((res) => setHarnessInfo(res || { via_front_door: false, default_agent: null }))
-        .catch(() => {});
-    }
-  }, [isAdmin, loadTasks]);
-
-  const hasDefaultAgent = Boolean(harnessInfo.default_agent);
+  }, [loadTasks]);
 
   const handleAddTask = async () => {
     const trimmed = taskTitle.trim();
@@ -141,24 +127,6 @@ function ProposalsAgentTasks() {
     }
   };
 
-  const handleRunTask = async (task: any) => {
-    try {
-      const started = await api<{ id?: string }>(
-        "POST",
-        `agent-tasks/${encodeURIComponent(task.id)}:run`,
-        { interactive: true },
-      );
-      if (started?.id) {
-        navigate(`/studio/${encodeURIComponent(started.id)}`);
-        return;
-      }
-      toast.success("Started in App Studio");
-      await loadTasks();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not start assistant run");
-    }
-  };
-
   const handleDismiss = async (task: any) => {
     try {
       await api("POST", `agent-tasks/${encodeURIComponent(task.id)}:dismiss`, {});
@@ -175,11 +143,11 @@ function ProposalsAgentTasks() {
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-foreground">Assistant tasks</h2>
           <p className="text-sm text-muted-foreground">
-            Queue a request here, or open{" "}
-            <a href="#/studio" className="font-medium text-primary underline underline-offset-4">
-              App Studio
+            Queue a request here, or visit{" "}
+            <a href="#/ai" className="font-medium text-primary underline underline-offset-4">
+              AI &amp; Agents
             </a>{" "}
-            to build interactively.
+            to connect Claude, ChatGPT, Gemini, or Cursor over MCP.
           </p>
         </div>
         <Button
@@ -253,22 +221,15 @@ function ProposalsAgentTasks() {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-accent/50 px-4 py-3 text-sm">
           <span>Added &ldquo;{created.title}&rdquo; to your assistant&apos;s task queue.</span>
           <div className="flex flex-wrap gap-2">
-            {hasDefaultAgent ? (
-              <Button type="button" size="sm" onClick={() => handleRunTask(created)}>
-                <Play className="mr-1.5 size-3.5" />
-                Run now
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => copyPrompt(promptForAgentTask(created))}
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                Copy prompt
-              </Button>
-            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => copyPrompt(promptForAgentTask(created))}
+            >
+              <Copy className="mr-1.5 size-3.5" />
+              Copy prompt for your assistant
+            </Button>
           </div>
         </div>
       )}
@@ -307,17 +268,10 @@ function ProposalsAgentTasks() {
                   </div>
                 </div>
                 <div className="flex shrink-0 flex-wrap gap-2">
-                  {hasDefaultAgent ? (
-                    <Button type="button" size="sm" onClick={() => handleRunTask(t)}>
-                      <Play className="mr-1.5 size-3.5" />
-                      Run
-                    </Button>
-                  ) : (
-                    <Button type="button" size="sm" variant="outline" onClick={() => copyPrompt(promptForAgentTask(t))}>
-                      <Copy className="mr-1.5 size-3.5" />
-                      Copy prompt
-                    </Button>
-                  )}
+                  <Button type="button" size="sm" variant="outline" onClick={() => copyPrompt(promptForAgentTask(t))}>
+                    <Copy className="mr-1.5 size-3.5" />
+                    Copy prompt for your assistant
+                  </Button>
                   {isAdmin && (
                     <Button
                       type="button"

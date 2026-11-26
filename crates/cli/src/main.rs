@@ -8,7 +8,7 @@ use serde_json::Value;
 const HELP: &str = "homestead: make, try and ship Homestead apps
 
   homestead login --hub <url> [--token <token>]
-  homestead new <id> [--from documents | grocery-list | people | receipt-tagger | receipts | recipes]
+  homestead new <id> [--template react] [--from documents | grocery-list | people | receipt-tagger | receipts | recipes]
   homestead validate [dir]
   homestead dev [dir] [--once]
   homestead run <handler> [dir] [--input <json>]
@@ -66,6 +66,7 @@ fn main() {
                     | "--token"
                     | "--input"
                     | "--from"
+                    | "--template"
                     | "--registry"
                     | "--github"
                     | "--commit"
@@ -128,9 +129,13 @@ fn main() {
             let root = if flag("--kind").as_deref() == Some("source") {
                 homestead_cli::new_source(&PathBuf::from("."), id)
             } else {
-                match flag("--from") {
-                    Some(example) => new_from_example(&PathBuf::from("."), id, &example),
-                    None => new_app(&PathBuf::from("."), id),
+                match (flag("--from"), flag("--template")) {
+                    (Some(example), _) => new_from_example(&PathBuf::from("."), id, &example),
+                    (None, Some(t)) if t == "react" => new_react_app(&PathBuf::from("."), id),
+                    (None, Some(other)) => {
+                        fail(format!("unknown template \"{other}\"; supported: react"))
+                    }
+                    (None, None) => new_app(&PathBuf::from("."), id),
                 }
             }
             .unwrap_or_else(|e| fail(e));

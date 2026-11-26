@@ -221,6 +221,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
     conn.execute_batch(crate::connect::SCHEMA)?;
+    conn.execute_batch(crate::search::SCHEMA)?;
+    conn.execute_batch(crate::inbox::SCHEMA)?;
     for (table, column, decl) in [
         ("collections", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
         ("records", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
@@ -238,10 +240,15 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("app_approvals", "ai", "TEXT"),
         ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
         ("agent_connections", "app_key", "TEXT"),
+        ("agent_connections", "write_scopes", "TEXT NOT NULL DEFAULT '[]'"),
+        ("agent_connections", "propose_scopes", "TEXT NOT NULL DEFAULT '[]'"),
+        ("agent_connections", "blobs_read", "INTEGER NOT NULL DEFAULT 0"),
+        ("agent_connections", "include_builder", "INTEGER NOT NULL DEFAULT 1"),
         ("tokens", "connection", "TEXT"),
     ] {
         add_column(conn, table, column, decl)?;
     }
+    crate::search::backfill_if_empty_conn(conn)?;
     Ok(())
 }
 
@@ -678,6 +685,7 @@ impl Store {
             params![name],
         )?;
         tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
+        crate::search::remove_collection_conn(&tx, name)?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
         tx.commit()?;
         Ok(())
@@ -1622,6 +1630,7 @@ fn log_change(
         ],
     )?;
     sync_fts_conn(conn, res)?;
+    crate::search::sync_record_conn(conn, res)?;
     Ok(())
 }
 

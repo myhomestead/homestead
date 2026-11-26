@@ -26,24 +26,23 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DOCS: &str = include_str!("../../../docs/apps.md");
 const GUIDE: &str = include_str!("../../../docs/building.md");
 
-pub(crate) const INSTRUCTIONS: &str = "This is a Homestead: a family's data and small apps, kept at home. \
+pub(crate) const INSTRUCTIONS: &str = "This is a Homestead: a private household data server and personal backend kept at home. \
 Homestead has only `people` and `blobs` built in — apps declare their own schemas (`collections`) and \
-can be meshed together with declarative bindings (`list_schemas`, `suggest_bindings`, `propose_binding`) \
+mesh together with declarative bindings (`list_schemas`, `suggest_bindings`, `propose_binding`) \
 or reactive Bridge apps (`triggers` + `homestead.links`). \
-Check `list_agent_tasks` first when asked to help with a queued household request, schema overlap, or \
-breaking schema migration: claim a task with `claim_agent_task`, build or propose the fix, and finish with \
-`complete_agent_task` linked to your proposal. \
-You build apps for them in a sandbox with sample data and propose installs or bindings; an admin approves. \
-Before building, call `read_docs` (the building guide: how to work, rules, patterns and a checklist), \
-`describe_homestead`, and `list_schemas`; start from the closest `get_example` (or inspect existing/community \
-apps with `get_app_files`, `list_registry_apps`, and `get_registry_app_files`). The loop: `create_sandbox`, \
-`sandbox_install` (returns a signed `preview_url`), then iterate cleanly in the same sandbox with \
-`sandbox_patch_files` (auto-bumps patch version and returns an updated `preview_url`). Prove it works with \
-`sandbox_run_handler`, `sandbox_call` (also `as` `people/sam` member and `people/june` guest), \
-`sandbox_preview`, `sandbox_open_share`, and `sandbox_test_proposal` (for ops/schema evolution); run \
-`validate_app` until the steward has no warnings; show the person the preview link and what the app may do; \
-then `propose_app` (passing `sandbox_preview_url`), `propose_binding`, or `propose`, and check `get_proposal`. \
-Ask for the fewest permissions that work, and never install for real yourself.";
+You can act in two modes depending on the permissions granted to your connection: \
+(1) **Household Assistant**: use `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
+to answer questions from the household's real records; use `create_record` / `update_record` on collections \
+where direct write was granted, or `propose_changes` when changes require admin approval. \
+(2) **App & Source Builder**: check `list_agent_tasks` first when asked to help with a queued household request, \
+schema overlap, or breaking schema migration (`claim_agent_task` → build/propose → `complete_agent_task`). \
+Before building, call `read_docs`, `describe_homestead`, and `list_schemas`; start from the closest `get_example` \
+(or inspect existing/community apps with `get_app_files`, `list_registry_apps`, and `get_registry_app_files`). \
+The build loop: `create_sandbox`, `sandbox_install`, iterate with `sandbox_patch_files`, prove it works with \
+`sandbox_run_handler`, `sandbox_call`, `sandbox_preview`, `sandbox_open_share`, and `sandbox_test_proposal`, \
+`validate_app` until the steward has no warnings, show the preview link and permissions, then `propose_app` \
+(or `propose_binding` / `propose`) and `get_proposal`. Ask for the fewest permissions that work, and never \
+install apps for real yourself.";
 
 pub(crate) fn tools() -> Value {
     let files = json!({
@@ -101,11 +100,46 @@ pub(crate) fn tools() -> Value {
             "filter": {"type": "string"},
             "defaults": {"type": "object"},
             "field_map": {"type": "object", "additionalProperties": {"type": "string"}}}}},
+        {"name": "search_records",
+         "description": "Full-text search (FTS5) across all household collections you have permission to read. Returns matching paths, titles, snippets, and update times.",
+         "inputSchema": {"type": "object", "required": ["query"], "properties": {
+            "query": {"type": "string", "description": "Search keywords or phrase"},
+            "collection": {"type": "string", "description": "Optional single collection (or comma-separated list) to narrow search"},
+            "limit": {"type": "integer", "description": "Maximum results to return (default 25, max 100)"}}}},
+        {"name": "get_record",
+         "description": "Fetch a single household record by path (e.g. recipes/rc123) along with its cross-collection links.",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Record path, e.g. recipes/rc123"}}}},
+        {"name": "read_blob",
+         "description": "Read a file blob (requires blobs:read). Returns UTF-8 text for text/JSON/markdown files, bounded base64 data for images, or metadata for binary files.",
+         "inputSchema": {"type": "object", "required": ["blob"], "properties": {
+            "blob": {"type": "string", "description": "Blob id or path, e.g. blobs/bl123"},
+            "max_chars": {"type": "integer", "description": "Max text characters to return (default 16000, max 64000)"}}}},
+        {"name": "list_links",
+         "description": "List typed cross-collection links touching a record path (filtered to records you may read).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Record path, e.g. documents/dc123"},
+            "rel": {"type": "string", "description": "Optional relationship name filter"},
+            "direction": {"type": "string", "enum": ["both", "from", "to"]}}}},
+        {"name": "create_record",
+         "description": "Create a real household record directly in a collection where you have direct write permission (all writes are audited with 1-click Undo). If you only have propose permission, use propose_changes instead.",
+         "inputSchema": {"type": "object", "required": ["collection", "body"], "properties": {
+            "collection": {"type": "string"},
+            "id": {"type": "string", "description": "Optional lowercase record id"},
+            "body": {"type": "object", "description": "Record fields matching the collection schema"}}}},
+        {"name": "update_record",
+         "description": "Update a real household record via JSON Merge Patch in a collection where you have direct write permission.",
+         "inputSchema": {"type": "object", "required": ["path", "patch"], "properties": {
+            "path": {"type": "string", "description": "Record path, e.g. grocery_items/gr123"},
+            "patch": {"type": "object", "description": "Fields to merge or null to clear"},
+            "if_match": {"type": "string", "description": "Optional ETag for optimistic concurrency"}}}},
         {"name": "list_records",
-         "description": "List real records your token may read (often none). Prefer sandbox_call for building.",
+         "description": "List real records in a collection you have permission to read (supports CEL filter and order_by).",
          "inputSchema": {"type": "object", "required": ["collection"], "properties": {
             "collection": {"type": "string"}, "filter": {"type": "string", "description": "CEL filter expression, e.g. title == \"Milk\""},
-            "order_by": {"type": "string"}, "max_page_size": {"type": "integer"}}}},
+            "order_by": {"type": "string"}, "max_page_size": {"type": "integer"}}}}
+    ]);
+    let builder_tools = json!([
         {"name": "validate_app",
          "description": "Check a bundle against the real Homestead without changing anything. Returns the plain-language permission list, collection impact, and steward notes an admin would see.",
          "inputSchema": {"type": "object", "required": ["files"], "properties": {"files": files, "binary_files": binary}}},
@@ -211,7 +245,9 @@ pub(crate) fn tools() -> Value {
         {"name": "sandbox_install_source",
          "description": "Install a one-way Source plugin bundle inside a sandbox.",
          "inputSchema": {"type": "object", "required": ["sandbox", "files"], "properties": {
-            "sandbox": {"type": "string"}, "files": files, "binary_files": binary}}},
+            "sandbox": {"type": "string"}, "files": files, "binary_files": binary}}}
+    ]);
+    let source_tools = json!([
         {"name": "sandbox_test_source",
          "description": "Run an installed sandbox Source plugin completely offline against mock_http fixtures or mock_files, optionally delivering emitted items to a sandbox app's intake handler end-to-end.",
          "inputSchema": {"type": "object", "required": ["sandbox", "source"], "properties": {
@@ -232,6 +268,14 @@ pub(crate) fn tools() -> Value {
             "files": files, "binary_files": binary}}}
     ]);
     if let Some(items) = list.as_array_mut() {
+        if let Some(extra) = builder_tools.as_array() {
+            items.extend(extra.iter().cloned());
+        }
+        if let Some(extra) = source_tools.as_array() {
+            items.extend(extra.iter().cloned());
+        }
+    }
+    if let Some(items) = list.as_array_mut() {
         for item in items {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
             let is_read_only = matches!(
@@ -241,6 +285,10 @@ pub(crate) fn tools() -> Value {
                     | "describe_homestead"
                     | "list_schemas"
                     | "suggest_bindings"
+                    | "search_records"
+                    | "get_record"
+                    | "read_blob"
+                    | "list_links"
                     | "list_records"
                     | "validate_app"
                     | "get_app_files"
@@ -270,6 +318,12 @@ pub const TOOL_NAMES: &[&str] = &[
     "list_schemas",
     "suggest_bindings",
     "propose_binding",
+    "search_records",
+    "get_record",
+    "read_blob",
+    "list_links",
+    "create_record",
+    "update_record",
     "list_records",
     "validate_app",
     "get_app_files",
@@ -434,17 +488,7 @@ pub async fn handle(
                 .unwrap_or("")
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let harness_app_id = match &who {
-                Principal::App { id, .. } => Some(id.as_str()),
-                _ => None,
-            };
-            if let Some(app_id) = harness_app_id {
-                hub.harnesses.on_mcp_tool_start(app_id, &name);
-            }
             let result = call_tool(&hub, &who, &name, &args).await;
-            if let Some(app_id) = harness_app_id {
-                hub.harnesses.on_mcp_tool_finish(app_id, &name, &args, &result);
-            }
             let (text, is_error) = match result {
                 Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                 Err(e) => (e.to_string(), true),
@@ -620,28 +664,59 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }
         },
         "describe_homestead" => {
-            require_scope(who, "schema:read")?;
-            let collections = hub.store.collections()?;
-            let bindings = hub.store.bindings(None, None)?;
-            let apps: Vec<Value> = hub
-                .store
-                .installed_manifests()?
-                .into_iter()
-                .map(|m| {
-                    let disk = hub.store.app_disk_status(&m.id).ok();
+            let has_schema_read = require_scope(who, "schema:read").is_ok();
+            let all_collections = hub.store.collections()?;
+            let collections: Vec<_> = if has_schema_read {
+                all_collections
+            } else {
+                let readable: Vec<_> = all_collections
+                    .into_iter()
+                    .filter(|c| who.can(Access::Read, &c.name))
+                    .collect();
+                if readable.is_empty() {
+                    return Err(Error::PermissionDenied(
+                        "this token needs schema:read or collection read access".into(),
+                    ));
+                }
+                readable
+            };
+            let bindings = if has_schema_read {
+                hub.store.bindings(None, None)?
+            } else {
+                Vec::new()
+            };
+            let apps: Vec<Value> = if has_schema_read {
+                hub.store
+                    .installed_manifests()?
+                    .into_iter()
+                    .map(|m| {
+                        let disk = hub.store.app_disk_status(&m.id).ok();
+                        json!({
+                            "id": m.id,
+                            "display_name": m.display_name,
+                            "version": m.version,
+                            "schema_version": m.schema_version,
+                            "collections": m.collections,
+                            "permissions": m.permissions,
+                            "extensions": m.namespaces(),
+                            "handlers": m.handlers,
+                            "surfaces": m.surfaces,
+                            "disk_path": disk.as_ref().map(|d| d.disk_path.clone()),
+                            "modified_on_disk": disk.as_ref().map(|d| d.modified_on_disk).unwrap_or(false),
+                            "manifest_changed": disk.as_ref().map(|d| d.manifest_changed).unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let permissions: Vec<Value> = collections
+                .iter()
+                .map(|c| {
                     json!({
-                        "id": m.id,
-                        "display_name": m.display_name,
-                        "version": m.version,
-                        "schema_version": m.schema_version,
-                        "collections": m.collections,
-                        "permissions": m.permissions,
-                        "extensions": m.namespaces(),
-                        "handlers": m.handlers,
-                        "surfaces": m.surfaces,
-                        "disk_path": disk.as_ref().map(|d| d.disk_path.clone()),
-                        "modified_on_disk": disk.as_ref().map(|d| d.modified_on_disk).unwrap_or(false),
-                        "manifest_changed": disk.as_ref().map(|d| d.manifest_changed).unwrap_or(false),
+                        "collection": c.name,
+                        "can_read": who.can(Access::Read, &c.name),
+                        "can_write": who.can(Access::Write, &c.name),
                     })
                 })
                 .collect();
@@ -650,6 +725,13 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 "apps_dir": hub.store.apps_dir().to_string_lossy(),
                 "collections": collections,
                 "core_types": collections,
+                "permissions": permissions,
+                "can_read_blobs": who.can(Access::Read, "blobs"),
+                "can_build": has_schema_read,
+                "core_types": collections,
+                "permissions": permissions,
+                "can_read_blobs": who.can(Access::Read, "blobs"),
+                "can_build": has_schema_read,
                 "bindings": bindings,
                 "service_scopes": homestead_core::auth::SERVICE_SCOPES,
                 "installed_apps": apps,
@@ -769,6 +851,136 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 body.insert("summary".into(), "".into());
             }
             crate::proposals::propose(hub, who, &Value::Object(body)).map_err(|e| e.0)
+        }
+        "search_records" => {
+            let query = s(args, "query")?;
+            let collections: Option<Vec<String>> = args
+                .get("collection")
+                .and_then(Value::as_str)
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(homestead_core::search::DEFAULT_SEARCH_LIMIT);
+            let hits = hub
+                .store
+                .search(who, query, collections.as_deref(), limit)?;
+            Ok(json!({ "results": hits }))
+        }
+        "get_record" => {
+            let path = s(args, "path")?;
+            let (collection, id) = ops::split_path(path)?;
+            let res = ops::visible(hub, who, collection, id, Access::Read)?;
+            let links = ops::link_list_with_version(hub, who, path, None, Some("both"), None)
+                .unwrap_or_else(|_| json!([]));
+            Ok(json!({
+                "record": res.to_json(),
+                "links": links,
+            }))
+        }
+        "read_blob" => {
+            who.check(Access::Read, "blobs", None)?;
+            let raw = s(args, "blob")?;
+            let id = raw.strip_prefix("blobs/").unwrap_or(raw);
+            let (meta, bytes) = hub.store.read_blob(id)?;
+            if !who.can_see_owner(&meta.owner) {
+                return Err(Error::NotFound(format!("blobs/{id} not found")));
+            }
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(256, 64_000))
+                .unwrap_or(16_000);
+            let ct = meta.content_type.to_ascii_lowercase();
+            let is_text = ct.starts_with("text/")
+                || ct == "application/json"
+                || ct == "application/xml"
+                || ct == "application/csv";
+            let is_image = ct.starts_with("image/");
+            if is_text {
+                let text_full = String::from_utf8_lossy(&bytes);
+                let truncated = text_full.chars().count() > max_chars;
+                let text: String = text_full.chars().take(max_chars).collect();
+                Ok(json!({
+                    "blob": meta,
+                    "encoding": "utf-8",
+                    "text": text,
+                    "truncated": truncated,
+                }))
+            } else if is_image && bytes.len() <= 2 * 1024 * 1024 {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                Ok(json!({
+                    "blob": meta,
+                    "encoding": "base64",
+                    "data_base64": b64,
+                }))
+            } else {
+                Ok(json!({
+                    "blob": meta,
+                    "encoding": "binary",
+                    "note": "Binary or oversized file; check linked record fields (e.g. summary, extracted fields) for text content.",
+                }))
+            }
+        }
+        "list_links" => {
+            let path = s(args, "path")?;
+            let rel = args
+                .get("rel")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let direction = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let links = ops::link_list_with_version(hub, who, path, rel, direction, None)?;
+            Ok(json!({ "results": links }))
+        }
+        "create_record" => {
+            let collection = s(args, "collection")?;
+            if !who.can(Access::Write, collection) {
+                return Err(Error::PermissionDenied(format!(
+                    "direct write is not enabled for \"{collection}\"; use `propose_changes` to submit a change for admin approval"
+                )));
+            }
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let body = args
+                .get("body")
+                .cloned()
+                .filter(Value::is_object)
+                .ok_or_else(|| Error::invalid("body must be a JSON object"))?;
+            let res = ops::create(hub, who, collection, id, body)?;
+            Ok(res.to_json())
+        }
+        "update_record" => {
+            let path = s(args, "path")?;
+            let (collection, id) = ops::split_path(path)?;
+            if !who.can(Access::Write, collection) {
+                return Err(Error::PermissionDenied(format!(
+                    "direct write is not enabled for \"{collection}\"; use `propose_changes` to submit a change for admin approval"
+                )));
+            }
+            let patch = args
+                .get("patch")
+                .cloned()
+                .filter(Value::is_object)
+                .ok_or_else(|| Error::invalid("patch must be a JSON object"))?;
+            let if_match = args
+                .get("if_match")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let res = ops::update(hub, who, collection, id, patch, if_match)?;
+            Ok(res.to_json())
         }
         "list_records" => {
             let page = ops::list(

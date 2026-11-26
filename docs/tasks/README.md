@@ -39,6 +39,10 @@ Design references:
 | 27 | [Deadline & Renewal Radar, Year-over-Year Expected Checklists & Household Filing Rules](./27-documents-deadlines-tax-checklists-and-filing-rules.md) | `examples/documents`, `homestead-hub` | Done |
 | 28 | [Auto-Linked Case Files, Steward Near-Duplicate Merging & "Build an App From These Docs"](./28-documents-cases-steward-dedupe-and-app-spawning.md) | `homestead-core`, `homestead-hub`, `examples/documents`, `web/src/console` | Done |
 | 29 | [Hybrid Semantic Search (`embed` Tier) & Human-Readable 20-Year Archive Export](./29-hybrid-semantic-search-and-clean-archive-export.md) | `homestead-core`, `homestead-hub`, `sdk/js`, `examples/documents` | Done |
+| 30 | [Global Full-Text Search (FTS5) & Household Assistant MCP](./30-global-search-and-assistant-mcp.md) | `homestead-core`, `homestead-hub`, console | Done |
+| 31 | [Universal Household Inbox & Local Watched Folder](./31-universal-household-inbox.md) | `homestead-core`, `homestead-hub`, console | Done |
+| 32 | [Prune App Studio & Multi-Cloud Bloat + Console IA Overhaul](./32-prune-and-console-ia-overhaul.md) | `homestead-hub`, console | Done |
+| 33 | [Personal Backend DX Kit, Starter App Mesh & Positioning Rewrite](./33-backend-dx-starter-mesh-and-positioning.md) | `homestead-hub`, `homestead-cli`, `examples`, `registry`, console, `docs` | Done |
 
 ## Dependency Flow
 

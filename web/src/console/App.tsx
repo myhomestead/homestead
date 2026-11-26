@@ -19,9 +19,9 @@ import { AuthorizeView } from "./views/AuthorizeView";
 import { GuestView, HomeScreenView } from "./views/HomeScreenView";
 import { SettingsView } from "./views/SettingsView";
 import { FrontDoorView } from "./views/FrontDoorView";
+import { AiAgentsView } from "./views/AiAgentsView";
 import { SourcesView } from "./views/SourcesView";
 import { PipelineDetailView } from "./views/PipelineDetailView";
-import { StudioView } from "./views/StudioView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -228,14 +228,12 @@ function ConsoleRouter() {
     content = <AppsView />;
   } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
     content = <AppDetailView id={m[1]} />;
+  } else if (path === "/ai" || path.startsWith("/studio")) {
+    content = <AiAgentsView />;
   } else if (path === "/sources") {
     content = <SourcesView />;
   } else if ((m = path.match(/^\/sources\/([a-z0-9_-]+)$/))) {
     content = <PipelineDetailView id={m[1]} />;
-  } else if ((m = path.match(/^\/studio(?:\?(.*))?$/))) {
-    content = <StudioView runId={null} query={m[1]} />;
-  } else if ((m = path.match(/^\/studio\/([a-z0-9-]+)(?:\?(.*))?$/))) {
-    content = <StudioView runId={m[1]} query={m[2]} />;
   } else if (path === "/proposals") {
     content = <ProposalsView />;
   } else if ((m = path.match(/^\/proposals\/([a-z0-9-]+)$/))) {

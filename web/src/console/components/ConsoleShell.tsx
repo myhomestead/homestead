@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import {
   ArrowLeft,
+  Bot,
   Cable,
   Database,
   DoorOpen,
@@ -12,7 +13,6 @@ import {
   Menu,
   Search,
   Settings,
-  Sparkles,
   Users,
 } from "lucide-react";
 import { homesteadEmblem } from "@/lib/theme";
@@ -59,7 +59,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   const navItems = [
     { href: "#/apps", label: "Apps", icon: LayoutGrid, badge: badges.approvals },
     { href: "#/sources", label: "Sources", icon: Cable },
-    { href: "#/studio", label: "App Studio", icon: Sparkles },
+    { href: "#/ai", label: "AI & Agents", icon: Bot },
     { href: "#/people", label: "People and sharing", icon: Users },
     { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },
     { href: "#/front-door", label: "Remote access", icon: DoorOpen },
@@ -148,7 +148,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             )}
           >
             <Database className="size-4 shrink-0" />
-            <span>Data Explorer</span>
+            <span>Data &amp; Mesh</span>
           </a>
 
           <div className="pt-4">
@@ -276,7 +276,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         </main>
       </div>
 
-      {/* Shared Command Palette (⌘K) */}
+      {/* Shared Command Palette (⌘K) with live FTS5 search */}
       <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />
     </div>
   );

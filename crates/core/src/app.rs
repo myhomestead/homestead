@@ -143,6 +143,19 @@ pub struct Pages {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct InboxTrigger {
+    /// Plain-English description of what incoming items this handler accepts.
+    pub description: String,
+    /// Optional MIME patterns (e.g. `"application/pdf"`, `"image/*"`, `"text/*"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mime_types: Vec<String>,
+    /// Optional short example phrases or filenames to guide AI routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct IntakeConfig {
     /// Envelope kinds this intake handler accepts (e.g. `"file"`, `"email"`).
     pub accepts: Vec<String>,
@@ -161,6 +174,9 @@ pub struct Handler {
     /// Whether the app's pages may run it for the signed-in person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_pages: bool,
+    /// Optional declarative participation in the Universal Household Inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<InboxTrigger>,
     /// Optional ingestion intake declaration so pipelines can deliver items here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intake: Option<IntakeConfig>,
@@ -333,6 +349,49 @@ impl Manifest {
             need(&h.file, "handler file")?;
             if let Some(s) = &h.schedule {
                 parse_schedule(s)?;
+            }
+            if let Some(inbox) = &h.inbox {
+                let desc = inbox.description.trim();
+                if desc.is_empty() || desc.chars().count() > 400 {
+                    return Err(Error::invalid(format!(
+                        "handler {} inbox.description must be 1-400 characters",
+                        h.id
+                    )));
+                }
+                if inbox.mime_types.len() > 16 {
+                    return Err(Error::invalid(format!(
+                        "handler {} inbox.mime_types may have at most 16 entries",
+                        h.id
+                    )));
+                }
+                for mt in &inbox.mime_types {
+                    let valid = mt.contains('/')
+                        && !mt.trim().is_empty()
+                        && mt.len() <= 80
+                        && mt
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "/*-+.".contains(c));
+                    if !valid {
+                        return Err(Error::invalid(format!(
+                            "handler {} inbox.mime_types entry \"{mt}\" is invalid",
+                            h.id
+                        )));
+                    }
+                }
+                if inbox.examples.len() > 10 {
+                    return Err(Error::invalid(format!(
+                        "handler {} inbox.examples may have at most 10 entries",
+                        h.id
+                    )));
+                }
+                for ex in &inbox.examples {
+                    if ex.trim().is_empty() || ex.chars().count() > 160 {
+                        return Err(Error::invalid(format!(
+                            "handler {} inbox.examples entries must be 1-160 characters",
+                            h.id
+                        )));
+                    }
+                }
             }
             for t in &h.triggers {
                 if !schema::is_valid_collection_ref(&t.collection) {

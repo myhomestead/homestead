@@ -1,14 +1,16 @@
 import { useEffect, useState } from "react";
 import {
+  Bot,
+  Cable,
   Database,
   DoorOpen,
+  FileText,
   Home,
   Inbox,
   LayoutDashboard,
   LayoutGrid,
   Moon,
   Settings,
-  Sparkles,
   Sun,
   Users,
 } from "lucide-react";
@@ -35,6 +37,8 @@ interface CommandPaletteProps {
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const { homestead, me, types, navigate } = useHomestead();
   const [cmdApps, setCmdApps] = useState<any[]>([]);
+  const [cmdQuery, setCmdQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<any[]>([]);
   const isAdmin = me?.role === "admin";
 
   useEffect(() => {
@@ -49,25 +53,80 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   }, [open, onOpenChange]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setCmdQuery("");
+      setSearchHits([]);
+      return;
+    }
     api<{ results?: any[] }>("GET", "apps")
       .then((res) => setCmdApps((res.results || []).filter((a) => a.has_pages && a.url)))
       .catch(() => setCmdApps([]));
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const q = cmdQuery.trim();
+    if (q.length < 2) {
+      setSearchHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      api<{ results?: any[] }>("GET", `search?q=${encodeURIComponent(q)}&max_page_size=8`)
+        .then((res) => {
+          if (!cancelled) setSearchHits(res.results || []);
+        })
+        .catch(() => {
+          if (!cancelled) setSearchHits([]);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, cmdQuery]);
 
   const dataCollections = types.filter((t) => t.name !== "people");
 
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange}>
       <CommandInput
+        value={cmdQuery}
+        onValueChange={setCmdQuery}
         placeholder={
           isAdmin
-            ? "Jump to an app, data collection, or setting…"
-            : "Jump to an app or preference…"
+            ? "Search household records, apps, or collections…"
+            : "Search household records or jump to an app…"
         }
       />
       <CommandList>
-        <CommandEmpty>No matching apps, data, or actions.</CommandEmpty>
+        <CommandEmpty>No matching records, apps, or actions.</CommandEmpty>
+        {searchHits.length > 0 && (
+          <>
+            <CommandGroup heading="Matching records">
+              {searchHits.map((hit) => (
+                <CommandItem
+                  key={hit.path}
+                  value={`${hit.title} ${hit.collection} ${hit.snippet || ""}`}
+                  onSelect={() => {
+                    onOpenChange(false);
+                    navigate(`#/r/${hit.collection}/${hit.id}`);
+                  }}
+                >
+                  <FileText className="mr-2 size-4 shrink-0 text-primary" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-medium">{hit.title}</div>
+                    <div className="truncate text-xs text-muted-foreground">
+                      {title(hit.collection)}
+                      {hit.snippet ? ` · ${hit.snippet}` : ""}
+                    </div>
+                  </div>
+                </CommandItem>
+              ))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
         {cmdApps.length > 0 && (
           <>
             <CommandGroup heading="Apps">
@@ -116,7 +175,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 }}
               >
                 <Database className="mr-2 size-4" />
-                Data Explorer
+                Data &amp; Mesh
               </CommandItem>
               <CommandItem
                 onSelect={() => {
@@ -130,11 +189,20 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
               <CommandItem
                 onSelect={() => {
                   onOpenChange(false);
-                  navigate("#/studio");
+                  navigate("#/sources");
                 }}
               >
-                <Sparkles className="mr-2 size-4" />
-                App Studio
+                <Cable className="mr-2 size-4" />
+                Sources &amp; Pipelines
+              </CommandItem>
+              <CommandItem
+                onSelect={() => {
+                  onOpenChange(false);
+                  navigate("#/ai");
+                }}
+              >
+                <Bot className="mr-2 size-4" />
+                AI &amp; Agents
               </CommandItem>
               <CommandItem
                 onSelect={() => {
