@@ -48,6 +48,8 @@ pub const ALLOWED_AI_MIMES: &[&str] = &[
     "image/png",
     "image/webp",
     "image/gif",
+    "image/heic",
+    "image/heif",
     "application/pdf",
 ];
 
@@ -118,6 +120,8 @@ pub struct AiTiersCapabilities {
     pub fast: bool,
     pub smart: bool,
     pub vision: bool,
+    #[serde(default)]
+    pub embed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -935,7 +939,7 @@ fn parse_http_url(url: &str) -> Option<(String, String, String)> {
     Some((connect_addr, authority.to_string(), path.to_string()))
 }
 
-fn open_http_sse_reader(
+pub(crate) fn open_http_sse_reader(
     url: &str,
     extra_headers: &[(&str, &str)],
     payload: &Value,
@@ -1373,7 +1377,7 @@ fn sanitize_ureq_error(err: ureq::Error, api_key: Option<&str>) -> String {
     msg
 }
 
-fn openai_responses_url(base_url: &str) -> String {
+pub(crate) fn openai_responses_url(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     if base.ends_with("/v1") {
         format!("{base}/responses")
@@ -1427,7 +1431,7 @@ fn build_openai_responses_input(
     Value::Array(items)
 }
 
-fn map_openai_responses_error(code: &str, message: &str) -> AiError {
+pub(crate) fn map_openai_responses_error(code: &str, message: &str) -> AiError {
     match code {
         "subscription_sharing_usage_limit_exceeded" => AiError::QuotaExceeded(
             "Your ChatGPT plan limit for Homestead was reached. Check or adjust your limit in ChatGPT Settings → Usage.".into(),
@@ -1711,9 +1715,25 @@ fn load_and_validate_blobs(
         }
         if !ALLOWED_AI_MIMES.contains(&blob.content_type.as_str()) {
             return Err(AiError::InvalidRequest(format!(
-                "blob \"{raw_path}\" has unsupported content_type \"{}\" (allowed: image/jpeg, image/png, image/webp, image/gif, application/pdf)",
+                "blob \"{raw_path}\" has unsupported content_type \"{}\" (allowed: image/jpeg, image/png, image/webp, image/gif, image/heic, application/pdf)",
                 blob.content_type
             )));
+        }
+        // Transparently substitute normalized JPEG for HEIC/HEIF blobs (Task 21).
+        if matches!(blob.content_type.as_str(), "image/heic" | "image/heif") {
+            if let Ok(derived) = crate::preprocess::inspect_blob(store, raw_path, false) {
+                if let Some(norm_path) = derived.normalized_image_blob {
+                    if let Some(norm_id) = norm_path.strip_prefix("blobs/") {
+                        if let Ok((norm_blob, norm_bytes)) = store.read_blob(norm_id) {
+                            loaded.push(LoadedBlob {
+                                content_type: norm_blob.content_type,
+                                bytes: norm_bytes,
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
         }
         loaded.push(LoadedBlob {
             content_type: blob.content_type,
@@ -2038,6 +2058,85 @@ pub struct AiService;
 impl AiService {
     /// Computes the caller's live AI capabilities, respecting scopes (`ai:use`,
     /// `ai:vision` + `blobs:read`), per-app `local_only` lock, and remaining daily quota.
+    /// Computes an embedding vector using the Homestead's `embed` tier (Task 29),
+    /// respecting `local_only` locks and providing deterministic sandbox stub vectors.
+    pub fn embed_text(
+        hub: &Hub,
+        principal: &Principal,
+        text: &str,
+    ) -> std::result::Result<(String, Vec<f32>), AiError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(AiError::InvalidRequest("embedding text is empty".into()));
+        }
+        if matches!(hub.sandbox_ai_mode(), SandboxAiMode::Stub) {
+            return Ok(("sandbox_stub".into(), stub_embedding_vector(trimmed)));
+        }
+        let settings = hub.store.ai_settings()?;
+        let target = resolve_tier_target_from_store(&settings, &hub.store, "embed", true)?;
+        if let Principal::App { id, .. } = principal {
+            let policy = hub.store.app_ai_policy(id)?;
+            if policy.local_only && target.provider_kind() == "cloud" {
+                return Err(AiError::LocalOnlyBlocked(
+                    "app is restricted to local AI only; cloud embed tier blocked".into(),
+                ));
+            }
+        }
+        let (endpoint, model, api_key) = match target {
+            ResolvedTarget::Local { base_url, model } => (
+                format!("{}/v1/embeddings", base_url.trim_end_matches('/')),
+                model,
+                None,
+            ),
+            ResolvedTarget::Cloud {
+                base_url,
+                api_key,
+                model,
+                ..
+            } => (
+                format!("{}/v1/embeddings", base_url.trim_end_matches('/')),
+                model,
+                Some(api_key),
+            ),
+        };
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .build();
+        let mut req = agent.post(&endpoint).set("Content-Type", "application/json");
+        if let Some(key) = api_key {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+        let resp = req
+            .send_json(json!({ "model": model, "input": trimmed }))
+            .map_err(|e| AiError::UpstreamError(format!("embed request failed: {e}")))?;
+        let val: Value = resp
+            .into_json()
+            .map_err(|e| AiError::UpstreamError(format!("invalid embed JSON: {e}")))?;
+        let arr = val
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|e| e.get("embedding"))
+            .and_then(Value::as_array)
+            .or_else(|| {
+                val.get("embeddings")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_array)
+            })
+            .ok_or_else(|| AiError::UpstreamError("embed response missing embedding vector".into()))?;
+        let vec: Vec<f32> = arr
+            .iter()
+            .filter_map(|v| v.as_f64().map(|f| f as f32))
+            .collect();
+        if vec.is_empty() {
+            return Err(AiError::UpstreamError(
+                "embed response returned empty vector".into(),
+            ));
+        }
+        Ok((model, vec))
+    }
+
     pub fn capabilities_for(
         store: &Store,
         principal: &Principal,
@@ -2066,6 +2165,7 @@ impl AiService {
                             fast: false,
                             smart: false,
                             vision: false,
+                            embed: false,
                         },
                         local_only: false,
                         remaining_today: 0,
@@ -2117,6 +2217,7 @@ impl AiService {
                     fast: false,
                     smart: false,
                     vision: false,
+                    embed: false,
                 },
                 local_only: policy.local_only,
                 remaining_today: 0,
@@ -2132,6 +2233,7 @@ impl AiService {
                     fast: true,
                     smart: true,
                     vision: can_vision,
+                    embed: true,
                 },
                 local_only: policy.local_only,
                 remaining_today: homestead_core::ai::DEFAULT_DAILY_CALLS_LOCAL,
@@ -2155,11 +2257,15 @@ impl AiService {
         } else {
             None
         };
-        let any_cloud = [fast_kind, smart_kind, vision_kind]
+        let embed_kind = tier_usable("embed");
+        let any_cloud = [fast_kind, smart_kind, vision_kind, embed_kind]
             .into_iter()
             .flatten()
             .any(|k| k == "cloud");
-        let any_tier = fast_kind.is_some() || smart_kind.is_some() || vision_kind.is_some();
+        let any_tier = fast_kind.is_some()
+            || smart_kind.is_some()
+            || vision_kind.is_some()
+            || embed_kind.is_some();
 
         let mut remaining_today = if let Some(id) = app_id {
             let today = utc_today();
@@ -2200,6 +2306,7 @@ impl AiService {
                 fast: fast_kind.is_some(),
                 smart: smart_kind.is_some(),
                 vision: vision_kind.is_some(),
+                embed: embed_kind.is_some(),
             },
             local_only: policy.local_only,
             remaining_today,
@@ -3241,6 +3348,27 @@ pub async fn patch_app_policy(
         &format!("apps/{id}/ai-policy"),
     )?;
     ok_json(policy_json(&hub.store, &id)?)
+}
+
+/// Deterministic bag-of-trigrams normalized embedding vector for sandbox/offline testing.
+pub fn stub_embedding_vector(text: &str) -> Vec<f32> {
+    let mut v = vec![0.0f32; 32];
+    let lower = text.to_ascii_lowercase();
+    for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let mut h = 2166136261u32;
+        for b in word.bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(16777619);
+        }
+        v[(h as usize) % 32] += 1.0;
+    }
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > f32::EPSILON {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
 }
 
 #[cfg(test)]

@@ -1975,7 +1975,7 @@ async fn a_builder_agent_builds_in_a_sandbox_and_proposes_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 32);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 37);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));
@@ -9345,7 +9345,7 @@ async fn dynamic_sdk_typescript_and_ui_kit_served_on_app_origins_and_types_endpo
     for needle in [
         "--ground: #F6F7F4",
         "--card: #FFFFFF",
-        "--accent: #1F6F5C",
+        "--accent: #2f6f4e",
         "--line: #E2E5DF",
         "--ink: #1C2328",
         "--muted: #5A6470",
@@ -15472,6 +15472,891 @@ async fn people_and_recipes_examples_install_and_work() {
     assert_eq!(run.body["status"], "succeeded", "{}", run.body);
     assert_eq!(run.body["result"]["skipped"], "ai_unavailable", "{}", run.body);
 }
+
+#[test]
+fn the_built_in_sources_match_the_sources_folder() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sources");
+    let mut on_disk = Vec::new();
+    for src in std::fs::read_dir(&root).unwrap() {
+        let src = src.unwrap();
+        if !src.file_type().unwrap().is_dir() {
+            continue;
+        }
+        let mut stack = vec![src.path()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    on_disk.push(
+                        p.strip_prefix(&root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+            }
+        }
+    }
+    on_disk.sort();
+    let mut built_in: Vec<String> = homestead_core::examples::BUILTIN_SOURCES
+        .iter()
+        .map(|(s, p, _)| format!("{s}/{p}"))
+        .collect();
+    built_in.sort();
+    assert_eq!(
+        built_in, on_disk,
+        "keep crates/core/src/examples.rs BUILTIN_SOURCES in sync with sources/"
+    );
+}
+
+#[tokio::test]
+async fn folder_watcher_pipeline_sync_fts5_idempotency_and_undo() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Install flagship Documents app and folder-watcher built-in source.
+    let inst_app = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(example("documents")))
+        .await;
+    assert_eq!(inst_app.status, StatusCode::OK, "{}", inst_app.body);
+
+    let inst_src = hub
+        .call(
+            "POST",
+            "/v1/sources:installExample",
+            Some(&admin),
+            &[],
+            Some(json!({"id": "folder-watcher"})),
+        )
+        .await;
+    assert_eq!(inst_src.status, StatusCode::OK, "{}", inst_src.body);
+
+    // Prepare a real watched folder containing a text document.
+    let watch_dir = std::env::temp_dir().join(format!(
+        "homestead-watch-test-{}",
+        homestead_core::ids::random(8)
+    ));
+    std::fs::create_dir_all(&watch_dir).unwrap();
+    std::fs::write(
+        watch_dir.join("2026-property-tax-notice.txt"),
+        "County Assessor Property Tax Bill 2026\nParcel #99812\nTotal Due: $4,210.00\n",
+    )
+    .unwrap();
+
+    // Create pipeline connecting folder-watcher -> documents:intake.
+    let pl = hub
+        .call(
+            "POST",
+            "/v1/pipelines",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "Tax Scans Folder",
+                "source_id": "folder-watcher",
+                "target_app_id": "documents",
+                "intake_handler_id": "intake",
+                "folder_path": watch_dir.to_string_lossy(),
+                "config": { "mode": "copy" },
+                "defaults": { "tags": ["watched-folder"] },
+                "enabled": true
+            })),
+        )
+        .await;
+    assert_eq!(pl.status, StatusCode::OK, "{}", pl.body);
+    let pl_id = pl.body["id"].as_str().unwrap().to_string();
+
+    // Dry-run preview must emit 1 item and write 0 documents.
+    let preview = hub
+        .call("POST", &format!("/v1/pipelines/{pl_id}:preview"), Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    assert_eq!(preview.body["items"].as_array().unwrap().len(), 1, "{}", preview.body);
+    let docs_before = hub.call("GET", "/v1/documents", Some(&admin), &[], None).await;
+    assert_eq!(docs_before.body["results"].as_array().unwrap().len(), 0);
+
+    // Real sync ingests the file and indexes extracted_text in FTS5.
+    let sync1 = hub
+        .call("POST", &format!("/v1/pipelines/{pl_id}:sync"), Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(sync1.status, StatusCode::OK, "{}", sync1.body);
+    assert_eq!(sync1.body["state"], "succeeded", "{}", sync1.body);
+    assert_eq!(sync1.body["imported_count"], 1, "{}", sync1.body);
+    let run1_id = sync1.body["id"].as_str().unwrap().to_string();
+
+    // Full-text search finds the document by text inside the file.
+    let fts = hub
+        .call("GET", "/v1/documents?search=Parcel%2099812", Some(&admin), &[], None)
+        .await;
+    assert_eq!(fts.status, StatusCode::OK, "{}", fts.body);
+    let fts_results = fts.body["results"].as_array().unwrap();
+    assert_eq!(fts_results.len(), 1, "{}", fts.body);
+    assert_eq!(fts_results[0]["source_label"], "Tax Scans Folder");
+
+    // Second sync is idempotent (0 new duplicates created).
+    let sync2 = hub
+        .call("POST", &format!("/v1/pipelines/{pl_id}:sync"), Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(sync2.status, StatusCode::OK, "{}", sync2.body);
+    assert_eq!(sync2.body["imported_count"], 0, "{}", sync2.body);
+    assert_eq!(sync2.body["skipped_count"], 1, "{}", sync2.body);
+
+    // 1-click Undo soft-deletes all records created by run1.
+    let undo = hub
+        .call(
+            "POST",
+            &format!("/v1/pipelines/{pl_id}/runs/{run1_id}:undo"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(undo.status, StatusCode::OK, "{}", undo.body);
+    assert_eq!(undo.body["deleted"], 1, "{}", undo.body);
+
+    let docs_after_undo = hub.call("GET", "/v1/documents", Some(&admin), &[], None).await;
+    assert_eq!(docs_after_undo.body["results"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&watch_dir);
+}
+
+#[tokio::test]
+async fn quick_drop_webhook_drop_key_is_write_only() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let inst_app = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(example("documents")))
+        .await;
+    assert_eq!(inst_app.status, StatusCode::OK, "{}", inst_app.body);
+
+    let inst_src = hub
+        .call(
+            "POST",
+            "/v1/sources:installExample",
+            Some(&admin),
+            &[],
+            Some(json!({"id": "quick-drop"})),
+        )
+        .await;
+    assert_eq!(inst_src.status, StatusCode::OK, "{}", inst_src.body);
+
+    let pl = hub
+        .call(
+            "POST",
+            "/v1/pipelines",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "iOS Shortcut Drop",
+                "source_id": "quick-drop",
+                "target_app_id": "documents",
+                "intake_handler_id": "intake",
+                "enabled": true
+            })),
+        )
+        .await;
+    assert_eq!(pl.status, StatusCode::OK, "{}", pl.body);
+    let pl_id = pl.body["id"].as_str().unwrap().to_string();
+
+    // Rotate a Drop Key for the webhook pipeline.
+    let rot = hub
+        .call(
+            "POST",
+            &format!("/v1/pipelines/{pl_id}:rotateDropKey"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(rot.status, StatusCode::OK, "{}", rot.body);
+    let drop_key = rot.body["drop_key"].as_str().unwrap().to_string();
+    assert!(drop_key.starts_with("hsd_"), "unexpected drop key format: {drop_key}");
+
+    // Security invariant: Drop Key is strictly write-only and rejected on all read endpoints.
+    for path in ["/v1/people", "/v1/documents", "/v1/blobs", "/v1/pipelines"] {
+        let denied = hub.call("GET", path, Some(&drop_key), &[], None).await;
+        assert_eq!(
+            denied.status,
+            StatusCode::UNAUTHORIZED,
+            "drop key must not read {path}: {}",
+            denied.body
+        );
+    }
+
+    // Wrong Drop Key is rejected on webhook endpoint.
+    let bad = hub
+        .call(
+            "POST",
+            &format!("/v1/ingest/{pl_id}"),
+            Some("hsd_wrong_token"),
+            &[],
+            Some(json!({"title": "Nope", "text": "Nope"})),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+
+    // Valid Drop Key ingests JSON text note into Documents.
+    let ok = hub
+        .call(
+            "POST",
+            &format!("/v1/ingest/{pl_id}"),
+            Some(&drop_key),
+            &[],
+            Some(json!({
+                "title": "Plumber Invoice",
+                "filename": "plumber-invoice.txt",
+                "text": "Acme Plumbing - Repaired kitchen sink - $275.00",
+                "tags": ["home-repair"]
+            })),
+        )
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    assert_eq!(ok.body["imported"], 1, "{}", ok.body);
+
+    let docs = hub
+        .call("GET", "/v1/documents?search=Plumbing", Some(&admin), &[], None)
+        .await;
+    assert_eq!(docs.status, StatusCode::OK, "{}", docs.body);
+    assert_eq!(docs.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(docs.body["results"][0]["title"], "Plumber Invoice");
+}
+
+#[tokio::test]
+async fn mcp_source_lifecycle_sandbox_test_and_propose() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Install Documents app on live hub so deliver_to_app can target it in sandbox too.
+    let inst_app = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(example("documents")))
+        .await;
+    assert_eq!(inst_app.status, StatusCode::OK, "{}", inst_app.body);
+
+    // Create builder agent token.
+    let app = hub
+        .call(
+            "POST",
+            "/v1/apps?id=src-builder",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "Source Builder",
+                "scopes": ["schema:read", "sandboxes:write", "proposals:write"]
+            })),
+        )
+        .await;
+    assert_eq!(app.status, StatusCode::OK, "{}", app.body);
+    let agent = hub
+        .call("POST", "/v1/apps/src-builder:issueToken", Some(&admin), &[], None)
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. get_example supports built-in sources (`source:gmail`).
+    let (err, ex) = tool(&hub, &agent, "get_example", json!({"name": "source:gmail"})).await;
+    assert!(!err, "{ex}");
+    assert!(ex["files"]["manifest.json"].is_string(), "{ex}");
+
+    // 2. validate_source validates a custom one-way source bundle.
+    let custom_files = json!({
+        "manifest.json": serde_json::to_string(&json!({
+            "manifest_version": 1,
+            "kind": "source",
+            "id": "mock-statements",
+            "display_name": "Mock Statements",
+            "version": "1.0.0",
+            "description": "Pulls monthly PDF statements from a mock bank API.",
+            "emits": ["file"],
+            "triggers": [{ "kind": "schedule", "cron": "0 * * * *", "handler": "handlers/sync.js" }],
+            "capabilities": {
+                "network": { "allow": ["api.mockbank.example"] }
+            }
+        })).unwrap(),
+        "handlers/sync.js": r#"
+function run(event) {
+    const res = homestead.net.fetch("https://api.mockbank.example/statements");
+    const list = res.json();
+    for (const s of list.items) {
+        const blob = homestead.blobs.putText("text/plain", s.body, s.filename);
+        homestead.ingest.emit({
+            external_id: s.id,
+            kind: "file",
+            title: s.title,
+            blobs: [{ blob: blob.blob, mime_type: "text/plain", file_name: s.filename, role: "primary" }],
+            hints: { tags: ["bank-statement"] }
+        });
+    }
+    return { count: list.items.length };
+}
+"#
+    });
+    let (err, val) = tool(&hub, &agent, "validate_source", json!({"files": custom_files})).await;
+    assert!(!err, "{val}");
+    assert_eq!(val["id"], "mock-statements", "{val}");
+
+    // 3. Create sandbox (inherits installed Documents app), install source, run offline sandbox_test_source with mock_http + deliver_to_app.
+    let (err, sb) = tool(&hub, &agent, "create_sandbox", json!({})).await;
+    assert!(!err, "{sb}");
+    let sb_id = sb["id"].as_str().unwrap().to_string();
+
+    let (err, sb_src) = tool(
+        &hub,
+        &agent,
+        "sandbox_install_source",
+        json!({"sandbox": sb_id, "files": custom_files}),
+    )
+    .await;
+    assert!(!err, "{sb_src}");
+
+    let (err, test_res) = tool(
+        &hub,
+        &agent,
+        "sandbox_test_source",
+        json!({
+            "sandbox": sb_id,
+            "source": "mock-statements",
+            "mock_http": [
+                {
+                    "match_url": "https://api.mockbank.example/statements",
+                    "status": 200,
+                    "body_text": "{\"items\":[{\"id\":\"stmt-jan\",\"title\":\"January Statement\",\"filename\":\"jan.txt\",\"body\":\"Ending balance $1234.56\"}]}"
+                }
+            ],
+            "deliver_to_app": {
+                "app_id": "documents",
+                "intake_handler_id": "intake"
+            }
+        }),
+    )
+    .await;
+    assert!(!err, "{test_res}");
+    assert_eq!(test_res["emitted_items"].as_array().unwrap().len(), 1, "{test_res}");
+    assert_eq!(test_res["delivery"]["imported_count"], 1, "{test_res}");
+
+    // 4. Propose installing the source on the live Homestead, then admin approves and reverts.
+    let (err, prop) = tool(
+        &hub,
+        &agent,
+        "propose_source",
+        json!({
+            "title": "Install Mock Statements Source",
+            "rationale": "Sync monthly statements into Documents.",
+            "files": custom_files
+        }),
+    )
+    .await;
+    assert!(!err, "{prop}");
+    let prop_id = prop["id"].as_str().unwrap().to_string();
+
+    let approved = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{prop_id}:approve"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+
+    let (err, listed) = tool(&hub, &agent, "list_sources", json!({})).await;
+    assert!(!err, "{listed}");
+    assert!(
+        listed["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "mock-statements"),
+        "{listed}"
+    );
+
+    let reverted = hub
+        .call(
+            "POST",
+            &format!("/v1/proposals/{prop_id}:revert"),
+            Some(&admin),
+            &[],
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(reverted.status, StatusCode::OK, "{}", reverted.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blobs_pdf_merge_split_export_zip_and_hybrid_semantic_search() {
+    use axum::{routing::post as axum_post, Json as AxumJson, Router};
+
+    let (hub, admin) = TestHub::set_up().await;
+
+    let inst_app = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(example("documents")))
+        .await;
+    assert_eq!(inst_app.status, StatusCode::OK, "{}", inst_app.body);
+
+    // 1. Upload two text blobs, merge them into a 2-page PDF, split back into 2 single-page PDFs, and export a ZIP archive.
+    let upload_txt = |name: &'static str, body: &'static str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/v1/blobs?filename={name}"))
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "text/plain")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let r1 = raw(&hub, upload_txt("page1.txt", "First page of claim")).await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value = serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b1_path = b1["path"].as_str().unwrap().to_string();
+
+    let r2 = raw(&hub, upload_txt("page2.txt", "Second page of claim")).await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b2: Value = serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let b2_path = b2["path"].as_str().unwrap().to_string();
+
+    let merged = hub
+        .call(
+            "POST",
+            "/v1/blobs:mergeToPdf",
+            Some(&admin),
+            &[],
+            Some(json!({"blobs": [b1_path, b2_path]})),
+        )
+        .await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.body);
+    let merged_path = merged.body["path"].as_str().unwrap().to_string();
+    assert_eq!(merged.body["content_type"], "application/pdf");
+
+    let split = hub
+        .call(
+            "POST",
+            "/v1/blobs:splitPdf",
+            Some(&admin),
+            &[],
+            Some(json!({"blob": merged_path, "ranges": [[1, 1], [2, 2]]})),
+        )
+        .await;
+    assert_eq!(split.status, StatusCode::OK, "{}", split.body);
+    assert_eq!(split.body["blobs"].as_array().unwrap().len(), 2, "{}", split.body);
+
+    // Export clean ZIP archive and check PKZIP signature + entry filenames.
+    let zip_req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs:exportZip")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "archive_name": "2026-docs.zip",
+                "entries": [
+                    { "path_in_zip": "2026/other/page1.txt", "blob": b1_path },
+                    { "path_in_zip": "index.csv", "text_content": "path,title\n2026/other/page1.txt,Page 1\n" },
+                    { "path_in_zip": "index.json", "text_content": "[{\"title\":\"Page 1\"}]\n" }
+                ]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let zip_res = raw(&hub, zip_req).await;
+    assert_eq!(zip_res.status(), StatusCode::OK);
+    assert_eq!(zip_res.headers()["content-type"], "application/zip");
+    let zip_bytes = zip_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(zip_bytes.starts_with(b"PK\x03\x04"), "expected PKZIP local file header");
+    let zip_str = String::from_utf8_lossy(&zip_bytes);
+    assert!(zip_str.contains("2026/other/page1.txt"));
+    assert!(zip_str.contains("index.csv"));
+    assert!(zip_str.contains("index.json"));
+
+    // 2. Hybrid semantic search against a local mock OpenAI-compatible /v1/embeddings server.
+    let embed_app = Router::new().route(
+        "/v1/embeddings",
+        axum_post(|AxumJson(payload): AxumJson<Value>| async move {
+            let input = payload["input"].as_str().unwrap_or("").to_lowercase();
+            // Map "car"/"auto"/"vehicle" to axis 0, "roof"/"home"/"house" to axis 1.
+            let v0 = if input.contains("car") || input.contains("auto") || input.contains("geico") {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            let v1 = if input.contains("roof") || input.contains("home") || input.contains("house") {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            AxumJson(json!({
+                "data": [{ "embedding": [v0, v1, 0.01] }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let embed_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, embed_app).await.unwrap();
+    });
+
+    // Enable local embed tier pointing at the mock server.
+    let ai_cfg = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/ai-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "mode": "local",
+                "local_provider": {
+                    "kind": "openai_compat",
+                    "base_url": format!("http://127.0.0.1:{}", embed_addr.port())
+                },
+                "tiers": {
+                    "embed": { "provider": "local", "model": "mock-embed" }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(ai_cfg.status, StatusCode::OK, "{}", ai_cfg.body);
+
+    // Create two documents where "car" never literally appears in the auto policy text.
+    let d_auto = hub
+        .call(
+            "POST",
+            "/v1/documents",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Geico Policy Declarations",
+                "file": b1_path,
+                "doc_type": "insurance",
+                "extracted_text": "Auto coverage summary for sedan."
+            })),
+        )
+        .await;
+    assert_eq!(d_auto.status, StatusCode::OK, "{}", d_auto.body);
+
+    let d_home = hub
+        .call(
+            "POST",
+            "/v1/documents",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "Roofing Warranty",
+                "file": b2_path,
+                "doc_type": "warranty",
+                "extracted_text": "25-year architectural shingle roof warranty."
+            })),
+        )
+        .await;
+    assert_eq!(d_home.status, StatusCode::OK, "{}", d_home.body);
+
+    // Querying "car" has 0 FTS keyword matches, so hybrid search finds Geico via semantic vector!
+    let sem = hub
+        .call(
+            "GET",
+            "/v1/documents?search=car&search_mode=auto",
+            Some(&admin),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(sem.status, StatusCode::OK, "{}", sem.body);
+    let results = sem.body["results"].as_array().unwrap();
+    assert!(!results.is_empty(), "expected semantic match for 'car': {}", sem.body);
+    assert_eq!(results[0]["title"], "Geico Policy Declarations");
+}
+
+#[tokio::test]
+async fn documents_v2_rules_radar_checklist_cases_and_guest_packet_isolation() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    let inst_app = hub
+        .call("POST", "/v1/apps:install", Some(&admin), &[], Some(example("documents")))
+        .await;
+    assert_eq!(inst_app.status, StatusCode::OK, "{}", inst_app.body);
+
+    let up = raw(
+        &hub,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/blobs?filename=vanguard-1099.txt")
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "text/plain")
+            .body(Body::from("Vanguard Form 1099-DIV Tax Year 2025"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(up.status(), StatusCode::OK);
+    let blob_path = serde_json::from_slice::<Value>(&up.into_body().collect().await.unwrap().to_bytes())
+        .unwrap()["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Seed a prior-year tax form and run radar:seed_expected_year for 2026.
+    let tax25 = hub
+        .call(
+            "POST",
+            "/v1/documents",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "2025 1099-DIV Vanguard",
+                "file": blob_path,
+                "doc_type": "tax-form",
+                "merchant_or_org": "Vanguard",
+                "tax_year": 2025,
+                "document_date": "2026-02-10T12:00:00Z",
+                "parse_status": "parsed"
+            })),
+        )
+        .await;
+    assert_eq!(tax25.status, StatusCode::OK, "{}", tax25.body);
+    let doc_path = tax25.body["path"].as_str().unwrap().to_string();
+
+    let seeded = hub
+        .call(
+            "POST",
+            "/v1/apps/documents:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "handler": "radar",
+                "input": { "action": "seed_expected_year", "year": 2026 }
+            })),
+        )
+        .await;
+    assert_eq!(seeded.status, StatusCode::OK, "{}", seeded.body);
+    assert_eq!(seeded.body["status"], "succeeded", "{}", seeded.body);
+    assert_eq!(seeded.body["result"]["created"], 1, "{}", seeded.body);
+
+    let expected = hub
+        .call("GET", "/v1/expected_documents", Some(&admin), &[], None)
+        .await;
+    assert_eq!(expected.status, StatusCode::OK, "{}", expected.body);
+    assert_eq!(expected.body["results"].as_array().unwrap().len(), 1);
+    assert_eq!(expected.body["results"][0]["year"], 2026);
+    assert_eq!(expected.body["results"][0]["status"], "waiting");
+
+    // 2. Create a case and link the document via suggest-links handler.
+    let case_res = hub
+        .call(
+            "POST",
+            "/v1/document_cases",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "title": "2025 Tax Filing",
+                "status": "open",
+                "category": "Tax"
+            })),
+        )
+        .await;
+    assert_eq!(case_res.status, StatusCode::OK, "{}", case_res.body);
+    let case_path = case_res.body["path"].as_str().unwrap().to_string();
+
+    let link_run = hub
+        .call(
+            "POST",
+            "/v1/apps/documents:runHandler",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "handler": "suggest-links",
+                "input": {
+                    "action": "link_case",
+                    "document_path": doc_path,
+                    "case_path": case_path
+                }
+            })),
+        )
+        .await;
+    assert_eq!(link_run.status, StatusCode::OK, "{}", link_run.body);
+    assert_eq!(link_run.body["status"], "succeeded", "{}", link_run.body);
+
+    // 3. Publish a Guest Packet surface from the Documents app page and verify guest isolation.
+    let cpa_token = hub.person(&admin, "cpa", "guest").await;
+    let docs_page = page_token(&hub, "documents", &admin).await;
+    let pub_res = hub
+        .call(
+            "POST",
+            "/v1/apps/documents:publishSurface",
+            Some(&docs_page),
+            &[],
+            Some(json!({
+                "surface": "packet",
+                "people": ["people/cpa"],
+                "files": [blob_path],
+                "data": {
+                    "title": "CPA Tax Packet",
+                    "documents": [{
+                        "title": "2025 1099-DIV Vanguard",
+                        "doc_type": "tax-form",
+                        "file": blob_path,
+                        "file_name": "vanguard-1099.txt"
+                    }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(pub_res.status, StatusCode::OK, "{}", pub_res.body);
+    assert!(pub_res.body["open_link"].is_string(), "{}", pub_res.body);
+    // Guest cannot list the household documents collection directly.
+    let guest_list = hub
+        .call("GET", "/v1/documents", Some(&cpa_token), &[], None)
+        .await;
+    assert_eq!(guest_list.status, StatusCode::FORBIDDEN, "{}", guest_list.body);
+}
+
+#[tokio::test]
+async fn gmail_builtin_source_sync_multi_attachment_and_history_state() {
+    use base64::Engine;
+
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Create builder agent token to run sandbox_test_source against built-in gmail source.
+    let app = hub
+        .call(
+            "POST",
+            "/v1/apps?id=gmail-tester",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "Gmail Tester",
+                "scopes": ["schema:read", "sandboxes:write", "proposals:write"]
+            })),
+        )
+        .await;
+    assert_eq!(app.status, StatusCode::OK, "{}", app.body);
+    let agent = hub
+        .call("POST", "/v1/apps/gmail-tester:issueToken", Some(&admin), &[], None)
+        .await
+        .body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (err, sb) = tool(&hub, &agent, "create_sandbox", json!({})).await;
+    assert!(!err, "{sb}");
+    let sb_id = sb["id"].as_str().unwrap().to_string();
+
+    let (err, docs_ex) = tool(&hub, &agent, "get_example", json!({"name": "documents"})).await;
+    assert!(!err, "{docs_ex}");
+    let (err, sb_app) = tool(
+        &hub,
+        &agent,
+        "sandbox_install",
+        json!({"sandbox": sb_id, "files": docs_ex["files"]}),
+    )
+    .await;
+    assert!(!err, "{sb_app}");
+
+    // Fetch built-in gmail source bundle via get_example and install in sandbox.
+    let (err, gmail_ex) = tool(&hub, &agent, "get_example", json!({"name": "source:gmail"})).await;
+    assert!(!err, "{gmail_ex}");
+    let (err, sb_src) = tool(
+        &hub,
+        &agent,
+        "sandbox_install_source",
+        json!({"sandbox": sb_id, "files": gmail_ex["files"]}),
+    )
+    .await;
+    assert!(!err, "{sb_src}");
+
+    let body_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode("Hi Alex, attached is your 2026 dental statement from Smile Dental for $185.00.");
+    let att_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode("Smile Dental Invoice #4421 Amount Due $185.00");
+
+    let (err, test_res) = tool(
+        &hub,
+        &agent,
+        "sandbox_test_source",
+        json!({
+            "sandbox": sb_id,
+            "source": "gmail",
+            "config": { "query": "label:homestead-docs", "max_messages": 10 },
+            "mock_http": [
+                {
+                    "match_url": "https://gmail.googleapis.com/gmail/v1/users/me/labels",
+                    "status": 200,
+                    "body_text": serde_json::to_string(&json!({
+                        "labels": [{ "id": "Label_1", "name": "homestead-docs" }]
+                    })).unwrap()
+                },
+                {
+                    "match_url": "https://gmail.googleapis.com/gmail/v1/users/me/messages/msg_101/attachments/att_pdf_1",
+                    "status": 200,
+                    "body_text": serde_json::to_string(&json!({ "data": att_b64 })).unwrap()
+                },
+                {
+                    "match_url": "https://gmail.googleapis.com/gmail/v1/users/me/messages/msg_101",
+                    "status": 200,
+                    "body_text": serde_json::to_string(&json!({
+                        "id": "msg_101",
+                        "threadId": "thr_99",
+                        "historyId": "900123",
+                        "internalDate": "1775000000000",
+                        "snippet": "Attached is your 2026 dental statement",
+                        "payload": {
+                            "headers": [
+                                { "name": "Subject", "value": "Smile Dental Statement 2026" },
+                                { "name": "From", "value": "billing@smiledental.example" },
+                                { "name": "Date", "value": "Wed, 01 Apr 2026 12:00:00 +0000" }
+                            ],
+                            "parts": [
+                                {
+                                    "mimeType": "text/plain",
+                                    "body": { "data": body_b64 }
+                                },
+                                {
+                                    "filename": "dental-invoice-4421.txt",
+                                    "mimeType": "text/plain",
+                                    "body": { "attachmentId": "att_pdf_1" }
+                                }
+                            ]
+                        }
+                    })).unwrap()
+                },
+                {
+                    "match_url": "https://gmail.googleapis.com/gmail/v1/users/me/messages",
+                    "status": 200,
+                    "body_text": serde_json::to_string(&json!({
+                        "messages": [{ "id": "msg_101", "threadId": "thr_99" }]
+                    })).unwrap()
+                }
+            ],
+            "deliver_to_app": {
+                "app_id": "documents",
+                "intake_handler_id": "intake"
+            }
+        }),
+    )
+    .await;
+    assert!(!err, "{test_res}");
+    assert_eq!(test_res["emitted_items"].as_array().unwrap().len(), 1, "{test_res}");
+    assert_eq!(test_res["emitted_items"][0]["kind"], "email", "{test_res}");
+    // Should contain both the decoded email body text and the extracted attachment blob.
+    assert!(
+        test_res["emitted_items"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Smile Dental"),
+        "{test_res}"
+    );
+    assert_eq!(
+        test_res["emitted_items"][0]["blobs"].as_array().unwrap().len(),
+        1,
+        "{test_res}"
+    );
+    assert_eq!(
+        test_res["emitted_items"][0]["blobs"][0]["file_name"],
+        "dental-invoice-4421.txt",
+        "{test_res}"
+    );
+    assert_eq!(test_res["next_state"]["history_id"], "900123", "{test_res}");
+    assert_eq!(test_res["delivery"]["imported_count"], 1, "{test_res}");
+}
+
+
 
 
 

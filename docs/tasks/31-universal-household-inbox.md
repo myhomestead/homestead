@@ -1,4 +1,4 @@
-# Task 20: Universal Household Inbox & Local Watched Folder
+# Task 31: Universal Household Inbox & Local Watched Folder
 
 Status: Done
 Depends on: [Task 15](./15-homestead-ai-service.md), [Task 16](./16-app-ai-sdk-streaming-and-runtime.md), [Task 19](./19-global-search-and-assistant-mcp.md)

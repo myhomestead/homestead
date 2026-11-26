@@ -34,6 +34,16 @@ matrix where you choose **No access**, **Read only**, **Read & propose**, or
 disconnected (or can be time-limited) and can be updated inline anytime under
 **AI & Agents** (`PATCH /v1/agent-connections/{id}`).
 
+### Live Apps Folder & Agent Skills
+
+- **In your live Homestead Apps folder** (`~/Homestead Apps` by default,
+  configurable in Settings or `--apps-dir`), the hub automatically writes
+  `AGENTS.md`, `CLAUDE.md`, and Agent Skills under `.agents/skills/` and
+  `.claude/skills/`, plus `.homestead/homestead.d.ts` and `tsconfig.json`
+  inside each installed app folder. Point any coding agent directly at the
+  folder — code edits take effect immediately, while `manifest.json` changes
+  wait for admin approval.
+
 ## MCP Tools
 
 ### Household Assistant Tools

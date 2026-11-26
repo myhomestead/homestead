@@ -55,7 +55,7 @@ fn may_propose(who: &Principal, kind: &str) -> std::result::Result<(), ApiError>
         Principal::Person {
             role: homestead_core::Role::Member,
             ..
-        } => kind == "app_install",
+        } => matches!(kind, "app_install" | "source_install"),
         _ => false,
     };
     if ok {
@@ -331,6 +331,17 @@ pub fn preview_ops(
                 }
                 preview_val
             }
+            ProposalOp::InstallSource { files } => {
+                let raw = json!({"files": files});
+                let decoded = decode_files(&raw)?;
+                let preview = hub.store.preview_source_install(&decoded)?;
+                let mut preview_val = serde_json::to_value(preview)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                if let Some(obj) = preview_val.as_object_mut() {
+                    obj.insert("op".into(), json!("install_source"));
+                }
+                preview_val
+            }
         };
         op_previews.push(preview);
     }
@@ -369,6 +380,13 @@ fn build_proposal_payload_and_preview(
                 {
                     preview_val["sandbox_preview_url"] = json!(url);
                 }
+                return Ok((json!({"files": raw_body["files"]}), preview_val));
+            }
+            "source_install" => {
+                let files = decode_files(raw_body)?;
+                let preview = hub.store.preview_source_install(&files)?;
+                let preview_val = serde_json::to_value(preview)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
                 return Ok((json!({"files": raw_body["files"]}), preview_val));
             }
             "record_changes" => {
@@ -446,7 +464,11 @@ pub fn propose(hub: &Hub, who: &Principal, body: &Value) -> std::result::Result<
         if let Some(raw_kind) = body.get("kind").and_then(Value::as_str) {
             if matches!(
                 raw_kind,
-                "app_install" | "record_changes" | "schema_migration" | "upsert_binding"
+                "app_install"
+                    | "source_install"
+                    | "record_changes"
+                    | "schema_migration"
+                    | "upsert_binding"
             ) {
                 may_propose(who, raw_kind)?;
             }
@@ -538,6 +560,7 @@ pub async fn method(
             } else {
                 match p.kind.as_str() {
                     "app_install" => apply_install(&hub, &who, &payload),
+                    "source_install" => apply_source_install(&hub, &who, &payload),
                     "schema_migration" => {
                         let (mig_payload, explicit_bindings, resolutions) =
                             migration_args.expect("parsed migration args");
@@ -611,6 +634,7 @@ pub async fn method(
             } else {
                 match p.kind.as_str() {
                     "app_install" => revert_install(&hub, &who, &result)?,
+                    "source_install" => revert_source_install(&hub, &result)?,
                     "schema_migration" => revert_schema_migration(&hub, &result)?,
                     "upsert_binding" => revert_upsert_binding(&hub, &result)?,
                     _ => revert_changes(&hub, &who, &result)?,
@@ -692,6 +716,10 @@ fn apply_ops(hub: &Hub, who: &Principal, proposal_id: &str, payload: &Value) -> 
                 let res = apply_install(hub, who, &json!({ "files": files }))?;
                 Ok(json!({ "op": "install_app", "data": res }))
             }
+            ProposalOp::InstallSource { files } => {
+                let res = apply_source_install(hub, who, &json!({ "files": files }))?;
+                Ok(json!({ "op": "install_source", "data": res }))
+            }
         };
 
         match step {
@@ -723,6 +751,7 @@ fn revert_ops(hub: &Hub, who: &Principal, proposal_id: &str, result: &Value) -> 
         let data = entry.get("data").unwrap_or(&Value::Null);
         match op {
             "install_app" => revert_install(hub, who, data)?,
+            "install_source" => revert_source_install(hub, data)?,
             "upsert_binding" => revert_upsert_binding(hub, data)?,
             "sync_app_schema" => revert_schema_migration(hub, data)?,
             "mutate_record" => revert_changes(hub, who, data)?,
@@ -747,6 +776,7 @@ fn apply_install(hub: &Hub, who: &Principal, payload: &Value) -> Result<Value> {
     let files = decode_files(payload)?;
     let preview = hub.store.preview_install(&files)?;
     let app = hub.store.install_app(&files, &who.path())?;
+    crate::pages::refresh_app_ide_files(hub, &app.id);
     hub.front_door.names_changed.notify_one();
     Ok(
         json!({"app": app.path, "version": app.version, "previous_version": preview.current_version}),
@@ -759,6 +789,26 @@ fn revert_install(hub: &Hub, who: &Principal, result: &Value) -> Result<()> {
     match result["previous_version"].as_str() {
         Some(v) => hub.store.rollback_app(id, v).map(|_| ()),
         None => hub.store.uninstall_app(id, false, &who.path()).map(|_| ()),
+    }
+}
+
+fn apply_source_install(hub: &Hub, who: &Principal, payload: &Value) -> Result<Value> {
+    let files = decode_files(payload)?;
+    let preview = hub.store.preview_source_install(&files)?;
+    let src = hub.store.install_source(&files, &who.path())?;
+    Ok(json!({
+        "source": src.path,
+        "version": src.version,
+        "previous_version": preview.current_version
+    }))
+}
+
+fn revert_source_install(hub: &Hub, result: &Value) -> Result<()> {
+    let source = result["source"].as_str().unwrap_or_default();
+    let id = source.strip_prefix("sources/").unwrap_or(source);
+    match result["previous_version"].as_str() {
+        Some(v) => hub.store.rollback_source(id, v).map(|_| ()),
+        None => hub.store.uninstall_source(id),
     }
 }
 

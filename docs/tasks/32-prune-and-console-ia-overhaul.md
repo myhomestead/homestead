@@ -1,4 +1,4 @@
-# Task 21: Prune App Studio & Multi-Cloud Bloat + Console IA Overhaul
+# Task 32: Prune App Studio & Multi-Cloud Bloat + Console IA Overhaul
 
 Status: Done
 Depends on: [Task 19](./19-global-search-and-assistant-mcp.md), [Task 20](./20-universal-household-inbox.md)

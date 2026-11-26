@@ -1,4 +1,4 @@
-# Task 19: Global Full-Text Search (FTS5) & Household Assistant MCP
+# Task 30: Global Full-Text Search (FTS5) & Household Assistant MCP
 
 Status: Done
 Depends on: [Task 03](./03-runtime-binding-translation.md), [Task 06](./06-agent-meshing-and-bridges.md), [Task 12](./12-zero-api-key-agent-onboarding.md), [Task 18](./18-schema-lenses-and-unified-proposals.md)

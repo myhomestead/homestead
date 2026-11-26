@@ -2,21 +2,23 @@
   "manifest_version": 1,
   "id": "documents",
   "display_name": "Documents",
-  "version": "1.0.0",
-  "description": "Store, organize, tag, and AI-classify household PDFs and photos. Automatically feeds medical and charitable receipts into the Receipts app when installed.",
-  "schema_version": 1,
+  "version": "2.0.0",
+  "description": "Private household vault and intake router. Automatically ingests from Gmail, watched folders, and Quick Drop, indexes full text, tracks deadlines & tax checklists, links related cases, and shares expiring CPA packets.",
+  "schema_version": 2,
   "collections": [
     {
       "name": "documents",
       "type_name": "document",
       "id_prefix": "dc",
-      "description": "Household documents (PDFs, scans, and photos) with AI-extracted fields",
+      "description": "Household documents (PDFs, scans, emails, and photos) with full-text search and AI-extracted fields",
       "fields": [
         { "name": "title", "kind": "string", "required": true, "description": "Document title" },
         { "name": "title_edited", "kind": "bool", "description": "True once a human has edited the title" },
-        { "name": "file", "kind": "reference", "collection": "blobs", "required": true, "description": "Uploaded PDF or image blob" },
+        { "name": "file", "kind": "reference", "collection": "blobs", "required": true, "description": "Uploaded PDF, image, or email blob" },
+        { "name": "thumbnail", "kind": "reference", "collection": "blobs", "description": "Cached preview thumbnail blob" },
         { "name": "mime_type", "kind": "string", "description": "MIME type of the uploaded file" },
         { "name": "file_name", "kind": "string", "description": "Original filename" },
+        { "name": "extracted_text", "kind": "string", "description": "Full text extracted from PDF, email, or OCR (indexed by FTS5)" },
         {
           "name": "doc_type",
           "kind": "enum",
@@ -35,11 +37,18 @@
           ],
           "description": "Classified document type"
         },
+        { "name": "custom_type", "kind": "string", "description": "Custom household category assigned by filing rules" },
         {
           "name": "parse_status",
           "kind": "enum",
           "values": ["pending", "parsed", "unmatched", "failed"],
           "description": "Classification lifecycle status"
+        },
+        {
+          "name": "review_status",
+          "kind": "enum",
+          "values": ["needs_review", "confirmed", "auto_filed"],
+          "description": "Human verification state"
         },
         { "name": "confidence", "kind": "number", "description": "Classification confidence from 0 to 1" },
         { "name": "summary", "kind": "string", "description": "Short summary of the document" },
@@ -53,6 +62,32 @@
         { "name": "description_of_property", "kind": "string", "description": "Description of donated goods for non-cash gifts" },
         { "name": "goods_or_services", "kind": "string", "description": "Verbatim goods-or-services acknowledgment statement" },
         { "name": "donor_advised_fund", "kind": "string", "description": "Donor-advised fund name if granted from a DAF" },
+        { "name": "action_date", "kind": "timestamp", "description": "Extracted due date, renewal date, or expiration date" },
+        {
+          "name": "action_kind",
+          "kind": "enum",
+          "values": ["none", "due", "renewal", "expiration", "follow_up"],
+          "description": "Kind of upcoming deadline"
+        },
+        { "name": "action_summary", "kind": "string", "description": "Short description of the upcoming deadline or renewal" },
+        {
+          "name": "action_status",
+          "kind": "enum",
+          "values": ["open", "done", "dismissed"],
+          "description": "Resolution status for the extracted deadline"
+        },
+        { "name": "pinned_wallet", "kind": "bool", "description": "Pinned in Quick Access / Mobile Wallet strip" },
+        {
+          "name": "wallet_category",
+          "kind": "enum",
+          "values": ["insurance", "id", "vehicle", "medical", "emergency", "other"],
+          "description": "Quick Access wallet section"
+        },
+        { "name": "source_kind", "kind": "string", "description": "How the document arrived (email, file, manual)" },
+        { "name": "source_label", "kind": "string", "description": "Pipeline display name (e.g. Gmail - Taxes)" },
+        { "name": "source_sender", "kind": "string", "description": "Email sender or original folder path" },
+        { "name": "source_url", "kind": "string", "description": "Optional deep link back to source" },
+        { "name": "group_key", "kind": "string", "description": "Email thread or batch grouping key" },
         { "name": "tags", "kind": "array", "of": { "kind": "string" }, "description": "Free-form labels for organizing documents" },
         {
           "name": "collections",
@@ -78,11 +113,76 @@
         { "name": "name", "kind": "string", "required": true, "description": "Collection name" },
         { "name": "description", "kind": "string", "description": "Optional description" }
       ]
+    },
+    {
+      "name": "document_rules",
+      "type_name": "document_rule",
+      "id_prefix": "dr",
+      "description": "Household-defined automatic filing and tagging rules",
+      "fields": [
+        { "name": "name", "kind": "string", "required": true, "description": "Rule name" },
+        { "name": "enabled", "kind": "bool", "description": "Whether this rule is active" },
+        { "name": "priority", "kind": "number", "description": "Evaluation order (lower runs first)" },
+        { "name": "match_sender", "kind": "string", "description": "Case-insensitive substring match against sender or source" },
+        { "name": "match_text", "kind": "string", "description": "Case-insensitive substring match against title or extracted text" },
+        { "name": "assign_doc_type", "kind": "string", "description": "Optional built-in doc_type to assign" },
+        { "name": "assign_custom_type", "kind": "string", "description": "Optional custom household category" },
+        { "name": "assign_tags", "kind": "array", "of": { "kind": "string" }, "description": "Tags to apply automatically" },
+        { "name": "assign_collection", "kind": "reference", "collection": "document_collections", "description": "Folder to file into" },
+        { "name": "extraction_prompt", "kind": "string", "description": "Optional extra hint passed to AI extraction" }
+      ]
+    },
+    {
+      "name": "expected_documents",
+      "type_name": "expected_document",
+      "id_prefix": "ed",
+      "description": "Year-over-year expected recurring household documents (such as tax forms)",
+      "fields": [
+        { "name": "label", "kind": "string", "required": true, "description": "Expected document description (e.g. 1099-DIV - Vanguard)" },
+        { "name": "year", "kind": "number", "required": true, "description": "Expected tax or calendar year" },
+        { "name": "doc_type", "kind": "string", "description": "Expected doc_type" },
+        { "name": "merchant_or_org", "kind": "string", "description": "Expected issuer or employer" },
+        { "name": "person", "kind": "reference", "collection": "people", "description": "Household person" },
+        { "name": "expected_month", "kind": "number", "description": "Expected arrival month (1-12) based on prior year" },
+        {
+          "name": "status",
+          "kind": "enum",
+          "values": ["waiting", "received", "skipped"],
+          "required": true,
+          "description": "Checklist status"
+        },
+        { "name": "matched_document", "kind": "reference", "collection": "documents", "description": "Fulfilled document record" },
+        { "name": "seeded_from", "kind": "reference", "collection": "documents", "description": "Prior-year document that generated this item" }
+      ]
+    },
+    {
+      "name": "document_cases",
+      "type_name": "document_case",
+      "id_prefix": "ds",
+      "description": "Case files grouping related documents (e.g. EOB + bill + paid receipt)",
+      "fields": [
+        { "name": "title", "kind": "string", "required": true, "description": "Case title" },
+        {
+          "name": "status",
+          "kind": "enum",
+          "values": ["open", "waiting", "resolved"],
+          "required": true,
+          "description": "Case resolution status"
+        },
+        { "name": "category", "kind": "string", "description": "Optional category (Medical, Home, Insurance, Tax)" },
+        { "name": "person", "kind": "reference", "collection": "people", "description": "Related household person" },
+        { "name": "opened_date", "kind": "timestamp", "description": "When the case started" },
+        { "name": "total_amount", "kind": "number", "description": "Optional total dollar amount" },
+        { "name": "notes", "kind": "string", "description": "Case notes" }
+      ]
     }
   ],
   "permissions": [
     "documents:write",
     "document_collections:write",
+    "document_rules:write",
+    "expected_documents:write",
+    "document_cases:write",
     "blobs:write",
     "blobs:read",
     "people:read",
@@ -91,12 +191,26 @@
   ],
   "ai": {
     "required": false,
-    "tiers": ["vision", "fast"],
-    "reason": "Reads uploaded PDFs and photos to classify document types and extract structured fields."
+    "tiers": ["vision", "fast", "smart"],
+    "reason": "Classifies uploaded PDFs and emails, extracts deadlines and tax metadata, and answers questions across your documents."
   },
-  "extensions": [],
+  "extensions": ["documents"],
   "pages": { "entry": "index.html" },
+  "surfaces": [
+    {
+      "id": "packet",
+      "display_name": "Shared document packet",
+      "page": "packet.html"
+    }
+  ],
   "handlers": [
+    {
+      "id": "intake",
+      "file": "handlers/intake.js",
+      "intake": {
+        "accepts": ["file", "email"]
+      }
+    },
     {
       "id": "classify",
       "file": "handlers/classify.js",
@@ -111,6 +225,18 @@
         "mime_types": ["application/pdf", "image/*"],
         "examples": ["dentist-bill.pdf", "charity-donation-2026.pdf", "warranty-receipt.jpg"]
       }
+    },
+    {
+      "id": "radar",
+      "file": "handlers/radar.js",
+      "schedule": "0 9 * * MON",
+      "from_pages": true
+    },
+    {
+      "id": "suggest-links",
+      "file": "handlers/suggest-links.js",
+      "triggers": [{ "collection": "documents", "on": ["update"] }],
+      "from_pages": true
     }
   ]
 }

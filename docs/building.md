@@ -30,12 +30,14 @@ patterns that fit most requests, and the mistakes agents make most.
      `/_homestead/ui.css`, `listAll()`, and live `watch()` across devices.
    - `receipt-tagger` — declares `receipts`, tags new records via a trigger
      handler using `receipts:extend`, and runs a handler from its page.
-4. **Build in a sandbox.** `create_sandbox`, then `sandbox_install`. Each
-   reinstall needs a higher `version`.
+4. **Build in a sandbox.** `create_sandbox`, then `sandbox_install` (which returns
+   a signed `preview_url`). For follow-up edits in the same sandbox, use
+   `sandbox_patch_files` (it automatically bumps the patch version and returns an
+   updated `preview_url`).
 5. **Prove it works on the sample data:**
    - `sandbox_run_handler` for every handler. Read the logs, not just the
      status.
-   - `sandbox_call` the API as the people it's for: `"as": "people/maya"`
+   - `sandbox_call` the API as the people it's for: `"as": "people/sam"`
      (a member) and `"as": "people/june"` (a guest), not just the admin.
    - `sandbox_preview` every page and open the link it returns. That page is
      signed in and talks to the sandbox.
@@ -129,3 +131,14 @@ To mesh two apps that already exist on the Homestead:
       needed.
 - [ ] The person saw the preview and the permission list.
 - [ ] `description` says in one sentence what the app does for the family.
+
+
+## Building One-Way Source Plugins (`kind: "source"`)
+
+Source plugins bring external data (emails, local folders, REST APIs, webhooks) into your Homestead through a strictly **one-way airlock**:
+
+- **Zero vault read access:** `homestead.records`, `homestead.links`, `homestead.blobs.readText`, and `homestead.ai` do not exist in the Source runtime.
+- **Allowlisted HTTPS & host-injected auth:** Declare exact hostnames in `capabilities.network.allow` and credentials in `capabilities.auth` (`none`, `api_key`, `basic`, `oauth2`). Never hardcode keys; the hub injects auth headers automatically.
+- **Large attachments:** Use `homestead.net.fetchToBlob(url, { mime_type, file_name, extract_json_base64? })` so large PDFs/images stream directly into content-addressed `blobs` without entering QuickJS memory.
+- **Universal `IngestItem` envelope:** Call `homestead.ingest.emit({ external_id, kind, title, text, blobs, data, group_key, source_url, hints })` (and `homestead.ingest.delete(external_id)` for removals).
+- **Offline sandbox testing:** Use `create_sandbox` → `sandbox_install_source` → `sandbox_test_source` (with `mock_http` / `mock_files` and `deliver_to_app`) → `validate_source` → `propose_source`. Reference examples are available via `get_example` (`source:gmail`, `source:folder-watcher`, `source:quick-drop`).

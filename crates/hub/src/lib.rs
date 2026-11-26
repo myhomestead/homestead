@@ -37,11 +37,15 @@ pub mod oauth;
 pub mod ops;
 pub mod pages;
 pub mod pairing;
+pub mod pipelines;
+pub mod preprocess;
 pub mod proposals;
 pub mod registry;
 pub mod runtime;
 pub mod sandboxes;
 pub mod serve;
+pub mod source_oauth;
+pub mod source_runtime;
 pub mod steward;
 pub mod surfaces;
 pub mod sync;
@@ -81,6 +85,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         steward::start(hub.clone());
         backups::start(hub.clone());
         inbox::start(hub.clone());
+        pipelines::start(hub.clone());
     }
     Router::new()
         .route(
@@ -91,6 +96,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/onboarding-events",
             get(auth::onboarding_events),
         )
+        .route("/v1/homestead/nav", get(auth::nav))
         .route("/v1/homestead/stats", get(auth::stats))
         .route("/v1/homestead/mesh", get(homestead_mesh))
         .route("/v1/homestead/backend-prompt", get(homestead_backend_prompt))
@@ -174,6 +180,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/backup-settings",
             get(backups::get_settings).patch(backups::set_settings),
         )
+        .route(
+            "/v1/homestead/app-storage-settings",
+            get(auth::get_app_storage_settings).patch(auth::set_app_storage_settings),
+        )
         .route("/v1/backups", get(backups::list))
         .route("/v1/changes", get(sync::changes))
         .route("/v1/access-log", get(sync::access_log))
@@ -225,7 +235,67 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .post(blobs::upload)
                 .layer(DefaultBodyLimit::max(homestead_core::blob::MAX_BLOB_BYTES)),
         )
-        .route("/v1/blobs/{id}", get(blobs::get).delete(blobs::delete))
+        .route("/v1/blobs:mergeToPdf", post(blobs::merge_to_pdf))
+        .route("/v1/blobs:splitPdf", post(blobs::split_pdf))
+        .route("/v1/blobs:exportZip", post(blobs::export_zip))
+        .route(
+            "/v1/blobs/{id}",
+            get(blobs::get).post(blobs::method).delete(blobs::delete),
+        )
+        .route("/v1/sources", get(pipelines::list_sources))
+        .route("/v1/sources/examples", get(pipelines::list_source_examples))
+        .route(
+            "/v1/sources:previewInstall",
+            post(pipelines::preview_source_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/sources:install",
+            post(pipelines::install_source).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/sources:installExample",
+            post(pipelines::install_source_example),
+        )
+        .route(
+            "/v1/sources/{id}",
+            get(pipelines::get_source).post(pipelines::source_action),
+        )
+        .route(
+            "/v1/pipelines",
+            get(pipelines::list_pipelines).post(pipelines::create_pipeline),
+        )
+        .route(
+            "/v1/pipelines/{id}",
+            get(pipelines::get_pipeline)
+                .patch(pipelines::update_pipeline)
+                .delete(pipelines::delete_pipeline)
+                .post(pipelines::pipeline_action),
+        )
+        .route(
+            "/v1/pipelines/{id}/secrets",
+            axum::routing::patch(pipelines::patch_pipeline_secrets),
+        )
+        .route(
+            "/v1/pipelines/{id}/oauth-status",
+            get(source_oauth::get_oauth_status),
+        )
+        .route(
+            "/v1/pipelines/{id}/runs",
+            get(pipelines::list_pipeline_runs),
+        )
+        .route(
+            "/v1/pipelines/{id}/runs/{run_id}",
+            post(pipelines::pipeline_run_action),
+        )
+        .route(
+            "/v1/pipelines/{id}/items",
+            get(pipelines::list_pipeline_items),
+        )
+        .route(
+            "/v1/ingest/{id}",
+            post(pipelines::receive_webhook)
+                .layer(DefaultBodyLimit::max(homestead_core::ingest::MAX_WEBHOOK_BODY_BYTES)),
+        )
         .route("/v1/shares", get(surfaces::list))
         .route(
             "/v1/shares/{id}",
@@ -883,6 +953,8 @@ struct ListQuery {
     order_by: Option<String>,
     #[serde(default)]
     show_deleted: bool,
+    search: Option<String>,
+    search_mode: Option<String>,
 }
 
 async fn list(
@@ -904,6 +976,8 @@ async fn list(
             order_by: q.order_by,
             show_deleted: q.show_deleted,
             owners: None,
+            search: q.search,
+            search_mode: q.search_mode,
         },
         schema_ver,
     )?;

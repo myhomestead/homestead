@@ -628,10 +628,10 @@ pub fn extract_github_tarball(gz_bytes: &[u8], rel_path: &str) -> Result<Files, 
     Ok(files)
 }
 
-pub(crate) async fn load_verified_bundle(
+async fn load_verified_entry_files(
     hub: &Hub,
     id: &str,
-) -> Result<(RegistryEntry, Files, Manifest), ApiError> {
+) -> Result<(RegistryEntry, Files), ApiError> {
     let (_sources, catalog) = load_catalog(hub).await?;
     let entry = catalog
         .apps
@@ -667,17 +667,31 @@ pub(crate) async fn load_verified_bundle(
         .await
         .map_err(|e| ApiError(Error::Internal(e.to_string())))??
     } else if source.github == DEFAULT_REGISTRY_REPO {
-        let example_id = source.path.strip_prefix("examples/").ok_or_else(|| {
-            ApiError(Error::invalid(format!(
-                "in-repo bundle \"{}\" must reference examples/<id>",
-                entry.id
-            )))
-        })?;
-        builtin_example_files(example_id).ok_or_else(|| {
-            ApiError(Error::NotFound(format!(
-                "built-in example \"{example_id}\" not found"
-            )))
-        })?
+        if entry.kind == "source" {
+            let source_id = source.path.strip_prefix("sources/").ok_or_else(|| {
+                ApiError(Error::invalid(format!(
+                    "in-repo source \"{}\" must reference sources/<id>",
+                    entry.id
+                )))
+            })?;
+            homestead_core::examples::source_example_files(source_id).ok_or_else(|| {
+                ApiError(Error::NotFound(format!(
+                    "built-in source \"{source_id}\" not found"
+                )))
+            })?
+        } else {
+            let example_id = source.path.strip_prefix("examples/").ok_or_else(|| {
+                ApiError(Error::invalid(format!(
+                    "in-repo bundle \"{}\" must reference examples/<id>",
+                    entry.id
+                )))
+            })?;
+            builtin_example_files(example_id).ok_or_else(|| {
+                ApiError(Error::NotFound(format!(
+                    "built-in example \"{example_id}\" not found"
+                )))
+            })?
+        }
     } else {
         return Err(ApiError(Error::invalid(format!(
             "external bundle \"{}\" is missing a pinned 40-character commit SHA",
@@ -693,6 +707,19 @@ pub(crate) async fn load_verified_bundle(
         ))));
     }
 
+    Ok((entry, files))
+}
+
+pub(crate) async fn load_verified_bundle(
+    hub: &Hub,
+    id: &str,
+) -> Result<(RegistryEntry, Files, Manifest), ApiError> {
+    let (entry, files) = load_verified_entry_files(hub, id).await?;
+    if entry.kind == "source" {
+        return Err(ApiError(Error::invalid(format!(
+            "\"{id}\" is a source plugin, not an app bundle"
+        ))));
+    }
     let manifest_bytes = files
         .get("manifest.json")
         .ok_or_else(|| ApiError(Error::invalid("the bundle needs a manifest.json")))?;
@@ -720,11 +747,21 @@ pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         .into_iter()
         .filter_map(|a| a.version.map(|v| (a.id, v)))
         .collect();
+    let installed_sources: HashMap<String, String> = hub
+        .store
+        .list_sources()?
+        .into_iter()
+        .map(|s| (s.id, s.version))
+        .collect();
 
     let mut apps_json = Vec::with_capacity(catalog.apps.len());
     for item in &catalog.apps {
         let entry = &item.entry;
-        let installed_version = installed.get(&entry.id).cloned();
+        let installed_version = if entry.kind == "source" {
+            installed_sources.get(&entry.id).cloned()
+        } else {
+            installed.get(&entry.id).cloned()
+        };
         let update_available = match (&installed_version, &entry.version) {
             (Some(inst), Some(avail)) => is_newer_version(inst, avail),
             _ => false,
@@ -781,7 +818,45 @@ pub async fn method(
     };
     match action {
         "preview" => {
-            let (entry, files, manifest) = load_verified_bundle(&hub, id).await?;
+            let (entry, files) = load_verified_entry_files(&hub, id).await?;
+            if entry.kind == "source" {
+                let preview = hub.store.preview_source_install(&files)?;
+                if preview.id != entry.id {
+                    return Err(ApiError(Error::invalid(format!(
+                        "source manifest id \"{}\" doesn't match registry id \"{}\"",
+                        preview.id, entry.id
+                    ))));
+                }
+                let mut val = serde_json::to_value(&preview)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "registry_entry".into(),
+                        json!({
+                            "id": entry.id,
+                            "kind": entry.kind,
+                            "author": entry.author,
+                            "category": entry.category,
+                            "source": entry.source,
+                            "bundle_sha256": entry.bundle_sha256,
+                            "homepage": entry.homepage,
+                        }),
+                    );
+                }
+                return ok_json(val);
+            }
+            let manifest_bytes = files
+                .get("manifest.json")
+                .ok_or_else(|| ApiError(Error::invalid("the bundle needs a manifest.json")))?;
+            let manifest = Manifest::parse(manifest_bytes)?;
+            manifest.validate(&files)?;
+            steward::validate_registry_policy(&manifest)?;
+            if manifest.id != entry.id {
+                return Err(ApiError(Error::invalid(format!(
+                    "bundle manifest id \"{}\" doesn't match registry id \"{}\"",
+                    manifest.id, entry.id
+                ))));
+            }
             let preview = hub.store.preview_install(&files)?;
             let existing_bound: HashSet<&str> = preview
                 .collections
@@ -819,6 +894,28 @@ pub async fn method(
             ok_json(val)
         }
         "install" => {
+            let (entry, files) = load_verified_entry_files(&hub, id).await?;
+            if entry.kind == "source" {
+                let installed = hub.store.install_source(&files, &who.path())?;
+                hub.store.log_auth(
+                    &who.path(),
+                    "source.install",
+                    &format!("{}@{}", installed.path, installed.version),
+                )?;
+                return ok_json(installed);
+            }
+            let manifest_bytes = files
+                .get("manifest.json")
+                .ok_or_else(|| ApiError(Error::invalid("the bundle needs a manifest.json")))?;
+            let manifest = Manifest::parse(manifest_bytes)?;
+            manifest.validate(&files)?;
+            steward::validate_registry_policy(&manifest)?;
+            if manifest.id != entry.id {
+                return Err(ApiError(Error::invalid(format!(
+                    "bundle manifest id \"{}\" doesn't match registry id \"{}\"",
+                    manifest.id, entry.id
+                ))));
+            }
             let parsed = crate::parse_json(&body)?;
             let resolutions: HashMap<String, CollectionResolution> =
                 match parsed.get("collection_resolutions") {
@@ -829,10 +926,10 @@ pub async fn method(
                         )))
                     })?,
                 };
-            let (_entry, files, _manifest) = load_verified_bundle(&hub, id).await?;
             let app = hub
                 .store
                 .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
+            crate::pages::refresh_app_ide_files(&hub, &app.id);
             hub.front_door.names_changed.notify_one();
             hub.store.log_auth(
                 &who.path(),

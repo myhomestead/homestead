@@ -149,6 +149,9 @@ Bundles are sent as JSON, with every file base64-encoded:
 | Preview an install | `POST /v1/apps:previewInstall` | admins |
 | Install or upgrade | `POST /v1/apps:install` | admins |
 | Sync schema update | `POST /v1/apps/{id}:syncSchema` | app itself or admins |
+| Preview disk sync | `POST /v1/apps/{id}:previewSyncFromDisk` | admins |
+| Sync manifest/snapshot from disk | `POST /v1/apps/{id}:syncFromDisk` | admins |
+| App storage folder settings | `GET/PATCH /v1/homestead/app-storage-settings` | admins (`PATCH` local-only) |
 | Versions | `GET /v1/apps/{id}/versions` | admins |
 | Roll back | `POST /v1/apps/{id}:rollback` `{"version": "1.0.0"}` | admins |
 | Export its data | `GET /v1/apps/{id}:exportData` | admins |
@@ -166,6 +169,16 @@ Bundles are sent as JSON, with every file base64-encoded:
   from every record through the normal change log; `"keep"` leaves them.
 - Agents don't install apps directly. They propose installs, and an admin
   approves them.
+- **Live on-disk storage:** Installed apps are materialized directly on disk in
+  your configured Apps folder (by default `~/Homestead Apps` when running
+  `homestead-hub`, configurable via `--apps-dir`, `HOMESTEAD_APPS_DIR`, or
+  `PATCH /v1/homestead/app-storage-settings`). Code edits (`.tsx`, `.ts`,
+  `.jsx`, `.js`, `.css`, `.html`, and `handlers/*.js`) take effect immediately,
+  and `.homestead/homestead.d.ts` + `tsconfig.json` are generated for each app.
+  Changes to `manifest.json` (permissions, collections, handlers, surfaces) wait
+  for admin review via `:previewSyncFromDisk` / `:syncFromDisk`. Agent Skills
+  and `AGENTS.md` / `CLAUDE.md` are automatically provisioned inside the Apps
+  folder under `.agents/skills/` and `.claude/skills/`.
 
 ## Handlers and Bridges
 

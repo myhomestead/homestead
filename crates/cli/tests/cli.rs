@@ -412,3 +412,22 @@ fn publish_generates_valid_registry_entry_with_exact_sha256() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn new_source_scaffolds_and_validates() {
+    let dir = temp_dir();
+    let src_dir = new_source(&dir, "my-api").unwrap();
+    assert!(new_source(&dir, "my-api").is_err(), "won't overwrite");
+    assert!(new_source(&dir, "Bad_Source").is_err());
+
+    let files = read_bundle(&src_dir).unwrap();
+    assert!(files.contains_key("manifest.json"));
+    assert!(files.contains_key("handlers/sync.js"));
+    let summary = validate(&files).unwrap();
+    assert!(!summary.is_empty(), "expected non-empty capability summary");
+    let manifest: serde_json::Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+    assert_eq!(manifest["kind"], "source");
+    assert_eq!(manifest["id"], "my-api");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+

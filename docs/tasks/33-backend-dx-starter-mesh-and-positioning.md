@@ -1,4 +1,4 @@
-# Task 22: Personal Backend DX Kit, Starter App Mesh & Positioning Rewrite
+# Task 33: Personal Backend DX Kit, Starter App Mesh & Positioning Rewrite
 
 Status: Done
 Depends on: [Task 19](./19-global-search-and-assistant-mcp.md), [Task 20](./20-universal-household-inbox.md), [Task 21](./21-prune-and-console-ia-overhaul.md)

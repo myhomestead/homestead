@@ -4,8 +4,10 @@ import {
   Copy,
   Download,
   FolderInput,
+  FolderOpen,
   HardDrive,
   KeyRound,
+  Loader2,
   Palette,
   RefreshCw,
   Save,
@@ -48,6 +50,11 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [folderExists, setFolderExists] = useState(false);
   const [savingInbox, setSavingInbox] = useState(false);
 
+  // Live Apps Folder (on-disk editing + Agent Skills)
+  const [appStorageSettings, setAppStorageSettings] = useState<any>(null);
+  const [appStorageFolder, setAppStorageFolder] = useState("");
+  const [savingAppStorage, setSavingAppStorage] = useState(false);
+
   // Backups
   const [backupSettings, setBackupSettings] = useState<any>(null);
   const [backupDir, setBackupDir] = useState("");
@@ -59,8 +66,9 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [events, setEvents] = useState<any[]>([]);
 
   const load = useCallback(async () => {
-    const [inboxRes, bkSettings, bkList, evRes] = await Promise.all([
+    const [inboxRes, appStorageRes, bkSettings, bkList, evRes] = await Promise.all([
       api<any>("GET", "homestead/inbox-settings").catch(() => null),
+      api<any>("GET", "homestead/app-storage-settings").catch(() => null),
       api<any>("GET", "homestead/backup-settings").catch(() => null),
       api<{ results?: any[] }>("GET", "backups").catch(() => ({ results: [] })),
       api<{ results?: any[] }>("GET", "auth-events").catch(() => ({ results: [] })),
@@ -69,6 +77,10 @@ export function SettingsView({ query: _query }: { query?: string }) {
       setWatchEnabled(Boolean(inboxRes.watched_folder_enabled));
       setWatchPath(inboxRes.watched_folder_path || "");
       setFolderExists(Boolean(inboxRes.folder_exists));
+    }
+    if (appStorageRes) {
+      setAppStorageSettings(appStorageRes);
+      setAppStorageFolder(appStorageRes.folder || "");
     }
     if (bkSettings) {
       setBackupSettings(bkSettings);
@@ -238,6 +250,106 @@ export function SettingsView({ query: _query }: { query?: string }) {
           </div>
         </CardContent>
       </Card>
+
+      {/* 1b. Live Apps Folder */}
+      {appStorageSettings && (
+        <Card>
+          <CardHeader>
+            <div className="flex items-center gap-2">
+              <FolderOpen className="size-4 text-primary" />
+              <CardTitle className="text-base">Apps folder</CardTitle>
+            </div>
+            <CardDescription>
+              Installed apps live directly in this folder on this computer so you can point coding
+              agents or editors straight at the code.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={appStorageFolder}
+                onChange={(e) => setAppStorageFolder(e.target.value)}
+                placeholder={appStorageSettings.default_folder || "~/Homestead Apps"}
+                className="flex-1 min-w-[240px] font-mono text-xs"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  copyText(appStorageSettings.folder || appStorageFolder, "Apps folder path copied")
+                }
+              >
+                <Copy className="mr-1.5 size-3.5" />
+                Copy path
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={savingAppStorage}
+                onClick={async () => {
+                  setSavingAppStorage(true);
+                  try {
+                    const res = await api<any>("PATCH", "homestead/app-storage-settings", {
+                      folder: appStorageFolder.trim(),
+                    });
+                    setAppStorageSettings(res || {});
+                    setAppStorageFolder(res?.folder || "");
+                    toast.success("Apps folder updated");
+                  } catch (e: any) {
+                    toast.error(e?.message || "Could not update apps folder");
+                  } finally {
+                    setSavingAppStorage(false);
+                  }
+                }}
+              >
+                {savingAppStorage && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
+                Save folder
+              </Button>
+              {appStorageSettings.is_custom && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={savingAppStorage}
+                  onClick={async () => {
+                    setSavingAppStorage(true);
+                    try {
+                      const res = await api<any>("PATCH", "homestead/app-storage-settings", {
+                        folder: "",
+                      });
+                      setAppStorageSettings(res || {});
+                      setAppStorageFolder(res?.folder || "");
+                      toast.success("Reset apps folder to default");
+                    } catch (e: any) {
+                      toast.error(e?.message || "Could not reset apps folder");
+                    } finally {
+                      setSavingAppStorage(false);
+                    }
+                  }}
+                >
+                  Reset
+                </Button>
+              )}
+            </div>
+            {Array.isArray(appStorageSettings.skills) && appStorageSettings.skills.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5">
+                <p className="text-xs font-medium text-foreground">
+                  Included Agent Skills (<code className="font-mono">.agents/skills/</code> &amp;{" "}
+                  <code className="font-mono">.claude/skills/</code>)
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {appStorageSettings.skills.map((s: string) => (
+                    <Badge key={s} variant="secondary" className="font-mono text-[11px]">
+                      {s}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {/* 2. Encrypted Backups */}
       <Card>

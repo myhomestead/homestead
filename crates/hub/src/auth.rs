@@ -142,6 +142,8 @@ pub struct Hub {
     pub front_door_policy: crate::frontdoor_policy::PolicyState,
     pub pairings: crate::pairing::DevicePairings,
     pub lan_https: crate::lan_https::LanHttps,
+    pub source_oauth: crate::source_oauth::SourceOAuthState,
+    pub pipelines: crate::pipelines::PipelineRunnerState,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
@@ -162,7 +164,7 @@ impl Hub {
         } else {
             crate::ai::SandboxAiMode::None
         };
-        Ok(Hub {
+        let hub = Hub {
             store,
             local_origin: Mutex::new(local_origin),
             lan_info: Mutex::new(None),
@@ -180,11 +182,15 @@ impl Hub {
             front_door_policy: Default::default(),
             pairings: Default::default(),
             lan_https: Default::default(),
+            source_oauth: Default::default(),
+            pipelines: Default::default(),
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
-        })
+        };
+        crate::pages::refresh_all_app_ide_files(&hub);
+        Ok(hub)
     }
 
     pub(crate) fn limiter_check(
@@ -930,6 +936,57 @@ pub async fn onboarding_events(State(hub): State<AppState>, Auth(who): Auth) -> 
     ok_json(hub.store.onboarding_events()?)
 }
 
+/// `GET /v1/homestead/nav`: lightweight household branding, caller role, and
+/// launchable apps for the in-app navigation bar (`sdk/js/homestead.js`).
+/// Accepts both person sessions and app page tokens (which act for a person).
+pub async fn nav(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: HeaderMap,
+) -> ApiResult {
+    let role = match &who {
+        Principal::Person { role, .. } => *role,
+        Principal::App {
+            person: Some((_, role)),
+            ..
+        } => *role,
+        Principal::Share { .. } => Role::Guest,
+        Principal::App { person: None, .. } => {
+            return Err(ApiError(Error::PermissionDenied(
+                "app tokens without a signed-in person cannot read household nav".into(),
+            )));
+        }
+    };
+    let mut apps = Vec::new();
+    if role != Role::Guest {
+        for a in hub.store.apps()? {
+            if a.version.is_some() {
+                let v = app_json(&hub, &a, false, &headers)?;
+                if v["has_pages"].as_bool().unwrap_or(false) {
+                    apps.push(json!({
+                        "id": a.id,
+                        "display_name": a.display_name,
+                        "url": v["url"],
+                        "description": v.get("description").cloned().unwrap_or(Value::Null),
+                    }));
+                }
+            }
+        }
+    }
+    let role_str = match role {
+        Role::Admin => "admin",
+        Role::Member => "member",
+        Role::Guest => "guest",
+    };
+    ok_json(json!({
+        "display_name": hub.store.setting("homestead_name")?,
+        "emblem": hub.store.homestead_emblem()?,
+        "accent_color": hub.store.homestead_accent_color()?,
+        "role": role_str,
+        "apps": apps,
+    }))
+}
+
 /// `GET /v1/homestead/stats`: counts for the overview (admins).
 pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
@@ -937,10 +994,16 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     for c in hub.store.collections()? {
         collections.insert(c.name.clone(), hub.store.count(&c.name)?.into());
     }
+    let pending_approvals = hub
+        .store
+        .app_approvals(Some("pending"))
+        .map(|v| v.len())
+        .unwrap_or(0);
     ok_json(json!({
         "collections": collections,
         "apps": hub.store.apps()?.len(),
         "open_proposals": hub.store.proposals(Some("open"), None)?.len(),
+        "pending_app_approvals": pending_approvals,
         "files": hub.store.blobs(None, 1000)?.len(),
     }))
 }
@@ -1338,11 +1401,35 @@ fn setup(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Homestead");
+    let next_emblem = match body.get("emblem") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("emblem must be a string")))?;
+            Some(homestead_core::validate_emblem(raw)?)
+        }
+    };
+    let next_accent = match body.get("accent_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("accent_color must be a string")))?;
+            Some(homestead_core::validate_accent_color(raw)?)
+        }
+    };
     let token = hub.store.complete_setup(
         homestead_name,
         field(body, "admin_id")?,
         field(body, "display_name")?,
     )?;
+    if let Some(emblem) = next_emblem {
+        hub.store.put_setting("homestead_emblem", emblem)?;
+    }
+    if let Some(accent) = next_accent {
+        hub.store.put_setting("homestead_accent_color", accent)?;
+    }
     *hub.setup_code.lock().expect("setup lock") = None;
     hub.store
         .log_auth("setup", "homestead.setup", &token.principal)?;
@@ -1479,6 +1566,13 @@ fn app_json(
         if let Some(ref m) = manifest {
             if let Some(ref rf) = m.remixed_from {
                 out["remixed_from"] = serde_json::to_value(rf)
+                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            }
+        }
+        if app.version.is_some() {
+            if let Ok(status) = hub.store.app_disk_status(&app.id) {
+                out["disk_path"] = status.disk_path.clone().into();
+                out["disk_status"] = serde_json::to_value(&status)
                     .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             }
         }
@@ -1642,6 +1736,7 @@ pub async fn install(
     let app = hub
         .store
         .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
+    crate::pages::refresh_app_ide_files(&hub, &app.id);
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
@@ -1802,9 +1897,37 @@ pub async fn app_method(
             let surface = field(&body, "surface")?;
             ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)
         }
-        Some((id, "syncSchema")) => sync_schema(&hub, &who, id, &body),
+        Some((id, "syncSchema")) => {
+            let res = sync_schema(&hub, &who, id, &body)?;
+            crate::pages::refresh_app_ide_files(&hub, id);
+            Ok(res)
+        }
+        Some((id, "previewSyncFromDisk")) => ok_json(hub.store.preview_sync_from_disk(id)?),
+        Some((id, "syncFromDisk")) => {
+            let resolutions: std::collections::HashMap<
+                String,
+                homestead_core::bindings::CollectionResolution,
+            > = match body.get("collection_resolutions") {
+                None | Some(Value::Null) => Default::default(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    ApiError(Error::invalid(format!(
+                        "collection_resolutions isn't valid: {e}"
+                    )))
+                })?,
+            };
+            let app = hub.store.sync_from_disk(id, &who.path(), &resolutions)?;
+            crate::pages::refresh_app_ide_files(&hub, &app.id);
+            hub.front_door.names_changed.notify_one();
+            hub.store.log_auth(
+                &who.path(),
+                "app.sync_from_disk",
+                &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
+            )?;
+            ok_json(app)
+        }
         Some((id, "rollback")) => {
             let app = hub.store.rollback_app(id, field(&body, "version")?)?;
+            crate::pages::refresh_app_ide_files(&hub, &app.id);
             hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
             ok_json(app)
         }
@@ -2283,6 +2406,7 @@ pub async fn install_example(
         ))));
     }
     let app = hub.store.install_app(&files, &who.path())?;
+    crate::pages::refresh_app_ide_files(&hub, &app.id);
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
         &who.path(),
@@ -2290,6 +2414,55 @@ pub async fn install_example(
         &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
     )?;
     ok_json(app)
+}
+
+/// `GET /v1/homestead/app-storage-settings`: active Apps folder and provisioned Agent Skills.
+pub async fn get_app_storage_settings(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    app_storage_settings_json(&hub)
+}
+
+fn app_storage_settings_json(hub: &Hub) -> ApiResult {
+    let active = hub.store.apps_dir();
+    let default = hub.store.default_apps_dir();
+    let saved = hub
+        .store
+        .setting(homestead_core::app_disk::APPS_DIR_SETTING)?
+        .filter(|s| !s.trim().is_empty());
+    let skills: Vec<&str> = homestead_core::skills::SKILLS.iter().map(|s| s.id).collect();
+    ok_json(json!({
+        "path": "homestead/app-storage-settings",
+        "folder": active.to_string_lossy(),
+        "default_folder": default.to_string_lossy(),
+        "is_custom": saved.is_some(),
+        "skills": skills,
+    }))
+}
+
+/// `PATCH /v1/homestead/app-storage-settings`: changes the live Apps folder (local admin only).
+pub async fn set_app_storage_settings(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    if let Some(v) = body.get("folder") {
+        let raw = if v.is_null() {
+            ""
+        } else {
+            v.as_str()
+                .ok_or_else(|| ApiError(Error::invalid("folder must be a string")))?
+        };
+        hub.store.set_apps_dir(Some(raw))?;
+        crate::pages::refresh_all_app_ide_files(&hub);
+        hub.store.log_auth(
+            &who.path(),
+            "app_storage_settings.update",
+            "homestead/app-storage-settings",
+        )?;
+    }
+    app_storage_settings_json(&hub)
 }
 
 pub async fn revoke_invite(

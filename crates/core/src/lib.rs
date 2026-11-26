@@ -12,6 +12,7 @@
 pub mod agent_tasks;
 pub mod ai;
 pub mod app;
+pub mod app_disk;
 pub mod auth;
 pub mod backup;
 pub mod bindings;
@@ -23,6 +24,7 @@ pub mod feed;
 pub mod filter;
 pub mod ids;
 pub mod inbox;
+pub mod ingest;
 pub mod lenses;
 pub mod merge;
 pub mod oauth;
@@ -32,6 +34,7 @@ pub mod schema;
 pub mod search;
 pub mod seed;
 pub mod share;
+pub mod skills;
 pub mod steward;
 pub mod store;
 pub mod timefmt;
@@ -41,6 +44,7 @@ pub use ai::{
     AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,
     CloudProviderConfig, LocalProviderConfig, TierAssignment, TierMap,
 };
+pub use app_disk::AppDiskStatus;
 pub use auth::{
     validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,
     OnboardingEvents, OnboardingInvite, OnboardingSession, Passkey, Principal, Role,
@@ -50,9 +54,15 @@ pub use bindings::{
     AppSchemaRecord, Binding, CollectionResolution, EvolutionTier, NewBinding, SchemaChange,
     SchemaDiff,
 };
-pub use blob::Blob;
+pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
 pub use inbox::{InboxItem, InboxSettings};
+pub use ingest::{
+    FinishSourceRun, IngestBlob, IngestHints, IngestItem, IngestedItemRecord, InstalledSource,
+    NewPipeline, Pipeline, SourceAuthStatus, SourceCapabilities, SourceConfigField,
+    SourceInstallPreview, SourceManifest, SourceRun, SourceSecrets, SourceSecretsPatch,
+    SourceTrigger, UpdatePipeline,
+};
 pub use lenses::{CollectionHistoryEntry, LensOp, LensStep, StoredLens};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use search::SearchHit;

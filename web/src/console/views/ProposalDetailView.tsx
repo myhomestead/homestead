@@ -366,6 +366,24 @@ export function OpsPreview({ ops }: { ops: any[] }) {
         if (op.op === "alter_collection") return <AlterCollectionCard key={idx} op={op} />;
         if (op.op === "upsert_binding") return <UpsertBindingPreview key={idx} preview={op} />;
         if (op.op === "sync_app_schema") return <SchemaMigrationPreview key={idx} preview={op} />;
+        if (op.op === "install_source") {
+          return (
+            <Card key={idx}>
+              <CardContent className="space-y-2 pt-5">
+                <p className="text-sm font-semibold text-foreground">
+                  Install one-way source: {op.display_name || op.id || ""} {op.version || ""}
+                </p>
+                {Array.isArray(op.capability_summary) && (
+                  <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+                    {op.capability_summary.map((x: string, i: number) => (
+                      <li key={i}>{x}</li>
+                    ))}
+                  </ul>
+                )}
+              </CardContent>
+            </Card>
+          );
+        }
         if (op.op === "install_app" && op.permissions) {
           return (
             <Card key={idx}>
@@ -548,6 +566,25 @@ export function ProposalDetailView({ id }: { id: string }) {
     }
     if (p.kind === "upsert_binding" && p.preview) {
       return <UpsertBindingPreview preview={p.preview} />;
+    }
+    if (p.kind === "source_install" && p.preview) {
+      return (
+        <Card>
+          <CardContent className="space-y-2 pt-5">
+            <p className="text-sm font-semibold text-foreground">
+              Install one-way source: {p.preview.display_name || p.preview.id || ""}{" "}
+              {p.preview.version || ""}
+            </p>
+            {Array.isArray(p.preview.capability_summary) && (
+              <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+                {p.preview.capability_summary.map((x: string, i: number) => (
+                  <li key={i}>{x}</li>
+                ))}
+              </ul>
+            )}
+          </CardContent>
+        </Card>
+      );
     }
     if (p.kind === "app_install" && p.preview && p.preview.permissions) {
       const colls: any[] = Array.isArray(p.preview.collections) ? p.preview.collections : [];

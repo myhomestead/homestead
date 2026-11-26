@@ -1,42 +1,29 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   Bot,
+  Cable,
   Database,
   DoorOpen,
-  FileText,
   Home,
   Inbox,
   LayoutDashboard,
   LayoutGrid,
   LogOut,
   Menu,
-  Moon,
   Search,
   Settings,
-  Sun,
   Users,
 } from "lucide-react";
-import { toast } from "sonner";
-import { api } from "@/lib/api";
-import { collectionIcon, title } from "@/lib/format";
-import { homesteadTitle, isDarkActive, setColorScheme } from "@/lib/theme";
+import { homesteadEmblem } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
+import { CommandPalette } from "./CommandPalette";
 import { DevicePairingBar } from "./DevicePairingBar";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import {
-  CommandDialog,
-  CommandEmpty,
-  CommandGroup,
-  CommandInput,
-  CommandItem,
-  CommandList,
-  CommandSeparator,
-} from "@/components/ui/command";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
 interface ConsoleShellProps {
@@ -45,66 +32,19 @@ interface ConsoleShellProps {
 }
 
 export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps) {
-  const { homestead, types, badges, online, hash, navigate, signOut } = useHomestead();
+  const { homestead, badges, online, hash, signOut } = useHomestead();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
-  const [cmdApps, setCmdApps] = useState<any[]>([]);
-  const [cmdQuery, setCmdQuery] = useState("");
-  const [searchHits, setSearchHits] = useState<any[]>([]);
 
   const path = (hash.startsWith("#") ? hash.slice(1) : hash).split("?")[0] || "/";
-  const brandTitle = homesteadTitle(homestead, "Homestead");
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCmdOpen((open) => !open);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  useEffect(() => {
-    if (!cmdOpen) {
-      setCmdQuery("");
-      setSearchHits([]);
-      return;
-    }
-    api<{ results?: any[] }>("GET", "apps")
-      .then((res) => setCmdApps((res.results || []).filter((a) => a.has_pages && a.url)))
-      .catch(() => setCmdApps([]));
-  }, [cmdOpen]);
-
-  useEffect(() => {
-    if (!cmdOpen) return;
-    const q = cmdQuery.trim();
-    if (q.length < 2) {
-      setSearchHits([]);
-      return;
-    }
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      api<{ results?: any[] }>("GET", `search?q=${encodeURIComponent(q)}&max_page_size=8`)
-        .then((res) => {
-          if (!cancelled) setSearchHits(res.results || []);
-        })
-        .catch(() => {
-          if (!cancelled) setSearchHits([]);
-        });
-    }, 150);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [cmdOpen, cmdQuery]);
+  const emblem = homesteadEmblem(homestead);
+  const homeName = (homestead?.display_name as string) || "Your Homestead";
 
   if (hideChrome) {
     return (
       <div className="min-h-dvh bg-background">
         <DevicePairingBar />
-        <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6">{children}</main>
+        <main>{children}</main>
       </div>
     );
   }
@@ -116,10 +56,9 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     return clean === path || (clean !== "/" && clean !== "/admin" && path.startsWith(clean + "/"));
   };
 
-  const dataCollections = types.filter((t) => t.name !== "people");
-
   const navItems = [
-    { href: "#/apps", label: "Apps", icon: LayoutGrid },
+    { href: "#/apps", label: "Apps", icon: LayoutGrid, badge: badges.approvals },
+    { href: "#/sources", label: "Sources", icon: Cable },
     { href: "#/ai", label: "AI & Agents", icon: Bot },
     { href: "#/people", label: "People and sharing", icon: Users },
     { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },
@@ -133,12 +72,20 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         <a
           href="#/admin"
           onClick={() => setMobileOpen(false)}
-          className="block rounded-lg transition-opacity hover:opacity-85"
+          className="flex items-center gap-2.5 rounded-xl transition-opacity duration-150 hover:opacity-85"
         >
-          <div className="truncate text-base font-semibold tracking-tight text-sidebar-foreground">
-            {brandTitle}
+          <span
+            aria-hidden="true"
+            className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-accent text-lg"
+          >
+            {emblem}
+          </span>
+          <div className="min-w-0">
+            <div className="truncate text-[15px] font-semibold tracking-tight text-sidebar-foreground">
+              {homeName}
+            </div>
+            <div className="text-[13px] text-muted-foreground">Admin console</div>
           </div>
-          <div className="text-xs text-muted-foreground">Admin console</div>
         </a>
       </div>
 
@@ -147,7 +94,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
           asChild
           variant="secondary"
           size="sm"
-          className="h-9 w-full justify-start gap-2 bg-card/90 px-2.5 text-xs font-medium text-foreground shadow-2xs hover:bg-accent"
+          className="h-9 w-full justify-start gap-2 bg-card/90 px-2.5 text-[13px] font-medium text-foreground shadow-2xs hover:bg-accent"
         >
           <a href="#/" onClick={() => setMobileOpen(false)}>
             <ArrowLeft className="size-3.5 text-primary" />
@@ -162,13 +109,13 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             setMobileOpen(false);
             setCmdOpen(true);
           }}
-          className="h-9 w-full justify-between bg-card/80 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+          className="h-9 w-full justify-between bg-card/80 px-2.5 text-[13px] font-normal text-muted-foreground hover:text-foreground"
         >
           <span className="flex items-center gap-2">
             <Search className="size-3.5" />
             Quick jump…
           </span>
-          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
             ⌘K
           </kbd>
         </Button>
@@ -180,7 +127,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             href="#/admin"
             onClick={() => setMobileOpen(false)}
             className={cn(
-              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
               isActive("#/admin")
                 ? "bg-primary/12 text-primary"
                 : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
@@ -194,7 +141,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             href="#/data"
             onClick={() => setMobileOpen(false)}
             className={cn(
-              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
               isActive("#/data")
                 ? "bg-primary/12 text-primary"
                 : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
@@ -205,7 +152,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
           </a>
 
           <div className="pt-4">
-            <div className="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <div className="px-2.5 pb-1.5 text-[13px] font-medium text-muted-foreground">
               Manage
             </div>
             <div className="space-y-0.5">
@@ -217,7 +164,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
                     href={href}
                     onClick={() => setMobileOpen(false)}
                     className={cn(
-                      "flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+                      "flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
                       active
                         ? "bg-primary/12 text-primary"
                         : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
@@ -228,7 +175,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
                       <span className="truncate">{label}</span>
                     </span>
                     {count ? (
-                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px]">
+                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px] tabular-nums">
                         {count}
                       </Badge>
                     ) : null}
@@ -241,7 +188,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
       </ScrollArea>
 
       <Separator />
-      <div className="flex items-center justify-between px-4 py-3 text-xs">
+      <div className="flex items-center justify-between px-4 py-3 text-[13px]">
         <div className="flex items-center gap-2 text-muted-foreground">
           <span
             className={cn(
@@ -257,7 +204,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
           variant="ghost"
           size="sm"
           onClick={signOut}
-          className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+          className="h-7 gap-1 px-2 text-[13px] text-muted-foreground hover:text-foreground"
         >
           <LogOut className="size-3.5" />
           Sign out
@@ -281,9 +228,10 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         >
           <Menu className="size-5" />
         </Button>
-        <a href="#/admin" className="truncate text-sm font-semibold text-foreground">
-          {brandTitle}
-          <span className="ml-1.5 text-xs font-normal text-muted-foreground">Admin</span>
+        <a href="#/admin" className="flex items-center gap-1.5 truncate text-sm font-semibold text-foreground">
+          <span aria-hidden="true">{emblem}</span>
+          <span className="truncate">{homeName}</span>
+          <span className="text-[13px] font-normal text-muted-foreground">Admin</span>
         </a>
         <div className="flex items-center gap-1">
           <Button
@@ -328,135 +276,8 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         </main>
       </div>
 
-      {/* Command Palette (⌘K) with live FTS5 record search */}
-      <CommandDialog open={cmdOpen} onOpenChange={setCmdOpen}>
-        <CommandInput
-          value={cmdQuery}
-          onValueChange={setCmdQuery}
-          placeholder="Search household records, apps, or collections…"
-        />
-        <CommandList>
-          <CommandEmpty>No matching records, apps, or actions.</CommandEmpty>
-          {searchHits.length > 0 && (
-            <>
-              <CommandGroup heading="Matching records">
-                {searchHits.map((hit) => (
-                  <CommandItem
-                    key={hit.path}
-                    value={`${hit.title} ${hit.collection} ${hit.snippet || ""}`}
-                    onSelect={() => {
-                      setCmdOpen(false);
-                      navigate(`#/r/${hit.collection}/${hit.id}`);
-                    }}
-                  >
-                    <FileText className="mr-2 size-4 shrink-0 text-primary" />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium">{hit.title}</div>
-                      <div className="truncate text-xs text-muted-foreground">
-                        {title(hit.collection)}
-                        {hit.snippet ? ` · ${hit.snippet}` : ""}
-                      </div>
-                    </div>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-              <CommandSeparator />
-            </>
-          )}
-          {cmdApps.length > 0 && (
-            <>
-              <CommandGroup heading="Apps">
-                {cmdApps.map((a) => (
-                  <CommandItem
-                    key={a.id}
-                    onSelect={() => {
-                      setCmdOpen(false);
-                      window.open(a.url, "_blank", "noopener");
-                    }}
-                  >
-                    <LayoutGrid className="mr-2 size-4" />
-                    <span>{a.display_name || a.id}</span>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-              <CommandSeparator />
-            </>
-          )}
-          <CommandGroup heading="Navigate">
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/"); }}>
-              <Home className="mr-2 size-4" />
-              Home Screen (Apps)
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/admin"); }}>
-              <LayoutDashboard className="mr-2 size-4" />
-              Admin Overview
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/data"); }}>
-              <Database className="mr-2 size-4" />
-              Data &amp; Mesh
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/apps"); }}>
-              <LayoutGrid className="mr-2 size-4" />
-              Apps &amp; Catalog
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/ai"); }}>
-              <Bot className="mr-2 size-4" />
-              AI &amp; Agents
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/people"); }}>
-              <Users className="mr-2 size-4" />
-              People and sharing
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/proposals"); }}>
-              <Inbox className="mr-2 size-4" />
-              Proposals
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/front-door"); }}>
-              <DoorOpen className="mr-2 size-4" />
-              Front door &amp; remote access
-            </CommandItem>
-            <CommandItem onSelect={() => { setCmdOpen(false); navigate("#/settings"); }}>
-              <Settings className="mr-2 size-4" />
-              Settings
-            </CommandItem>
-          </CommandGroup>
-
-          {dataCollections.length > 0 && (
-            <>
-              <CommandSeparator />
-              <CommandGroup heading="Your data">
-                {dataCollections.map((t) => (
-                  <CommandItem
-                    key={t.name}
-                    onSelect={() => {
-                      setCmdOpen(false);
-                      navigate(`#/c/${t.name}`);
-                    }}
-                  >
-                    <span className="mr-2">{collectionIcon(t.name)}</span>
-                    {title(t.name)}
-                  </CommandItem>
-                ))}
-              </CommandGroup>
-            </>
-          )}
-
-          <CommandSeparator />
-          <CommandGroup heading="Preferences">
-            <CommandItem
-              onSelect={() => {
-                setCmdOpen(false);
-                const next = isDarkActive() ? "light" : "dark";
-                setColorScheme(next, homestead);
-                toast(next === "dark" ? "Dark mode enabled" : "Light mode enabled");
-              }}
-            >
-              {isDarkActive() ? <Sun className="mr-2 size-4" /> : <Moon className="mr-2 size-4" />}
-              {isDarkActive() ? "Switch to Light Mode" : "Switch to Dark Mode"}
-            </CommandItem>
-          </CommandGroup>
-        </CommandList>
-      </CommandDialog>
+      {/* Shared Command Palette (⌘K) with live FTS5 search */}
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />
     </div>
   );
 }
