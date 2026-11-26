@@ -1,15 +1,17 @@
 import { useEffect, useState, type DragEvent, type FormEvent } from "react";
-import { ArrowLeft, Check, RotateCcw, Upload } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, RotateCcw, Upload } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { desktopBridge } from "@/lib/desktop-bridge";
 import { idFromName } from "@/lib/format";
 import {
+  ACCENT_PALETTE,
   applyTheme,
   DEFAULT_ACCENT_COLOR,
   DEFAULT_EMBLEM,
+  EMBLEM_OPTIONS,
 } from "@/lib/theme";
-import { AppearancePicker } from "@/components/shared/appearance-picker";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
+import { SetupLayout } from "../components/SetupLayout";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
@@ -21,8 +23,6 @@ interface SetupViewProps {
   initialRestore?: boolean;
   onComplete: () => Promise<void>;
 }
-
-const STEP_LABELS = ["Make it yours", "Apps", "AI", "Phone", "Backups"] as const;
 
 export function SetupView({
   setupCode,
@@ -42,6 +42,7 @@ export function SetupView({
   const [homesteadNameTouched, setHomesteadNameTouched] = useState(false);
   const [emblem, setEmblem] = useState(DEFAULT_EMBLEM);
   const [accent, setAccent] = useState(DEFAULT_ACCENT_COLOR);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
 
   const [recoveryKey, setRecoveryKey] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -50,7 +51,6 @@ export function SetupView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  // Live preview the chosen emblem & accent immediately during setup.
   useEffect(() => {
     applyTheme({
       display_name: homesteadName || "Your Homestead",
@@ -156,245 +156,286 @@ export function SetupView({
     }
   };
 
-  return (
-    <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-4 py-8 sm:py-10">
-      <div className="w-full max-w-xl space-y-5">
-        {/* Stepper (only in fresh setup mode) */}
-        {mode === "setup" && (
-          <div className="flex items-center gap-2" aria-label="Setup steps">
-            {STEP_LABELS.map((label, idx) => {
-              const stepNum = idx + 1;
-              const active = stepNum === 1;
-              return (
-                <div
-                  key={label}
-                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium ${
-                    active
-                      ? "border-primary bg-primary/10 text-primary"
-                      : "border-border bg-muted/40 text-muted-foreground"
-                  }`}
-                >
-                  <span className="flex size-4 items-center justify-center rounded-full bg-background text-[10px] font-semibold">
-                    {stepNum}
-                  </span>
-                  <span className="hidden sm:inline">{label}</span>
-                </div>
-              );
-            })}
+  if (mode === "restore") {
+    return (
+      <SetupLayout
+        step={null}
+        emblem={<RotateCcw className="size-5 text-primary" />}
+        title="Restore from a backup"
+        subtitle="Bring back your household's apps, files, and people from an encrypted backup."
+      >
+        <form onSubmit={handleRestore} className="space-y-5">
+          {!setupCode && (
+            <div className="space-y-1.5">
+              <Label htmlFor="restore-code" className="text-sm font-medium">
+                Setup code
+              </Label>
+              <Input
+                id="restore-code"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                autoComplete="off"
+                className="h-11 text-[15px]"
+                required
+              />
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <Label htmlFor="backup-file" className="text-sm font-medium">
+              Backup file
+            </Label>
+            <label
+              htmlFor="backup-file"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={handleDrop}
+              className={cn(
+                "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-6 text-center text-sm transition-[background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                dragOver
+                  ? "border-primary bg-accent/60"
+                  : "border-border bg-muted/35 hover:border-primary/45",
+              )}
+            >
+              <Upload className="size-5 text-muted-foreground" />
+              {file ? (
+                <span className="font-medium text-foreground">{file.name}</span>
+              ) : usePendingDesktopFile && pendingRestoreName ? (
+                <span className="font-medium text-foreground">{pendingRestoreName}</span>
+              ) : (
+                <span className="text-muted-foreground">
+                  Drop a .hsbackup file here, or click to browse
+                </span>
+              )}
+              <input
+                id="backup-file"
+                type="file"
+                accept=".hsbackup"
+                className="sr-only"
+                onChange={(e) => {
+                  const picked = e.target.files?.[0] || null;
+                  if (picked) {
+                    setFile(picked);
+                    setUsePendingDesktopFile(false);
+                  }
+                }}
+              />
+            </label>
           </div>
-        )}
 
-        <div className="flex flex-col items-center text-center">
-          <div
-            className="mb-3 flex size-14 items-center justify-center rounded-2xl text-2xl shadow-xs transition-colors"
-            style={{ backgroundColor: `${accent}1f`, border: `1px solid ${accent}40` }}
-          >
-            {mode === "setup" ? emblem : <RotateCcw className="size-6 text-primary" />}
+          <div className="space-y-1.5">
+            <Label htmlFor="recovery-key" className="text-sm font-medium">
+              Recovery key
+            </Label>
+            <Input
+              id="recovery-key"
+              value={recoveryKey}
+              onChange={(e) => setRecoveryKey(e.target.value)}
+              autoComplete="off"
+              placeholder="XXXX-XXXX-XXXX-…"
+              className="h-11 font-mono text-sm"
+              required
+            />
           </div>
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            {mode === "setup" ? "Make your Homestead yours" : "Restore a backup"}
-          </h1>
-          <p className="mt-1 max-w-md text-sm text-muted-foreground">
-            {mode === "setup"
-              ? "Everything stays privately on this computer — no cloud accounts or subscriptions."
-              : "Bring back your household's data, files, apps, and people from an encrypted backup."}
-          </p>
-        </div>
 
-        <Card>
-          <CardHeader className="sr-only">
-            <CardTitle>{mode === "setup" ? "Setup" : "Restore"}</CardTitle>
-            <CardDescription>First-time Homestead setup</CardDescription>
-          </CardHeader>
-          <CardContent className="pt-6">
-            {mode === "setup" ? (
-              <form onSubmit={handleSetup} className="space-y-5">
-                {!setupCode && (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="setup-code">Setup code</Label>
-                    <Input
-                      id="setup-code"
-                      value={code}
-                      onChange={(e) => setCode(e.target.value)}
-                      autoComplete="off"
-                      required
-                    />
-                    <p className="text-xs text-muted-foreground">
-                      Shown in the terminal when your Homestead first started.
-                    </p>
-                  </div>
-                )}
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
 
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="admin-name">Your name</Label>
-                    <Input
-                      id="admin-name"
-                      value={name}
-                      onChange={(e) => setName(e.target.value)}
-                      placeholder="Alex"
-                      required
-                      autoFocus
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label htmlFor="homestead-name">Homestead name</Label>
-                    <Input
-                      id="homestead-name"
-                      value={homesteadNameTouched ? homesteadName : ""}
-                      onChange={(e) => {
-                        setHomesteadNameTouched(true);
-                        setHomesteadName(e.target.value);
-                      }}
-                      placeholder={suggestedHomeName}
-                    />
-                  </div>
-                </div>
-
-                <AppearancePicker
-                  emblem={emblem}
-                  accent={accent}
-                  onChange={({ emblem: e, accent: a }) => {
-                    setEmblem(e);
-                    setAccent(a);
-                  }}
-                />
-
-                {/* Live Home Screen preview pill */}
-                <div className="flex items-center justify-between rounded-xl border border-border bg-muted/35 px-3.5 py-2.5 text-sm">
-                  <span className="flex items-center gap-2 font-semibold text-foreground">
-                    <span className="text-lg">{emblem}</span>
-                    <span>{effectiveHomeName}</span>
-                  </span>
-                  <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                    <Check className="size-3.5 text-primary" />
-                    Live preview
-                  </span>
-                </div>
-
-                {error && (
-                  <Alert variant="destructive">
-                    <AlertDescription>{error}</AlertDescription>
-                  </Alert>
-                )}
-
-                <Button type="submit" className="w-full" disabled={busy || !name.trim()}>
-                  {busy ? "Setting up…" : "Continue"}
-                </Button>
-              </form>
-            ) : (
-              <form onSubmit={handleRestore} className="space-y-4">
-                {!setupCode && (
-                  <div className="space-y-1.5">
-                    <Label htmlFor="restore-code">Setup code</Label>
-                    <Input
-                      id="restore-code"
-                      value={code}
-                      onChange={(e) => setCode(e.target.value)}
-                      autoComplete="off"
-                      required
-                    />
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="backup-file">Backup file (.hsbackup)</Label>
-                  <label
-                    htmlFor="backup-file"
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOver(true);
-                    }}
-                    onDragLeave={() => setDragOver(false)}
-                    onDrop={handleDrop}
-                    className={`flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed p-5 text-center text-sm transition-colors ${
-                      dragOver
-                        ? "border-primary bg-primary/10"
-                        : "border-border bg-muted/30 hover:border-primary/40"
-                    }`}
-                  >
-                    <Upload className="size-5 text-muted-foreground" />
-                    {file ? (
-                      <span className="font-medium text-foreground">{file.name}</span>
-                    ) : usePendingDesktopFile && pendingRestoreName ? (
-                      <span className="font-medium text-foreground">{pendingRestoreName}</span>
-                    ) : (
-                      <span className="text-muted-foreground">
-                        Drop a <code className="font-mono text-xs">.hsbackup</code> file here or click to choose
-                      </span>
-                    )}
-                    <input
-                      id="backup-file"
-                      type="file"
-                      accept=".hsbackup"
-                      className="sr-only"
-                      onChange={(e) => {
-                        const picked = e.target.files?.[0] || null;
-                        if (picked) {
-                          setFile(picked);
-                          setUsePendingDesktopFile(false);
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="recovery-key">Recovery key</Label>
-                  <Input
-                    id="recovery-key"
-                    value={recoveryKey}
-                    onChange={(e) => setRecoveryKey(e.target.value)}
-                    autoComplete="off"
-                    placeholder="XXXX-XXXX-XXXX-…"
-                    className="font-mono"
-                    required
-                  />
-                </div>
-
-                {error && (
-                  <Alert variant="destructive">
-                    <AlertDescription>{error}</AlertDescription>
-                  </Alert>
-                )}
-
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => {
-                      setError("");
-                      setMode("setup");
-                    }}
-                  >
-                    <ArrowLeft className="mr-1.5 size-4" />
-                    Back
-                  </Button>
-                  <Button type="submit" className="flex-1" disabled={busy}>
-                    {busy ? "Restoring…" : "Restore backup"}
-                  </Button>
-                </div>
-              </form>
-            )}
-          </CardContent>
-        </Card>
-
-        {mode === "setup" && (
-          <p className="text-center text-sm text-muted-foreground">
-            Moving from another computer?{" "}
-            <button
+          <div className="flex items-center gap-3 pt-1">
+            <Button
               type="button"
+              variant="ghost"
               onClick={() => {
                 setError("");
-                setMode("restore");
+                setMode("setup");
               }}
-              className="font-medium text-primary underline underline-offset-4 hover:opacity-80"
             >
-              Restore from a backup
-            </button>
-          </p>
+              <ArrowLeft className="mr-1.5 size-4" />
+              Back
+            </Button>
+            <Button type="submit" className="h-11 flex-1 text-[15px]" disabled={busy}>
+              {busy ? "Restoring…" : "Restore backup"}
+            </Button>
+          </div>
+        </form>
+      </SetupLayout>
+    );
+  }
+
+  return (
+    <SetupLayout
+      step={1}
+      emblem={emblem}
+      onEmblemClick={() => setCustomizeOpen((prev) => !prev)}
+      emblemAriaLabel="Customize Homestead emblem and color"
+      title="Set up your Homestead"
+      subtitle="Private family apps on this computer. No cloud accounts needed."
+      footer={
+        <>
+          <span>Moving from another computer?</span>
+          <button
+            type="button"
+            onClick={() => {
+              setError("");
+              setMode("restore");
+            }}
+            className="font-medium text-foreground underline decoration-border underline-offset-4 transition-colors duration-150 hover:text-primary hover:decoration-primary"
+          >
+            Restore from a backup
+          </button>
+        </>
+      }
+    >
+      <form onSubmit={handleSetup} className="space-y-5">
+        {!setupCode && (
+          <div className="space-y-1.5">
+            <Label htmlFor="setup-code" className="text-sm font-medium">
+              Setup code
+            </Label>
+            <Input
+              id="setup-code"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              autoComplete="off"
+              className="h-11 text-[15px]"
+              required
+            />
+            <p className="text-[13px] text-muted-foreground">
+              Shown in the terminal when your Homestead started.
+            </p>
+          </div>
         )}
-      </div>
-    </div>
+
+        <div className="space-y-2">
+          <Label htmlFor="admin-name" className="text-sm font-medium text-foreground">
+            Your first name
+          </Label>
+          <Input
+            id="admin-name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Alex"
+            className="h-12 text-[15px]"
+            required
+            autoFocus
+          />
+
+          <div className="flex items-center justify-between gap-2 pt-0.5 text-[13px] text-muted-foreground">
+            <span className="truncate">
+              Calling it <span className="font-medium text-foreground">{effectiveHomeName}</span>
+            </span>
+            <button
+              type="button"
+              aria-expanded={customizeOpen}
+              onClick={() => setCustomizeOpen((prev) => !prev)}
+              className="inline-flex shrink-0 items-center gap-1 font-medium text-primary transition-opacity duration-150 hover:opacity-80"
+            >
+              <span>Customize</span>
+              <ChevronDown
+                className={cn(
+                  "size-3.5 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                  customizeOpen && "rotate-180",
+                )}
+              />
+            </button>
+          </div>
+        </div>
+
+        {/* Optional personalization — kept out of the way until asked */}
+        {customizeOpen && (
+          <div className="hs-panel-enter space-y-3.5 border-t border-border/80 pt-3.5">
+            <div className="space-y-1.5">
+              <Label htmlFor="homestead-name" className="text-sm font-medium">
+                Homestead name
+              </Label>
+              <Input
+                id="homestead-name"
+                value={homesteadNameTouched ? homesteadName : ""}
+                onChange={(e) => {
+                  setHomesteadNameTouched(true);
+                  setHomesteadName(e.target.value);
+                }}
+                placeholder={suggestedHomeName}
+                className="h-10 text-sm"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-sm font-medium text-foreground">Icon</span>
+              <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Homestead icon">
+                {EMBLEM_OPTIONS.map((emoji) => {
+                  const active = emblem === emoji;
+                  return (
+                    <button
+                      key={emoji}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      aria-label={`Icon ${emoji}`}
+                      onClick={() => setEmblem(emoji)}
+                      className={cn(
+                        "flex size-9 items-center justify-center rounded-xl text-lg transition-[background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                        active
+                          ? "bg-accent ring-2 ring-primary"
+                          : "bg-muted/50 hover:bg-muted",
+                      )}
+                    >
+                      {emoji}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-sm font-medium text-foreground">Color</span>
+              <div className="flex flex-wrap items-center gap-2.5" role="radiogroup" aria-label="Accent color">
+                {ACCENT_PALETTE.map((preset) => {
+                  const active = accent.toLowerCase() === preset.hex;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      aria-label={preset.label}
+                      title={preset.label}
+                      onClick={() => setAccent(preset.hex)}
+                      className={cn(
+                        "flex size-7 items-center justify-center rounded-full text-white transition-[transform,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                        active && "ring-2 ring-foreground/80 ring-offset-2 ring-offset-card",
+                      )}
+                      style={{ backgroundColor: preset.hex }}
+                    >
+                      {active && <Check className="size-3.5 stroke-[2.75]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        <Button
+          type="submit"
+          className="h-11 w-full text-[15px] font-medium"
+          disabled={busy || !name.trim()}
+        >
+          {busy ? "Creating your Homestead…" : "Continue"}
+        </Button>
+      </form>
+    </SetupLayout>
   );
 }

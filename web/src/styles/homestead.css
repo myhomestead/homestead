@@ -372,7 +372,21 @@
 
 .hs-panel-enter {
   @media (prefers-reduced-motion: no-preference) {
-    animation: hs-panel-enter 220ms cubic-bezier(0.16, 1, 0.3, 1);
+    animation: hs-panel-enter 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+.hs-setup-canvas {
+  background-image: radial-gradient(
+    75% 420px at 50% -110px,
+    color-mix(in srgb, var(--accent) 13%, transparent),
+    transparent 74%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hs-panel-enter {
+    animation: none;
   }
 }
 

@@ -271,23 +271,21 @@ export function AgentConnectPanel({
               <Sparkles className="size-4 text-primary" />
               <span className="font-medium text-foreground">ChatGPT</span>
               {chatgptSharing ? (
-                <Badge variant={defaultAgent === "chatgpt" ? "default" : "secondary"}>
-                  {defaultAgent === "chatgpt" ? "Active assistant" : "Connected"}
-                </Badge>
+                <span className="text-[13px] font-medium text-primary">
+                  {defaultAgent === "chatgpt" ? "Active" : "Connected"}
+                </span>
               ) : chatgptConnected ? (
-                <Badge variant="secondary">Plan usage off</Badge>
-              ) : (
-                <Badge variant="outline">1-click OAuth</Badge>
-              )}
+                <span className="text-[13px] text-muted-foreground">Plan usage off</span>
+              ) : null}
             </div>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-sm text-muted-foreground">
               {chatgptSharing
                 ? chatgptEmail
-                  ? `Signed in as ${chatgptEmail}. Powers App Studio and smart app features automatically.`
-                  : "Connected with your ChatGPT plan. Powers App Studio and smart app features automatically."
+                  ? `Signed in as ${chatgptEmail}. Powers App Studio automatically.`
+                  : "Connected with your ChatGPT plan. Powers App Studio automatically."
                 : chatgptConnected
                   ? "Signed in, but 'Use your ChatGPT plan' is off. Enable it to build apps in one click."
-                  : "Sign in with your ChatGPT Plus or Pro account — no API keys or terminal setup."}
+                  : "Sign in with your ChatGPT Plus or Pro account. No API keys needed."}
             </p>
           </div>
 
@@ -374,7 +372,7 @@ export function AgentConnectPanel({
             <AlertTitle>Finish signing in in the ChatGPT tab</AlertTitle>
             <AlertDescription className="space-y-1">
               <p>
-                Approve &ldquo;Use your ChatGPT plan&rdquo; when prompted — this page updates
+                Approve &ldquo;Use your ChatGPT plan&rdquo; when prompted. This page updates
                 automatically as soon as you finish.
               </p>
               {siwcStatus.url && (
@@ -484,15 +482,15 @@ export function AgentConnectPanel({
             />
             <span>
               {connectedMcpCount > 0
-                ? `Claude / MCP connected (${connectedMcpCount}) — show MCP address`
+                ? `Claude or MCP connected (${connectedMcpCount}). Show MCP address`
                 : "Prefer Claude, Cursor, or another MCP assistant?"}
             </span>
           </Button>
         </CollapsibleTrigger>
         <CollapsibleContent className="mt-2 space-y-2.5 rounded-xl border border-border bg-muted/30 p-3.5 text-sm">
-          <p className="text-xs text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground">
             Add your Homestead MCP address in <strong>Claude</strong> (Settings → Connectors),{" "}
-            <strong>Cursor</strong>, or <strong>Claude Code</strong> — it connects via OAuth with no
+            <strong>Cursor</strong>, or <strong>Claude Code</strong>. It connects via OAuth with no
             API key.
           </p>
           <div className="flex flex-wrap items-center gap-2">
