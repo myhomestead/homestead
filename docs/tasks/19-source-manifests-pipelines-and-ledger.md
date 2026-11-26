@@ -1,6 +1,6 @@
 # Task 19: Source Manifests, App Intake Declarations, Pipeline Ledger & Secret Sidecar
 
-Status: Todo
+Status: Done
 Depends on: [Task 10](./10-app-security-and-undo.md), [Task 15](./15-homestead-ai-service.md), [Task 18](./18-schema-lenses-and-unified-proposals.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md)
 

@@ -143,6 +143,13 @@ pub struct Pages {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct IntakeConfig {
+    /// Envelope kinds this intake handler accepts (e.g. `"file"`, `"email"`).
+    pub accepts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Handler {
     pub id: String,
     pub file: String,
@@ -154,6 +161,9 @@ pub struct Handler {
     /// Whether the app's pages may run it for the signed-in person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_pages: bool,
+    /// Optional ingestion intake declaration so pipelines can deliver items here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<IntakeConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -201,7 +211,7 @@ pub(crate) fn check_file_path(path: &str) -> Result<()> {
     }
 }
 
-fn check_semver(v: &str) -> Result<()> {
+pub(crate) fn check_semver(v: &str) -> Result<()> {
     let parts: Vec<&str> = v.split('.').collect();
     let ok = parts.len() == 3
         && parts
@@ -352,6 +362,35 @@ impl Manifest {
                     )));
                 }
             }
+            if let Some(intake) = &h.intake {
+                if intake.accepts.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "handler {} intake.accepts must list at least one kind",
+                        h.id
+                    )));
+                }
+                let mut seen_kinds = BTreeSet::new();
+                for kind in &intake.accepts {
+                    let valid = !kind.is_empty()
+                        && kind.len() <= 32
+                        && kind.starts_with(|c: char| c.is_ascii_lowercase())
+                        && kind
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+                    if !valid {
+                        return Err(Error::invalid(format!(
+                            "handler {} intake kind \"{kind}\" must be 1-32 lowercase letters, digits, _ or - starting with a letter",
+                            h.id
+                        )));
+                    }
+                    if !seen_kinds.insert(kind.as_str()) {
+                        return Err(Error::invalid(format!(
+                            "handler {} intake.accepts lists \"{kind}\" more than once",
+                            h.id
+                        )));
+                    }
+                }
+            }
         }
         for s in &self.surfaces {
             ids::validate(&s.id)?;
@@ -451,6 +490,13 @@ impl Manifest {
                         .map(|o| format!("{o}d"))
                         .collect::<Vec<_>>()
                         .join(" or ")
+                ));
+            }
+            if let Some(intake) = &h.intake {
+                out.push(format!(
+                    "Receive imported {} items via \"{}\"",
+                    intake.accepts.join(" or "),
+                    h.id
                 ));
             }
         }
@@ -723,6 +769,12 @@ impl Store {
             params![b64(key.as_bytes())],
         )?;
         Ok(key)
+    }
+
+    /// Signs a canonical bundle digest with this Homestead's Ed25519 key.
+    pub(crate) fn sign_bundle_digest(&self, digest: &str) -> Result<String> {
+        let key = self.signing_key()?;
+        Ok(b64(key.sign(digest.as_bytes()).to_bytes().as_slice()))
     }
 
     /// The public key browsers use to check app code, as base64.

@@ -262,6 +262,7 @@ pub fn publish_bundle(dir: &Path, opts: &PublishOptions) -> Result<PublishOutput
             .iter()
             .map(|c| c.name.clone())
             .collect(),
+        emits: Vec::new(),
         homepage: Some(format!("https://github.com/{}", opts.github)),
         links: None,
     };

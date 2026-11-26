@@ -58,6 +58,8 @@ pub struct RegistryEntry {
     pub permissions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emits: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homepage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,9 +311,42 @@ pub fn validate_entry(entry: &RegistryEntry) -> Result<()> {
                 )));
             }
         }
+        "source" => {
+            let _version = entry
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    Error::invalid(format!("source entry \"{}\" needs a version", entry.id))
+                })?;
+            let source = entry.source.as_ref().ok_or_else(|| {
+                Error::invalid(format!("source entry \"{}\" needs a source", entry.id))
+            })?;
+            validate_github_repo(&source.github)?;
+            validate_rel_path(&source.path)?;
+            if source.github != DEFAULT_REGISTRY_REPO {
+                let commit = source.commit.as_deref().ok_or_else(|| {
+                    Error::invalid(format!(
+                        "external source \"{}\" must pin a 40-character commit SHA",
+                        entry.id
+                    ))
+                })?;
+                validate_commit_sha(commit)?;
+            } else if let Some(ref commit) = source.commit {
+                validate_commit_sha(commit)?;
+            }
+            let sha = entry.bundle_sha256.as_deref().ok_or_else(|| {
+                Error::invalid(format!(
+                    "source entry \"{}\" needs bundle_sha256",
+                    entry.id
+                ))
+            })?;
+            validate_sha256(sha)?;
+        }
         other => {
             return Err(Error::invalid(format!(
-                "registry entry \"{}\" has unknown kind \"{other}\"; expected \"bundle\" or \"native\"",
+                "registry entry \"{}\" has unknown kind \"{other}\"; expected \"bundle\", \"source\", or \"native\"",
                 entry.id
             )));
         }
@@ -633,6 +668,7 @@ pub fn builtin_index() -> RegistryIndex {
                 .iter()
                 .map(|c| c.name.clone())
                 .collect(),
+            emits: Vec::new(),
             homepage: Some(format!(
                 "https://github.com/{DEFAULT_REGISTRY_REPO}/tree/main/examples/{app_id}"
             )),

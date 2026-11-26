@@ -74,6 +74,7 @@ fn main() {
                     | "--summary"
                     | "--path"
                     | "--out"
+                    | "--kind"
             ) {
                 skip = true;
                 continue;
@@ -123,13 +124,17 @@ fn main() {
         Some("new") => {
             let id = positional
                 .get(1)
-                .unwrap_or_else(|| fail("new needs an app id, like chores"));
-            let root = match flag("--from") {
-                Some(example) => new_from_example(&PathBuf::from("."), id, &example),
-                None => new_app(&PathBuf::from("."), id),
+                .unwrap_or_else(|| fail("new needs an id, like chores"));
+            let root = if flag("--kind").as_deref() == Some("source") {
+                homestead_cli::new_source(&PathBuf::from("."), id)
+            } else {
+                match flag("--from") {
+                    Some(example) => new_from_example(&PathBuf::from("."), id, &example),
+                    None => new_app(&PathBuf::from("."), id),
+                }
             }
             .unwrap_or_else(|e| fail(e));
-            println!("Made {}. Next: cd {id} && homestead dev", root.display());
+            println!("Made {}. Next: cd {id} && homestead validate", root.display());
         }
         Some("validate") => {
             let files = read_bundle(&dir(1)).unwrap_or_else(|e| fail(e));

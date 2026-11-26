@@ -1,6 +1,6 @@
 # Task 25: Flagship Documents App — Universal Intake, FTS5 Search, Review Queue, Threads & Guest Packets
 
-Status: Todo
+Status: Done
 Depends on: [Task 22](./22-builtin-sources-folder-gmail-and-drop.md), [Task 23](./23-pipelines-console-ui-and-registry.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md)
 

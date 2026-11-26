@@ -131,3 +131,14 @@ To mesh two apps that already exist on the Homestead:
       needed.
 - [ ] The person saw the preview and the permission list.
 - [ ] `description` says in one sentence what the app does for the family.
+
+
+## Building One-Way Source Plugins (`kind: "source"`)
+
+Source plugins bring external data (emails, local folders, REST APIs, webhooks) into your Homestead through a strictly **one-way airlock**:
+
+- **Zero vault read access:** `homestead.records`, `homestead.links`, `homestead.blobs.readText`, and `homestead.ai` do not exist in the Source runtime.
+- **Allowlisted HTTPS & host-injected auth:** Declare exact hostnames in `capabilities.network.allow` and credentials in `capabilities.auth` (`none`, `api_key`, `basic`, `oauth2`). Never hardcode keys; the hub injects auth headers automatically.
+- **Large attachments:** Use `homestead.net.fetchToBlob(url, { mime_type, file_name, extract_json_base64? })` so large PDFs/images stream directly into content-addressed `blobs` without entering QuickJS memory.
+- **Universal `IngestItem` envelope:** Call `homestead.ingest.emit({ external_id, kind, title, text, blobs, data, group_key, source_url, hints })` (and `homestead.ingest.delete(external_id)` for removals).
+- **Offline sandbox testing:** Use `create_sandbox` → `sandbox_install_source` → `sandbox_test_source` (with `mock_http` / `mock_files` and `deliver_to_app`) → `validate_source` → `propose_source`. Reference examples are available via `get_example` (`source:gmail`, `source:folder-watcher`, `source:quick-drop`).

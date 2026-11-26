@@ -1,6 +1,6 @@
 # Task 29: Hybrid Semantic Search (`embed` Tier) & Human-Readable 20-Year Archive Export
 
-Status: Todo
+Status: Done
 Depends on: [Task 15](./15-homestead-ai-service.md), [Task 25](./25-flagship-documents-app-intake-fts-and-packets.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md), [`docs/app-ai-service.md`](../app-ai-service.md)
 

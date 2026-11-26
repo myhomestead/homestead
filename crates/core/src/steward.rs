@@ -441,6 +441,92 @@ pub fn review(manifest: &Manifest, files: &Files) -> Vec<Note> {
     notes
 }
 
+/// Static security review for a one-way Source plugin bundle (`kind: "source"`).
+pub fn review_source(manifest: &crate::ingest::SourceManifest, files: &Files) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let is_script = |p: &str| p.ends_with(".js") || p.ends_with(".mjs");
+    let code: String = files
+        .iter()
+        .filter(|(p, _)| is_script(p))
+        .map(|(_, b)| String::from_utf8_lossy(b))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if has_dynamic_exec(&code) {
+        notes.push(warn(
+            "Its code builds or runs code dynamically (eval / Function), which makes it harder to check.",
+        ));
+    }
+
+    let opaque_files: Vec<&str> = files
+        .iter()
+        .filter(|(p, _)| is_script(p))
+        .filter(|(_, b)| is_opaque_script(&String::from_utf8_lossy(b)))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    if !opaque_files.is_empty() {
+        notes.push(warn(format!(
+            "Contains minified or hard-to-read script code ({}).",
+            opaque_files.join(", ")
+        )));
+    }
+
+    let mut allowed: BTreeSet<String> = manifest
+        .capabilities
+        .network
+        .as_ref()
+        .map(|n| n.allow.iter().cloned().collect())
+        .unwrap_or_default();
+    if let Some(auth) = &manifest.capabilities.auth {
+        for raw in [auth.authorize_url.as_deref(), auth.token_url.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(rest) = raw.strip_prefix("https://") {
+                if let Some(host) = rest.split(['/', '?', '#', ':']).next() {
+                    allowed.insert(host.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let mentioned = extract_external_hosts(&code);
+    let unexpected: Vec<String> = mentioned
+        .into_iter()
+        .filter(|authority| {
+            let host = authority.split(':').next().unwrap_or(authority);
+            !allowed.contains(host)
+        })
+        .collect();
+    if !unexpected.is_empty() {
+        notes.push(warn(format!(
+            "Mentions external hosts not in its network allowlist ({}); the hub blocks requests to unlisted hosts.",
+            unexpected.join(", ")
+        )));
+    }
+
+    for trigger in &manifest.triggers {
+        if let crate::ingest::SourceTrigger::Schedule { every, cron, .. } = trigger {
+            let too_fast = every
+                .as_deref()
+                .and_then(|e| crate::ingest::parse_interval_seconds(e).ok())
+                .is_some_and(|s| s <= 60)
+                || cron
+                    .as_deref()
+                    .is_some_and(|c| c.split_whitespace().next() == Some("*"));
+            if too_fast {
+                notes.push(warn(
+                    "Runs every minute on a schedule; consider a gentler interval like 15m.",
+                ));
+            }
+        }
+    }
+
+    notes.push(info(
+        "One-way source: can only send new items in and cannot read any of your Homestead data.",
+    ));
+    notes
+}
+
 /// Checks an app's declared collections against existing household collections
 /// and emits review notes for any overlaps, including suggested `field_map`
 /// bindings.
@@ -603,13 +689,15 @@ fn money_field(coll: &Collection) -> Option<&str> {
         .map(|f| f.name.as_str())
 }
 
-/// Schema-driven duplicate identity key for any registered collection.
-/// Returns `None` for `"people"` (merging people would merge sign-ins) or when
-/// a record lacks identifying fields.
-fn identity(coll: &Collection, r: &Resource) -> Option<(String, &'static str)> {
+/// Schema-driven duplicate identity keys for any registered collection.
+/// Document-like collections emit both exact `blob:<path>` and near-duplicate
+/// `(merchant_or_org, document_date, amount)` keys so emailed PDFs and paper
+/// scans of the same receipt/bill are detected without losing either file.
+fn identities(coll: &Collection, r: &Resource) -> Vec<(String, &'static str)> {
     if coll.name == "people" {
-        return None;
+        return Vec::new();
     }
+    let mut keys = Vec::new();
     if let Some(field) = blob_ref_field(coll) {
         if let Some(blob) = r
             .data
@@ -617,13 +705,35 @@ fn identity(coll: &Collection, r: &Resource) -> Option<(String, &'static str)> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            return Some((format!("blob:{blob}"), "same file"));
+            keys.push((format!("blob:{blob}"), "same file"));
+        }
+        // Near-duplicate match for document collections (same merchant + date + numeric amount across different files)
+        let merchant = text(r, "merchant_or_org");
+        let doc_day = day(r, "document_date");
+        let num_amt = r
+            .data
+            .get("amount")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * 100.0).round() as i64);
+        if !merchant.is_empty() && doc_day.len() == 10 {
+            if let Some(cents) = num_amt {
+                keys.push((
+                    format!("docnear:{merchant}|{doc_day}|{cents}"),
+                    "same merchant, date and amount (different scan)",
+                ));
+            }
+        }
+        if !keys.is_empty() {
+            return keys;
         }
     }
-    let label_field = primary_label_field(coll)?;
+    let Some(label_field) = primary_label_field(coll) else {
+        return keys;
+    };
     let label = text(r, label_field);
     if label.is_empty() {
-        return None;
+        return keys;
     }
     let ts_day = timestamp_field(coll)
         .map(|f| day(r, f))
@@ -636,7 +746,8 @@ fn identity(coll: &Collection, r: &Resource) -> Option<(String, &'static str)> {
         (None, Some(m)) => (format!("lm:{label}|{m}"), "same name and amount"),
         (None, None) => (format!("l:{label}"), "same name"),
     };
-    Some(key)
+    keys.push(key);
+    keys
 }
 
 /// Finds duplicate records across all registered dynamic collections (skipping
@@ -648,6 +759,7 @@ pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
             continue;
         }
         let mut seen: HashMap<(String, String), Resource> = HashMap::new();
+        let mut paired: BTreeSet<(String, String)> = BTreeSet::new();
         let mut token = None;
         loop {
             let page = store.list(
@@ -660,22 +772,31 @@ pub fn find_duplicates(store: &Store, limit: usize) -> Result<Vec<Duplicate>> {
                 },
             )?;
             for r in page.results {
-                let Some((key, reason)) = identity(&coll, &r) else {
+                let keys = identities(&coll, &r);
+                if keys.is_empty() {
                     continue;
-                };
-                match seen.get(&(r.owner.clone(), key.clone())) {
-                    Some(first) => {
-                        out.push(Duplicate {
-                            keep: first.clone(),
-                            drop: r,
-                            reason,
-                        });
-                        if out.len() >= limit {
-                            return Ok(out);
+                }
+                let mut matched = false;
+                for (key, reason) in &keys {
+                    if let Some(first) = seen.get(&(r.owner.clone(), key.clone())) {
+                        let pair_key = (first.id.clone(), r.id.clone());
+                        if first.id != r.id && paired.insert(pair_key) {
+                            out.push(Duplicate {
+                                keep: first.clone(),
+                                drop: r.clone(),
+                                reason,
+                            });
+                            if out.len() >= limit {
+                                return Ok(out);
+                            }
                         }
+                        matched = true;
+                        break;
                     }
-                    None => {
-                        seen.insert((r.owner.clone(), key), r);
+                }
+                if !matched {
+                    for (key, _) in keys {
+                        seen.entry((r.owner.clone(), key)).or_insert_with(|| r.clone());
                     }
                 }
             }
@@ -736,7 +857,28 @@ pub fn merge_changes(store: &Store, d: &Duplicate) -> Result<Vec<Change>> {
         .cloned()
         .unwrap_or_default();
     merged_from.push(d.drop.path().into());
-    ext.insert("steward".into(), json!({"merged_from": merged_from}));
+    let mut steward_meta = json!({"merged_from": merged_from});
+    // Preserve alternate file blob when merging near-duplicate scans (Task 28)
+    if let Some(blob_field) = blob_ref_field(&coll) {
+        let keep_file = d.keep.data.get(blob_field).and_then(Value::as_str);
+        let drop_file = d.drop.data.get(blob_field).and_then(Value::as_str);
+        if let (Some(kf), Some(df)) = (keep_file, drop_file) {
+            if kf != df && !df.is_empty() {
+                let mut alts: Vec<Value> = keep_ext
+                    .get("steward")
+                    .and_then(|s| s.get("alternate_files"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let df_val = Value::String(df.to_string());
+                if !alts.contains(&df_val) {
+                    alts.push(df_val);
+                }
+                steward_meta["alternate_files"] = Value::Array(alts);
+            }
+        }
+    }
+    ext.insert("steward".into(), steward_meta);
     patch.insert("ext".into(), Value::Object(ext));
 
     let mut changes = vec![Change::Update {
@@ -1656,5 +1798,116 @@ if (location.href === '/home') {
                 "expected validate_registry_policy to reject `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn review_source_checks_builtin_sources_and_flags_risky_ones() {
+        // All built-in sources pass Steward review with 0 warnings.
+        for id in ["folder-watcher", "gmail", "quick-drop"] {
+            let files = crate::examples::source_example_files(id).unwrap();
+            let manifest = crate::ingest::parse_and_validate_source_bundle(&files).unwrap();
+            let notes = review_source(&manifest, &files);
+            let warnings: Vec<&Note> = notes.iter().filter(|n| n.level == "warning").collect();
+            assert!(
+                warnings.is_empty(),
+                "built-in source {id} should have 0 warnings, got: {warnings:?}"
+            );
+        }
+
+        // Dynamic code execution in a source handler triggers a warning.
+        let mut risky = Files::new();
+        risky.insert(
+            "manifest.json".into(),
+            br#"{
+                "manifest_version": 1,
+                "kind": "source",
+                "id": "risky-src",
+                "display_name": "Risky",
+                "version": "1.0.0",
+                "description": "Test",
+                "emits": ["file"],
+                "triggers": [{ "kind": "schedule", "cron": "0 * * * *", "handler": "handlers/sync.js" }],
+                "capabilities": { "network": { "allow": ["api.example.com"] } }
+            }"#
+            .to_vec(),
+        );
+        risky.insert(
+            "handlers/sync.js".into(),
+            b"function sync() { return eval('1+1'); }".to_vec(),
+        );
+        let manifest = crate::ingest::parse_and_validate_source_bundle(&risky).unwrap();
+        let notes = review_source(&manifest, &risky);
+        assert!(
+            notes.iter().any(|n| n.level == "warning"),
+            "expected warning for eval() in source handler: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn near_duplicate_documents_detected_and_preserve_alternate_files() {
+        let store = Store::open_in_memory().unwrap();
+        let docs: Collection = serde_json::from_value(json!({
+            "name": "documents",
+            "type_name": "document",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "file", "kind": "reference", "collection": "blobs", "required": true},
+                {"name": "merchant_or_org", "kind": "string"},
+                {"name": "document_date", "kind": "timestamp"},
+                {"name": "amount", "kind": "number"}
+            ]
+        }))
+        .unwrap();
+        store.register_collection(&docs, "people/alex").unwrap();
+        let b1 = store
+            .put_blob(b"%PDF-1.4 email", "application/pdf", "household", "people/alex")
+            .unwrap();
+        let b2 = store
+            .put_blob(b"%PDF-1.4 scan", "application/pdf", "household", "people/alex")
+            .unwrap();
+
+        store
+            .create(
+                "documents",
+                Some("doc-email"),
+                json!({
+                    "title": "CVS Receipt (Email)",
+                    "file": b1.path,
+                    "merchant_or_org": "CVS Pharmacy",
+                    "document_date": "2026-04-10T12:00:00Z",
+                    "amount": 42.50
+                }),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "documents",
+                Some("doc-scan"),
+                json!({
+                    "title": "CVS Receipt (Paper Scan)",
+                    "file": b2.path,
+                    "merchant_or_org": "cvs pharmacy",
+                    "document_date": "2026-04-10T18:00:00Z",
+                    "amount": 42.50
+                }),
+                "people/alex",
+            )
+            .unwrap();
+
+        let dups = find_duplicates(&store, 10).unwrap();
+        assert_eq!(dups.len(), 1, "expected 1 near-duplicate document pair");
+        assert_eq!(dups[0].keep.id, "doc-email");
+        assert_eq!(dups[0].drop.id, "doc-scan");
+
+        let changes = merge_changes(&store, &dups[0]).unwrap();
+        let Change::Update { patch, .. } = &changes[0] else {
+            panic!("expected update change");
+        };
+        assert_eq!(
+            patch["ext"]["steward"]["alternate_files"],
+            json!([b2.path]),
+            "alternate file blob must be preserved on merge"
+        );
     }
 }

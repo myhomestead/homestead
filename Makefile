@@ -116,8 +116,8 @@ test-rust: ## Run Rust workspace tests
 test-js: ## Run JS SDK tests
 	npm --prefix sdk/js test
 
-lint-js: ## Syntax-check JS files (sdk, examples, console, e2e)
-	@for f in $$(find sdk/js examples crates/hub/console e2e -type f \( -name '*.js' -o -name '*.mjs' \)); do \
+lint-js: ## Syntax-check JS files (sdk, examples, sources, console, e2e)
+	@for f in $$(find sdk/js examples sources crates/hub/console e2e -type f \( -name '*.js' -o -name '*.mjs' \)); do \
 		node --check "$$f" || exit 1; \
 	done
 	@echo "✓ JS syntax checks passed"

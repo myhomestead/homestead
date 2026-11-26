@@ -19,6 +19,8 @@ import { AuthorizeView } from "./views/AuthorizeView";
 import { GuestView, HomeScreenView } from "./views/HomeScreenView";
 import { SettingsView } from "./views/SettingsView";
 import { FrontDoorView } from "./views/FrontDoorView";
+import { SourcesView } from "./views/SourcesView";
+import { PipelineDetailView } from "./views/PipelineDetailView";
 import { StudioView } from "./views/StudioView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -226,6 +228,10 @@ function ConsoleRouter() {
     content = <AppsView />;
   } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
     content = <AppDetailView id={m[1]} />;
+  } else if (path === "/sources") {
+    content = <SourcesView />;
+  } else if ((m = path.match(/^\/sources\/([a-z0-9_-]+)$/))) {
+    content = <PipelineDetailView id={m[1]} />;
   } else if ((m = path.match(/^\/studio(?:\?(.*))?$/))) {
     content = <StudioView runId={null} query={m[1]} />;
   } else if ((m = path.match(/^\/studio\/([a-z0-9-]+)(?:\?(.*))?$/))) {

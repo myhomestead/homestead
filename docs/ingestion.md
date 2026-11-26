@@ -1,6 +1,6 @@
 # Design: One-Way Plugin Ingestion Pipelines
 
-Status: Proposed (see [`docs/tasks/README.md`](./tasks/README.md), Tasks 19–29).
+Status: Implemented (see [`docs/tasks/README.md`](./tasks/README.md), Tasks 19–29).
 
 ## 1. Why a Plugin Ingestion System?
 

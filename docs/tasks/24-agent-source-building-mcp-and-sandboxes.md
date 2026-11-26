@@ -1,6 +1,6 @@
 # Task 24: Agent & MCP Tooling for Building Custom API Source Plugins
 
-Status: Todo
+Status: Done
 Depends on: [Task 22](./22-builtin-sources-folder-gmail-and-drop.md), [Task 23](./23-pipelines-console-ui-and-registry.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md), [`docs/agents.md`](../agents.md)
 

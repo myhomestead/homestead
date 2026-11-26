@@ -912,6 +912,18 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
   const preSourceParam = params.get("source") || "";
   const prePath = params.get("path") || "";
   const prePrompt = params.get("prompt") || "";
+  const preFromCollection = params.get("from_collection") || "";
+  const preFilter = params.get("filter") || "";
+  const preLabel = params.get("label") || "";
+  const preCount = params.get("count") || "";
+
+  const derivedFromCollectionPrompt = useMemo(() => {
+    if (!preFromCollection) return "";
+    const subject = preLabel ? `${preLabel} documents` : `records in "${preFromCollection}"`;
+    const countNote = preCount ? ` (currently ${preCount} matching)` : "";
+    const filterNote = preFilter ? ` matching filter \`${preFilter}\`` : "";
+    return `Build a specialized Homestead app on top of the existing "${preFromCollection}" collection for ${subject}${filterNote}${countNote}. Use a collection trigger on "${preFromCollection}" (on create/update), request "${preFromCollection}:extend" to record back-links under ext.<app_id>, and include a manual backfill handler so existing matching documents can be synced retroactively.`;
+  }, [preFromCollection, preFilter, preLabel, preCount]);
 
   const [loading, setLoading] = useState(true);
   const [installedApps, setInstalledApps] = useState<any[]>([]);
@@ -938,7 +950,12 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
         }
       : null,
   );
-  const [prompt, setPrompt] = useState(() => prePrompt || (prePath ? `On page ${prePath}: ` : ""));
+  const [prompt, setPrompt] = useState(
+    () =>
+      prePrompt ||
+      derivedFromCollectionPrompt ||
+      (prePath ? `On page ${prePath}: ` : ""),
+  );
   const [includeArtwork, setIncludeArtwork] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
@@ -958,8 +975,9 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
 
   useEffect(() => {
     if (prePrompt) setPrompt(prePrompt);
+    else if (derivedFromCollectionPrompt) setPrompt(derivedFromCollectionPrompt);
     else if (prePath) setPrompt(`On page ${prePath}: `);
-  }, [prePrompt, prePath]);
+  }, [prePrompt, derivedFromCollectionPrompt, prePath]);
 
   useEffect(() => {
     let cancelled = false;

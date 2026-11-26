@@ -1426,6 +1426,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "ureq",
+ "url",
  "webauthn-authenticator-rs",
  "webauthn-rs",
 ]

@@ -1,6 +1,6 @@
 # Task 23: Console UI for Sources & Pipelines, Dry-Run Preview & Registry Support
 
-Status: Todo
+Status: Done
 Depends on: [Task 22](./22-builtin-sources-folder-gmail-and-drop.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md), [`docs/app-registry-and-security.md`](../app-registry-and-security.md)
 
