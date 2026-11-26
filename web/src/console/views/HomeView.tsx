@@ -3,21 +3,17 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Circle,
-  ExternalLink,
-  FolderOpen,
   Inbox,
   LayoutGrid,
   Plus,
   Sparkles,
 } from "lucide-react";
-import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { collectionIcon, personInitials, timeOfDayGreeting, title, when, words } from "@/lib/format";
-import { homesteadTitle } from "@/lib/theme";
+import { homesteadEmblem } from "@/lib/theme";
 import { useHomestead } from "../context/HomesteadContext";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/shared/empty-state";
@@ -25,7 +21,7 @@ import { AppIcon } from "../components/AppIcon";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 
 export function HomeView() {
-  const { homestead, me, types, recentActivity, refreshTypes } = useHomestead();
+  const { homestead, me, types, recentActivity } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<any>(null);
   const [checklistHidden, setChecklistHidden] = useState(() => {
@@ -35,7 +31,6 @@ export function HomeView() {
       return false;
     }
   });
-  const [installingId, setInstallingId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const [stats, proposals, backupSettings, examples, appsRes, tasksRes, peopleRes, runsRes] =
@@ -110,39 +105,42 @@ export function HomeView() {
   const hasFamily = peopleCount > 1;
   const hasApps = appsCount > 0;
   const allDone = hasRemote && hasBackupKey && hasFamily && hasApps;
-  const starterList = data.examples.filter((e: any) => !e.installed);
+  const emblem = homesteadEmblem(homestead);
+  const homeName = (homestead?.display_name as string) || "Your Homestead";
 
   return (
     <div className="space-y-8">
-      {/* Hero Greeting */}
+      {/* Overview Header */}
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            {whoName && (
-              <p className="text-sm font-medium text-muted-foreground">
-                {timeOfDayGreeting()}, {whoName}
-              </p>
-            )}
-            <Badge variant="secondary" className="h-5 px-2 text-[11px]">
-              Admin
-            </Badge>
-          </div>
-          <h1 className="mt-0.5 text-3xl font-semibold tracking-tight text-foreground">
-            {homesteadTitle(homestead, "Your Homestead")}
+        <div className="space-y-1.5">
+          {whoName && (
+            <p className="text-sm text-muted-foreground">
+              {timeOfDayGreeting()}, {whoName}
+            </p>
+          )}
+          <h1 className="flex items-center gap-2.5 text-[1.75rem] leading-[1.15] font-semibold tracking-[-0.025em] text-foreground sm:text-[2rem]">
+            <span aria-hidden="true">{emblem}</span>
+            <span>{homeName}</span>
           </h1>
-          <p className="mt-1 text-sm text-muted-foreground">{reachText}</p>
+          <p className="text-[15px] text-muted-foreground">
+            {reachText}{" "}
+            <span className="tabular-nums">
+              {appsCount} {appsCount === 1 ? "app" : "apps"} · {safeStats.files ?? 0}{" "}
+              {(safeStats.files ?? 0) === 1 ? "file" : "files"}
+            </span>
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button asChild>
-            <a href="#/apps">
-              <LayoutGrid className="mr-1.5 size-4" />
-              Browse apps
-            </a>
-          </Button>
-          <Button asChild variant="outline">
             <a href="#/studio">
               <Sparkles className="mr-1.5 size-4" />
               App Studio
+            </a>
+          </Button>
+          <Button asChild variant="outline">
+            <a href="#/apps">
+              <LayoutGrid className="mr-1.5 size-4" />
+              Browse apps
             </a>
           </Button>
         </div>
@@ -155,10 +153,10 @@ export function HomeView() {
             <a
               key={p.id}
               href={`#/people/${p.id}`}
-              className="inline-flex items-center gap-2 rounded-full border border-border bg-card py-1 pr-3 pl-1 text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-primary/40 hover:bg-accent/40"
+              className="inline-flex items-center gap-2 rounded-full border border-border bg-card py-1 pr-3.5 pl-1.5 text-[13px] font-medium text-foreground shadow-2xs transition-[border-color,background-color] duration-150 hover:border-primary/40 hover:bg-accent/40"
             >
               <Avatar className="size-6">
-                <AvatarFallback className="bg-primary/15 text-[10px] font-semibold text-primary">
+                <AvatarFallback className="bg-primary/15 text-[11px] font-semibold text-primary">
                   {personInitials(p.display_name || p.id)}
                 </AvatarFallback>
               </Avatar>
@@ -167,7 +165,7 @@ export function HomeView() {
           ))}
           <a
             href="#/people"
-            className="inline-flex items-center gap-1 rounded-full border border-dashed border-border bg-transparent px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+            className="inline-flex items-center gap-1 rounded-full border border-dashed border-border bg-transparent px-3.5 py-1.5 text-[13px] font-medium text-muted-foreground transition-[border-color,color] duration-150 hover:border-primary/40 hover:text-foreground"
           >
             <Plus className="size-3.5" />
             Invite
@@ -301,42 +299,15 @@ export function HomeView() {
               },
               {
                 done: hasApps,
-                title: "Install a starter app",
+                title: "Add starter apps",
                 detail: hasApps
                   ? `${appsCount} app${appsCount === 1 ? "" : "s"} installed.`
-                  : "Try a built-in app right away, or build your own with an AI assistant.",
-                cta:
-                  starterList.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5">
-                      {starterList.slice(0, 3).map((ex: any) => (
-                        <Button
-                          key={ex.id}
-                          size="sm"
-                          variant="outline"
-                          disabled={installingId === ex.id}
-                          onClick={async () => {
-                            setInstallingId(ex.id);
-                            try {
-                              await api("POST", "apps:installExample", { id: ex.id });
-                              await refreshTypes();
-                              toast.success(`${ex.display_name} installed!`);
-                              await load();
-                            } catch (e: any) {
-                              toast.error(e?.message || String(e));
-                            } finally {
-                              setInstallingId(null);
-                            }
-                          }}
-                        >
-                          {installingId === ex.id ? "Installing…" : `Install ${ex.display_name}`}
-                        </Button>
-                      ))}
-                    </div>
-                  ) : (
-                    <Button size="sm" variant="outline" asChild>
-                      <a href="#/apps">Apps</a>
-                    </Button>
-                  ),
+                  : "Pick ready-made family apps or craft a custom one in App Studio.",
+                cta: (
+                  <Button size="sm" variant="outline" asChild>
+                    <a href="#/apps">Browse apps</a>
+                  </Button>
+                ),
               },
             ].map((row) => (
               <div key={row.title} className="flex flex-col gap-3 py-3.5 first:pt-1 last:pb-1 sm:flex-row sm:items-center sm:justify-between">
@@ -348,7 +319,7 @@ export function HomeView() {
                   )}
                   <div>
                     <div className="text-sm font-medium text-foreground">{row.title}</div>
-                    <p className="text-xs text-muted-foreground">{row.detail}</p>
+                    <p className="text-[13px] text-muted-foreground">{row.detail}</p>
                   </div>
                 </div>
                 <div className="shrink-0">{row.cta}</div>
@@ -359,46 +330,52 @@ export function HomeView() {
       )}
 
       {/* Your Apps */}
-      <section className="space-y-3">
+      <section className="space-y-3.5">
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold tracking-tight">Your apps</h2>
-          <a href="#/apps" className="text-xs font-medium text-primary hover:underline">
+          <a href="#/apps" className="text-sm font-medium text-primary hover:underline">
             Manage all →
           </a>
         </div>
         {launchable.length > 0 ? (
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {launchable.map((a: any) => (
-              <Card key={a.id} className="group flex flex-col justify-between transition-all hover:border-primary/40 hover:shadow-sm">
-                <CardHeader className="pb-3">
-                  <div className="flex items-start gap-3">
-                    <AppIcon app={a} size="sm" />
-                    <div className="min-w-0">
-                      <CardTitle className="truncate text-base">{a.display_name || a.id}</CardTitle>
-                      {a.description && (
-                        <CardDescription className="mt-1 line-clamp-2 text-xs">
-                          {a.description}
-                        </CardDescription>
-                      )}
+              <div
+                key={a.id}
+                className="group flex flex-col justify-between gap-4 rounded-2xl border border-border bg-card p-5 transition-[border-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-sm"
+              >
+                <div className="flex items-start gap-3.5">
+                  <AppIcon app={a} size="md" />
+                  <div className="min-w-0">
+                    <div className="truncate text-[15px] font-semibold text-foreground">
+                      {a.display_name || a.id}
                     </div>
+                    {a.description && (
+                      <p className="mt-1 line-clamp-2 text-[13px] leading-snug text-muted-foreground">
+                        {a.description}
+                      </p>
+                    )}
                   </div>
-                </CardHeader>
-                <CardContent className="flex items-center gap-2 pt-0">
-                  <Button size="sm" asChild className="flex-1">
+                </div>
+                <div className="flex items-center justify-between gap-3 border-t border-border/70 pt-3">
+                  <Button size="sm" asChild>
                     <a href={a.url}>Open</a>
                   </Button>
-                  <Button size="sm" variant="outline" asChild>
-                    <a href={`#/apps/${a.id}`}>Manage</a>
-                  </Button>
-                </CardContent>
-              </Card>
+                  <a
+                    href={`#/apps/${a.id}`}
+                    className="text-[13px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                  >
+                    Manage
+                  </a>
+                </div>
+              </div>
             ))}
           </div>
         ) : (
           <EmptyState
-            icon="🧩"
+            artwork="apps"
             title="No apps installed yet"
-            detail="Install a ready-made app from the catalog or wish for a custom one."
+            detail="Add a ready-made app from the catalog or design a custom one in App Studio."
             action={
               <Button asChild>
                 <a href="#/apps">Explore apps</a>
@@ -409,26 +386,31 @@ export function HomeView() {
       </section>
 
       {/* Your Data Collections */}
-      <section className="space-y-3">
-        <h2 className="text-lg font-semibold tracking-tight">Your data</h2>
-        <div className="grid gap-3 grid-cols-2 sm:grid-cols-3 lg:grid-cols-4">
+      <section className="space-y-3.5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-semibold tracking-tight">Your data</h2>
+          <a href="#/data" className="text-sm font-medium text-primary hover:underline">
+            Explore all →
+          </a>
+        </div>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
           {types.map((t) => (
             <a
               key={t.name}
               href={`#/c/${t.name}`}
-              className="group rounded-xl border border-border bg-card p-4 transition-all hover:border-primary/40 hover:shadow-xs"
+              className="group rounded-2xl border border-border bg-card p-4 transition-[border-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-xs"
             >
               <div className="flex items-center justify-between">
-                <span className="text-2xl font-semibold tracking-tight text-foreground">
+                <span className="text-2xl font-semibold tracking-tight text-foreground tabular-nums">
                   {safeStats.collections?.[t.name] ?? 0}
                 </span>
                 <span className="text-xl" aria-hidden="true">
                   {collectionIcon(t.name)}
                 </span>
               </div>
-              <div className="mt-2 flex items-center justify-between text-sm font-medium text-muted-foreground group-hover:text-foreground">
+              <div className="mt-2 flex items-center justify-between text-sm font-medium text-muted-foreground transition-colors duration-150 group-hover:text-foreground">
                 <span className="truncate">{title(t.name)}</span>
-                <ArrowUpRight className="size-3.5 opacity-0 transition-opacity group-hover:opacity-100" />
+                <ArrowUpRight className="size-3.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
               </div>
             </a>
           ))}
@@ -437,13 +419,13 @@ export function HomeView() {
 
       {/* Recent Activity */}
       {recentActivity.length > 0 && (
-        <section className="space-y-3">
+        <section className="space-y-3.5">
           <h2 className="text-lg font-semibold tracking-tight">Recent activity</h2>
           <Card>
             <CardContent className="divide-y divide-border py-1">
               {recentActivity.slice(0, 5).map((ev, idx) => (
                 <div key={`${ev.collection}-${ev.id}-${idx}`} className="flex items-center justify-between gap-3 py-3 text-sm">
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex min-w-0 items-center gap-2.5">
                     <span aria-hidden="true">{collectionIcon(ev.collection)}</span>
                     {ev.kind === "removed" ? (
                       <span className="truncate text-muted-foreground">
@@ -467,51 +449,15 @@ export function HomeView() {
                       </a>
                     )}
                   </div>
-                  <span className="shrink-0 text-xs text-muted-foreground">{when(ev.time)}</span>
+                  <span className="shrink-0 text-[13px] text-muted-foreground tabular-nums">
+                    {when(ev.time)}
+                  </span>
                 </div>
               ))}
             </CardContent>
           </Card>
         </section>
       )}
-
-      {/* Also Here */}
-      <section className="space-y-3">
-        <h2 className="text-lg font-semibold tracking-tight">Also here</h2>
-        <div className="grid gap-3 grid-cols-2 sm:grid-cols-3">
-          <a
-            href="#/apps"
-            className="rounded-xl border border-border bg-card p-4 transition-all hover:border-primary/40 hover:shadow-xs"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-2xl font-semibold">{safeStats.apps ?? 0}</span>
-              <LayoutGrid className="size-5 text-muted-foreground" />
-            </div>
-            <div className="mt-2 text-sm font-medium text-muted-foreground">Apps</div>
-          </a>
-          <a
-            href="#/settings?section=agents"
-            className="rounded-xl border border-border bg-card p-4 transition-all hover:border-primary/40 hover:shadow-xs"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-2xl font-semibold">
-                {data.openTasks.length ? data.openTasks.length : "AI"}
-              </span>
-              <Sparkles className="size-5 text-muted-foreground" />
-            </div>
-            <div className="mt-2 text-sm font-medium text-muted-foreground">
-              {data.openTasks.length ? "AI assistant tasks" : "AI assistants"}
-            </div>
-          </a>
-          <div className="rounded-xl border border-border bg-card p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-2xl font-semibold">{safeStats.files ?? 0}</span>
-              <FolderOpen className="size-5 text-muted-foreground" />
-            </div>
-            <div className="mt-2 text-sm font-medium text-muted-foreground">Files</div>
-          </div>
-        </div>
-      </section>
     </div>
   );
 }

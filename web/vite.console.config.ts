@@ -70,6 +70,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/v1": "http://127.0.0.1:8787",
+      "/console/art": "http://127.0.0.1:8787",
       "/manifest.webmanifest": "http://127.0.0.1:8787",
       "/icon.svg": "http://127.0.0.1:8787",
       "/apple-touch-icon.png": "http://127.0.0.1:8787",

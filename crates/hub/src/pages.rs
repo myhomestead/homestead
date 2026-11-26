@@ -742,6 +742,9 @@ const CONSOLE_JS: &str = include_str!("../console/app.js");
 const CONSOLE_CSS: &str = include_str!("../console/style.css");
 const CONSOLE_SW: &str = include_str!("../console/sw.js");
 const CONSOLE_APPLE_TOUCH_ICON: &[u8] = include_bytes!("../console/apple-touch-icon.png");
+const CONSOLE_ART_HOME_HEARTH: &[u8] = include_bytes!("../console/art/home-hearth.jpg");
+const CONSOLE_ART_STUDIO_ATELIER: &[u8] = include_bytes!("../console/art/studio-atelier.jpg");
+const CONSOLE_ART_WELCOME_DOORWAY: &[u8] = include_bytes!("../console/art/welcome-doorway.jpg");
 
 /// The console: the hub's own pages for running your Homestead, at `/`.
 fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
@@ -787,6 +790,28 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
             HeaderValue::from_static("nosniff"),
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Some(res);
+    }
+    if let Some(art_bytes) = match path {
+        "/console/art/home-hearth.jpg" => Some(CONSOLE_ART_HOME_HEARTH),
+        "/console/art/studio-atelier.jpg" => Some(CONSOLE_ART_STUDIO_ATELIER),
+        "/console/art/welcome-doorway.jpg" => Some(CONSOLE_ART_WELCOME_DOORWAY),
+        _ => None,
+    } {
+        let mut res = (StatusCode::OK, art_bytes).into_response();
+        let h = res.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/jpeg"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
         return Some(res);
     }
     let (body, kind) = match path {

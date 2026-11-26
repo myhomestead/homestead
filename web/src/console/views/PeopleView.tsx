@@ -5,12 +5,12 @@ import { api } from "@/lib/api";
 import { idFromName, personInitials, title } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
 import { bestPhoneInvite } from "../components/InviteCard";
+import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
 import { QrCode } from "@/components/shared/qr-code";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -118,6 +118,18 @@ export function PeopleView() {
 
       {loading ? (
         <Skeleton className="h-44 w-full rounded-xl" />
+      ) : people.length === 0 ? (
+        <EmptyState
+          artwork="people"
+          title="No one added yet"
+          detail="Invite family members or guests so they can open your Homestead on their phones."
+          action={
+            <Button onClick={openAddDialog}>
+              <UserPlus className="mr-1.5 size-4" />
+              Add and invite
+            </Button>
+          }
+        />
       ) : (
         <Card>
           <CardContent className="p-0">
@@ -137,9 +149,9 @@ export function PeopleView() {
                     onClick={() => navigate(`#/people/${p.id}`)}
                   >
                     <TableCell>
-                      <div className="flex items-center gap-2.5">
-                        <Avatar className="size-7">
-                          <AvatarFallback className="bg-primary/12 text-xs font-semibold text-primary">
+                      <div className="flex items-center gap-3">
+                        <Avatar className="size-8">
+                          <AvatarFallback className="bg-primary/12 text-[13px] font-semibold text-primary">
                             {personInitials(p.display_name || p.id)}
                           </AvatarFallback>
                         </Avatar>
@@ -152,10 +164,10 @@ export function PeopleView() {
                         </a>
                       </div>
                     </TableCell>
-                    <TableCell>
-                      <Badge variant={p.role === "admin" ? "default" : "secondary"}>
-                        {title(p.role)}
-                      </Badge>
+                    <TableCell className="text-sm text-muted-foreground">
+                      <span className={p.role === "admin" ? "font-medium text-foreground" : ""}>
+                        {p.role === "member" ? "Family member" : title(p.role)}
+                      </span>
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground">{p.email || "—"}</TableCell>
                   </TableRow>
@@ -174,7 +186,7 @@ export function PeopleView() {
               <DialogHeader>
                 <DialogTitle>Invite ready for {createdInvite.person.display_name}</DialogTitle>
                 <DialogDescription>
-                  Let them scan this QR code on their phone or send them the link below — no
+                  Have them scan this QR code on their phone or send them the invite link. No
                   password needed.
                 </DialogDescription>
               </DialogHeader>
@@ -186,15 +198,12 @@ export function PeopleView() {
                   <div className="space-y-4">
                     {svg && (
                       <div className="flex justify-center">
-                        <QrCode svg={svg} className="size-48" />
+                        <div className="rounded-2xl bg-white p-3 ring-1 ring-border/70">
+                          <QrCode svg={svg} className="size-44 border-0 p-0 shadow-none" />
+                        </div>
                       </div>
                     )}
-                    {url && (
-                      <code className="block break-all rounded-lg border border-border bg-muted/60 p-2.5 text-xs">
-                        {url}
-                      </code>
-                    )}
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {url && (
                         <>
                           <Button
@@ -227,7 +236,7 @@ export function PeopleView() {
                           navigate(`#/people/${createdInvite.person.id}`);
                         }}
                       >
-                        Manage profile
+                        Profile
                       </Button>
                       <Button size="sm" onClick={() => setDialogOpen(false)}>
                         Done
