@@ -157,10 +157,140 @@ pub async fn get(
             );
             Ok(res)
         }
+        Some((id, "inspect")) => {
+            visible(&hub, &who, id, Access::Read)?;
+            let derived = crate::preprocess::inspect_blob(&hub.store, &format!("blobs/{id}"), false)?;
+            ok_json(derived)
+        }
         Some((_, other)) => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
         )))),
     }
+}
+
+pub async fn method(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id_method): Path<String>,
+) -> ApiResult {
+    let (id, method) = id_method
+        .split_once(':')
+        .ok_or_else(|| ApiError(Error::NotFound(format!("unknown blob route {id_method}"))))?;
+    match method {
+        "reprocess" => {
+            visible(&hub, &who, id, Access::Read)?;
+            let derived = crate::preprocess::inspect_blob(&hub.store, &format!("blobs/{id}"), true)?;
+            ok_json(derived)
+        }
+        other => Err(ApiError(Error::NotFound(format!(
+            "no method named \"{other}\""
+        )))),
+    }
+}
+
+pub async fn merge_to_pdf(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> ApiResult {
+    who.check(Access::Read, "blobs", None)?;
+    who.check(Access::Write, "blobs", Some("household"))?;
+    let blobs: Vec<String> = serde_json::from_value(
+        body.get("blobs").cloned().unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|_| ApiError(Error::invalid("blobs must be an array of blobs/<id> paths")))?;
+    for path in &blobs {
+        let id = path
+            .strip_prefix("blobs/")
+            .ok_or_else(|| ApiError(Error::invalid("blob paths must start with blobs/")))?;
+        visible(&hub, &who, id, Access::Read)?;
+    }
+    let created = crate::preprocess::merge_blobs_to_pdf(&hub.store, &blobs, "household", &who.path())?;
+    ok_json(created)
+}
+
+pub async fn split_pdf(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> ApiResult {
+    who.check(Access::Read, "blobs", None)?;
+    who.check(Access::Write, "blobs", Some("household"))?;
+    let path = body
+        .get("blob")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ApiError(Error::invalid("blob path is required")))?;
+    let id = path
+        .strip_prefix("blobs/")
+        .ok_or_else(|| ApiError(Error::invalid("blob path must start with blobs/")))?;
+    visible(&hub, &who, id, Access::Read)?;
+    let ranges: Vec<(u32, u32)> = serde_json::from_value(
+        body.get("ranges").cloned().unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|_| ApiError(Error::invalid("ranges must be [[start, end], ...]")))?;
+    let created =
+        crate::preprocess::split_pdf_blob(&hub.store, path, &ranges, "household", &who.path())?;
+    ok_json(json!({ "blobs": created }))
+}
+
+pub async fn export_zip(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> ApiResult {
+    who.check(Access::Read, "blobs", None)?;
+    let archive_name = body
+        .get("archive_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+        .unwrap_or("homestead-archive.zip")
+        .to_string();
+    let entries_val = body
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ApiError(Error::invalid("entries array is required")))?;
+    let mut entries = Vec::with_capacity(entries_val.len());
+    for entry in entries_val {
+        let path_in_zip = entry
+            .get("path_in_zip")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ApiError(Error::invalid("entry requires path_in_zip")))?
+            .to_string();
+        if let Some(blob_path) = entry.get("blob").and_then(serde_json::Value::as_str) {
+            let id = blob_path
+                .strip_prefix("blobs/")
+                .ok_or_else(|| ApiError(Error::invalid("blob path must start with blobs/")))?;
+            visible(&hub, &who, id, Access::Read)?;
+            let (_, bytes) = hub.store.read_blob(id)?;
+            entries.push(crate::preprocess::ZipEntryInput {
+                path: path_in_zip,
+                bytes,
+            });
+        } else if let Some(text) = entry.get("text_content").and_then(serde_json::Value::as_str) {
+            entries.push(crate::preprocess::ZipEntryInput {
+                path: path_in_zip,
+                bytes: text.as_bytes().to_vec(),
+            });
+        } else {
+            return Err(ApiError(Error::invalid(
+                "each entry requires either blob or text_content",
+            )));
+        }
+    }
+    let zip_bytes = crate::preprocess::build_zip_archive(&entries)?;
+    let mut res = zip_bytes.into_response();
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str("application/zip") {
+        h.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{archive_name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str("nosniff") {
+        h.insert(header::X_CONTENT_TYPE_OPTIONS, v);
+    }
+    Ok(res)
 }
 
 pub async fn delete(

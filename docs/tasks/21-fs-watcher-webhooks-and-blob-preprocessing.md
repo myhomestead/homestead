@@ -1,6 +1,6 @@
 # Task 21: Sandboxed Folder Watcher (`fs`), Write-Only Webhooks & Hub Blob Preprocessing
 
-Status: Todo
+Status: Done
 Depends on: [Task 20](./20-source-runtime-net-auth-and-pipeline-engine.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md)
 

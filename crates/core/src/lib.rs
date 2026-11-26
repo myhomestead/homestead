@@ -22,6 +22,7 @@ pub mod examples;
 pub mod feed;
 pub mod filter;
 pub mod ids;
+pub mod ingest;
 pub mod lenses;
 pub mod merge;
 pub mod oauth;
@@ -48,8 +49,14 @@ pub use bindings::{
     AppSchemaRecord, Binding, CollectionResolution, EvolutionTier, NewBinding, SchemaChange,
     SchemaDiff,
 };
-pub use blob::Blob;
+pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
+pub use ingest::{
+    FinishSourceRun, IngestBlob, IngestHints, IngestItem, IngestedItemRecord, InstalledSource,
+    NewPipeline, Pipeline, SourceAuthStatus, SourceCapabilities, SourceConfigField,
+    SourceInstallPreview, SourceManifest, SourceRun, SourceSecrets, SourceSecretsPatch,
+    SourceTrigger, UpdatePipeline,
+};
 pub use lenses::{CollectionHistoryEntry, LensOp, LensStep, StoredLens};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};

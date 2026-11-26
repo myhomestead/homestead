@@ -1,6 +1,6 @@
 # Task 22: Built-In Source Plugins (`folder-watcher`, `gmail`, `quick-drop`)
 
-Status: Todo
+Status: Done
 Depends on: [Task 21](./21-fs-watcher-webhooks-and-blob-preprocessing.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md)
 

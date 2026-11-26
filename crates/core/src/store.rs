@@ -54,6 +54,23 @@ CREATE TABLE IF NOT EXISTS links (
     create_time TEXT NOT NULL,
     PRIMARY KEY (from_path, rel, to_path)
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS record_fts USING fts5(
+    path UNINDEXED,
+    collection UNINDEXED,
+    owner UNINDEXED,
+    body
+);
+CREATE TABLE IF NOT EXISTS record_embeddings (
+    path        TEXT NOT NULL,
+    collection  TEXT NOT NULL,
+    owner       TEXT NOT NULL,
+    model_id    TEXT NOT NULL,
+    text_hash   TEXT NOT NULL,
+    vector_json TEXT NOT NULL,
+    update_time TEXT NOT NULL,
+    PRIMARY KEY (path, model_id)
+);
+CREATE INDEX IF NOT EXISTS record_embeddings_by_coll ON record_embeddings (collection, model_id);
 "#;
 
 pub const DEFAULT_PAGE_SIZE: i64 = 50;
@@ -127,6 +144,10 @@ pub struct ListParams {
     pub show_deleted: bool,
     /// Only return records with one of these owners. `None` means any owner.
     pub owners: Option<Vec<String>>,
+    /// Full-text / hybrid search query across indexed text fields (Task 25 & 29).
+    pub search: Option<String>,
+    /// `"auto" | "fts" | "semantic" | "hybrid"` (defaults to `"auto"`).
+    pub search_mode: Option<String>,
 }
 
 #[derive(Debug)]
@@ -152,6 +173,11 @@ pub struct Store {
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
     /// In-memory cache of cloud AI secrets (also used for `open_in_memory`).
     pub(crate) ai_secrets: Mutex<crate::ai::AiSecrets>,
+    /// Optional local `0o600` sidecar file (`<db>.source-secrets`) holding
+    /// ingestion pipeline credentials strictly outside SQLite and `blob_dir`.
+    pub(crate) source_secret_path: Option<std::path::PathBuf>,
+    /// In-memory cache of source secrets (also used for `open_in_memory`).
+    pub(crate) source_secrets: Mutex<crate::ingest::SourceSecretsStore>,
 }
 
 
@@ -184,6 +210,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::lenses::SCHEMA)?;
     conn.execute_batch(crate::agent_tasks::SCHEMA)?;
     conn.execute_batch(crate::ai::SCHEMA)?;
+    conn.execute_batch(crate::ingest::SCHEMA)?;
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
     conn.execute_batch(crate::connect::SCHEMA)?;
@@ -220,19 +247,27 @@ impl Store {
         dir.push(".files");
         let mut secret = path.as_os_str().to_owned();
         secret.push(".ai-secrets");
-        Self::init(Connection::open(path)?, dir.into(), Some(secret.into()))
+        let mut source_secret = path.as_os_str().to_owned();
+        source_secret.push(".source-secrets");
+        Self::init(
+            Connection::open(path)?,
+            dir.into(),
+            Some(secret.into()),
+            Some(source_secret.into()),
+        )
     }
 
     /// An in-memory database, with files in a fresh temporary folder.
     pub fn open_in_memory() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("homestead-{}", ids::random(12)));
-        Self::init(Connection::open_in_memory()?, dir, None)
+        Self::init(Connection::open_in_memory()?, dir, None, None)
     }
 
     fn init(
         conn: Connection,
         blob_dir: std::path::PathBuf,
         ai_secret_path: Option<std::path::PathBuf>,
+        source_secret_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(&blob_dir)
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
@@ -242,11 +277,17 @@ impl Store {
             .as_deref()
             .map(crate::ai::read_secrets_file)
             .unwrap_or_default();
+        let initial_source_secrets = source_secret_path
+            .as_deref()
+            .map(crate::ingest::read_source_secrets_file)
+            .unwrap_or_default();
         Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
             ai_secret_path,
             ai_secrets: Mutex::new(initial_secrets),
+            source_secret_path,
+            source_secrets: Mutex::new(initial_source_secrets),
         })
     }
 
@@ -652,6 +693,20 @@ impl Store {
             let cond = filter::compile(f, &lens_cols)?;
             sql.push_str(&format!(" AND ({})", cond.sql));
             values.extend(cond.params);
+        }
+        if let Some(q) = params.search.as_deref().filter(|s| !s.trim().is_empty()) {
+            let fts_expr = build_fts_query(q);
+            if fts_expr.is_empty() {
+                return Ok(ListResult {
+                    results: Vec::new(),
+                    next_page_token: None,
+                });
+            }
+            sql.push_str(
+                " AND (collection || '/' || id) IN (SELECT path FROM record_fts WHERE collection = ? AND record_fts MATCH ?)",
+            );
+            values.push(SqlValue::Text(collection.to_string()));
+            values.push(SqlValue::Text(fts_expr));
         }
         sql.push_str(&format!(
             " ORDER BY {}",
@@ -1426,7 +1481,174 @@ fn log_change(
             res.update_time
         ],
     )?;
+    sync_fts_conn(conn, res)?;
     Ok(())
+}
+
+/// Extracts all searchable string values from a record's JSON data into one FTS body.
+pub fn extract_searchable_text(data: &Map<String, Value>) -> String {
+    fn walk(val: &Value, parts: &mut Vec<String>) {
+        match val {
+            Value::String(s) => {
+                let t = s.trim();
+                if !t.is_empty() && !t.starts_with("blobs/") {
+                    parts.push(t.to_string());
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    walk(v, parts);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k != "ext" {
+                        walk(v, parts);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    for (k, v) in data {
+        if k != "ext" {
+            walk(v, &mut parts);
+        }
+    }
+    parts.join("\n")
+}
+
+/// Sanitizes arbitrary user search text into a safe FTS5 prefix MATCH expression.
+pub fn build_fts_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .take(16)
+        .map(|t| format!("\"{}\"*", t.to_ascii_lowercase()))
+        .collect();
+    tokens.join(" AND ")
+}
+
+fn sync_fts_conn(conn: &Connection, res: &Resource) -> Result<()> {
+    let path = res.path();
+    conn.execute("DELETE FROM record_fts WHERE path = ?1", params![&path])?;
+    if res.delete_time.is_some() {
+        conn.execute("DELETE FROM record_embeddings WHERE path = ?1", params![&path])?;
+        return Ok(());
+    }
+    let body = extract_searchable_text(&res.data);
+    if !body.is_empty() {
+        conn.execute(
+            "INSERT INTO record_fts (path, collection, owner, body) VALUES (?1, ?2, ?3, ?4)",
+            params![&path, &res.collection, &res.owner, &body],
+        )?;
+    }
+    Ok(())
+}
+
+/// Cosine similarity between two embedding vectors.
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= f32::EPSILON {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+/// Reciprocal Rank Fusion (RRF) combining FTS5 and semantic rankings.
+pub fn rrf_fuse(fts_paths: &[String], semantic_paths: &[String]) -> Vec<String> {
+    const K: f32 = 60.0;
+    let mut scores: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+    for (rank, path) in fts_paths.iter().enumerate() {
+        *scores.entry(path.clone()).or_insert(0.0) += 1.0 / (K + (rank as f32) + 1.0);
+    }
+    for (rank, path) in semantic_paths.iter().enumerate() {
+        *scores.entry(path.clone()).or_insert(0.0) += 1.0 / (K + (rank as f32) + 1.0);
+    }
+    let mut ranked: Vec<(String, f32)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+    ranked.into_iter().map(|(p, _)| p).collect()
+}
+
+impl Store {
+    /// Stores or updates a record's embedding vector for hybrid semantic search (Task 29).
+    pub fn upsert_record_embedding(
+        &self,
+        path: &str,
+        collection: &str,
+        owner: &str,
+        model_id: &str,
+        text_hash: &str,
+        vector: &[f32],
+    ) -> Result<()> {
+        let vec_json = serde_json::to_string(vector)
+            .map_err(|e| Error::Internal(format!("can't serialize embedding: {e}")))?;
+        let now = timefmt::now();
+        self.conn().execute(
+            "INSERT INTO record_embeddings (path, collection, owner, model_id, text_hash, vector_json, update_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path, model_id) DO UPDATE SET
+               text_hash = excluded.text_hash,
+               vector_json = excluded.vector_json,
+               update_time = excluded.update_time",
+            params![path, collection, owner, model_id, text_hash, &vec_json, &now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns paths ranked by cosine similarity against `query_vec` within `collection`.
+    pub fn semantic_search(
+        &self,
+        collection: &str,
+        owners: Option<&[String]>,
+        model_id: &str,
+        query_vec: &[f32],
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT path, owner, vector_json FROM record_embeddings WHERE collection = ?1 AND model_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![collection, model_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut scored = Vec::new();
+        for row in rows {
+            let (path, owner, vec_json) = row?;
+            if let Some(allowed) = owners {
+                if !allowed.iter().any(|o| o == &owner) {
+                    continue;
+                }
+            }
+            if let Ok(vec) = serde_json::from_str::<Vec<f32>>(&vec_json) {
+                let sim = cosine_similarity(query_vec, &vec);
+                if sim > 0.05 {
+                    scored.push((path, sim));
+                }
+            }
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit);
+        Ok(scored)
+    }
 }
 
 impl Store {
@@ -2379,5 +2601,228 @@ mod tests {
         assert_eq!(report.records, vec!["notes/late"]);
         assert!(store.get("notes", "early").unwrap().delete_time.is_none());
         assert!(store.get("notes", "late").unwrap().delete_time.is_some());
+    }
+
+    #[test]
+    fn fts5_search_create_update_delete_undelete_and_owner_scoping() {
+        let store = Store::open_in_memory().unwrap();
+        let docs: Collection = serde_json::from_value(json!({
+            "name": "documents",
+            "type_name": "document",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "merchant_or_org", "kind": "string"},
+                {"name": "extracted_text", "kind": "string"},
+                {"name": "tags", "kind": "array", "of": {"kind": "string"}}
+            ]
+        }))
+        .unwrap();
+        store.register_collection(&docs, "people/alex").unwrap();
+        store
+            .create(
+                "people",
+                Some("alex"),
+                json!({"display_name": "Alex", "role": "admin"}),
+                "system",
+            )
+            .unwrap();
+        store
+            .create(
+                "people",
+                Some("maya"),
+                json!({"display_name": "Maya", "role": "member"}),
+                "system",
+            )
+            .unwrap();
+
+        store
+            .create(
+                "documents",
+                Some("d1"),
+                json!({
+                    "title": "Auto Policy 2026",
+                    "merchant_or_org": "Geico Insurance",
+                    "extracted_text": "Comprehensive collision deductible is $500 per incident.",
+                    "tags": ["car", "insurance"]
+                }),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "documents",
+                Some("d2"),
+                json!({
+                    "title": "Maya Private Lab",
+                    "merchant_or_org": "Quest Diagnostics",
+                    "extracted_text": "Private deductible note for Maya only."
+                }),
+                "people/maya",
+            )
+            .unwrap();
+        // Simulate a person-owned record to verify FTS5 owner scoping.
+        store
+            .conn()
+            .execute(
+                "UPDATE records SET owner = 'people/maya' WHERE collection = 'documents' AND id = 'd2'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE record_fts SET owner = 'people/maya' WHERE path = 'documents/d2'",
+                [],
+            )
+            .unwrap();
+
+        // FTS5 search matches extracted_text for household records and enforces owner scoping.
+        let alex_hits = store
+            .list(
+                "documents",
+                &ListParams {
+                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    search: Some("deductible".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alex_hits.results.len(), 1);
+        assert_eq!(alex_hits.results[0].id, "d1");
+
+        // Punctuation / quotes / SQL-like input never causes FTS5 syntax error.
+        let safe_hits = store
+            .list(
+                "documents",
+                &ListParams {
+                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    search: Some("\"deductible\" (Geico) : $500".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(safe_hits.results.len(), 1);
+        assert_eq!(safe_hits.results[0].id, "d1");
+        let syntax_stress = store
+            .list(
+                "documents",
+                &ListParams {
+                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    search: Some("OR * : () \"\"\" NEAR/3".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(syntax_stress.results.is_empty());
+
+        // Update re-indexes FTS5.
+        store
+            .update(
+                "documents",
+                "d1",
+                json!({"extracted_text": "Updated umbrella liability limit $1,000,000."}),
+                None,
+                "people/alex",
+            )
+            .unwrap();
+        let after_update = store
+            .list(
+                "documents",
+                &ListParams {
+                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    search: Some("umbrella".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(after_update.results.len(), 1);
+        let old_term = store
+            .list(
+                "documents",
+                &ListParams {
+                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    search: Some("deductible".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(old_term.results.is_empty());
+
+        // Soft-delete removes from search; undelete restores it.
+        store.delete("documents", "d1", None, "people/alex").unwrap();
+        let after_delete = store
+            .list(
+                "documents",
+                &ListParams {
+                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    search: Some("umbrella".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(after_delete.results.is_empty());
+
+        store.undelete("documents", "d1", None, "people/alex").unwrap();
+        let after_undelete = store
+            .list(
+                "documents",
+                &ListParams {
+                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    search: Some("umbrella".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(after_undelete.results.len(), 1);
+    }
+
+    #[test]
+    fn semantic_embeddings_cosine_and_rrf_fusion() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_record_embedding(
+                "documents/d1",
+                "documents",
+                "household",
+                "nomic-embed",
+                "h1",
+                &[1.0, 0.0, 0.0],
+            )
+            .unwrap();
+        store
+            .upsert_record_embedding(
+                "documents/d2",
+                "documents",
+                "household",
+                "nomic-embed",
+                "h2",
+                &[0.2, 0.98, 0.0],
+            )
+            .unwrap();
+        store
+            .upsert_record_embedding(
+                "documents/d3",
+                "documents",
+                "people/maya",
+                "nomic-embed",
+                "h3",
+                &[1.0, 0.0, 0.0],
+            )
+            .unwrap();
+
+        let owners = vec!["household".to_string(), "people/alex".to_string()];
+        let hits = store
+            .semantic_search("documents", Some(&owners), "nomic-embed", &[0.95, 0.05, 0.0], 10)
+            .unwrap();
+        assert_eq!(hits.len(), 2, "must exclude Maya's private record");
+        assert_eq!(hits[0].0, "documents/d1");
+        assert!(hits[0].1 > hits[1].1);
+
+        let fused = rrf_fuse(
+            &["documents/d2".into(), "documents/d1".into()],
+            &["documents/d1".into(), "documents/d4".into()],
+        );
+        assert_eq!(fused[0], "documents/d1", "doc ranked high in both wins RRF");
+        assert!(fused.contains(&"documents/d4".to_string()));
     }
 }

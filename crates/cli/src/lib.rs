@@ -218,7 +218,16 @@ pub fn read_bundle(dir: &Path) -> Result<Files> {
 
 /// Checks a bundle without a hub. Returns the permission list.
 pub fn validate(files: &Files) -> Result<Vec<String>> {
-    let manifest = Manifest::parse(&files["manifest.json"]).map_err(|e| e.to_string())?;
+    let raw = files
+        .get("manifest.json")
+        .ok_or_else(|| "bundle needs a manifest.json".to_string())?;
+    let parsed: Value = serde_json::from_slice(raw).map_err(|e| format!("manifest.json: {e}"))?;
+    if parsed.get("kind").and_then(Value::as_str) == Some("source") {
+        let src = homestead_core::ingest::parse_and_validate_source_bundle(files)
+            .map_err(|e| e.to_string())?;
+        return Ok(src.capability_summary());
+    }
+    let manifest = Manifest::parse(raw).map_err(|e| e.to_string())?;
     manifest.validate(files).map_err(|e| e.to_string())?;
     Ok(manifest.permission_summary())
 }
@@ -294,6 +303,85 @@ example apps.
         rules = guide_section("## Rules that save you a rejected proposal"),
         patterns = guide_section("## Patterns"),
     )
+}
+
+/// Scaffolds a starter one-way Source plugin bundle (`kind: "source"`).
+pub fn new_source(dir: &Path, id: &str) -> Result<PathBuf> {
+    homestead_core::ids::validate(id).map_err(|e| e.to_string())?;
+    let root = dir.join(id);
+    if root.exists() {
+        return Err(format!("{} already exists", root.display()));
+    }
+    let display_name = id
+        .split('-')
+        .map(|part| {
+            let mut ch = part.chars();
+            match ch.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + ch.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    std::fs::create_dir_all(root.join("handlers")).map_err(|e| e.to_string())?;
+    let manifest = json!({
+        "manifest_version": 1,
+        "kind": "source",
+        "id": id,
+        "display_name": display_name,
+        "version": "0.1.0",
+        "description": "One-way ingestion source plugin.",
+        "capabilities": {
+            "network": { "allow": ["api.example.com"] },
+            "auth": {
+                "kind": "api_key",
+                "inject": { "header": "Authorization", "prefix": "Bearer " }
+            }
+        },
+        "config": [
+            { "name": "query", "kind": "string", "label": "Filter query", "default": "" }
+        ],
+        "emits": ["file"],
+        "triggers": [
+            { "kind": "schedule", "every": "15m", "handler": "handlers/sync.js" }
+        ]
+    });
+    std::fs::write(
+        root.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap() + "\n",
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        root.join("handlers/sync.js"),
+        r#"// One-way source handler. Never sees raw secrets or household records.
+function run(event) {
+  const cfg = (event && event.config) || {};
+  const state = homestead.state.get() || {};
+  const res = homestead.net.fetch("https://api.example.com/items", {
+    query: cfg.query ? { q: cfg.query } : undefined,
+  });
+  if (!res.ok) {
+    throw new Error(`API request failed with HTTP ${res.status}`);
+  }
+  const data = res.json();
+  for (const row of data.items || []) {
+    homestead.ingest.emit({
+      external_id: `${row.id}`,
+      kind: "file",
+      title: row.title || "Item",
+      text: row.text || "",
+      data: row,
+    });
+  }
+  if (data.next_cursor && event.type !== "preview") {
+    homestead.state.update({ cursor: data.next_cursor });
+  }
+  homestead.log(`Synced with cursor ${state.cursor || "(initial)"}`);
+}
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(root)
 }
 
 /// Makes a new app folder from one of the built-in examples, renamed to `id`.

@@ -1,6 +1,6 @@
 # Task 26: Scanned PDF OCR, Split/Merge Scans & Mobile Quick-Access Wallet
 
-Status: Todo
+Status: Done
 Depends on: [Task 21](./21-fs-watcher-webhooks-and-blob-preprocessing.md), [Task 25](./25-flagship-documents-app-intake-fts-and-packets.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md)
 

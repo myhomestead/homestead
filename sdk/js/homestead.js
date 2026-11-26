@@ -146,6 +146,8 @@ export async function connect(options = {}) {
     add("max_page_size", pick("max_page_size", "maxPageSize"));
     add("page_token", pick("page_token", "pageToken"));
     add("show_deleted", pick("show_deleted", "showDeleted"));
+    add("search", opts.search);
+    add("search_mode", pick("search_mode", "searchMode"));
     const s = q.toString();
     return s ? `?${s}` : "";
   };
@@ -435,6 +437,12 @@ export async function connect(options = {}) {
         }),
       download: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).blob(),
       downloadText: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).text(),
+      inspect: (path) => request("GET", `${blobPath(path)}:inspect`),
+      reprocess: (path) => request("POST", `${blobPath(path)}:reprocess`),
+      mergeToPdf: (blobs) => request("POST", "blobs:mergeToPdf", { blobs }),
+      splitPdf: (blob, ranges) => request("POST", "blobs:splitPdf", { blob, ranges }),
+      exportZip: async (archiveName, entries) =>
+        (await requestRaw("POST", "blobs:exportZip", { archive_name: archiveName, entries })).blob(),
       delete: (path) => request("DELETE", blobPath(path)),
     },
     surfaces: {

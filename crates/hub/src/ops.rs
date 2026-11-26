@@ -228,11 +228,72 @@ pub fn list_with_version(
             resolved.target_schema.as_ref(),
         );
     }
+    let search_q = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let search_mode = params
+        .search_mode
+        .as_deref()
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+
     let mut res = hub.store.list_with_js(
         &resolved.target_collection,
         &params,
         Some(&crate::runtime::eval_pure_compute),
     )?;
+
+    // Hybrid semantic + FTS5 Reciprocal Rank Fusion when `embed` tier is active (Task 29)
+    if let Some(ref query) = search_q {
+        if matches!(search_mode.as_str(), "auto" | "hybrid" | "semantic") {
+            if let Ok((model_id, qvec)) = crate::ai::AiService::embed_text(hub, who, query) {
+                if let Ok(sem_hits) = hub.store.semantic_search(
+                    &resolved.target_collection,
+                    params.owners.as_deref(),
+                    &model_id,
+                    &qvec,
+                    50,
+                ) {
+                    if !sem_hits.is_empty() {
+                        let fts_paths: Vec<String> = if search_mode == "semantic" {
+                            Vec::new()
+                        } else {
+                            res.results.iter().map(Resource::path).collect()
+                        };
+                        let sem_paths: Vec<String> =
+                            sem_hits.into_iter().map(|(p, _)| p).collect();
+                        let fused = homestead_core::store::rrf_fuse(&fts_paths, &sem_paths);
+                        let mut by_path: std::collections::HashMap<String, Resource> = res
+                            .results
+                            .into_iter()
+                            .map(|r| (r.path(), r))
+                            .collect();
+                        let mut merged = Vec::with_capacity(fused.len());
+                        for path in fused {
+                            if let Some(existing) = by_path.remove(&path) {
+                                merged.push(existing);
+                            } else if let Some((c, id)) = path.split_once('/') {
+                                if let Ok(rec) = hub.store.get_with_js(
+                                    c,
+                                    id,
+                                    Some(&crate::runtime::eval_pure_compute),
+                                ) {
+                                    if rec.delete_time.is_none() {
+                                        merged.push(rec);
+                                    }
+                                }
+                            }
+                        }
+                        res.results = merged;
+                    }
+                }
+            }
+        }
+    }
+
     if resolved.binding.is_some() {
         res.results = res
             .results
@@ -410,9 +471,64 @@ pub fn create_with_version_and_depth(
         .store
         .create(&resolved.target_collection, id, translated, &who.path())?;
     note(hub, who, &resolved.target_collection, true);
+    maybe_index_embedding(hub, who, &res);
     hub.runtime
         .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
     Ok(maybe_project(&resolved, res))
+}
+
+fn embedding_text_for(res: &Resource) -> String {
+    let mut parts = Vec::new();
+    for key in [
+        "title",
+        "name",
+        "merchant_or_org",
+        "doc_type",
+        "custom_type",
+        "summary",
+        "notes",
+        "description",
+        "extracted_text",
+    ] {
+        if let Some(s) = res.data.get(key).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    if let Some(tags) = res.data.get("tags").and_then(Value::as_array) {
+        let joined: Vec<&str> = tags.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            parts.push(joined.join(" "));
+        }
+    }
+    let combined = parts.join("\n");
+    if combined.len() > 8000 {
+        combined.chars().take(8000).collect()
+    } else {
+        combined
+    }
+}
+
+fn maybe_index_embedding(hub: &Hub, who: &Principal, res: &Resource) {
+    let text = embedding_text_for(res);
+    if text.is_empty() {
+        return;
+    }
+    if let Ok((model_id, vec)) = crate::ai::AiService::embed_text(hub, who, &text) {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(text.as_bytes());
+        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let _ = hub.store.upsert_record_embedding(
+            &res.path(),
+            &res.collection,
+            &res.owner,
+            &model_id,
+            &hash,
+            &vec,
+        );
+    }
 }
 
 pub fn update(
@@ -498,6 +614,7 @@ pub fn update_with_version_and_depth(
                 Some(&crate::runtime::eval_pure_compute),
             )?;
     note(hub, who, &resolved.target_collection, true);
+    maybe_index_embedding(hub, who, &res);
     hub.runtime
         .record_changed_at_depth(hub, "update", &res, who, trigger_depth);
     Ok(maybe_project(&resolved, res))

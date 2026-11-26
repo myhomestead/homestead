@@ -848,6 +848,7 @@ export function SettingsView({ query }: { query?: string }) {
       fast: { provider: "off", model: "" },
       smart: { provider: "off", model: "" },
       vision: { provider: "off", model: "" },
+      embed: { provider: "off", model: "" },
     },
   });
   const [detectedLocalModels, setDetectedLocalModels] = useState<DetectedLocalModel[]>([]);
@@ -891,6 +892,7 @@ export function SettingsView({ query }: { query?: string }) {
   const [fastTier, setFastTier] = useState("off");
   const [smartTier, setSmartTier] = useState("off");
   const [visionTier, setVisionTier] = useState("off");
+  const [embedTier, setEmbedTier] = useState("off");
   const [localKind, setLocalKind] = useState("ollama");
   const [localUrl, setLocalUrl] = useState("");
   const [manualLocalModel, setManualLocalModel] = useState("");
@@ -1006,7 +1008,7 @@ export function SettingsView({ query }: { query?: string }) {
       setDetectedLocalModels(localList);
 
       const tiers = aiRes?.tiers || {};
-      const computeTierValue = (tierKey: "fast" | "smart" | "vision") => {
+      const computeTierValue = (tierKey: "fast" | "smart" | "vision" | "embed") => {
         const cur = tiers[tierKey] || { provider: "off", model: "" };
         if (cur.provider === "off" || !cur.model) return "off";
         if (cur.provider === "cloud") return `cloud||${cur.model}`;
@@ -1018,6 +1020,7 @@ export function SettingsView({ query }: { query?: string }) {
       setFastTier(computeTierValue("fast"));
       setSmartTier(computeTierValue("smart"));
       setVisionTier(computeTierValue("vision"));
+      setEmbedTier(computeTierValue("embed"));
       setLocalKind(aiRes?.local_provider?.kind || "ollama");
       setLocalUrl(aiRes?.local_provider?.base_url || providers[0]?.base_url || "");
       setManualLocalModel(tiers.fast?.provider === "local" ? tiers.fast.model || "" : "");
@@ -1151,9 +1154,10 @@ export function SettingsView({ query }: { query?: string }) {
     const f = parseSel(fastTier);
     const sm = parseSel(smartTier);
     const vi = parseSel(visionTier);
-    const chosenLocal = [f, sm, vi].find((x) => x.provider === "local");
+    const em = parseSel(embedTier);
+    const chosenLocal = [f, sm, vi, em].find((x) => x.provider === "local");
     const hasLocal = Boolean(chosenLocal);
-    const hasCloud = [f, sm, vi].some((x) => x.provider === "cloud");
+    const hasCloud = [f, sm, vi, em].some((x) => x.provider === "cloud");
     const mode = hasLocal && hasCloud ? "hybrid" : hasLocal ? "local" : hasCloud ? "cloud" : "off";
 
     const payload: any = {
@@ -1162,6 +1166,7 @@ export function SettingsView({ query }: { query?: string }) {
         fast: { provider: f.provider, model: f.model },
         smart: { provider: sm.provider, model: sm.model },
         vision: { provider: vi.provider, model: vi.model },
+        embed: { provider: em.provider, model: em.model },
       },
     };
     if (chosenLocal?.baseUrl) {
@@ -1172,7 +1177,7 @@ export function SettingsView({ query }: { query?: string }) {
     return payload;
   };
 
-  const renderTierOptions = (tierKey: "fast" | "smart" | "vision") => {
+  const renderTierOptions = (tierKey: "fast" | "smart" | "vision" | "embed") => {
     const cur = aiSettings?.tiers?.[tierKey] || { provider: "off", model: "" };
     const options: { value: string; label: string }[] = [{ value: "off", label: "Off" }];
     let matched = cur.provider === "off";
@@ -1871,6 +1876,23 @@ export function SettingsView({ query }: { query?: string }) {
                     className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs"
                   >
                     {renderTierOptions("vision").map((o) => (
+                      <option key={o.value} value={o.value}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="ai-tier-embed">
+                    Embed tier (optional — enables hybrid semantic search)
+                  </Label>
+                  <select
+                    id="ai-tier-embed"
+                    value={embedTier}
+                    onChange={(e) => setEmbedTier(e.target.value)}
+                    className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs"
+                  >
+                    {renderTierOptions("embed").map((o) => (
                       <option key={o.value} value={o.value}>
                         {o.label}
                       </option>

@@ -1,6 +1,6 @@
 # Task 27: Deadline & Renewal Radar, Year-over-Year Expected Checklists & Household Filing Rules
 
-Status: Todo
+Status: Done
 Depends on: [Task 25](./25-flagship-documents-app-intake-fts-and-packets.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md)
 

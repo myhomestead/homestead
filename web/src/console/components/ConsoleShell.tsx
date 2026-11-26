@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
+  Cable,
   Database,
   DoorOpen,
   Home,
@@ -90,6 +91,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
 
   const navItems = [
     { href: "#/apps", label: "Apps", icon: LayoutGrid },
+    { href: "#/sources", label: "Sources", icon: Cable },
     { href: "#/studio", label: "App Studio", icon: Sparkles },
     { href: "#/people", label: "People and sharing", icon: Users },
     { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },

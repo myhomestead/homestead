@@ -4,24 +4,28 @@
       "id": "documents",
       "kind": "bundle",
       "display_name": "Documents",
-      "summary": "Store, organize, tag, and AI-classify household PDFs and photos. Automatically feeds medical and charitable receipts into the Receipts app when installed.",
+      "summary": "Private household vault and intake router. Automatically ingests from Gmail, watched folders, and Quick Drop, indexes full text, tracks deadlines & tax checklists, links related cases, and shares expiring CPA packets.",
       "author": "homestead",
       "category": "documents",
       "tags": [
         "documents",
         "pdfs",
         "scans",
-        "taxes"
+        "taxes",
+        "ingestion"
       ],
-      "version": "1.0.0",
+      "version": "2.0.0",
       "source": {
         "github": "rambleraptor/homestead2",
         "path": "examples/documents"
       },
-      "bundle_sha256": "28ba7a70b71f4ce87092be2a9ad5cc4e62ca8dd0e31bc804f7cbbb01e2662962",
+      "bundle_sha256": "32086753e9f40da85f38fa4f71bcd17923d616c4656760205585bc6edc4f3da1",
       "permissions": [
         "documents:write",
         "document_collections:write",
+        "document_rules:write",
+        "expected_documents:write",
+        "document_cases:write",
         "blobs:write",
         "blobs:read",
         "people:read",
@@ -30,7 +34,10 @@
       ],
       "collections": [
         "documents",
-        "document_collections"
+        "document_collections",
+        "document_rules",
+        "expected_documents",
+        "document_cases"
       ],
       "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/documents"
     },

@@ -28,17 +28,17 @@ Design references:
 | 16 | [App AI Runtime (`homestead.ai`), Streaming HTTP/SDK/Native APIs & Example Integration](./16-app-ai-sdk-streaming-and-runtime.md) | `homestead-hub`, `sdk/js`, `clients/homestead-client`, `examples`, `docs` | Done |
 | 17 | [Delightful Setup Wizard Polish (Personalization, Live Preview, Cross-Device Celebration & App Wishlist)](./17-delightful-setup-wizard-polish.md) | `homestead-core`, `homestead-hub`, console | Done |
 | 18 | [Schema Lenses, Additive JS Transforms & Unified Proposals](./18-schema-lenses-and-unified-proposals.md) | `homestead-core`, `homestead-hub`, console | Done |
-| 19 | [Source Manifests, App Intake Declarations, Pipeline Ledger & Secret Sidecar](./19-source-manifests-pipelines-and-ledger.md) | `homestead-core` | Todo |
-| 20 | [One-Way Source Runtime (`net`, BYO OAuth2, `fetchToBlob`) & Pipeline Delivery Engine](./20-source-runtime-net-auth-and-pipeline-engine.md) | `homestead-hub` | Todo |
-| 21 | [Sandboxed Folder Watcher (`fs`), Write-Only Webhooks & Hub Blob Preprocessing](./21-fs-watcher-webhooks-and-blob-preprocessing.md) | `homestead-core`, `homestead-hub` | Todo |
-| 22 | [Built-In Source Plugins (`folder-watcher`, `gmail`, `quick-drop`)](./22-builtin-sources-folder-gmail-and-drop.md) | `examples/sources`, `homestead-core`, `homestead-hub` | Todo |
-| 23 | [Console UI for Sources & Pipelines, Dry-Run Preview & Registry Support](./23-pipelines-console-ui-and-registry.md) | `web/src/console`, `registry`, `homestead-cli`, `homestead-hub` | Todo |
-| 24 | [Agent & MCP Tooling for Building Custom API Source Plugins](./24-agent-source-building-mcp-and-sandboxes.md) | `homestead-hub`, `homestead-cli`, `docs`, `integrations` | Todo |
-| 25 | [Flagship Documents App — Universal Intake, FTS5 Search, Review Queue, Threads & Guest Packets](./25-flagship-documents-app-intake-fts-and-packets.md) | `homestead-core`, `homestead-hub`, `examples/documents`, `registry` | Todo |
-| 26 | [Scanned PDF OCR, Split/Merge Scans & Mobile Quick-Access Wallet](./26-documents-ocr-split-merge-and-mobile-wallet.md) | `homestead-hub`, `desktop-macos`, `examples/documents` | Todo |
-| 27 | [Deadline & Renewal Radar, Year-over-Year Expected Checklists & Household Filing Rules](./27-documents-deadlines-tax-checklists-and-filing-rules.md) | `examples/documents`, `homestead-hub` | Todo |
-| 28 | [Auto-Linked Case Files, Steward Near-Duplicate Merging & "Build an App From These Docs"](./28-documents-cases-steward-dedupe-and-app-spawning.md) | `homestead-core`, `homestead-hub`, `examples/documents`, `web/src/console` | Todo |
-| 29 | [Hybrid Semantic Search (`embed` Tier) & Human-Readable 20-Year Archive Export](./29-hybrid-semantic-search-and-clean-archive-export.md) | `homestead-core`, `homestead-hub`, `sdk/js`, `examples/documents` | Todo |
+| 19 | [Source Manifests, App Intake Declarations, Pipeline Ledger & Secret Sidecar](./19-source-manifests-pipelines-and-ledger.md) | `homestead-core` | Done |
+| 20 | [One-Way Source Runtime (`net`, BYO OAuth2, `fetchToBlob`) & Pipeline Delivery Engine](./20-source-runtime-net-auth-and-pipeline-engine.md) | `homestead-hub` | Done |
+| 21 | [Sandboxed Folder Watcher (`fs`), Write-Only Webhooks & Hub Blob Preprocessing](./21-fs-watcher-webhooks-and-blob-preprocessing.md) | `homestead-core`, `homestead-hub` | Done |
+| 22 | [Built-In Source Plugins (`folder-watcher`, `gmail`, `quick-drop`)](./22-builtin-sources-folder-gmail-and-drop.md) | `sources`, `homestead-core`, `homestead-hub` | Done |
+| 23 | [Console UI for Sources & Pipelines, Dry-Run Preview & Registry Support](./23-pipelines-console-ui-and-registry.md) | `web/src/console`, `registry`, `homestead-cli`, `homestead-hub` | Done |
+| 24 | [Agent & MCP Tooling for Building Custom API Source Plugins](./24-agent-source-building-mcp-and-sandboxes.md) | `homestead-hub`, `homestead-cli`, `docs` | Done |
+| 25 | [Flagship Documents App — Universal Intake, FTS5 Search, Review Queue, Threads & Guest Packets](./25-flagship-documents-app-intake-fts-and-packets.md) | `homestead-core`, `homestead-hub`, `examples/documents`, `registry` | Done |
+| 26 | [Scanned PDF OCR, Split/Merge Scans & Mobile Quick-Access Wallet](./26-documents-ocr-split-merge-and-mobile-wallet.md) | `homestead-hub`, `examples/documents` | Done |
+| 27 | [Deadline & Renewal Radar, Year-over-Year Expected Checklists & Household Filing Rules](./27-documents-deadlines-tax-checklists-and-filing-rules.md) | `examples/documents`, `homestead-hub` | Done |
+| 28 | [Auto-Linked Case Files, Steward Near-Duplicate Merging & "Build an App From These Docs"](./28-documents-cases-steward-dedupe-and-app-spawning.md) | `homestead-core`, `homestead-hub`, `examples/documents`, `web/src/console` | Done |
+| 29 | [Hybrid Semantic Search (`embed` Tier) & Human-Readable 20-Year Archive Export](./29-hybrid-semantic-search-and-clean-archive-export.md) | `homestead-core`, `homestead-hub`, `sdk/js`, `examples/documents` | Done |
 
 ## Dependency Flow
 

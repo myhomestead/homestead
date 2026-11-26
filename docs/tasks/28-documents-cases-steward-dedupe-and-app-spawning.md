@@ -1,6 +1,6 @@
 # Task 28: Auto-Linked Case Files, Steward Near-Duplicate Merging & "Build an App From These Docs"
 
-Status: Todo
+Status: Done
 Depends on: [Task 25](./25-flagship-documents-app-intake-fts-and-packets.md), [Task 27](./27-documents-deadlines-tax-checklists-and-filing-rules.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md), [`docs/steward.md`](../steward.md)
 

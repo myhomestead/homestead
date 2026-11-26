@@ -102,6 +102,9 @@ const PRELUDE: &str = r#"
     blobs: Object.freeze({
       get: (path) => call("blobs.get", path),
       readText: (path) => call("blobs.readText", path),
+      inspect: (path, options = {}) => call("blobs.inspect", path, options),
+      mergeToPdf: (paths) => call("blobs.mergeToPdf", paths),
+      splitPdf: (path, ranges) => call("blobs.splitPdf", path, ranges),
     }),
     surfaces: Object.freeze({
       publish: (surface, options = {}) => call("surfaces.publish", surface, options),
@@ -836,6 +839,8 @@ fn list_params(opts: &Value) -> ListParams {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         owners: None,
+        search: s("search"),
+        search_mode: s("search_mode").or_else(|| s("searchMode")),
     }
 }
 
@@ -1011,7 +1016,7 @@ fn host_call_internal(
             &text(2, "a to_path")?,
             schema_version,
         ),
-        "blobs.get" | "blobs.readText" => {
+        "blobs.get" | "blobs.readText" | "blobs.inspect" => {
             let path = text(0, "a file path")?;
             let id = path
                 .strip_prefix("blobs/")
@@ -1024,11 +1029,47 @@ fn host_call_internal(
             if method == "blobs.get" {
                 return serde_json::to_value(blob).map_err(|e| Error::Internal(e.to_string()));
             }
+            if method == "blobs.inspect" {
+                let force = arg(1)
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let derived = crate::preprocess::inspect_blob(&hub.store, &path, force)?;
+                return serde_json::to_value(derived).map_err(|e| Error::Internal(e.to_string()));
+            }
             if blob.size_bytes > 5 * 1024 * 1024 {
                 return Err(Error::invalid("readText handles files up to 5 MB"));
             }
             let (_, bytes) = hub.store.read_blob(id)?;
             Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        "blobs.mergeToPdf" => {
+            who.check(Access::Read, "blobs", None)?;
+            who.check(Access::Write, "blobs", Some("household"))?;
+            let paths: Vec<String> = serde_json::from_value(arg(0))
+                .map_err(|_| Error::invalid("mergeToPdf requires an array of blob paths"))?;
+            let created = crate::preprocess::merge_blobs_to_pdf(
+                &hub.store,
+                &paths,
+                "household",
+                &who.path(),
+            )?;
+            serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "blobs.splitPdf" => {
+            who.check(Access::Read, "blobs", None)?;
+            who.check(Access::Write, "blobs", Some("household"))?;
+            let path = text(0, "a blob path")?;
+            let ranges: Vec<(u32, u32)> = serde_json::from_value(arg(1))
+                .map_err(|_| Error::invalid("splitPdf requires [[start, end], ...] page ranges"))?;
+            let created = crate::preprocess::split_pdf_blob(
+                &hub.store,
+                &path,
+                &ranges,
+                "household",
+                &who.path(),
+            )?;
+            serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
         }
         "surfaces.get" => crate::surfaces::get_from_app(hub, who, &text(0, "a share path")?),
         "surfaces.publish" => {

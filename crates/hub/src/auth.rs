@@ -144,6 +144,8 @@ pub struct Hub {
     pub lan_https: crate::lan_https::LanHttps,
     pub harnesses: crate::harnesses::AgentHarnesses,
     pub openai_siwc: crate::openai_siwc::OpenAiSiwcState,
+    pub source_oauth: crate::source_oauth::SourceOAuthState,
+    pub pipelines: crate::pipelines::PipelineRunnerState,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
@@ -184,6 +186,8 @@ impl Hub {
             lan_https: Default::default(),
             harnesses: Default::default(),
             openai_siwc: Default::default(),
+            source_oauth: Default::default(),
+            pipelines: Default::default(),
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),

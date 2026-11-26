@@ -1,6 +1,6 @@
 # Task 20: One-Way Source Runtime (`net`, BYO OAuth2, `fetchToBlob`) & Pipeline Delivery Engine
 
-Status: Todo
+Status: Done
 Depends on: [Task 19](./19-source-manifests-pipelines-and-ledger.md)
 Design reference: [`docs/ingestion.md`](../ingestion.md)
 
