@@ -1084,36 +1084,31 @@ export function FrontDoorView({ query }: { query?: string }) {
                   type="button"
                   onClick={() => handlePickOption(card.id)}
                   className={cn(
-                    "group flex flex-col items-start gap-3.5 rounded-2xl border bg-card p-5 text-left transition-all hover:border-primary/60 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    "group flex flex-col items-start gap-4 rounded-2xl border bg-card p-5 text-left transition-[border-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-primary/55 hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                     (isHomeActive || isTsActive) && "border-primary/50 bg-accent/20",
                   )}
                 >
-                  {/* Top eyebrow + live status pill */}
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-primary">
-                      <Icon className="size-3.5" />
-                      {card.eyebrow}
-                    </span>
+                  {/* Title & status */}
+                  <div className="flex w-full items-start justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Icon className="size-4 text-primary" />
+                      <h3 className="text-base font-semibold text-foreground">{card.title}</h3>
+                    </div>
                     {isHomeActive || isTsActive ? (
-                      <Badge>Active</Badge>
+                      <span className="shrink-0 text-[13px] font-semibold text-primary">Active</span>
                     ) : isTsReady ? (
-                      <Badge variant="default">Ready · 1 click</Badge>
-                    ) : card.id === "front_door" ? (
-                      <Badge variant="secondary">3 hosting choices</Badge>
+                      <span className="shrink-0 text-[13px] font-semibold text-primary">Ready</span>
                     ) : null}
                   </div>
 
                   {/* Mini network architecture thumbnail */}
                   <GoalMiniIllustration goal={card.id} />
 
-                  {/* Title & plain-English tagline */}
-                  <div className="space-y-1">
-                    <h3 className="text-base font-semibold text-foreground">{card.title}</h3>
-                    <p className="text-xs leading-relaxed text-muted-foreground">{card.tagline}</p>
-                  </div>
+                  {/* Plain-English tagline */}
+                  <p className="text-sm leading-relaxed text-muted-foreground">{card.tagline}</p>
 
                   {/* Key highlights */}
-                  <ul className="space-y-1.5 text-xs text-foreground/85">
+                  <ul className="space-y-1.5 text-[13px] text-foreground/85">
                     {card.highlights.map((h) => (
                       <li key={h} className="flex items-start gap-2">
                         <Check className="mt-0.5 size-3.5 shrink-0 text-ok" />
@@ -1123,17 +1118,14 @@ export function FrontDoorView({ query }: { query?: string }) {
                   </ul>
 
                   {/* Bottom metadata & action cue */}
-                  <div className="mt-auto flex w-full flex-wrap items-center justify-between gap-2 border-t border-border pt-3.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
-                        {card.cost}
+                  <div className="mt-auto flex w-full flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3.5 text-[13px]">
+                    <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                      <Lock className="size-3 text-ok" />
+                      <span>
+                        {card.cost} · {card.privacyLabel}
                       </span>
-                      <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2 py-0.5 text-[11px] font-medium text-ok-ink">
-                        <Lock className="size-2.5" />
-                        {card.privacyLabel}
-                      </span>
-                    </div>
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-primary transition-transform group-hover:translate-x-0.5">
+                    </span>
+                    <span className="inline-flex items-center gap-1 font-semibold text-primary transition-transform duration-150 group-hover:translate-x-0.5">
                       Explore
                       <ArrowRight className="size-3.5" />
                     </span>

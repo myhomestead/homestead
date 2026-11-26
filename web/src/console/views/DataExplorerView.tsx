@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { Database, Search } from "lucide-react";
+import { Search } from "lucide-react";
 import { api } from "@/lib/api";
 import { collectionIcon, title, words } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -88,12 +86,12 @@ export function DataExplorerView() {
         </div>
       ) : visible.length === 0 ? (
         <EmptyState
-          icon={<Database className="size-8 text-muted-foreground" />}
+          artwork="data"
           title={query.trim() ? "No matching collections" : "No collections yet"}
           detail={
             query.trim()
               ? "Try a different search term or clear the filter."
-              : "Install an app from the catalog to start keeping household data here."
+              : "Add an app from the catalog to start keeping household data here."
           }
           action={
             query.trim() ? (
@@ -118,27 +116,27 @@ export function DataExplorerView() {
             const extra = fieldList.length > 4 ? ` +${fieldList.length - 4}` : "";
             const subtitle = t.description || (preview ? `Fields: ${preview}${extra}` : "");
             return (
-              <a key={t.name} href={`#/c/${t.name}`} className="group block">
-                <Card className="h-full transition-all group-hover:-translate-y-0.5 group-hover:border-primary/50 group-hover:shadow-md">
-                  <CardContent className="flex h-full flex-col justify-between gap-3 py-4">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2 font-semibold text-foreground">
-                        <span aria-hidden="true" className="text-base">
-                          {collectionIcon(t.name)}
-                        </span>
-                        <span className="truncate">{title(t.name)}</span>
-                      </div>
-                      <Badge variant="secondary" className="shrink-0 font-normal">
-                        {count} {count === 1 ? "item" : "items"}
-                      </Badge>
-                    </div>
-                    {subtitle && (
-                      <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                        {subtitle}
-                      </p>
-                    )}
-                  </CardContent>
-                </Card>
+              <a
+                key={t.name}
+                href={`#/c/${t.name}`}
+                className="group flex h-full flex-col justify-between gap-3 rounded-2xl border border-border bg-card p-5 transition-[border-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-primary/45 hover:shadow-sm"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2.5 text-[15px] font-semibold text-foreground">
+                    <span aria-hidden="true" className="text-lg">
+                      {collectionIcon(t.name)}
+                    </span>
+                    <span className="truncate">{title(t.name)}</span>
+                  </div>
+                  <span className="shrink-0 text-[13px] font-medium text-muted-foreground tabular-nums">
+                    {count} {count === 1 ? "item" : "items"}
+                  </span>
+                </div>
+                {subtitle && (
+                  <p className="line-clamp-2 text-[13px] leading-relaxed text-muted-foreground">
+                    {subtitle}
+                  </p>
+                )}
               </a>
             );
           })}

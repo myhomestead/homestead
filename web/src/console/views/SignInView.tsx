@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ChevronDown, KeyRound, ShieldAlert, Smartphone, UserRound } from "lucide-react";
 import { api } from "@/lib/api";
 import { idFromName } from "@/lib/format";
-import { homesteadTitle } from "@/lib/theme";
+import { homesteadEmblem } from "@/lib/theme";
 import { passkeySignIn } from "@/lib/webauthn";
+import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -44,7 +44,8 @@ export function SignInView() {
   const [pairBusy, setPairBusy] = useState(false);
   const claimTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Named passkey sign-in
+  // Secondary options disclosures
+  const [altMethodOpen, setAltMethodOpen] = useState(false);
   const [who, setWho] = useState(() => {
     try {
       return localStorage.getItem("homestead.person") || "";
@@ -55,7 +56,6 @@ export function SignInView() {
   const [namedErr, setNamedErr] = useState("");
   const [namedOpen, setNamedOpen] = useState(false);
 
-  // Recovery key sign-in
   const [recKey, setRecKey] = useState("");
   const [recErr, setRecErr] = useState("");
   const [recOpen, setRecOpen] = useState(false);
@@ -74,7 +74,7 @@ export function SignInView() {
     try {
       const started = await api<any>("POST", "device-pairings", {});
       setPairCode(started.code);
-      setPairStatus("Waiting for approval on your Homestead computer…");
+      setPairStatus("Enter this code on your Homestead computer to approve.");
       claimTimerRef.current = setInterval(async () => {
         try {
           const res = await api<any>("POST", `device-pairings/${started.id}:claim`, {
@@ -83,7 +83,7 @@ export function SignInView() {
           });
           if (res.state === "approved") {
             if (claimTimerRef.current) clearInterval(claimTimerRef.current);
-            setPairStatus("Approved! Signing you in…");
+            setPairStatus("Approved. Signing you in…");
             window.location.reload();
           } else if (res.state === "denied") {
             if (claimTimerRef.current) clearInterval(claimTimerRef.current);
@@ -92,13 +92,15 @@ export function SignInView() {
           } else if (typeof res.expires_in === "number") {
             const mins = Math.floor(res.expires_in / 60);
             const secs = String(res.expires_in % 60).padStart(2, "0");
-            setPairStatus(`Enter this code on your Homestead computer and tap Approve (${mins}:${secs} left)…`);
+            setPairStatus(
+              `Enter this code on your Homestead computer and tap Approve (${mins}:${secs} left).`,
+            );
           }
         } catch (e: any) {
           if (e?.status === 404) {
             if (claimTimerRef.current) clearInterval(claimTimerRef.current);
             setPairCode(null);
-            setPairStatus("That code expired. Tap below to get a new 6-digit code.");
+            setPairStatus("That code expired. Request a fresh code below.");
           }
         }
       }, 2000);
@@ -152,198 +154,250 @@ export function SignInView() {
   };
 
   const next = safeSignInNext(hash);
+  const homeName = (homestead?.display_name as string) || "Your Homestead";
+  const emblem = homesteadEmblem(homestead);
 
-  const PasskeyCard = (
-    <Card>
-      <CardHeader className="pb-3">
-        <CardTitle className="flex items-center gap-2 text-base">
-          <KeyRound className="size-4 text-primary" />
-          Sign in with a passkey
-        </CardTitle>
-        <CardDescription>
-          {passkeysOk
-            ? "Tap below to sign in with Face ID, Touch ID, or a passkey saved on this device."
-            : "Passkeys need HTTPS. Turn on Home Wi-Fi HTTPS in Settings, or sign in right now with a 6-digit code."}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
+  const pairingSection = (
+    <div className="space-y-3">
+      {pairCode ? (
+        <div className="space-y-3 text-center">
+          <div
+            aria-live="polite"
+            className="rounded-xl border border-primary/25 bg-accent/55 py-4 font-mono text-3xl font-bold tracking-[0.25em] text-foreground tabular-nums"
+          >
+            {pairCode}
+          </div>
+          {pairStatus && <p className="text-[13px] text-muted-foreground">{pairStatus}</p>}
+          <Button type="button" variant="outline" size="sm" onClick={startPairing}>
+            Get a new code
+          </Button>
+        </div>
+      ) : (
         <Button
           type="button"
-          variant={passkeysOk ? "default" : "outline"}
-          disabled={!passkeysOk || passkeyBusy}
-          onClick={handleOneTapPasskey}
-          className="w-full"
+          variant={passkeysOk ? "outline" : "default"}
+          disabled={pairBusy}
+          onClick={startPairing}
+          className="h-11 w-full text-[15px] font-medium"
         >
-          {passkeyBusy ? "Signing in…" : "Sign in with a passkey"}
+          <Smartphone className="mr-2 size-4" />
+          {pairBusy ? "Getting code…" : "Get a 6-digit code"}
         </Button>
-        {passkeyErr && (
-          <Alert variant="destructive">
-            <AlertDescription>{passkeyErr}</AlertDescription>
-          </Alert>
-        )}
-      </CardContent>
-    </Card>
-  );
-
-  const PairingCard = (
-    <Card>
-      <CardHeader className="pb-3">
-        <CardTitle className="flex items-center gap-2 text-base">
-          <Smartphone className="size-4 text-primary" />
-          Sign in with a 6-digit code (Home Wi-Fi)
-        </CardTitle>
-        <CardDescription>
-          {passkeysOk
-            ? "On Home Wi-Fi without a passkey on this device yet? Get a 6-digit code and enter it on your Homestead computer to approve."
-            : "On Home Wi-Fi, get a 6-digit code and enter it on your Homestead computer—no passkey or password needed."}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        {pairCode ? (
-          <div className="space-y-3 text-center">
-            <div
-              aria-live="polite"
-              className="rounded-xl border border-primary/25 bg-accent/50 py-4 font-mono text-3xl font-bold tracking-[0.25em] text-foreground"
-            >
-              {pairCode}
-            </div>
-            {pairStatus && <p className="text-xs text-muted-foreground">{pairStatus}</p>}
-            <Button type="button" variant="outline" size="sm" onClick={startPairing}>
-              Get a new code
-            </Button>
-          </div>
-        ) : (
-          <Button
-            type="button"
-            variant={passkeysOk ? "outline" : "default"}
-            disabled={pairBusy}
-            onClick={startPairing}
-            className="w-full"
-          >
-            {pairBusy ? "Getting code…" : "Get a 6-digit code"}
-          </Button>
-        )}
-        {pairErr && (
-          <Alert variant="destructive">
-            <AlertDescription>{pairErr}</AlertDescription>
-          </Alert>
-        )}
-      </CardContent>
-    </Card>
+      )}
+      {pairErr && (
+        <Alert variant="destructive">
+          <AlertDescription>{pairErr}</AlertDescription>
+        </Alert>
+      )}
+    </div>
   );
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-background px-4 py-12">
-      <div className="w-full max-w-md space-y-4">
-        <div className="text-center space-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            Sign in to {homesteadTitle(homestead, "your Homestead")}
-          </h1>
-          {next && (
-            <p className="text-sm text-muted-foreground">
-              {next.includes("/v1/shares/")
-                ? "Sign in to open what was shared with you. If you don't have a passkey, ask your family for a fresh invite link."
-                : "Sign in to continue to your app."}
-            </p>
-          )}
-        </div>
+    <div className="hs-setup-canvas flex min-h-dvh flex-col items-center justify-center bg-background px-4 py-8 sm:px-6">
+      <div className="w-full max-w-[440px] space-y-5">
+        <section className="hs-panel-enter overflow-hidden rounded-2xl border border-border/80 bg-card shadow-[0_1px_2px_rgba(16,24,20,0.04),0_16px_40px_-14px_rgba(16,24,20,0.1)]">
+          {/* Art-directed welcoming doorway header */}
+          <div className="relative h-44 w-full overflow-hidden border-b border-border/60 bg-[#eef2ea] dark:bg-[#1a211d]">
+            <img
+              src="/console/art/welcome-doorway.jpg"
+              alt=""
+              className="size-full object-cover object-center dark:brightness-90 dark:contrast-105"
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-card/60 to-transparent"
+            />
+          </div>
 
-        {passkeysOk ? (
-          <>
-            {PasskeyCard}
-            {PairingCard}
-          </>
-        ) : (
-          <>
-            {PairingCard}
-            {PasskeyCard}
-          </>
-        )}
+          <div className="space-y-6 p-6 sm:p-7">
+            <div className="space-y-1.5 text-center">
+              <div className="mx-auto mb-2 inline-flex size-10 items-center justify-center rounded-xl border border-primary/20 bg-accent text-xl">
+                {emblem}
+              </div>
+              <h1 className="text-[1.65rem] leading-[1.15] font-semibold tracking-[-0.025em] text-foreground">
+                Welcome to {homeName}
+              </h1>
+              <p className="text-[15px] leading-[1.45] text-muted-foreground">
+                {next
+                  ? next.includes("/v1/shares/")
+                    ? "Sign in to open what your family shared with you."
+                    : "Sign in to continue to your app."
+                  : passkeysOk
+                    ? "Use Face ID, Touch ID, or your device passkey."
+                    : "Get a 6-digit code on home Wi-Fi to sign in without a password."}
+              </p>
+            </div>
+
+            {/* Primary sign-in action */}
+            {passkeysOk ? (
+              <div className="space-y-3">
+                <Button
+                  type="button"
+                  disabled={passkeyBusy}
+                  onClick={handleOneTapPasskey}
+                  className="h-11 w-full text-[15px] font-medium"
+                >
+                  <KeyRound className="mr-2 size-4" />
+                  {passkeyBusy ? "Signing in…" : "Sign in with a passkey"}
+                </Button>
+                {passkeyErr && (
+                  <Alert variant="destructive">
+                    <AlertDescription>{passkeyErr}</AlertDescription>
+                  </Alert>
+                )}
+              </div>
+            ) : (
+              pairingSection
+            )}
+
+            {/* Quiet secondary sign-in options separated by 1px hairlines */}
+            <div className="divide-y divide-border/70 border-t border-border/70 pt-1">
+              <Collapsible open={altMethodOpen} onOpenChange={setAltMethodOpen}>
+                <CollapsibleTrigger asChild>
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between py-3 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                  >
+                    <span className="flex items-center gap-2">
+                      {passkeysOk ? (
+                        <>
+                          <Smartphone className="size-4" />
+                          Sign in with a 6-digit code
+                        </>
+                      ) : (
+                        <>
+                          <KeyRound className="size-4" />
+                          Passkey sign-in
+                        </>
+                      )}
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "size-4 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                        altMethodOpen && "rotate-180",
+                      )}
+                    />
+                  </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="pb-4">
+                  {passkeysOk ? (
+                    <div className="space-y-3">
+                      <p className="text-[13px] text-muted-foreground">
+                        On home Wi-Fi without a passkey on this device? Request a code and approve
+                        it on your Homestead computer.
+                      </p>
+                      {pairingSection}
+                    </div>
+                  ) : (
+                    <p className="text-[13px] text-muted-foreground">
+                      Passkeys require HTTPS. Turn on Home Wi-Fi HTTPS or remote access in Settings
+                      to enable one-tap Face ID or Touch ID sign-in.
+                    </p>
+                  )}
+                </CollapsibleContent>
+              </Collapsible>
+
+              {passkeysOk && (
+                <Collapsible open={namedOpen} onOpenChange={setNamedOpen}>
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full items-center justify-between py-3 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                    >
+                      <span className="flex items-center gap-2">
+                        <UserRound className="size-4" />
+                        Sign in by name
+                      </span>
+                      <ChevronDown
+                        className={cn(
+                          "size-4 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                          namedOpen && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="pb-4">
+                    <form onSubmit={handleNamedSignIn} className="space-y-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="signin-name" className="text-sm font-medium">
+                          Your name in this Homestead
+                        </Label>
+                        <Input
+                          id="signin-name"
+                          value={who}
+                          onChange={(e) => setWho(e.target.value)}
+                          placeholder="alex"
+                          autoComplete="username"
+                          required
+                        />
+                      </div>
+                      {namedErr && (
+                        <Alert variant="destructive">
+                          <AlertDescription>{namedErr}</AlertDescription>
+                        </Alert>
+                      )}
+                      <Button type="submit" variant="outline" className="w-full">
+                        Continue with passkey
+                      </Button>
+                    </form>
+                  </CollapsibleContent>
+                </Collapsible>
+              )}
+
+              <Collapsible open={recOpen} onOpenChange={setRecOpen}>
+                <CollapsibleTrigger asChild>
+                  <button
+                    type="button"
+                    className="flex w-full items-center justify-between py-3 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                  >
+                    <span className="flex items-center gap-2">
+                      <ShieldAlert className="size-4" />
+                      Use a recovery key
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "size-4 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                        recOpen && "rotate-180",
+                      )}
+                    />
+                  </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="pb-2">
+                  <form onSubmit={handleRecover} className="space-y-3">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="signin-recovery" className="text-sm font-medium">
+                        Emergency recovery key
+                      </Label>
+                      <Input
+                        id="signin-recovery"
+                        value={recKey}
+                        onChange={(e) => setRecKey(e.target.value)}
+                        placeholder="XXXX-XXXX-XXXX-…"
+                        autoComplete="off"
+                        className="font-mono"
+                        required
+                      />
+                    </div>
+                    {recErr && (
+                      <Alert variant="destructive">
+                        <AlertDescription>{recErr}</AlertDescription>
+                      </Alert>
+                    )}
+                    <Button type="submit" variant="outline" className="w-full">
+                      Recover access
+                    </Button>
+                  </form>
+                </CollapsibleContent>
+              </Collapsible>
+            </div>
+          </div>
+        </section>
 
         {Boolean(homestead?.local_sign_in) && (
-          <p className="text-center text-xs text-muted-foreground">
-            On the computer that runs your Homestead, open it from the Homestead app to sign in without a passkey.
+          <p className="text-center text-[13px] text-muted-foreground">
+            On this computer, you can also open Homestead from your menu bar to sign in right away.
           </p>
         )}
-
-        <Collapsible open={namedOpen} onOpenChange={setNamedOpen}>
-          <CollapsibleTrigger asChild>
-            <Button variant="ghost" size="sm" className="w-full justify-between text-muted-foreground">
-              <span className="flex items-center gap-2">
-                <UserRound className="size-4" />
-                Sign in by name instead
-              </span>
-              <ChevronDown className={`size-4 transition-transform ${namedOpen ? "rotate-180" : ""}`} />
-            </Button>
-          </CollapsibleTrigger>
-          <CollapsibleContent className="pt-2">
-            <Card>
-              <CardContent className="pt-5">
-                <form onSubmit={handleNamedSignIn} className="space-y-3">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="signin-name">Your name in this Homestead</Label>
-                    <Input
-                      id="signin-name"
-                      value={who}
-                      onChange={(e) => setWho(e.target.value)}
-                      placeholder="alex"
-                      autoComplete="username"
-                      required
-                    />
-                  </div>
-                  {namedErr && (
-                    <Alert variant="destructive">
-                      <AlertDescription>{namedErr}</AlertDescription>
-                    </Alert>
-                  )}
-                  <Button type="submit" variant="secondary" className="w-full">
-                    Sign in by name
-                  </Button>
-                </form>
-              </CardContent>
-            </Card>
-          </CollapsibleContent>
-        </Collapsible>
-
-        <Collapsible open={recOpen} onOpenChange={setRecOpen}>
-          <CollapsibleTrigger asChild>
-            <Button variant="ghost" size="sm" className="w-full justify-between text-muted-foreground">
-              <span className="flex items-center gap-2">
-                <ShieldAlert className="size-4" />
-                Lost every device? Use your recovery key
-              </span>
-              <ChevronDown className={`size-4 transition-transform ${recOpen ? "rotate-180" : ""}`} />
-            </Button>
-          </CollapsibleTrigger>
-          <CollapsibleContent className="pt-2">
-            <Card>
-              <CardContent className="pt-5">
-                <form onSubmit={handleRecover} className="space-y-3">
-                  <div className="space-y-1.5">
-                    <Label htmlFor="signin-recovery">Recovery key</Label>
-                    <Input
-                      id="signin-recovery"
-                      value={recKey}
-                      onChange={(e) => setRecKey(e.target.value)}
-                      placeholder="XXXX-XXXX-XXXX-…"
-                      autoComplete="off"
-                      className="font-mono"
-                      required
-                    />
-                  </div>
-                  {recErr && (
-                    <Alert variant="destructive">
-                      <AlertDescription>{recErr}</AlertDescription>
-                    </Alert>
-                  )}
-                  <Button type="submit" variant="secondary" className="w-full">
-                    Sign in
-                  </Button>
-                </form>
-              </CardContent>
-            </Card>
-          </CollapsibleContent>
-        </Collapsible>
       </div>
     </div>
   );

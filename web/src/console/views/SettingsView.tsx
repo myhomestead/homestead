@@ -261,7 +261,7 @@ function AgentsSection({
       <CardHeader className="pb-3">
         <CardTitle className="text-lg">AI assistant</CardTitle>
         <CardDescription>
-          Connect once and your assistant is ready automatically in App Studio — no API keys or
+          Connect once and your assistant is ready automatically in App Studio, with no API keys or
           repeated prompts. Changes always happen in a practice copy and wait for your approval.
         </CardDescription>
       </CardHeader>

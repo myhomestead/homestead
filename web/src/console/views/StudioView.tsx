@@ -26,6 +26,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
@@ -420,16 +421,19 @@ const STUDIO_ROLES = [
 ] as const;
 
 const STUDIO_IDEAS = [
-  "Family recipe box with tags, prep time, and servings",
-  "Track household chores with a weekly rotation",
-  "Reading list with ratings and notes",
+  "Illustrated family recipe book with cozy meal cards and kitchen icons",
+  "Kids' chore chart with cheerful custom star illustrations and weekly rewards",
+  "Home garden planner with a visual bed map and seasonal botanical icons",
 ];
 
 const CHANGE_IDEAS = [
-  "Add search and category filter",
+  "Add warm custom SVG illustrations and a friendlier empty state",
   "Make the layout cleaner on mobile phones",
-  "Add a print-friendly view",
+  "Add search, category filters, and a print-friendly view",
 ];
+
+const ARTWORK_NUDGE =
+  "\n\nVisual craft: Include cohesive custom inline SVG artwork, warm illustrated empty states, and clean editorial typography that fits Homestead's warm sage-neutral palette.";
 
 function ActiveStudioSession({ initialRun }: { initialRun: AgentRun }) {
   const { refreshBadges } = useHomestead();
@@ -935,6 +939,7 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
       : null,
   );
   const [prompt, setPrompt] = useState(() => prePrompt || (prePath ? `On page ${prePath}: ` : ""));
+  const [includeArtwork, setIncludeArtwork] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
   const [queuedTask, setQueuedTask] = useState<any>(null);
@@ -1023,6 +1028,7 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
   const composeSpec = () => {
     const idea = prompt.trim();
     if (!idea) throw new Error("Describe what you'd like to build or change first.");
+    const artSuffix = includeArtwork ? ARTWORK_NUDGE : "";
     if (targetApp?.mode === "remix") {
       const srcNote =
         targetApp.source === "registry"
@@ -1034,7 +1040,7 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
         taskKind: "remix_app",
         title: `Remix ${targetApp.id}: ${idea.slice(0, 120)}`,
         context: { source_app: targetApp.id, source: targetApp.source },
-        prompt: `Remix the app "${targetApp.id}": ${idea}\n\n${srcNote} Fork this as a new app with a fresh lowercase id and set manifest.remixed_from unless keeping existing data makes more sense.`,
+        prompt: `Remix the app "${targetApp.id}": ${idea}\n\n${srcNote} Fork this as a new app with a fresh lowercase id and set manifest.remixed_from unless keeping existing data makes more sense.${artSuffix}`,
       };
     }
     if (targetApp) {
@@ -1044,7 +1050,7 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
         taskKind: "change_app",
         title: `Change ${targetApp.id}: ${idea.slice(0, 120)}`,
         context: { app_id: targetApp.id, ...(prePath ? { path: prePath } : {}) },
-        prompt: `Change the installed app "${targetApp.id}": ${idea}`,
+        prompt: `Change the installed app "${targetApp.id}": ${idea}${artSuffix}`,
       };
     }
     return {
@@ -1053,7 +1059,7 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
       taskKind: "build_app",
       title: idea.slice(0, 140),
       context: {},
-      prompt: idea,
+      prompt: `${idea}${artSuffix}`,
     };
   };
 
@@ -1101,10 +1107,29 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
 
   return (
     <div className="space-y-6">
-      <PageHeader
-        title="App Studio"
-        description="Describe what you want to build or change — your assistant tests it in a private sandbox before you approve."
-      />
+      {/* Art-directed App Studio atelier banner */}
+      <section className="relative overflow-hidden rounded-3xl border border-border/80 bg-[#f3f6f1] shadow-[0_1px_2px_rgba(16,24,20,0.04),0_12px_32px_-16px_rgba(16,24,20,0.08)] dark:bg-[#1a221d]">
+        <img
+          src="/console/art/studio-atelier.jpg"
+          alt=""
+          className="pointer-events-none absolute inset-0 size-full object-cover object-right opacity-95 dark:opacity-50"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#f3f6f1] via-[#f3f6f1]/90 to-transparent sm:via-[#f3f6f1]/68 dark:from-[#18201b] dark:via-[#18201b]/90 dark:to-[#18201b]/20"
+        />
+        <div className="relative flex min-h-[152px] flex-col justify-end p-6 sm:min-h-[172px] sm:p-8">
+          <div className="max-w-lg space-y-1.5">
+            <h1 className="text-[1.75rem] leading-[1.15] font-semibold tracking-[-0.025em] text-foreground sm:text-[2.1rem]">
+              App Studio
+            </h1>
+            <p className="text-[15px] leading-[1.5] text-muted-foreground">
+              Describe what you want to build or redesign. Your assistant drafts it in a private
+              sandbox before you approve.
+            </p>
+          </div>
+        </div>
+      </section>
 
       {needsSetup ? (
         <Card>
@@ -1128,28 +1153,28 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
             <form onSubmit={handleSubmit} className="space-y-4">
               {targetApp && (
                 <div className="flex items-center gap-2">
-                  <Badge variant="secondary" className="gap-1.5 py-1 pr-1.5 pl-2.5 text-xs">
+                  <span className="inline-flex items-center gap-2 rounded-lg bg-accent px-3 py-1.5 text-[13px] text-accent-foreground">
                     <span>
-                      {targetApp.mode === "remix" ? "Remixing" : "Changing"}:{" "}
+                      {targetApp.mode === "remix" ? "Remixing" : "Changing"}{" "}
                       <strong>{targetAppDisplay}</strong>
                     </span>
                     <button
                       type="button"
                       aria-label={`Clear ${targetAppDisplay}`}
                       onClick={() => setTargetApp(null)}
-                      className="rounded-full p-0.5 hover:bg-muted"
+                      className="rounded-full p-0.5 hover:bg-background/50"
                     >
-                      <X className="size-3" />
+                      <X className="size-3.5" />
                     </button>
-                  </Badge>
+                  </span>
                 </div>
               )}
 
-              <div className="space-y-1.5">
-                <Label htmlFor="studio-prompt">
+              <div className="space-y-2">
+                <Label htmlFor="studio-prompt" className="text-sm font-medium">
                   {targetApp
                     ? `What would you like to change in ${targetAppDisplay}?`
-                    : "What would you like to build or change?"}
+                    : "What would you like to craft?"}
                 </Label>
                 <Textarea
                   id="studio-prompt"
@@ -1168,25 +1193,41 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
                   }}
                   placeholder={
                     targetApp
-                      ? 'e.g. "Add search and a filter by person"'
-                      : 'e.g. "A family recipe book with tags, prep time, and a weekly meal plan"'
+                      ? 'e.g. "Add warm custom icons and a cleaner mobile layout"'
+                      : 'e.g. "An illustrated family recipe book with cozy meal cards and a weekly plan"'
                   }
-                  className="min-h-[110px]"
+                  className="min-h-[116px] text-[15px]"
                   autoFocus
                 />
               </div>
 
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap gap-2">
                 {chips.map((text) => (
                   <button
                     key={text}
                     type="button"
                     onClick={() => setPrompt(text)}
-                    className="rounded-full border border-border bg-muted/50 px-3 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    className="rounded-full border border-border bg-muted/45 px-3 py-1 text-[13px] text-muted-foreground transition-[background-color,color,border-color] duration-150 hover:border-primary/35 hover:bg-accent hover:text-accent-foreground"
                   >
                     {text}
                   </button>
                 ))}
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <Label htmlFor="studio-include-art" className="text-sm font-medium">
+                    Include custom artwork and icons
+                  </Label>
+                  <p className="text-[13px] text-muted-foreground">
+                    Encourages warm inline SVG illustrations and crafted empty states.
+                  </p>
+                </div>
+                <Switch
+                  id="studio-include-art"
+                  checked={includeArtwork}
+                  onCheckedChange={setIncludeArtwork}
+                />
               </div>
 
               {formError && (
@@ -1196,7 +1237,7 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <Button type="submit" disabled={submitting}>
+                <Button type="submit" className="h-10 px-5" disabled={submitting}>
                   {submitting ? (
                     <Loader2 className="mr-1.5 size-4 animate-spin" />
                   ) : (
@@ -1206,12 +1247,12 @@ export function StudioView({ runId, query }: { runId?: string | null; query?: st
                 </Button>
 
                 {isAdmin && (
-                  <p className="text-xs text-muted-foreground">
+                  <p className="text-[13px] text-muted-foreground">
                     {defaultAgent ? (
                       <>
                         Using <strong className="font-medium text-foreground">{harnessDisplayName(defaultAgent)}</strong>
                         {defaultAgent === "codex" || defaultAgent === "gemini"
-                          ? " (local CLI on this computer)"
+                          ? " (local CLI)"
                           : ""}{" "}
                         ·{" "}
                         <a

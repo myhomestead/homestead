@@ -14,7 +14,7 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
-import { homesteadTitle } from "@/lib/theme";
+import { homesteadEmblem } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
 import { CommandPalette } from "./CommandPalette";
@@ -36,7 +36,8 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   const [cmdOpen, setCmdOpen] = useState(false);
 
   const path = (hash.startsWith("#") ? hash.slice(1) : hash).split("?")[0] || "/";
-  const brandTitle = homesteadTitle(homestead, "Homestead");
+  const emblem = homesteadEmblem(homestead);
+  const homeName = (homestead?.display_name as string) || "Your Homestead";
 
   if (hideChrome) {
     return (
@@ -69,12 +70,20 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         <a
           href="#/admin"
           onClick={() => setMobileOpen(false)}
-          className="block rounded-lg transition-opacity hover:opacity-85"
+          className="flex items-center gap-2.5 rounded-xl transition-opacity duration-150 hover:opacity-85"
         >
-          <div className="truncate text-base font-semibold tracking-tight text-sidebar-foreground">
-            {brandTitle}
+          <span
+            aria-hidden="true"
+            className="inline-flex size-9 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-accent text-lg"
+          >
+            {emblem}
+          </span>
+          <div className="min-w-0">
+            <div className="truncate text-[15px] font-semibold tracking-tight text-sidebar-foreground">
+              {homeName}
+            </div>
+            <div className="text-[13px] text-muted-foreground">Admin console</div>
           </div>
-          <div className="text-xs text-muted-foreground">Admin console</div>
         </a>
       </div>
 
@@ -83,7 +92,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
           asChild
           variant="secondary"
           size="sm"
-          className="h-9 w-full justify-start gap-2 bg-card/90 px-2.5 text-xs font-medium text-foreground shadow-2xs hover:bg-accent"
+          className="h-9 w-full justify-start gap-2 bg-card/90 px-2.5 text-[13px] font-medium text-foreground shadow-2xs hover:bg-accent"
         >
           <a href="#/" onClick={() => setMobileOpen(false)}>
             <ArrowLeft className="size-3.5 text-primary" />
@@ -98,13 +107,13 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             setMobileOpen(false);
             setCmdOpen(true);
           }}
-          className="h-9 w-full justify-between bg-card/80 px-2.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+          className="h-9 w-full justify-between bg-card/80 px-2.5 text-[13px] font-normal text-muted-foreground hover:text-foreground"
         >
           <span className="flex items-center gap-2">
             <Search className="size-3.5" />
             Quick jump…
           </span>
-          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+          <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
             ⌘K
           </kbd>
         </Button>
@@ -116,7 +125,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             href="#/admin"
             onClick={() => setMobileOpen(false)}
             className={cn(
-              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
               isActive("#/admin")
                 ? "bg-primary/12 text-primary"
                 : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
@@ -130,7 +139,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             href="#/data"
             onClick={() => setMobileOpen(false)}
             className={cn(
-              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
               isActive("#/data")
                 ? "bg-primary/12 text-primary"
                 : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
@@ -141,7 +150,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
           </a>
 
           <div className="pt-4">
-            <div className="px-2.5 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <div className="px-2.5 pb-1.5 text-[13px] font-medium text-muted-foreground">
               Manage
             </div>
             <div className="space-y-0.5">
@@ -153,7 +162,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
                     href={href}
                     onClick={() => setMobileOpen(false)}
                     className={cn(
-                      "flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors",
+                      "flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
                       active
                         ? "bg-primary/12 text-primary"
                         : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
@@ -164,7 +173,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
                       <span className="truncate">{label}</span>
                     </span>
                     {count ? (
-                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px]">
+                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px] tabular-nums">
                         {count}
                       </Badge>
                     ) : null}
@@ -177,7 +186,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
       </ScrollArea>
 
       <Separator />
-      <div className="flex items-center justify-between px-4 py-3 text-xs">
+      <div className="flex items-center justify-between px-4 py-3 text-[13px]">
         <div className="flex items-center gap-2 text-muted-foreground">
           <span
             className={cn(
@@ -193,7 +202,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
           variant="ghost"
           size="sm"
           onClick={signOut}
-          className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+          className="h-7 gap-1 px-2 text-[13px] text-muted-foreground hover:text-foreground"
         >
           <LogOut className="size-3.5" />
           Sign out
@@ -217,9 +226,10 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         >
           <Menu className="size-5" />
         </Button>
-        <a href="#/admin" className="truncate text-sm font-semibold text-foreground">
-          {brandTitle}
-          <span className="ml-1.5 text-xs font-normal text-muted-foreground">Admin</span>
+        <a href="#/admin" className="flex items-center gap-1.5 truncate text-sm font-semibold text-foreground">
+          <span aria-hidden="true">{emblem}</span>
+          <span className="truncate">{homeName}</span>
+          <span className="text-[13px] font-normal text-muted-foreground">Admin</span>
         </a>
         <div className="flex items-center gap-1">
           <Button
