@@ -7,16 +7,28 @@ import UserNotifications
 public enum SetupStep: Int, CaseIterable, Sendable {
     case welcome = 0
     case apps = 1
-    case phone = 2
-    case backups = 3
+    case assistant = 2
+    case phone = 3
+    case backups = 4
 
     public init?(cliName: String) {
         switch cliName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "welcome", "0": self = .welcome
         case "apps", "starter-apps", "1": self = .apps
-        case "phone", "connect", "2": self = .phone
-        case "backups", "recovery", "3": self = .backups
+        case "assistant", "agent", "ai", "2": self = .assistant
+        case "phone", "connect", "3": self = .phone
+        case "backups", "recovery", "4": self = .backups
         default: return nil
+        }
+    }
+
+    public var webQueryName: String {
+        switch self {
+        case .welcome: return "welcome"
+        case .apps: return "apps"
+        case .assistant: return "assistant"
+        case .phone: return "phone"
+        case .backups: return "backups"
         }
     }
 }
@@ -36,8 +48,37 @@ public final class AppState: ObservableObject {
     // Setup flow
     @Published public var setupStep: SetupStep = .welcome
     @Published public var adminName: String = NSFullUserName().isEmpty ? "" : NSFullUserName()
+    @Published public var homesteadName: String = ""
+    @Published public var homesteadNameEdited: Bool = false
+    @Published public var selectedEmblem: String = HomesteadAppearance.defaultEmblem
+    @Published public var selectedAccentHex: String = HomesteadAppearance.defaultAccentHex
     @Published public var manualSetupCode: String = ""
     @Published public var pendingRestoreFileURL: URL?
+    @Published public var appWishes: [String] = []
+    @Published public var invitedMemberNames: [String] = []
+
+    public var effectiveHomesteadName: String {
+        let manual = homesteadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if homesteadNameEdited && !manual.isEmpty {
+            return manual
+        }
+        if !needsSetup, let existing = homestead?.displayName, !existing.isEmpty {
+            return existing
+        }
+        let first = adminName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .first
+            .map(String.init) ?? ""
+        if first.isEmpty {
+            return "Our Homestead"
+        }
+        return first.lowercased().hasSuffix("s") ? "\(first)' Homestead" : "\(first)'s Homestead"
+    }
+
+    public var activeAccentPreset: HomesteadAccentPreset {
+        HomesteadAppearance.preset(forHex: selectedAccentHex)
+    }
 
     // Apps & stats
     @Published public var installedApps: [InstalledApp] = []
@@ -45,12 +86,18 @@ public final class AppState: ObservableObject {
     @Published public var installingAppIDs: Set<String> = []
     @Published public var stats: HomesteadStats?
 
+    // AI Assistant
+    @Published public var agentHarnesses: AgentHarnessesStatus?
+    @Published public var isConnectingChatGPT = false
+    @Published public var chatGPTAuthURL: URL?
+
     // Phone & network
     @Published public var adminInvite: InviteResponse?
     @Published public var phoneConnectedDevice: String?
     @Published public var tailscale: TailscaleStatus?
 
     // Backups & recovery
+    @Published public var appStorageSettings: AppStorageSettings?
     @Published public var backupSettings: BackupSettings?
     @Published public var backups: BackupListResponse?
     @Published public var recoveryKey: String?
@@ -84,6 +131,7 @@ public final class AppState: ObservableObject {
 
     private let observersEnabled: Bool
     private var pollTask: Task<Void, Never>?
+    private var agentAuthPollTask: Task<Void, Never>?
     private var networkRefreshTask: Task<Void, Never>?
     private var baselineSessionIDs: Set<String> = []
     private var wakeObserver: NSObjectProtocol?
@@ -98,12 +146,29 @@ public final class AppState: ObservableObject {
         Bundle.main.bundleURL.pathExtension == "app"
     }
 
+    var isPreviewMode: Bool {
+        !observersEnabled
+    }
+
+    public var pendingProposalsCount: Int {
+        stats?.openProposals ?? 0
+    }
+
+    public var pendingApprovalsCount: Int {
+        stats?.pendingAppApprovals ?? 0
+    }
+
+    public var totalPendingAttentionCount: Int {
+        pendingProposalsCount + pendingApprovalsCount
+    }
+
     // MARK: - Glanceable Status Helpers
 
     public var menuBarSymbolName: String {
         if startupError != nil { return "house.badge.exclamationmark" }
         if isBackingUp { return "icloud.and.arrow.up" }
         if needsSetup { return "house.badge.exclamationmark" }
+        if totalPendingAttentionCount > 0 { return "house.badge.exclamationmark" }
         return "house.fill"
     }
 
@@ -270,6 +335,12 @@ public final class AppState: ObservableObject {
         do {
             let info = try await client.getHomestead()
             self.homestead = info
+            if let emblem = info.emblem, !emblem.isEmpty {
+                self.selectedEmblem = emblem
+            }
+            if let accent = info.accentColor, !accent.isEmpty {
+                self.selectedAccentHex = accent
+            }
             self.needsSetup = !info.setupComplete
             self.startupError = nil
 
@@ -288,12 +359,14 @@ public final class AppState: ObservableObject {
     func refreshDashboardData() async {
         async let apps = try? client.listApps()
         async let ts = try? client.tailscaleStatus()
+        async let appStorage = try? client.appStorageSettings()
         async let settings = try? client.backupSettings()
         async let backupList = try? client.listBackups()
         async let hubStats = try? client.stats()
 
         if let apps = await apps { self.installedApps = apps }
         self.tailscale = await ts
+        self.appStorageSettings = await appStorage
         self.backupSettings = await settings
         self.backups = await backupList
         self.stats = await hubStats
@@ -311,12 +384,30 @@ public final class AppState: ObservableObject {
             throw HubAPIError.server(status: 400, message: "Enter the setup code to continue.")
         }
 
-        _ = try await client.completeSetup(setupCode: code, displayName: trimmedName)
+        let homeName = effectiveHomesteadName
+        _ = try await client.completeSetup(setupCode: code, displayName: trimmedName, homesteadName: homeName)
+        _ = try? await client.updateHomestead(
+            displayName: homeName,
+            emblem: selectedEmblem,
+            accentColor: selectedAccentHex
+        )
         self.homestead = try await client.getHomestead()
         self.session = try await client.currentSession()
         self.needsSetup = false
         self.setupStep = .apps
         await loadStarterApps()
+    }
+
+    func saveAppWish(_ title: String) async throws {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try await client.createAppWish(title: trimmed)
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.8)) {
+            if !appWishes.contains(trimmed) {
+                appWishes.insert(trimmed, at: 0)
+            }
+        }
+        Haptics.tap(.levelChange)
     }
 
     func restoreFromBackup(fileURL: URL, recoveryKey: String) async throws {
@@ -354,7 +445,62 @@ public final class AppState: ObservableObject {
         return adminInvite
     }
 
+    func prepareAssistantStep() async {
+        stopPhonePolling()
+        self.agentHarnesses = try? await client.agentHarnesses()
+    }
+
+    func startChatGptSignIn(forceConsent: Bool = false) async throws {
+        stopAgentAuthPolling()
+        isConnectingChatGPT = true
+        do {
+            let started = try await client.startChatGptSignIn(forceConsent: forceConsent)
+            let authURL = URL(string: started.authorizeURL)
+            self.chatGPTAuthURL = authURL
+            if let authURL {
+                NSWorkspace.shared.open(authURL)
+            }
+            let attemptID = started.attemptID
+            agentAuthPollTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard let self, !Task.isCancelled else { break }
+                    guard let st = try? await self.client.chatGptSignInStatus() else { continue }
+                    if st.attempt?.attemptID == attemptID {
+                        if st.attempt?.state == "completed" {
+                            self.isConnectingChatGPT = false
+                            self.chatGPTAuthURL = nil
+                            self.agentHarnesses = try? await self.client.agentHarnesses()
+                            Haptics.tap(.levelChange)
+                            break
+                        } else if st.attempt?.state == "failed" {
+                            self.isConnectingChatGPT = false
+                            self.chatGPTAuthURL = nil
+                            break
+                        }
+                    }
+                }
+            }
+        } catch {
+            isConnectingChatGPT = false
+            chatGPTAuthURL = nil
+            throw error
+        }
+    }
+
+    func selectDefaultAgent(_ agentID: String) async throws {
+        self.agentHarnesses = try await client.setDefaultAgent(agentID)
+        Haptics.tap(.levelChange)
+    }
+
+    func stopAgentAuthPolling() {
+        agentAuthPollTask?.cancel()
+        agentAuthPollTask = nil
+        isConnectingChatGPT = false
+    }
+
     func preparePhoneStep() async {
+        stopAgentAuthPolling()
         self.homestead = (try? await client.getHomestead()) ?? self.homestead
         self.tailscale = try? await client.tailscaleStatus()
 
@@ -412,13 +558,23 @@ public final class AppState: ObservableObject {
         }
     }
 
+    func chooseAppsFolder(path: String) async throws {
+        let updated = try await client.updateAppStorageSettings(folder: path)
+        self.appStorageSettings = updated
+    }
+
     func chooseBackupFolder(path: String, label: String) async throws {
         backupStatusMessage = "Saving \(label)…"
         let updated = try await client.updateBackupSettings(folder: path, enabled: true)
         self.backupSettings = updated
         if updated.recoveryKeySet {
             try await runBackupNow()
-            backupStatusMessage = "Backing up to \(label). First encrypted backup complete."
+            if let res = try? await client.verifyBackup(recoveryKey: recoveryKey), res.ok {
+                self.lastVerifyResult = res
+                backupStatusMessage = "First encrypted backup verified in \(label)."
+            } else {
+                backupStatusMessage = "Backing up to \(label). First encrypted backup complete."
+            }
         } else {
             backupStatusMessage = "Backup folder set to \(label)."
         }
@@ -457,8 +613,8 @@ public final class AppState: ObservableObject {
         }
     }
 
-    func openWebConsole() {
-        NSWorkspace.shared.open(hubProcess.consoleURL)
+    func openWebConsole(route: String? = nil) {
+        NSWorkspace.shared.open(hubProcess.consoleURL(route: route))
     }
 
     // MARK: - Notifications
@@ -480,6 +636,7 @@ public final class AppState: ObservableObject {
 
     public func shutdown() {
         stopPhonePolling()
+        stopAgentAuthPolling()
         networkRefreshTask?.cancel()
         if observersEnabled {
             pathMonitor.cancel()

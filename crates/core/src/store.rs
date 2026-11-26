@@ -168,6 +168,13 @@ pub struct Store {
     conn: Mutex<Connection>,
     /// Folder holding uploaded files, by content hash.
     pub(crate) blob_dir: std::path::PathBuf,
+    /// Fallback folder for on-disk apps when no custom `apps_dir` setting is saved.
+    pub(crate) default_apps_dir: std::path::PathBuf,
+    /// Active folder holding live on-disk installed apps and Agent Skills.
+    pub(crate) apps_dir: Mutex<std::path::PathBuf>,
+    /// True for `open_in_memory()` (tests and sandboxes): skips root skill scaffolding
+    /// unless explicitly requested so temporary sandboxes stay lightweight.
+    pub(crate) ephemeral_apps: bool,
     /// Optional local `0o600` sidecar file (`<db>.ai-secrets`) holding cloud AI
     /// API keys and ChatGPT OAuth tokens strictly outside SQLite and `blob_dir`.
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
@@ -240,8 +247,23 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
 
 impl Store {
     /// Opens the database at `path`. Uploaded files go in a `<path>.files`
-    /// folder beside it, and local AI secrets go in `<path>.ai-secrets`.
+    /// folder beside it, local AI secrets go in `<path>.ai-secrets`, and
+    /// installed apps default to `<path>.apps` unless overridden by the
+    /// persisted `apps_dir` setting.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut apps = path.as_os_str().to_owned();
+        apps.push(".apps");
+        Self::open_with_apps_dir(path, std::path::PathBuf::from(apps))
+    }
+
+    /// Opens the database at `path` with a custom default Apps folder (used by
+    /// `homestead-hub` to default to a visible folder like `~/Homestead Apps`
+    /// unless the user has configured a different `apps_dir` setting).
+    pub fn open_with_apps_dir(
+        path: impl AsRef<Path>,
+        default_apps_dir: std::path::PathBuf,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let mut dir = path.as_os_str().to_owned();
         dir.push(".files");
@@ -252,20 +274,26 @@ impl Store {
         Self::init(
             Connection::open(path)?,
             dir.into(),
+            default_apps_dir,
+            false,
             Some(secret.into()),
             Some(source_secret.into()),
         )
     }
 
-    /// An in-memory database, with files in a fresh temporary folder.
+    /// An in-memory database, with files and apps in fresh temporary folders.
     pub fn open_in_memory() -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("homestead-{}", ids::random(12)));
-        Self::init(Connection::open_in_memory()?, dir, None, None)
+        let id = ids::random(12);
+        let dir = std::env::temp_dir().join(format!("homestead-{id}"));
+        let apps = std::env::temp_dir().join(format!("homestead-apps-{id}"));
+        Self::init(Connection::open_in_memory()?, dir, apps, true, None, None)
     }
 
     fn init(
         conn: Connection,
         blob_dir: std::path::PathBuf,
+        default_apps_dir: std::path::PathBuf,
+        ephemeral_apps: bool,
         ai_secret_path: Option<std::path::PathBuf>,
         source_secret_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
@@ -273,6 +301,17 @@ impl Store {
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         ensure_schema(&conn)?;
+        let saved_apps_dir: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [crate::app_disk::APPS_DIR_SETTING],
+                |r| r.get(0),
+            )
+            .optional()?
+            .filter(|s: &String| !s.trim().is_empty());
+        let active_apps_dir = saved_apps_dir
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| default_apps_dir.clone());
         let initial_secrets = ai_secret_path
             .as_deref()
             .map(crate::ai::read_secrets_file)
@@ -281,14 +320,115 @@ impl Store {
             .as_deref()
             .map(crate::ingest::read_source_secrets_file)
             .unwrap_or_default();
-        Ok(Store {
+        let store = Store {
             conn: Mutex::new(conn),
             blob_dir,
+            default_apps_dir,
+            apps_dir: Mutex::new(active_apps_dir),
+            ephemeral_apps,
             ai_secret_path,
             ai_secrets: Mutex::new(initial_secrets),
             source_secret_path,
             source_secrets: Mutex::new(initial_source_secrets),
-        })
+        };
+        if !ephemeral_apps {
+            store.ensure_apps_on_disk()?;
+        }
+        Ok(store)
+    }
+
+    /// Active folder holding live on-disk installed apps and Agent Skills.
+    pub fn apps_dir(&self) -> std::path::PathBuf {
+        self.apps_dir.lock().expect("apps_dir lock").clone()
+    }
+
+    /// Default Apps folder used when no custom `apps_dir` setting is saved.
+    pub fn default_apps_dir(&self) -> std::path::PathBuf {
+        self.default_apps_dir.clone()
+    }
+
+    /// Live on-disk directory for a single installed app.
+    pub fn app_dir(&self, app_id: &str) -> std::path::PathBuf {
+        self.apps_dir().join(app_id)
+    }
+
+    /// Whether this store is an in-memory sandbox/test store.
+    pub fn is_ephemeral_apps(&self) -> bool {
+        self.ephemeral_apps
+    }
+
+    /// Ensures the Apps directory has root Agent Skills + `AGENTS.md`/`CLAUDE.md`
+    /// and that every installed app is materialized on disk.
+    pub fn ensure_apps_on_disk(&self) -> Result<()> {
+        let dir = self.apps_dir();
+        if !self.ephemeral_apps {
+            crate::app_disk::provision_workspace(&dir)?;
+        } else {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| Error::Internal(format!("can't create {}: {e}", dir.display())))?;
+        }
+        for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
+            let app_path = dir.join(&app.id);
+            if !app_path.is_dir() {
+                if let Ok(files) = self.app_installed_bundle(&app.id) {
+                    if !files.is_empty() {
+                        crate::app_disk::write_bundle_to_dir(&app_path, &files)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the configured Apps directory, migrating existing installed app
+    /// folders (including any live disk edits) into the new folder and
+    /// provisioning Agent Skills there. Passing `None` or an empty string
+    /// resets to `default_apps_dir()`.
+    pub fn set_apps_dir(&self, new_dir: Option<&str>) -> Result<std::path::PathBuf> {
+        let raw = new_dir.map(str::trim).unwrap_or("");
+        let (target, setting_value) = if raw.is_empty() {
+            let def = self.default_apps_dir.clone();
+            std::fs::create_dir_all(&def)
+                .map_err(|e| Error::Internal(format!("can't create {}: {e}", def.display())))?;
+            (def, String::new())
+        } else {
+            let validated = crate::app_disk::validate_apps_dir(raw)?;
+            let s = validated.to_string_lossy().into_owned();
+            (validated, s)
+        };
+
+        let old_dir = self.apps_dir();
+        let old_canon = std::fs::canonicalize(&old_dir).unwrap_or_else(|_| old_dir.clone());
+        let new_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+
+        if !self.ephemeral_apps {
+            crate::app_disk::provision_workspace(&target)?;
+        } else {
+            std::fs::create_dir_all(&target)
+                .map_err(|e| Error::Internal(format!("can't create {}: {e}", target.display())))?;
+        }
+
+        if old_canon != new_canon {
+            for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
+                let dst = target.join(&app.id);
+                if dst.is_dir() {
+                    // Destination already contains this app's folder; preserve user's files there.
+                    continue;
+                }
+                let src = old_dir.join(&app.id);
+                if src.is_dir() {
+                    crate::app_disk::copy_dir_recursive(&src, &dst)?;
+                } else if let Ok(files) = self.app_installed_bundle(&app.id) {
+                    if !files.is_empty() {
+                        crate::app_disk::write_bundle_to_dir(&dst, &files)?;
+                    }
+                }
+            }
+        }
+
+        self.put_setting(crate::app_disk::APPS_DIR_SETTING, &setting_value)?;
+        *self.apps_dir.lock().expect("apps_dir lock") = target.clone();
+        Ok(target)
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {

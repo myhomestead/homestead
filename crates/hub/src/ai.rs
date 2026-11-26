@@ -962,7 +962,7 @@ fn parse_http_url(url: &str) -> Option<(String, String, String)> {
     Some((connect_addr, authority.to_string(), path.to_string()))
 }
 
-fn open_http_sse_reader(
+pub(crate) fn open_http_sse_reader(
     url: &str,
     extra_headers: &[(&str, &str)],
     payload: &Value,
@@ -1400,7 +1400,7 @@ fn sanitize_ureq_error(err: ureq::Error, api_key: Option<&str>) -> String {
     msg
 }
 
-fn openai_responses_url(base_url: &str) -> String {
+pub(crate) fn openai_responses_url(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     if base.ends_with("/v1") {
         format!("{base}/responses")
@@ -1454,7 +1454,7 @@ fn build_openai_responses_input(
     Value::Array(items)
 }
 
-fn map_openai_responses_error(code: &str, message: &str) -> AiError {
+pub(crate) fn map_openai_responses_error(code: &str, message: &str) -> AiError {
     match code {
         "subscription_sharing_usage_limit_exceeded" => AiError::QuotaExceeded(
             "Your ChatGPT plan limit for Homestead was reached. Check or adjust your limit in ChatGPT Settings → Usage.".into(),

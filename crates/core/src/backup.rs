@@ -252,6 +252,20 @@ impl Store {
                 bytes += entry(&mut w, &format!("files/{rel}"), &path)?;
                 files += 1;
             }
+            for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
+                let app_dir = self.app_dir(&app.id);
+                if app_dir.is_dir() {
+                    for rel in crate::app_disk::list_file_paths_in_dir(&app_dir)? {
+                        if let Ok(full) = crate::app_disk::safe_resolve_app_file(&app_dir, &rel) {
+                            if full.is_file() {
+                                bytes +=
+                                    entry(&mut w, &format!("apps/{}/{rel}", app.id), &full)?;
+                                files += 1;
+                            }
+                        }
+                    }
+                }
+            }
             w.write(&[0])?;
             w.finish()?;
             Ok(BackupInfo {
@@ -288,6 +302,7 @@ impl Store {
             }
             self.clear_ai_secret_after_restore();
             self.clear_source_secrets_after_restore();
+            let _ = self.put_setting(crate::app_disk::APPS_DIR_SETTING, "");
             for (rel, path) in walk(&tmp.join("files"))? {
                 let dest = self.blob_dir.join(&rel);
                 if let Some(parent) = dest.parent() {
@@ -295,6 +310,15 @@ impl Store {
                 }
                 std::fs::copy(&path, &dest).map_err(io)?;
             }
+            let restored_apps_dir = self.apps_dir();
+            for (rel, path) in walk(&tmp.join("apps"))? {
+                let dest = restored_apps_dir.join(&rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(io)?;
+                }
+                std::fs::copy(&path, &dest).map_err(io)?;
+            }
+            self.ensure_apps_on_disk()?;
             Ok(BackupInfo {
                 create_time: header.create_time,
                 homestead: header.homestead,

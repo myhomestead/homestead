@@ -94,16 +94,42 @@ public actor HubClient: HubAPI {
         try await request("GET", path: "/v1/homestead")
     }
 
-    public func completeSetup(setupCode: String, displayName: String) async throws -> IssuedToken {
+    public func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken {
         let adminID = Self.idFromName(displayName)
+        let cleanHome = homesteadName.trimmingCharacters(in: .whitespacesAndNewlines)
         let issued: IssuedToken = try await request("POST", path: "/v1/homestead:setup", body: [
             "setup_code": setupCode,
-            "homestead_name": "Homestead",
+            "homestead_name": cleanHome.isEmpty ? "Homestead" : cleanHome,
             "admin_id": adminID,
             "display_name": displayName,
         ])
         self.bearerToken = issued.token
         return issued
+    }
+
+    public func updateHomestead(displayName: String?, emblem: String?, accentColor: String?) async throws -> HomesteadInfo {
+        var body: [String: Any] = [:]
+        if let displayName, !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["display_name"] = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let emblem, !emblem.isEmpty {
+            body["emblem"] = emblem
+        }
+        if let accentColor, !accentColor.isEmpty {
+            body["accent_color"] = accentColor
+        }
+        return try await request("PATCH", path: "/v1/homestead", body: body)
+    }
+
+    public func createAppWish(title: String) async throws {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        _ = try await rawRequest("POST", path: "/v1/agent-tasks", body: [
+            "kind": "build_app",
+            "title": trimmed,
+            "detail": trimmed,
+            "context": ["source": "macos-setup"],
+        ])
     }
 
     public func localSignIn(localKey: String) async throws -> IssuedToken {
@@ -212,6 +238,16 @@ public actor HubClient: HubAPI {
         ])
     }
 
+    // MARK: - App Storage
+
+    public func appStorageSettings() async throws -> AppStorageSettings {
+        try await request("GET", path: "/v1/homestead/app-storage-settings")
+    }
+
+    public func updateAppStorageSettings(folder: String) async throws -> AppStorageSettings {
+        try await request("PATCH", path: "/v1/homestead/app-storage-settings", body: ["folder": folder])
+    }
+
     // MARK: - Backups & Recovery
 
     public func backupSettings() async throws -> BackupSettings {
@@ -249,6 +285,27 @@ public actor HubClient: HubAPI {
 
     public func stats() async throws -> HomesteadStats {
         try await request("GET", path: "/v1/homestead/stats")
+    }
+
+    // MARK: - AI Assistants & OAuth
+
+    public func agentHarnesses() async throws -> AgentHarnessesStatus {
+        try await request("GET", path: "/v1/homestead/agent-harnesses")
+    }
+
+    public func setDefaultAgent(_ agentID: String) async throws -> AgentHarnessesStatus {
+        try await request("PATCH", path: "/v1/homestead/agent-harnesses", body: [
+            "default_agent": agentID,
+        ])
+    }
+
+    public func startChatGptSignIn(forceConsent: Bool = false) async throws -> ChatGptSignInStart {
+        let body: [String: Any] = forceConsent ? ["force_consent": true] : [:]
+        return try await request("POST", path: "/v1/homestead/ai-settings/openai-signin:start", body: body)
+    }
+
+    public func chatGptSignInStatus() async throws -> ChatGptSignInStatus {
+        try await request("GET", path: "/v1/homestead/ai-settings/openai-signin")
     }
 
     // MARK: - Helpers

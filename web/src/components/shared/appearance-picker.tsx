@@ -8,8 +8,6 @@ import {
   type HomesteadSummary,
 } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { Label } from "@/components/ui/label";
-import { Button } from "@/components/ui/button";
 
 interface AppearancePickerProps {
   emblem: string;
@@ -33,26 +31,23 @@ export function AppearancePicker({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       <div className="space-y-2">
-        <Label className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-          Emblem
-        </Label>
-        <div className="flex flex-wrap gap-2">
+        <span className="block text-sm font-medium text-foreground">Icon</span>
+        <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Homestead icon">
           {EMBLEM_OPTIONS.map((emoji) => {
             const active = emblem === emoji;
             return (
               <button
                 key={emoji}
                 type="button"
+                role="radio"
                 aria-label={`Emblem ${emoji}`}
-                aria-pressed={active}
+                aria-checked={active}
                 onClick={() => onChange({ emblem: emoji, accent })}
                 className={cn(
-                  "flex size-10 items-center justify-center rounded-lg border text-xl transition-all hover:bg-muted",
-                  active
-                    ? "border-primary bg-accent ring-2 ring-primary/30"
-                    : "border-border bg-card",
+                  "flex size-10 items-center justify-center rounded-xl text-xl transition-[background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-[1.04]",
+                  active ? "bg-accent ring-2 ring-primary" : "bg-muted/60 hover:bg-muted",
                 )}
               >
                 {emoji}
@@ -63,33 +58,26 @@ export function AppearancePicker({
       </div>
 
       <div className="space-y-2">
-        <Label className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-          Accent color
-        </Label>
-        <div className="flex flex-wrap gap-2">
+        <span className="block text-sm font-medium text-foreground">Accent color</span>
+        <div className="flex flex-wrap items-center gap-3" role="radiogroup" aria-label="Accent color">
           {ACCENT_PALETTE.map((preset) => {
             const active = accent.toLowerCase() === preset.hex;
             return (
               <button
                 key={preset.id}
                 type="button"
+                role="radio"
                 aria-label={preset.label}
-                aria-pressed={active}
+                aria-checked={active}
+                title={preset.label}
                 onClick={() => onChange({ emblem, accent: preset.hex })}
                 className={cn(
-                  "inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition-all",
-                  active
-                    ? "border-primary bg-accent text-accent-foreground ring-2 ring-primary/25"
-                    : "border-border bg-card text-foreground hover:bg-muted",
+                  "flex size-8 items-center justify-center rounded-full text-white transition-[transform,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                  active && "ring-2 ring-foreground/80 ring-offset-2 ring-offset-card",
                 )}
+                style={{ backgroundColor: preset.hex }}
               >
-                <span
-                  className="flex size-4 items-center justify-center rounded-full text-white"
-                  style={{ backgroundColor: preset.hex }}
-                >
-                  {active && <Check className="size-2.5 stroke-[3]" />}
-                </span>
-                {preset.label}
+                {active && <Check className="size-4 stroke-[2.75]" />}
               </button>
             );
           })}
@@ -98,30 +86,37 @@ export function AppearancePicker({
 
       {showThemeMode && (
         <div className="space-y-2">
-          <Label className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-            Color mode
-          </Label>
-          <div className="inline-flex rounded-lg border border-border bg-muted/60 p-1">
+          <span className="block text-sm font-medium text-foreground">Theme</span>
+          <div
+            role="radiogroup"
+            aria-label="Color mode"
+            className="inline-flex rounded-xl border border-border bg-muted/50 p-1"
+          >
             {(
               [
-                { id: "system", label: "System", icon: Monitor },
+                { id: "system", label: "Auto", icon: Monitor },
                 { id: "light", label: "Light", icon: Sun },
                 { id: "dark", label: "Dark", icon: Moon },
               ] as const
             ).map(({ id, label, icon: Icon }) => {
               const active = currentScheme === id;
               return (
-                <Button
+                <button
                   key={id}
                   type="button"
-                  size="sm"
-                  variant={active ? "secondary" : "ghost"}
+                  role="radio"
+                  aria-checked={active}
                   onClick={() => handleScheme(id)}
-                  className={cn("h-7 gap-1.5 px-2.5 text-xs", active && "bg-card shadow-xs")}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium transition-[background-color,color,box-shadow] duration-150",
+                    active
+                      ? "bg-card text-foreground shadow-2xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
                 >
                   <Icon className="size-3.5" />
                   {label}
-                </Button>
+                </button>
               );
             })}
           </div>

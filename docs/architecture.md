@@ -26,7 +26,8 @@ API say "hub" and "relay."
    (see `docs/frontdoor.md`). Tailscale and home Wi-Fi (`.local`) are also
    supported.
 3. **Apps.** Bundled web apps hosted on isolated origins on the hub (a
-   `manifest.json`, static files, sandboxed QuickJS handlers) and native
+   `manifest.json`, live on-disk source files in a user-configurable Apps folder
+   with auto-provisioned Agent Skills, sandboxed QuickJS handlers) and native
    phone/desktop apps using `homestead-client` (`docs/native-apps.md`,
    `docs/native-library.md`).
 4. **Surfaces.** Small snapshot views shared with guests by invite link.

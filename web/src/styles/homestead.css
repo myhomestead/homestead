@@ -1,4 +1,6 @@
 @import "tailwindcss";
+@source "../components";
+@source "../console";
 @import "tw-animate-css";
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, .dark, .dark *));
@@ -233,5 +235,310 @@
   body {
     @apply bg-background text-foreground font-sans antialiased;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+/*
+ * Setup & onboarding delight animations (strictly gated behind prefers-reduced-motion).
+ */
+.hs-ambient-stage {
+  background-image:
+    radial-gradient(640px 420px at 82% 14%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 70%),
+    radial-gradient(520px 360px at 14% 86%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%);
+  transition: background-image 360ms ease;
+}
+
+.hs-keycard-surface {
+  background-image:
+    radial-gradient(280px 140px at 100% 0%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 75%),
+    linear-gradient(135deg, var(--card) 0%, color-mix(in srgb, var(--accent-soft) 55%, var(--card)) 100%);
+}
+
+@keyframes hs-ring-pulse {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+@keyframes hs-float-gentle {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes hs-dash-flow {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+@keyframes hs-packet-glide {
+  0% {
+    transform: translateX(0px);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(108px);
+    opacity: 0;
+  }
+}
+
+@keyframes hs-pop-in {
+  0% {
+    transform: scale(0.72);
+    opacity: 0;
+  }
+  65% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes hs-step-enter {
+  0% {
+    transform: translateY(8px);
+    opacity: 0;
+  }
+  100% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes hs-confetti-burst {
+  0% {
+    transform: translate(0, 0) scale(0.4) rotate(0deg);
+    opacity: 1;
+  }
+  75% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--tx, 24px), var(--ty, -32px)) scale(1) rotate(var(--rot, 160deg));
+    opacity: 0;
+  }
+}
+
+@keyframes hs-scan-line {
+  0%, 100% {
+    transform: translateY(8px);
+    opacity: 0.35;
+  }
+  50% {
+    transform: translateY(152px);
+    opacity: 0.85;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hs-anim-ring {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: hs-ring-pulse 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+  .hs-anim-ring-delay {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: hs-ring-pulse 2.8s cubic-bezier(0.22, 1, 0.36, 1) 1.4s infinite;
+  }
+  .hs-anim-float {
+    animation: hs-float-gentle 4.2s ease-in-out infinite;
+  }
+  .hs-anim-float-delay {
+    animation: hs-float-gentle 4.2s ease-in-out 1.4s infinite;
+  }
+  .hs-anim-dash {
+    animation: hs-dash-flow 1.8s linear infinite;
+  }
+  .hs-anim-packet {
+    animation: hs-packet-glide 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+  .hs-anim-pop {
+    animation: hs-pop-in 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .hs-anim-step {
+    animation: hs-step-enter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .hs-anim-confetti {
+    animation: hs-confetti-burst 950ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+  .hs-anim-scan {
+    animation: hs-scan-line 3.2s ease-in-out infinite;
+  }
+}
+
+/*
+ * Remote access architecture diagram animations.
+ * Motion is strictly opt-in under prefers-reduced-motion: no-preference,
+ * and every animated diagram provides a visible Pause / Play control
+ * (data-paused="true") per WCAG 2.2.2.
+ */
+@keyframes hs-flow-forward {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes hs-flow-reverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 28;
+  }
+}
+
+@keyframes hs-beacon-pulse {
+  0%,
+  100% {
+    opacity: 0.16;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes hs-packet-travel {
+  0% {
+    opacity: 0;
+    transform: translateX(0px);
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(var(--hs-travel, 130px));
+  }
+}
+
+@keyframes hs-packet-return {
+  0% {
+    opacity: 0;
+    transform: translateX(0px);
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(var(--hs-return, -130px));
+  }
+}
+
+@keyframes hs-panel-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.hs-diagram-flow {
+  stroke-dasharray: 6 8;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-flow-forward 1.8s linear infinite;
+  }
+}
+
+.hs-diagram-flow-reverse {
+  stroke-dasharray: 5 9;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-flow-reverse 2.2s linear infinite;
+  }
+}
+
+.hs-diagram-beacon {
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: 0.22;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-beacon-pulse 3.2s ease-in-out infinite;
+  }
+}
+
+.hs-diagram-packet {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-packet-travel 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
+}
+
+.hs-diagram-packet-delayed {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-packet-travel 2.8s cubic-bezier(0.4, 0, 0.2, 1) 1.4s infinite;
+  }
+}
+
+.hs-diagram-packet-return {
+  opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-packet-return 3.4s cubic-bezier(0.4, 0, 0.2, 1) 0.7s infinite;
+  }
+}
+
+[data-paused="true"] .hs-diagram-flow,
+[data-paused="true"] .hs-diagram-flow-reverse,
+[data-paused="true"] .hs-diagram-beacon,
+[data-paused="true"] .hs-diagram-packet,
+[data-paused="true"] .hs-diagram-packet-delayed,
+[data-paused="true"] .hs-diagram-packet-return {
+  animation-play-state: paused !important;
+}
+
+.hs-panel-enter {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: hs-panel-enter 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+.hs-setup-canvas {
+  background-image: radial-gradient(
+    75% 420px at 50% -110px,
+    color-mix(in srgb, var(--accent) 13%, transparent),
+    transparent 74%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hs-panel-enter {
+    animation: none;
   }
 }

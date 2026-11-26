@@ -30,12 +30,14 @@ patterns that fit most requests, and the mistakes agents make most.
      `/_homestead/ui.css`, `listAll()`, and live `watch()` across devices.
    - `receipt-tagger` — declares `receipts`, tags new records via a trigger
      handler using `receipts:extend`, and runs a handler from its page.
-4. **Build in a sandbox.** `create_sandbox`, then `sandbox_install`. Each
-   reinstall needs a higher `version`.
+4. **Build in a sandbox.** `create_sandbox`, then `sandbox_install` (which returns
+   a signed `preview_url`). For follow-up edits in the same sandbox, use
+   `sandbox_patch_files` (it automatically bumps the patch version and returns an
+   updated `preview_url`).
 5. **Prove it works on the sample data:**
    - `sandbox_run_handler` for every handler. Read the logs, not just the
      status.
-   - `sandbox_call` the API as the people it's for: `"as": "people/maya"`
+   - `sandbox_call` the API as the people it's for: `"as": "people/sam"`
      (a member) and `"as": "people/june"` (a guest), not just the admin.
    - `sandbox_preview` every page and open the link it returns. That page is
      signed in and talks to the sandbox.

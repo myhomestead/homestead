@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ChevronDown,
   Copy,
   ExternalLink,
   FolderUp,
@@ -13,7 +14,9 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { title, when, words } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
+import { AppIcon } from "../components/AppIcon";
 import {
   OverlapApprovalSection,
   buildCollectionResolutions,
@@ -21,8 +24,10 @@ import {
 } from "../components/OverlapApprovalSection";
 import { InstallCard, readBundle } from "../components/InstallCard";
 import { WishForAppCard, promptForAgentTask } from "../components/WishForAppCard";
+import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -30,6 +35,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -202,7 +215,7 @@ function PendingApprovalCard({
 }
 
 function InlineAgentTasksCard() {
-  const { me } = useHomestead();
+  const { me, navigate } = useHomestead();
   const isAdmin = me?.role === "admin";
   const [kind, setKind] = useState("build_app");
   const [taskTitle, setTaskTitle] = useState("");
@@ -210,9 +223,12 @@ function InlineAgentTasksCard() {
   const [saving, setSaving] = useState(false);
   const [created, setCreated] = useState<any>(null);
   const [tasks, setTasks] = useState<any[]>([]);
-  const [harnessInfo, setHarnessInfo] = useState<{ via_front_door?: boolean; harnesses?: any[] }>({
+  const [harnessInfo, setHarnessInfo] = useState<{
+    via_front_door?: boolean;
+    default_agent?: string | null;
+  }>({
     via_front_door: false,
-    harnesses: [],
+    default_agent: null,
   });
 
   const loadTasks = useCallback(async () => {
@@ -225,18 +241,12 @@ function InlineAgentTasksCard() {
     loadTasks();
     if (isAdmin) {
       api("GET", "homestead/agent-harnesses")
-        .then((res) => setHarnessInfo(res || { via_front_door: false, harnesses: [] }))
+        .then((res) => setHarnessInfo(res || { via_front_door: false, default_agent: null }))
         .catch(() => {});
     }
   }, [isAdmin, loadTasks]);
 
-  const runnableHarnesses = useMemo(
-    () =>
-      (harnessInfo.harnesses || []).filter(
-        (x: any) => x.runnable && (x.id === "codex" || x.id === "gemini"),
-      ),
-    [harnessInfo],
-  );
+  const hasDefaultAgent = Boolean(harnessInfo.default_agent);
 
   const handleAddTask = async () => {
     const trimmed = taskTitle.trim();
@@ -264,10 +274,18 @@ function InlineAgentTasksCard() {
     }
   };
 
-  const handleRunTask = async (task: any, harnessId: string) => {
+  const handleRunTask = async (task: any) => {
     try {
-      await api("POST", `agent-tasks/${encodeURIComponent(task.id)}:run`, { harness: harnessId });
-      toast.success(`Started with ${harnessId === "codex" ? "Codex" : "Gemini CLI"}`);
+      const started = await api<{ id?: string }>(
+        "POST",
+        `agent-tasks/${encodeURIComponent(task.id)}:run`,
+        { interactive: true },
+      );
+      if (started?.id) {
+        navigate(`/studio/${encodeURIComponent(started.id)}`);
+        return;
+      }
+      toast.success("Started in App Studio");
       await loadTasks();
     } catch (err: any) {
       toast.error(err?.message || "Could not start assistant run");
@@ -288,15 +306,12 @@ function InlineAgentTasksCard() {
     <Card>
       <CardHeader className="pb-3">
         <CardDescription>
-          Describe what you want in plain English, then run it with Codex or Gemini CLI on this
-          computer, or copy the prompt into Claude, ChatGPT, Gemini, or Cursor.
+          Queue a request for your AI assistant, or open{" "}
+          <a href="#/studio" className="font-medium text-primary underline underline-offset-4">
+            App Studio
+          </a>{" "}
+          to build interactively.
         </CardDescription>
-        {harnessInfo.via_front_door && isAdmin && (
-          <p className="text-xs text-muted-foreground">
-            Local CLI runners are only available on your home network or this computer. Copy a prompt
-            below to use your connected assistant remotely.
-          </p>
-        )}
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2">
@@ -345,28 +360,24 @@ function InlineAgentTasksCard() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3 py-2.5 text-sm">
             <span>Added &ldquo;{created.title}&rdquo; to your assistant&apos;s task queue.</span>
             <div className="flex flex-wrap gap-2">
-              {runnableHarnesses.map((hr: any) => (
+              {hasDefaultAgent ? (
+                <Button type="button" size="sm" onClick={() => handleRunTask(created)}>
+                  <Play className="mr-1.5 size-3.5" />
+                  Run now
+                </Button>
+              ) : (
                 <Button
-                  key={hr.id}
                   type="button"
                   size="sm"
-                  onClick={() => handleRunTask(created, hr.id)}
+                  variant="outline"
+                  onClick={() =>
+                    copyToClipboard(promptForAgentTask(created), "Prompt copied to clipboard")
+                  }
                 >
-                  <Play className="mr-1.5 size-3.5" />
-                  Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
+                  <Copy className="mr-1.5 size-3.5" />
+                  Copy prompt
                 </Button>
-              ))}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  copyToClipboard(promptForAgentTask(created), "Prompt copied to clipboard")
-                }
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                Copy prompt (Claude / MCP)
-              </Button>
+              )}
             </div>
           </div>
         )}
@@ -403,27 +414,23 @@ function InlineAgentTasksCard() {
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2 shrink-0">
-                  {runnableHarnesses.map((hr: any) => (
+                  {hasDefaultAgent ? (
+                    <Button type="button" size="sm" onClick={() => handleRunTask(t)}>
+                      <Play className="mr-1.5 size-3.5" />
+                      Run
+                    </Button>
+                  ) : (
                     <Button
-                      key={hr.id}
                       type="button"
                       size="sm"
-                      onClick={() => handleRunTask(t, hr.id)}
+                      onClick={() =>
+                        copyToClipboard(promptForAgentTask(t), "Prompt copied to clipboard")
+                      }
                     >
-                      Run with {hr.id === "codex" ? "Codex" : "Gemini CLI"}
+                      <Copy className="mr-1.5 size-3.5" />
+                      Copy prompt
                     </Button>
-                  ))}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={runnableHarnesses.length ? "outline" : "default"}
-                    onClick={() =>
-                      copyToClipboard(promptForAgentTask(t), "Prompt copied to clipboard")
-                    }
-                  >
-                    <Copy className="mr-1.5 size-3.5" />
-                    Copy prompt (Claude / MCP)
-                  </Button>
+                  )}
                   {isAdmin && (
                     <Button
                       type="button"
@@ -603,15 +610,27 @@ export function AppsView() {
     }
   };
 
-  const handleRemoveConnected = async (a: any) => {
-    if (!window.confirm(`Remove ${a.display_name}? Everyone's connections to it stop.`)) return;
+  const [confirmRemoveApp, setConfirmRemoveApp] = useState<any | null>(null);
+  const [removingConnected, setRemovingConnected] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const handleRemoveConnected = (a: any) => {
+    setConfirmRemoveApp(a);
+  };
+
+  const confirmRemoveConnected = async () => {
+    if (!confirmRemoveApp) return;
+    setRemovingConnected(true);
     try {
-      await api("DELETE", `apps/${a.app_key}`);
+      await api("DELETE", `apps/${confirmRemoveApp.app_key}`);
       await refreshTypes();
-      toast.success(`Removed ${a.display_name}`);
+      toast.success(`Removed ${confirmRemoveApp.display_name}`);
+      setConfirmRemoveApp(null);
       await loadData();
     } catch (err: any) {
       toast.error(err?.message || "Could not remove app");
+    } finally {
+      setRemovingConnected(false);
     }
   };
 
@@ -743,91 +762,82 @@ export function AppsView() {
       <section className="space-y-3">
         <h2 className="text-lg font-semibold tracking-tight">Installed apps</h2>
         {installedApps.length > 0 ? (
-          <Card>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>App</TableHead>
-                  <TableHead>Version</TableHead>
-                  <TableHead>Installed</TableHead>
-                  <TableHead className="text-right" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {installedApps.map((a) => {
-                  const reg = regById.get(a.id);
-                  const isRemix = Boolean(a.remixed_from?.app_id);
-                  const adv = installedAppAdvisory(a, regById, registryAdvisories);
-                  return (
-                    <TableRow key={a.id}>
-                      <TableCell>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <a
-                            href={`#/apps/${encodeURIComponent(a.id)}`}
-                            className="font-medium text-primary underline-offset-4 hover:underline"
-                          >
-                            {a.display_name}
-                          </a>
-                          {isRemix && (
-                            <Badge variant="secondary">
-                              Remixed from {a.remixed_from.app_id}
-                            </Badge>
-                          )}
-                          {adv && <Badge variant="destructive">Notice</Badge>}
-                        </div>
-                        {a.description && (
-                          <div className="mt-0.5 text-xs text-muted-foreground">
-                            {a.description}
-                          </div>
+          <div className="divide-y divide-border rounded-2xl border border-border bg-card">
+            {installedApps.map((a) => {
+              const reg = regById.get(a.id);
+              const isRemix = Boolean(a.remixed_from?.app_id);
+              const adv = installedAppAdvisory(a, regById, registryAdvisories);
+              return (
+                <div
+                  key={a.id}
+                  className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-3.5">
+                    <AppIcon app={a} size="sm" className="mt-0.5" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <a
+                          href={`#/apps/${encodeURIComponent(a.id)}`}
+                          className="text-[15px] font-semibold text-foreground underline-offset-4 hover:text-primary hover:underline"
+                        >
+                          {a.display_name}
+                        </a>
+                        <span className="text-[13px] text-muted-foreground tabular-nums">
+                          {a.version ? `v${a.version}` : "Token only"}
+                        </span>
+                        {isRemix && (
+                          <span className="text-[13px] text-muted-foreground">
+                            · Remixed from {a.remixed_from.app_id}
+                          </span>
                         )}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap items-center gap-1.5 text-sm">
-                          <span>{a.version || "Token only"}</span>
-                          {!isRemix && reg?.update_available && (
-                            <Badge variant="secondary">Update available ({reg.version})</Badge>
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {when(a.create_time)}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex flex-wrap justify-end gap-2">
-                          {!isRemix && reg?.update_available && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              onClick={() => openRegistryPreview(a.id)}
-                            >
-                              Preview update
-                            </Button>
-                          )}
-                          {a.version && (
-                            <Button asChild size="sm" variant="outline">
-                              <a href={`#/studio?mode=change&app=${encodeURIComponent(a.id)}`}>
-                                Customize
-                              </a>
-                            </Button>
-                          )}
-                          {a.has_pages && a.url && (
-                            <Button asChild size="sm">
-                              <a href={a.url} target="_blank" rel="noopener noreferrer">
-                                Open
-                              </a>
-                            </Button>
-                          )}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </Card>
+                        {!isRemix && reg?.update_available && (
+                          <span className="text-[13px] font-medium text-primary">
+                            · {reg.version} available
+                          </span>
+                        )}
+                        {adv && <Badge variant="destructive">Notice</Badge>}
+                      </div>
+                      {a.description && (
+                        <p className="mt-0.5 line-clamp-1 text-sm text-muted-foreground">
+                          {a.description}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2 sm:flex-nowrap">
+                    {!isRemix && reg?.update_available && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openRegistryPreview(a.id)}
+                      >
+                        Update
+                      </Button>
+                    )}
+                    {a.version && (
+                      <Button asChild size="sm" variant="outline">
+                        <a href={`#/studio?mode=change&app=${encodeURIComponent(a.id)}`}>
+                          Customize
+                        </a>
+                      </Button>
+                    )}
+                    {a.has_pages && a.url && (
+                      <Button asChild size="sm">
+                        <a href={a.url}>Open</a>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         ) : (
-          <p className="text-sm text-muted-foreground">No apps yet.</p>
+          <EmptyState
+            artwork="apps"
+            title="No apps installed yet"
+            detail="Pick a ready-made app below or craft your own in App Studio."
+          />
         )}
       </section>
 
@@ -839,7 +849,7 @@ export function AppsView() {
           <Alert className="border-primary/25 bg-accent/50">
             <WifiOff className="size-4 text-primary" />
             <AlertDescription className="text-foreground">
-              Couldn&apos;t reach GitHub right now — showing built-in apps you can still install
+              Couldn&apos;t reach GitHub right now. Showing built-in apps you can still install
               offline.
             </AlertDescription>
           </Alert>
@@ -906,150 +916,145 @@ export function AppsView() {
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {filteredCatalog.map((entry) => {
               const isNative = entry.kind === "native";
-              const sourceRepo = entry.source?.github || entry.registry_source || "";
               const colls: string[] = Array.isArray(entry.collections) ? entry.collections : [];
               const links = entry.links || {};
+              const metaParts = [
+                isNative ? "Phone app" : "Web app",
+                entry.version ? `v${entry.version}` : null,
+                entry.author ? `@${entry.author}` : null,
+              ].filter(Boolean);
 
               return (
-                <Card key={entry.id} className="flex flex-col justify-between">
-                  <CardHeader className="pb-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <CardTitle className="text-base leading-snug">
-                        {entry.display_name}
-                      </CardTitle>
-                      <Badge variant="outline" className="shrink-0">
-                        {isNative ? "Phone app" : "Web app"}
-                      </Badge>
-                    </div>
-                    {entry.summary && (
-                      <CardDescription className="mt-1">{entry.summary}</CardDescription>
-                    )}
-                  </CardHeader>
-
-                  <CardContent className="flex flex-1 flex-col justify-between gap-4">
-                    <div className="space-y-2 text-xs text-muted-foreground">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {entry.author && <span>@{entry.author}</span>}
-                        {sourceRepo && (
-                          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
-                            {sourceRepo}
-                          </code>
-                        )}
-                        {entry.version && <span>v{entry.version}</span>}
-                      </div>
-
-                      {colls.length > 0 && (
-                        <p>
-                          Collections:{" "}
-                          {colls.map((c, i) => (
-                            <span key={c}>
-                              {i > 0 && ", "}
-                              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-                                {c}
-                              </code>
-                            </span>
-                          ))}
+                <div
+                  key={entry.id}
+                  className="flex flex-col justify-between gap-4 rounded-2xl border border-border bg-card p-5 transition-[border-color,box-shadow] duration-200 hover:border-primary/35 hover:shadow-xs"
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start gap-3.5">
+                      <AppIcon app={entry} size="md" />
+                      <div className="min-w-0">
+                        <h3 className="truncate text-[15px] font-semibold text-foreground">
+                          {entry.display_name}
+                        </h3>
+                        <p className="mt-0.5 text-[13px] text-muted-foreground">
+                          {metaParts.join(" · ")}
                         </p>
-                      )}
-
-                      {entry.advisory && (
-                        <Alert className="border-amber-500/40 bg-amber-500/10 py-2 text-amber-950 dark:text-amber-200">
-                          <AlertTriangle className="size-3.5 text-amber-600 dark:text-amber-400" />
-                          <AlertDescription className="text-xs text-amber-900/90 dark:text-amber-200/90">
-                            <span className="font-semibold">
-                              Notice ({entry.advisory.severity || "warning"}):{" "}
-                            </span>
-                            {entry.advisory.summary || ""}
-                          </AlertDescription>
-                        </Alert>
-                      )}
+                      </div>
                     </div>
 
-                    <div className="space-y-2">
-                      {isNative ? (
-                        <>
-                          <div className="flex flex-wrap gap-2">
-                            {links.ios && (
-                              <Button asChild size="sm">
-                                <a href={links.ios} target="_blank" rel="noopener noreferrer">
-                                  Get for iPhone
-                                </a>
-                              </Button>
-                            )}
-                            {links.android && (
-                              <Button asChild size="sm">
-                                <a href={links.android} target="_blank" rel="noopener noreferrer">
-                                  Get for Android
-                                </a>
-                              </Button>
-                            )}
-                            {links.homepage && (
-                              <Button asChild size="sm" variant="outline">
-                                <a href={links.homepage} target="_blank" rel="noopener noreferrer">
-                                  Get app
-                                </a>
-                              </Button>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-muted-foreground">
-                            Runs outside your Homestead and connects when you sign in from the app.
-                          </p>
-                        </>
-                      ) : entry.update_available ? (
+                    {entry.summary && (
+                      <p className="line-clamp-2 text-sm leading-relaxed text-muted-foreground">
+                        {entry.summary}
+                      </p>
+                    )}
+
+                    {colls.length > 0 && (
+                      <p className="text-[13px] text-muted-foreground">
+                        Uses {colls.map((c) => words(c)).join(", ")}
+                      </p>
+                    )}
+
+                    {entry.advisory && (
+                      <Alert className="border-amber-500/40 bg-amber-500/10 py-2 text-amber-950 dark:text-amber-200">
+                        <AlertTriangle className="size-3.5 text-amber-600 dark:text-amber-400" />
+                        <AlertDescription className="text-[13px] text-amber-900/90 dark:text-amber-200/90">
+                          <span className="font-semibold">
+                            Notice ({entry.advisory.severity || "warning"}):{" "}
+                          </span>
+                          {entry.advisory.summary || ""}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                  </div>
+
+                  <div className="space-y-2 border-t border-border/70 pt-3.5">
+                    {isNative ? (
+                      <>
                         <div className="flex flex-wrap gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            onClick={() => openRegistryPreview(entry.id)}
+                          {links.ios && (
+                            <Button asChild size="sm">
+                              <a href={links.ios} target="_blank" rel="noopener noreferrer">
+                                Get for iPhone
+                              </a>
+                            </Button>
+                          )}
+                          {links.android && (
+                            <Button asChild size="sm">
+                              <a href={links.android} target="_blank" rel="noopener noreferrer">
+                                Get for Android
+                              </a>
+                            </Button>
+                          )}
+                          {links.homepage && (
+                            <Button asChild size="sm" variant="outline">
+                              <a href={links.homepage} target="_blank" rel="noopener noreferrer">
+                                Get app
+                              </a>
+                            </Button>
+                          )}
+                        </div>
+                        <p className="text-[13px] text-muted-foreground">
+                          Runs outside your Homestead and connects when you sign in.
+                        </p>
+                      </>
+                    ) : entry.update_available ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => openRegistryPreview(entry.id)}
+                        >
+                          Update ({entry.version})
+                        </Button>
+                        <Button asChild size="sm" variant="ghost">
+                          <a
+                            href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
                           >
-                            Preview update ({entry.version})
-                          </Button>
-                          <Button asChild size="sm" variant="outline">
+                            Remix
+                          </a>
+                        </Button>
+                        <Button asChild size="sm" variant="ghost">
+                          <a href={`#/apps/${encodeURIComponent(entry.id)}`}>Manage</a>
+                        </Button>
+                      </div>
+                    ) : entry.installed_version ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[13px] font-medium text-primary">
+                          Installed (v{entry.installed_version})
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <Button asChild size="sm" variant="ghost">
                             <a
                               href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
                             >
                               Remix
                             </a>
                           </Button>
-                          <Button asChild size="sm" variant="outline">
+                          <Button asChild size="sm" variant="ghost">
                             <a href={`#/apps/${encodeURIComponent(entry.id)}`}>Manage</a>
                           </Button>
                         </div>
-                      ) : entry.installed_version ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Badge variant="secondary">Installed ({entry.installed_version})</Badge>
-                          <Button asChild size="sm" variant="outline">
-                            <a
-                              href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
-                            >
-                              Remix
-                            </a>
-                          </Button>
-                          <Button asChild size="sm" variant="outline">
-                            <a href={`#/apps/${encodeURIComponent(entry.id)}`}>Manage</a>
-                          </Button>
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            onClick={() => openRegistryPreview(entry.id)}
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => openRegistryPreview(entry.id)}
+                        >
+                          Preview &amp; Install
+                        </Button>
+                        <Button asChild size="sm" variant="ghost">
+                          <a
+                            href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
                           >
-                            Preview &amp; Install
-                          </Button>
-                          <Button asChild size="sm" variant="outline">
-                            <a
-                              href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
-                            >
-                              Remix
-                            </a>
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  </CardContent>
-                </Card>
+                            Remix
+                          </a>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                </div>
               );
             })}
           </div>
@@ -1059,57 +1064,109 @@ export function AppsView() {
       {/* Wish for an app */}
       <WishForAppCard source="apps" />
 
-      {/* Ask your AI assistant */}
-      <section className="space-y-3">
-        <h2 className="text-lg font-semibold tracking-tight">Ask your AI assistant</h2>
-        <InlineAgentTasksCard />
-      </section>
-
-      {/* Install from a folder */}
-      <section className="space-y-3">
-        <h2 className="text-lg font-semibold tracking-tight">Install from a folder</h2>
-        <Card>
-          <CardContent className="space-y-4 pt-6">
-            <p className="text-sm text-muted-foreground">
-              Choose the app&apos;s folder (the one with manifest.json). You&apos;ll see what it
-              asks for before anything is installed.
-            </p>
-            <div className="flex items-center gap-3">
-              <Label
-                htmlFor="folder-bundle-picker"
-                className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-4 py-2 text-sm font-medium shadow-xs hover:bg-accent hover:text-accent-foreground"
-              >
-                <FolderUp className="size-4" />
-                Choose folder…
-              </Label>
-              <input
-                id="folder-bundle-picker"
-                type="file"
-                // @ts-expect-error webkitdirectory is a non-standard directory picker attribute
-                webkitdirectory=""
-                multiple
-                className="sr-only"
-                onChange={(e) => handleFolderPick(e.target.files)}
-              />
-              {folderState.loading && (
-                <span className="text-sm text-muted-foreground">Checking…</span>
+      {/* Power-user tools tucked cleanly behind a disclosure */}
+      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+        <CollapsibleTrigger asChild>
+          <button
+            type="button"
+            className="inline-flex items-center gap-2 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+          >
+            <ChevronDown
+              className={cn(
+                "size-4 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                advancedOpen && "rotate-180",
               )}
-            </div>
-            {folderState.error && (
-              <Alert variant="destructive">
-                <AlertDescription>{folderState.error}</AlertDescription>
-              </Alert>
-            )}
-            {folderState.preview && (
-              <InstallCard
-                preview={folderState.preview}
-                files={folderState.files}
-                onCancel={() => setFolderState({ loading: false })}
-              />
-            )}
-          </CardContent>
-        </Card>
-      </section>
+            />
+            <span>More app tools (manual task queue and local folder install)</span>
+          </button>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="mt-4 space-y-6">
+          <section className="space-y-3">
+            <h2 className="text-base font-semibold tracking-tight">Ask your AI assistant</h2>
+            <InlineAgentTasksCard />
+          </section>
+
+          <section className="space-y-3">
+            <h2 className="text-base font-semibold tracking-tight">Install from a folder</h2>
+            <Card>
+              <CardContent className="space-y-4 pt-6">
+                <p className="text-sm text-muted-foreground">
+                  Choose the app&apos;s folder (the one with manifest.json). You&apos;ll see what it
+                  asks for before anything is installed.
+                </p>
+                <div className="flex items-center gap-3">
+                  <Label
+                    htmlFor="folder-bundle-picker"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-4 py-2 text-sm font-medium shadow-xs hover:bg-accent hover:text-accent-foreground"
+                  >
+                    <FolderUp className="size-4" />
+                    Choose folder…
+                  </Label>
+                  <input
+                    id="folder-bundle-picker"
+                    type="file"
+                    // @ts-expect-error webkitdirectory is a non-standard directory picker attribute
+                    webkitdirectory=""
+                    multiple
+                    className="sr-only"
+                    onChange={(e) => handleFolderPick(e.target.files)}
+                  />
+                  {folderState.loading && (
+                    <span className="text-sm text-muted-foreground">Checking…</span>
+                  )}
+                </div>
+                {folderState.error && (
+                  <Alert variant="destructive">
+                    <AlertDescription>{folderState.error}</AlertDescription>
+                  </Alert>
+                )}
+                {folderState.preview && (
+                  <InstallCard
+                    preview={folderState.preview}
+                    files={folderState.files}
+                    onCancel={() => setFolderState({ loading: false })}
+                  />
+                )}
+              </CardContent>
+            </Card>
+          </section>
+        </CollapsibleContent>
+      </Collapsible>
+
+      <Dialog
+        open={Boolean(confirmRemoveApp)}
+        onOpenChange={(open) => {
+          if (!open) setConfirmRemoveApp(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Remove {confirmRemoveApp?.display_name}?</DialogTitle>
+            <DialogDescription>
+              Everyone&apos;s connections to this external app will stop immediately. Your household
+              records stay safe.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={removingConnected}
+              onClick={() => setConfirmRemoveApp(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={removingConnected}
+              onClick={confirmRemoveConnected}
+            >
+              {removingConnected ? "Removing…" : "Remove app"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
