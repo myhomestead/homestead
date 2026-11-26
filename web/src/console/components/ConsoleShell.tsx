@@ -42,7 +42,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     return (
       <div className="min-h-dvh bg-background">
         <DevicePairingBar />
-        <main className="mx-auto max-w-4xl px-4 py-6 sm:px-6">{children}</main>
+        <main>{children}</main>
       </div>
     );
   }
