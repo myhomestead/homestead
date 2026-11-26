@@ -50,14 +50,24 @@ final class AppStateTests: XCTestCase {
         }
 
         state.manualSetupCode = "CODE-123"
+        state.selectedEmblem = "🌲"
+        state.selectedAccentHex = "#25638f"
         try await state.submitWelcome()
 
         XCTAssertFalse(state.needsSetup)
         XCTAssertEqual(state.setupStep, .apps)
         XCTAssertEqual(state.session?.displayName, "Alex")
+        XCTAssertEqual(state.homestead?.displayName, "Alex's Homestead")
+        XCTAssertEqual(state.homestead?.emblem, "🌲")
+        XCTAssertEqual(state.homestead?.accentColor, "#25638f")
         XCTAssertFalse(state.catalog.isEmpty)
         let recordedName = await mock.completedSetupDisplayName
         XCTAssertEqual(recordedName, "Alex")
+
+        try await state.saveAppWish("Track our dog's meds")
+        XCTAssertEqual(state.appWishes, ["Track our dog's meds"])
+        let wishes = await mock.savedAppWishes
+        XCTAssertEqual(wishes, ["Track our dog's meds"])
     }
 
     func testInstallAppUpdatesInstalledListAndClearsSpinner() async throws {

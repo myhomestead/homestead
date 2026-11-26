@@ -34,7 +34,7 @@ public struct SetupAssistantView: View {
                 )
             }
         }
-        .frame(minWidth: 620, idealWidth: 680, minHeight: 620, idealHeight: 700)
+        .frame(minWidth: 680, idealWidth: 960, minHeight: 620, idealHeight: 720)
         .background(.windowBackground)
         .onDisappear {
             appState.stopPhonePolling()
