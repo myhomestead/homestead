@@ -123,6 +123,7 @@ fn app(dir: &std::path::Path) -> Arc<Homestead> {
             schema_version: 0,
             collections_json: "[]".into(),
             access_policy_json: String::new(),
+            native_links_json: String::new(),
         },
         FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
     )
@@ -332,6 +333,7 @@ async fn native_app_schema_handshake_binding_blobs_state_and_evolution() {
                     schema_version,
                     collections_json: schema.to_string(),
                     access_policy_json: String::new(),
+            native_links_json: String::new(),
                 },
                 FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
             )
@@ -571,6 +573,7 @@ async fn native_app_schema_handshake_binding_blobs_state_and_evolution() {
                 schema_version: 0,
                 collections_json: "[]".into(),
                 access_policy_json: String::new(),
+            native_links_json: String::new(),
             },
             echo_secrets,
         )
@@ -816,6 +819,7 @@ async fn native_app_ai_capabilities_generate_extract_and_stream() {
                 schema_version: 1,
                 collections_json: "[]".into(),
                 access_policy_json: String::new(),
+            native_links_json: String::new(),
             },
             FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -951,6 +955,7 @@ async fn local_app_sign_in_auto_enrolls_mtls_cert_and_sign_out_revokes_it() {
                 schema_version: 1,
                 collections_json: "[]".into(),
                 access_policy_json: String::new(),
+            native_links_json: String::new(),
             },
             FileStore::new(secrets_path.to_string_lossy().into()),
         )
@@ -1090,6 +1095,7 @@ async fn guest_claims_app_invite_syncs_scoped_albums_checks_capabilities_and_res
                 schema_version: 1,
                 collections_json: collections.to_string(),
                 access_policy_json: policy.to_string(),
+                native_links_json: String::new(),
             },
             FileStore::new(mom_dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -1144,6 +1150,7 @@ async fn guest_claims_app_invite_syncs_scoped_albums_checks_capabilities_and_res
                 schema_version: 1,
                 collections_json: collections.to_string(),
                 access_policy_json: policy.to_string(),
+                native_links_json: String::new(),
             },
             FileStore::new(grandma_dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -1274,6 +1281,7 @@ async fn streaming_file_upload_and_variant_downloads_respect_view_only_policy() 
                 schema_version: 1,
                 collections_json: collections.to_string(),
                 access_policy_json: policy.to_string(),
+                native_links_json: String::new(),
             },
             FileStore::new(mom_dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -1345,6 +1353,7 @@ async fn streaming_file_upload_and_variant_downloads_respect_view_only_policy() 
                 schema_version: 1,
                 collections_json: collections.to_string(),
                 access_policy_json: policy.to_string(),
+                native_links_json: String::new(),
             },
             FileStore::new(gm_dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -1503,6 +1512,7 @@ async fn media_cache_lru_revalidation_and_automatic_revoke_and_downgrade_wipe() 
                 schema_version: 1,
                 collections_json: collections.to_string(),
                 access_policy_json: policy.to_string(),
+                native_links_json: String::new(),
             },
             FileStore::new(mom_dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -1573,6 +1583,7 @@ async fn media_cache_lru_revalidation_and_automatic_revoke_and_downgrade_wipe() 
                 schema_version: 1,
                 collections_json: collections.to_string(),
                 access_policy_json: policy.to_string(),
+                native_links_json: String::new(),
             },
             FileStore::new(gm_dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -1810,6 +1821,7 @@ async fn durable_offline_upload_queue_staging_edits_resume_and_failure_isolation
                 schema_version: 1,
                 collections_json: collections.to_string(),
                 access_policy_json: String::new(),
+            native_links_json: String::new(),
             },
             FileStore::new(secrets_path.to_string_lossy().into()),
         )
@@ -1985,6 +1997,352 @@ async fn durable_offline_upload_queue_staging_edits_resume_and_failure_isolation
         assert!(mom.queued_uploads().unwrap().is_empty());
         assert!(!std::path::Path::new(&q_bad.staged_file_path).exists());
         assert!(mom.record("photos".into(), q_bad.record_id.unwrap()).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_device_member_identity_universal_links_handoff_and_guest_mtls_enrollment() {
+    use base64::Engine;
+
+    let (hub, admin) = start_hub().await;
+    tokio::task::spawn_blocking(move || {
+        let base = std::env::temp_dir().join(format!(
+            "homestead-client-onboard-{}",
+            rand::random::<u64>()
+        ));
+        let mom_dir = base.join("mom");
+        let dad_dir = base.join("dad");
+        let gm_dir = base.join("grandma");
+        std::fs::create_dir_all(&mom_dir).unwrap();
+        std::fs::create_dir_all(&dad_dir).unwrap();
+        std::fs::create_dir_all(&gm_dir).unwrap();
+
+        let dad_token = person(&hub, &admin, "dad");
+
+        let collections = json!([
+            { "name": "albums", "fields": [{ "name": "title", "kind": "string", "required": true }] },
+            { "name": "photos", "fields": [
+                { "name": "album", "kind": "reference", "collection": "albums", "required": true },
+                { "name": "caption", "kind": "string" }
+            ]}
+        ]);
+        let policy = json!({
+            "member_default": "write",
+            "inheritance": [
+                { "collection": "photos", "via_field": "album", "target": "albums" }
+            ],
+            "capabilities": [
+                { "id": "save_photo", "display_name": "Save original", "default": false }
+            ],
+            "roles": {
+                "viewer": {
+                    "display_name": "View only",
+                    "records": { "albums": ["read"], "photos": ["read"] },
+                    "blobs": "read_referenced",
+                    "default_capabilities": { "save_photo": false }
+                }
+            }
+        });
+        let native_links = json!({
+            "ios_app_id": "ABCDE12345.com.ellis.familyphotos",
+            "android_package": "com.ellis.familyphotos",
+            "android_sha256_cert_fingerprints": [
+                "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233"
+            ],
+            "ios_store_url": "https://apps.apple.com/app/id999999",
+            "android_store_url": "https://play.google.com/store/apps/details?id=com.ellis.familyphotos"
+        });
+        let scopes = vec![
+            "albums:write".into(),
+            "photos:write".into(),
+            "grants:manage".into(),
+            "invites:create_guest".into(),
+        ];
+
+        // 1. Before approval, well-known Universal Links / App Links are empty.
+        let aasa_empty: Value = ureq::get(&format!("{hub}/.well-known/apple-app-site-association"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(aasa_empty["applinks"]["details"].as_array().unwrap().len(), 0);
+        let asset_empty: Value = ureq::get(&format!("{hub}/.well-known/assetlinks.json"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(asset_empty.as_array().unwrap().len(), 0);
+
+        // 2. Mom signs in with zero website (`client_id: ""`), registers & approves Family Photos!
+        let mom = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos:/oauth".into(),
+                scopes: scopes.clone(),
+                data_dir: mom_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+                native_links_json: native_links.to_string(),
+            },
+            FileStore::new(mom_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        let mom_url = mom.start_sign_in(hub.clone()).unwrap();
+        // Before Mom actually approves, AASA must STILL be empty (unauthenticated /oauth/register cannot publish!).
+        let aasa_before: Value = ureq::get(&format!("{hub}/.well-known/apple-app-site-association"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(aasa_before["applinks"]["details"].as_array().unwrap().len(), 0);
+
+        let mom_back = approve_in_browser(&hub, &mom_url, &admin);
+        assert!(matches!(
+            mom.finish_sign_in(mom_back).unwrap(),
+            Status::Connected { .. }
+        ));
+        mom.sync().unwrap();
+
+        let approvals = api(&hub, &admin, "GET", "v1/app-approvals", None);
+        assert_eq!(approvals["results"].as_array().unwrap().len(), 1);
+        let app_id = approvals["results"][0]["app_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // After approval, AASA claims BOTH `/apps/{app_id}/i/*` and `/i/*` (single iOS app),
+        // and `assetlinks.json` serves normalized uppercase Android SHA-256 fingerprint!
+        let aasa: Value = ureq::get(&format!("{hub}/.well-known/apple-app-site-association"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let details = aasa["applinks"]["details"].as_array().unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["appIDs"][0], "ABCDE12345.com.ellis.familyphotos");
+        let comps: Vec<&str> = details[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["/"].as_str())
+            .collect();
+        assert!(comps.contains(&format!("/apps/{app_id}/i/*").as_str()), "{comps:?}");
+        assert!(comps.contains(&"/i/*"), "{comps:?}");
+
+        let assets: Value = ureq::get(&format!("{hub}/.well-known/assetlinks.json"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(assets.as_array().unwrap().len(), 1);
+        assert_eq!(assets[0]["target"]["package_name"], "com.ellis.familyphotos");
+        assert_eq!(
+            assets[0]["target"]["sha256_cert_fingerprints"][0],
+            "AA:11:BB:22:CC:33:DD:44:EE:55:FF:66:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33"
+        );
+
+        // Installing a second iOS app switches AASA to unambiguous per-app `/apps/{id}/i/*` only.
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+        let second_manifest = json!({
+            "manifest_version": 1,
+            "id": "second-ios-app",
+            "display_name": "Second App",
+            "version": "1.0.0",
+            "permissions": ["albums:read"],
+            "native_links": {
+                "ios_app_id": "ABCDE12345.com.ellis.second",
+                "url_scheme": "app.second"
+            }
+        });
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/apps:install",
+            Some(json!({ "files": { "manifest.json": b64(&second_manifest.to_string()) } })),
+        );
+        let aasa2: Value = ureq::get(&format!("{hub}/.well-known/apple-app-site-association"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        let details2 = aasa2["applinks"]["details"].as_array().unwrap();
+        assert_eq!(details2.len(), 2);
+        for d in details2 {
+            let paths: Vec<&str> = d["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["/"].as_str())
+                .collect();
+            assert!(!paths.contains(&"/i/*"), "multi-app AASA must not ambiguate /i/*: {paths:?}");
+            assert!(paths[0].starts_with("/apps/") && paths[0].ends_with("/i/*"));
+        }
+        // Uninstalling the second app removes it from AASA cleanly.
+        api(&hub, &admin, "DELETE", "v1/apps/second-ios-app", None);
+        let aasa_after_del: Value = ureq::get(&format!("{hub}/.well-known/apple-app-site-association"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(aasa_after_del["applinks"]["details"].as_array().unwrap().len(), 1);
+
+        // Mom creates an album & photo.
+        mom.create("albums".into(), json!({"id": "al-beach", "title": "Beach"}).to_string())
+            .unwrap();
+        mom.create(
+            "photos".into(),
+            json!({"id": "ph-beach", "album": "albums/al-beach", "caption": "Waves"}).to_string(),
+        )
+        .unwrap();
+        mom.sync().unwrap();
+
+        // 3. Dad signs in on a SECOND phone (empty SecureStore, zero website `client_id: ""`, non-admin member!).
+        //    Multi-device deduplication binds straight to Mom's approved app with zero admin re-approval!
+        let dad = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos:/oauth".into(),
+                scopes: scopes.clone(),
+                data_dir: dad_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+                native_links_json: native_links.to_string(),
+            },
+            FileStore::new(dad_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        let dad_url = dad.start_sign_in(hub.clone()).unwrap();
+        let dad_back = approve_in_browser(&hub, &dad_url, &dad_token);
+        let dad_status = dad.finish_sign_in(dad_back).unwrap();
+        assert!(
+            matches!(dad_status, Status::Connected { ref person, .. } if person == "people/dad"),
+            "Dad should connect immediately without re-approval: {dad_status:?}"
+        );
+        // Still only ONE household app approval!
+        let approvals_after = api(&hub, &admin, "GET", "v1/app-approvals", None);
+        assert_eq!(approvals_after["results"].as_array().unwrap().len(), 1);
+        dad.sync().unwrap();
+        assert_eq!(dad.records("albums".into()).unwrap().len(), 1);
+        assert_eq!(dad.records("photos".into()).unwrap().len(), 1);
+        assert_eq!(dad.records("photos".into()).unwrap()[0].id, "ph-beach");
+
+        // 4. Mom invites Grandma -> gets BOTH `invite_link` and `app_invite_link`;
+        //    `/i/{id}` and `/apps/{app_id}/i/{id}` render native handoff HTML;
+        //    Grandma claims via the custom-scheme handoff URL AND auto-enrolls mTLS client cert!
+        let inv = api(
+            &hub,
+            &admin,
+            "POST",
+            &format!("v1/apps/{app_id}:inviteGuest"),
+            Some(json!({
+                "id": "grandma",
+                "display_name": "Grandma",
+                "grants": [{ "target": "albums/al-beach", "role": "viewer" }]
+            })),
+        );
+        let inv_id = inv["invite"]["id"].as_str().unwrap().to_string();
+        let app_invite_link = inv["app_invite_link"]
+            .as_str()
+            .unwrap()
+            .replace("http://localhost:", "http://127.0.0.1:");
+        assert!(
+            app_invite_link.contains(&format!("/apps/{app_id}/i/{inv_id}#")),
+            "{app_invite_link}"
+        );
+
+        let landing_html = ureq::get(&format!("{hub}/apps/{app_id}/i/{inv_id}"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert!(landing_html.contains("Open in Family Photos"), "{landing_html}");
+        assert!(landing_html.contains("app.familyphotos"), "{landing_html}");
+        assert!(landing_html.contains("https://apps.apple.com/app/id999999"), "{landing_html}");
+        assert!(landing_html.contains("Copy invite link"), "{landing_html}");
+        // Must NOT leak the invite secret in server-rendered HTML!
+        assert!(!landing_html.contains(inv["secret"].as_str().unwrap()));
+
+        // Simulate tapping "Open in Family Photos" -> custom-scheme handoff URL!
+        let enc_url: String = app_invite_link
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        let handoff_url = format!("app.familyphotos:/invite?url={enc_url}");
+
+        let gm_secrets_path = gm_dir.join("secrets.json");
+        let grandma = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos:/oauth".into(),
+                scopes,
+                data_dir: gm_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+                native_links_json: native_links.to_string(),
+            },
+            FileStore::new(gm_secrets_path.to_string_lossy().into()),
+        )
+        .unwrap();
+        let gm_status = grandma
+            .claim_app_invite(handoff_url, Some("Grandma iPad".into()))
+            .unwrap();
+        assert!(
+            matches!(gm_status, Status::Connected { ref person, .. } if person == "people/grandma"),
+            "{gm_status:?}"
+        );
+        grandma.sync().unwrap();
+        assert_eq!(grandma.records("photos".into()).unwrap().len(), 1);
+
+        // Grandma's invite claim automatically enrolled an mTLS device certificate bound to her connection!
+        let gm_saved: Value =
+            serde_json::from_slice(&std::fs::read(&gm_secrets_path).unwrap()).unwrap();
+        assert!(gm_saved["homestead.mtls"].is_string(), "{gm_saved}");
+        let certs = api(&hub, &admin, "GET", "v1/homestead/front-door/client-certs", None);
+        let gm_cert = certs["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["person"] == "people/grandma")
+            .expect("expected mTLS client cert issued for Grandma");
+        assert_eq!(gm_cert["active"], true);
+        let gm_cert_id = gm_cert["id"].as_str().unwrap().to_string();
+
+        // Revoking Grandma's connection immediately revokes her mTLS client cert too!
+        let conns = api(&hub, &admin, "GET", "v1/agent-connections", None);
+        let gm_conn_id = conns["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["person"] == "people/grandma")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        api(&hub, &admin, "DELETE", &format!("v1/agent-connections/{gm_conn_id}"), None);
+        let certs_after = api(&hub, &admin, "GET", "v1/homestead/front-door/client-certs", None);
+        let gm_cert_after = certs_after["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == gm_cert_id)
+            .unwrap();
+        assert_eq!(gm_cert_after["active"], false);
 
         let _ = std::fs::remove_dir_all(&base);
     })

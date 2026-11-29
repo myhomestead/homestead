@@ -112,9 +112,11 @@ val watcher = homestead.watch(listener)
 | Call | Does |
 | --- | --- |
 | `homesteadAddress(input)` | Normalizes addresses: `ellis.example.com` → `https://ellis.example.com`; Home Wi-Fi `.local` (e.g. `ellis.local:8787`), `localhost`, and `127.0.0.1` preserve `http://` |
-| `Homestead(config, secrets)` | Opens the local SQLite cache; no network |
-| `startSignIn(address)` → URL | Discovers the Homestead, registers with `schemaVersion` + `collectionsJson` when `clientId` is empty, starts PKCE |
+| `parseInviteLink(inviteUrl)` → `ParsedInviteLink` | Parses direct invites (`/i/{id}#{secret}`), per-app Universal Links / App Links (`/apps/{app}/i/{id}#{secret}`), and custom-scheme browser handoff URLs (`<scheme>:/invite?url=...`) |
+| `Homestead(config, secrets)` | Opens the local SQLite cache; no network. Optional `nativeLinksJson` configures iOS Universal Links (`/.well-known/apple-app-site-association`), Android App Links (`/.well-known/assetlinks.json`), custom-scheme handoff, and store download URLs on `/i/{id}` |
+| `startSignIn(address)` → URL | Discovers the Homestead, registers with `schemaVersion` + `collectionsJson` + `nativeLinksJson` when `clientId` is empty (automatically reusing the household's approved app across family members' devices), starts PKCE |
 | `finishSignIn(callbackUrl)` → `Status` | Verifies `state` and `iss`, exchanges the code, saves tokens |
+| `claimAppInvite(inviteUrl, deviceName)` → `Status` | Claims an app-scoped invite URL (direct, per-app Universal Link, or `<scheme>:/invite?url=...` handoff) without browser sign-in and automatically enrolls an on-device mTLS certificate when supported |
 | `status()` → `Status` | `Connected(homestead, person, scopes)`, `WaitingForAdmin`, `Declined`, `Unreachable`, `SignedOut` |
 | `syncSchema()` → `SchemaSyncResult` | Sends `POST /v1/apps/{id}:syncSchema`; returns `status` (`"unchanged"`, `"applied"`, `"pending_approval"`), optional `proposal`, and `schemaVersion`. Also triggered automatically on `sync()` when `collectionsJson` changes |
 | `sync()` → `SyncReport` | Syncs schema if changed, pushes queued offline changes, pulls `/v1/changes` (`changed`, `sent`, `merged`, `refused`) |

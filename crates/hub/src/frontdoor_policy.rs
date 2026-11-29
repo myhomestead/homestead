@@ -395,6 +395,8 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
             || matches!(
                 path,
                 "/" | "/index.html"
+                    | "/.well-known/apple-app-site-association"
+                    | "/.well-known/assetlinks.json"
                     | "/console/app.js"
                     | "/console/style.css"
                     | "/console/art/home-hearth.jpg"
@@ -409,6 +411,17 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
             )
         {
             return true;
+        }
+        // Per-app Universal Link / App Link invite landing pages (`/apps/{app_id}/i/{invite}`).
+        if let Some(rest) = path.strip_prefix("/apps/") {
+            let mut parts = rest.split('/');
+            if let (Some(app_id), Some("i"), Some(invite), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                if !app_id.is_empty() && !invite.is_empty() {
+                    return true;
+                }
+            }
         }
         if path.starts_with("/v1/shares/")
             && (path.ends_with(":open") || path.ends_with(":content"))
@@ -590,6 +603,9 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 if sub == "runs" && *method == Method::GET {
                     return true;
                 }
+                if sub == "native-links" && *method == Method::GET {
+                    return true;
+                }
             }
         } else if !rest.is_empty() {
             if rest.ends_with(":authorizePage") && *method == Method::GET {
@@ -695,7 +711,7 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
         {
             return true;
         }
-        if *method == Method::PATCH && rest.ends_with("/ai-policy") {
+        if *method == Method::PATCH && (rest.ends_with("/ai-policy") || rest.ends_with("/native-links")) {
             return true;
         }
     }
