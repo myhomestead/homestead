@@ -314,7 +314,10 @@ pub(crate) fn status(h: &Homestead) -> Status {
     };
     let v = match h.http.call("GET", "v1/sessions/current", None, &[]) {
         Ok(v) => v,
-        Err(HomesteadError::SignedOut { .. }) => return Status::SignedOut,
+        Err(HomesteadError::SignedOut { .. }) => {
+            let _ = h.cache.clear_all();
+            return Status::SignedOut;
+        }
         Err(_) => return Status::Unreachable { homestead: s.hub },
     };
     if let Some(app_id) = v["principal"]

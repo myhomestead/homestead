@@ -1036,6 +1036,8 @@ pub struct EffectivePermissions {
     pub app_capabilities: BTreeMap<String, bool>,
     pub collections: BTreeMap<String, CollectionAccess>,
     pub blobs: BlobMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_capability: Option<String>,
     pub targets: BTreeMap<String, TargetAccess>,
 }
 
@@ -1056,6 +1058,8 @@ pub struct GroupRef {
 pub struct CollectionAccess {
     pub verbs: Vec<RecordVerb>,
     pub member_default: MemberDefault,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_blobs_allowed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3664,6 +3668,13 @@ impl Store {
                 .unwrap_or_else(|| target_coll.to_string())
         };
 
+        let original_capability = app_id.and_then(|aid| {
+            ctx.policies
+                .get(aid)
+                .and_then(|p| p.blob_policy.as_ref())
+                .and_then(|bp| bp.original_capability.clone())
+        });
+
         for cname in &coll_names {
             if cname == "people" {
                 continue;
@@ -3683,11 +3694,22 @@ impl Store {
             if let Some(scopes) = app_scopes {
                 verbs.retain(|v| app_allows_record_verb(scopes, &projected_name, *v));
             }
+            let original_blobs_allowed = match (app_id, original_capability.as_deref()) {
+                (Some(aid), Some(cap_id)) => Some(ctx.capability_granted_for_ancestors(
+                    &conn,
+                    aid,
+                    cname,
+                    &empty_anc,
+                    cap_id,
+                )?),
+                _ => None,
+            };
             collections.insert(
                 projected_name,
                 CollectionAccess {
                     verbs: verbs.into_iter().collect(),
                     member_default,
+                    original_blobs_allowed,
                 },
             );
         }
@@ -3767,6 +3789,7 @@ impl Store {
             app_capabilities,
             collections,
             blobs: effective_blobs,
+            original_capability,
             targets,
         })
     }
@@ -4735,12 +4758,21 @@ mod tests {
         assert_eq!(store.authorize_blob_download(&maya_app, &blob).unwrap(), BlobDownloadAccess::ViewOnly);
         assert_eq!(store.authorize_blob_download(&maya_direct, &blob).unwrap(), BlobDownloadAccess::ViewOnly);
 
+        let gm_perms = store.effective_permissions(&grandma_app, None).unwrap();
+        assert_eq!(gm_perms.original_capability.as_deref(), Some("save_photo"));
+        assert_eq!(gm_perms.collections["photos"].original_blobs_allowed, Some(false));
+        let maya_perms = store.effective_permissions(&maya_app, None).unwrap();
+        assert_eq!(maya_perms.original_capability.as_deref(), Some("save_photo"));
+        assert_eq!(maya_perms.collections["photos"].original_blobs_allowed, Some(false));
+
         // Switching photos member_default to Write gives Maya Original (unless explicitly overridden)
         store
             .set_collection_member_default("photos", MemberDefault::Write, "people/alex", Some("people/alex"))
             .unwrap();
         assert_eq!(store.authorize_blob_download(&maya_app, &blob).unwrap(), BlobDownloadAccess::Original);
         assert_eq!(store.authorize_blob_download(&maya_direct, &blob).unwrap(), BlobDownloadAccess::Original);
+        let maya_perms_w = store.effective_permissions(&maya_app, None).unwrap();
+        assert_eq!(maya_perms_w.collections["photos"].original_blobs_allowed, Some(true));
 
         // Granting Grandma save_photo=true on al-1 promotes her to Original!
         let mut caps = BTreeMap::new();

@@ -1,5 +1,6 @@
 //! Keeping the local copy in step with the Homestead.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,15 +10,15 @@ use serde_json::Value;
 
 use crate::cache::{record_of, Queued};
 use crate::{
-    invalid, readable_collections, ChangeListener, Homestead, HomesteadError, Record, Result,
-    Status, SyncReport, Watcher,
+    invalid, media, readable_collections, ChangeListener, Homestead, HomesteadError, Record,
+    Result, Status, SyncReport, Watcher,
 };
 
 const PAGE: usize = 500;
 /// How long the Homestead holds a request open waiting for a change.
 const WAIT_SECONDS: u32 = 25;
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut rng = rand::thread_rng();
     let rest: String = (0..15)
@@ -98,8 +99,28 @@ pub(crate) fn update(h: &Homestead, collection: &str, id: &str, patch: &str) -> 
 }
 
 pub(crate) fn delete(h: &Homestead, collection: &str, id: &str) -> Result<()> {
+    let existing = h.cache.get(collection, id)?;
+    let removed_blobs = existing
+        .as_ref()
+        .map(|r| media::extract_blob_paths_from_record_json(&r.json))
+        .unwrap_or_default();
+
+    // If this record is only an unsent queued upload, cancel the upload locally
+    // instead of sending a pointless DELETE for a record the Homestead never saw.
+    if existing.as_ref().is_none_or(|r| r.etag.is_empty()) {
+        if let Some(up) = h.cache.find_upload_for_record(collection, id)? {
+            h.cache.delete_upload(&up.id, true)?;
+            h.cache.remove_outbox_for_record(collection, id)?;
+            h.cache.remove(collection, id)?;
+            return Ok(());
+        }
+    }
+
     h.cache.remove(collection, id)?;
     h.cache.queue("delete", collection, id, None)?;
+    if !removed_blobs.is_empty() {
+        let _ = media::prune_media_cache(h, &removed_blobs, false);
+    }
     send_soon(h);
     Ok(())
 }
@@ -132,8 +153,13 @@ fn restore(h: &Homestead, collection: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends queued changes in order. Stops (keeping the rest) when offline.
+/// Sends queued uploads and record changes in order. Stops (keeping the rest)
+/// when offline.
 fn push(h: &Homestead, report: &mut SyncReport) -> Result<()> {
+    // Flush durable blob+record uploads before the record outbox so any offline
+    // edits made to a queued photo record patch the newly created record.
+    media::flush_uploads_locked(h, Some(report), None)?;
+
     while let Some(q) = h.cache.next_queued()? {
         match send(h, &q, report) {
             Ok(()) => report.sent += 1,
@@ -235,8 +261,14 @@ fn list_all(h: &Homestead, collection: &str) -> Result<Vec<Value>> {
 }
 
 /// Reconciles one local collection against the Homestead (`list_all`), dropping
-/// records that are no longer visible (unless queued in outbox).
-fn reconcile_collection(h: &Homestead, c: &str, report: &mut SyncReport) -> Result<()> {
+/// records that are no longer visible (unless queued in outbox or upload_queue)
+/// and collecting any blob paths from dropped records for media cache cleanup.
+fn reconcile_collection(
+    h: &Homestead,
+    c: &str,
+    report: &mut SyncReport,
+    removed_blobs: &mut HashSet<String>,
+) -> Result<()> {
     let records = match list_all(h, c) {
         Ok(r) => r,
         Err(HomesteadError::Refused {
@@ -250,6 +282,7 @@ fn reconcile_collection(h: &Homestead, c: &str, report: &mut SyncReport) -> Resu
             // so revoked private data does not linger offline.
             for local in h.cache.list(c)? {
                 if !h.cache.has_queued(c, &local.id)? {
+                    removed_blobs.extend(media::extract_blob_paths_from_record_json(&local.json));
                     h.cache.remove(c, &local.id)?;
                 }
             }
@@ -267,6 +300,7 @@ fn reconcile_collection(h: &Homestead, c: &str, report: &mut SyncReport) -> Resu
         .collect();
     for local in h.cache.list(c)? {
         if !keep.contains(&local.id) && !h.cache.has_queued(c, &local.id)? {
+            removed_blobs.extend(media::extract_blob_paths_from_record_json(&local.json));
             h.cache.remove(c, &local.id)?;
         }
     }
@@ -288,18 +322,25 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
             report.changed.push(c.to_string());
         }
     };
+    let mut removed_blobs: HashSet<String> = HashSet::new();
+    let mut check_unreferenced = false;
+    let mut permissions_refreshed = false;
+
     let mut cursor = h.cache.meta("cursor")?;
     if cursor.is_none() {
         // Note the feed's position first, so nothing made while listing is
         // missed; replaying it later is harmless.
         let start = h.http.call("GET", "v1/changes", None, &[])?;
         let start = start["next_cursor"].as_str().unwrap_or("0").to_string();
-        let _ = h.refresh_permissions();
+        if h.refresh_permissions().is_ok() {
+            permissions_refreshed = true;
+        }
         for c in &collections {
-            reconcile_collection(h, c, report)?;
+            reconcile_collection(h, c, report, &mut removed_blobs)?;
         }
         h.cache.set_meta("cursor", &start)?;
         cursor = Some(start);
+        check_unreferenced = true;
     }
     let mut cursor = cursor.expect("set");
     let mut first = true;
@@ -315,7 +356,9 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
         let results = v["results"].as_array().cloned().unwrap_or_default();
         for change in &results {
             if change["op"].as_str() == Some("reset") {
-                let _ = h.refresh_permissions();
+                if h.refresh_permissions().is_ok() {
+                    permissions_refreshed = true;
+                }
                 let listed: Vec<String> = change["collections"]
                     .as_array()
                     .into_iter()
@@ -333,8 +376,9 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
                         .collect()
                 };
                 for c in to_reconcile {
-                    reconcile_collection(h, &c, report)?;
+                    reconcile_collection(h, &c, report, &mut removed_blobs)?;
                 }
+                check_unreferenced = true;
                 continue;
             }
             let Some((c, id)) = change["path"].as_str().and_then(|p| p.split_once('/')) else {
@@ -347,7 +391,13 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
                 Some("upsert") => {
                     h.cache.put(&change["record"])?;
                 }
-                Some("remove") => h.cache.remove(c, id)?,
+                Some("remove") => {
+                    if let Some(local) = h.cache.get(c, id)? {
+                        removed_blobs
+                            .extend(media::extract_blob_paths_from_record_json(&local.json));
+                    }
+                    h.cache.remove(c, id)?;
+                }
                 _ => continue,
             }
             note(c, report);
@@ -357,6 +407,9 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
             h.cache.set_meta("cursor", &cursor)?;
         }
         if results.len() < PAGE {
+            if check_unreferenced || permissions_refreshed || !removed_blobs.is_empty() {
+                let _ = media::prune_media_cache(h, &removed_blobs, check_unreferenced);
+            }
             return Ok(());
         }
     }
@@ -364,14 +417,23 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
 
 pub(crate) fn sync(h: &Homestead, wait: u32) -> Result<SyncReport> {
     let _g = h.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if h.has_declared_schema() {
-        h.sync_schema()?;
+    let had_session = h.http.session().is_some();
+    let res = (|| -> Result<SyncReport> {
+        if h.has_declared_schema() {
+            h.sync_schema()?;
+        }
+        let mut report = std::mem::take(&mut *h.carried.lock().unwrap_or_else(|e| e.into_inner()));
+        push(h, &mut report)?;
+        pull(h, wait, &mut report)?;
+        report.changed.sort();
+        Ok(report)
+    })();
+    if let Err(HomesteadError::SignedOut { .. }) = &res {
+        if had_session {
+            let _ = h.cache.clear_all();
+        }
     }
-    let mut report = std::mem::take(&mut *h.carried.lock().unwrap_or_else(|e| e.into_inner()));
-    push(h, &mut report)?;
-    pull(h, wait, &mut report)?;
-    report.changed.sort();
-    Ok(report)
+    res
 }
 
 pub(crate) fn watch(h: Arc<Homestead>, listener: Arc<dyn ChangeListener>) -> Arc<Watcher> {

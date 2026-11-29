@@ -21,6 +21,7 @@
 mod cache;
 pub mod discovery;
 mod http;
+mod media;
 mod signin;
 mod sync;
 
@@ -309,6 +310,85 @@ pub struct DownloadedBlob {
     pub etag: String,
 }
 
+/// A locally cached blob (or derived variant) stored under `data_dir/media/`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CachedBlob {
+    /// Canonical blob path (`"blobs/{id}"`) or `"pending://{upload_id}"` for queued uploads.
+    pub blob_path: String,
+    /// Absolute path to the cached file on disk.
+    pub file_path: String,
+    pub content_type: String,
+    /// Actual variant stored (`"thumb"`, `"view"`, `"poster"`, `"stream"`, or `"original"`).
+    pub variant: String,
+    pub size_bytes: u64,
+    pub etag: String,
+    /// `true` when returned directly from disk (or validated via `304 Not Modified`).
+    pub from_cache: bool,
+}
+
+/// Current usage and configured LRU cap of the local media disk cache.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MediaCacheStats {
+    pub entry_count: u32,
+    pub total_bytes: u64,
+    /// Maximum cache size in bytes (`0` = unlimited).
+    pub max_bytes: u64,
+}
+
+/// Summary of what a media-cache prune removed.
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct MediaPruneReport {
+    /// Entries removed because the blob is no longer referenced by any visible
+    /// record or blob access was revoked.
+    pub removed_unreferenced: u32,
+    /// Cached `"original"` entries removed because the caller lost the
+    /// `original_capability` (for example `save_photo` changed to `false`).
+    pub removed_downgraded: u32,
+    /// Entries evicted by the LRU size budget.
+    pub removed_lru: u32,
+    /// Total bytes freed on disk.
+    pub bytes_freed: u64,
+}
+
+/// A durable queued media upload waiting to be sent (optionally paired with
+/// atomic record creation).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct QueuedUpload {
+    pub id: String,
+    /// Durable copy of the file staged under `data_dir/uploads/`.
+    pub staged_file_path: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    /// `"pending"`, `"uploading"`, `"uploaded"` (blob stored, record pending), or `"failed"`.
+    pub state: String,
+    /// Populated (`"blobs/{id}"`) once the blob upload succeeds, before the linked record commits.
+    pub uploaded_blob_path: Option<String>,
+    /// Target collection if this upload creates a record (e.g. `"photos"`).
+    pub record_collection: Option<String>,
+    /// Pre-assigned record ID when `record_collection` is set.
+    pub record_id: Option<String>,
+    /// Record field that receives the uploaded `"blobs/{id}"` path (e.g. `"blob"`).
+    pub record_field: Option<String>,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+/// One queued upload that completed during [`Homestead::flush_uploads`].
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CompletedUpload {
+    pub upload_id: String,
+    pub blob: BlobInfo,
+    pub record: Option<Record>,
+}
+
+/// Result of flushing the durable offline upload queue.
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct UploadQueueReport {
+    pub completed: Vec<CompletedUpload>,
+    pub failed: Vec<String>,
+    pub remaining: u32,
+}
+
 /// Told about changes while [`Homestead::watch`] runs, on its thread.
 #[uniffi::export(with_foreign)]
 pub trait ChangeListener: Send + Sync {
@@ -485,7 +565,7 @@ fn schema_hash(
         .collect()
 }
 
-fn validate_blob_path(path: &str) -> Result<String> {
+pub(crate) fn validate_blob_path(path: &str) -> Result<String> {
     let trimmed = path.trim().trim_start_matches('/');
     let Some(id) = trimmed.strip_prefix("blobs/") else {
         return Err(invalid("blob path must look like \"blobs/{id}\""));
@@ -655,11 +735,13 @@ impl Homestead {
         signin::sign_out(self);
     }
 
-    /// Fetches and caches effective permissions (`GET /v1/permissions`).
+    /// Fetches and caches effective permissions (`GET /v1/permissions`) and
+    /// immediately prunes any cached original media that is no longer permitted.
     pub fn refresh_permissions(&self) -> Result<String> {
         let v = self.http.call("GET", "v1/permissions", None, &[])?;
         let raw = v.to_string();
         self.cache.set_meta("permissions_json", &raw)?;
+        let _ = media::prune_media_cache(self, &std::collections::HashSet::new(), false);
         Ok(raw)
     }
 
@@ -840,9 +922,10 @@ impl Homestead {
         sync::delete(self, &collection, &id)
     }
 
-    /// Changes made here that the Homestead hasn't got yet.
+    /// Changes made here (queued record edits plus active offline uploads) that
+    /// the Homestead hasn't got yet.
     pub fn pending_changes(&self) -> Result<u32> {
-        self.cache.outbox_len()
+        Ok(self.cache.outbox_len()? + self.cache.active_upload_len()?)
     }
 
     /// Uploads raw bytes as a blob (`POST /v1/blobs`).
@@ -914,11 +997,131 @@ impl Homestead {
             .download_to_file(&url_path, std::path::Path::new(dp), progress.as_deref())
     }
 
-    /// Deletes a blob (`DELETE /v1/{path}`).
+    /// Deletes a blob (`DELETE /v1/{path}`) and removes any locally cached copies.
     pub fn delete_blob(&self, path: String) -> Result<()> {
         let p = validate_blob_path(&path)?;
         self.http.call("DELETE", &format!("v1/{p}"), None, &[])?;
+        let _ = self.cache.delete_media_for_blob(&p);
         Ok(())
+    }
+
+    /// Looks up a locally cached blob (or derived variant) without touching the
+    /// network. Also resolves `"pending://{upload_id}"` paths from queued uploads.
+    pub fn cached_blob(
+        &self,
+        path: String,
+        variant: String,
+        format: String,
+    ) -> Result<Option<CachedBlob>> {
+        media::cached_blob(self, &path, &variant, &format)
+    }
+
+    /// Fetches a blob (or derived variant) into the managed local media cache.
+    ///
+    /// When `revalidate` is `false`, returns immediately from disk on a cache hit.
+    /// When `revalidate` is `true`, sends `If-None-Match` (`304 Not Modified`
+    /// keeps the cached file, `200 OK` replaces it, and `403`/`404` purges it).
+    pub fn fetch_cached_blob(
+        &self,
+        path: String,
+        variant: String,
+        format: String,
+        revalidate: bool,
+        progress: Option<Box<dyn TransferProgress>>,
+    ) -> Result<CachedBlob> {
+        media::fetch_cached_blob(
+            self,
+            &path,
+            &variant,
+            &format,
+            revalidate,
+            progress.as_deref(),
+        )
+    }
+
+    /// Removes all locally cached variants for a single blob (`"blobs/{id}"`).
+    pub fn evict_cached_blob(&self, path: String) -> Result<u32> {
+        media::evict_cached_blob(self, &path)
+    }
+
+    /// Clears the entire managed local media disk cache.
+    pub fn clear_media_cache(&self) -> Result<MediaCacheStats> {
+        media::clear_media_cache(self)
+    }
+
+    /// Returns entry count, disk usage, and LRU byte cap for the media cache.
+    pub fn media_cache_stats(&self) -> Result<MediaCacheStats> {
+        self.cache.media_cache_stats()
+    }
+
+    /// Sets the LRU disk budget for the media cache (`0` = unlimited) and
+    /// immediately evicts least-recently-used entries to fit.
+    pub fn set_media_cache_max_bytes(&self, max_bytes: u64) -> Result<MediaCacheStats> {
+        media::set_media_cache_max_bytes(self, max_bytes)
+    }
+
+    /// Prunes cached media that is no longer permitted (revoked/unreferenced
+    /// blobs, capability-downgraded `"original"` files, orphan files, and LRU
+    /// overflow). Also runs automatically during [`Homestead::sync`].
+    pub fn prune_media_cache(&self) -> Result<MediaPruneReport> {
+        media::prune_media_cache(self, &std::collections::HashSet::new(), true)
+    }
+
+    /// Stages a durable copy of `file_path` in the offline upload queue.
+    ///
+    /// When `record_collection` and `record_field` are set, an optimistic local
+    /// record is written immediately (with `record_field` set to
+    /// `"pending://{upload_id}"`, readable via [`Homestead::cached_blob`]) and
+    /// committed atomically once the blob finishes uploading during
+    /// [`Homestead::flush_uploads`] or [`Homestead::sync`].
+    pub fn queue_blob_upload(
+        &self,
+        file_path: String,
+        content_type: String,
+        record_collection: Option<String>,
+        record_field: Option<String>,
+        record_json: Option<String>,
+    ) -> Result<QueuedUpload> {
+        media::queue_blob_upload(
+            self,
+            &file_path,
+            &content_type,
+            record_collection.as_deref(),
+            record_field.as_deref(),
+            record_json.as_deref(),
+        )
+    }
+
+    /// Lists all pending, in-progress, and failed items in the durable upload queue.
+    pub fn queued_uploads(&self) -> Result<Vec<QueuedUpload>> {
+        Ok(self
+            .cache
+            .list_uploads()?
+            .into_iter()
+            .map(|r| self.cache.to_queued_upload(r))
+            .collect())
+    }
+
+    /// Flushes runnable items in the durable upload queue in FIFO order,
+    /// streaming each file with optional progress reporting and committing any
+    /// linked records atomically.
+    pub fn flush_uploads(
+        &self,
+        progress: Option<Box<dyn TransferProgress>>,
+    ) -> Result<UploadQueueReport> {
+        media::flush_uploads(self, progress.as_deref())
+    }
+
+    /// Resets a failed queued upload so the next [`Homestead::flush_uploads`] or
+    /// [`Homestead::sync`] retries it (skipping blob upload if already uploaded).
+    pub fn retry_upload(&self, upload_id: String) -> Result<QueuedUpload> {
+        media::retry_upload(self, &upload_id)
+    }
+
+    /// Cancels a queued upload, deleting its staged local copy and removing any
+    /// unsynced optimistic record.
+    pub fn cancel_upload(&self, upload_id: String) -> Result<bool> {
+        media::cancel_upload(self, &upload_id)
     }
 
     /// Reads this app's small JSON state (`GET /v1/apps/{app_id}/state`).
@@ -1135,7 +1338,7 @@ fn parse_ai_response(v: &serde_json::Value) -> Result<AiGenerateResponse> {
     })
 }
 
-fn validate_content_type(raw: &str) -> Result<&str> {
+pub(crate) fn validate_content_type(raw: &str) -> Result<&str> {
     let ct = raw.trim();
     if ct.is_empty() || ct.contains('\r') || ct.contains('\n') {
         return Err(invalid("content_type is required"));
@@ -1143,7 +1346,7 @@ fn validate_content_type(raw: &str) -> Result<&str> {
     Ok(ct)
 }
 
-fn parse_blob_info(v: &serde_json::Value, fallback_ct: &str, fallback_size: u64) -> Result<BlobInfo> {
+pub(crate) fn parse_blob_info(v: &serde_json::Value, fallback_ct: &str, fallback_size: u64) -> Result<BlobInfo> {
     let path = v["path"]
         .as_str()
         .ok_or_else(|| invalid("blob upload came back without a path"))?
@@ -1170,37 +1373,15 @@ fn parse_blob_info(v: &serde_json::Value, fallback_ct: &str, fallback_size: u64)
     })
 }
 
-fn build_blob_download_path(path: &str, variant: &str, format: &str) -> Result<String> {
+pub(crate) fn build_blob_download_path(path: &str, variant: &str, format: &str) -> Result<String> {
     let p = validate_blob_path(path)?;
+    let (nv, nf) = media::normalize_variant_and_format(variant, format)?;
     let mut params: Vec<(&str, &str)> = Vec::new();
-    let v = variant.trim();
-    if !v.is_empty() {
-        let vl = match v.to_ascii_lowercase().as_str() {
-            "thumb" => "thumb",
-            "view" => "view",
-            "poster" => "poster",
-            "original" => "original",
-            other => {
-                return Err(invalid(format!(
-                    "variant must be \"thumb\", \"view\", \"poster\", or \"original\" (got \"{other}\")"
-                )));
-            }
-        };
-        params.push(("variant", vl));
+    if !nv.is_empty() {
+        params.push(("variant", &nv));
     }
-    let f = format.trim();
-    if !f.is_empty() {
-        let fl = match f.to_ascii_lowercase().as_str() {
-            "jpeg" | "jpg" => "jpeg",
-            "webp" => "webp",
-            "png" => "png",
-            other => {
-                return Err(invalid(format!(
-                    "format must be \"jpeg\", \"webp\", or \"png\" (got \"{other}\")"
-                )));
-            }
-        };
-        params.push(("format", fl));
+    if !nf.is_empty() {
+        params.push(("format", &nf));
     }
     if params.is_empty() {
         Ok(format!("v1/{p}:download"))

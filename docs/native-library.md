@@ -14,7 +14,7 @@ Swift and Kotlin through generated bindings (UniFFI), or from Rust directly.
 | Where the app stands: connected, waiting for an admin, declined, can't reach it, signed out | Interpret 401s and 403s |
 | A local SQLite copy of the collections it asked for, kept current from the change feed (automatically translated through bindings) | Write sync |
 | Changes made offline, sent in order later; newer remote versions merge with the app's fields on top | Queue or resolve conflicts |
-| Blobs (`uploadBlob`, `downloadBlob`, `deleteBlob`), app state (`getState`, `updateState`), and server handlers (`runHandler`) | Hand-craft multipart/HTTP calls |
+| Blobs (`uploadBlob`, `uploadBlobFile`, `downloadBlob`, `downloadBlobVariant`, `downloadBlobToFile`, `deleteBlob`), managed media cache with LRU + revoke/downgrade wipe (`cachedBlob`, `fetchCachedBlob`, `pruneMediaCache`), durable offline upload queue (`queueBlobUpload`, `flushUploads`), app state (`getState`, `updateState`), and server handlers (`runHandler`) | Hand-craft multipart/HTTP calls, media caches, or retry queues |
 | Watching in the background, with the Homestead holding requests open instead of polling | Write a poller |
 
 Calls block on the network: call them off the main thread.
@@ -121,10 +121,18 @@ val watcher = homestead.watch(listener)
 | `watch(listener)` → `Watcher` | Syncs on a background thread until `stop()`; notifies the listener on syncs and status changes |
 | `records(collection)`, `record(collection, id)` | Local copy, as `Record(collection, id, path, etag, json)` |
 | `create(collection, json)`, `update(collection, id, patch)`, `delete(collection, id)` | Updates the local copy immediately; sends right away when online, otherwise queued for next sync |
-| `pendingChanges()` | Count of offline mutations not yet pushed |
+| `pendingChanges()` | Count of offline record mutations and active queued media uploads not yet pushed |
 | `uploadBlob(data, contentType)` → `BlobInfo` | Uploads raw bytes to `POST /v1/blobs` (with automatic 401 refresh retry) |
+| `uploadBlobFile(filePath, contentType, progress)` → `BlobInfo` | Streams a file from disk to `POST /v1/blobs` with progress callbacks |
 | `downloadBlob(path)` → `Bytes` | Downloads raw bytes from `GET /v1/blobs/{id}:download` |
-| `deleteBlob(path)` | Deletes a blob via `DELETE /v1/blobs/{id}` |
+| `downloadBlobVariant(path, variant, format)` → `Bytes` | Downloads a derived variant (`thumb`, `view`, `poster`, `original`) in an optional format (`jpeg`, `webp`, `png`) |
+| `downloadBlobToFile(path, destPath, variant, format, progress)` → `DownloadedBlob` | Streams a blob or variant directly to disk with progress callbacks |
+| `cachedBlob(path, variant, format)` → `CachedBlob?` | Offline-only lookup in `data_dir/media/` (also resolves `"pending://{upload_id}"` staged uploads) |
+| `fetchCachedBlob(path, variant, format, revalidate, progress)` → `CachedBlob` | Cache-first fetch into `data_dir/media/` with LRU eviction; `revalidate = true` sends `If-None-Match` (`304`) and purges on `403`/`404` |
+| `evictCachedBlob(path)`, `clearMediaCache()`, `mediaCacheStats()`, `setMediaCacheMaxBytes(maxBytes)`, `pruneMediaCache()` | Manage LRU budget and manually evict or prune cached media (also pruned automatically on `sync()`, `refreshPermissions()`, `delete()`, and `signOut()`) |
+| `queueBlobUpload(filePath, contentType, recordCollection, recordField, recordJson)` → `QueuedUpload` | Stages a durable local copy under `data_dir/uploads/` and writes an optimistic local record (`recordField = "pending://{upload_id}"`) |
+| `queuedUploads()`, `flushUploads(progress)`, `retryUpload(uploadId)`, `cancelUpload(uploadId)` | Inspect, stream-flush (resuming atomically if the blob already uploaded), retry failed items, or cancel queued offline uploads |
+| `deleteBlob(path)` | Deletes a blob via `DELETE /v1/blobs/{id}` and evicts its local cache entries |
 | `getState()`, `updateState(patchJson)` | Reads and merge-patches the app's JSON state (`GET/PATCH /v1/apps/{id}/state`) |
 | `runHandler(handler, inputJson)` | Runs a `from_pages` handler via `POST /v1/apps/{id}:runHandler` |
 | `call(method, path, body)` | Any other `/v1/...` API call (automatically attaches `X-Homestead-Schema-Version` when `schemaVersion > 0`) |

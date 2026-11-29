@@ -1388,5 +1388,609 @@ async fn streaming_file_upload_and_variant_downloads_respect_view_only_policy() 
     .unwrap();
 }
 
+fn write_test_jpeg(path: &std::path::Path, w: u32, h: u32, seed: u8) -> u64 {
+    let mut img = image::RgbImage::new(w, h);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgb([
+            ((x as u8).wrapping_add(seed)),
+            ((y as u8).wrapping_mul(3).wrapping_add(seed)),
+            seed.wrapping_mul(7),
+        ]);
+    }
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88)
+        .encode(img.as_raw(), w, h, image::ColorType::Rgb8.into())
+        .unwrap();
+    std::fs::write(path, &out).unwrap();
+    out.len() as u64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_cache_lru_revalidation_and_automatic_revoke_and_downgrade_wipe() {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (hub, admin) = start_hub().await;
+    tokio::task::spawn_blocking(move || {
+        let base = std::env::temp_dir().join(format!(
+            "homestead-client-mcache-{}",
+            rand::random::<u64>()
+        ));
+        let mom_dir = base.join("mom");
+        let gm_dir = base.join("grandma");
+        std::fs::create_dir_all(&mom_dir).unwrap();
+        std::fs::create_dir_all(&gm_dir).unwrap();
+
+        let collections = json!([
+            { "name": "albums", "fields": [{ "name": "title", "kind": "string", "required": true }] },
+            { "name": "photos", "fields": [
+                { "name": "album", "kind": "reference", "collection": "albums", "required": true },
+                { "name": "blob", "kind": "reference", "collection": "blobs", "required": true },
+                { "name": "caption", "kind": "string" }
+            ]}
+        ]);
+        let policy = json!({
+            "member_default": "none",
+            "inheritance": [
+                { "collection": "photos", "via_field": "album", "target": "albums" }
+            ],
+            "capabilities": [
+                { "id": "save_photo", "display_name": "Save original", "default": false }
+            ],
+            "blob_policy": { "original_capability": "save_photo" },
+            "roles": {
+                "viewer": {
+                    "display_name": "View only",
+                    "records": { "albums": ["read"], "photos": ["read"] },
+                    "blobs": "read_referenced",
+                    "default_capabilities": { "save_photo": false }
+                }
+            }
+        });
+        let scopes = vec![
+            "albums:write".into(),
+            "photos:write".into(),
+            "blobs:write_referenced".into(),
+            "grants:manage".into(),
+        ];
+
+        let manifest = json!({
+            "manifest_version": 1,
+            "id": "family-photos",
+            "display_name": "Family Photos",
+            "version": "1.0.0",
+            "collections": collections,
+            "permissions": scopes,
+            "access": policy,
+            "pages": { "entry": "index.html" }
+        });
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/apps:install",
+            Some(json!({
+                "files": {
+                    "manifest.json": b64(&manifest.to_string()),
+                    "index.html": b64("<h1>Photos</h1>")
+                }
+            })),
+        );
+        api(&hub, &admin, "POST", "v1/albums?id=al-summer", Some(json!({"title": "Summer"})));
+        api(&hub, &admin, "POST", "v1/albums?id=al-winter", Some(json!({"title": "Winter"})));
+
+        // Connect Mom and upload two distinct JPEGs (summer & winter).
+        let mom_inv = api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/invites",
+            Some(json!({ "person": "people/alex", "app": "apps/family-photos" })),
+        );
+        let mom_link = mom_inv["invite_link"]
+            .as_str()
+            .unwrap()
+            .replace("http://localhost:", "http://127.0.0.1:");
+        let mom = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos.test:/oauth".into(),
+                scopes: scopes.clone(),
+                data_dir: mom_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+            },
+            FileStore::new(mom_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        mom.claim_app_invite(mom_link, Some("Mom Phone".into())).unwrap();
+
+        let summer_src = base.join("summer.jpg");
+        let winter_src = base.join("winter.jpg");
+        write_test_jpeg(&summer_src, 1000, 600, 17);
+        write_test_jpeg(&winter_src, 1000, 600, 93);
+        let bl_summer = mom
+            .upload_blob_file(summer_src.to_string_lossy().into(), "image/jpeg".into(), None)
+            .unwrap();
+        let bl_winter = mom
+            .upload_blob_file(winter_src.to_string_lossy().into(), "image/jpeg".into(), None)
+            .unwrap();
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/photos?id=ph-summer",
+            Some(json!({"album": "albums/al-summer", "blob": bl_summer.path})),
+        );
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/photos?id=ph-winter",
+            Some(json!({"album": "albums/al-winter", "blob": bl_winter.path})),
+        );
+
+        // Invite Grandma with viewer + save_photo=true on BOTH albums.
+        let gm_inv = api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/apps/family-photos:inviteGuest",
+            Some(json!({
+                "id": "grandma",
+                "display_name": "Grandma",
+                "grants": [
+                    { "target": "albums/al-summer", "role": "viewer", "capabilities": { "save_photo": true } },
+                    { "target": "albums/al-winter", "role": "viewer", "capabilities": { "save_photo": true } }
+                ]
+            })),
+        );
+        let gm_link = gm_inv["invite_link"]
+            .as_str()
+            .unwrap()
+            .replace("http://localhost:", "http://127.0.0.1:");
+        let summer_grant_id = gm_inv["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["target"] == "albums/al-summer")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let grandma = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos.test:/oauth".into(),
+                scopes,
+                data_dir: gm_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+            },
+            FileStore::new(gm_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        grandma.claim_app_invite(gm_link, Some("Grandma iPad".into())).unwrap();
+        grandma.sync().unwrap();
+        assert_eq!(grandma.records("photos".into()).unwrap().len(), 2);
+
+        struct Counter(Arc<AtomicU64>);
+        impl TransferProgress for Counter {
+            fn on_progress(&self, transferred_bytes: u64, _total_bytes: Option<u64>) {
+                self.0.store(transferred_bytes, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Cache miss downloads to disk; cache hit & 304 revalidation avoid re-downloading bytes.
+        let miss_bytes = Arc::new(AtomicU64::new(0));
+        let summer_thumb = grandma
+            .fetch_cached_blob(
+                bl_summer.path.clone(),
+                "thumb".into(),
+                String::new(),
+                false,
+                Some(Box::new(Counter(miss_bytes.clone()))),
+            )
+            .unwrap();
+        assert!(!summer_thumb.from_cache);
+        assert_eq!(summer_thumb.variant, "thumb");
+        assert!(summer_thumb.file_path.ends_with(".jpg"));
+        assert!(std::path::Path::new(&summer_thumb.file_path).is_file());
+        assert_eq!(miss_bytes.load(Ordering::SeqCst), summer_thumb.size_bytes);
+
+        let hit_bytes = Arc::new(AtomicU64::new(0));
+        let summer_thumb_hit = grandma
+            .fetch_cached_blob(
+                bl_summer.path.clone(),
+                "thumb".into(),
+                String::new(),
+                false,
+                Some(Box::new(Counter(hit_bytes.clone()))),
+            )
+            .unwrap();
+        assert!(summer_thumb_hit.from_cache);
+        assert_eq!(summer_thumb_hit.file_path, summer_thumb.file_path);
+        assert_eq!(hit_bytes.load(Ordering::SeqCst), 0);
+
+        let reval_bytes = Arc::new(AtomicU64::new(0));
+        let summer_thumb_304 = grandma
+            .fetch_cached_blob(
+                bl_summer.path.clone(),
+                "thumb".into(),
+                String::new(),
+                true,
+                Some(Box::new(Counter(reval_bytes.clone()))),
+            )
+            .unwrap();
+        assert!(summer_thumb_304.from_cache);
+        assert_eq!(reval_bytes.load(Ordering::SeqCst), 0);
+
+        // Cache summer original, winter thumb, and winter original as well.
+        let summer_orig = grandma
+            .fetch_cached_blob(bl_summer.path.clone(), "original".into(), String::new(), false, None)
+            .unwrap();
+        assert_eq!(summer_orig.variant, "original");
+        let winter_thumb = grandma
+            .fetch_cached_blob(bl_winter.path.clone(), "thumb".into(), String::new(), false, None)
+            .unwrap();
+        let winter_orig = grandma
+            .fetch_cached_blob(bl_winter.path.clone(), "original".into(), String::new(), false, None)
+            .unwrap();
+        assert_eq!(grandma.media_cache_stats().unwrap().entry_count, 4);
+
+        // 2. Downgrade Grandma's `save_photo` on Summer ONLY -> sync wipes Summer original, keeps Summer thumb & Winter original!
+        api(
+            &hub,
+            &admin,
+            "PATCH",
+            &format!("v1/grants/{summer_grant_id}"),
+            Some(json!({ "capabilities": { "save_photo": false } })),
+        );
+        grandma.sync().unwrap();
+        assert!(
+            grandma.cached_blob(bl_summer.path.clone(), "original".into(), String::new()).unwrap().is_none(),
+            "downgraded summer original should be evicted from SQLite"
+        );
+        assert!(
+            !std::path::Path::new(&summer_orig.file_path).exists(),
+            "downgraded summer original file should be removed from disk"
+        );
+        assert!(
+            std::path::Path::new(&summer_thumb.file_path).is_file(),
+            "summer thumb should remain cached after save_photo downgrade"
+        );
+        assert!(
+            std::path::Path::new(&winter_orig.file_path).is_file(),
+            "winter original should remain cached (still permitted)"
+        );
+        let err = grandma
+            .fetch_cached_blob(bl_summer.path.clone(), "original".into(), String::new(), false, None)
+            .unwrap_err();
+        assert!(matches!(err, HomesteadError::Refused { status: 403, .. }), "{err:?}");
+
+        // 3. Revoke Grandma's Summer album grant completely -> sync wipes Summer thumb too, keeps Winter!
+        api(&hub, &admin, "DELETE", &format!("v1/grants/{summer_grant_id}"), None);
+        grandma.sync().unwrap();
+        assert_eq!(grandma.records("photos".into()).unwrap().len(), 1);
+        assert!(
+            grandma.cached_blob(bl_summer.path.clone(), "thumb".into(), String::new()).unwrap().is_none(),
+            "revoked summer thumb should be purged"
+        );
+        assert!(
+            !std::path::Path::new(&summer_thumb.file_path).exists(),
+            "revoked summer thumb file should be deleted from disk"
+        );
+        assert!(
+            std::path::Path::new(&winter_thumb.file_path).is_file()
+                && std::path::Path::new(&winter_orig.file_path).is_file()
+        );
+
+        // 4. LRU budget eviction: touch winter thumb so it is newer than winter original, then tighten cap.
+        let touched = grandma
+            .cached_blob(bl_winter.path.clone(), "thumb".into(), String::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(touched.file_path, winter_thumb.file_path);
+        let stats = grandma
+            .set_media_cache_max_bytes(winter_thumb.size_bytes + 64)
+            .unwrap();
+        assert_eq!(stats.entry_count, 1);
+        assert!(
+            !std::path::Path::new(&winter_orig.file_path).exists(),
+            "older winter original should be evicted by LRU"
+        );
+        assert!(
+            std::path::Path::new(&winter_thumb.file_path).is_file(),
+            "recently touched winter thumb should survive LRU"
+        );
+
+        // 5. Remote connection revocation -> sync receives SignedOut and wipes ALL remaining local media & records!
+        let conns = api(&hub, &admin, "GET", "v1/agent-connections", None);
+        let gm_conn_id = conns["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["person"] == "people/grandma")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        api(&hub, &admin, "DELETE", &format!("v1/agent-connections/{gm_conn_id}"), None);
+
+        let sync_err = grandma.sync().unwrap_err();
+        assert!(matches!(sync_err, HomesteadError::SignedOut { .. }), "{sync_err:?}");
+        assert!(grandma.records("photos".into()).unwrap().is_empty());
+        assert_eq!(grandma.media_cache_stats().unwrap().entry_count, 0);
+        assert!(!std::path::Path::new(&winter_thumb.file_path).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_offline_upload_queue_staging_edits_resume_and_failure_isolation() {
+    use base64::Engine;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (hub, admin) = start_hub().await;
+    tokio::task::spawn_blocking(move || {
+        let base = std::env::temp_dir().join(format!(
+            "homestead-client-upq-{}",
+            rand::random::<u64>()
+        ));
+        let mom_dir = base.join("mom");
+        std::fs::create_dir_all(&mom_dir).unwrap();
+
+        let collections = json!([
+            { "name": "albums", "fields": [{ "name": "title", "kind": "string", "required": true }] },
+            { "name": "photos", "fields": [
+                { "name": "album", "kind": "reference", "collection": "albums", "required": true },
+                { "name": "blob", "kind": "reference", "collection": "blobs", "required": true },
+                { "name": "caption", "kind": "string" }
+            ]}
+        ]);
+        let scopes = vec![
+            "albums:write".into(),
+            "photos:write".into(),
+            "blobs:write".into(),
+        ];
+        let manifest = json!({
+            "manifest_version": 1,
+            "id": "family-photos",
+            "display_name": "Family Photos",
+            "version": "1.0.0",
+            "collections": collections,
+            "permissions": scopes,
+            "pages": { "entry": "index.html" }
+        });
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/apps:install",
+            Some(json!({
+                "files": {
+                    "manifest.json": b64(&manifest.to_string()),
+                    "index.html": b64("<h1>Photos</h1>")
+                }
+            })),
+        );
+        api(&hub, &admin, "POST", "v1/albums?id=al-zoo", Some(json!({"title": "Zoo"})));
+
+        let secrets_path = mom_dir.join("secrets.json");
+        let mom_inv = api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/invites",
+            Some(json!({ "person": "people/alex", "app": "apps/family-photos" })),
+        );
+        let mom_link = mom_inv["invite_link"]
+            .as_str()
+            .unwrap()
+            .replace("http://localhost:", "http://127.0.0.1:");
+        let mom = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos.test:/oauth".into(),
+                scopes,
+                data_dir: mom_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: String::new(),
+            },
+            FileStore::new(secrets_path.to_string_lossy().into()),
+        )
+        .unwrap();
+        mom.claim_app_invite(mom_link, Some("Mom Phone".into())).unwrap();
+        mom.sync().unwrap();
+
+        // 1. Stage a photo upload, immediately delete original picker file, verify local preview & durability.
+        let picker1 = base.join("picker1.jpg");
+        let size1 = write_test_jpeg(&picker1, 640, 480, 11);
+        let q1 = mom
+            .queue_blob_upload(
+                picker1.to_string_lossy().into(),
+                "image/jpeg".into(),
+                Some("photos".into()),
+                Some("blob".into()),
+                Some(json!({"album": "albums/al-zoo", "caption": "Lions"}).to_string()),
+            )
+            .unwrap();
+        std::fs::remove_file(&picker1).unwrap();
+        assert_eq!(q1.state, "pending");
+        assert_eq!(q1.size_bytes, size1);
+        assert!(std::path::Path::new(&q1.staged_file_path).is_file());
+        assert_eq!(mom.pending_changes().unwrap(), 1);
+
+        let rec1_id = q1.record_id.clone().unwrap();
+        let opt_rec = mom.record("photos".into(), rec1_id.clone()).unwrap().unwrap();
+        let opt_val: Value = serde_json::from_str(&opt_rec.json).unwrap();
+        let pending_ref = format!("pending://{}", q1.id);
+        assert_eq!(opt_val["blob"], pending_ref);
+
+        // Local UI can immediately load the staged file via cached_blob("pending://...").
+        let preview = mom
+            .cached_blob(pending_ref.clone(), "thumb".into(), String::new())
+            .unwrap()
+            .unwrap();
+        assert!(preview.from_cache);
+        assert_eq!(preview.file_path, q1.staged_file_path);
+
+        // 2. Queue a second photo and delete its optimistic record before upload -> cancels upload cleanly.
+        let picker_cancel = base.join("picker-cancel.jpg");
+        write_test_jpeg(&picker_cancel, 320, 240, 22);
+        let q_cancel = mom
+            .queue_blob_upload(
+                picker_cancel.to_string_lossy().into(),
+                "image/jpeg".into(),
+                Some("photos".into()),
+                Some("blob".into()),
+                Some(json!({"album": "albums/al-zoo", "caption": "Blurry"}).to_string()),
+            )
+            .unwrap();
+        mom.delete("photos".into(), q_cancel.record_id.unwrap()).unwrap();
+        assert!(!std::path::Path::new(&q_cancel.staged_file_path).exists());
+        assert_eq!(mom.queued_uploads().unwrap().len(), 1);
+        assert_eq!(mom.pending_changes().unwrap(), 1);
+
+        // 3. Flush photo #1 with progress callback -> uploads, commits record, seeds media cache (304!).
+        struct Counter(Arc<AtomicU64>);
+        impl TransferProgress for Counter {
+            fn on_progress(&self, transferred_bytes: u64, _total_bytes: Option<u64>) {
+                self.0.store(transferred_bytes, Ordering::SeqCst);
+            }
+        }
+        let up_bytes = Arc::new(AtomicU64::new(0));
+        let flush_rep = mom
+            .flush_uploads(Some(Box::new(Counter(up_bytes.clone()))))
+            .unwrap();
+        assert_eq!(flush_rep.completed.len(), 1);
+        assert!(flush_rep.failed.is_empty());
+        assert_eq!(flush_rep.remaining, 0);
+        assert_eq!(up_bytes.load(Ordering::SeqCst), size1);
+
+        let done1 = &flush_rep.completed[0];
+        let synced_rec1 = mom.record("photos".into(), rec1_id.clone()).unwrap().unwrap();
+        assert!(!synced_rec1.etag.is_empty());
+        let synced_val1: Value = serde_json::from_str(&synced_rec1.json).unwrap();
+        assert_eq!(synced_val1["blob"], done1.blob.path);
+        assert!(!std::path::Path::new(&q1.staged_file_path).exists());
+
+        // Uploaded original was seeded directly into media_cache with matching ETag -> 304 Not Modified!
+        let reval_bytes = Arc::new(AtomicU64::new(0));
+        let seeded = mom
+            .fetch_cached_blob(
+                done1.blob.path.clone(),
+                "original".into(),
+                String::new(),
+                true,
+                Some(Box::new(Counter(reval_bytes.clone()))),
+            )
+            .unwrap();
+        assert!(seeded.from_cache);
+        assert_eq!(reval_bytes.load(Ordering::SeqCst), 0);
+
+        // 4. Offline caption edit on queued photo -> sync() uploads photo first, then PATCHes caption!
+        let saved_secrets = std::fs::read_to_string(&secrets_path).unwrap();
+        let offline_secrets = saved_secrets.replace(&hub, "http://127.0.0.1:1");
+        std::fs::write(&secrets_path, &offline_secrets).unwrap();
+
+        let picker2 = base.join("picker2.jpg");
+        write_test_jpeg(&picker2, 500, 400, 33);
+        let q2 = mom
+            .queue_blob_upload(
+                picker2.to_string_lossy().into(),
+                "image/jpeg".into(),
+                Some("photos".into()),
+                Some("blob".into()),
+                Some(json!({"album": "albums/al-zoo", "caption": "Draft"}).to_string()),
+            )
+            .unwrap();
+        std::fs::remove_file(&picker2).unwrap();
+        let rec2_id = q2.record_id.clone().unwrap();
+        mom.update("photos".into(), rec2_id.clone(), json!({"caption": "Sleepy Lions"}).to_string())
+            .unwrap();
+        assert!(matches!(mom.sync(), Err(HomesteadError::Unreachable { .. })));
+        assert_eq!(mom.pending_changes().unwrap(), 2);
+
+        // Back online! sync() drains upload_queue before outbox so caption PATCH succeeds.
+        std::fs::write(&secrets_path, &saved_secrets).unwrap();
+        let rep = mom.sync().unwrap();
+        assert!(rep.refused.is_empty(), "{rep:?}");
+        assert_eq!(mom.pending_changes().unwrap(), 0);
+        let remote_rec2 = api(&hub, &admin, "GET", &format!("v1/photos/{rec2_id}"), None);
+        assert_eq!(remote_rec2["caption"], "Sleepy Lions");
+        assert!(remote_rec2["blob"].as_str().unwrap().starts_with("blobs/"));
+
+        // 5. Failure isolation + checkpointed uploaded_blob + retry_upload + cancel_upload.
+        let picker_bad = base.join("picker-bad.jpg");
+        let picker_good = base.join("picker-good.jpg");
+        write_test_jpeg(&picker_bad, 300, 300, 44);
+        write_test_jpeg(&picker_good, 300, 300, 55);
+        // Missing required `album` field -> blob uploads, then record creation returns 400!
+        let q_bad = mom
+            .queue_blob_upload(
+                picker_bad.to_string_lossy().into(),
+                "image/jpeg".into(),
+                Some("photos".into()),
+                Some("blob".into()),
+                Some(json!({"caption": "Missing album"}).to_string()),
+            )
+            .unwrap();
+        let q_good = mom
+            .queue_blob_upload(
+                picker_good.to_string_lossy().into(),
+                "image/jpeg".into(),
+                Some("photos".into()),
+                Some("blob".into()),
+                Some(json!({"album": "albums/al-zoo", "caption": "Giraffes"}).to_string()),
+            )
+            .unwrap();
+        let rep = mom.flush_uploads(None).unwrap();
+        assert_eq!(rep.failed.len(), 1, "{rep:?}");
+        assert_eq!(rep.completed.len(), 1, "{rep:?}");
+        assert_eq!(rep.completed[0].upload_id, q_good.id);
+        assert_eq!(rep.remaining, 0);
+
+        // Bad item stayed in failed state with `uploaded_blob_path` checkpoint preserved.
+        let remaining_list = mom.queued_uploads().unwrap();
+        assert_eq!(remaining_list.len(), 1);
+        assert_eq!(remaining_list[0].id, q_bad.id);
+        assert_eq!(remaining_list[0].state, "failed");
+        assert!(remaining_list[0].uploaded_blob_path.is_some());
+        assert!(remaining_list[0].last_error.is_some());
+        assert!(mom.record("photos".into(), q_bad.record_id.clone().unwrap()).unwrap().is_none());
+
+        // retry_upload transitions straight to `uploaded` (skipping re-upload of the blob) and restores optimistic record.
+        let retried = mom.retry_upload(q_bad.id.clone()).unwrap();
+        assert_eq!(retried.state, "uploaded");
+        assert!(retried.uploaded_blob_path.is_some());
+        assert!(mom.record("photos".into(), q_bad.record_id.clone().unwrap()).unwrap().is_some());
+
+        // cancel_upload cleans up queue entry, staged file, and optimistic record.
+        assert!(mom.cancel_upload(q_bad.id.clone()).unwrap());
+        assert!(mom.queued_uploads().unwrap().is_empty());
+        assert!(!std::path::Path::new(&q_bad.staged_file_path).exists());
+        assert!(mom.record("photos".into(), q_bad.record_id.unwrap()).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    })
+    .await
+    .unwrap();
+}
+
 
 
