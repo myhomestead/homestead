@@ -54,6 +54,9 @@ pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
     "oauth-requests",
     "agent-tasks",
     "ai",
+    "groups",
+    "grants",
+    "permissions",
 ];
 
 /// Top-level record envelope keys managed by `Store` / `Resource::to_json`.
@@ -61,6 +64,7 @@ pub const RESERVED_FIELD_NAMES: &[&str] = &[
     "path",
     "id",
     "owner",
+    "created_by",
     "create_time",
     "update_time",
     "delete_time",

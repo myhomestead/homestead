@@ -162,6 +162,9 @@ pub struct AppConfig {
     pub schema_version: u32,
     /// JSON array of collection specs declared by the app (`"[]"` or `""` if none).
     pub collections_json: String,
+    /// Optional JSON object declaring the app's `AccessPolicy` (`""` if none).
+    #[uniffi(default = "")]
+    pub access_policy_json: String,
 }
 
 /// Result of syncing the app's declared schema with the Homestead.
@@ -289,6 +292,23 @@ pub trait AiStreamCallback: Send + Sync {
     fn on_delta(&self, chunk: AiStreamChunk);
 }
 
+/// Receives streaming transfer progress during [`Homestead::upload_blob_file`]
+/// and [`Homestead::download_blob_to_file`].
+#[uniffi::export(callback_interface)]
+pub trait TransferProgress: Send + Sync {
+    fn on_progress(&self, transferred_bytes: u64, total_bytes: Option<u64>);
+}
+
+/// Metadata for a blob downloaded to disk via [`Homestead::download_blob_to_file`].
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DownloadedBlob {
+    pub file_path: String,
+    pub content_type: String,
+    pub variant: String,
+    pub size_bytes: u64,
+    pub etag: String,
+}
+
 /// Told about changes while [`Homestead::watch`] runs, on its thread.
 #[uniffi::export(with_foreign)]
 pub trait ChangeListener: Send + Sync {
@@ -411,6 +431,20 @@ pub(crate) fn parse_collections(collections_json: &str) -> Result<Vec<serde_json
     Ok(items)
 }
 
+/// Parses and validates optional `AppConfig::access_policy_json`.
+pub(crate) fn parse_access_policy(access_policy_json: &str) -> Result<Option<serde_json::Value>> {
+    let trimmed = access_policy_json.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| invalid(format!("access_policy_json isn't valid JSON: {e}")))?;
+    if !parsed.is_object() {
+        return Err(invalid("access_policy_json must be a JSON object"));
+    }
+    Ok(Some(parsed))
+}
+
 fn canonicalize_json(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(map) => {
@@ -429,13 +463,21 @@ fn canonicalize_json(v: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn schema_hash(schema_version: u32, collections: &[serde_json::Value]) -> String {
+fn schema_hash(
+    schema_version: u32,
+    collections: &[serde_json::Value],
+    access: Option<&serde_json::Value>,
+) -> String {
     use sha2::Digest;
     let canonical = canonicalize_json(&serde_json::Value::Array(collections.to_vec()));
     let mut hasher = sha2::Sha256::new();
     hasher.update(schema_version.to_string().as_bytes());
     hasher.update(b":");
     hasher.update(canonical.to_string().as_bytes());
+    if let Some(acc) = access {
+        hasher.update(b":");
+        hasher.update(canonicalize_json(acc).to_string().as_bytes());
+    }
     hasher
         .finalize()
         .iter()
@@ -468,7 +510,18 @@ pub(crate) fn readable_collections(scopes: &[String]) -> Vec<String> {
     for s in scopes {
         if let Some((coll, level)) = s.split_once(':') {
             if matches!(level, "read" | "extend" | "write")
-                && !matches!(coll, "blobs" | "*")
+                && !matches!(
+                    coll,
+                    "blobs"
+                        | "*"
+                        | "groups"
+                        | "grants"
+                        | "invites"
+                        | "ai"
+                        | "schema"
+                        | "sandboxes"
+                        | "proposals"
+                )
                 && !out.iter().any(|c| c == coll)
             {
                 out.push(coll.to_string());
@@ -495,9 +548,25 @@ impl Homestead {
         if self.config.schema_version > 0 {
             return true;
         }
-        parse_collections(&self.config.collections_json)
+        if parse_collections(&self.config.collections_json)
             .map(|c| !c.is_empty())
             .unwrap_or(false)
+        {
+            return true;
+        }
+        parse_access_policy(&self.config.access_policy_json)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub(crate) fn is_acting_for_guest(&self) -> bool {
+        self.cache
+            .meta("acting_for_role")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("guest")
     }
 
     /// Resolves and caches this connected app's `app_id` from
@@ -521,6 +590,9 @@ impl Homestead {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| invalid("this sign-in isn't an app connection"))?
             .to_string();
+        if let Some(role) = v["acting_for_role"].as_str() {
+            let _ = self.cache.set_meta("acting_for_role", role);
+        }
         self.cache.set_meta("app_id", &app_id)?;
         self.cache.set_meta("app_id_hub", &session.hub)?;
         Ok(app_id)
@@ -536,6 +608,7 @@ impl Homestead {
             return Err(invalid("the app needs to ask for at least one permission"));
         }
         parse_collections(&config.collections_json)?;
+        parse_access_policy(&config.access_policy_json)?;
         let cache = Cache::open(&config.data_dir)?;
         let schema_version = config.schema_version;
         Ok(Arc::new(Homestead {
@@ -560,6 +633,17 @@ impl Homestead {
         Ok(self.status())
     }
 
+    /// Connects directly from an app-scoped invite link
+    /// (`https://your-homestead/i/{id}#{secret}`) without a browser sign-in.
+    pub fn claim_app_invite(
+        &self,
+        invite_url: String,
+        device_name: Option<String>,
+    ) -> Result<Status> {
+        signin::claim_app_invite(self, &invite_url, device_name.as_deref())?;
+        Ok(self.status())
+    }
+
     /// Where the app stands. Never fails: trouble shows as a status.
     pub fn status(&self) -> Status {
         signin::status(self)
@@ -571,12 +655,82 @@ impl Homestead {
         signin::sign_out(self);
     }
 
-    /// Syncs this app's declared schema (`AppConfig.schema_version` &
-    /// `collections_json`) with the Homestead via `POST /v1/apps/{id}:syncSchema`.
-    /// Skips the network call if this exact schema hash is already synced.
+    /// Fetches and caches effective permissions (`GET /v1/permissions`).
+    pub fn refresh_permissions(&self) -> Result<String> {
+        let v = self.http.call("GET", "v1/permissions", None, &[])?;
+        let raw = v.to_string();
+        self.cache.set_meta("permissions_json", &raw)?;
+        Ok(raw)
+    }
+
+    /// Returns cached effective permissions JSON, fetching once if not cached.
+    pub fn permissions(&self) -> Result<String> {
+        if let Some(raw) = self.cache.meta("permissions_json")? {
+            if !raw.is_empty() {
+                return Ok(raw);
+            }
+        }
+        self.refresh_permissions()
+    }
+
+    /// Checks whether the signed-in person holds `verb` on `collection`
+    /// (optionally scoped to a specific container `target`, e.g. `"albums/al1"`).
+    pub fn can(
+        &self,
+        target: Option<String>,
+        collection: String,
+        verb: String,
+    ) -> Result<bool> {
+        let raw = self.permissions()?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| invalid(e.to_string()))?;
+        let verb_matches = |arr: Option<&Vec<serde_json::Value>>| -> bool {
+            let Some(items) = arr else { return false };
+            items.iter().filter_map(|x| x.as_str()).any(|have| {
+                have == verb
+                    || (verb == "update_own" && have == "update")
+                    || (verb == "delete_own" && have == "delete")
+            })
+        };
+        if let Some(t) = target.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(tverbs) = v["targets"][t]["verbs"].as_object() {
+                if verb_matches(tverbs.get(&collection).and_then(|x| x.as_array()))
+                    || verb_matches(tverbs.get("*").and_then(|x| x.as_array()))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(verb_matches(
+            v["collections"][&collection]["verbs"].as_array(),
+        ))
+    }
+
+    /// Resolves an app-declared capability (e.g. `"save_photo"` or `"screenshot"`)
+    /// for the signed-in person, optionally scoped to `target` (`"albums/al1"`).
+    /// Fails closed (`false`) if unknown.
+    pub fn capability(&self, target: Option<String>, capability: String) -> Result<bool> {
+        let raw = self.permissions()?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| invalid(e.to_string()))?;
+        if let Some(t) = target.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(b) = v["targets"][t]["capabilities"][&capability].as_bool() {
+                return Ok(b);
+            }
+        }
+        Ok(v["app_capabilities"][&capability]
+            .as_bool()
+            .unwrap_or(false))
+    }
+
+    /// Syncs this app's declared schema (`AppConfig.schema_version`,
+    /// `collections_json`, and `access_policy_json`) with the Homestead via
+    /// `POST /v1/apps/{id}:syncSchema`. Skips the network call if already synced
+    /// or when signed in as a guest.
     pub fn sync_schema(&self) -> Result<SchemaSyncResult> {
         let collections = parse_collections(&self.config.collections_json)?;
-        if self.config.schema_version == 0 && collections.is_empty() {
+        let access = parse_access_policy(&self.config.access_policy_json)?;
+        if self.config.schema_version == 0 && collections.is_empty() && access.is_none() {
             return Ok(SchemaSyncResult {
                 status: "unchanged".into(),
                 proposal: None,
@@ -586,8 +740,14 @@ impl Homestead {
             .http
             .session()
             .ok_or_else(|| http::signed_out("not signed in"))?;
+        if self.is_acting_for_guest() {
+            return Ok(SchemaSyncResult {
+                status: "unchanged".into(),
+                proposal: None,
+            });
+        }
         let effective_version = self.config.schema_version.max(1);
-        let hash = schema_hash(effective_version, &collections);
+        let hash = schema_hash(effective_version, &collections, access.as_ref());
         if self.cache.meta("synced_schema_hub")?.as_deref() == Some(session.hub.as_str())
             && self.cache.meta("synced_schema_hash")?.as_deref() == Some(hash.as_str())
         {
@@ -597,10 +757,19 @@ impl Homestead {
             });
         }
         let app_id = self.app_id()?;
-        let body = serde_json::json!({
+        if self.is_acting_for_guest() {
+            return Ok(SchemaSyncResult {
+                status: "unchanged".into(),
+                proposal: None,
+            });
+        }
+        let mut body = serde_json::json!({
             "schema_version": effective_version,
             "collections": collections,
         });
+        if let Some(acc) = access {
+            body["access"] = acc;
+        }
         let res = match self.http.call(
             "POST",
             &format!("v1/apps/{app_id}:syncSchema"),
@@ -612,6 +781,13 @@ impl Homestead {
                 status: 403,
                 detail,
             }) => {
+                if detail.contains("guests can't sync") {
+                    let _ = self.cache.set_meta("acting_for_role", "guest");
+                    return Ok(SchemaSyncResult {
+                        status: "unchanged".into(),
+                        proposal: None,
+                    });
+                }
                 return Err(sync::waiting(self).unwrap_or(HomesteadError::Refused {
                     status: 403,
                     detail,
@@ -674,38 +850,68 @@ impl Homestead {
         if data.is_empty() {
             return Err(invalid("the upload is empty"));
         }
-        let ct = content_type.trim();
-        if ct.is_empty() || ct.contains('\r') || ct.contains('\n') {
-            return Err(invalid("content_type is required"));
-        }
+        let ct = validate_content_type(&content_type)?;
         let v = self.http.upload_bytes("v1/blobs", ct, &data)?;
-        let path = v["path"]
-            .as_str()
-            .ok_or_else(|| invalid("blob upload came back without a path"))?
-            .to_string();
-        let id = v["id"]
-            .as_str()
-            .ok_or_else(|| invalid("blob upload came back without an id"))?
-            .to_string();
-        let content_type = v["content_type"].as_str().unwrap_or(ct).to_string();
-        let size = v["size_bytes"]
-            .as_u64()
-            .or_else(|| v["size"].as_u64())
-            .unwrap_or(data.len() as u64);
-        let sha256 = v["sha256"].as_str().unwrap_or_default().to_string();
-        Ok(BlobInfo {
-            path,
-            id,
-            content_type,
-            size,
-            sha256,
-        })
+        parse_blob_info(&v, ct, data.len() as u64)
+    }
+
+    /// Streams a file directly from disk to `POST /v1/blobs` without buffering
+    /// the entire file in memory, reporting progress if a callback is supplied.
+    pub fn upload_blob_file(
+        &self,
+        file_path: String,
+        content_type: String,
+        progress: Option<Box<dyn TransferProgress>>,
+    ) -> Result<BlobInfo> {
+        let fp = file_path.trim();
+        if fp.is_empty() {
+            return Err(invalid("file_path is required"));
+        }
+        let ct = validate_content_type(&content_type)?;
+        let path = std::path::Path::new(fp);
+        let fallback_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let v = self
+            .http
+            .upload_file("v1/blobs", ct, path, progress.as_deref())?;
+        parse_blob_info(&v, ct, fallback_size)
     }
 
     /// Downloads raw bytes for a blob (`GET /v1/{path}:download`).
     pub fn download_blob(&self, path: String) -> Result<Vec<u8>> {
         let p = validate_blob_path(&path)?;
         self.http.download_bytes(&format!("v1/{p}:download"))
+    }
+
+    /// Downloads a derived variant (`thumb`, `view`, `poster`, `original`, or
+    /// empty for server default) in an optional format (`jpeg`, `webp`, `png`,
+    /// or empty) into memory.
+    pub fn download_blob_variant(
+        &self,
+        path: String,
+        variant: String,
+        format: String,
+    ) -> Result<Vec<u8>> {
+        let url_path = build_blob_download_path(&path, &variant, &format)?;
+        self.http.download_bytes(&url_path)
+    }
+
+    /// Streams a blob (or derived variant) directly to `dest_path` on disk
+    /// without buffering the entire payload in memory.
+    pub fn download_blob_to_file(
+        &self,
+        path: String,
+        dest_path: String,
+        variant: String,
+        format: String,
+        progress: Option<Box<dyn TransferProgress>>,
+    ) -> Result<DownloadedBlob> {
+        let dp = dest_path.trim();
+        if dp.is_empty() {
+            return Err(invalid("dest_path is required"));
+        }
+        let url_path = build_blob_download_path(&path, &variant, &format)?;
+        self.http
+            .download_to_file(&url_path, std::path::Path::new(dp), progress.as_deref())
     }
 
     /// Deletes a blob (`DELETE /v1/{path}`).
@@ -929,6 +1135,85 @@ fn parse_ai_response(v: &serde_json::Value) -> Result<AiGenerateResponse> {
     })
 }
 
+fn validate_content_type(raw: &str) -> Result<&str> {
+    let ct = raw.trim();
+    if ct.is_empty() || ct.contains('\r') || ct.contains('\n') {
+        return Err(invalid("content_type is required"));
+    }
+    Ok(ct)
+}
+
+fn parse_blob_info(v: &serde_json::Value, fallback_ct: &str, fallback_size: u64) -> Result<BlobInfo> {
+    let path = v["path"]
+        .as_str()
+        .ok_or_else(|| invalid("blob upload came back without a path"))?
+        .to_string();
+    let id = v["id"]
+        .as_str()
+        .ok_or_else(|| invalid("blob upload came back without an id"))?
+        .to_string();
+    let content_type = v["content_type"]
+        .as_str()
+        .unwrap_or(fallback_ct)
+        .to_string();
+    let size = v["size_bytes"]
+        .as_u64()
+        .or_else(|| v["size"].as_u64())
+        .unwrap_or(fallback_size);
+    let sha256 = v["sha256"].as_str().unwrap_or_default().to_string();
+    Ok(BlobInfo {
+        path,
+        id,
+        content_type,
+        size,
+        sha256,
+    })
+}
+
+fn build_blob_download_path(path: &str, variant: &str, format: &str) -> Result<String> {
+    let p = validate_blob_path(path)?;
+    let mut params: Vec<(&str, &str)> = Vec::new();
+    let v = variant.trim();
+    if !v.is_empty() {
+        let vl = match v.to_ascii_lowercase().as_str() {
+            "thumb" => "thumb",
+            "view" => "view",
+            "poster" => "poster",
+            "original" => "original",
+            other => {
+                return Err(invalid(format!(
+                    "variant must be \"thumb\", \"view\", \"poster\", or \"original\" (got \"{other}\")"
+                )));
+            }
+        };
+        params.push(("variant", vl));
+    }
+    let f = format.trim();
+    if !f.is_empty() {
+        let fl = match f.to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => "jpeg",
+            "webp" => "webp",
+            "png" => "png",
+            other => {
+                return Err(invalid(format!(
+                    "format must be \"jpeg\", \"webp\", or \"png\" (got \"{other}\")"
+                )));
+            }
+        };
+        params.push(("format", fl));
+    }
+    if params.is_empty() {
+        Ok(format!("v1/{p}:download"))
+    } else {
+        let qs = params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        Ok(format!("v1/{p}:download?{qs}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,8 +1276,21 @@ mod tests {
 
         let a = parse_collections(r#"[{"name":"grocery_items","fields":[{"name":"item","kind":"string"}]}]"#).unwrap();
         let b = parse_collections(r#"[{"fields":[{"kind":"string","name":"item"}],"name":"grocery_items"}]"#).unwrap();
-        assert_eq!(schema_hash(1, &a), schema_hash(1, &b));
-        assert_ne!(schema_hash(1, &a), schema_hash(2, &a));
+        assert_eq!(schema_hash(1, &a, None), schema_hash(1, &b, None));
+        assert_ne!(schema_hash(1, &a, None), schema_hash(2, &a, None));
+        let pol = parse_access_policy(r#"{"member_default":"none"}"#).unwrap();
+        assert_ne!(schema_hash(1, &a, None), schema_hash(1, &a, pol.as_ref()));
+        assert_eq!(
+            readable_collections(&[
+                "albums:write".into(),
+                "photos:read".into(),
+                "groups:read".into(),
+                "grants:manage".into(),
+                "invites:create_guest".into(),
+                "blobs:read_referenced".into(),
+            ]),
+            vec!["albums".to_string(), "photos".to_string()]
+        );
     }
 
     #[test]
@@ -1004,5 +1302,16 @@ mod tests {
         assert!(validate_blob_path("blobs/../secrets").is_err());
         assert!(validate_blob_path("blobs/bl1?foo=bar").is_err());
         assert!(validate_blob_path("blobs/bl1:download").is_err());
+
+        assert_eq!(
+            build_blob_download_path("blobs/bl1", "", "").unwrap(),
+            "v1/blobs/bl1:download"
+        );
+        assert_eq!(
+            build_blob_download_path("blobs/bl1", "thumb", "webp").unwrap(),
+            "v1/blobs/bl1:download?variant=thumb&format=webp"
+        );
+        assert!(build_blob_download_path("blobs/bl1", "giant", "").is_err());
+        assert!(build_blob_download_path("blobs/bl1", "thumb", "bmp").is_err());
     }
 }

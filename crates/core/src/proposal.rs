@@ -88,6 +88,8 @@ pub struct SchemaMigrationPayload {
     pub bindings: Vec<bindings::NewBinding>,
     #[serde(default)]
     pub collection_resolutions: HashMap<String, bindings::CollectionResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::access::AccessPolicy>,
 }
 
 /// Payload for an `upsert_binding` proposal (also used by agent meshing tools).
@@ -1026,6 +1028,7 @@ impl Store {
                 owner,
                 data,
                 revision: new_rev,
+                created_by: None,
                 create_time,
                 update_time: now.clone(),
                 delete_time,
@@ -1398,6 +1401,7 @@ fn apply_alter_collection_conn(
                     owner,
                     data: raw_map,
                     revision: new_rev,
+                    created_by: None,
                     create_time,
                     update_time: now.clone(),
                     delete_time: None,

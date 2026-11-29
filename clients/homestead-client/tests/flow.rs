@@ -122,6 +122,7 @@ fn app(dir: &std::path::Path) -> Arc<Homestead> {
             data_dir: dir.join("copy").to_string_lossy().into(),
             schema_version: 0,
             collections_json: "[]".into(),
+            access_policy_json: String::new(),
         },
         FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
     )
@@ -330,6 +331,7 @@ async fn native_app_schema_handshake_binding_blobs_state_and_evolution() {
                     data_dir: dir.join("copy").to_string_lossy().into(),
                     schema_version,
                     collections_json: schema.to_string(),
+                    access_policy_json: String::new(),
                 },
                 FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
             )
@@ -568,6 +570,7 @@ async fn native_app_schema_handshake_binding_blobs_state_and_evolution() {
                 data_dir: echo_dir.join("copy").to_string_lossy().into(),
                 schema_version: 0,
                 collections_json: "[]".into(),
+                access_policy_json: String::new(),
             },
             echo_secrets,
         )
@@ -812,6 +815,7 @@ async fn native_app_ai_capabilities_generate_extract_and_stream() {
                 data_dir: dir.join("copy").to_string_lossy().into(),
                 schema_version: 1,
                 collections_json: "[]".into(),
+                access_policy_json: String::new(),
             },
             FileStore::new(dir.join("secrets.json").to_string_lossy().into()),
         )
@@ -946,6 +950,7 @@ async fn local_app_sign_in_auto_enrolls_mtls_cert_and_sign_out_revokes_it() {
                 data_dir: dir.join("copy").to_string_lossy().into(),
                 schema_version: 1,
                 collections_json: "[]".into(),
+                access_policy_json: String::new(),
             },
             FileStore::new(secrets_path.to_string_lossy().into()),
         )
@@ -1018,5 +1023,370 @@ async fn local_app_sign_in_auto_enrolls_mtls_cert_and_sign_out_revokes_it() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_claims_app_invite_syncs_scoped_albums_checks_capabilities_and_resets_on_revoke() {
+    let (hub, admin) = start_hub().await;
+    let base = std::env::temp_dir().join(format!("hs-client-photos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mom_dir = base.join("mom");
+    let grandma_dir = base.join("grandma");
+
+    tokio::task::spawn_blocking(move || {
+        let collections = json!([
+            {
+                "name": "albums",
+                "type_name": "album",
+                "id_prefix": "al",
+                "fields": [{"name": "title", "kind": "string", "required": true}]
+            },
+            {
+                "name": "photos",
+                "type_name": "photo",
+                "id_prefix": "ph",
+                "fields": [
+                    {"name": "album", "kind": "reference", "collection": "albums", "required": true},
+                    {"name": "caption", "kind": "string"}
+                ]
+            }
+        ]);
+        let policy = json!({
+            "member_default": "none",
+            "inheritance": [
+                { "collection": "photos", "via_field": "album", "target": "albums" }
+            ],
+            "capabilities": [
+                { "id": "save_photo", "display_name": "Save photos", "default": false },
+                { "id": "screenshot", "display_name": "Allow screenshots", "default": false }
+            ],
+            "roles": {
+                "viewer": {
+                    "display_name": "View only",
+                    "records": {
+                        "albums": ["read"],
+                        "photos": ["read"]
+                    },
+                    "blobs": "read_referenced",
+                    "default_capabilities": { "save_photo": false, "screenshot": false }
+                }
+            }
+        });
+        let scopes = vec![
+            "albums:write".into(),
+            "photos:write".into(),
+            "grants:manage".into(),
+            "groups:write".into(),
+            "invites:create_guest".into(),
+        ];
+
+        // 1. Mom signs in and registers the native app with collections + access policy.
+        let mom = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos.test:/oauth".into(),
+                scopes: scopes.clone(),
+                data_dir: mom_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+            },
+            FileStore::new(mom_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        let url = mom.start_sign_in(hub.clone()).unwrap();
+        let back = approve_in_browser(&hub, &url, &admin);
+        assert!(matches!(mom.finish_sign_in(back).unwrap(), Status::Connected { .. }));
+        mom.sync().unwrap();
+
+        // Mom creates two albums and two photos.
+        api(&hub, &admin, "POST", "v1/albums?id=al-summer", Some(json!({"title": "Summer"})));
+        api(&hub, &admin, "POST", "v1/albums?id=al-priv", Some(json!({"title": "Private"})));
+        api(&hub, &admin, "POST", "v1/photos?id=ph-summer", Some(json!({"album": "albums/al-summer", "caption": "Beach"})));
+        api(&hub, &admin, "POST", "v1/photos?id=ph-priv", Some(json!({"album": "albums/al-priv", "caption": "Secret"})));
+
+        // Find the connected app's id from app-approvals.
+        let approvals = api(&hub, &admin, "GET", "v1/app-approvals", None);
+        let app_id = approvals["results"][0]["app_key"].as_str().unwrap().to_string();
+
+        // Mom invites Grandma with per-person save_photo=true, screenshot=false, and viewer grant on Summer.
+        let inv = api(
+            &hub,
+            &admin,
+            "POST",
+            &format!("v1/apps/{app_id}:inviteGuest"),
+            Some(json!({
+                "id": "grandma",
+                "display_name": "Grandma",
+                "app_capabilities": { "save_photo": true, "screenshot": false },
+                "grants": [{ "target": "albums/al-summer", "role": "viewer" }]
+            })),
+        );
+        let invite_link = inv["invite_link"].as_str().unwrap().replace("http://localhost:", "http://127.0.0.1:");
+        let summer_grant_id = inv["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["target"] == "albums/al-summer")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Grandma installs the native app and claims the invite directly (no browser sign-in!).
+        let grandma = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos.test:/oauth".into(),
+                scopes,
+                data_dir: grandma_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+            },
+            FileStore::new(grandma_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        let st = grandma
+            .claim_app_invite(invite_link, Some("Grandma iPad".into()))
+            .unwrap();
+        assert!(matches!(st, Status::Connected { ref person, .. } if person == "people/grandma"), "{st:?}");
+
+        // Sync skips :syncSchema for guest, caches permissions, and pulls ONLY Summer album & photo!
+        grandma.sync().unwrap();
+        assert_eq!(grandma.records("albums".into()).unwrap().len(), 1);
+        assert_eq!(grandma.records("photos".into()).unwrap().len(), 1);
+        assert_eq!(grandma.records("photos".into()).unwrap()[0].id, "ph-summer");
+        assert!(grandma.can(Some("albums/al-summer".into()), "photos".into(), "read".into()).unwrap());
+        assert!(!grandma.can(Some("albums/al-summer".into()), "photos".into(), "delete".into()).unwrap());
+        assert!(grandma.capability(Some("albums/al-summer".into()), "save_photo".into()).unwrap());
+        assert!(!grandma.capability(Some("albums/al-summer".into()), "screenshot".into()).unwrap());
+
+        // 3. Mom revokes Grandma's grant on Summer -> Grandma's sync receives `op: "reset"` and purges local cache!
+        api(&hub, &admin, "DELETE", &format!("v1/grants/{summer_grant_id}"), None);
+        let rep = grandma.sync().unwrap();
+        assert!(rep.changed.contains(&"photos".to_string()), "{rep:?}");
+        assert_eq!(grandma.records("albums".into()).unwrap().len(), 0);
+        assert_eq!(grandma.records("photos".into()).unwrap().len(), 0);
+        assert!(!grandma.can(Some("albums/al-summer".into()), "photos".into(), "read".into()).unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_file_upload_and_variant_downloads_respect_view_only_policy() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use base64::Engine;
+
+    let (hub, admin) = start_hub().await;
+    tokio::task::spawn_blocking(move || {
+        let base = std::env::temp_dir().join(format!(
+            "homestead-client-media-{}",
+            rand::random::<u64>()
+        ));
+        let mom_dir = base.join("mom");
+        let gm_dir = base.join("grandma");
+        std::fs::create_dir_all(&mom_dir).unwrap();
+        std::fs::create_dir_all(&gm_dir).unwrap();
+
+        let collections = json!([
+            { "name": "albums", "fields": [{ "name": "title", "kind": "string", "required": true }] },
+            { "name": "photos", "fields": [
+                { "name": "album", "kind": "reference", "collection": "albums", "required": true },
+                { "name": "blob", "kind": "reference", "collection": "blobs", "required": true }
+            ]}
+        ]);
+        let policy = json!({
+            "member_default": "none",
+            "inheritance": [
+                { "collection": "photos", "via_field": "album", "target": "albums" }
+            ],
+            "capabilities": [
+                { "id": "save_photo", "display_name": "Save original", "default": false }
+            ],
+            "blob_policy": { "original_capability": "save_photo" },
+            "roles": {
+                "viewer": {
+                    "display_name": "View only",
+                    "records": { "albums": ["read"], "photos": ["read"] },
+                    "blobs": "read_referenced",
+                    "default_capabilities": { "save_photo": false }
+                }
+            }
+        });
+        let scopes = vec![
+            "albums:write".into(),
+            "photos:write".into(),
+            "blobs:write_referenced".into(),
+            "grants:manage".into(),
+        ];
+
+        // Install app and create album
+        let manifest = json!({
+            "manifest_version": 1,
+            "id": "family-photos",
+            "display_name": "Family Photos",
+            "version": "1.0.0",
+            "collections": collections,
+            "permissions": scopes,
+            "access": policy,
+            "pages": { "entry": "index.html" }
+        });
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/apps:install",
+            Some(json!({
+                "files": {
+                    "manifest.json": b64(&manifest.to_string()),
+                    "index.html": b64("<h1>Photos</h1>")
+                }
+            })),
+        );
+        api(&hub, &admin, "POST", "v1/albums?id=al-1", Some(json!({"title": "Trip"})));
+
+        // Connect Mom (admin) via app invite and stream-upload a JPEG file from disk.
+        let mom_inv = api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/invites",
+            Some(json!({ "person": "people/alex", "app": "apps/family-photos" })),
+        );
+        let mom_link = mom_inv["invite_link"]
+            .as_str()
+            .unwrap()
+            .replace("http://localhost:", "http://127.0.0.1:");
+        let mom = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos.test:/oauth".into(),
+                scopes: scopes.clone(),
+                data_dir: mom_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+            },
+            FileStore::new(mom_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        mom.claim_app_invite(mom_link, Some("Mom Phone".into())).unwrap();
+
+        // Write a 900x450 JPEG to disk and upload via upload_blob_file with progress callback.
+        let src_jpg = base.join("photo.jpg");
+        {
+            let mut img = image::RgbImage::new(900, 450);
+            for (x, y, px) in img.enumerate_pixels_mut() {
+                *px = image::Rgb([(x % 256) as u8, (y % 256) as u8, 90]);
+            }
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88)
+                .encode(img.as_raw(), 900, 450, image::ColorType::Rgb8.into())
+                .unwrap();
+            std::fs::write(&src_jpg, &out).unwrap();
+        }
+        let expected_size = std::fs::metadata(&src_jpg).unwrap().len();
+
+        struct Counter(Arc<AtomicU64>);
+        impl TransferProgress for Counter {
+            fn on_progress(&self, transferred_bytes: u64, _total_bytes: Option<u64>) {
+                self.0.store(transferred_bytes, Ordering::SeqCst);
+            }
+        }
+        let up_seen = Arc::new(AtomicU64::new(0));
+        let uploaded = mom
+            .upload_blob_file(
+                src_jpg.to_string_lossy().into(),
+                "image/jpeg".into(),
+                Some(Box::new(Counter(up_seen.clone()))),
+            )
+            .unwrap();
+        assert_eq!(uploaded.size, expected_size);
+        assert_eq!(up_seen.load(Ordering::SeqCst), expected_size);
+
+        api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/photos?id=ph-1",
+            Some(json!({"album": "albums/al-1", "blob": uploaded.path})),
+        );
+
+        // Invite Grandma with view-only access (save_photo = false).
+        let gm_inv = api(
+            &hub,
+            &admin,
+            "POST",
+            "v1/apps/family-photos:inviteGuest",
+            Some(json!({
+                "display_name": "Grandma",
+                "grants": [{ "target": "albums/al-1", "role": "viewer" }]
+            })),
+        );
+        let gm_link = gm_inv["invite_link"]
+            .as_str()
+            .unwrap()
+            .replace("http://localhost:", "http://127.0.0.1:");
+        let grandma = Homestead::new(
+            AppConfig {
+                client_id: String::new(),
+                client_name: "Family Photos".into(),
+                redirect_uri: "app.familyphotos.test:/oauth".into(),
+                scopes,
+                data_dir: gm_dir.join("copy").to_string_lossy().into(),
+                schema_version: 1,
+                collections_json: collections.to_string(),
+                access_policy_json: policy.to_string(),
+            },
+            FileStore::new(gm_dir.join("secrets.json").to_string_lossy().into()),
+        )
+        .unwrap();
+        grandma.claim_app_invite(gm_link, Some("Grandma iPad".into())).unwrap();
+
+        // Grandma can download thumb into memory (400x200)
+        let thumb_bytes = grandma
+            .download_blob_variant(uploaded.path.clone(), "thumb".into(), String::new())
+            .unwrap();
+        let thumb_img = image::load_from_memory(&thumb_bytes).unwrap();
+        assert_eq!((thumb_img.width(), thumb_img.height()), (400, 200));
+
+        // Grandma downloading to disk with default variant gets downgraded `view` variant + progress callback!
+        let dl_seen = Arc::new(AtomicU64::new(0));
+        let dest = gm_dir.join("downloads/view.jpg");
+        let meta = grandma
+            .download_blob_to_file(
+                uploaded.path.clone(),
+                dest.to_string_lossy().into(),
+                String::new(),
+                String::new(),
+                Some(Box::new(Counter(dl_seen.clone()))),
+            )
+            .unwrap();
+        assert_eq!(meta.variant, "view");
+        assert_eq!(meta.content_type, "image/jpeg");
+        assert!(meta.size_bytes > 0);
+        assert_eq!(dl_seen.load(Ordering::SeqCst), meta.size_bytes);
+        assert!(dest.is_file());
+
+        // Grandma requesting original is refused with 403!
+        let err = grandma
+            .download_blob_variant(uploaded.path.clone(), "original".into(), String::new())
+            .unwrap_err();
+        assert!(matches!(err, HomesteadError::Refused { status: 403, .. }), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    })
+    .await
+    .unwrap();
+}
+
 
 

@@ -64,6 +64,13 @@ async function copyText(text: string, label = "Copied to clipboard") {
   }
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1048576).toFixed(1)} MB`;
+  return `${(bytes / 1073741824).toFixed(2)} GB`;
+}
+
 function PhoneConnectCard({ connectCode }: { connectCode: any }) {
   if (!connectCode) return null;
 
@@ -880,6 +887,8 @@ export function SettingsView({ query }: { query?: string }) {
 
   // Backups state
   const [backupFolder, setBackupFolder] = useState("");
+  const [backupBlobMode, setBackupBlobMode] = useState<"deduplicated" | "db_only">("deduplicated");
+  const [backupRepo, setBackupRepo] = useState<any>(null);
   const [backupNotice, setBackupNotice] = useState("");
   const [newRecoveryKey, setNewRecoveryKey] = useState("");
   const [verifyKey, setVerifyKey] = useState("");
@@ -1039,6 +1048,8 @@ export function SettingsView({ query }: { query?: string }) {
 
       setBackupSettings(backupSetRes || {});
       setBackupFolder(backupSetRes?.folder || "");
+      setBackupBlobMode(backupSetRes?.blob_mode === "db_only" ? "db_only" : "deduplicated");
+      setBackupRepo(backupsRes?.repo || backupSetRes?.repo || null);
       setBackups(backupsRes?.results || []);
       setAccessLog(accessRes?.results || []);
       setRegSources(Array.isArray(regRes?.sources) ? regRes.sources : ["rambleraptor/homestead2"]);
@@ -1590,6 +1601,78 @@ export function SettingsView({ query }: { query?: string }) {
                 </p>
               </div>
 
+              <div className="space-y-2">
+                <Label>Photos &amp; files in backups</Label>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {[
+                    {
+                      value: "deduplicated" as const,
+                      title: "Deduplicated (Recommended)",
+                      desc: "Each photo or file is encrypted once and shared across daily snapshots.",
+                    },
+                    {
+                      value: "db_only" as const,
+                      title: "Database only",
+                      desc: "Records, settings, and people only — smallest cloud footprint.",
+                    },
+                  ].map((opt) => {
+                    const active = backupBlobMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={async () => {
+                          if (active) return;
+                          setBackupBlobMode(opt.value);
+                          try {
+                            const res = await api<any>("PATCH", "homestead/backup-settings", {
+                              blob_mode: opt.value,
+                            });
+                            setBackupSettings(res || {});
+                            setBackupRepo(res?.repo || backupRepo);
+                            toast.success(
+                              opt.value === "db_only"
+                                ? "Switched to database-only backups"
+                                : "Switched to deduplicated backups (photos included)",
+                            );
+                          } catch (e: any) {
+                            setBackupBlobMode(backupSettings?.blob_mode === "db_only" ? "db_only" : "deduplicated");
+                            toast.error(e?.message || "Could not update backup mode");
+                          }
+                        }}
+                        className={`rounded-lg border p-3 text-left transition-colors ${
+                          active
+                            ? "border-primary bg-accent/50"
+                            : "border-border hover:bg-muted/40"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-medium text-foreground">{opt.title}</span>
+                          {active && <Badge variant="secondary">Active</Badge>}
+                        </div>
+                        <p className="mt-1 text-xs text-muted-foreground">{opt.desc}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+                {backupRepo && (backupRepo.snapshot_count > 0 || backupRepo.blob_count > 0) && (
+                  <p className="text-xs text-muted-foreground">
+                    Repository usage:{" "}
+                    <strong>
+                      {backupRepo.snapshot_count || 0}{" "}
+                      {backupRepo.snapshot_count === 1 ? "snapshot" : "snapshots"}
+                    </strong>{" "}
+                    ({formatBytes(backupRepo.snapshot_bytes || 0)})
+                    {backupRepo.blob_count > 0
+                      ? ` sharing ${backupRepo.blob_count} deduplicated ${
+                          backupRepo.blob_count === 1 ? "file" : "files"
+                        } (${formatBytes(backupRepo.blob_bytes || 0)})`
+                      : " (no deduplicated files stored)"}
+                    .
+                  </p>
+                )}
+              </div>
+
               <div className="flex flex-wrap gap-2">
                 <Button
                   type="button"
@@ -1750,15 +1833,29 @@ export function SettingsView({ query }: { query?: string }) {
                       <TableBody>
                         {backups.slice(0, 10).map((b) => (
                           <TableRow key={b.name}>
-                            <TableCell>{when(b.create_time)}</TableCell>
+                            <TableCell>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span>{when(b.create_time)}</span>
+                                {b.blob_mode === "db_only" ? (
+                                  <Badge variant="outline">DB only</Badge>
+                                ) : b.format === 2 ? (
+                                  <Badge variant="secondary">Deduplicated</Badge>
+                                ) : (
+                                  <Badge variant="outline">Portable</Badge>
+                                )}
+                              </div>
+                            </TableCell>
                             <TableCell className="text-muted-foreground">
-                              {(b.size_bytes / 1048576).toFixed(1)} MB
+                              {formatBytes(b.size_bytes || 0)}
+                              {b.format === 2 && b.blob_mode !== "db_only" && typeof b.blob_count === "number" && b.blob_count > 0
+                                ? ` snapshot + ${b.blob_count} ${b.blob_count === 1 ? "file" : "files"} (${formatBytes(b.blob_bytes || 0)})`
+                                : ""}
                             </TableCell>
                             <TableCell className="text-right">
                               <Button size="sm" variant="ghost" asChild>
                                 <a href={`/v1/backups/${encodeURIComponent(b.name)}:download`}>
                                   <Download className="mr-1.5 size-3.5" />
-                                  Download
+                                  Download portable
                                 </a>
                               </Button>
                             </TableCell>

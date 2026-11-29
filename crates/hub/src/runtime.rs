@@ -836,6 +836,7 @@ fn list_params(opts: &Value) -> ListParams {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         owners: None,
+        visibility: Default::default(),
     }
 }
 
@@ -1016,9 +1017,16 @@ fn host_call_internal(
             let id = path
                 .strip_prefix("blobs/")
                 .ok_or_else(|| Error::invalid("file paths look like blobs/<id>"))?;
-            who.check(Access::Read, "blobs", None)?;
+            if let Principal::App { scopes, .. } = who {
+                if !homestead_core::access::app_blob_ceiling(scopes).allows_read_referenced() {
+                    return Err(Error::PermissionDenied(format!(
+                        "{} can't read blobs",
+                        who.path()
+                    )));
+                }
+            }
             let blob = hub.store.blob(id)?;
-            if !who.can_see_owner(&blob.owner) {
+            if !hub.store.authorize_blob(who, &blob, Access::Read)? {
                 return Err(Error::NotFound(format!("{path} not found")));
             }
             if method == "blobs.get" {

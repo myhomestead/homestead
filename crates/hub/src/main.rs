@@ -91,15 +91,13 @@ fn restore(db: &str, from: &str) -> i32 {
             line
         }
     };
-    let mut file = match std::fs::File::open(from) {
-        Ok(f) => std::io::BufReader::new(f),
-        Err(e) => {
-            eprintln!("can't open {from}: {e}");
-            return 1;
-        }
-    };
-    let result =
-        homestead_core::Store::open(db).and_then(|s| s.restore_backup(&mut file, key.trim()));
+    let from_path = std::path::Path::new(from);
+    if !from_path.exists() {
+        eprintln!("can't open {from}: path not found");
+        return 1;
+    }
+    let result = homestead_core::Store::open(db)
+        .and_then(|s| s.restore_backup_from_path(from_path, None, key.trim()));
     match result {
         Ok(info) => {
             println!(

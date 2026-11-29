@@ -209,13 +209,29 @@ pub async fn register(
             }
         },
     };
-    match hub.store.register_client_with_metadata(
+    let access: Option<homestead_core::access::AccessPolicy> = match body.get("access") {
+        None | Some(Value::Null) => None,
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(pol) => Some(pol),
+            Err(e) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    OAuthError {
+                        error: "invalid_client_metadata",
+                        description: format!("invalid access policy: {e}"),
+                    },
+                )
+            }
+        },
+    };
+    match hub.store.register_client_with_access(
         name,
         &uris,
         schema_version,
         &collections,
         &scopes,
         ai.as_ref(),
+        access.as_ref(),
     ) {
         Ok(c) => {
             let mut resp = json!({
@@ -231,6 +247,9 @@ pub async fn register(
             });
             if let Some(ai_cfg) = &c.ai {
                 resp["ai"] = serde_json::to_value(ai_cfg).unwrap_or(Value::Null);
+            }
+            if let Some(acc) = &c.access {
+                resp["access"] = serde_json::to_value(acc).unwrap_or(Value::Null);
             }
             (StatusCode::CREATED, Json(resp)).into_response()
         }

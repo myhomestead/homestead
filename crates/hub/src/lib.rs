@@ -15,6 +15,7 @@
 //! Sign-in, apps, invites and devices are in [`auth`]. Every route except
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
+pub mod access;
 pub mod agent_tasks;
 pub mod ai;
 pub mod auth;
@@ -166,6 +167,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             post(backups::restore).layer(DefaultBodyLimit::disable()),
         )
         .route(
+            "/v1/homestead:restoreFromFolder",
+            post(backups::restore_from_folder),
+        )
+        .route(
             "/v1/homestead/backup-settings",
             get(backups::get_settings).patch(backups::set_settings),
         )
@@ -209,6 +214,32 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
         .route(
+            "/v1/types/{collection}",
+            get(access::get_type).patch(access::update_type),
+        )
+        .route(
+            "/v1/groups",
+            get(access::list_groups).post(access::create_group),
+        )
+        .route(
+            "/v1/groups/{id}",
+            get(access::get_group)
+                .patch(access::update_group)
+                .delete(access::delete_group)
+                .post(access::group_method),
+        )
+        .route(
+            "/v1/grants",
+            get(access::list_grants).post(access::create_grant),
+        )
+        .route(
+            "/v1/grants/{id}",
+            get(access::get_grant)
+                .patch(access::update_grant)
+                .delete(access::revoke_grant),
+        )
+        .route("/v1/permissions", get(access::get_permissions))
+        .route(
             "/v1/bindings",
             get(auth::list_bindings).post(auth::upsert_binding),
         )
@@ -225,9 +256,12 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/blobs",
             get(blobs::list)
                 .post(blobs::upload)
-                .layer(DefaultBodyLimit::max(homestead_core::blob::MAX_BLOB_BYTES)),
+                .layer(DefaultBodyLimit::disable()),
         )
-        .route("/v1/blobs/{id}", get(blobs::get).delete(blobs::delete))
+        .route(
+            "/v1/blobs/{id}",
+            get(blobs::get).head(blobs::head).delete(blobs::delete),
+        )
         .route("/v1/shares", get(surfaces::list))
         .route(
             "/v1/shares/{id}",
@@ -683,6 +717,7 @@ async fn list(
             order_by: q.order_by,
             show_deleted: q.show_deleted,
             owners: None,
+            visibility: Default::default(),
         },
         schema_ver,
     )?;

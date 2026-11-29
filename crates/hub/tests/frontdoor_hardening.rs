@@ -693,3 +693,213 @@ async fn host_cookie_prefix_prevents_sibling_subdomain_cookie_tossing_and_gates_
         );
     }
 }
+
+#[tokio::test]
+async fn front_door_blocks_grant_group_and_invite_guest_mutations_but_allows_remote_claim_and_reads() {
+    let t = setup_hub();
+    let auth = auth_hdr(&t.admin_token);
+
+    // Locally create a group, a guest, an album-like grant, and an app invite.
+    let (st, _, gp_body) = send(
+        &t.router,
+        Method::POST,
+        "/v1/groups?id=gp-family",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({"display_name": "Family"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{gp_body}");
+
+    let (st, _, inv_body) = send(
+        &t.router,
+        Method::POST,
+        "/v1/apps/grocery-list:inviteGuest",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({"id": "grandma", "display_name": "Grandma", "groups": ["groups/gp-family"]})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inv_body}");
+    let inv: Value = serde_json::from_str(&inv_body).unwrap();
+    let inv_id = inv["invite"]["id"].as_str().unwrap();
+    let inv_secret = inv["secret"].as_str().unwrap();
+    let grant_id = inv["grants"][0]["id"].as_str().unwrap();
+
+    // 1. Over the front door under default `apps_and_shares`, ALL access-control mutations MUST be 403!
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/v1/grants".to_string(),
+            Some(json!({"grantee": "people/grandma", "target": "apps/grocery-list", "role": "app_access"})),
+        ),
+        (
+            Method::PATCH,
+            format!("/v1/grants/{grant_id}"),
+            Some(json!({"role": "app_access"})),
+        ),
+        (Method::DELETE, format!("/v1/grants/{grant_id}"), None),
+        (
+            Method::POST,
+            "/v1/groups".to_string(),
+            Some(json!({"display_name": "New Group"})),
+        ),
+        (
+            Method::PATCH,
+            "/v1/groups/gp-family".to_string(),
+            Some(json!({"display_name": "Renamed"})),
+        ),
+        (
+            Method::POST,
+            "/v1/groups/gp-family:addMember".to_string(),
+            Some(json!({"person": "people/alex"})),
+        ),
+        (Method::DELETE, "/v1/groups/gp-family".to_string(), None),
+        (
+            Method::POST,
+            "/v1/apps/grocery-list:inviteGuest".to_string(),
+            Some(json!({"display_name": "Remote Guest"})),
+        ),
+        (
+            Method::PATCH,
+            "/v1/types/grocery_items".to_string(),
+            Some(json!({"member_default": "none"})),
+        ),
+    ] {
+        let (st, _, resp) = send(
+            &t.router,
+            method.clone(),
+            &path,
+            "ellis.front.test",
+            &[("authorization", &auth)],
+            body,
+            true,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected {method} {path} to be blocked over front door in apps_and_shares, got {st}: {resp}"
+        );
+    }
+
+    // 2. Remote app invite claim (`:claimForApp`) and read-only permission/grant/group endpoints WORK!
+    let (st, _, claim_body) = send(
+        &t.router,
+        Method::POST,
+        &format!("/v1/invites/{inv_id}:claimForApp"),
+        "ellis.front.test",
+        &[],
+        Some(json!({"secret": inv_secret, "device_name": "Grandma iPhone"})),
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{claim_body}");
+    let claimed: Value = serde_json::from_str(&claim_body).unwrap();
+    let gm_auth = auth_hdr(claimed["access_token"].as_str().unwrap());
+
+    for (hdr, path) in [
+        (&gm_auth, "/v1/permissions"),
+        (&gm_auth, "/v1/grants"),
+        (&auth, "/v1/groups"),
+        (&auth, "/v1/groups/gp-family"),
+    ] {
+        let (st, _, resp) = send(
+            &t.router,
+            Method::GET,
+            path,
+            "ellis.front.test",
+            &[("authorization", hdr)],
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "expected GET {path} to work over front door: {resp}");
+    }
+
+    // 3. In `full_remote` mode, grant/group/inviteGuest mutations require passkey step-up!
+    let (st, _, _) = send(
+        &t.router,
+        Method::PATCH,
+        "/v1/homestead/front-door",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({ "policy": "full_remote" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, resp) = send(
+        &t.router,
+        Method::POST,
+        "/v1/groups",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({"display_name": "Needs StepUp"})),
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert!(resp.contains("step_up_required"), "{resp}");
+
+    let (st, _, resp) = send(
+        &t.router,
+        Method::POST,
+        "/v1/apps/grocery-list:inviteGuest",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({"display_name": "Needs StepUp"})),
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+    assert!(resp.contains("step_up_required"), "{resp}");
+
+    // Grant step-up for admin_token -> now succeeds over front door in full_remote!
+    t.hub.front_door_policy.grant_step_up(&t.admin_token);
+    let (st, _, resp) = send(
+        &t.router,
+        Method::POST,
+        "/v1/groups",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({"display_name": "Allowed After StepUp"})),
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+
+    // POST /v1/homestead:restoreFromFolder is PERMANENTLY local-only, even in full_remote with step-up!
+    let (st, _, resp) = send(
+        &t.router,
+        Method::POST,
+        "/v1/homestead:restoreFromFolder",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({"folder": "/tmp"})),
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
+
+    // HEAD /v1/blobs/{id}:download is allowed over the front door (for remote media players).
+    let blob = t
+        .hub
+        .store
+        .put_blob(b"0123456789", "video/mp4", "household", "people/alex")
+        .unwrap();
+    let (st, _, _) = send(
+        &t.router,
+        Method::HEAD,
+        &format!("/v1/{}:download", blob.path),
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}

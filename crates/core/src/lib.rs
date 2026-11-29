@@ -9,6 +9,7 @@
 //! like `receipts/rc8f3k2m9q`, lowercase IDs that start with a letter, JSON
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
+pub mod access;
 pub mod agent_tasks;
 pub mod ai;
 pub mod app;
@@ -23,6 +24,7 @@ pub mod feed;
 pub mod filter;
 pub mod ids;
 pub mod lenses;
+pub mod media;
 pub mod merge;
 pub mod oauth;
 pub mod proposal;
@@ -34,6 +36,11 @@ pub mod steward;
 pub mod store;
 pub mod timefmt;
 
+pub use access::{
+    AccessPolicy, BlobDownloadAccess, BlobMode, BlobPolicy, CapabilitySpec, EffectivePermissions,
+    Grant, GrantFilter, GrantPatch, Group, InheritanceEdge, MemberDefault, NewGrant, RecordVerb,
+    RolePolicy, VisibilityFilter,
+};
 pub use agent_tasks::AgentTask;
 pub use ai::{
     AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,

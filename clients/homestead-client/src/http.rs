@@ -33,6 +33,9 @@ pub(crate) struct MtlsIdentity {
 struct Agents {
     agent: ureq::Agent,
     long: ureq::Agent,
+    /// Streaming blob transfer agent: per-operation read/write timeouts without
+    /// a short total-request wall-clock cap.
+    transfer: ureq::Agent,
 }
 
 fn build_tls_config(id: &MtlsIdentity) -> Option<Arc<rustls::ClientConfig>> {
@@ -70,13 +73,20 @@ fn build_agents(secrets: &dyn SecureStore) -> Agents {
     let mut long_b = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(70))
         .redirects(0);
+    let mut transfer_b = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .timeout_write(Duration::from_secs(60))
+        .redirects(0);
     if let Some(cfg) = tls_cfg {
         short_b = short_b.tls_config(cfg.clone());
-        long_b = long_b.tls_config(cfg);
+        long_b = long_b.tls_config(cfg.clone());
+        transfer_b = transfer_b.tls_config(cfg);
     }
     Agents {
         agent: short_b.build(),
         long: long_b.build(),
+        transfer: transfer_b.build(),
     }
 }
 
@@ -155,6 +165,14 @@ impl Http {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .long
+            .clone()
+    }
+
+    fn transfer_agent(&self) -> ureq::Agent {
+        self.agents
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .transfer
             .clone()
     }
 
@@ -359,12 +377,88 @@ impl Http {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
             let req = self
                 .with_schema_header(
-                    self.agent()
+                    self.transfer_agent()
                         .post(&url)
                         .set("authorization", &format!("Bearer {}", s.access)),
                 )
                 .set("content-type", content_type);
             match req.send_bytes(data) {
+                Ok(r) => return r.into_json().map_err(|e| unreachable(&s.hub, e)),
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    s = self.refresh(&s.access)?;
+                }
+                Err(ureq::Error::Status(401, _)) => {
+                    self.clear();
+                    return Err(signed_out("signed out: the Homestead ended this sign-in"));
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let v: Value = r.into_json().unwrap_or(Value::Null);
+                    return Err(HomesteadError::Refused {
+                        status: code,
+                        detail: detail_of(&v),
+                    });
+                }
+                Err(e) => return Err(unreachable(&s.hub, e)),
+            }
+        }
+        unreachable!("returns within two attempts")
+    }
+
+    /// Streams a file directly from disk to `{hub}/{path}` without buffering it
+    /// in RAM, reporting progress if a callback is provided. Renews on 401 once.
+    pub fn upload_file(
+        &self,
+        path: &str,
+        content_type: &str,
+        file_path: &std::path::Path,
+        progress: Option<&dyn crate::TransferProgress>,
+    ) -> Result<Value> {
+        let total = std::fs::metadata(file_path)
+            .map_err(|e| crate::invalid(format!("can't read {}: {e}", file_path.display())))?
+            .len();
+        if total == 0 {
+            return Err(crate::invalid("the upload is empty"));
+        }
+
+        struct ProgressReader<'a> {
+            inner: std::fs::File,
+            transferred: u64,
+            total: u64,
+            cb: Option<&'a dyn crate::TransferProgress>,
+        }
+        impl Read for ProgressReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                if n > 0 {
+                    self.transferred = self.transferred.saturating_add(n as u64);
+                    if let Some(cb) = self.cb {
+                        cb.on_progress(self.transferred, Some(self.total));
+                    }
+                }
+                Ok(n)
+            }
+        }
+
+        let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
+        for attempt in 0..2 {
+            let file = std::fs::File::open(file_path)
+                .map_err(|e| crate::invalid(format!("can't open {}: {e}", file_path.display())))?;
+            let reader = ProgressReader {
+                inner: file,
+                transferred: 0,
+                total,
+                cb: progress,
+            };
+            let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
+            let req = self
+                .with_schema_header(
+                    self.transfer_agent()
+                        .post(&url)
+                        .set("authorization", &format!("Bearer {}", s.access)),
+                )
+                .set("content-type", content_type)
+                .set("content-length", &total.to_string());
+            match req.send(reader) {
                 Ok(r) => return r.into_json().map_err(|e| unreachable(&s.hub, e)),
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
                     s = self.refresh(&s.access)?;
@@ -393,7 +487,7 @@ impl Http {
         for attempt in 0..2 {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
             let req = self.with_schema_header(
-                self.agent()
+                self.transfer_agent()
                     .get(&url)
                     .set("authorization", &format!("Bearer {}", s.access)),
             );
@@ -404,6 +498,127 @@ impl Http {
                         .read_to_end(&mut buf)
                         .map_err(|e| unreachable(&s.hub, e))?;
                     return Ok(buf);
+                }
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    s = self.refresh(&s.access)?;
+                }
+                Err(ureq::Error::Status(401, _)) => {
+                    self.clear();
+                    return Err(signed_out("signed out: the Homestead ended this sign-in"));
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    let v: Value = r.into_json().unwrap_or(Value::Null);
+                    return Err(HomesteadError::Refused {
+                        status: code,
+                        detail: detail_of(&v),
+                    });
+                }
+                Err(e) => return Err(unreachable(&s.hub, e)),
+            }
+        }
+        unreachable!("returns within two attempts")
+    }
+
+    /// Streams `{hub}/{path}` directly to a sibling temp file and atomically
+    /// renames it onto `dest_path` on completion.
+    pub fn download_to_file(
+        &self,
+        path: &str,
+        dest_path: &std::path::Path,
+        progress: Option<&dyn crate::TransferProgress>,
+    ) -> Result<crate::DownloadedBlob> {
+        use std::io::Write;
+
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    crate::invalid(format!("can't create {}: {e}", parent.display()))
+                })?;
+            }
+        }
+        let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
+        for attempt in 0..2 {
+            let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
+            let req = self.with_schema_header(
+                self.transfer_agent()
+                    .get(&url)
+                    .set("authorization", &format!("Bearer {}", s.access)),
+            );
+            match req.call() {
+                Ok(r) => {
+                    let content_type = r
+                        .header("content-type")
+                        .unwrap_or("application/octet-stream")
+                        .to_string();
+                    let variant = r
+                        .header("x-homestead-variant")
+                        .unwrap_or("original")
+                        .to_string();
+                    let etag = r.header("etag").unwrap_or_default().to_string();
+                    let total = r
+                        .header("content-length")
+                        .and_then(|v| v.parse::<u64>().ok());
+
+                    let tmp_name = format!(
+                        ".homestead-dl-{:016x}.tmp",
+                        rand::random::<u64>()
+                    );
+                    let tmp_path = dest_path
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join(tmp_name);
+                    let mut out = std::fs::File::create(&tmp_path).map_err(|e| {
+                        crate::invalid(format!("can't write {}: {e}", dest_path.display()))
+                    })?;
+                    let mut reader = r.into_reader();
+                    let mut buf = [0u8; 64 * 1024];
+                    let mut written: u64 = 0;
+                    loop {
+                        let n = match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) => {
+                                drop(out);
+                                let _ = std::fs::remove_file(&tmp_path);
+                                return Err(unreachable(&s.hub, e));
+                            }
+                        };
+                        if let Err(e) = out.write_all(&buf[..n]) {
+                            drop(out);
+                            let _ = std::fs::remove_file(&tmp_path);
+                            return Err(crate::invalid(format!(
+                                "can't write {}: {e}",
+                                dest_path.display()
+                            )));
+                        }
+                        written = written.saturating_add(n as u64);
+                        if let Some(cb) = progress {
+                            cb.on_progress(written, total);
+                        }
+                    }
+                    if let Err(e) = out.sync_all() {
+                        drop(out);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(crate::invalid(format!(
+                            "can't sync {}: {e}",
+                            dest_path.display()
+                        )));
+                    }
+                    drop(out);
+                    if let Err(e) = std::fs::rename(&tmp_path, dest_path) {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(crate::invalid(format!(
+                            "can't save {}: {e}",
+                            dest_path.display()
+                        )));
+                    }
+                    return Ok(crate::DownloadedBlob {
+                        file_path: dest_path.to_string_lossy().into_owned(),
+                        content_type,
+                        variant,
+                        size_bytes: written,
+                        etag,
+                    });
                 }
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
                     s = self.refresh(&s.access)?;

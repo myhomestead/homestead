@@ -78,6 +78,9 @@ const RESERVED_V1_SEGMENTS: &[&str] = &[
     "sandboxes",
     "proposals",
     "ai",
+    "groups",
+    "grants",
+    "permissions",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +373,7 @@ fn is_permanently_local_only(method: &Method, path: &str, host: &str) -> bool {
         || path == "/v1/homestead/front-door:setUp"
         || path == "/v1/homestead/front-door:remove"
         || path == "/v1/homestead/front-door:checkToken"
+        || path == "/v1/homestead:restoreFromFolder"
         || path == "/v1/sessions/current:issueClientCert"
         || (path == "/v1/homestead/front-door" && *method != Method::GET)
     {
@@ -409,8 +413,15 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
             return !rest.is_empty() && !rest.contains('/');
         }
     }
+    if *method == Method::HEAD {
+        if let Some(rest) = path.strip_prefix("/v1/blobs/") {
+            return rest.ends_with(":download") && !rest.contains('/');
+        }
+    }
     if *method == Method::POST {
-        if path.starts_with("/v1/invites/") && path.ends_with(":claim") {
+        if path.starts_with("/v1/invites/")
+            && (path.ends_with(":claim") || path.ends_with(":claimForApp"))
+        {
             return true;
         }
         if path.starts_with("/v1/shares/") && path.ends_with(":respond") {
@@ -514,7 +525,10 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
         return true;
     }
 
-    // Family app usage, shares, blobs, sync, AI inference
+    // Family app usage, shares, blobs, sync, AI inference, and read-only
+    // permissions/grants/groups inspection. All mutations to grants, groups,
+    // collection member_default, and guest invites stay strictly home-network-only
+    // in `apps_and_shares`.
     if *method == Method::GET
         && matches!(
             path,
@@ -529,9 +543,29 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 | "/v1/agent-tasks"
                 | "/v1/agent-connections"
                 | "/v1/homestead:connectCode"
+                | "/v1/permissions"
+                | "/v1/grants"
+                | "/v1/groups"
         )
     {
         return true;
+    }
+    if *method == Method::GET {
+        if let Some(rest) = path.strip_prefix("/v1/grants/") {
+            if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
+                return true;
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/v1/groups/") {
+            if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
+                return true;
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/v1/types/") {
+            if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
+                return true;
+            }
+        }
     }
     if *method == Method::POST
         && matches!(
@@ -648,13 +682,26 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
         if !rest.contains('/')
             && ((*method == Method::DELETE && !rest.contains(':'))
                 || (*method == Method::POST
-                    && (rest.ends_with(":issueToken") || rest.ends_with(":rollback"))))
+                    && (rest.ends_with(":issueToken")
+                        || rest.ends_with(":rollback")
+                        || rest.ends_with(":inviteGuest"))))
         {
             return true;
         }
         if *method == Method::PATCH && rest.ends_with("/ai-policy") {
             return true;
         }
+    }
+    if matches!(*method, Method::POST | Method::PATCH | Method::DELETE)
+        && (path == "/v1/grants"
+            || path.starts_with("/v1/grants/")
+            || path == "/v1/groups"
+            || path.starts_with("/v1/groups/"))
+    {
+        return true;
+    }
+    if *method == Method::PATCH && path.starts_with("/v1/types/") {
+        return true;
     }
     if *method == Method::POST
         && path.starts_with("/v1/proposals/")

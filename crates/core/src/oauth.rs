@@ -22,6 +22,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::access::AccessPolicy;
 use crate::app::AiManifestConfig;
 use crate::auth::{hash_secret, Role};
 use crate::bindings::{CollectionResolution, OverlapSuggestion};
@@ -131,6 +132,9 @@ pub struct Client {
     /// Optional Homestead AI metadata declared by this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiManifestConfig>,
+    /// Optional declarative access policy declared by this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,6 +144,21 @@ pub struct Tokens {
     pub expires_in: i64,
     pub refresh_token: String,
     pub scope: String,
+}
+
+/// Tokens returned when a native app claims an app-scoped invite via
+/// `POST /v1/invites/{id}:claimForApp`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClaimedAppTokens {
+    pub access_token: String,
+    pub token_type: &'static str,
+    pub expires_in: i64,
+    pub refresh_token: String,
+    pub scope: String,
+    pub client_id: String,
+    pub app: String,
+    pub person: String,
+    pub connection_id: String,
 }
 
 /// What the approval page shows.
@@ -182,6 +201,9 @@ pub struct Request {
     /// Optional Homestead AI metadata declared by this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiManifestConfig>,
+    /// Optional declarative access policy declared by this client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -363,6 +385,22 @@ impl Store {
         scopes: &[String],
         ai: Option<&AiManifestConfig>,
     ) -> std::result::Result<Client, OAuthError> {
+        self.register_client_with_access(name, redirect_uris, schema_version, collections, scopes, ai, None)
+    }
+
+    /// Dynamic client registration (RFC 7591) with optional declared schema,
+    /// scopes, `ai` metadata, and declarative `access` policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_client_with_access(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+        schema_version: u32,
+        collections: &[Collection],
+        scopes: &[String],
+        ai: Option<&AiManifestConfig>,
+        access: Option<&AccessPolicy>,
+    ) -> std::result::Result<Client, OAuthError> {
         let name = name.trim();
         let name = if name.is_empty() { "An agent" } else { name };
         if name.chars().count() > 80 {
@@ -385,6 +423,10 @@ impl Store {
         let normalized = self
             .validate_declared_collections(schema_version, collections)
             .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
+        if let Some(acc) = access {
+            acc.validate(&normalized)
+                .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
+        }
 
         if !scopes.is_empty() && !scopes.iter().all(|s| s == SCOPE) {
             if scopes.iter().any(|s| s == SCOPE) {
@@ -415,9 +457,13 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| oauth("server_error", format!("can't serialize ai config: {e}")))?;
+        let access_json = access
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| oauth("server_error", format!("can't serialize access policy: {e}")))?;
         self.conn().execute(
-            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, permissions, schema_version, collections, ai)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, permissions, schema_version, collections, ai, access_policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id,
                 name,
@@ -427,6 +473,7 @@ impl Store {
                 schema_version,
                 colls_json,
                 ai_json,
+                access_json,
             ],
         )?;
         Ok(Client {
@@ -439,6 +486,7 @@ impl Store {
             schema_version,
             collections: normalized,
             ai: ai.cloned(),
+            access: access.cloned(),
         })
     }
 
@@ -452,11 +500,12 @@ impl Store {
             u32,
             String,
             Option<String>,
+            Option<String>,
         );
         let row: Option<ClientRow> = self
             .conn()
             .query_row(
-                "SELECT name, redirect_uris, verified, permissions, extensions, schema_version, collections, ai
+                "SELECT name, redirect_uris, verified, permissions, extensions, schema_version, collections, ai, access_policy
                  FROM oauth_clients WHERE id = ?1",
                 params![id],
                 |r| {
@@ -469,6 +518,7 @@ impl Store {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
@@ -478,7 +528,7 @@ impl Store {
                 .unwrap_or_default()
         };
         Ok(row.map(
-            |(name, uris, verified, perms, ext, schema_version, colls, ai_raw)| Client {
+            |(name, uris, verified, perms, ext, schema_version, colls, ai_raw, access_raw)| Client {
                 client_id: id.to_string(),
                 client_name: name,
                 redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
@@ -488,6 +538,7 @@ impl Store {
                 schema_version: schema_version.max(1),
                 collections: serde_json::from_str(&colls).unwrap_or_default(),
                 ai: ai_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                access: access_raw.and_then(|s| serde_json::from_str(&s).ok()),
             },
         ))
     }
@@ -622,6 +673,7 @@ impl Store {
             collections: client.collections,
             overlap_suggestions,
             ai: client.ai,
+            access: client.access,
             id: id.to_string(),
             client_id,
             client_name: client.client_name.clone(),
@@ -785,6 +837,7 @@ impl Store {
                 client.schema_version,
                 &client.collections,
                 client.ai.as_ref(),
+                client.access.as_ref(),
                 person,
                 is_admin,
                 effective_resolutions,
@@ -921,6 +974,210 @@ impl Store {
         self.issue_agent_tokens(&id)
     }
 
+    /// Claims an app-scoped invite directly for a native app without a browser
+    /// passkey sign-in or second OAuth approval. Binds directly to the household's
+    /// approved `apps/{app_id}` and issues rotating OAuth tokens.
+    pub fn claim_invite_for_app(
+        &self,
+        invite_id: &str,
+        secret: &str,
+        device_name: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Result<ClaimedAppTokens> {
+        let ask = || {
+            Error::FailedPrecondition(
+                "this link no longer works; ask your family for a new one".into(),
+            )
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = tx
+            .query_row(
+                "SELECT person, secret_hash, max_devices, claimed, claim_end_time, revoke_time,
+                        app_id, initial_grants, initial_groups
+                 FROM invites WHERE id = ?1",
+                params![invite_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (
+            person,
+            secret_hash,
+            max_devices,
+            claimed,
+            claim_end,
+            revoked,
+            app_id_opt,
+            initial_grants_raw,
+            initial_groups_raw,
+        ) = row.ok_or_else(ask)?;
+
+        if !crate::auth::constant_time_eq(&secret_hash, &hash_secret(secret)) {
+            return Err(ask());
+        }
+        let now = timefmt::now();
+        if revoked.is_some() || claim_end <= now || claimed >= max_devices {
+            return Err(ask());
+        }
+        let Some(app_id) = app_id_opt.filter(|s| !s.is_empty()) else {
+            return Err(Error::FailedPrecondition(
+                "this invite is not linked to an app; open it in your browser instead".into(),
+            ));
+        };
+        let pid = person
+            .strip_prefix("people/")
+            .ok_or_else(ask)?;
+        crate::auth::person_role(&tx, pid)?.ok_or_else(ask)?;
+
+        let app_scopes_raw: Option<String> = tx
+            .query_row(
+                "SELECT scopes FROM apps WHERE id = ?1 AND delete_time IS NULL",
+                params![app_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let app_scopes_raw = app_scopes_raw.ok_or_else(ask)?;
+        let app_scopes: Vec<String> =
+            serde_json::from_str(&app_scopes_raw).unwrap_or_default();
+
+        // If the app has a household approval record, require it to be approved.
+        let approval_row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT app_key, state FROM app_approvals WHERE app_key = ?1 LIMIT 1",
+                params![app_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((_, ref state)) = approval_row {
+            if state != "approved" {
+                return Err(Error::FailedPrecondition(
+                    "this app is no longer approved for this Homestead".into(),
+                ));
+            }
+        }
+        let app_key = approval_row.map(|(k, _)| k);
+
+        tx.execute(
+            "UPDATE invites SET claimed = claimed + 1 WHERE id = ?1",
+            params![invite_id],
+        )?;
+
+        let invite_actor = format!("invites/{invite_id}");
+        if let Some(groups_raw) = initial_groups_raw {
+            if let Ok(groups) = serde_json::from_str::<Vec<String>>(&groups_raw) {
+                for g in groups {
+                    if let Some(gid) = g.strip_prefix("groups/") {
+                        let exists: Option<i64> = tx
+                            .query_row(
+                                "SELECT 1 FROM groups WHERE id = ?1 AND delete_time IS NULL",
+                                params![gid],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if exists.is_some() {
+                            let n = tx.execute(
+                                "INSERT OR IGNORE INTO group_members (group_id, person, create_time)
+                                 VALUES (?1, ?2, ?3)",
+                                params![gid, person, now],
+                            )?;
+                            if n > 0 {
+                                crate::access::log_acl_change_conn(
+                                    &tx,
+                                    gid,
+                                    std::slice::from_ref(&person),
+                                    &["*".into()],
+                                    &invite_actor,
+                                    None,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(grants_raw) = initial_grants_raw {
+            if let Ok(grants) = serde_json::from_str::<Vec<crate::access::NewGrant>>(&grants_raw) {
+                for mut g in grants {
+                    if g.grantee.is_empty() {
+                        g.grantee = person.clone();
+                    }
+                    if g.app.is_none() {
+                        g.app = Some(format!("apps/{app_id}"));
+                    }
+                    let _ = crate::access::create_or_upsert_grant_conn(
+                        &tx,
+                        g,
+                        &invite_actor,
+                        &invite_actor,
+                        true,
+                    );
+                }
+            }
+        }
+
+        let resolved_client_id = client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("invite-app:{app_id}"));
+        let conn_id = ids::generate("cn");
+        let scope_str = app_scopes.join(" ");
+        let _ = device_name;
+        tx.execute(
+            "INSERT INTO agent_connections (id, client_id, app_id, person, scope, create_time, kind, app_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'app', ?7)",
+            params![
+                conn_id,
+                resolved_client_id,
+                app_id,
+                person,
+                scope_str,
+                now,
+                app_key
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        let tokens = self
+            .issue_agent_tokens(&conn_id)
+            .map_err(|e| Error::Internal(e.description))?;
+        Ok(ClaimedAppTokens {
+            access_token: tokens.access_token,
+            token_type: tokens.token_type,
+            expires_in: tokens.expires_in,
+            refresh_token: tokens.refresh_token,
+            scope: tokens.scope,
+            client_id: resolved_client_id,
+            app: format!("apps/{app_id}"),
+            person,
+            connection_id: conn_id,
+        })
+    }
+
     fn issue_agent_tokens(&self, connection: &str) -> std::result::Result<Tokens, OAuthError> {
         let (app_id, scope, kind, person): (String, String, String, String) = self
             .conn()
@@ -932,16 +1189,26 @@ impl Store {
             .optional()?
             .ok_or_else(|| oauth("invalid_grant", "this connection has ended"))?;
         // Agents act as their own app; connected apps act for their person.
-        let principal = if kind == "app" {
+        let (principal, refresh_ttl) = if kind == "app" {
             if self.app(&app_id).is_err() {
                 return Err(oauth(
                     "invalid_grant",
                     "an admin removed this app from the Homestead",
                 ));
             }
-            format!("apps/{app_id}@{}", person.trim_start_matches("people/"))
+            let pid = person.trim_start_matches("people/");
+            let is_guest = crate::auth::person_role(&self.conn(), pid)
+                .ok()
+                .flatten()
+                == Some(Role::Guest);
+            let ttl = if is_guest {
+                crate::auth::DEVICE_SECONDS
+            } else {
+                REFRESH_SECONDS
+            };
+            (format!("apps/{app_id}@{pid}"), ttl)
         } else {
-            format!("apps/{app_id}")
+            (format!("apps/{app_id}"), REFRESH_SECONDS)
         };
         let access =
             crate::auth::issue_kind(&self.conn(), "agent", &principal, Some(ACCESS_SECONDS))?;
@@ -953,7 +1220,7 @@ impl Store {
         self.conn().execute(
             "UPDATE agent_connections SET previous_hash = refresh_hash, refresh_hash = ?2, refresh_expire = ?3, last_used_time = ?4
              WHERE id = ?1",
-            params![connection, hash_secret(&refresh), timefmt::after(REFRESH_SECONDS), timefmt::now()],
+            params![connection, hash_secret(&refresh), timefmt::after(refresh_ttl), timefmt::now()],
         )?;
         Ok(Tokens {
             access_token: access.token,

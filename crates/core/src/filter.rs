@@ -210,6 +210,10 @@ impl FieldLookup for crate::Resource {
         match path {
             "id" => Some(Cow::Owned(Value::String(self.id.clone()))),
             "owner" => Some(Cow::Owned(Value::String(self.owner.clone()))),
+            "created_by" => self
+                .created_by
+                .as_ref()
+                .map(|c| Cow::Owned(Value::String(c.clone()))),
             "create_time" => Some(Cow::Owned(Value::String(self.create_time.clone()))),
             "update_time" => Some(Cow::Owned(Value::String(self.update_time.clone()))),
             "delete_time" => self

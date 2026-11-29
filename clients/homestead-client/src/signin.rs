@@ -112,6 +112,7 @@ fn register(h: &Homestead, hub: &str, endpoint: Option<&str>) -> Result<String> 
     }
     let endpoint = endpoint.ok_or_else(|| invalid("this Homestead doesn't let apps register"))?;
     let collections = crate::parse_collections(&h.config.collections_json)?;
+    let access = crate::parse_access_policy(&h.config.access_policy_json)?;
     let mut body = json!({
         "client_name": h.config.client_name,
         "redirect_uris": [h.config.redirect_uri],
@@ -122,6 +123,9 @@ fn register(h: &Homestead, hub: &str, endpoint: Option<&str>) -> Result<String> 
     if h.config.schema_version > 0 || !collections.is_empty() {
         body["schema_version"] = json!(h.config.schema_version.max(1));
         body["collections"] = serde_json::Value::Array(collections);
+    }
+    if let Some(acc) = access {
+        body["access"] = acc;
     }
     let v = h.http.post_public(endpoint, &body)?;
     let id = v["client_id"]
@@ -198,6 +202,63 @@ pub(crate) fn finish(h: &Homestead, callback: &str) -> Result<()> {
     Ok(())
 }
 
+/// Connects a native app directly using an app-scoped invite URL
+/// (`https://your-homestead/i/{id}#{secret}`).
+pub(crate) fn claim_app_invite(
+    h: &Homestead,
+    invite_url: &str,
+    device_name: Option<&str>,
+) -> Result<()> {
+    let trimmed = invite_url.trim();
+    let Some((before_frag, raw_secret)) = trimmed.split_once('#') else {
+        return Err(invalid("that invite link is missing its secret"));
+    };
+    let secret = raw_secret.trim();
+    if secret.is_empty() {
+        return Err(invalid("that invite link is missing its secret"));
+    }
+    let Some((origin_part, after_i)) = before_frag.split_once("/i/") else {
+        return Err(invalid("that doesn't look like a Homestead invite link"));
+    };
+    let invite_id = after_i
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if invite_id.is_empty() {
+        return Err(invalid("that invite link is missing its invite id"));
+    }
+    let hub = homestead_address(origin_part.to_string())?;
+    let mut body = json!({ "secret": secret });
+    if let Some(dn) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        body["device_name"] = dn.into();
+    }
+    if !h.config.client_id.trim().is_empty() {
+        body["client_id"] = h.config.client_id.trim().into();
+    }
+    let v = h
+        .http
+        .post_public(&format!("{hub}/v1/invites/{invite_id}:claimForApp"), &body)?;
+    let session = Session {
+        hub: hub.clone(),
+        client_id: v["client_id"].as_str().unwrap_or_default().to_string(),
+        access: v["access_token"].as_str().unwrap_or_default().to_string(),
+        refresh: v["refresh_token"].as_str().unwrap_or_default().to_string(),
+    };
+    if session.access.is_empty() || session.refresh.is_empty() || session.client_id.is_empty() {
+        return Err(invalid("claiming the invite came back without tokens"));
+    }
+    h.cache.reset_for(&hub)?;
+    if let Some(app_id) = v["app"].as_str().and_then(|a| a.strip_prefix("apps/")) {
+        let _ = h.cache.set_meta("app_id", app_id);
+        let _ = h.cache.set_meta("app_id_hub", &hub);
+    }
+    h.http.save(&session);
+    ensure_client_cert(h);
+    let _ = h.refresh_permissions();
+    Ok(())
+}
+
 /// Best-effort automatic mTLS client-certificate enrollment.
 ///
 /// Generates a fresh keypair locally (private key never leaves this device),
@@ -264,6 +325,9 @@ pub(crate) fn status(h: &Homestead) -> Status {
         let _ = h.cache.set_meta("app_id", app_id);
         let _ = h.cache.set_meta("app_id_hub", &s.hub);
     }
+    if let Some(role) = v["acting_for_role"].as_str() {
+        let _ = h.cache.set_meta("acting_for_role", role);
+    }
     let person = v["acting_for"].as_str().unwrap_or_default().to_string();
     let scopes: Vec<String> = v["scopes"]
         .as_array()
@@ -271,8 +335,18 @@ pub(crate) fn status(h: &Homestead) -> Status {
         .flatten()
         .filter_map(|x| x.as_str().map(str::to_string))
         .collect();
+    let approval_state = v["household_approval"]["state"].as_str();
+    if approval_state == Some("declined") {
+        return Status::Declined {
+            homestead: s.hub,
+            person,
+        };
+    }
     let has_all = h.config.scopes.iter().all(|w| scopes.contains(w));
-    if has_all {
+    let approved = approval_state == Some("approved")
+        || has_all
+        || (approval_state.is_none() && !scopes.is_empty());
+    if approved {
         ensure_client_cert(h);
         return Status::Connected {
             homestead: s.hub,
@@ -280,16 +354,9 @@ pub(crate) fn status(h: &Homestead) -> Status {
             scopes,
         };
     }
-    if v["household_approval"]["state"] == "declined" {
-        Status::Declined {
-            homestead: s.hub,
-            person,
-        }
-    } else {
-        Status::WaitingForAdmin {
-            homestead: s.hub,
-            person,
-        }
+    Status::WaitingForAdmin {
+        homestead: s.hub,
+        person,
     }
 }
 

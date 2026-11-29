@@ -16,9 +16,11 @@ interface SetupViewProps {
 
 export function SetupView({ setupCode, localKey, onComplete }: SetupViewProps) {
   const [mode, setMode] = useState<"setup" | "restore">("setup");
+  const [restoreSource, setRestoreSource] = useState<"folder" | "file">("folder");
   const [code, setCode] = useState(setupCode || "");
   const [name, setName] = useState("");
   const [recoveryKey, setRecoveryKey] = useState("");
+  const [folderPath, setFolderPath] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -53,21 +55,38 @@ export function SetupView({ setupCode, localKey, onComplete }: SetupViewProps) {
   const handleRestore = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
-    if (!file) {
+    if (restoreSource === "folder") {
+      if (!folderPath.trim()) {
+        setError("Enter the path to your Homestead Backups folder.");
+        return;
+      }
+    } else if (!file) {
       setError("Choose the backup file.");
       return;
     }
     setBusy(true);
     try {
-      const res = await fetch("/v1/homestead:restore", {
-        method: "POST",
-        headers: {
-          "X-Setup-Code": code.trim(),
-          "X-Recovery-Key": recoveryKey.trim(),
-          "X-Homestead-Request": "1",
-        },
-        body: file,
-      });
+      const res =
+        restoreSource === "folder"
+          ? await fetch("/v1/homestead:restoreFromFolder", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Setup-Code": code.trim(),
+                "X-Recovery-Key": recoveryKey.trim(),
+                "X-Homestead-Request": "1",
+              },
+              body: JSON.stringify({ folder: folderPath.trim() }),
+            })
+          : await fetch("/v1/homestead:restore", {
+              method: "POST",
+              headers: {
+                "X-Setup-Code": code.trim(),
+                "X-Recovery-Key": recoveryKey.trim(),
+                "X-Homestead-Request": "1",
+              },
+              body: file,
+            });
       const body = await res.json();
       if (!res.ok) throw new ApiError(res.status, body);
       if (localKey) {
@@ -160,16 +179,64 @@ export function SetupView({ setupCode, localKey, onComplete }: SetupViewProps) {
                   </div>
                 )}
 
-                <div className="space-y-1.5">
-                  <Label htmlFor="backup-file">Backup file (.hsbackup)</Label>
-                  <Input
-                    id="backup-file"
-                    type="file"
-                    accept=".hsbackup"
-                    onChange={(e) => setFile(e.target.files?.[0] || null)}
-                    required
-                  />
+                <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError("");
+                      setRestoreSource("folder");
+                    }}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      restoreSource === "folder"
+                        ? "bg-card text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    Backup folder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError("");
+                      setRestoreSource("file");
+                    }}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      restoreSource === "file"
+                        ? "bg-card text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    Portable file (.hsbackup)
+                  </button>
                 </div>
+
+                {restoreSource === "folder" ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="backup-folder-path">Backup folder path</Label>
+                    <Input
+                      id="backup-folder-path"
+                      value={folderPath}
+                      onChange={(e) => setFolderPath(e.target.value)}
+                      placeholder="/Volumes/Backup/Homestead Backups"
+                      autoComplete="off"
+                      required
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      Restores the latest snapshot and all deduplicated photos directly from disk.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="backup-file">Portable backup file (.hsbackup)</Label>
+                    <Input
+                      id="backup-file"
+                      type="file"
+                      accept=".hsbackup"
+                      onChange={(e) => setFile(e.target.files?.[0] || null)}
+                      required
+                    />
+                  </div>
+                )}
 
                 <div className="space-y-1.5">
                   <Label htmlFor="recovery-key">Recovery key</Label>
