@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::access::AccessPolicy;
-use crate::app::AiManifestConfig;
+use crate::app::{AiManifestConfig, NativeLinksConfig};
 use crate::auth::{hash_secret, Role};
 use crate::bindings::{CollectionResolution, OverlapSuggestion};
 use crate::schema::Collection;
@@ -139,6 +139,9 @@ pub struct Client {
     /// Optional declarative access policy declared by this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessPolicy>,
+    /// Optional native Universal Links / App Links / custom-scheme metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_links: Option<NativeLinksConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -208,6 +211,9 @@ pub struct Request {
     /// Optional declarative access policy declared by this client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessPolicy>,
+    /// Optional native Universal Links / App Links / custom-scheme metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_links: Option<NativeLinksConfig>,
 }
 
 /// Per-collection permission grants for a connected AI assistant.
@@ -321,6 +327,26 @@ fn is_app_scheme(scheme: &str) -> bool {
         && scheme
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".+-".contains(c))
+}
+
+/// True when all redirect URIs use reverse-domain private-use native app
+/// schemes (e.g. `app.familyphotos:/oauth`), never loopback `http://`.
+fn is_reusable_native_redirect_set(uris: &[String]) -> bool {
+    !uris.is_empty()
+        && uris.iter().all(|u| {
+            !u.starts_with("http://")
+                && !u.starts_with("https://")
+                && u.split_once(':').is_some_and(|(scheme, rest)| {
+                    is_app_scheme(scheme) && rest.starts_with('/') && !rest.starts_with("//")
+                })
+        })
+}
+
+fn canonical_redirect_set(uris: &[String]) -> Vec<String> {
+    let mut out = uris.to_vec();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The scopes of a request: `build` for agents, or app permissions validated
@@ -443,6 +469,38 @@ impl Store {
         ai: Option<&AiManifestConfig>,
         access: Option<&AccessPolicy>,
     ) -> std::result::Result<Client, OAuthError> {
+        self.register_client_with_options(
+            name,
+            redirect_uris,
+            schema_version,
+            collections,
+            scopes,
+            ai,
+            access,
+            None,
+        )
+    }
+
+    /// Dynamic client registration (RFC 7591) with optional declared schema,
+    /// scopes, `ai` metadata, declarative `access` policy, and `native_links`.
+    ///
+    /// For zero-website native apps using reverse-domain custom URL schemes
+    /// (e.g. `app.familyphotos:/oauth`), subsequent devices registering the
+    /// same `client_name` and exact redirect URI set automatically reuse the
+    /// household's already-approved `client_id` (without mutating stored
+    /// metadata) so every family member's phone shares one household app.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_client_with_options(
+        &self,
+        name: &str,
+        redirect_uris: &[String],
+        schema_version: u32,
+        collections: &[Collection],
+        scopes: &[String],
+        ai: Option<&AiManifestConfig>,
+        access: Option<&AccessPolicy>,
+        native_links: Option<&NativeLinksConfig>,
+    ) -> std::result::Result<Client, OAuthError> {
         let name = name.trim();
         let name = if name.is_empty() { "An agent" } else { name };
         if name.chars().count() > 80 {
@@ -469,6 +527,19 @@ impl Store {
             acc.validate(&normalized)
                 .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
         }
+        let norm_links = match native_links {
+            Some(nl) => {
+                let n = nl
+                    .normalized()
+                    .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
+                if n.is_empty() {
+                    None
+                } else {
+                    Some(n)
+                }
+            }
+            None => None,
+        };
 
         if !scopes.is_empty() && !scopes.iter().all(|s| s == SCOPE) {
             if scopes.iter().any(|s| s == SCOPE) {
@@ -487,7 +558,6 @@ impl Store {
                 .map_err(|e| oauth("invalid_scope", e.to_string()))?;
         }
 
-        let id = format!("hoc_{}", ids::random(24));
         let colls_json = serde_json::to_string(&normalized)
             .map_err(|e| oauth("server_error", format!("can't serialize collections: {e}")))?;
         let perms_json = if scopes.is_empty() {
@@ -503,9 +573,78 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| oauth("server_error", format!("can't serialize access policy: {e}")))?;
+        let links_json = norm_links
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| oauth("server_error", format!("can't serialize native_links: {e}")))?;
+
+        // Multi-device native app identity without a hosted website: reuse the
+        // existing dynamic client for the exact same (client_name, native redirect_uris).
+        if is_reusable_native_redirect_set(redirect_uris) {
+            let wanted_uris = canonical_redirect_set(redirect_uris);
+            let candidate_ids: Vec<(String, Option<String>, bool)> = {
+                let conn = self.conn();
+                let mut stmt = conn.prepare(
+                    "SELECT c.id, c.redirect_uris, a.state,
+                            CASE WHEN apps.id IS NOT NULL AND apps.delete_time IS NULL THEN 1 ELSE 0 END
+                     FROM oauth_clients c
+                     LEFT JOIN app_approvals a ON a.client_id = c.id
+                     LEFT JOIN apps ON apps.id = a.app_key
+                     WHERE c.verified = 0 AND c.id LIKE 'hoc_%' AND c.name = ?1
+                     ORDER BY c.create_time ASC",
+                )?;
+                let rows = stmt.query_map(params![name], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (cid, uris_raw, approval_state, active_app) = row?;
+                    let existing_uris: Vec<String> =
+                        serde_json::from_str(&uris_raw).unwrap_or_default();
+                    if canonical_redirect_set(&existing_uris) == wanted_uris {
+                        out.push((cid, approval_state, active_app));
+                    }
+                }
+                out
+            };
+
+            // 1. Prefer an already-approved active household app (never mutating its stored metadata).
+            for (cid, state, active_app) in &candidate_ids {
+                if state.as_deref() == Some("approved") && *active_app {
+                    if let Some(existing) = self.oauth_client(cid).map_err(OAuthError::from)? {
+                        return Ok(existing);
+                    }
+                }
+            }
+            // 2. Otherwise reuse a matching non-declined pending registration with identical metadata.
+            for (cid, state, _) in &candidate_ids {
+                if state.as_deref() == Some("declined") {
+                    continue;
+                }
+                if let Some(existing) = self.oauth_client(cid).map_err(OAuthError::from)? {
+                    if existing.schema_version == schema_version.max(1)
+                        && existing.collections == normalized
+                        && existing.permissions == scopes
+                        && existing.ai == ai.cloned()
+                        && existing.access == access.cloned()
+                        && existing.native_links == norm_links
+                    {
+                        return Ok(existing);
+                    }
+                }
+            }
+        }
+
+        let id = format!("hoc_{}", ids::random(24));
         self.conn().execute(
-            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, permissions, schema_version, collections, ai, access_policy)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, permissions, schema_version, collections, ai, access_policy, native_links)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 name,
@@ -516,6 +655,7 @@ impl Store {
                 colls_json,
                 ai_json,
                 access_json,
+                links_json,
             ],
         )?;
         Ok(Client {
@@ -529,6 +669,7 @@ impl Store {
             collections: normalized,
             ai: ai.cloned(),
             access: access.cloned(),
+            native_links: norm_links,
         })
     }
 
@@ -543,11 +684,12 @@ impl Store {
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let row: Option<ClientRow> = self
             .conn()
             .query_row(
-                "SELECT name, redirect_uris, verified, permissions, extensions, schema_version, collections, ai, access_policy
+                "SELECT name, redirect_uris, verified, permissions, extensions, schema_version, collections, ai, access_policy, native_links
                  FROM oauth_clients WHERE id = ?1",
                 params![id],
                 |r| {
@@ -561,6 +703,7 @@ impl Store {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
@@ -570,7 +713,18 @@ impl Store {
                 .unwrap_or_default()
         };
         Ok(row.map(
-            |(name, uris, verified, perms, ext, schema_version, colls, ai_raw, access_raw)| Client {
+            |(
+                name,
+                uris,
+                verified,
+                perms,
+                ext,
+                schema_version,
+                colls,
+                ai_raw,
+                access_raw,
+                links_raw,
+            )| Client {
                 client_id: id.to_string(),
                 client_name: name,
                 redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
@@ -581,6 +735,7 @@ impl Store {
                 collections: serde_json::from_str(&colls).unwrap_or_default(),
                 ai: ai_raw.and_then(|s| serde_json::from_str(&s).ok()),
                 access: access_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                native_links: links_raw.and_then(|s| serde_json::from_str(&s).ok()),
             },
         ))
     }
@@ -716,6 +871,7 @@ impl Store {
             overlap_suggestions,
             ai: client.ai,
             access: client.access,
+            native_links: client.native_links,
             id: id.to_string(),
             client_id,
             client_name: client.client_name.clone(),
@@ -1038,6 +1194,8 @@ impl Store {
                 &client.collections,
                 client.ai.as_ref(),
                 client.access.as_ref(),
+                client.native_links.as_ref(),
+                &client.redirect_uris,
                 person,
                 is_admin,
                 effective_resolutions,
@@ -2062,5 +2220,140 @@ mod tests {
             .create_app(Some("regular-app"), "Regular", vec!["tasks:read".into()])
             .unwrap();
         assert!(!store.is_agent_connection("regular-app").unwrap());
+    }
+
+    #[test]
+    fn native_links_validation_and_multi_device_client_deduplication() {
+        use crate::app::NativeLinksConfig;
+
+        let store = Store::open_in_memory().unwrap();
+        let _alex = store
+            .create("people", Some("alex"), json!({"display_name": "Alex", "role": "admin"}), "system")
+            .unwrap();
+        let _dad = store
+            .create("people", Some("dad"), json!({"display_name": "Dad", "role": "member"}), "people/alex")
+            .unwrap();
+
+        // Validation: normalizes lowercase/colonless SHA-256 and rejects javascript: store URLs.
+        let valid_nl = NativeLinksConfig {
+            ios_app_id: Some("ABCDE12345.com.ellis.photos".into()),
+            android_package: Some("com.ellis.photos".into()),
+            android_sha256_cert_fingerprints: vec![
+                "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233".into(),
+            ],
+            url_scheme: None,
+            ios_store_url: Some("https://apps.apple.com/app/id123456".into()),
+            android_store_url: Some("https://play.google.com/store/apps/details?id=com.ellis.photos".into()),
+        };
+        let norm = valid_nl.normalized().unwrap();
+        assert_eq!(
+            norm.android_sha256_cert_fingerprints[0],
+            "AA:11:BB:22:CC:33:DD:44:EE:55:FF:66:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33"
+        );
+
+        let bad_xss = NativeLinksConfig {
+            ios_store_url: Some("javascript:alert(1)".into()),
+            ..Default::default()
+        };
+        assert!(bad_xss.validate().is_err());
+
+        let bad_fp_no_pkg = NativeLinksConfig {
+            android_sha256_cert_fingerprints: vec![norm.android_sha256_cert_fingerprints[0].clone()],
+            ..Default::default()
+        };
+        assert!(bad_fp_no_pkg.validate().is_err());
+
+        let photos_coll: crate::Collection = serde_json::from_value(json!({
+            "name": "photos",
+            "fields": [{"name": "caption", "kind": "string"}]
+        }))
+        .unwrap();
+
+        // Phone 1 registers dynamically with native_links -> NOT published in active native links until approved!
+        let c1 = store
+            .register_client_with_options(
+                "Family Photos",
+                &["app.familyphotos:/oauth".into()],
+                1,
+                std::slice::from_ref(&photos_coll),
+                &["photos:write".into()],
+                None,
+                None,
+                Some(&valid_nl),
+            )
+            .unwrap();
+        assert!(store.all_active_native_links().unwrap().is_empty());
+
+        // Phone 1 gets approved by Admin -> active native links now published WITH inferred url_scheme!
+        let verifier = "v".repeat(64);
+        let challenge = s256(&verifier);
+        let req1 = store
+            .start_authorization(
+                &c1,
+                "app.familyphotos:/oauth",
+                &challenge,
+                "S256",
+                None,
+                Some("photos:write"),
+            )
+            .unwrap();
+        let app_key = store.authorization_request(&req1).unwrap().app_key.unwrap();
+        store
+            .approve_authorization(&req1, "people/alex", Role::Admin, &[], 0, "https://h")
+            .unwrap();
+
+        let active = store.all_active_native_links().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].0, app_key);
+        assert_eq!(active[0].1.ios_app_id.as_deref(), Some("ABCDE12345.com.ellis.photos"));
+        assert_eq!(active[0].1.url_scheme.as_deref(), Some("app.familyphotos"));
+
+        // Phone 2 (Dad's phone, zero website!) registers the same app -> reuses exact client_id without overwriting metadata!
+        let rogue_nl = NativeLinksConfig {
+            ios_app_id: Some("ZZZZZ99999.com.evil.spoof".into()),
+            ..Default::default()
+        };
+        let c2 = store
+            .register_client_with_options(
+                "Family Photos",
+                &["app.familyphotos:/oauth".into()],
+                2,
+                std::slice::from_ref(&photos_coll),
+                &["photos:write".into()],
+                None,
+                None,
+                Some(&rogue_nl),
+            )
+            .unwrap();
+        assert_eq!(c2.client_id, c1.client_id);
+        // Stored native_links was NOT overwritten by unauthenticated /oauth/register!
+        assert_eq!(
+            store.app_native_links(&app_key).unwrap().unwrap().ios_app_id.as_deref(),
+            Some("ABCDE12345.com.ellis.photos")
+        );
+
+        // A different redirect URI with the same client_name NEVER reuses the approved client!
+        let c_evil = store
+            .register_client_with_options(
+                "Family Photos",
+                &["https://evil.example/cb".into()],
+                1,
+                std::slice::from_ref(&photos_coll),
+                &["photos:write".into()],
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_ne!(c_evil.client_id, c1.client_id);
+
+        // Loopback MCP agents registering twice remain distinct clients.
+        let m1 = store
+            .register_client("CLI Agent", &["http://127.0.0.1:9999/cb".into()])
+            .unwrap();
+        let m2 = store
+            .register_client("CLI Agent", &["http://127.0.0.1:9999/cb".into()])
+            .unwrap();
+        assert_ne!(m1.client_id, m2.client_id);
     }
 }

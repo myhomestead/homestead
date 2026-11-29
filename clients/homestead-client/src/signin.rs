@@ -113,6 +113,7 @@ fn register(h: &Homestead, hub: &str, endpoint: Option<&str>) -> Result<String> 
     let endpoint = endpoint.ok_or_else(|| invalid("this Homestead doesn't let apps register"))?;
     let collections = crate::parse_collections(&h.config.collections_json)?;
     let access = crate::parse_access_policy(&h.config.access_policy_json)?;
+    let native_links = crate::parse_native_links(&h.config.native_links_json)?;
     let mut body = json!({
         "client_name": h.config.client_name,
         "redirect_uris": [h.config.redirect_uri],
@@ -126,6 +127,9 @@ fn register(h: &Homestead, hub: &str, endpoint: Option<&str>) -> Result<String> 
     }
     if let Some(acc) = access {
         body["access"] = acc;
+    }
+    if let Some(nl) = native_links {
+        body["native_links"] = nl;
     }
     let v = h.http.post_public(endpoint, &body)?;
     let id = v["client_id"]
@@ -202,14 +206,8 @@ pub(crate) fn finish(h: &Homestead, callback: &str) -> Result<()> {
     Ok(())
 }
 
-/// Connects a native app directly using an app-scoped invite URL
-/// (`https://your-homestead/i/{id}#{secret}`).
-pub(crate) fn claim_app_invite(
-    h: &Homestead,
-    invite_url: &str,
-    device_name: Option<&str>,
-) -> Result<()> {
-    let trimmed = invite_url.trim();
+fn parse_direct_invite_link(raw: &str) -> Result<crate::ParsedInviteLink> {
+    let trimmed = raw.trim();
     let Some((before_frag, raw_secret)) = trimmed.split_once('#') else {
         return Err(invalid("that invite link is missing its secret"));
     };
@@ -217,7 +215,7 @@ pub(crate) fn claim_app_invite(
     if secret.is_empty() {
         return Err(invalid("that invite link is missing its secret"));
     }
-    let Some((origin_part, after_i)) = before_frag.split_once("/i/") else {
+    let Some((before_i, after_i)) = before_frag.split_once("/i/") else {
         return Err(invalid("that doesn't look like a Homestead invite link"));
     };
     let invite_id = after_i
@@ -228,13 +226,85 @@ pub(crate) fn claim_app_invite(
     if invite_id.is_empty() {
         return Err(invalid("that invite link is missing its invite id"));
     }
-    let hub = homestead_address(origin_part.to_string())?;
-    let mut body = json!({ "secret": secret });
+    let (origin_part, app_id) = if let Some((orig, aid)) = before_i.rsplit_once("/apps/") {
+        let aid = aid.trim();
+        if aid.is_empty() || aid.contains('/') || aid.contains('?') {
+            return Err(invalid("that doesn't look like a Homestead invite link"));
+        }
+        (orig, Some(aid.to_string()))
+    } else {
+        (before_i, None)
+    };
+    let homestead = homestead_address(origin_part.to_string())?;
+    Ok(crate::ParsedInviteLink {
+        homestead,
+        invite_id: invite_id.to_string(),
+        app_id,
+        secret: secret.to_string(),
+    })
+}
+
+/// Parses a Homestead invite link in any of the three supported formats:
+/// - `https://your-homestead/i/{id}#{secret}`
+/// - `https://your-homestead/apps/{app_id}/i/{id}#{secret}`
+/// - `<scheme>:/invite?url=<encoded_invite_url>` (handoff from `/i/{id}`)
+pub(crate) fn parse_invite_link(invite_url: &str) -> Result<crate::ParsedInviteLink> {
+    let trimmed = invite_url.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("that doesn't look like a Homestead invite link"));
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        // Custom-scheme browser-to-app handoff: `<scheme>:/invite?url=...`
+        if let Some((scheme, rest)) = trimmed.split_once(':') {
+            let looks_like_scheme = !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c));
+            if looks_like_scheme && (rest.starts_with("/invite?") || rest.starts_with("//invite?")) {
+                let params = query_params(trimmed);
+                if let Some((_, inner)) = params.iter().find(|(k, _)| k == "url") {
+                    let inner = inner.trim();
+                    if inner.starts_with("http://") || inner.starts_with("https://") {
+                        return parse_direct_invite_link(inner);
+                    }
+                }
+                return Err(invalid("that handoff link is missing its invite url"));
+            }
+        }
+    }
+    parse_direct_invite_link(trimmed)
+}
+
+fn generate_device_csr() -> Option<(rcgen::KeyPair, String)> {
+    let key = rcgen::KeyPair::generate().ok()?;
+    let params = rcgen::CertificateParams::new(Vec::<String>::new()).ok()?;
+    let csr = params.serialize_request(&key).ok()?;
+    let csr_pem = csr.pem().ok()?;
+    Some((key, csr_pem))
+}
+
+/// Connects a native app directly using an app-scoped invite URL
+/// (`https://your-homestead/i/{id}#{secret}`,
+/// `https://your-homestead/apps/{app_id}/i/{id}#{secret}`, or a
+/// `<scheme>:/invite?url=...` handoff URL from `/i/{id}`).
+pub(crate) fn claim_app_invite(
+    h: &Homestead,
+    invite_url: &str,
+    device_name: Option<&str>,
+) -> Result<()> {
+    let parsed = parse_invite_link(invite_url)?;
+    let hub = parsed.homestead;
+    let invite_id = parsed.invite_id;
+    let mut body = json!({ "secret": parsed.secret });
     if let Some(dn) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
         body["device_name"] = dn.into();
     }
     if !h.config.client_id.trim().is_empty() {
         body["client_id"] = h.config.client_id.trim().into();
+    }
+    let generated_csr = generate_device_csr();
+    if let Some((_, ref csr_pem)) = generated_csr {
+        body["csr_pem"] = csr_pem.clone().into();
     }
     let v = h
         .http
@@ -254,7 +324,22 @@ pub(crate) fn claim_app_invite(
         let _ = h.cache.set_meta("app_id_hub", &hub);
     }
     h.http.save(&session);
-    ensure_client_cert(h);
+    if let (Some((key, _)), Some(cert_pem)) = (
+        generated_csr,
+        v["cert_pem"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        let expire_time = v["client_cert"]["expire_time"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        h.http.save_mtls(&crate::http::MtlsIdentity {
+            cert_pem: cert_pem.to_string(),
+            key_pem: key.serialize_pem(),
+            expire_time,
+        });
+    } else {
+        ensure_client_cert(h);
+    }
     let _ = h.refresh_permissions();
     Ok(())
 }

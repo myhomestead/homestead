@@ -494,6 +494,17 @@ pub struct Invite {
     pub revoke_time: Option<String>,
 }
 
+/// Non-sensitive metadata used by the `/i/{invite}` landing page to render a
+/// native app handoff for live app-scoped invites without leaking secrets or
+/// person details.
+#[derive(Debug, Clone)]
+pub struct InviteLandingInfo {
+    pub app_id: Option<String>,
+    pub app_display_name: Option<String>,
+    pub has_web_pages: bool,
+    pub native_links: Option<crate::app::NativeLinksConfig>,
+}
+
 /// A signed-in browser or phone: a session or a claimed guest device.
 #[derive(Debug, Clone, Serialize)]
 pub struct Device {
@@ -1201,6 +1212,53 @@ impl Store {
             )
             .optional()?
             .flatten())
+    }
+
+    /// Returns non-sensitive app handoff metadata for a live (non-revoked,
+    /// non-expired, non-exhausted) invite so `/i/{id}` can hand off cleanly to
+    /// native apps. Returns `Ok(None)` for unknown or inactive invites.
+    pub fn invite_landing_info(&self, id: &str) -> Result<Option<InviteLandingInfo>> {
+        type InviteLandingRow = (Option<String>, i64, i64, String, Option<String>);
+        let row: Option<InviteLandingRow> = self
+            .conn()
+            .query_row(
+                "SELECT app_id, max_devices, claimed, claim_end_time, revoke_time
+                 FROM invites WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((app_id, max_devices, claimed, claim_end, revoke_time)) = row else {
+            return Ok(None);
+        };
+        if revoke_time.is_some() || claim_end <= timefmt::now() || claimed >= max_devices {
+            return Ok(None);
+        }
+        let Some(aid) = app_id.filter(|s| !s.is_empty()) else {
+            return Ok(Some(InviteLandingInfo {
+                app_id: None,
+                app_display_name: None,
+                has_web_pages: false,
+                native_links: None,
+            }));
+        };
+        let app = match self.app(&aid) {
+            Ok(a) => a,
+            Err(_) => return Ok(None),
+        };
+        let has_web_pages = self
+            .manifest(&aid)
+            .ok()
+            .flatten()
+            .and_then(|m| m.pages)
+            .is_some();
+        let native_links = self.app_native_links(&aid)?;
+        Ok(Some(InviteLandingInfo {
+            app_id: Some(aid),
+            app_display_name: Some(app.display_name),
+            has_web_pages,
+            native_links,
+        }))
     }
 
     pub fn revoke_invite(&self, id: &str) -> Result<()> {

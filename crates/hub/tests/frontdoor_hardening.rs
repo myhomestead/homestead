@@ -902,4 +902,59 @@ async fn front_door_blocks_grant_group_and_invite_guest_mutations_but_allows_rem
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+
+    // Universal Links / App Links well-known endpoints and per-app `/apps/{id}/i/{invite}`
+    // are allowed over the front door even in `shares_only` mode, while `PATCH /v1/apps/{id}/native-links`
+    // is blocked in `apps_and_shares`.
+    let (st, _, _) = send(
+        &t.router,
+        Method::PATCH,
+        "/v1/homestead/front-door",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({ "policy": "shares_only" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for path in [
+        "/.well-known/apple-app-site-association",
+        "/.well-known/assetlinks.json",
+        "/apps/family-photos/i/inv-test-123",
+    ] {
+        let (st, _, body) = send(
+            &t.router,
+            Method::GET,
+            path,
+            "ellis.front.test",
+            &[],
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "expected 200 for {path}: {body}");
+    }
+
+    let (st, _, _) = send(
+        &t.router,
+        Method::PATCH,
+        "/v1/homestead/front-door",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({ "policy": "apps_and_shares" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, resp) = send(
+        &t.router,
+        Method::PATCH,
+        "/v1/apps/photos/native-links",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({ "url_scheme": "app.photos" })),
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{resp}");
 }

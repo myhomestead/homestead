@@ -339,6 +339,18 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/i/{invite}", get(surfaces::landing))
         .route(
+            "/apps/{app_id}/i/{invite}",
+            get(surfaces::app_invite_landing),
+        )
+        .route(
+            "/.well-known/apple-app-site-association",
+            get(surfaces::apple_app_site_association),
+        )
+        .route(
+            "/.well-known/assetlinks.json",
+            get(surfaces::android_asset_links),
+        )
+        .route(
             "/.well-known/oauth-protected-resource",
             get(oauth::protected_resource),
         )
@@ -427,6 +439,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/apps/{id}/ai-policy",
             get(ai::get_app_policy).patch(ai::patch_app_policy),
+        )
+        .route(
+            "/v1/apps/{id}/native-links",
+            get(auth::get_app_native_links).patch(auth::patch_app_native_links),
         )
         .route(
             "/v1/apps/{id}",

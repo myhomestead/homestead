@@ -224,7 +224,23 @@ pub async fn register(
             }
         },
     };
-    match hub.store.register_client_with_access(
+    let native_links: Option<homestead_core::app::NativeLinksConfig> =
+        match body.get("native_links") {
+            None | Some(Value::Null) => None,
+            Some(v) => match serde_json::from_value(v.clone()) {
+                Ok(nl) => Some(nl),
+                Err(e) => {
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        OAuthError {
+                            error: "invalid_client_metadata",
+                            description: format!("invalid native_links: {e}"),
+                        },
+                    )
+                }
+            },
+        };
+    match hub.store.register_client_with_options(
         name,
         &uris,
         schema_version,
@@ -232,6 +248,7 @@ pub async fn register(
         &scopes,
         ai.as_ref(),
         access.as_ref(),
+        native_links.as_ref(),
     ) {
         Ok(c) => {
             let mut resp = json!({
@@ -250,6 +267,9 @@ pub async fn register(
             }
             if let Some(acc) = &c.access {
                 resp["access"] = serde_json::to_value(acc).unwrap_or(Value::Null);
+            }
+            if let Some(nl) = &c.native_links {
+                resp["native_links"] = serde_json::to_value(nl).unwrap_or(Value::Null);
             }
             (StatusCode::CREATED, Json(resp)).into_response()
         }

@@ -24,7 +24,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::access::AccessPolicy;
-use crate::app::AiManifestConfig;
+use crate::app::{AiManifestConfig, NativeLinksConfig};
 use crate::bindings::{self, CollectionResolution, OverlapSuggestion};
 use crate::schema::{self, Collection};
 use crate::store::Store;
@@ -45,7 +45,13 @@ CREATE TABLE IF NOT EXISTS app_approvals (
     decide_time    TEXT,
     schema_version INTEGER NOT NULL DEFAULT 1,
     collections    TEXT NOT NULL DEFAULT '[]',
-    ai             TEXT
+    ai             TEXT,
+    native_links   TEXT
+);
+CREATE TABLE IF NOT EXISTS app_native_links (
+    app_id      TEXT PRIMARY KEY,
+    config      TEXT NOT NULL,
+    update_time TEXT NOT NULL
 );
 "#;
 
@@ -154,6 +160,9 @@ pub struct HomesteadSection {
     /// Optional declarative access policy declared by this app.
     #[serde(default)]
     pub access: Option<AccessPolicy>,
+    /// Optional native Universal Links / App Links / custom-scheme metadata.
+    #[serde(default)]
+    pub native_links: Option<NativeLinksConfig>,
 }
 
 impl Default for HomesteadSection {
@@ -165,6 +174,7 @@ impl Default for HomesteadSection {
             collections: Vec::new(),
             ai: None,
             access: None,
+            native_links: None,
         }
     }
 }
@@ -255,6 +265,9 @@ pub fn parse_document(url: &str, body: &[u8]) -> Result<ClientDocument> {
     if let Some(access) = &doc.homestead.access {
         access.validate(&doc.homestead.collections)?;
     }
+    if let Some(nl) = &doc.homestead.native_links {
+        doc.homestead.native_links = Some(nl.normalized()?);
+    }
     for ns in &doc.homestead.extensions {
         if !schema::is_namespace(ns) {
             return Err(Error::invalid(format!(
@@ -330,6 +343,8 @@ pub struct Approval {
     pub ai: Option<AiManifestConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_links: Option<NativeLinksConfig>,
 }
 
 /// What a request needs from the household before the app can work.
@@ -398,6 +413,47 @@ fn upsert_connected_app_conn(
     Ok(())
 }
 
+/// Saves or deletes an active app's native deep-link metadata inside an open
+/// transaction. Only call for installed or admin-approved apps.
+pub(crate) fn save_app_native_links_conn(
+    conn: &Connection,
+    app_id: &str,
+    cfg: Option<&NativeLinksConfig>,
+) -> Result<()> {
+    match cfg.filter(|c| !c.is_empty()) {
+        Some(c) => {
+            let norm = c.normalized()?;
+            let raw = serde_json::to_string(&norm)
+                .map_err(|e| Error::Internal(format!("can't serialize native_links: {e}")))?;
+            conn.execute(
+                "INSERT INTO app_native_links (app_id, config, update_time)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (app_id) DO UPDATE SET config = excluded.config, update_time = excluded.update_time",
+                params![app_id, raw, timefmt::now()],
+            )?;
+        }
+        None => {
+            conn.execute("DELETE FROM app_native_links WHERE app_id = ?1", params![app_id])?;
+        }
+    }
+    Ok(())
+}
+
+fn effective_native_links(
+    declared: Option<&NativeLinksConfig>,
+    redirect_uris: &[String],
+) -> Option<NativeLinksConfig> {
+    let mut cfg = declared.cloned().unwrap_or_default();
+    if cfg.url_scheme.is_none() {
+        cfg.url_scheme = NativeLinksConfig::infer_scheme_from_redirects(redirect_uris);
+    }
+    if cfg.is_empty() {
+        None
+    } else {
+        Some(cfg)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn request_app_conn(
     conn: &Connection,
@@ -410,6 +466,8 @@ pub(crate) fn request_app_conn(
     collections: &[Collection],
     ai: Option<&AiManifestConfig>,
     access: Option<&AccessPolicy>,
+    native_links: Option<&NativeLinksConfig>,
+    redirect_uris: &[String],
     person: &str,
     admin: bool,
     resolutions: &HashMap<String, CollectionResolution>,
@@ -502,17 +560,24 @@ pub(crate) fn request_app_conn(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| Error::Internal(format!("can't serialize access policy: {e}")))?;
+    let eff_links = effective_native_links(native_links, redirect_uris);
+    let native_links_json = eff_links
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| Error::Internal(format!("can't serialize native_links: {e}")))?;
 
     conn.execute(
-        "INSERT INTO app_approvals (app_key, client_id, display_name, scopes, extensions, approved, state, requested_by, decided_by, create_time, decide_time, schema_version, collections, ai, access_policy)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?9 IS NULL THEN NULL ELSE ?10 END, ?11, ?12, ?13, ?14)
+        "INSERT INTO app_approvals (app_key, client_id, display_name, scopes, extensions, approved, state, requested_by, decided_by, create_time, decide_time, schema_version, collections, ai, access_policy, native_links)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?9 IS NULL THEN NULL ELSE ?10 END, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT (app_key) DO UPDATE SET display_name = excluded.display_name, scopes = excluded.scopes,
            extensions = excluded.extensions, approved = excluded.approved, state = excluded.state,
            requested_by = excluded.requested_by, decided_by = excluded.decided_by,
            create_time = excluded.create_time, decide_time = excluded.decide_time,
            schema_version = excluded.schema_version, collections = excluded.collections,
            ai = COALESCE(excluded.ai, app_approvals.ai),
-           access_policy = COALESCE(excluded.access_policy, app_approvals.access_policy)",
+           access_policy = COALESCE(excluded.access_policy, app_approvals.access_policy),
+           native_links = COALESCE(excluded.native_links, app_approvals.native_links)",
         params![
             app_key,
             client_id,
@@ -528,6 +593,7 @@ pub(crate) fn request_app_conn(
             colls_json,
             ai_json,
             access_json,
+            native_links_json,
         ],
     )?;
     upsert_connected_app_conn(conn, app_key, name, &granted, &eff_ext)?;
@@ -551,6 +617,9 @@ pub(crate) fn request_app_conn(
         if let Some(acc) = access {
             Store::save_app_access_policy_conn(conn, app_key, schema_version, acc)?;
             Store::apply_app_member_default_conn(conn, app_key, acc)?;
+        }
+        if let Some(ref nl) = eff_links {
+            save_app_native_links_conn(conn, app_key, Some(nl))?;
         }
         if ai.is_some()
             || granted
@@ -598,14 +667,21 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| Error::Internal(format!("can't serialize access policy: {e}")))?;
+        let native_links_json = doc
+            .homestead
+            .native_links
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize native_links: {e}")))?;
         self.conn().execute(
-            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, verified, logo_uri, client_uri, permissions, extensions, fetch_time, schema_version, collections, ai, access_policy)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11, ?12)
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, verified, logo_uri, client_uri, permissions, extensions, fetch_time, schema_version, collections, ai, access_policy, native_links)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (id) DO UPDATE SET name = excluded.name, redirect_uris = excluded.redirect_uris,
                verified = 1, logo_uri = excluded.logo_uri, client_uri = excluded.client_uri,
                permissions = excluded.permissions, extensions = excluded.extensions, fetch_time = excluded.fetch_time,
                schema_version = excluded.schema_version, collections = excluded.collections, ai = excluded.ai,
-               access_policy = excluded.access_policy",
+               access_policy = excluded.access_policy, native_links = excluded.native_links",
             params![
                 doc.client_id,
                 doc.client_name.trim(),
@@ -619,9 +695,74 @@ impl Store {
                 colls_json,
                 ai_json,
                 access_json,
+                native_links_json,
             ],
         )?;
         Ok(())
+    }
+
+    /// Reads an active app's persisted native deep-link configuration.
+    pub fn app_native_links(&self, app_id: &str) -> Result<Option<NativeLinksConfig>> {
+        let raw: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT nl.config
+                 FROM app_native_links nl
+                 JOIN apps a ON a.id = nl.app_id
+                 WHERE nl.app_id = ?1 AND a.delete_time IS NULL",
+                params![app_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    /// Sets (or clears, if `None` / empty) an active app's native deep-link
+    /// configuration (Universal Links, App Links, custom URL scheme, store URLs).
+    pub fn set_app_native_links(
+        &self,
+        app_id: &str,
+        cfg: Option<&NativeLinksConfig>,
+    ) -> Result<Option<NativeLinksConfig>> {
+        let _app = self.app(app_id)?;
+        let normalized = match cfg {
+            Some(c) => {
+                let norm = c.normalized()?;
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some(norm)
+                }
+            }
+            None => None,
+        };
+        let conn = self.conn();
+        save_app_native_links_conn(&conn, app_id, normalized.as_ref())?;
+        Ok(normalized)
+    }
+
+    /// Lists `(app_id, NativeLinksConfig)` for all active (approved/installed)
+    /// apps, ordered deterministically by `app_id`.
+    pub fn all_active_native_links(&self) -> Result<Vec<(String, NativeLinksConfig)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT nl.app_id, nl.config
+             FROM app_native_links nl
+             JOIN apps a ON a.id = nl.app_id
+             WHERE a.delete_time IS NULL
+             ORDER BY nl.app_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (app_id, raw) = row?;
+            if let Ok(cfg) = serde_json::from_str::<NativeLinksConfig>(&raw) {
+                if !cfg.is_empty() {
+                    out.push((app_id, cfg));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// When a document client was last fetched, if ever.
@@ -651,7 +792,7 @@ impl Store {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT app_key, client_id, display_name, scopes, extensions, approved, state,
-                        requested_by, decided_by, create_time, decide_time, schema_version, collections, ai, access_policy
+                        requested_by, decided_by, create_time, decide_time, schema_version, collections, ai, access_policy, native_links
                  FROM app_approvals WHERE ?1 IS NULL OR state = ?1 ORDER BY create_time DESC",
             )?;
             let rows = stmt.query_map(params![state], |r| {
@@ -668,6 +809,9 @@ impl Store {
                     .and_then(|s| serde_json::from_str(&s).ok());
                 let access: Option<AccessPolicy> = r
                     .get::<_, Option<String>>(14)?
+                    .and_then(|s| serde_json::from_str(&s).ok());
+                let native_links: Option<NativeLinksConfig> = r
+                    .get::<_, Option<String>>(15)?
                     .and_then(|s| serde_json::from_str(&s).ok());
                 Ok(Approval {
                     path: format!("app-approvals/{key}"),
@@ -689,6 +833,7 @@ impl Store {
                     overlap_suggestions: Vec::new(),
                     ai,
                     access,
+                    native_links,
                 })
             })?;
             rows.collect::<std::result::Result<_, _>>()?
@@ -732,10 +877,11 @@ impl Store {
                 String,
                 Option<String>,
                 Option<String>,
+                Option<String>,
             );
             let row: Option<ApprovalRow> = tx
                 .query_row(
-                    "SELECT display_name, scopes, extensions, approved, schema_version, collections, ai, access_policy
+                    "SELECT display_name, scopes, extensions, approved, schema_version, collections, ai, access_policy, native_links
                      FROM app_approvals WHERE app_key = ?1",
                     params![app_key],
                     |r| {
@@ -748,6 +894,7 @@ impl Store {
                             r.get(5)?,
                             r.get(6)?,
                             r.get(7)?,
+                            r.get(8)?,
                         ))
                     },
                 )
@@ -761,6 +908,7 @@ impl Store {
                 colls_raw,
                 ai_raw,
                 access_raw,
+                native_links_raw,
             ) = row.ok_or_else(|| Error::NotFound(format!("app-approvals/{app_key} not found")))?;
 
             let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
@@ -772,6 +920,8 @@ impl Store {
             let ai: Option<AiManifestConfig> = ai_raw.and_then(|s| serde_json::from_str(&s).ok());
             let access: Option<AccessPolicy> =
                 access_raw.and_then(|s| serde_json::from_str(&s).ok());
+            let native_links: Option<NativeLinksConfig> =
+                native_links_raw.and_then(|s| serde_json::from_str(&s).ok());
             let schema_version = schema_version.max(1);
 
             let (granted, eff_ext) = if approve {
@@ -831,6 +981,9 @@ impl Store {
                 if let Some(acc) = &access {
                     Store::save_app_access_policy_conn(&tx, app_key, schema_version, acc)?;
                     Store::apply_app_member_default_conn(&tx, app_key, acc)?;
+                }
+                if let Some(nl) = &native_links {
+                    save_app_native_links_conn(&tx, app_key, Some(nl))?;
                 }
                 if ai.is_some()
                     || granted

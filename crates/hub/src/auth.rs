@@ -2378,6 +2378,10 @@ fn invite_response_json(
     }
     out["phones_can_reach"] = origin.starts_with("https://").into();
     out["invite_link"] = link.into();
+    if let Some(app_id) = invite.app.as_deref().and_then(|a| a.strip_prefix("apps/")) {
+        let app_link = format!("{origin}/apps/{app_id}/i/{}#{}", invite.id, secret);
+        out["app_invite_link"] = app_link.into();
+    }
     if let Some(lan_origin) = hub.lan_origin() {
         let lan_link = format!("{lan_origin}/i/{}#{}", invite.id, secret);
         out["lan_origin"] = lan_origin.into();
@@ -2406,6 +2410,63 @@ fn invite_response_json(
     }
     out["secret"] = secret.into();
     Ok(out)
+}
+
+/// `GET /v1/apps/{id}/native-links`
+pub async fn get_app_native_links(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    match &who {
+        Principal::Person { .. } => {}
+        Principal::App { id: caller, .. } if caller == &id => {}
+        _ => {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "you can't view native links for apps/{id}"
+            ))));
+        }
+    }
+    let _app = hub.store.app(&id)?;
+    let cfg = hub.store.app_native_links(&id)?;
+    ok_json(json!({
+        "app": format!("apps/{id}"),
+        "native_links": cfg,
+    }))
+}
+
+/// `PATCH /v1/apps/{id}/native-links`
+pub async fn patch_app_native_links(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let raw = crate::parse_json(&body)?;
+    let cfg: Option<homestead_core::app::NativeLinksConfig> = if raw.is_null() {
+        None
+    } else if let Some(inner) = raw.get("native_links") {
+        if inner.is_null() {
+            None
+        } else {
+            Some(serde_json::from_value(inner.clone()).map_err(|e| {
+                ApiError(Error::invalid(format!("invalid native_links: {e}")))
+            })?)
+        }
+    } else {
+        Some(
+            serde_json::from_value(raw)
+                .map_err(|e| ApiError(Error::invalid(format!("invalid native_links: {e}"))))?,
+        )
+    };
+    let saved = hub.store.set_app_native_links(&id, cfg.as_ref())?;
+    hub.store
+        .log_auth(&who.path(), "app.update_native_links", &format!("apps/{id}"))?;
+    ok_json(json!({
+        "app": format!("apps/{id}"),
+        "native_links": saved,
+    }))
 }
 
 fn invite_guest(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult {
@@ -2600,11 +2661,13 @@ fn invite_guest(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult
     )?;
     let invite_val = invite_response_json(hub, &invite, &secret)?;
     let invite_link = invite_val["invite_link"].clone();
+    let app_invite_link = invite_val["app_invite_link"].clone();
     ok_json(json!({
         "person": person_rec.to_json(),
         "invite": invite_val,
         "grants": created_grants,
         "invite_link": invite_link,
+        "app_invite_link": app_invite_link,
         "secret": secret,
     }))
 }
@@ -2839,10 +2902,11 @@ pub async fn invite_method(
                 .check(&format!("claim:{ip}:{id}"), 10, TEN_MINUTES)?;
             hub.limiter
                 .check(&format!("claim-global:{id}"), 100, TEN_MINUTES)?;
+            let device_name = body.get("device_name").and_then(Value::as_str);
             let claimed = hub.store.claim_invite_for_app(
                 id,
                 field(&body, "secret")?,
-                body.get("device_name").and_then(Value::as_str),
+                device_name,
                 body.get("client_id").and_then(Value::as_str),
             )?;
             hub.store.log_auth(
@@ -2850,7 +2914,43 @@ pub async fn invite_method(
                 "invite.claim_app",
                 &format!("invites/{id} -> {}", claimed.app),
             )?;
-            ok_json(claimed)
+            let mut out = serde_json::to_value(&claimed)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            // Optional device mTLS certificate enrollment using the invite's
+            // admin-authorized proof of onboarding: key stays on the device,
+            // and the issued cert is bound to this connection_id so revoking
+            // the connection immediately revokes the cert.
+            if let Some(csr) = body
+                .get("csr_pem")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let app_id = claimed.app.strip_prefix("apps/");
+                let label = device_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(app_id)
+                    .unwrap_or("App device");
+                let (record, cert_pem, ca_cert_pem) = crate::frontdoor_mtls::issue_from_csr(
+                    &hub,
+                    csr,
+                    &claimed.person,
+                    app_id,
+                    Some(&claimed.connection_id),
+                    label,
+                    "app",
+                )?;
+                hub.store.log_auth(
+                    &claimed.person,
+                    "front_door.mtls.issue",
+                    &format!("client-certs/{}", record.id),
+                )?;
+                out["client_cert"] = record.to_json();
+                out["cert_pem"] = cert_pem.into();
+                out["ca_cert_pem"] = ca_cert_pem.into();
+            }
+            ok_json(out)
         }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at invites/{id_method}"

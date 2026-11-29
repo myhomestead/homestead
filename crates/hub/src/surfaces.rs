@@ -409,14 +409,142 @@ const LANDING: &str = r#"<!doctype html>
 </html>
 "#;
 
-/// The page an invite link opens. Claiming waits for a real tap, so link
-/// previews in messaging apps can't use up the invite.
-pub async fn landing(
-    State(hub): State<AppState>,
-    Path(invite): Path<String>,
+const APP_LANDING: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open __APP_NAME__</title>
+<style>
+  body { margin: 0; font: 18px/1.5 -apple-system, system-ui, sans-serif; background: #F6F7F4; color: #1C2328; }
+  main { max-width: 28rem; margin: 14vh auto; padding: 0 1.5rem; text-align: center; }
+  h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
+  p { color: #4A535C; margin: 0 0 1.75rem; }
+  .actions { display: flex; flex-direction: column; gap: .75rem; align-items: center; }
+  button, a.btn { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; width: 100%; max-width: 20rem; font: inherit; font-weight: 600; text-decoration: none; border-radius: 12px; padding: .95rem 1.75rem; min-height: 54px; cursor: pointer; }
+  .primary { color: #fff; background: __ACCENT__; border: 0; }
+  .secondary { color: #1C2328; background: #fff; border: 1px solid #D3D8D3; }
+  .ghost { color: #4A535C; background: transparent; border: 0; font-size: .95rem; font-weight: 500; min-height: 40px; padding: .5rem 1rem; }
+  .hidden { display: none !important; }
+  #msg { margin-top: 1.25rem; min-height: 1.5em; font-size: .95rem; color: #4A535C; }
+</style>
+</head>
+<body>
+<main>
+  <h1>__EMBLEM__ __HOMESTEAD__ invited you to __APP_NAME__</h1>
+  <p>Open this invite in the __APP_NAME__ app to connect on this device. You won't need a password.</p>
+  <div class="actions">
+    <button id="open-app" class="primary hidden" type="button">Open in __APP_NAME__</button>
+    <a id="store-link" class="secondary hidden" rel="noopener noreferrer">Get __APP_NAME__</a>
+    <button id="copy-link" class="secondary" type="button">Copy invite link</button>
+    <button id="open-web" class="ghost hidden" type="button">Open in browser instead</button>
+  </div>
+  <div id="msg" role="status"></div>
+</main>
+<script nonce="__NONCE__">
+  const cfg = __APP_CFG__;
+  const storageKey = "homestead.invite.__INVITE__";
+  let secret = location.hash.slice(1);
+  try {
+    if (secret) sessionStorage.setItem(storageKey, secret);
+    else secret = sessionStorage.getItem(storageKey) || "";
+  } catch {}
+  const base = location.pathname.replace(/(?:\/apps\/[^/]+)?\/i\/[^/]+$/, "");
+  if (location.hash) history.replaceState(null, "", location.pathname);
+  const fullLink = location.origin + base + "/i/__INVITE__" + (secret ? "#" + secret : "");
+  const msg = document.getElementById("msg");
+
+  const openAppBtn = document.getElementById("open-app");
+  const copyBtn = document.getElementById("copy-link");
+  const storeLink = document.getElementById("store-link");
+  const openWebBtn = document.getElementById("open-web");
+
+  if (cfg.url_scheme) {
+    openAppBtn.classList.remove("hidden");
+    openAppBtn.addEventListener("click", () => {
+      if (!secret) {
+        msg.textContent = "This invite link is missing its secret. Ask your family to resend the full link.";
+        return;
+      }
+      msg.textContent = "Opening " + cfg.app_name + "…";
+      location.href = cfg.url_scheme + ":/invite?url=" + encodeURIComponent(fullLink);
+    });
+  } else {
+    copyBtn.classList.remove("secondary");
+    copyBtn.classList.add("primary");
+  }
+
+  const ua = navigator.userAgent || "";
+  const isIos = /iPhone|iPad|iPod/.test(ua);
+  const isAndroid = /Android/.test(ua);
+  const storeUrl = isIos ? (cfg.ios_store_url || cfg.android_store_url)
+    : isAndroid ? (cfg.android_store_url || cfg.ios_store_url)
+    : (cfg.ios_store_url || cfg.android_store_url);
+  if (storeUrl) {
+    storeLink.href = storeUrl;
+    storeLink.classList.remove("hidden");
+  }
+
+  copyBtn.addEventListener("click", async () => {
+    if (!secret) {
+      msg.textContent = "This invite link is missing its secret. Ask your family to resend the full link.";
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(fullLink);
+      msg.textContent = "Invite link copied — paste it in " + cfg.app_name + " to connect.";
+    } catch {
+      msg.textContent = "Copy the link from your message and paste it into " + cfg.app_name + ".";
+    }
+  });
+
+  if (cfg.has_web_pages) {
+    openWebBtn.classList.remove("hidden");
+    openWebBtn.addEventListener("click", async () => {
+      msg.textContent = "Opening…";
+      const device = /iPad/.test(ua) ? "iPad" : /iPhone/.test(ua) ? "iPhone"
+        : /Android/.test(ua) ? "Android phone" : "Web browser";
+      const res = await fetch(base + "/v1/invites/__INVITE__:claim", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-homestead-request": "1" },
+        body: JSON.stringify({ secret, device_name: device, set_cookie: true }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) { msg.textContent = body.detail || "This link no longer works. Ask your family for a new one."; return; }
+      try { sessionStorage.removeItem(storageKey); } catch {}
+      if (body.share) { location.href = base + "/v1/" + body.share + ":open"; } else { location.href = (base || "") + "/"; }
+    });
+  }
+</script>
+</body>
+</html>
+"##;
+
+fn escape_html(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            '&' => "&amp;".to_string(),
+            '"' => "&quot;".to_string(),
+            '\'' => "&#39;".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+fn render_invite_landing(
+    hub: &Hub,
+    invite: &str,
+    expected_app_id: Option<&str>,
 ) -> axum::response::Response {
-    if ids::validate(&invite).is_err() {
+    if ids::validate(invite).is_err() {
         return ApiError(Error::NotFound("no such invite".into())).into_response();
+    }
+    if let Some(aid) = expected_app_id {
+        if ids::validate(aid).is_err() {
+            return ApiError(Error::NotFound("no such invite".into())).into_response();
+        }
     }
     let nonce = ids::random(24);
     let name = hub
@@ -425,16 +553,7 @@ pub async fn landing(
         .ok()
         .flatten()
         .unwrap_or_else(|| "Your family".into());
-    let escaped: String = name
-        .chars()
-        .map(|c| match c {
-            '<' => "&lt;".to_string(),
-            '>' => "&gt;".to_string(),
-            '&' => "&amp;".to_string(),
-            '"' => "&quot;".to_string(),
-            c => c.to_string(),
-        })
-        .collect();
+    let escaped_home = escape_html(&name);
     let emblem = hub
         .store
         .homestead_emblem()
@@ -443,12 +562,46 @@ pub async fn landing(
         .store
         .homestead_accent_color()
         .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
-    let html = LANDING
-        .replace("__EMBLEM__", emblem)
-        .replace("__ACCENT__", accent)
-        .replace("__HOMESTEAD__", &escaped)
-        .replace("__NONCE__", &nonce)
-        .replace("__INVITE__", &invite);
+
+    let landing_info = hub.store.invite_landing_info(invite).ok().flatten();
+    let app_handoff = landing_info.filter(|info| match (&info.app_id, expected_app_id) {
+        (Some(actual), Some(expected)) => actual == expected,
+        (Some(_), None) => true,
+        _ => false,
+    });
+
+    let html = if let Some(info) = app_handoff {
+        let app_name = info
+            .app_display_name
+            .unwrap_or_else(|| "the app".to_string());
+        let escaped_app = escape_html(&app_name);
+        let nl = info.native_links.unwrap_or_default();
+        let cfg_json = json!({
+            "app_name": app_name,
+            "url_scheme": nl.url_scheme,
+            "ios_store_url": nl.ios_store_url,
+            "android_store_url": nl.android_store_url,
+            "has_web_pages": info.has_web_pages,
+        })
+        .to_string()
+        .replace('<', "\\u003c");
+        APP_LANDING
+            .replace("__EMBLEM__", emblem)
+            .replace("__ACCENT__", accent)
+            .replace("__HOMESTEAD__", &escaped_home)
+            .replace("__APP_NAME__", &escaped_app)
+            .replace("__APP_CFG__", &cfg_json)
+            .replace("__NONCE__", &nonce)
+            .replace("__INVITE__", invite)
+    } else {
+        LANDING
+            .replace("__EMBLEM__", emblem)
+            .replace("__ACCENT__", accent)
+            .replace("__HOMESTEAD__", &escaped_home)
+            .replace("__NONCE__", &nonce)
+            .replace("__INVITE__", invite)
+    };
+
     let mut res = Html(html).into_response();
     let h = res.headers_mut();
     let csp = format!(
@@ -463,5 +616,104 @@ pub async fn landing(
         HeaderValue::from_static("no-referrer"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// The page an invite link opens. Claiming waits for a real tap, so link
+/// previews in messaging apps can't use up the invite.
+pub async fn landing(
+    State(hub): State<AppState>,
+    Path(invite): Path<String>,
+) -> axum::response::Response {
+    render_invite_landing(&hub, &invite, None)
+}
+
+/// App-specific invite landing route (`GET /apps/{app_id}/i/{invite}#<secret>`),
+/// giving iOS Universal Links and Android App Links an unambiguous per-app path
+/// when multiple native apps are connected to the same Homestead.
+pub async fn app_invite_landing(
+    State(hub): State<AppState>,
+    Path((app_id, invite)): Path<(String, String)>,
+) -> axum::response::Response {
+    render_invite_landing(&hub, &invite, Some(&app_id))
+}
+
+/// `GET /.well-known/apple-app-site-association` for iOS Universal Links.
+///
+/// Only active (approved or installed) apps with `native_links.ios_app_id` are
+/// published. When one iOS app is active, it claims both `/apps/{app_id}/i/*`
+/// and `/i/*`; when multiple iOS apps are active, each claims its unambiguous
+/// `/apps/{app_id}/i/*` prefix.
+pub async fn apple_app_site_association(State(hub): State<AppState>) -> axum::response::Response {
+    let entries: Vec<(String, String)> = hub
+        .store
+        .all_active_native_links()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(app_id, cfg)| cfg.ios_app_id.map(|ios| (app_id, ios)))
+        .collect();
+    let single_app = entries.len() == 1;
+    let details: Vec<Value> = entries
+        .into_iter()
+        .map(|(app_id, ios_app_id)| {
+            let mut components = vec![json!({
+                "/": format!("/apps/{app_id}/i/*"),
+                "comment": "App-scoped Homestead invite links",
+            })];
+            if single_app {
+                components.push(json!({
+                    "/": "/i/*",
+                    "comment": "Homestead invite links",
+                }));
+            }
+            json!({
+                "appIDs": [ios_app_id],
+                "components": components,
+            })
+        })
+        .collect();
+    let body = json!({
+        "applinks": {
+            "details": details,
+        }
+    });
+    let mut res = axum::Json(body).into_response();
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    res
+}
+
+/// `GET /.well-known/assetlinks.json` for Android App Links.
+///
+/// Only active (approved or installed) apps with both `android_package` and
+/// `android_sha256_cert_fingerprints` are published.
+pub async fn android_asset_links(State(hub): State<AppState>) -> axum::response::Response {
+    let statements: Vec<Value> = hub
+        .store
+        .all_active_native_links()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_app_id, cfg)| {
+            let pkg = cfg.android_package?;
+            if cfg.android_sha256_cert_fingerprints.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "relation": ["delegate_permission/common.handle_all_urls"],
+                "target": {
+                    "namespace": "android_app",
+                    "package_name": pkg,
+                    "sha256_cert_fingerprints": cfg.android_sha256_cert_fingerprints,
+                }
+            }))
+        })
+        .collect();
+    let mut res = axum::Json(statements).into_response();
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
     res
 }

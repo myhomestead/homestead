@@ -166,6 +166,22 @@ pub struct AppConfig {
     /// Optional JSON object declaring the app's `AccessPolicy` (`""` if none).
     #[uniffi(default = "")]
     pub access_policy_json: String,
+    /// Optional JSON object declaring native deep-link metadata (`ios_app_id`,
+    /// `android_package`, `android_sha256_cert_fingerprints`, `url_scheme`,
+    /// `ios_store_url`, `android_store_url`; `""` if none).
+    #[uniffi(default = "")]
+    pub native_links_json: String,
+}
+
+/// Components parsed from a Homestead invite link (Universal Link `/i/{id}#...`,
+/// per-app Universal Link `/apps/{app_id}/i/{id}#...`, or custom-scheme handoff
+/// `<scheme>:/invite?url=...`).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ParsedInviteLink {
+    pub homestead: String,
+    pub invite_id: String,
+    pub app_id: Option<String>,
+    pub secret: String,
 }
 
 /// Result of syncing the app's declared schema with the Homestead.
@@ -492,6 +508,14 @@ pub fn homestead_address(input: String) -> Result<String> {
     }
 }
 
+/// Parses a Homestead invite link (Universal Link `/i/{id}#{secret}`, per-app
+/// Universal Link `/apps/{app_id}/i/{id}#{secret}`, or custom-scheme handoff
+/// `<scheme>:/invite?url=...`).
+#[uniffi::export]
+pub fn parse_invite_link(invite_url: String) -> Result<ParsedInviteLink> {
+    signin::parse_invite_link(&invite_url)
+}
+
 /// Parses and validates `AppConfig::collections_json`.
 pub(crate) fn parse_collections(collections_json: &str) -> Result<Vec<serde_json::Value>> {
     let trimmed = collections_json.trim();
@@ -521,6 +545,20 @@ pub(crate) fn parse_access_policy(access_policy_json: &str) -> Result<Option<ser
         .map_err(|e| invalid(format!("access_policy_json isn't valid JSON: {e}")))?;
     if !parsed.is_object() {
         return Err(invalid("access_policy_json must be a JSON object"));
+    }
+    Ok(Some(parsed))
+}
+
+/// Parses and validates optional `AppConfig::native_links_json`.
+pub(crate) fn parse_native_links(native_links_json: &str) -> Result<Option<serde_json::Value>> {
+    let trimmed = native_links_json.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| invalid(format!("native_links_json isn't valid JSON: {e}")))?;
+    if !parsed.is_object() {
+        return Err(invalid("native_links_json must be a JSON object"));
     }
     Ok(Some(parsed))
 }
@@ -689,6 +727,7 @@ impl Homestead {
         }
         parse_collections(&config.collections_json)?;
         parse_access_policy(&config.access_policy_json)?;
+        parse_native_links(&config.native_links_json)?;
         let cache = Cache::open(&config.data_dir)?;
         let schema_version = config.schema_version;
         Ok(Arc::new(Homestead {
@@ -1494,5 +1533,44 @@ mod tests {
         );
         assert!(build_blob_download_path("blobs/bl1", "giant", "").is_err());
         assert!(build_blob_download_path("blobs/bl1", "thumb", "bmp").is_err());
+    }
+
+    #[test]
+    fn parse_invite_link_supports_direct_per_app_and_custom_scheme_handoff() {
+        let p1 = parse_invite_link("https://ellis.example.com/i/inv_abc#sec123".into()).unwrap();
+        assert_eq!(p1.homestead, "https://ellis.example.com");
+        assert_eq!(p1.invite_id, "inv_abc");
+        assert_eq!(p1.app_id, None);
+        assert_eq!(p1.secret, "sec123");
+
+        let p2 = parse_invite_link(
+            "https://ellis.example.com/apps/family-photos/i/inv_xyz#sec456".into(),
+        )
+        .unwrap();
+        assert_eq!(p2.homestead, "https://ellis.example.com");
+        assert_eq!(p2.invite_id, "inv_xyz");
+        assert_eq!(p2.app_id.as_deref(), Some("family-photos"));
+        assert_eq!(p2.secret, "sec456");
+
+        let p3 = parse_invite_link(
+            "app.familyphotos:/invite?url=https%3A%2F%2Fellis.example.com%2Fapps%2Ffamily-photos%2Fi%2Finv_xyz%23sec456".into(),
+        )
+        .unwrap();
+        assert_eq!(p3, p2);
+
+        let p4 = parse_invite_link(
+            "app.familyphotos://invite?url=http%3A%2F%2Fellis.local%3A8787%2Fi%2Finv_lan%23sec789"
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(p4.homestead, "http://ellis.local:8787");
+        assert_eq!(p4.invite_id, "inv_lan");
+        assert_eq!(p4.app_id, None);
+        assert_eq!(p4.secret, "sec789");
+
+        // Reject missing secret, missing inner url, and nested custom-scheme recursion.
+        assert!(parse_invite_link("https://ellis.example.com/i/inv_abc".into()).is_err());
+        assert!(parse_invite_link("app.familyphotos:/invite?url=app.familyphotos:/invite".into()).is_err());
+        assert!(parse_invite_link("https://ellis.example.com/not-an-invite#sec".into()).is_err());
     }
 }
