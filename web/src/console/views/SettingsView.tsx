@@ -36,6 +36,13 @@ async function copyText(text: string, msg = "Copied to clipboard") {
   }
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1048576).toFixed(1)} MB`;
+  return `${(bytes / 1073741824).toFixed(2)} GB`;
+}
+
 export function SettingsView({ query: _query }: { query?: string }) {
   const { homestead, refreshHomestead } = useHomestead();
   const [loading, setLoading] = useState(true);
@@ -58,6 +65,8 @@ export function SettingsView({ query: _query }: { query?: string }) {
   // Backups
   const [backupSettings, setBackupSettings] = useState<any>(null);
   const [backupDir, setBackupDir] = useState("");
+  const [backupBlobMode, setBackupBlobMode] = useState<"deduplicated" | "db_only">("deduplicated");
+  const [backupRepo, setBackupRepo] = useState<any>(null);
   const [backups, setBackups] = useState<any[]>([]);
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [backingUp, setBackingUp] = useState(false);
@@ -70,7 +79,7 @@ export function SettingsView({ query: _query }: { query?: string }) {
       api<any>("GET", "homestead/inbox-settings").catch(() => null),
       api<any>("GET", "homestead/app-storage-settings").catch(() => null),
       api<any>("GET", "homestead/backup-settings").catch(() => null),
-      api<{ results?: any[] }>("GET", "backups").catch(() => ({ results: [] })),
+      api<{ results?: any[]; repo?: any }>("GET", "backups").catch(() => ({ results: [], repo: null })),
       api<{ results?: any[] }>("GET", "auth-events").catch(() => ({ results: [] })),
     ]);
     if (inboxRes) {
@@ -85,7 +94,9 @@ export function SettingsView({ query: _query }: { query?: string }) {
     if (bkSettings) {
       setBackupSettings(bkSettings);
       setBackupDir(bkSettings.folder || bkSettings.directory || "");
+      setBackupBlobMode(bkSettings.blob_mode === "db_only" ? "db_only" : "deduplicated");
     }
+    setBackupRepo(bkList?.repo || bkSettings?.repo || null);
     setBackups(bkList.results || []);
     setEvents((evRes.results || []).slice(0, 20));
     setLoading(false);
@@ -400,12 +411,84 @@ export function SettingsView({ query: _query }: { query?: string }) {
             </Button>
           </div>
 
+          <div className="space-y-2">
+            <Label>Photos &amp; files in backups</Label>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {[
+                {
+                  value: "deduplicated" as const,
+                  title: "Deduplicated (Recommended)",
+                  desc: "Each photo or file is encrypted once and shared across daily snapshots.",
+                },
+                {
+                  value: "db_only" as const,
+                  title: "Database only",
+                  desc: "Records, settings, and people only — smallest cloud footprint.",
+                },
+              ].map((opt) => {
+                const active = backupBlobMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={async () => {
+                      if (active) return;
+                      setBackupBlobMode(opt.value);
+                      try {
+                        const res = await api<any>("PATCH", "homestead/backup-settings", {
+                          blob_mode: opt.value,
+                        });
+                        setBackupSettings(res || {});
+                        setBackupRepo(res?.repo || backupRepo);
+                        toast.success(
+                          opt.value === "db_only"
+                            ? "Switched to database-only backups"
+                            : "Switched to deduplicated backups (photos included)",
+                        );
+                      } catch (e: any) {
+                        setBackupBlobMode(backupSettings?.blob_mode === "db_only" ? "db_only" : "deduplicated");
+                        toast.error(e?.message || "Could not update backup mode");
+                      }
+                    }}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      active
+                        ? "border-primary bg-accent/50"
+                        : "border-border hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-foreground">{opt.title}</span>
+                      {active && <Badge variant="secondary">Active</Badge>}
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+            {backupRepo && (backupRepo.snapshot_count > 0 || backupRepo.blob_count > 0) && (
+              <p className="text-xs text-muted-foreground">
+                Repository usage:{" "}
+                <strong>
+                  {backupRepo.snapshot_count || 0}{" "}
+                  {backupRepo.snapshot_count === 1 ? "snapshot" : "snapshots"}
+                </strong>{" "}
+                ({formatBytes(backupRepo.snapshot_bytes || 0)})
+                {backupRepo.blob_count > 0
+                  ? ` sharing ${backupRepo.blob_count} deduplicated ${
+                      backupRepo.blob_count === 1 ? "file" : "files"
+                    } (${formatBytes(backupRepo.blob_bytes || 0)})`
+                  : " (no deduplicated files stored)"}
+                .
+              </p>
+            )}
+          </div>
+
           <div className="flex flex-wrap gap-2">
             <Button type="button" disabled={backingUp} onClick={runBackupNow}>
               <RefreshCw className={`mr-1.5 size-4 ${backingUp ? "animate-spin" : ""}`} />
               {backingUp ? "Backing up…" : "Back up now"}
             </Button>
-            {!backupSettings?.has_recovery_key && (
+            {!(backupSettings?.recovery_key_set || backupSettings?.has_recovery_key) && (
               <Button type="button" variant="outline" onClick={createRecoveryKey}>
                 <KeyRound className="mr-1.5 size-4" />
                 Create recovery key
@@ -415,18 +498,36 @@ export function SettingsView({ query: _query }: { query?: string }) {
 
           {backups.length > 0 && (
             <div className="divide-y divide-border rounded-lg border border-border">
-              {backups.slice(0, 5).map((b: any) => (
+              {backups.slice(0, 10).map((b: any) => (
                 <div
                   key={b.name}
-                  className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
                 >
-                  <span className="truncate font-mono text-foreground">{b.name}</span>
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="truncate font-mono text-foreground">{b.name}</span>
+                    {b.blob_mode === "db_only" ? (
+                      <Badge variant="outline">DB only</Badge>
+                    ) : b.format === 2 ? (
+                      <Badge variant="secondary">Deduplicated</Badge>
+                    ) : (
+                      <Badge variant="outline">Portable</Badge>
+                    )}
+                    <span className="text-muted-foreground">
+                      {formatBytes(b.size_bytes || 0)}
+                      {b.format === 2 &&
+                      b.blob_mode !== "db_only" &&
+                      typeof b.blob_count === "number" &&
+                      b.blob_count > 0
+                        ? ` + ${b.blob_count} ${b.blob_count === 1 ? "file" : "files"} (${formatBytes(b.blob_bytes || 0)})`
+                        : ""}
+                    </span>
+                  </div>
                   <a
-                    href={`/v1/backups/${encodeURIComponent(b.name)}`}
+                    href={`/v1/backups/${encodeURIComponent(b.name)}:download`}
                     className="inline-flex items-center gap-1 text-primary hover:underline"
                   >
                     <Download className="size-3.5" />
-                    Download
+                    Download portable
                   </a>
                 </div>
               ))}

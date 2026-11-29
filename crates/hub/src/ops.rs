@@ -2,11 +2,12 @@
 //! shared by the HTTP API and the app runtime so both enforce the same rules.
 //! Writes also fire triggers.
 
+use homestead_core::access::{app_allows_record_verb, RecordVerb, VisibilityFilter};
 use homestead_core::bindings::{self, Binding};
 use homestead_core::{
     Access, Collection, Error, ListParams, ListResult, Principal, Resource, Result, Revision, Role,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::Hub;
 
@@ -93,22 +94,79 @@ fn resolve_target(
     })
 }
 
-fn check_people_write_guard(who: &Principal, target_collection: &str, access: Access) -> Result<()> {
-    if target_collection == "people" && access != Access::Read {
-        if let Principal::App {
-            person: Some((_, role)),
-            ..
-        } = who
-        {
-            if *role != Role::Admin {
+fn check_app_scope(who: &Principal, scope_collection: &str, verb: RecordVerb) -> Result<()> {
+    match who {
+        Principal::App { scopes, .. } => {
+            if !app_allows_record_verb(scopes, scope_collection, verb) {
+                let word = match verb {
+                    RecordVerb::Read => "read",
+                    RecordVerb::Extend => "extend",
+                    RecordVerb::Share => "share",
+                    _ => "write",
+                };
                 return Err(Error::PermissionDenied(format!(
-                    "{} can't change people",
+                    "{} can't {word} {scope_collection}",
                     who.path()
                 )));
             }
+            Ok(())
         }
+        Principal::Share { .. } => Err(Error::PermissionDenied(
+            "shared pages can't access records directly".into(),
+        )),
+        Principal::Person { .. } => Ok(()),
+    }
+}
+
+fn check_people_write_guard(who: &Principal, target_collection: &str, verb: RecordVerb) -> Result<()> {
+    if target_collection == "people"
+        && verb != RecordVerb::Read
+        && who.acting_role().is_some_and(|r| r != Role::Admin)
+    {
+        return Err(Error::PermissionDenied(format!(
+            "{} can't change people",
+            who.path()
+        )));
     }
     Ok(())
+}
+
+/// Minimal privacy projection on `people` records for `guest` callers:
+/// keeps only `display_name` in `data` and strips `email`, `phone`, `role`, `ext`, `created_by`.
+pub(crate) fn project_guest_person(who: &Principal, mut res: Resource) -> Resource {
+    if res.collection == "people" && who.acting_role() == Some(Role::Guest) {
+        let mut minimal = Map::new();
+        if let Some(name) = res.data.remove("display_name") {
+            minimal.insert("display_name".into(), name);
+        }
+        res.data = minimal;
+        res.created_by = None;
+    }
+    res
+}
+
+/// Strips sensitive fields on a `people` JSON snapshot for `guest` callers.
+pub(crate) fn project_guest_person_snapshot(who: &Principal, mut snap: Value) -> Value {
+    if who.acting_role() != Some(Role::Guest) {
+        return snap;
+    }
+    if let Some(obj) = snap.as_object_mut() {
+        obj.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "path" | "id" | "owner" | "display_name" | "create_time" | "update_time" | "delete_time" | "etag"
+            )
+        });
+    }
+    snap
+}
+
+fn access_to_verb(access: Access) -> RecordVerb {
+    match access {
+        Access::Read => RecordVerb::Read,
+        Access::Extend => RecordVerb::Extend,
+        Access::Write => RecordVerb::Update,
+    }
 }
 
 fn visible_raw(
@@ -117,10 +175,11 @@ fn visible_raw(
     resolved: &ResolvedTarget,
     collection: &str,
     id: &str,
-    access: Access,
+    verb: RecordVerb,
+    schema_version: Option<u32>,
 ) -> Result<Resource> {
-    who.check(access, &resolved.scope_collection, None)?;
-    check_people_write_guard(who, &resolved.target_collection, access)?;
+    check_app_scope(who, &resolved.scope_collection, verb)?;
+    check_people_write_guard(who, &resolved.target_collection, verb)?;
     let res = hub.store.get_with_js(
         &resolved.target_collection,
         id,
@@ -134,11 +193,38 @@ fn visible_raw(
             return Err(Error::NotFound(format!("{collection}/{id} not found")));
         }
     }
+    let can_read = hub.store.authorize_record(
+        who,
+        &resolved.target_collection,
+        &resolved.scope_collection,
+        &res,
+        RecordVerb::Read,
+        schema_version,
+    )?;
+    if !can_read {
+        return Err(Error::NotFound(format!("{collection}/{id} not found")));
+    }
+    if verb != RecordVerb::Read {
+        let can_verb = hub.store.authorize_record(
+            who,
+            &resolved.target_collection,
+            &resolved.scope_collection,
+            &res,
+            verb,
+            schema_version,
+        )?;
+        if !can_verb {
+            return Err(Error::PermissionDenied(format!(
+                "{} doesn't have permission for that action on {collection}/{id}",
+                who.path()
+            )));
+        }
+    }
     Ok(res)
 }
 
-fn maybe_project(resolved: &ResolvedTarget, res: Resource) -> Resource {
-    match &resolved.binding {
+fn maybe_project(resolved: &ResolvedTarget, who: &Principal, res: Resource) -> Resource {
+    let projected = match &resolved.binding {
         Some(binding) => bindings::project_record(
             binding,
             &resolved.app_namespace,
@@ -146,12 +232,13 @@ fn maybe_project(resolved: &ResolvedTarget, res: Resource) -> Resource {
             resolved.app_schema.as_ref(),
         ),
         None => res,
-    }
+    };
+    project_guest_person(who, projected)
 }
 
 /// Reads a record the caller may use. Records owned by someone the caller
-/// can't see (or outside an active binding's filter) answer "not found", so
-/// their existence doesn't leak.
+/// can't see (or outside an active binding's filter or grants) answer "not found",
+/// so their existence doesn't leak.
 pub fn visible(
     hub: &Hub,
     who: &Principal,
@@ -171,11 +258,19 @@ pub fn visible_with_version(
     schema_version: Option<u32>,
 ) -> Result<Resource> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
-    let raw = visible_raw(hub, who, &resolved, collection, id, access)?;
+    let raw = visible_raw(
+        hub,
+        who,
+        &resolved,
+        collection,
+        id,
+        access_to_verb(access),
+        schema_version,
+    )?;
     if access == Access::Read {
         note(hub, who, &resolved.target_collection, false);
     }
-    Ok(maybe_project(&resolved, raw))
+    Ok(maybe_project(&resolved, who, raw))
 }
 
 /// Counts what apps and guests read and change, for the access log.
@@ -211,9 +306,38 @@ pub fn list_with_version(
     schema_version: Option<u32>,
 ) -> Result<ListResult> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
-    who.check(Access::Read, &resolved.scope_collection, None)?;
+    check_app_scope(who, &resolved.scope_collection, RecordVerb::Read)?;
+    let vis = hub.store.list_visibility_filter(
+        who,
+        &resolved.target_collection,
+        &resolved.scope_collection,
+        schema_version,
+    )?;
+    if vis == VisibilityFilter::None {
+        if matches!(who, Principal::Person { role: Role::Guest, .. }) {
+            return Err(Error::PermissionDenied(
+                "guests only see resources shared with them".into(),
+            ));
+        }
+        if matches!(who, Principal::App { person: Some((_, Role::Guest)), .. })
+            && !hub.store.has_any_app_grant(who)?
+        {
+            return Err(Error::PermissionDenied(
+                "you do not have access to this app's records".into(),
+            ));
+        }
+        if resolved.target_collection != "people" {
+            hub.store.collection(&resolved.target_collection)?;
+        }
+        note(hub, who, &resolved.target_collection, false);
+        return Ok(ListResult {
+            results: Vec::new(),
+            next_page_token: None,
+        });
+    }
     note(hub, who, &resolved.target_collection, false);
     params.owners = who.visible_owners();
+    params.visibility = vis;
     if let Some(ref binding) = resolved.binding {
         params.filter = bindings::translate_filter(
             binding,
@@ -245,7 +369,6 @@ pub fn list_with_version(
         &params,
         Some(&crate::runtime::eval_pure_compute),
     )?;
-
     // Hybrid semantic + FTS5 Reciprocal Rank Fusion when `embed` tier is active (Task 29)
     if let Some(ref query) = search_q {
         if matches!(search_mode.as_str(), "auto" | "hybrid" | "semantic") {
@@ -281,7 +404,19 @@ pub fn list_with_version(
                                     id,
                                     Some(&crate::runtime::eval_pure_compute),
                                 ) {
-                                    if rec.delete_time.is_none() {
+                                    let allowed = rec.delete_time.is_none()
+                                        && hub
+                                            .store
+                                            .authorize_record(
+                                                who,
+                                                c,
+                                                &resolved.scope_collection,
+                                                &rec,
+                                                RecordVerb::Read,
+                                                schema_version,
+                                            )
+                                            .unwrap_or(false);
+                                    if allowed {
                                         merged.push(rec);
                                     }
                                 }
@@ -294,11 +429,13 @@ pub fn list_with_version(
         }
     }
 
-    if resolved.binding.is_some() {
+    let needs_guest_proj =
+        resolved.target_collection == "people" && who.acting_role() == Some(Role::Guest);
+    if resolved.binding.is_some() || needs_guest_proj {
         res.results = res
             .results
             .into_iter()
-            .map(|r| maybe_project(&resolved, r))
+            .map(|r| maybe_project(&resolved, who, r))
             .collect();
     }
     Ok(res)
@@ -328,6 +465,7 @@ pub fn create_with_version(
 const OUTPUT_ONLY_KEYS: &[&str] = &[
     "path",
     "id",
+    "created_by",
     "create_time",
     "update_time",
     "delete_time",
@@ -367,6 +505,7 @@ fn candidate_for_create(
         collection: target_collection.to_string(),
         id: id.unwrap_or("").to_string(),
         owner: owner.to_string(),
+        created_by: None,
         data,
         revision: 1,
         create_time: now.clone(),
@@ -446,35 +585,56 @@ pub fn create_with_version_and_depth(
         .and_then(Value::as_str)
         .unwrap_or("household")
         .to_string();
-    who.check(Access::Write, &resolved.scope_collection, Some(&owner))?;
-    check_people_write_guard(who, &resolved.target_collection, Access::Write)?;
+    check_app_scope(who, &resolved.scope_collection, RecordVerb::Create)?;
+    check_people_write_guard(who, &resolved.target_collection, RecordVerb::Create)?;
+    if !who.can_see_owner(&owner) {
+        return Err(Error::PermissionDenied(format!(
+            "{} can't write records owned by \"{owner}\"",
+            who.path()
+        )));
+    }
     who.check_ext(&translated)?;
+    let candidate = candidate_for_create(
+        &resolved.target_collection,
+        id,
+        &owner,
+        &translated,
+        resolved.target_schema.as_ref(),
+    )?;
+    if !hub.store.authorize_create(
+        who,
+        &resolved.target_collection,
+        &resolved.scope_collection,
+        &candidate.data,
+        &owner,
+        schema_version,
+    )? {
+        return Err(Error::PermissionDenied(format!(
+            "{} doesn't have permission to create in \"{collection}\"",
+            who.path()
+        )));
+    }
     if let Some(ref binding) = resolved.binding {
-        if has_binding_filter(binding) {
-            let candidate = candidate_for_create(
-                &resolved.target_collection,
-                id,
-                &owner,
-                &translated,
-                resolved.target_schema.as_ref(),
-            )?;
-            if !bindings::record_matches_binding(binding, &candidate)? {
-                return Err(Error::PermissionDenied(format!(
-                    "{} cannot create a record outside its binding filter for \"{}\"",
-                    who.path(),
-                    binding.app_collection
-                )));
-            }
+        if has_binding_filter(binding) && !bindings::record_matches_binding(binding, &candidate)? {
+            return Err(Error::PermissionDenied(format!(
+                "{} cannot create a record outside its binding filter for \"{}\"",
+                who.path(),
+                binding.app_collection
+            )));
         }
     }
-    let res = hub
-        .store
-        .create(&resolved.target_collection, id, translated, &who.path())?;
+    let res = hub.store.create_as(
+        &resolved.target_collection,
+        id,
+        translated,
+        &who.path(),
+        who.acting_person().as_deref(),
+    )?;
     note(hub, who, &resolved.target_collection, true);
     maybe_index_embedding(hub, who, &res);
     hub.runtime
         .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
-    Ok(maybe_project(&resolved, res))
+    Ok(maybe_project(&resolved, who, res))
 }
 
 fn embedding_text_for(res: &Resource) -> String {
@@ -580,44 +740,61 @@ pub fn update_with_version_and_depth(
     let only_ext = translated
         .as_object()
         .is_some_and(|o| o.keys().all(|k| k == "ext"));
-    let access = if only_ext {
-        Access::Extend
+    let verb = if only_ext {
+        RecordVerb::Extend
     } else {
-        Access::Write
+        RecordVerb::Update
     };
-    let current = visible_raw(hub, who, &resolved, collection, id, access)?;
+    let current = visible_raw(hub, who, &resolved, collection, id, verb, schema_version)?;
     who.check_ext(&translated)?;
     if let Some(owner) = translated.get("owner").and_then(Value::as_str) {
-        who.check(Access::Write, &resolved.scope_collection, Some(owner))?;
-    }
-    if let Some(ref binding) = resolved.binding {
-        if has_binding_filter(binding) {
-            let candidate =
-                candidate_for_update(&current, &translated, resolved.target_schema.as_ref())?;
-            if !bindings::record_matches_binding(binding, &candidate)? {
-                return Err(Error::PermissionDenied(format!(
-                    "{} cannot update {collection}/{id} outside its binding filter for \"{}\"",
-                    who.path(),
-                    binding.app_collection
-                )));
-            }
+        if !who.can_see_owner(owner) {
+            return Err(Error::PermissionDenied(format!(
+                "{} can't assign owner \"{owner}\"",
+                who.path()
+            )));
         }
     }
-    let res =
-        hub.store
-            .update_with_js(
-                &resolved.target_collection,
-                id,
-                translated,
-                if_match,
-                &who.path(),
-                Some(&crate::runtime::eval_pure_compute),
-            )?;
+    let candidate =
+        candidate_for_update(&current, &translated, resolved.target_schema.as_ref())?;
+    if !only_ext
+        && !hub.store.authorize_reparent(
+            who,
+            &resolved.target_collection,
+            &resolved.scope_collection,
+            &current,
+            &candidate.data,
+            schema_version,
+        )?
+    {
+        return Err(Error::PermissionDenied(format!(
+            "{} cannot move {collection}/{id} into a destination without create permission",
+            who.path()
+        )));
+    }
+    if let Some(ref binding) = resolved.binding {
+        if has_binding_filter(binding) && !bindings::record_matches_binding(binding, &candidate)? {
+            return Err(Error::PermissionDenied(format!(
+                "{} cannot update {collection}/{id} outside its binding filter for \"{}\"",
+                who.path(),
+                binding.app_collection
+            )));
+        }
+    }
+    let res = hub.store.update_with_js_as(
+        &resolved.target_collection,
+        id,
+        translated,
+        if_match,
+        &who.path(),
+        who.acting_person().as_deref(),
+        Some(&crate::runtime::eval_pure_compute),
+    )?;
     note(hub, who, &resolved.target_collection, true);
     maybe_index_embedding(hub, who, &res);
     hub.runtime
         .record_changed_at_depth(hub, "update", &res, who, trigger_depth);
-    Ok(maybe_project(&resolved, res))
+    Ok(maybe_project(&resolved, who, res))
 }
 
 pub fn delete(
@@ -651,14 +828,26 @@ pub fn delete_with_version_and_depth(
     trigger_depth: u8,
 ) -> Result<Resource> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
-    visible_raw(hub, who, &resolved, collection, id, Access::Write)?;
-    let res = hub
-        .store
-        .delete(&resolved.target_collection, id, if_match, &who.path())?;
+    visible_raw(
+        hub,
+        who,
+        &resolved,
+        collection,
+        id,
+        RecordVerb::Delete,
+        schema_version,
+    )?;
+    let res = hub.store.delete_as(
+        &resolved.target_collection,
+        id,
+        if_match,
+        &who.path(),
+        who.acting_person().as_deref(),
+    )?;
     note(hub, who, &resolved.target_collection, true);
     hub.runtime
         .record_changed_at_depth(hub, "delete", &res, who, trigger_depth);
-    Ok(maybe_project(&resolved, res))
+    Ok(maybe_project(&resolved, who, res))
 }
 
 pub fn undelete(
@@ -692,14 +881,26 @@ pub fn undelete_with_version_and_depth(
     trigger_depth: u8,
 ) -> Result<Resource> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
-    visible_raw(hub, who, &resolved, collection, id, Access::Write)?;
-    let res = hub
-        .store
-        .undelete(&resolved.target_collection, id, if_match, &who.path())?;
+    visible_raw(
+        hub,
+        who,
+        &resolved,
+        collection,
+        id,
+        RecordVerb::Delete,
+        schema_version,
+    )?;
+    let res = hub.store.undelete_as(
+        &resolved.target_collection,
+        id,
+        if_match,
+        &who.path(),
+        who.acting_person().as_deref(),
+    )?;
     note(hub, who, &resolved.target_collection, true);
     hub.runtime
         .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
-    Ok(maybe_project(&resolved, res))
+    Ok(maybe_project(&resolved, who, res))
 }
 
 pub fn revisions_with_version(
@@ -710,10 +911,25 @@ pub fn revisions_with_version(
     schema_version: Option<u32>,
 ) -> Result<Vec<Revision>> {
     let resolved = resolve_target(hub, who, collection, schema_version)?;
-    visible_raw(hub, who, &resolved, collection, id, Access::Read)?;
+    visible_raw(
+        hub,
+        who,
+        &resolved,
+        collection,
+        id,
+        RecordVerb::Read,
+        schema_version,
+    )?;
     note(hub, who, &resolved.target_collection, false);
-    let revisions = hub.store.revisions(&resolved.target_collection, id)?;
+    let mut revisions = hub.store.revisions(&resolved.target_collection, id)?;
+    let guest_people =
+        resolved.target_collection == "people" && who.acting_role() == Some(Role::Guest);
     let Some(ref binding) = resolved.binding else {
+        if guest_people {
+            for rev in &mut revisions {
+                rev.snapshot = project_guest_person_snapshot(who, rev.snapshot.clone());
+            }
+        }
         return Ok(revisions);
     };
     let mut out = Vec::with_capacity(revisions.len());
@@ -728,15 +944,48 @@ pub fn revisions_with_version(
             rev.snapshot,
             resolved.app_schema.as_ref(),
         );
+        if guest_people {
+            rev.snapshot = project_guest_person_snapshot(who, rev.snapshot);
+        }
         out.push(rev);
     }
     Ok(out)
 }
 
-fn can_mutate_link_endpoint(who: &Principal, resolved: &ResolvedTarget) -> bool {
-    let has_scope = who.can(Access::Write, &resolved.scope_collection)
-        || who.can(Access::Extend, &resolved.scope_collection);
-    has_scope && check_people_write_guard(who, &resolved.target_collection, Access::Write).is_ok()
+fn can_mutate_link_record(
+    hub: &Hub,
+    who: &Principal,
+    resolved: &ResolvedTarget,
+    record: Option<&Resource>,
+    schema_version: Option<u32>,
+) -> Result<bool> {
+    if check_people_write_guard(who, &resolved.target_collection, RecordVerb::Update).is_err() {
+        return Ok(false);
+    }
+    match record {
+        Some(rec) => Ok(hub.store.authorize_record(
+            who,
+            &resolved.target_collection,
+            &resolved.scope_collection,
+            rec,
+            RecordVerb::Update,
+            schema_version,
+        )? || hub.store.authorize_record(
+            who,
+            &resolved.target_collection,
+            &resolved.scope_collection,
+            rec,
+            RecordVerb::Extend,
+            schema_version,
+        )?),
+        None => Ok(who.is_admin()
+            || matches!(
+                who,
+                Principal::App { scopes, person: None, .. }
+                    if app_allows_record_verb(scopes, &resolved.scope_collection, RecordVerb::Update)
+                        || app_allows_record_verb(scopes, &resolved.scope_collection, RecordVerb::Extend)
+            )),
+    }
 }
 
 /// Creates a cross-record link, resolving app-local collection paths through
@@ -758,9 +1007,27 @@ pub fn link_create_with_version(
     let from_res = resolve_target(hub, who, from_coll, schema_version)?;
     let to_res = resolve_target(hub, who, to_coll, schema_version)?;
 
-    visible_raw(hub, who, &from_res, from_coll, from_id, Access::Read)?;
-    visible_raw(hub, who, &to_res, to_coll, to_id, Access::Read)?;
-    if !can_mutate_link_endpoint(who, &from_res) && !can_mutate_link_endpoint(who, &to_res) {
+    let from_rec = visible_raw(
+        hub,
+        who,
+        &from_res,
+        from_coll,
+        from_id,
+        RecordVerb::Read,
+        schema_version,
+    )?;
+    let to_rec = visible_raw(
+        hub,
+        who,
+        &to_res,
+        to_coll,
+        to_id,
+        RecordVerb::Read,
+        schema_version,
+    )?;
+    if !can_mutate_link_record(hub, who, &from_res, Some(&from_rec), schema_version)?
+        && !can_mutate_link_record(hub, who, &to_res, Some(&to_rec), schema_version)?
+    {
         return Err(Error::PermissionDenied(format!(
             "{} needs write or extend permission on \"{from_coll}\" or \"{to_coll}\" to create links",
             who.path()
@@ -797,19 +1064,18 @@ pub fn link_delete_with_version(
     let from_res = resolve_target(hub, who, from_coll, schema_version)?;
     let to_res = resolve_target(hub, who, to_coll, schema_version)?;
 
-    who.check(Access::Read, &from_res.scope_collection, None)?;
-    who.check(Access::Read, &to_res.scope_collection, None)?;
-    if !can_mutate_link_endpoint(who, &from_res) && !can_mutate_link_endpoint(who, &to_res) {
-        return Err(Error::PermissionDenied(format!(
-            "{} needs write or extend permission on \"{from_coll}\" or \"{to_coll}\" to delete links",
-            who.path()
-        )));
-    }
+    check_app_scope(who, &from_res.scope_collection, RecordVerb::Read)?;
+    check_app_scope(who, &to_res.scope_collection, RecordVerb::Read)?;
+    let mut from_rec_opt = None;
+    let mut to_rec_opt = None;
     // If either endpoint still exists, ensure it's visible to the caller.
-    for (res, coll, id) in [
+    for (idx, (res, coll, id)) in [
         (&from_res, from_coll, from_id),
         (&to_res, to_coll, to_id),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if let Ok(rec) = hub.store.get(&res.target_collection, id) {
             if !who.can_see_owner(&rec.owner) {
                 return Err(Error::NotFound(format!("{coll}/{id} not found")));
@@ -819,7 +1085,30 @@ pub fn link_delete_with_version(
                     return Err(Error::NotFound(format!("{coll}/{id} not found")));
                 }
             }
+            if !hub.store.authorize_record(
+                who,
+                &res.target_collection,
+                &res.scope_collection,
+                &rec,
+                RecordVerb::Read,
+                schema_version,
+            )? {
+                return Err(Error::NotFound(format!("{coll}/{id} not found")));
+            }
+            if idx == 0 {
+                from_rec_opt = Some(rec);
+            } else {
+                to_rec_opt = Some(rec);
+            }
         }
+    }
+    if !can_mutate_link_record(hub, who, &from_res, from_rec_opt.as_ref(), schema_version)?
+        && !can_mutate_link_record(hub, who, &to_res, to_rec_opt.as_ref(), schema_version)?
+    {
+        return Err(Error::PermissionDenied(format!(
+            "{} needs write or extend permission on \"{from_coll}\" or \"{to_coll}\" to delete links",
+            who.path()
+        )));
     }
 
     let canonical_from = format!("{}/{from_id}", from_res.target_collection);
@@ -855,7 +1144,18 @@ fn project_link_endpoint(
                 .collect();
             if !matching_bindings.is_empty() {
                 for b in matching_bindings {
-                    if !who.can(Access::Read, &b.app_collection) {
+                    if !hub
+                        .store
+                        .authorize_record(
+                            who,
+                            target_coll,
+                            &b.app_collection,
+                            &rec,
+                            RecordVerb::Read,
+                            None,
+                        )
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     if bindings::record_matches_binding(b, &rec).unwrap_or(false) {
@@ -867,13 +1167,21 @@ fn project_link_endpoint(
             if all_bound_app_colls.contains(target_coll) {
                 return None;
             }
-            if !who.can(Access::Read, target_coll) {
+            if !hub
+                .store
+                .authorize_record(who, target_coll, target_coll, &rec, RecordVerb::Read, None)
+                .unwrap_or(false)
+            {
                 return None;
             }
             Some(raw_path.to_string())
         }
         _ => {
-            if !who.can(Access::Read, target_coll) {
+            if !hub
+                .store
+                .authorize_record(who, target_coll, target_coll, &rec, RecordVerb::Read, None)
+                .unwrap_or(false)
+            {
                 return None;
             }
             Some(raw_path.to_string())
@@ -894,7 +1202,15 @@ pub fn link_list_with_version(
 ) -> Result<Value> {
     let (coll, id) = split_path(path)?;
     let resolved = resolve_target(hub, who, coll, schema_version)?;
-    visible_raw(hub, who, &resolved, coll, id, Access::Read)?;
+    visible_raw(
+        hub,
+        who,
+        &resolved,
+        coll,
+        id,
+        RecordVerb::Read,
+        schema_version,
+    )?;
     note(hub, who, &resolved.target_collection, false);
 
     let canonical = format!("{}/{id}", resolved.target_collection);

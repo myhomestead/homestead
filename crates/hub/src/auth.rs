@@ -132,6 +132,10 @@ pub struct Hub {
     runtime_handle: std::sync::OnceLock<(axum::Router, std::path::PathBuf)>,
     pub store: Store,
     pub runtime: crate::runtime::Runtime,
+    /// Bounds concurrent CPU-intensive media variant derivations (image/HEIC/video).
+    pub media_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Serializes backup writes + pruning/GC on this hub.
+    pub(crate) backup_lock: Mutex<()>,
     limiter: Limiter,
     local_origin: Mutex<String>,
     lan_info: Mutex<Option<(std::net::Ipv4Addr, u16)>>,
@@ -177,6 +181,8 @@ impl Hub {
             me: std::sync::OnceLock::new(),
             runtime_handle: std::sync::OnceLock::new(),
             runtime: crate::runtime::Runtime::default(),
+            media_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
+            backup_lock: Mutex::new(()),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
             front_door_policy: Default::default(),
@@ -1119,6 +1125,14 @@ pub async fn get_session(
                 "extensions": extensions,
                 "acting_for": person.as_ref().map(|(p, _)| format!("people/{p}")),
             });
+            if let Some((pid, role)) = person {
+                v["acting_for_role"] = json!(role);
+                if let Ok(rec) = hub.store.get("people", pid) {
+                    if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
+                        v["acting_for_display_name"] = name.into();
+                    }
+                }
+            }
             if let Some(standing) = crate::appclients::standing(&hub, &who) {
                 v["household_approval"] = standing;
             }
@@ -1569,6 +1583,10 @@ fn app_json(
                     .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             }
         }
+        if let Some(policy) = hub.store.app_access_policy(&app.id, None)? {
+            out["access"] = serde_json::to_value(policy)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+        }
         if app.version.is_some() {
             if let Ok(status) = hub.store.app_disk_status(&app.id) {
                 out["disk_path"] = status.disk_path.clone().into();
@@ -1871,6 +1889,10 @@ pub async fn app_method(
             authorize_sync_schema(&hub, &who, id)?;
             None
         }
+        (_, Some((id, "inviteGuest"))) => {
+            authorize_invite_guest(&hub, &who, id)?;
+            None
+        }
         _ => {
             who.require_admin()?;
             None
@@ -1902,6 +1924,7 @@ pub async fn app_method(
             crate::pages::refresh_app_ide_files(&hub, id);
             Ok(res)
         }
+        Some((id, "inviteGuest")) => invite_guest(&hub, &who, id, &body),
         Some((id, "previewSyncFromDisk")) => ok_json(hub.store.preview_sync_from_disk(id)?),
         Some((id, "syncFromDisk")) => {
             let resolutions: std::collections::HashMap<
@@ -1996,6 +2019,8 @@ struct SyncSchemaRequest {
     schema_version: u32,
     #[serde(default)]
     collections: Vec<homestead_core::Collection>,
+    #[serde(default)]
+    access: Option<homestead_core::access::AccessPolicy>,
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
@@ -2112,7 +2137,12 @@ fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult 
         }
     }
 
+    if let Some(ref pol) = req.access {
+        pol.validate(&normalized)?;
+    }
+
     let old_schema = hub.store.app_schema(id, None)?;
+    let old_policy = hub.store.app_access_policy(id, None)?;
     let current_version = old_schema.as_ref().map(|s| s.schema_version).unwrap_or(0);
     let old_collections = old_schema
         .as_ref()
@@ -2126,11 +2156,29 @@ fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult 
         ))));
     }
 
-    let diff = homestead_core::bindings::classify_schema_diff(
+    let mut diff = homestead_core::bindings::classify_schema_diff(
         old_collections,
         &normalized,
         &existing_household,
     );
+    if req.access.is_some() {
+        let (pol_tier, pol_changes) = homestead_core::access::AccessPolicy::classify_diff(
+            old_policy.as_ref(),
+            req.access.as_ref(),
+        );
+        diff.changes.extend(pol_changes);
+        diff.tier = match (diff.tier, pol_tier) {
+            (homestead_core::EvolutionTier::Breaking, _)
+            | (_, homestead_core::EvolutionTier::Breaking) => {
+                homestead_core::EvolutionTier::Breaking
+            }
+            (homestead_core::EvolutionTier::Additive, _)
+            | (_, homestead_core::EvolutionTier::Additive) => {
+                homestead_core::EvolutionTier::Additive
+            }
+            _ => homestead_core::EvolutionTier::Unchanged,
+        };
+    }
 
     match diff.tier {
         homestead_core::EvolutionTier::Unchanged => {
@@ -2159,6 +2207,10 @@ fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult 
                 &app_ns,
                 &who.path(),
             )?;
+            if let Some(ref pol) = req.access {
+                hub.store
+                    .save_app_access_policy(id, req.schema_version, pol)?;
+            }
             let summary: String = diff
                 .changes
                 .iter()
@@ -2201,6 +2253,7 @@ fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult 
                         changes: diff.changes.clone(),
                         bindings: Vec::new(),
                         collection_resolutions: std::collections::HashMap::new(),
+                        access: req.access.clone(),
                     };
                     let preview = hub.store.preview_schema_migration(&payload)?;
                     let payload_val = serde_json::to_value(&payload)
@@ -2271,43 +2324,48 @@ fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult 
     }
 }
 
-// Invites
-
-pub async fn list_invites(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    ok_json(json!({"results": hub.store.invites()?}))
+fn authorize_invite_guest(
+    hub: &Hub,
+    who: &Principal,
+    id: &str,
+) -> std::result::Result<(), ApiError> {
+    if who.is_admin() {
+        hub.store.app(id)?;
+        return Ok(());
+    }
+    let Principal::App {
+        id: app,
+        scopes,
+        person: Some((_, Role::Admin)),
+        ..
+    } = who
+    else {
+        return Err(ApiError(Error::PermissionDenied(
+            "only admins or apps with invites:create_guest acting for an admin can invite guests"
+                .into(),
+        )));
+    };
+    if app != id {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{app} cannot invite guests for apps/{id}"
+        ))));
+    }
+    if !scopes.iter().any(|s| s == "invites:create_guest") {
+        return Err(ApiError(Error::PermissionDenied(format!(
+            "apps/{id} does not have the invites:create_guest permission"
+        ))));
+    }
+    hub.store.app(id)?;
+    Ok(())
 }
 
-/// Makes an invite and returns its link. The link holds the secret after
-/// `#`, which browsers never send to a server, and it's shown only once.
-pub async fn create_invite(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let body = crate::parse_json(&body)?;
-    let max_devices = body.get("max_devices").and_then(Value::as_i64);
-    let (invite, secret) = hub
-        .store
-        .create_invite(field(&body, "person")?, max_devices)?;
-    if let Some(share) = body.get("share").and_then(Value::as_str) {
-        let sid = share
-            .strip_prefix("shares/")
-            .ok_or_else(|| ApiError(Error::invalid("share must look like shares/<id>")))?;
-        let s = hub.store.share(sid)?;
-        if !s.people.contains(&invite.person) {
-            return Err(ApiError(Error::invalid(format!(
-                "{share} isn't shared with {}",
-                invite.person
-            ))));
-        }
-        hub.store.set_invite_share(&invite.id, share)?;
-    }
-    hub.store
-        .log_auth(&who.path(), "invite.create", &invite.person)?;
+fn invite_response_json(
+    hub: &Hub,
+    invite: &homestead_core::auth::Invite,
+    secret: &str,
+) -> Result<Value, ApiError> {
     let mut out =
-        serde_json::to_value(&invite).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+        serde_json::to_value(invite).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
     let origin = hub.origin();
     let link = format!("{origin}/i/{}#{}", invite.id, secret);
     if let Ok(code) = qrcode::QrCode::new(link.as_bytes()) {
@@ -2347,7 +2405,272 @@ pub async fn create_invite(
         }
     }
     out["secret"] = secret.into();
-    ok_json(out)
+    Ok(out)
+}
+
+fn invite_guest(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult {
+    if let Some(role) = body.get("role").and_then(Value::as_str) {
+        if role != "guest" {
+            return Err(ApiError(Error::invalid(
+                "inviteGuest can only create or invite people with role \"guest\"",
+            )));
+        }
+    }
+    let app = hub.store.app(id)?;
+    let bindings = hub.store.active_bindings_for_app(id, None)?;
+    let bound_targets: std::collections::HashSet<String> = bindings
+        .iter()
+        .map(|b| b.target_collection.clone())
+        .collect();
+
+    // 1. Resolve existing person OR create a new `role: "guest"` person.
+    let person_rec = if let Some(existing) = body
+        .get("person")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pid = existing
+            .strip_prefix("people/")
+            .ok_or_else(|| ApiError(Error::invalid("person must look like people/<id>")))?;
+        let rec = hub.store.get("people", pid)?;
+        if rec.delete_time.is_some() {
+            return Err(ApiError(Error::NotFound(format!("{existing} not found"))));
+        }
+        rec
+    } else {
+        let display_name = field(body, "display_name")?;
+        let req_id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        hub.store.create_as(
+            "people",
+            req_id,
+            json!({ "display_name": display_name, "role": "guest" }),
+            &who.path(),
+            who.acting_person().as_deref(),
+        )?
+    };
+    let person_path = person_rec.path();
+
+    // 2. Optional group memberships.
+    let groups: Vec<String> = match body.get("groups") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+            ApiError(Error::invalid(
+                "groups must be a list of groups/<id> strings",
+            ))
+        })?,
+    };
+    for g in &groups {
+        let gid = g
+            .strip_prefix("groups/")
+            .ok_or_else(|| ApiError(Error::invalid("group path must look like groups/<id>")))?;
+        hub.store.add_group_member(
+            gid,
+            &person_path,
+            &who.path(),
+            who.acting_person().as_deref(),
+        )?;
+    }
+
+    // 3. Upsert app-level access grant & per-person capability defaults.
+    let app_capabilities: std::collections::BTreeMap<String, bool> =
+        match body.get("app_capabilities") {
+            None | Some(Value::Null) => std::collections::BTreeMap::new(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                ApiError(Error::invalid(format!(
+                    "app_capabilities must be a map of booleans: {e}"
+                )))
+            })?,
+        };
+    let granted_by = who.acting_person().unwrap_or_else(|| who.path());
+    let mut created_grants = Vec::new();
+    let app_grant = hub.store.upsert_grant(
+        homestead_core::access::NewGrant {
+            grantee: person_path.clone(),
+            target: format!("apps/{id}"),
+            app: Some(format!("apps/{id}")),
+            role: homestead_core::access::ROLE_APP_ACCESS.to_string(),
+            capabilities: app_capabilities,
+            expire_time: None,
+        },
+        &granted_by,
+        &who.path(),
+    )?;
+    created_grants.push(app_grant);
+
+    // 4. Optional initial container/collection grants (bounded strictly to this app's collections).
+    let grant_items: Vec<Value> = match body.get("grants") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return Err(ApiError(Error::invalid(
+                "grants must be a list of grant objects",
+            )))
+        }
+    };
+    for item in grant_items {
+        let raw_target = field(&item, "target")?;
+        let role = field(&item, "role")?;
+        let caps: std::collections::BTreeMap<String, bool> = match item.get("capabilities") {
+            None | Some(Value::Null) => std::collections::BTreeMap::new(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                ApiError(Error::invalid(format!("invalid grant capabilities: {e}")))
+            })?,
+        };
+        let expire_time = item
+            .get("expire_time")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        // Canonicalize app-local collection name through active bindings & verify ownership.
+        let (canonical_target, canonical_coll, app_coll) = match raw_target.split_once('/') {
+            Some(("collections", c)) => {
+                if let Some(b) = bindings.iter().find(|b| b.app_collection == c) {
+                    (
+                        format!("collections/{}", b.target_collection),
+                        b.target_collection.clone(),
+                        b.app_collection.clone(),
+                    )
+                } else {
+                    (raw_target.to_string(), c.to_string(), c.to_string())
+                }
+            }
+            Some((prefix, rec_id)) if prefix != "apps" => {
+                if let Some(b) = bindings.iter().find(|b| b.app_collection == prefix) {
+                    (
+                        format!("{}/{rec_id}", b.target_collection),
+                        b.target_collection.clone(),
+                        b.app_collection.clone(),
+                    )
+                } else {
+                    (raw_target.to_string(), prefix.to_string(), prefix.to_string())
+                }
+            }
+            _ => {
+                return Err(ApiError(Error::invalid(format!(
+                    "grant target \"{raw_target}\" must be a collection or record path"
+                ))));
+            }
+        };
+        let owned_by_app = bound_targets.contains(&canonical_coll)
+            || app
+                .scopes
+                .iter()
+                .any(|s| s.split_once(':').is_some_and(|(c, _)| c == app_coll));
+        if !owned_by_app {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "apps/{id} cannot grant access outside its own collections ({raw_target})"
+            ))));
+        }
+
+        let g = hub.store.upsert_grant(
+            homestead_core::access::NewGrant {
+                grantee: person_path.clone(),
+                target: canonical_target,
+                app: Some(format!("apps/{id}")),
+                role: role.to_string(),
+                capabilities: caps,
+                expire_time,
+            },
+            &granted_by,
+            &who.path(),
+        )?;
+        created_grants.push(g);
+    }
+
+    // 5. Mint app-scoped invite link.
+    let max_devices = body.get("max_devices").and_then(Value::as_i64);
+    let claim_ttl_seconds = body.get("claim_ttl_seconds").and_then(Value::as_i64);
+    let (invite, secret) = hub.store.create_app_invite(
+        &person_path,
+        id,
+        max_devices,
+        claim_ttl_seconds,
+        &[],
+        &[],
+    )?;
+    hub.store.log_auth(
+        &who.path(),
+        "invite.create_guest",
+        &format!("{person_path} for apps/{id}"),
+    )?;
+    let invite_val = invite_response_json(hub, &invite, &secret)?;
+    let invite_link = invite_val["invite_link"].clone();
+    ok_json(json!({
+        "person": person_rec.to_json(),
+        "invite": invite_val,
+        "grants": created_grants,
+        "invite_link": invite_link,
+        "secret": secret,
+    }))
+}
+
+// Invites
+
+pub async fn list_invites(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    ok_json(json!({"results": hub.store.invites()?}))
+}
+
+/// Makes an invite and returns its link. The link holds the secret after
+/// `#`, which browsers never send to a server, and it's shown only once.
+pub async fn create_invite(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = crate::parse_json(&body)?;
+    let person = field(&body, "person")?;
+    let max_devices = body.get("max_devices").and_then(Value::as_i64);
+    let (invite, secret) = if let Some(app_path) = body
+        .get("app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let claim_ttl = body.get("claim_ttl_seconds").and_then(Value::as_i64);
+        let initial_groups: Vec<String> = match body.get("groups") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|_| ApiError(Error::invalid("groups must be a list of strings")))?,
+        };
+        let initial_grants: Vec<homestead_core::access::NewGrant> = match body.get("grants") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| ApiError(Error::invalid(format!("invalid grants: {e}"))))?,
+        };
+        hub.store.create_app_invite(
+            person,
+            app_path,
+            max_devices,
+            claim_ttl,
+            &initial_groups,
+            &initial_grants,
+        )?
+    } else {
+        hub.store.create_invite(person, max_devices)?
+    };
+    if let Some(share) = body.get("share").and_then(Value::as_str) {
+        let sid = share
+            .strip_prefix("shares/")
+            .ok_or_else(|| ApiError(Error::invalid("share must look like shares/<id>")))?;
+        let s = hub.store.share(sid)?;
+        if !s.people.contains(&invite.person) {
+            return Err(ApiError(Error::invalid(format!(
+                "{share} isn't shared with {}",
+                invite.person
+            ))));
+        }
+        hub.store.set_invite_share(&invite.id, share)?;
+    }
+    hub.store
+        .log_auth(&who.path(), "invite.create", &invite.person)?;
+    ok_json(invite_response_json(&hub, &invite, &secret)?)
 }
 
 /// `GET /v1/examples`: lists the built-in starter apps embedded in the hub.
@@ -2509,6 +2832,25 @@ pub async fn invite_method(
                 return with_cookie(&hub, &out, Some(&t), homestead_core::auth::DEVICE_SECONDS);
             }
             ok_json(out)
+        }
+        Some((id, "claimForApp")) => {
+            let ip = client_ip(&headers);
+            hub.limiter
+                .check(&format!("claim:{ip}:{id}"), 10, TEN_MINUTES)?;
+            hub.limiter
+                .check(&format!("claim-global:{id}"), 100, TEN_MINUTES)?;
+            let claimed = hub.store.claim_invite_for_app(
+                id,
+                field(&body, "secret")?,
+                body.get("device_name").and_then(Value::as_str),
+                body.get("client_id").and_then(Value::as_str),
+            )?;
+            hub.store.log_auth(
+                &claimed.person,
+                "invite.claim_app",
+                &format!("invites/{id} -> {}", claimed.app),
+            )?;
+            ok_json(claimed)
         }
         _ => Err(ApiError(Error::NotFound(format!(
             "no method at invites/{id_method}"

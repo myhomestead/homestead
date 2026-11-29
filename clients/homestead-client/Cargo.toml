@@ -35,3 +35,4 @@ homestead-hub = { path = "../../crates/hub" }
 tokio.workspace = true
 axum.workspace = true
 ureq.workspace = true
+image.workspace = true

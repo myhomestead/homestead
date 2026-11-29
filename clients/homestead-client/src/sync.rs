@@ -234,6 +234,51 @@ fn list_all(h: &Homestead, collection: &str) -> Result<Vec<Value>> {
     }
 }
 
+/// Reconciles one local collection against the Homestead (`list_all`), dropping
+/// records that are no longer visible (unless queued in outbox).
+fn reconcile_collection(h: &Homestead, c: &str, report: &mut SyncReport) -> Result<()> {
+    let records = match list_all(h, c) {
+        Ok(r) => r,
+        Err(HomesteadError::Refused {
+            status: 403,
+            detail,
+        }) => {
+            if let Some(w) = waiting(h) {
+                return Err(w);
+            }
+            // Access to this collection was revoked: clear non-queued local rows
+            // so revoked private data does not linger offline.
+            for local in h.cache.list(c)? {
+                if !h.cache.has_queued(c, &local.id)? {
+                    h.cache.remove(c, &local.id)?;
+                }
+            }
+            if !report.changed.iter().any(|x| x == c) {
+                report.changed.push(c.to_string());
+            }
+            let _ = detail;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let keep: Vec<String> = records
+        .iter()
+        .filter_map(|r| record_of(r).ok().map(|r| r.id))
+        .collect();
+    for local in h.cache.list(c)? {
+        if !keep.contains(&local.id) && !h.cache.has_queued(c, &local.id)? {
+            h.cache.remove(c, &local.id)?;
+        }
+    }
+    for r in &records {
+        h.cache.put(r)?;
+    }
+    if !report.changed.iter().any(|x| x == c) {
+        report.changed.push(c.to_string());
+    }
+    Ok(())
+}
+
 /// Brings the copy up to date: everything the first time, then the change
 /// feed. `wait` holds the first feed request open for a change.
 fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
@@ -249,33 +294,9 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
         // missed; replaying it later is harmless.
         let start = h.http.call("GET", "v1/changes", None, &[])?;
         let start = start["next_cursor"].as_str().unwrap_or("0").to_string();
+        let _ = h.refresh_permissions();
         for c in &collections {
-            let records = match list_all(h, c) {
-                Ok(r) => r,
-                Err(HomesteadError::Refused {
-                    status: 403,
-                    detail,
-                }) => {
-                    return Err(waiting(h).unwrap_or(HomesteadError::Refused {
-                        status: 403,
-                        detail,
-                    }))
-                }
-                Err(e) => return Err(e),
-            };
-            let keep: Vec<String> = records
-                .iter()
-                .filter_map(|r| record_of(r).ok().map(|r| r.id))
-                .collect();
-            for local in h.cache.list(c)? {
-                if !keep.contains(&local.id) && !h.cache.has_queued(c, &local.id)? {
-                    h.cache.remove(c, &local.id)?;
-                }
-            }
-            for r in &records {
-                h.cache.put(r)?;
-            }
-            note(c, report);
+            reconcile_collection(h, c, report)?;
         }
         h.cache.set_meta("cursor", &start)?;
         cursor = Some(start);
@@ -293,6 +314,29 @@ fn pull(h: &Homestead, wait: u32, report: &mut SyncReport) -> Result<()> {
         first = false;
         let results = v["results"].as_array().cloned().unwrap_or_default();
         for change in &results {
+            if change["op"].as_str() == Some("reset") {
+                let _ = h.refresh_permissions();
+                let listed: Vec<String> = change["collections"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+                let reset_all = listed.is_empty() || listed.iter().any(|c| c == "*");
+                let to_reconcile: Vec<String> = if reset_all {
+                    collections.clone()
+                } else {
+                    collections
+                        .iter()
+                        .filter(|c| listed.iter().any(|x| x == *c))
+                        .cloned()
+                        .collect()
+                };
+                for c in to_reconcile {
+                    reconcile_collection(h, &c, report)?;
+                }
+                continue;
+            }
             let Some((c, id)) = change["path"].as_str().and_then(|p| p.split_once('/')) else {
                 continue;
             };

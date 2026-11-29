@@ -964,6 +964,7 @@ const ENVELOPE_KEYS: &[&str] = &[
     "path",
     "id",
     "owner",
+    "created_by",
     "create_time",
     "update_time",
     "delete_time",
@@ -977,7 +978,7 @@ fn is_envelope_key(key: &str) -> bool {
 fn is_system_filter_root(seg: &str) -> bool {
     matches!(
         seg,
-        "id" | "owner" | "create_time" | "update_time" | "delete_time" | "ext"
+        "id" | "owner" | "created_by" | "create_time" | "update_time" | "delete_time" | "ext"
     )
 }
 
@@ -4011,6 +4012,7 @@ mod tests {
             }))
             .unwrap(),
             revision: 3,
+            created_by: None,
             create_time: "2026-05-01T00:00:00Z".into(),
             update_time: "2026-05-02T00:00:00Z".into(),
             delete_time: None,
@@ -4056,6 +4058,7 @@ mod tests {
             }))
             .unwrap(),
             revision: 1,
+            created_by: None,
             create_time: "2026-05-01T00:00:00Z".into(),
             update_time: "2026-05-01T00:00:00Z".into(),
             delete_time: None,
@@ -4131,6 +4134,7 @@ mod tests {
                 None => serde_json::from_value(json!({"title": "X"})).unwrap(),
             },
             revision: 1,
+            created_by: None,
             create_time: "2026-01-01T00:00:00Z".into(),
             update_time: "2026-01-01T00:00:00Z".into(),
             delete_time: None,

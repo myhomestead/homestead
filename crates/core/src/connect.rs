@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::access::AccessPolicy;
 use crate::app::AiManifestConfig;
 use crate::bindings::{self, CollectionResolution, OverlapSuggestion};
 use crate::schema::{self, Collection};
@@ -62,12 +63,16 @@ pub fn check_app_scopes(scopes: &[String]) -> Result<()> {
             .split_once(':')
             .ok_or_else(|| Error::invalid(format!("\"{s}\" isn't a permission")))?;
         match (coll, level) {
-            ("blobs", "read" | "write") | ("ai", "use" | "vision") => {}
+            ("blobs", "read" | "write" | "read_referenced" | "write_referenced")
+            | ("ai", "use" | "vision")
+            | ("grants", "manage")
+            | ("groups", "read" | "write")
+            | ("invites", "create_guest") => {}
             ("ai", _) => return Err(Error::invalid(format!("\"{s}\" isn't a valid AI permission"))),
-            ("*" | "proposals" | "sandboxes" | "schema", _) => {
+            ("*" | "proposals" | "sandboxes" | "schema" | "grants" | "groups" | "invites", _) => {
                 return Err(Error::invalid(format!("apps can't ask for {s}")))
             }
-            (c, "read" | "extend" | "write") => {
+            (c, "read" | "extend" | "write" | "share") => {
                 if !schema::is_valid_collection_ref(c) {
                     return Err(Error::invalid(format!(
                         "\"{c}\" isn't a valid collection name"
@@ -81,8 +86,8 @@ pub fn check_app_scopes(scopes: &[String]) -> Result<()> {
 }
 
 /// Validates app scopes against the app's declared `collections`, platform
-/// primitives (`"people"`, `"blobs"`, `"ai"`), and already
-/// registered household collections.
+/// primitives (`"people"`, `"blobs"`, `"ai"`, `"grants"`, `"groups"`, `"invites"`),
+/// and already registered household collections.
 pub fn check_app_scopes_for(
     scopes: &[String],
     declared: &[Collection],
@@ -91,7 +96,7 @@ pub fn check_app_scopes_for(
     check_app_scopes(scopes)?;
     for s in scopes {
         let (coll, _) = s.split_once(':').expect("checked by check_app_scopes");
-        if matches!(coll, "people" | "blobs" | "ai") {
+        if matches!(coll, "people" | "blobs" | "ai" | "grants" | "groups" | "invites") {
             continue;
         }
         let known =
@@ -146,6 +151,9 @@ pub struct HomesteadSection {
     /// Optional Homestead AI metadata declared by this app.
     #[serde(default)]
     pub ai: Option<AiManifestConfig>,
+    /// Optional declarative access policy declared by this app.
+    #[serde(default)]
+    pub access: Option<AccessPolicy>,
 }
 
 impl Default for HomesteadSection {
@@ -156,6 +164,7 @@ impl Default for HomesteadSection {
             schema_version: 1,
             collections: Vec::new(),
             ai: None,
+            access: None,
         }
     }
 }
@@ -243,6 +252,9 @@ pub fn parse_document(url: &str, body: &[u8]) -> Result<ClientDocument> {
     if let Some(ai) = &doc.homestead.ai {
         ai.validate()?;
     }
+    if let Some(access) = &doc.homestead.access {
+        access.validate(&doc.homestead.collections)?;
+    }
     for ns in &doc.homestead.extensions {
         if !schema::is_namespace(ns) {
             return Err(Error::invalid(format!(
@@ -316,6 +328,8 @@ pub struct Approval {
     pub overlap_suggestions: Vec<OverlapSuggestion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiManifestConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccessPolicy>,
 }
 
 /// What a request needs from the household before the app can work.
@@ -395,6 +409,7 @@ pub(crate) fn request_app_conn(
     schema_version: u32,
     collections: &[Collection],
     ai: Option<&AiManifestConfig>,
+    access: Option<&AccessPolicy>,
     person: &str,
     admin: bool,
     resolutions: &HashMap<String, CollectionResolution>,
@@ -483,16 +498,21 @@ pub(crate) fn request_app_conn(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| Error::Internal(format!("can't serialize ai config: {e}")))?;
+    let access_json = access
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| Error::Internal(format!("can't serialize access policy: {e}")))?;
 
     conn.execute(
-        "INSERT INTO app_approvals (app_key, client_id, display_name, scopes, extensions, approved, state, requested_by, decided_by, create_time, decide_time, schema_version, collections, ai)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?9 IS NULL THEN NULL ELSE ?10 END, ?11, ?12, ?13)
+        "INSERT INTO app_approvals (app_key, client_id, display_name, scopes, extensions, approved, state, requested_by, decided_by, create_time, decide_time, schema_version, collections, ai, access_policy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?9 IS NULL THEN NULL ELSE ?10 END, ?11, ?12, ?13, ?14)
          ON CONFLICT (app_key) DO UPDATE SET display_name = excluded.display_name, scopes = excluded.scopes,
            extensions = excluded.extensions, approved = excluded.approved, state = excluded.state,
            requested_by = excluded.requested_by, decided_by = excluded.decided_by,
            create_time = excluded.create_time, decide_time = excluded.decide_time,
            schema_version = excluded.schema_version, collections = excluded.collections,
-           ai = COALESCE(excluded.ai, app_approvals.ai)",
+           ai = COALESCE(excluded.ai, app_approvals.ai),
+           access_policy = COALESCE(excluded.access_policy, app_approvals.access_policy)",
         params![
             app_key,
             client_id,
@@ -507,6 +527,7 @@ pub(crate) fn request_app_conn(
             schema_version,
             colls_json,
             ai_json,
+            access_json,
         ],
     )?;
     upsert_connected_app_conn(conn, app_key, name, &granted, &eff_ext)?;
@@ -526,6 +547,10 @@ pub(crate) fn request_app_conn(
             return Err(Error::invalid(
                 "collection_resolutions provided for an app that declares no collections",
             ));
+        }
+        if let Some(acc) = access {
+            Store::save_app_access_policy_conn(conn, app_key, schema_version, acc)?;
+            Store::apply_app_member_default_conn(conn, app_key, acc)?;
         }
         if ai.is_some()
             || granted
@@ -566,13 +591,21 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| Error::Internal(format!("can't serialize ai config: {e}")))?;
+        let access_json = doc
+            .homestead
+            .access
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize access policy: {e}")))?;
         self.conn().execute(
-            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, verified, logo_uri, client_uri, permissions, extensions, fetch_time, schema_version, collections, ai)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11)
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, verified, logo_uri, client_uri, permissions, extensions, fetch_time, schema_version, collections, ai, access_policy)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11, ?12)
              ON CONFLICT (id) DO UPDATE SET name = excluded.name, redirect_uris = excluded.redirect_uris,
                verified = 1, logo_uri = excluded.logo_uri, client_uri = excluded.client_uri,
                permissions = excluded.permissions, extensions = excluded.extensions, fetch_time = excluded.fetch_time,
-               schema_version = excluded.schema_version, collections = excluded.collections, ai = excluded.ai",
+               schema_version = excluded.schema_version, collections = excluded.collections, ai = excluded.ai,
+               access_policy = excluded.access_policy",
             params![
                 doc.client_id,
                 doc.client_name.trim(),
@@ -585,6 +618,7 @@ impl Store {
                 doc.homestead.schema_version,
                 colls_json,
                 ai_json,
+                access_json,
             ],
         )?;
         Ok(())
@@ -617,7 +651,7 @@ impl Store {
             let conn = self.conn();
             let mut stmt = conn.prepare(
                 "SELECT app_key, client_id, display_name, scopes, extensions, approved, state,
-                        requested_by, decided_by, create_time, decide_time, schema_version, collections, ai
+                        requested_by, decided_by, create_time, decide_time, schema_version, collections, ai, access_policy
                  FROM app_approvals WHERE ?1 IS NULL OR state = ?1 ORDER BY create_time DESC",
             )?;
             let rows = stmt.query_map(params![state], |r| {
@@ -631,6 +665,9 @@ impl Store {
                     serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default();
                 let ai: Option<AiManifestConfig> = r
                     .get::<_, Option<String>>(13)?
+                    .and_then(|s| serde_json::from_str(&s).ok());
+                let access: Option<AccessPolicy> = r
+                    .get::<_, Option<String>>(14)?
                     .and_then(|s| serde_json::from_str(&s).ok());
                 Ok(Approval {
                     path: format!("app-approvals/{key}"),
@@ -651,6 +688,7 @@ impl Store {
                     collections,
                     overlap_suggestions: Vec::new(),
                     ai,
+                    access,
                 })
             })?;
             rows.collect::<std::result::Result<_, _>>()?
@@ -685,10 +723,19 @@ impl Store {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
 
-            type ApprovalRow = (String, String, String, String, u32, String, Option<String>);
+            type ApprovalRow = (
+                String,
+                String,
+                String,
+                String,
+                u32,
+                String,
+                Option<String>,
+                Option<String>,
+            );
             let row: Option<ApprovalRow> = tx
                 .query_row(
-                    "SELECT display_name, scopes, extensions, approved, schema_version, collections, ai
+                    "SELECT display_name, scopes, extensions, approved, schema_version, collections, ai, access_policy
                      FROM app_approvals WHERE app_key = ?1",
                     params![app_key],
                     |r| {
@@ -700,6 +747,7 @@ impl Store {
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     },
                 )
@@ -712,6 +760,7 @@ impl Store {
                 schema_version,
                 colls_raw,
                 ai_raw,
+                access_raw,
             ) = row.ok_or_else(|| Error::NotFound(format!("app-approvals/{app_key} not found")))?;
 
             let scopes: Vec<String> = serde_json::from_str(&scopes_raw).unwrap_or_default();
@@ -721,6 +770,8 @@ impl Store {
             let collections: Vec<Collection> =
                 serde_json::from_str(&colls_raw).unwrap_or_default();
             let ai: Option<AiManifestConfig> = ai_raw.and_then(|s| serde_json::from_str(&s).ok());
+            let access: Option<AccessPolicy> =
+                access_raw.and_then(|s| serde_json::from_str(&s).ok());
             let schema_version = schema_version.max(1);
 
             let (granted, eff_ext) = if approve {
@@ -776,6 +827,10 @@ impl Store {
                     return Err(Error::invalid(
                         "collection_resolutions provided for an app that declares no collections",
                     ));
+                }
+                if let Some(acc) = &access {
+                    Store::save_app_access_policy_conn(&tx, app_key, schema_version, acc)?;
+                    Store::apply_app_member_default_conn(&tx, app_key, acc)?;
                 }
                 if ai.is_some()
                     || granted

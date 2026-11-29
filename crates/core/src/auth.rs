@@ -223,6 +223,31 @@ impl Principal {
         }
     }
 
+    /// The acting person path (`people/{id}`), even when calling through an app or share.
+    pub fn acting_person(&self) -> Option<String> {
+        match self {
+            Principal::Person { id, .. } => Some(format!("people/{id}")),
+            Principal::App {
+                person: Some((p, _)),
+                ..
+            } => Some(format!("people/{p}")),
+            Principal::Share { person, .. } => Some(format!("people/{person}")),
+            Principal::App { person: None, .. } => None,
+        }
+    }
+
+    /// The acting person's role, when calling as a person or via an app acting for a person.
+    pub fn acting_role(&self) -> Option<Role> {
+        match self {
+            Principal::Person { role, .. } => Some(*role),
+            Principal::App {
+                person: Some((_, role)),
+                ..
+            } => Some(*role),
+            _ => None,
+        }
+    }
+
     pub fn is_admin(&self) -> bool {
         matches!(
             self,
@@ -391,13 +416,26 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
             if coll == "ai" {
                 return matches!(level, "use" | "vision");
             }
+            if coll == "grants" {
+                return level == "manage";
+            }
+            if coll == "groups" {
+                return matches!(level, "read" | "write");
+            }
+            if coll == "invites" {
+                return level == "create_guest";
+            }
+            if coll == "blobs" {
+                return matches!(level, "read" | "write" | "read_referenced" | "write_referenced");
+            }
             let record = coll == "*" || schema::is_valid_collection_ref(coll);
             (record || SERVICE_SCOPES.contains(&coll))
-                && (matches!(level, "read" | "write") || (level == "extend" && record))
+                && (matches!(level, "read" | "write")
+                    || (matches!(level, "extend" | "share") && record))
         });
         if !ok {
             return Err(Error::invalid(format!(
-                "scope \"{scope}\" must look like receipts:read, receipts:extend, receipts:write, ai:use, ai:vision, or *:read"
+                "scope \"{scope}\" must look like receipts:read, receipts:extend, receipts:write, albums:share, grants:manage, groups:read, invites:create_guest, blobs:read_referenced, ai:use, ai:vision, or *:read"
             )));
         }
     }
@@ -411,7 +449,7 @@ pub fn hash_secret(secret: &str) -> String {
         .collect()
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -436,11 +474,18 @@ pub struct App {
     pub create_time: String,
 }
 
+/// Maximum lifetime of an app-scoped invite claim window (30 days).
+pub const MAX_APP_INVITE_CLAIM_SECONDS: i64 = 30 * 24 * 3600;
+/// Default claim window for app-scoped invites (7 days).
+pub const DEFAULT_APP_INVITE_CLAIM_SECONDS: i64 = 7 * 24 * 3600;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Invite {
     pub path: String,
     pub id: String,
     pub person: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub max_devices: i64,
     pub claimed_devices: i64,
     pub claim_end_time: String,
@@ -600,7 +645,7 @@ fn grants_for(conn: &Connection, app: &str) -> Result<Vec<String>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-fn person_role(conn: &Connection, id: &str) -> Result<Option<Role>> {
+pub(crate) fn person_role(conn: &Connection, id: &str) -> Result<Option<Role>> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT data, delete_time FROM records WHERE collection = 'people' AND id = ?1",
@@ -985,6 +1030,12 @@ impl Store {
             params![id],
         )?;
         conn.execute("DELETE FROM app_schemas WHERE app_id = ?1", params![id])?;
+        conn.execute("DELETE FROM app_access_policies WHERE app_id = ?1", params![id])?;
+        conn.execute(
+            "UPDATE grants SET revoke_time = ?2, update_time = ?2
+             WHERE (app_id = ?1 OR target = ?3) AND revoke_time IS NULL",
+            params![id, now, format!("apps/{id}")],
+        )?;
         Ok(())
     }
 
@@ -1016,6 +1067,87 @@ impl Store {
             path: format!("invites/{id}"),
             id,
             person: person.to_string(),
+            app: None,
+            max_devices,
+            claimed_devices: 0,
+            claim_end_time,
+            create_time: now,
+            revoke_time: None,
+        };
+        Ok((invite, secret))
+    }
+
+    /// Makes an app-scoped invite link secret for a person (e.g. a remote guest
+    /// installing a native family app). Supports a configurable claim window
+    /// up to 30 days and optional initial group memberships / grants applied on claim.
+    pub fn create_app_invite(
+        &self,
+        person: &str,
+        app_id: &str,
+        max_devices: Option<i64>,
+        claim_ttl_seconds: Option<i64>,
+        initial_groups: &[String],
+        initial_grants: &[crate::access::NewGrant],
+    ) -> Result<(Invite, String)> {
+        let pid = person_id(person)?;
+        let app_id = app_id.strip_prefix("apps/").unwrap_or(app_id);
+        ids::validate(app_id)?;
+        let max_devices = max_devices.unwrap_or(DEFAULT_INVITE_DEVICES);
+        if !(1..=10).contains(&max_devices) {
+            return Err(Error::invalid("max_devices must be between 1 and 10"));
+        }
+        let ttl = claim_ttl_seconds.unwrap_or(DEFAULT_APP_INVITE_CLAIM_SECONDS);
+        if !(60..=MAX_APP_INVITE_CLAIM_SECONDS).contains(&ttl) {
+            return Err(Error::invalid(format!(
+                "claim_ttl_seconds must be between 60 and {MAX_APP_INVITE_CLAIM_SECONDS}"
+            )));
+        }
+        let conn = self.conn();
+        person_role(&conn, pid)?.ok_or_else(|| Error::NotFound(format!("{person} not found")))?;
+        let app_exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM apps WHERE id = ?1 AND delete_time IS NULL",
+                params![app_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if app_exists.is_none() {
+            return Err(Error::NotFound(format!("apps/{app_id} not found")));
+        }
+        let id = ids::generate("iv");
+        let secret = ids::random(32);
+        let now = timefmt::now();
+        let claim_end_time = timefmt::after(ttl);
+        let groups_json = if initial_groups.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(initial_groups).expect("json"))
+        };
+        let grants_json = if initial_grants.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(initial_grants).expect("json"))
+        };
+        conn.execute(
+            "INSERT INTO invites (id, person, secret_hash, max_devices, claim_end_time, create_time, app_id, initial_grants, initial_groups)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                person,
+                hash_secret(&secret),
+                max_devices,
+                claim_end_time,
+                now,
+                app_id,
+                grants_json,
+                groups_json
+            ],
+        )?;
+        let invite = Invite {
+            path: format!("invites/{id}"),
+            id,
+            person: person.to_string(),
+            app: Some(format!("apps/{app_id}")),
             max_devices,
             claimed_devices: 0,
             claim_end_time,
@@ -1028,20 +1160,22 @@ impl Store {
     pub fn invites(&self) -> Result<Vec<Invite>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, person, max_devices, claimed, claim_end_time, create_time, revoke_time
+            "SELECT id, person, app_id, max_devices, claimed, claim_end_time, create_time, revoke_time
              FROM invites ORDER BY create_time DESC, id",
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
+            let app_id: Option<String> = r.get(2)?;
             Ok(Invite {
                 path: format!("invites/{id}"),
                 id,
                 person: r.get(1)?,
-                max_devices: r.get(2)?,
-                claimed_devices: r.get(3)?,
-                claim_end_time: r.get(4)?,
-                create_time: r.get(5)?,
-                revoke_time: r.get(6)?,
+                app: app_id.map(|a| format!("apps/{a}")),
+                max_devices: r.get(3)?,
+                claimed_devices: r.get(4)?,
+                claim_end_time: r.get(5)?,
+                create_time: r.get(6)?,
+                revoke_time: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

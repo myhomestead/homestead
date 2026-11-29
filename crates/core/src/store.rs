@@ -84,6 +84,7 @@ pub struct Resource {
     pub owner: String,
     pub data: Map<String, Value>,
     pub revision: i64,
+    pub created_by: Option<String>,
     pub create_time: String,
     pub update_time: String,
     pub delete_time: Option<String>,
@@ -105,6 +106,9 @@ impl Resource {
         out.insert("path".into(), self.path().into());
         out.insert("id".into(), self.id.clone().into());
         out.insert("owner".into(), self.owner.clone().into());
+        if let Some(cb) = &self.created_by {
+            out.insert("created_by".into(), cb.clone().into());
+        }
         out.insert("create_time".into(), self.create_time.clone().into());
         out.insert("update_time".into(), self.update_time.clone().into());
         if let Some(t) = &self.delete_time {
@@ -119,6 +123,7 @@ impl Resource {
 const OUTPUT_ONLY: &[&str] = &[
     "path",
     "id",
+    "created_by",
     "create_time",
     "update_time",
     "delete_time",
@@ -144,6 +149,8 @@ pub struct ListParams {
     pub show_deleted: bool,
     /// Only return records with one of these owners. `None` means any owner.
     pub owners: Option<Vec<String>>,
+    /// Row-level ACL visibility filter pushed into SQL.
+    pub visibility: crate::access::VisibilityFilter,
     /// Full-text / hybrid search query across indexed text fields (Task 25 & 29).
     pub search: Option<String>,
     /// `"auto" | "fts" | "semantic" | "hybrid"` (defaults to `"auto"`).
@@ -221,11 +228,18 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
     conn.execute_batch(crate::connect::SCHEMA)?;
+    conn.execute_batch(crate::access::SCHEMA)?;
     conn.execute_batch(crate::search::SCHEMA)?;
     conn.execute_batch(crate::inbox::SCHEMA)?;
     for (table, column, decl) in [
         ("collections", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("collections", "member_default", "TEXT NOT NULL DEFAULT 'write'"),
         ("records", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("records", "created_by", "TEXT"),
+        ("changes", "person", "TEXT"),
+        ("invites", "app_id", "TEXT"),
+        ("invites", "initial_grants", "TEXT"),
+        ("invites", "initial_groups", "TEXT"),
         ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
         ("oauth_clients", "logo_uri", "TEXT"),
         ("oauth_clients", "client_uri", "TEXT"),
@@ -235,9 +249,11 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("oauth_clients", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
         ("oauth_clients", "collections", "TEXT NOT NULL DEFAULT '[]'"),
         ("oauth_clients", "ai", "TEXT"),
+        ("oauth_clients", "access_policy", "TEXT"),
         ("app_approvals", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
         ("app_approvals", "collections", "TEXT NOT NULL DEFAULT '[]'"),
         ("app_approvals", "ai", "TEXT"),
+        ("app_approvals", "access_policy", "TEXT"),
         ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
         ("agent_connections", "app_key", "TEXT"),
         ("agent_connections", "write_scopes", "TEXT NOT NULL DEFAULT '[]'"),
@@ -248,6 +264,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     ] {
         add_column(conn, table, column, decl)?;
     }
+    crate::access::backfill_record_refs_conn(conn)?;
     crate::search::backfill_if_empty_conn(conn)?;
     Ok(())
 }
@@ -633,7 +650,7 @@ impl Store {
         if force {
             let live_rows: Vec<Resource> = {
                 let mut stmt = tx.prepare(
-                    "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+                    "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
                      FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY id ASC",
                 )?;
                 let rows = stmt.query_map(params![name], row_to_resource)?;
@@ -648,7 +665,7 @@ impl Store {
                 rec.revision += 1;
                 rec.update_time = now.clone();
                 rec.delete_time = Some(now.clone());
-                log_change(&tx, &rec, "delete", "system", None)?;
+                log_change(&tx, &rec, "delete", "system", None, None)?;
             }
         } else {
             let live: i64 = tx.query_row(
@@ -684,6 +701,7 @@ impl Store {
                 OR substr(to_path, 1, length(?1) + 1) = ?1 || '/'",
             params![name],
         )?;
+        crate::access::delete_collection_refs_conn(&tx, name)?;
         tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
         crate::search::remove_collection_conn(&tx, name)?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
@@ -699,6 +717,21 @@ impl Store {
         body: Value,
         actor: &str,
     ) -> Result<Resource> {
+        let person = actor.starts_with("people/").then_some(actor);
+        self.create_as(collection, id, body, actor, person)
+    }
+
+    /// Creates a resource with explicit acting `person` (e.g., `"people/grandma"`
+    /// when created via `"apps/family-photos"`), stamping `records.created_by`
+    /// and `changes.person` while keeping `changes.actor` for 1-click app Undo.
+    pub fn create_as(
+        &self,
+        collection: &str,
+        id: Option<&str>,
+        body: Value,
+        actor: &str,
+        person: Option<&str>,
+    ) -> Result<Resource> {
         let coll = self.collection(collection)?;
         let id = match id {
             Some(id) => {
@@ -709,12 +742,14 @@ impl Store {
         };
         let (owner, data) = split_body(&coll, body, "household")?;
         let now = timefmt::now();
+        let created_by = Some(person.unwrap_or(actor).to_string());
         let res = Resource {
-            collection: coll.name,
+            collection: coll.name.clone(),
             id,
             owner,
             data,
             revision: 1,
+            created_by,
             create_time: now.clone(),
             update_time: now,
             delete_time: None,
@@ -736,8 +771,8 @@ impl Store {
         }
         let current_ver = crate::lenses::collection_schema_version_conn(&tx, &res.collection)?;
         tx.execute(
-            "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time, schema_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time, schema_version, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 res.collection,
                 res.id,
@@ -746,10 +781,12 @@ impl Store {
                 res.revision,
                 res.create_time,
                 res.update_time,
-                current_ver as i64
+                current_ver as i64,
+                res.created_by
             ],
         )?;
-        log_change(&tx, &res, "create", actor, None)?;
+        crate::access::sync_record_refs_conn(&tx, &coll, &res.id, &res.data)?;
+        log_change(&tx, &res, "create", actor, person, None)?;
         tx.commit()?;
         Ok(res)
     }
@@ -819,7 +856,7 @@ impl Store {
         };
 
         let mut sql = String::from(
-            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, schema_version
+            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, schema_version, created_by
              FROM records WHERE collection = ?",
         );
         let mut values: Vec<SqlValue> = vec![SqlValue::Text(collection.to_string())];
@@ -836,6 +873,59 @@ impl Store {
             let marks = vec!["?"; owners.len()].join(", ");
             sql.push_str(&format!(" AND owner IN ({marks})"));
             values.extend(owners.iter().cloned().map(SqlValue::Text));
+        }
+        match &params.visibility {
+            crate::access::VisibilityFilter::All => {}
+            crate::access::VisibilityFilter::None => {
+                return Ok(ListResult {
+                    results: Vec::new(),
+                    next_page_token: None,
+                });
+            }
+            crate::access::VisibilityFilter::Reachable { direct_ids, chains } => {
+                let mut clauses: Vec<String> = Vec::new();
+                if !direct_ids.is_empty() {
+                    let marks = vec!["?"; direct_ids.len()].join(", ");
+                    clauses.push(format!("id IN ({marks})"));
+                    values.extend(direct_ids.iter().cloned().map(SqlValue::Text));
+                }
+                for chain in chains {
+                    if chain.edges.is_empty() || chain.target_ids.is_empty() {
+                        continue;
+                    }
+                    let mut sub = String::from("id IN (SELECT r0.from_id FROM record_refs r0");
+                    for idx in 1..chain.edges.len() {
+                        sub.push_str(&format!(
+                            " JOIN record_refs r{idx} ON r{idx}.from_collection = r{prev}.to_collection AND r{idx}.from_id = r{prev}.to_id",
+                            prev = idx - 1
+                        ));
+                    }
+                    sub.push_str(" WHERE ");
+                    let mut wheres = Vec::new();
+                    for (idx, edge) in chain.edges.iter().enumerate() {
+                        wheres.push(format!(
+                            "r{idx}.from_collection = ? AND r{idx}.field_name = ? AND r{idx}.to_collection = ?"
+                        ));
+                        values.push(SqlValue::Text(edge.collection.clone()));
+                        values.push(SqlValue::Text(edge.via_field.clone()));
+                        values.push(SqlValue::Text(edge.target.clone()));
+                    }
+                    let last = chain.edges.len() - 1;
+                    let marks = vec!["?"; chain.target_ids.len()].join(", ");
+                    wheres.push(format!("r{last}.to_id IN ({marks})"));
+                    values.extend(chain.target_ids.iter().cloned().map(SqlValue::Text));
+                    sub.push_str(&wheres.join(" AND "));
+                    sub.push(')');
+                    clauses.push(sub);
+                }
+                if clauses.is_empty() {
+                    return Ok(ListResult {
+                        results: Vec::new(),
+                        next_page_token: None,
+                    });
+                }
+                sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+            }
         }
         if let Some(f) = params.filter.as_deref().filter(|f| !f.trim().is_empty()) {
             let cond = filter::compile(f, &lens_cols)?;
@@ -919,6 +1009,21 @@ impl Store {
         actor: &str,
         js_eval: Option<crate::lenses::JsComputeFn<'_>>,
     ) -> Result<Resource> {
+        let person = actor.starts_with("people/").then_some(actor);
+        self.update_with_js_as(collection, id, patch, if_match, actor, person, js_eval)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_js_as(
+        &self,
+        collection: &str,
+        id: &str,
+        patch: Value,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
+        js_eval: Option<crate::lenses::JsComputeFn<'_>>,
+    ) -> Result<Resource> {
         let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -976,7 +1081,8 @@ impl Store {
                 current_ver as i64
             ],
         )?;
-        log_change(&tx, &updated, "update", actor, Some(&patch))?;
+        crate::access::sync_record_refs_conn(&tx, &coll, &updated.id, &updated.data)?;
+        log_change(&tx, &updated, "update", actor, person, Some(&patch))?;
         tx.commit()?;
         Ok(updated)
     }
@@ -989,7 +1095,19 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
-        self.set_deleted(collection, id, if_match, actor, true)
+        let person = actor.starts_with("people/").then_some(actor);
+        self.set_deleted_as(collection, id, if_match, actor, person, true)
+    }
+
+    pub fn delete_as(
+        &self,
+        collection: &str,
+        id: &str,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
+    ) -> Result<Resource> {
+        self.set_deleted_as(collection, id, if_match, actor, person, true)
     }
 
     pub fn undelete(
@@ -999,15 +1117,28 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
-        self.set_deleted(collection, id, if_match, actor, false)
+        let person = actor.starts_with("people/").then_some(actor);
+        self.set_deleted_as(collection, id, if_match, actor, person, false)
     }
 
-    fn set_deleted(
+    pub fn undelete_as(
         &self,
         collection: &str,
         id: &str,
         if_match: Option<&str>,
         actor: &str,
+        person: Option<&str>,
+    ) -> Result<Resource> {
+        self.set_deleted_as(collection, id, if_match, actor, person, false)
+    }
+
+    fn set_deleted_as(
+        &self,
+        collection: &str,
+        id: &str,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
         deleted: bool,
     ) -> Result<Resource> {
         let coll = self.collection(collection)?;
@@ -1055,11 +1186,17 @@ impl Store {
                 current_ver as i64
             ],
         )?;
+        if deleted {
+            crate::access::delete_record_refs_conn(&tx, &updated.collection, &updated.id)?;
+        } else {
+            crate::access::sync_record_refs_conn(&tx, &coll, &updated.id, &updated.data)?;
+        }
         log_change(
             &tx,
             &updated,
             if deleted { "delete" } else { "undelete" },
             actor,
+            person,
             None,
         )?;
         tx.commit()?;
@@ -1251,7 +1388,7 @@ impl Store {
                 }
                 let Some(current) = conn
                     .query_row(
-                        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time
+                        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
                          FROM records WHERE collection = ?1 AND id = ?2",
                         params![collection, id],
                         row_to_resource,
@@ -1535,7 +1672,7 @@ fn get_row_projected(
 ) -> Result<Resource> {
     let (mut res, row_ver) = conn
         .query_row(
-            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, schema_version
+            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, schema_version, created_by
              FROM records WHERE collection = ?1 AND id = ?2",
             params![collection, id],
             row_to_resource_with_version,
@@ -1571,6 +1708,7 @@ fn row_to_resource_with_version(
         }
     };
     let ver: i64 = r.get(8).unwrap_or(1);
+    let created_by: Option<String> = r.get(9).unwrap_or(None);
     Ok(Ok((
         Resource {
             collection: r.get(0)?,
@@ -1578,6 +1716,7 @@ fn row_to_resource_with_version(
             owner: r.get(2)?,
             data,
             revision: r.get(4)?,
+            created_by,
             create_time: r.get(5)?,
             update_time: r.get(6)?,
             delete_time: r.get(7)?,
@@ -1596,12 +1735,14 @@ fn row_to_resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> 
             )))
         }
     };
+    let created_by: Option<String> = r.get(8).unwrap_or(None);
     Ok(Ok(Resource {
         collection: r.get(0)?,
         id: r.get(1)?,
         owner: r.get(2)?,
         data,
         revision: r.get(4)?,
+        created_by,
         create_time: r.get(5)?,
         update_time: r.get(6)?,
         delete_time: r.get(7)?,
@@ -1613,17 +1754,19 @@ fn log_change(
     res: &Resource,
     op: &str,
     actor: &str,
+    person: Option<&str>,
     patch: Option<&Value>,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO changes (collection, id, revision, op, actor, patch, snapshot, time)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO changes (collection, id, revision, op, actor, person, patch, snapshot, time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             res.collection,
             res.id,
             res.revision,
             op,
             actor,
+            person,
             patch.map(Value::to_string),
             res.to_json().to_string(),
             res.update_time

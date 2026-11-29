@@ -19,10 +19,11 @@ use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
+use homestead_core::backup::BackupBlobMode;
 use homestead_core::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -140,6 +141,10 @@ pub struct Settings {
     pub folder: String,
     #[serde(default = "fourteen")]
     pub keep: usize,
+    /// `"deduplicated"` (default: tiny snapshots + each blob encrypted once) or
+    /// `"db_only"` (database snapshots only, for tight cloud quotas).
+    #[serde(default)]
+    pub blob_mode: BackupBlobMode,
 }
 
 fn yes() -> bool {
@@ -159,6 +164,7 @@ fn settings(hub: &Hub) -> homestead_core::Result<Settings> {
             enabled: true,
             folder: String::new(),
             keep: 14,
+            blob_mode: BackupBlobMode::Deduplicated,
         }))
 }
 
@@ -194,40 +200,67 @@ pub fn start(hub: Arc<Hub>) {
     });
 }
 
-/// Writes a backup to the folder and keeps the newest `keep`.
+/// Writes a deduplicated (or DB-only) encrypted snapshot to the backup folder,
+/// prunes snapshots beyond `keep`, and garbage-collects unreferenced `.hsblob`
+/// files safely.
 pub fn back_up(hub: &Hub) -> homestead_core::Result<Value> {
+    let _guard = hub
+        .backup_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let s = settings(hub)?;
     let dir = folder(hub, &s);
     std::fs::create_dir_all(&dir)
         .map_err(|e| Error::FailedPrecondition(format!("can't use {}: {e}", dir.display())))?;
-    let name = format!(
-        "homestead-{}{SUFFIX}",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-    );
-    let tmp = dir.join(format!("{name}.partial"));
-    let info = {
-        let file = std::fs::File::create(&tmp).map_err(|e| {
-            Error::FailedPrecondition(format!("can't write to {}: {e}", dir.display()))
-        })?;
-        let mut w = std::io::BufWriter::new(file);
-        let info = hub.store.write_backup(&mut w);
-        if info.is_err() {
-            drop(w);
-            let _ = std::fs::remove_file(&tmp);
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let mut name = format!("homestead-{stamp}{SUFFIX}");
+    if dir.join(&name).exists() {
+        // Use `_NNN` (`'_'` ASCII 95 > `'.'` ASCII 46) so multiple backups in
+        // the same second always sort strictly newer than the base filename.
+        let mut seq = 1u32;
+        loop {
+            let candidate = format!("homestead-{stamp}_{seq:03}{SUFFIX}");
+            if !dir.join(&candidate).exists() {
+                name = candidate;
+                break;
+            }
+            seq += 1;
         }
-        info?
-    };
-    std::fs::rename(&tmp, dir.join(&name)).map_err(|e| Error::Internal(e.to_string()))?;
+    }
+    let info = hub.store.write_repo_backup(&dir, &name, s.blob_mode)?;
     let mut all = list_files(&dir);
     all.sort();
-    while all.len() > s.keep.max(1) {
-        let _ = std::fs::remove_file(dir.join(all.remove(0)));
+    let keep = s.keep.max(1);
+    let mut pruned = 0usize;
+    while all.len() > keep {
+        let old = all.remove(0);
+        if std::fs::remove_file(dir.join(&old)).is_ok() {
+            pruned += 1;
+        }
     }
+    // Run conservative GC whenever blobs/ exists (serialized under backup_lock).
+    let gc = hub
+        .store
+        .gc_backup_repo(&dir, &all, Duration::ZERO)
+        .unwrap_or_default();
     hub.store
         .put_setting("last_backup_time", &info.create_time)?;
-    Ok(
-        json!({"name": name, "path": format!("backups/{name}"), "files": info.files, "bytes": info.bytes, "create_time": info.create_time}),
-    )
+    let repo = homestead_core::backup::describe_repo(&dir);
+    Ok(json!({
+        "name": name,
+        "path": format!("backups/{name}"),
+        "format": info.format,
+        "blob_mode": info.blob_mode,
+        "files": info.files,
+        "bytes": info.bytes,
+        "snapshot_bytes": info.snapshot_bytes,
+        "new_blobs": info.new_blobs,
+        "reused_blobs": info.reused_blobs,
+        "pruned_snapshots": pruned,
+        "gc": gc,
+        "repo": repo,
+        "create_time": info.create_time,
+    }))
 }
 
 fn list_files(dir: &FsPath) -> Vec<String> {
@@ -375,15 +408,74 @@ pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
             Some(v)
         })
         .collect();
-    ok_json(
-        json!({"results": results, "folder": dir.to_string_lossy(), "last_backup_time": hub.store.setting("last_backup_time")?}),
-    )
+    let repo = homestead_core::backup::describe_repo(&dir);
+    ok_json(json!({
+        "results": results,
+        "folder": dir.to_string_lossy(),
+        "blob_mode": s.blob_mode.as_str(),
+        "repo": repo,
+        "last_backup_time": hub.store.setting("last_backup_time")?,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct DownloadQuery {
+    /// `"portable"` (default): streams a self-contained Format-1 `.hsbackup`
+    /// archive (assembling deduplicated blobs on the fly for Format-2 snapshots).
+    /// `"snapshot"`: downloads the raw `.hsbackup` file from disk as-is.
+    mode: Option<String>,
+}
+
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+    buf: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    fn flush_chunk(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::copy_from_slice(&self.buf);
+        self.buf.clear();
+        self.tx
+            .blocking_send(Ok(chunk))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "download cancelled"))
+    }
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let space = (64usize * 1024).saturating_sub(self.buf.len());
+            let take = space.min(remaining.len());
+            self.buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buf.len() >= 64 * 1024 {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_chunk()
+    }
 }
 
 pub async fn download(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path(name_method): Path<String>,
+    Query(q): Query<DownloadQuery>,
 ) -> Result<Response, ApiError> {
     who.require_admin()?;
     let name = name_method
@@ -398,16 +490,71 @@ pub async fn download(
             "backups/{name} not found"
         ))));
     }
-    let path = folder(&hub, &settings(&hub)?).join(name);
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|_| ApiError(Error::NotFound(format!("backups/{name} not found"))))?;
-    let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let mode = q
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("portable");
+    if mode != "portable" && mode != "snapshot" {
+        return Err(ApiError(Error::invalid(
+            "mode must be \"portable\" or \"snapshot\"",
+        )));
+    }
+    let dir = folder(&hub, &settings(&hub)?);
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Err(ApiError(Error::NotFound(format!(
+            "backups/{name} not found"
+        ))));
+    }
+    let format = std::fs::File::open(&path)
+        .ok()
+        .and_then(|mut f| homestead_core::backup::read_header(&mut f).ok())
+        .map(|h| h.format)
+        .unwrap_or(1);
+
+    if mode == "snapshot" || format == 1 {
+        let file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|_| ApiError(Error::NotFound(format!("backups/{name} not found"))))?;
+        let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (header::CONTENT_LENGTH, len.to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{name}\""),
+                ),
+            ],
+            body,
+        )
+            .into_response());
+    }
+
+    // Format 2 + portable download: stream a self-contained Format-1 archive
+    // on the fly without buffering blobs in RAM or writing a duplicate file.
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
+    let h = hub.clone();
+    let snap_name = name.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut writer = ChannelWriter::new(tx.clone());
+        let res = h.store.export_portable_backup(&dir, &snap_name, &mut writer);
+        if let Err(e) = res {
+            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+        } else {
+            let _ = std::io::Write::flush(&mut writer);
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let body = Body::from_stream(stream);
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
             (
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{name}\""),
@@ -425,11 +572,15 @@ pub async fn get_settings(State(hub): State<AppState>, Auth(who): Auth) -> ApiRe
 
 fn settings_json(hub: &Hub) -> ApiResult {
     let s = settings(hub)?;
+    let dir = folder(hub, &s);
+    let repo = homestead_core::backup::describe_repo(&dir);
     ok_json(json!({
         "path": "homestead/backup-settings",
         "enabled": s.enabled,
-        "folder": folder(hub, &s).to_string_lossy(),
+        "folder": dir.to_string_lossy(),
         "keep": s.keep,
+        "blob_mode": s.blob_mode.as_str(),
+        "repo": repo,
         "recovery_key_set": hub.store.has_recovery_key()?,
         "last_backup_time": hub.store.setting("last_backup_time")?,
         "suggested_folders": detect_cloud_folders(),
@@ -471,6 +622,14 @@ pub async fn set_settings(
             if !(1..=168).contains(&h) {
                 return Err(ApiError(Error::invalid("interval_hours must be 1-168")));
             }
+        }
+    }
+    if let Some(v) = body.get("blob_mode") {
+        if !v.is_null() {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("blob_mode must be a string")))?;
+            s.blob_mode = BackupBlobMode::parse(raw)?;
         }
     }
     if let Some(v) = body.get("folder") {
@@ -617,7 +776,7 @@ fn verify_latest_sync(hub: &Hub, recovery_key: Option<&str>) -> Value {
             });
         }
     };
-    if header.format != 1 {
+    if header.format != 1 && header.format != 2 {
         return json!({
             "ok": false,
             "backup_name": name,
@@ -627,40 +786,69 @@ fn verify_latest_sync(hub: &Hub, recovery_key: Option<&str>) -> Value {
         });
     }
 
+    let blob_mode = header
+        .blob_mode
+        .clone()
+        .unwrap_or_else(|| if header.format == 1 { "full".into() } else { "deduplicated".into() });
+
     let Some(key) = recovery_key else {
+        if header.format == 2
+            && blob_mode == "deduplicated"
+            && header.blob_count.unwrap_or(0) > 0
+            && !dir.join("blobs").is_dir()
+        {
+            return json!({
+                "ok": false,
+                "backup_name": name,
+                "size_bytes": size_bytes,
+                "format": header.format,
+                "blob_mode": blob_mode,
+                "decrypted_ok": false,
+                "detail": "Snapshot header is valid, but the deduplicated blobs folder is missing.",
+            });
+        }
         return json!({
             "ok": true,
             "backup_name": name,
             "size_bytes": size_bytes,
+            "format": header.format,
+            "blob_mode": blob_mode,
+            "blob_count": header.blob_count,
+            "blob_bytes": header.blob_bytes,
             "decrypted_ok": false,
             "detail": "Latest backup file exists and has a valid encrypted header.",
         });
     };
 
-    let file = match std::fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) => {
-            return json!({
-                "ok": false,
+    match homestead_core::backup::verify_backup_path(&path, key) {
+        Ok(info) => {
+            let detail = if header.format == 2 && blob_mode == "deduplicated" {
+                format!(
+                    "Backup decrypted, database integrity check passed, and all {} deduplicated file(s) verified.",
+                    info.files
+                )
+            } else if header.format == 2 && blob_mode == "db_only" {
+                "Database-only backup decrypted and integrity check passed.".to_string()
+            } else {
+                "Backup decrypted and database integrity check passed.".to_string()
+            };
+            json!({
+                "ok": true,
                 "backup_name": name,
                 "size_bytes": size_bytes,
-                "decrypted_ok": false,
-                "detail": format!("Could not open backup file: {e}"),
-            });
+                "format": header.format,
+                "blob_mode": blob_mode,
+                "files": info.files,
+                "decrypted_ok": true,
+                "detail": detail,
+            })
         }
-    };
-    match homestead_core::backup::verify_backup(&mut std::io::BufReader::new(file), key) {
-        Ok(_) => json!({
-            "ok": true,
-            "backup_name": name,
-            "size_bytes": size_bytes,
-            "decrypted_ok": true,
-            "detail": "Backup decrypted and database integrity check passed.",
-        }),
         Err(e) => json!({
             "ok": false,
             "backup_name": name,
             "size_bytes": size_bytes,
+            "format": header.format,
+            "blob_mode": blob_mode,
             "decrypted_ok": false,
             "detail": format!("Backup verification failed: {e}"),
         }),
@@ -725,6 +913,70 @@ pub async fn restore(State(hub): State<AppState>, headers: HeaderMap, body: Body
     .await;
     let _ = tokio::fs::remove_file(&tmp).await;
     let info = result?;
+    hub.finish_setup();
+    hub.store
+        .log_auth("restore", "homestead.restore", "homestead")?;
+    ok_json(json!({"restored": info}))
+}
+
+/// `POST /v1/homestead:restoreFromFolder`: on a new computer, before setup,
+/// restores directly from a local backup folder (such as an iCloud/Dropbox
+/// synced `Homestead Backups` directory or external drive) without uploading
+/// gigabytes of media over HTTP. Permanently local-only (blocked over front door).
+pub async fn restore_from_folder(
+    State(hub): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    hub.limiter_check("setup", 10, Duration::from_secs(600))?;
+    let text = |k: &str| {
+        headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    hub.check_setup_code(&text("x-setup-code"))?;
+    let key = text("x-recovery-key");
+    if key.is_empty() {
+        return Err(ApiError(Error::invalid(
+            "send the recovery key in X-Recovery-Key",
+        )));
+    }
+    let parsed = crate::parse_json(&body)?;
+    let folder_str = parsed
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("folder is required")))?
+        .to_string();
+    let p = FsPath::new(&folder_str);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ApiError(Error::invalid(
+            "folder must be an absolute path without parent traversal",
+        )));
+    }
+    if !p.is_dir() && !p.is_file() {
+        return Err(ApiError(Error::NotFound(format!(
+            "backup folder not found: {folder_str}"
+        ))));
+    }
+    let snapshot = parsed
+        .get("snapshot")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let h = hub.clone();
+    let source = PathBuf::from(folder_str);
+    let info = tokio::task::spawn_blocking(move || {
+        h.store
+            .restore_backup_from_path(&source, snapshot.as_deref(), &key)
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
     hub.finish_setup();
     hub.store
         .log_auth("restore", "homestead.restore", "homestead")?;

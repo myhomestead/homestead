@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
+use homestead_core::access::{app_allows_record_verb, RecordVerb, ACL_CHANGE_COLLECTION};
 use homestead_core::bindings::{self, Binding};
-use homestead_core::{Access, Collection, Error, Principal};
+use homestead_core::{Collection, Error, Principal};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -61,15 +62,21 @@ pub async fn changes(
 }
 
 fn snapshot_visible_under_binding(
+    hub: &Hub,
     who: &Principal,
     binding: &Binding,
+    id: &str,
     snap: &Value,
+    schema_version: Option<u32>,
 ) -> Result<bool, Error> {
-    let owner = snap
-        .get("owner")
-        .and_then(Value::as_str)
-        .unwrap_or("household");
-    if !who.can_see_owner(owner) {
+    if !hub.store.can_read_snapshot(
+        who,
+        &binding.target_collection,
+        id,
+        &binding.app_collection,
+        snap,
+        schema_version,
+    )? {
         return Ok(false);
     }
     bindings::snapshot_matches_binding(binding, snap)
@@ -89,7 +96,13 @@ fn load_app_sync_bindings(
     who: &Principal,
     schema_version: Option<u32>,
 ) -> Result<Option<AppSyncBindings>, Error> {
-    let Principal::App { id, extensions, .. } = who else {
+    let Principal::App {
+        id,
+        scopes,
+        extensions,
+        ..
+    } = who
+    else {
         return Ok(None);
     };
     let active = hub.store.active_bindings_for_app(id, schema_version)?;
@@ -102,7 +115,7 @@ fn load_app_sync_bindings(
     let mut by_target: HashMap<String, Vec<(Binding, Option<Collection>)>> = HashMap::new();
     for binding in active {
         bound_app_collections.insert(binding.app_collection.clone());
-        if !who.can(Access::Read, &binding.app_collection) {
+        if !app_allows_record_verb(scopes, &binding.app_collection, RecordVerb::Read) {
             continue;
         }
         let app_schema =
@@ -139,19 +152,58 @@ fn page(
         }
         cursor = row.seq;
 
+        if row.collection == ACL_CHANGE_COLLECTION {
+            if let Some(colls) = hub.store.acl_change_affects(who, &row.snapshot)? {
+                let projected_colls: Vec<String> = match app_bindings.as_ref() {
+                    Some(ab) => colls
+                        .into_iter()
+                        .flat_map(|c| {
+                            if let Some(targets) = ab.by_target.get(&c) {
+                                targets
+                                    .iter()
+                                    .map(|(b, _)| b.app_collection.clone())
+                                    .collect::<Vec<_>>()
+                            } else {
+                                vec![c]
+                            }
+                        })
+                        .collect(),
+                    None => colls,
+                };
+                out.push(json!({
+                    "op": "reset",
+                    "collections": projected_colls,
+                    "reason": "permissions_changed",
+                    "time": row.time,
+                    "cursor": row.seq.to_string(),
+                }));
+            }
+            continue;
+        }
+
         if let Some(ref ab) = app_bindings {
             if let Some(targets) = ab.by_target.get(&row.collection) {
                 for (binding, app_schema) in targets {
                     let path = format!("{}/{}", binding.app_collection, row.id);
                     let now_visible = row.op != "delete"
-                        && snapshot_visible_under_binding(who, binding, &row.snapshot)?;
+                        && snapshot_visible_under_binding(
+                            hub,
+                            who,
+                            binding,
+                            &row.id,
+                            &row.snapshot,
+                            schema_version,
+                        )?;
                     if now_visible {
-                        let projected = bindings::project_snapshot(
+                        let mut projected = bindings::project_snapshot(
                             binding,
                             &ab.app_namespace,
                             row.snapshot.clone(),
                             app_schema.as_ref(),
                         );
+                        if row.collection == "people" {
+                            projected = ops::project_guest_person_snapshot(who, projected);
+                        }
                         out.push(json!({
                             "op": "upsert",
                             "path": path,
@@ -168,7 +220,14 @@ fn page(
                         )?;
                         let was_visible = match before.as_ref() {
                             Some(prev) if prev.get("delete_time").is_none() => {
-                                snapshot_visible_under_binding(who, binding, prev)?
+                                snapshot_visible_under_binding(
+                                    hub,
+                                    who,
+                                    binding,
+                                    &row.id,
+                                    prev,
+                                    schema_version,
+                                )?
                             }
                             _ => false,
                         };
@@ -191,33 +250,60 @@ fn page(
             }
         }
 
-        if !who.can(Access::Read, &row.collection) {
-            continue;
-        }
-        let owner = row
-            .snapshot
-            .get("owner")
-            .and_then(Value::as_str)
-            .unwrap_or("household");
-        let path = format!("{}/{}", row.collection, row.id);
-        let entry = if who.can_see_owner(owner) {
-            if row.op == "delete" {
-                json!({"op": "remove", "path": path, "time": row.time})
-            } else {
-                json!({"op": "upsert", "path": path, "time": row.time, "record": row.snapshot})
+        if let Principal::App { scopes, .. } = who {
+            if !app_allows_record_verb(scopes, &row.collection, RecordVerb::Read) {
+                continue;
             }
-        } else {
-            // Visible before this change but not after: tell the app to drop it.
-            let before = hub.store.snapshot_at_before(
+        }
+        let path = format!("{}/{}", row.collection, row.id);
+        let now_visible = row.op != "delete"
+            && hub.store.can_read_snapshot(
+                who,
                 &row.collection,
                 &row.id,
-                row.revision - 1,
-                row.seq,
+                &row.collection,
+                &row.snapshot,
+                schema_version,
             )?;
-            let was = before
-                .as_ref()
-                .and_then(|b| b.get("owner").and_then(Value::as_str))
-                .is_some_and(|o| who.can_see_owner(o));
+        let entry = if now_visible {
+            let record = if row.collection == "people" {
+                ops::project_guest_person_snapshot(who, row.snapshot.clone())
+            } else {
+                row.snapshot.clone()
+            };
+            json!({"op": "upsert", "path": path, "time": row.time, "record": record})
+        } else {
+            // Visible before this change (or deleted while visible): tell the app to drop it.
+            let was = if row.op == "delete" {
+                hub.store.can_read_snapshot(
+                    who,
+                    &row.collection,
+                    &row.id,
+                    &row.collection,
+                    &row.snapshot,
+                    schema_version,
+                )?
+            } else {
+                let before = hub.store.snapshot_at_before(
+                    &row.collection,
+                    &row.id,
+                    row.revision - 1,
+                    row.seq,
+                )?;
+                match before.as_ref() {
+                    Some(prev) if prev.get("delete_time").is_none() => hub
+                        .store
+                        .can_read_snapshot(
+                            who,
+                            &row.collection,
+                            &row.id,
+                            &row.collection,
+                            prev,
+                            schema_version,
+                        )?,
+                    _ => false,
+                }
+            };
             if !was {
                 continue;
             }

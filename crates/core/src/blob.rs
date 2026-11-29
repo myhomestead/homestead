@@ -5,8 +5,8 @@
 //! path, such as `"blob": "blobs/b3f9…"`. Each blob has an owner, like a
 //! record, and the same visibility rules apply.
 
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -50,6 +50,8 @@ pub struct Blob {
     pub size_bytes: i64,
     pub content_type: String,
     pub owner: String,
+    #[serde(skip)]
+    pub creator: String,
     pub create_time: String,
 }
 
@@ -94,6 +96,167 @@ impl Store {
         self.blob_dir.join(&sha256[..2]).join(sha256)
     }
 
+    /// Path to the raw content-addressed blob file on disk.
+    pub(crate) fn blob_file_by_sha(&self, sha256: &str) -> PathBuf {
+        self.blob_file(sha256)
+    }
+
+    /// Allocates a unique temporary file path inside `<blob_dir>/.tmp` on the
+    /// same filesystem as the blob store, so committing via rename is atomic.
+    pub fn blob_temp_path(&self) -> Result<PathBuf> {
+        let dir = self.blob_dir.join(".tmp");
+        std::fs::create_dir_all(&dir).map_err(|e| Error::Internal(e.to_string()))?;
+        Ok(dir.join(format!(".upload-{}.tmp", ids::random(12))))
+    }
+
+    /// Commits a blob that has already been streamed to `temp_path` with its
+    /// computed `sha256` and `size_bytes`. Always consumes or removes `temp_path`.
+    pub fn commit_temp_blob(
+        &self,
+        temp_path: &Path,
+        sha256: &str,
+        size_bytes: u64,
+        content_type: &str,
+        owner: &str,
+        creator: &str,
+    ) -> Result<Blob> {
+        let cleanup = || {
+            let _ = std::fs::remove_file(temp_path);
+        };
+        if size_bytes == 0 {
+            cleanup();
+            return Err(Error::invalid("the upload is empty"));
+        }
+        if size_bytes > MAX_BLOB_BYTES as u64 {
+            cleanup();
+            return Err(Error::invalid(format!(
+                "files can be at most {} MB",
+                MAX_BLOB_BYTES / (1024 * 1024)
+            )));
+        }
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            cleanup();
+            return Err(Error::Internal("invalid blob sha256".into()));
+        }
+        let content_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let content_type = if valid_content_type(&content_type) {
+            content_type
+        } else {
+            "application/octet-stream".to_string()
+        };
+        if let Err(e) = schema::validate_owner(owner) {
+            cleanup();
+            return Err(e);
+        }
+
+        if let Some(existing) = self.find_blob(sha256, owner, creator)? {
+            cleanup();
+            return Ok(existing);
+        }
+
+        let file = self.blob_file(sha256);
+        if !file.exists() {
+            let dir = file.parent().expect("blob folder");
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                cleanup();
+                return Err(Error::Internal(e.to_string()));
+            }
+            if let Err(e) = std::fs::rename(temp_path, &file) {
+                // Cross-device fallback (shouldn't happen with blob_temp_path)
+                if std::fs::copy(temp_path, &file).is_err() {
+                    cleanup();
+                    return Err(Error::Internal(e.to_string()));
+                }
+                cleanup();
+            }
+        } else {
+            cleanup();
+        }
+
+        let id = format!("b{}", &sha256[..24]) + &ids::random(4);
+        let blob = Blob {
+            path: format!("blobs/{id}"),
+            id,
+            sha256: sha256.to_string(),
+            size_bytes: size_bytes as i64,
+            content_type,
+            owner: owner.to_string(),
+            creator: creator.to_string(),
+            create_time: timefmt::now(),
+        };
+        self.conn().execute(
+            "INSERT INTO blobs (id, sha256, size_bytes, content_type, owner, creator, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                blob.id,
+                blob.sha256,
+                blob.size_bytes,
+                blob.content_type,
+                blob.owner,
+                blob.creator,
+                blob.create_time
+            ],
+        )?;
+        Ok(blob)
+    }
+
+    /// Streams a file directly to disk without buffering the entire payload in
+    /// memory, deduplicating by SHA-256.
+    pub fn put_blob_from_reader<R: Read>(
+        &self,
+        mut reader: R,
+        content_type: &str,
+        owner: &str,
+        creator: &str,
+    ) -> Result<Blob> {
+        schema::validate_owner(owner)?;
+        let tmp = self.blob_temp_path()?;
+        let mut out =
+            std::fs::File::create(&tmp).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(Error::Internal(e.to_string()));
+                }
+            };
+            total += n as u64;
+            if total > MAX_BLOB_BYTES as u64 {
+                drop(out);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::invalid(format!(
+                    "files can be at most {} MB",
+                    MAX_BLOB_BYTES / (1024 * 1024)
+                )));
+            }
+            hasher.update(&buf[..n]);
+            if let Err(e) = out.write_all(&buf[..n]) {
+                drop(out);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::Internal(e.to_string()));
+            }
+        }
+        if let Err(e) = out.sync_all() {
+            drop(out);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Internal(e.to_string()));
+        }
+        drop(out);
+        let sha256 = hex(&hasher.finalize());
+        self.commit_temp_blob(&tmp, &sha256, total, content_type, owner, creator)
+    }
+
     /// Stores a file. The same bytes with the same owner give back the
     /// existing blob, so retried uploads don't pile up.
     pub fn put_blob(
@@ -109,73 +272,29 @@ impl Store {
                 MAX_BLOB_BYTES / (1024 * 1024)
             )));
         }
-        let content_type = content_type
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let content_type = if valid_content_type(&content_type) {
-            content_type
-        } else {
-            "application/octet-stream".to_string()
-        };
-        schema::validate_owner(owner)?;
-        let sha256 = hex(&Sha256::digest(bytes));
-
-        if let Some(existing) = self.find_blob(&sha256, owner)? {
-            return Ok(existing);
+        if bytes.is_empty() {
+            return Err(Error::invalid("the upload is empty"));
         }
-
-        let file = self.blob_file(&sha256);
-        if !file.exists() {
-            let dir = file.parent().expect("blob folder");
-            std::fs::create_dir_all(dir).map_err(|e| Error::Internal(e.to_string()))?;
-            let tmp = dir.join(format!(".{}.tmp", ids::random(8)));
-            let mut out =
-                std::fs::File::create(&tmp).map_err(|e| Error::Internal(e.to_string()))?;
-            out.write_all(bytes)
-                .and_then(|_| out.sync_all())
-                .map_err(|e| Error::Internal(e.to_string()))?;
-            std::fs::rename(&tmp, &file).map_err(|e| Error::Internal(e.to_string()))?;
-        }
-
-        let blob = Blob {
-            id: format!("b{}", &sha256[..24]) + &ids::random(4),
-            path: String::new(),
-            sha256,
-            size_bytes: bytes.len() as i64,
-            content_type,
-            owner: owner.to_string(),
-            create_time: timefmt::now(),
-        };
-        let blob = Blob {
-            path: format!("blobs/{}", blob.id),
-            ..blob
-        };
-        self.conn().execute(
-            "INSERT INTO blobs (id, sha256, size_bytes, content_type, owner, creator, create_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                blob.id,
-                blob.sha256,
-                blob.size_bytes,
-                blob.content_type,
-                blob.owner,
-                creator,
-                blob.create_time
-            ],
-        )?;
-        Ok(blob)
+        self.put_blob_from_reader(bytes, content_type, owner, creator)
     }
 
-    fn find_blob(&self, sha256: &str, owner: &str) -> Result<Option<Blob>> {
+    /// Returns metadata and the verified on-disk file path for `id`.
+    pub fn blob_file_path(&self, id: &str) -> Result<(Blob, PathBuf)> {
+        let blob = self.blob(id)?;
+        let path = self.blob_file(&blob.sha256);
+        if !path.is_file() {
+            return Err(Error::Internal(format!("file for blobs/{id} is missing")));
+        }
+        Ok((blob, path))
+    }
+
+    fn find_blob(&self, sha256: &str, owner: &str, creator: &str) -> Result<Option<Blob>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, sha256, size_bytes, content_type, owner, create_time FROM blobs
-                 WHERE sha256 = ?1 AND owner = ?2",
-                params![sha256, owner],
+                "SELECT id, sha256, size_bytes, content_type, owner, creator, create_time FROM blobs
+                 WHERE sha256 = ?1 AND owner = ?2 AND creator = ?3",
+                params![sha256, owner, creator],
                 row_to_blob,
             )
             .optional()?)
@@ -184,7 +303,7 @@ impl Store {
     pub fn blob(&self, id: &str) -> Result<Blob> {
         self.conn()
             .query_row(
-                "SELECT id, sha256, size_bytes, content_type, owner, create_time FROM blobs WHERE id = ?1",
+                "SELECT id, sha256, size_bytes, content_type, owner, creator, create_time FROM blobs WHERE id = ?1",
                 params![id],
                 row_to_blob,
             )
@@ -196,7 +315,7 @@ impl Store {
     pub fn blobs(&self, owners: Option<&[String]>, limit: i64) -> Result<Vec<Blob>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, sha256, size_bytes, content_type, owner, create_time FROM blobs
+            "SELECT id, sha256, size_bytes, content_type, owner, creator, create_time FROM blobs
              ORDER BY create_time DESC, id LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit.clamp(1, 1000)], row_to_blob)?;
@@ -284,6 +403,7 @@ impl Store {
         )?;
         if others == 0 {
             let _ = std::fs::remove_file(self.blob_file(&blob.sha256));
+            crate::media::remove_cached_variants(&self.blob_dir, &blob.sha256);
         }
         Ok(())
     }
@@ -298,7 +418,8 @@ fn row_to_blob(r: &rusqlite::Row<'_>) -> rusqlite::Result<Blob> {
         size_bytes: r.get(2)?,
         content_type: r.get(3)?,
         owner: r.get(4)?,
-        create_time: r.get(5)?,
+        creator: r.get(5)?,
+        create_time: r.get(6)?,
     })
 }
 

@@ -120,6 +120,9 @@ pub struct Manifest {
     /// Optional Homestead-brokered AI metadata (`required`, `tiers`, `default_local_only`, `reason`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiManifestConfig>,
+    /// Optional declarative access policy (`member_default`, `inheritance`, `roles`, `capabilities`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::access::AccessPolicy>,
     /// Optional provenance when this app was remixed from another app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remixed_from: Option<RemixedFrom>,
@@ -302,6 +305,9 @@ impl Manifest {
         }
         if let Some(ai) = &self.ai {
             ai.validate()?;
+        }
+        if let Some(access) = &self.access {
+            access.validate(&self.collections)?;
         }
         for ns in self.extensions.iter().flatten() {
             let ok = ns.len() <= 40
@@ -505,6 +511,20 @@ impl Manifest {
                 ("ai", "vision") => {
                     "Let your Homestead's AI look at files you share with it".to_string()
                 }
+                ("grants", "manage") => {
+                    "Manage who can access this app's shared items".to_string()
+                }
+                ("groups", "write") => "Create and update family groups".to_string(),
+                ("groups", _) => "See family groups".to_string(),
+                ("invites", "create_guest") => {
+                    "Invite new guests to use this app".to_string()
+                }
+                ("blobs", "read_referenced") => {
+                    "Read files attached to records it can see".to_string()
+                }
+                ("blobs", "write_referenced") => {
+                    "Upload and read files attached to records it can see".to_string()
+                }
                 _ => {
                     let what = match coll {
                         "*" => "all your household's records".to_string(),
@@ -520,6 +540,7 @@ impl Manifest {
                             changes_records = true;
                             format!("Read {what} and add notes of its own to them")
                         }
+                        "share" => format!("Share {what} with family and guests"),
                         _ => format!("Read {what}"),
                     }
                 }
@@ -1178,6 +1199,10 @@ impl Store {
         {
             let default_local_only = manifest.ai.as_ref().is_some_and(|a| a.default_local_only);
             crate::ai::init_app_ai_policy_if_absent_conn(&tx, &manifest.id, default_local_only)?;
+        }
+        if let Some(access) = &manifest.access {
+            Store::save_app_access_policy_conn(&tx, &manifest.id, manifest.schema_version, access)?;
+            Store::apply_app_member_default_conn(&tx, &manifest.id, access)?;
         }
         tx.commit()?;
         drop(conn);

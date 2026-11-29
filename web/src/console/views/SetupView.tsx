@@ -45,6 +45,10 @@ export function SetupView({
   const [customizeOpen, setCustomizeOpen] = useState(false);
 
   const [recoveryKey, setRecoveryKey] = useState("");
+  const [restoreSource, setRestoreSource] = useState<"folder" | "file">(
+    pendingRestoreName ? "file" : "folder",
+  );
+  const [folderPath, setFolderPath] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [usePendingDesktopFile, setUsePendingDesktopFile] = useState(Boolean(pendingRestoreName));
   const [dragOver, setDragOver] = useState(false);
@@ -104,13 +108,31 @@ export function SetupView({
   const handleRestore = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
-    if (!file && !usePendingDesktopFile) {
+    if (restoreSource === "folder") {
+      if (!folderPath.trim()) {
+        setError("Enter the path to your Homestead Backups folder.");
+        return;
+      }
+    } else if (!file && !usePendingDesktopFile) {
       setError("Choose or drop a .hsbackup file.");
       return;
     }
     setBusy(true);
     try {
-      if (usePendingDesktopFile && !file) {
+      if (restoreSource === "folder") {
+        const res = await fetch("/v1/homestead:restoreFromFolder", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Setup-Code": code.trim(),
+            "X-Recovery-Key": recoveryKey.trim(),
+            "X-Homestead-Request": "1",
+          },
+          body: JSON.stringify({ folder: folderPath.trim() }),
+        });
+        const body = await res.json();
+        if (!res.ok) throw new ApiError(res.status, body);
+      } else if (usePendingDesktopFile && !file) {
         await desktopBridge.restorePendingBackup(code.trim(), recoveryKey.trim());
       } else {
         const res = await fetch("/v1/homestead:restore", {
@@ -181,50 +203,103 @@ export function SetupView({
             </div>
           )}
 
-          <div className="space-y-1.5">
-            <Label htmlFor="backup-file" className="text-sm font-medium">
-              Backup file
-            </Label>
-            <label
-              htmlFor="backup-file"
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOver(true);
+          <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-muted p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setError("");
+                setRestoreSource("folder");
               }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={handleDrop}
               className={cn(
-                "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-6 text-center text-sm transition-[background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                dragOver
-                  ? "border-primary bg-accent/60"
-                  : "border-border bg-muted/35 hover:border-primary/45",
+                "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                restoreSource === "folder"
+                  ? "bg-card text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
               )}
             >
-              <Upload className="size-5 text-muted-foreground" />
-              {file ? (
-                <span className="font-medium text-foreground">{file.name}</span>
-              ) : usePendingDesktopFile && pendingRestoreName ? (
-                <span className="font-medium text-foreground">{pendingRestoreName}</span>
-              ) : (
-                <span className="text-muted-foreground">
-                  Drop a .hsbackup file here, or click to browse
-                </span>
+              Backup folder
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setError("");
+                setRestoreSource("file");
+              }}
+              className={cn(
+                "rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                restoreSource === "file"
+                  ? "bg-card text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
               )}
-              <input
-                id="backup-file"
-                type="file"
-                accept=".hsbackup"
-                className="sr-only"
-                onChange={(e) => {
-                  const picked = e.target.files?.[0] || null;
-                  if (picked) {
-                    setFile(picked);
-                    setUsePendingDesktopFile(false);
-                  }
-                }}
-              />
-            </label>
+            >
+              Portable file (.hsbackup)
+            </button>
           </div>
+
+          {restoreSource === "folder" ? (
+            <div className="space-y-1.5">
+              <Label htmlFor="backup-folder-path" className="text-sm font-medium">
+                Backup folder path
+              </Label>
+              <Input
+                id="backup-folder-path"
+                value={folderPath}
+                onChange={(e) => setFolderPath(e.target.value)}
+                placeholder="/Volumes/Backup/Homestead Backups"
+                autoComplete="off"
+                className="h-11 text-[15px]"
+                required
+              />
+              <p className="text-xs text-muted-foreground">
+                Restores the latest snapshot and all deduplicated photos directly from disk.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <Label htmlFor="backup-file" className="text-sm font-medium">
+                Portable backup file
+              </Label>
+              <label
+                htmlFor="backup-file"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={handleDrop}
+                className={cn(
+                  "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-6 text-center text-sm transition-[background-color,border-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                  dragOver
+                    ? "border-primary bg-accent/60"
+                    : "border-border bg-muted/35 hover:border-primary/45",
+                )}
+              >
+                <Upload className="size-5 text-muted-foreground" />
+                {file ? (
+                  <span className="font-medium text-foreground">{file.name}</span>
+                ) : usePendingDesktopFile && pendingRestoreName ? (
+                  <span className="font-medium text-foreground">{pendingRestoreName}</span>
+                ) : (
+                  <span className="text-muted-foreground">
+                    Drop a .hsbackup file here, or click to browse
+                  </span>
+                )}
+                <input
+                  id="backup-file"
+                  type="file"
+                  accept=".hsbackup"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0] || null;
+                    if (picked) {
+                      setFile(picked);
+                      setUsePendingDesktopFile(false);
+                    }
+                  }}
+                />
+              </label>
+            </div>
+          )}
 
           <div className="space-y-1.5">
             <Label htmlFor="recovery-key" className="text-sm font-medium">

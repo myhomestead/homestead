@@ -15473,6 +15473,1057 @@ async fn people_and_recipes_examples_install_and_work() {
     assert_eq!(run.body["result"]["skipped"], "ai_unavailable", "{}", run.body);
 }
 
+#[tokio::test]
+async fn family_photo_sharing_groups_grants_capabilities_blobs_sync_and_invites() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Give admin an email so we can assert guest `people` projection strips PII.
+    let r = hub
+        .call(
+            "PATCH",
+            "/v1/people/alex",
+            Some(&admin),
+            &[],
+            Some(json!({"email": "mom@ellis.example", "phone": "555-0100"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Add household kid (member) and aunt (guest for reparenting check).
+    let kid = hub.person(&admin, "kid", "member").await;
+    let _aunt_tok = hub.person(&admin, "aunt", "guest").await;
+    let _grandpa_tok = hub.person(&admin, "grandpa", "guest").await;
+
+    // Install family-photos app with AccessPolicy (member_default: none, 2-hop inheritance, capabilities, roles).
+    let manifest = json!({
+        "display_name": "Family Photos",
+        "description": "Private family albums and journals",
+        "permissions": [
+            "albums:write",
+            "photos:write",
+            "comments:write",
+            "people:read",
+            "blobs:write",
+            "grants:manage",
+            "groups:write",
+            "invites:create_guest"
+        ],
+        "collections": [
+            {
+                "name": "albums",
+                "type_name": "album",
+                "id_prefix": "al",
+                "fields": [{"name": "title", "kind": "string", "required": true}]
+            },
+            {
+                "name": "photos",
+                "type_name": "photo",
+                "id_prefix": "ph",
+                "fields": [
+                    {"name": "album", "kind": "reference", "collection": "albums", "required": true},
+                    {"name": "blob", "kind": "reference", "collection": "blobs", "required": true},
+                    {"name": "caption", "kind": "string"}
+                ]
+            },
+            {
+                "name": "comments",
+                "type_name": "comment",
+                "id_prefix": "cm",
+                "fields": [
+                    {"name": "photo", "kind": "reference", "collection": "photos", "required": true},
+                    {"name": "body", "kind": "string", "required": true}
+                ]
+            }
+        ],
+        "access": {
+            "member_default": "none",
+            "inheritance": [
+                { "collection": "photos", "via_field": "album", "target": "albums" },
+                { "collection": "comments", "via_field": "photo", "target": "photos" }
+            ],
+            "capabilities": [
+                { "id": "save_photo", "display_name": "Save photos", "default": false },
+                { "id": "screenshot", "display_name": "Allow screenshots", "default": false }
+            ],
+            "roles": {
+                "viewer": {
+                    "display_name": "View only",
+                    "records": {
+                        "albums": ["read"],
+                        "photos": ["read"],
+                        "comments": ["read"]
+                    },
+                    "blobs": "read_referenced",
+                    "default_capabilities": { "save_photo": false, "screenshot": false }
+                },
+                "commenter": {
+                    "display_name": "View & comment",
+                    "records": {
+                        "albums": ["read"],
+                        "photos": ["read"],
+                        "comments": ["read", "create", "update_own", "delete_own"]
+                    },
+                    "blobs": "read_referenced",
+                    "default_capabilities": { "save_photo": false, "screenshot": false }
+                },
+                "editor": {
+                    "display_name": "Manage album",
+                    "records": {
+                        "albums": ["read", "update", "share"],
+                        "photos": ["read", "create", "update", "delete"],
+                        "comments": ["read", "create", "update", "delete"]
+                    },
+                    "blobs": "write_referenced",
+                    "default_capabilities": { "save_photo": true, "screenshot": true }
+                }
+            }
+        },
+        "pages": {"entry": "index.html"}
+    });
+    install(
+        &hub,
+        &admin,
+        bundle("family-photos", "1.0.0", manifest, &[("index.html", "<h1>Photos</h1>")]),
+    )
+    .await;
+
+    // Verify member_default was initialized to "none" on albums/photos/comments.
+    let t_al = hub.call("GET", "/v1/types/albums", Some(&admin), &[], None).await;
+    assert_eq!(t_al.status, StatusCode::OK, "{}", t_al.body);
+    assert_eq!(t_al.body["member_default"], "none");
+
+    // Mom creates 3 albums & uploads 3 blobs (summer photo, private photo, unrelated tax PDF).
+    let al_summer = hub
+        .call("POST", "/v1/albums?id=al-summer", Some(&admin), &[], Some(json!({"title": "Summer"})))
+        .await;
+    assert_eq!(al_summer.status, StatusCode::OK, "{}", al_summer.body);
+    assert_eq!(al_summer.body["created_by"], "people/alex");
+    let al_bath = hub
+        .call("POST", "/v1/albums?id=al-bath", Some(&admin), &[], Some(json!({"title": "Bath"})))
+        .await;
+    assert_eq!(al_bath.status, StatusCode::OK, "{}", al_bath.body);
+    let al_priv = hub
+        .call("POST", "/v1/albums?id=al-priv", Some(&admin), &[], Some(json!({"title": "Private"})))
+        .await;
+    assert_eq!(al_priv.status, StatusCode::OK, "{}", al_priv.body);
+
+    let upload = |tok: &str, ct: &str, bytes: &'static [u8]| {
+        let router = hub.0.clone();
+        let auth = format!("Bearer {tok}");
+        let ct = ct.to_string();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/blobs")
+                .header("authorization", auth)
+                .header("content-type", ct)
+                .body(Body::from(bytes))
+                .unwrap();
+            let res = router.oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+    };
+    let b_summer = upload(&admin, "image/jpeg", b"summer-bytes").await;
+    let b_priv = upload(&admin, "image/jpeg", b"private-bytes").await;
+    let b_tax = upload(&admin, "application/pdf", b"tax-secret").await;
+
+    let ph_summer = hub
+        .call(
+            "POST",
+            "/v1/photos?id=ph-summer",
+            Some(&admin),
+            &[],
+            Some(json!({"album": "albums/al-summer", "blob": b_summer["path"], "caption": "Beach"})),
+        )
+        .await;
+    assert_eq!(ph_summer.status, StatusCode::OK, "{}", ph_summer.body);
+    let ph_priv = hub
+        .call(
+            "POST",
+            "/v1/photos?id=ph-priv",
+            Some(&admin),
+            &[],
+            Some(json!({"album": "albums/al-priv", "blob": b_priv["path"]})),
+        )
+        .await;
+    assert_eq!(ph_priv.status, StatusCode::OK, "{}", ph_priv.body);
+
+    // Kid (member) sees 0 albums because member_default is "none"!
+    let kid_albums = hub.call("GET", "/v1/albums", Some(&kid), &[], None).await;
+    assert_eq!(kid_albums.status, StatusCode::OK, "{}", kid_albums.body);
+    assert_eq!(kid_albums.body["results"].as_array().unwrap().len(), 0);
+    // Flip member_default to read -> Kid sees albums -> flip back to none!
+    let flip = hub
+        .call("PATCH", "/v1/types/albums", Some(&admin), &[], Some(json!({"member_default": "read"})))
+        .await;
+    assert_eq!(flip.status, StatusCode::OK, "{}", flip.body);
+    let kid_albums2 = hub.call("GET", "/v1/albums", Some(&kid), &[], None).await;
+    assert_eq!(kid_albums2.body["results"].as_array().unwrap().len(), 3);
+    let flip_back = hub
+        .call("PATCH", "/v1/types/albums", Some(&admin), &[], Some(json!({"member_default": "none"})))
+        .await;
+    assert_eq!(flip_back.status, StatusCode::OK);
+
+    // Mom creates Grandparents group with Grandpa.
+    let gp = hub
+        .call(
+            "POST",
+            "/v1/groups?id=gp-grandparents",
+            Some(&admin),
+            &[],
+            Some(json!({"display_name": "Grandparents", "members": ["people/grandpa"]})),
+        )
+        .await;
+    assert_eq!(gp.status, StatusCode::OK, "{}", gp.body);
+
+    // Mint an admin-delegated app token for Mom via POST /v1/invites (app-scoped) + :claimForApp.
+    let mom_inv = hub
+        .call(
+            "POST",
+            "/v1/invites",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "person": "people/alex",
+                "app": "apps/family-photos",
+                "max_devices": 2
+            })),
+        )
+        .await;
+    assert_eq!(mom_inv.status, StatusCode::OK, "{}", mom_inv.body);
+    let mom_app_claim = hub
+        .call(
+            "POST",
+            &format!("/v1/invites/{}:claimForApp", mom_inv.body["id"].as_str().unwrap()),
+            None,
+            &[],
+            Some(json!({"secret": mom_inv.body["secret"], "device_name": "Mom iPhone"})),
+        )
+        .await;
+    assert_eq!(mom_app_claim.status, StatusCode::OK, "{}", mom_app_claim.body);
+    let mom_app_tok = mom_app_claim.body["access_token"].as_str().unwrap().to_string();
+
+    // App calling :inviteGuest CANNOT pass role=admin!
+    let bad_invite = hub
+        .call(
+            "POST",
+            "/v1/apps/family-photos:inviteGuest",
+            Some(&mom_app_tok),
+            &[],
+            Some(json!({"display_name": "Rogue", "role": "admin"})),
+        )
+        .await;
+    assert_eq!(bad_invite.status, StatusCode::BAD_REQUEST, "{}", bad_invite.body);
+
+    // Mom invites Grandma from inside the app: creates guest person, adds to Grandparents group,
+    // sets Grandma's per-person app default save_photo=true, screenshot=false.
+    let gm_inv = hub
+        .call(
+            "POST",
+            "/v1/apps/family-photos:inviteGuest",
+            Some(&mom_app_tok),
+            &[],
+            Some(json!({
+                "id": "grandma",
+                "display_name": "Grandma",
+                "groups": ["groups/gp-grandparents"],
+                "app_capabilities": { "save_photo": true, "screenshot": false }
+            })),
+        )
+        .await;
+    assert_eq!(gm_inv.status, StatusCode::OK, "{}", gm_inv.body);
+    assert_eq!(gm_inv.body["person"]["role"], "guest");
+    let gm_inv_id = gm_inv.body["invite"]["id"].as_str().unwrap().to_string();
+    let gm_inv_secret = gm_inv.body["secret"].as_str().unwrap().to_string();
+
+    // Invite Grandpa to the same app (existing person).
+    let gp_inv = hub
+        .call(
+            "POST",
+            "/v1/apps/family-photos:inviteGuest",
+            Some(&mom_app_tok),
+            &[],
+            Some(json!({ "person": "people/grandpa" })),
+        )
+        .await;
+    assert_eq!(gp_inv.status, StatusCode::OK, "{}", gp_inv.body);
+    let gp_inv_id = gp_inv.body["invite"]["id"].as_str().unwrap().to_string();
+    let gp_inv_secret = gp_inv.body["secret"].as_str().unwrap().to_string();
+
+    // Grandma & Grandpa remotely claim their app invites with NO browser sign-in!
+    let gm_claim = hub
+        .call(
+            "POST",
+            &format!("/v1/invites/{gm_inv_id}:claimForApp"),
+            None,
+            &[],
+            Some(json!({"secret": gm_inv_secret, "device_name": "Grandma iPad"})),
+        )
+        .await;
+    assert_eq!(gm_claim.status, StatusCode::OK, "{}", gm_claim.body);
+    let _grandma_initial_tok = gm_claim.body["access_token"].as_str().unwrap().to_string();
+    let grandma_refresh = gm_claim.body["refresh_token"].as_str().unwrap().to_string();
+    let grandma_cid = gm_claim.body["client_id"].as_str().unwrap().to_string();
+
+    // Verify token refresh works for claimed guest app connection!
+    let refresh_req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "grant_type=refresh_token&refresh_token={grandma_refresh}&client_id={grandma_cid}"
+        )))
+        .unwrap();
+    let refresh_res = raw(&hub, refresh_req).await;
+    assert_eq!(refresh_res.status(), StatusCode::OK);
+    let refreshed: Value =
+        serde_json::from_slice(&refresh_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let grandma_tok = refreshed["access_token"].as_str().unwrap().to_string();
+    assert!(!grandma_tok.is_empty());
+
+    let gp_claim = hub
+        .call(
+            "POST",
+            &format!("/v1/invites/{gp_inv_id}:claimForApp"),
+            None,
+            &[],
+            Some(json!({"secret": gp_inv_secret, "device_name": "Grandpa iPhone"})),
+        )
+        .await;
+    assert_eq!(gp_claim.status, StatusCode::OK, "{}", gp_claim.body);
+    let grandpa_tok = gp_claim.body["access_token"].as_str().unwrap().to_string();
+
+    // Check sessions/current reports acting_for_role = "guest".
+    let sess = hub
+        .call("GET", "/v1/sessions/current", Some(&grandma_tok), &[], None)
+        .await;
+    assert_eq!(sess.status, StatusCode::OK, "{}", sess.body);
+    assert_eq!(sess.body["acting_for"], "people/grandma");
+    assert_eq!(sess.body["acting_for_role"], "guest");
+    assert_eq!(sess.body["acting_for_display_name"], "Grandma");
+
+    // Before sharing any album, Grandma gets empty list (200 []) instead of 403!
+    let empty_al = hub.call("GET", "/v1/albums", Some(&grandma_tok), &[], None).await;
+    assert_eq!(empty_al.status, StatusCode::OK, "{}", empty_al.body);
+    assert_eq!(empty_al.body["results"].as_array().unwrap().len(), 0);
+
+    // Mom shares Summer with Grandparents as commenter (no cap overrides -> inherits person default)
+    // and Bath as viewer with explicit save_photo: false override.
+    let g_summer = hub
+        .call(
+            "POST",
+            "/v1/grants",
+            Some(&mom_app_tok),
+            &[],
+            Some(json!({
+                "grantee": "groups/gp-grandparents",
+                "target": "albums/al-summer",
+                "role": "commenter"
+            })),
+        )
+        .await;
+    assert_eq!(g_summer.status, StatusCode::OK, "{}", g_summer.body);
+    let summer_grant_id = g_summer.body["id"].as_str().unwrap().to_string();
+
+    let g_bath = hub
+        .call(
+            "POST",
+            "/v1/grants",
+            Some(&mom_app_tok),
+            &[],
+            Some(json!({
+                "grantee": "groups/gp-grandparents",
+                "target": "albums/al-bath",
+                "role": "viewer",
+                "capabilities": { "save_photo": false }
+            })),
+        )
+        .await;
+    assert_eq!(g_bath.status, StatusCode::OK, "{}", g_bath.body);
+
+    // Check Grandma's and Grandpa's GET /v1/permissions!
+    let gm_perms = hub
+        .call("GET", "/v1/permissions", Some(&grandma_tok), &[], None)
+        .await;
+    assert_eq!(gm_perms.status, StatusCode::OK, "{}", gm_perms.body);
+    assert_eq!(gm_perms.body["app_capabilities"]["save_photo"], true);
+    assert_eq!(gm_perms.body["app_capabilities"]["screenshot"], false);
+    assert_eq!(gm_perms.body["targets"]["albums/al-summer"]["capabilities"]["save_photo"], true);
+    assert_eq!(gm_perms.body["targets"]["albums/al-bath"]["capabilities"]["save_photo"], false);
+
+    let gp_perms = hub
+        .call("GET", "/v1/permissions", Some(&grandpa_tok), &[], None)
+        .await;
+    assert_eq!(gp_perms.status, StatusCode::OK, "{}", gp_perms.body);
+    assert_eq!(gp_perms.body["targets"]["albums/al-summer"]["capabilities"]["save_photo"], false);
+
+    // Grandma sees Summer & Bath albums, ONLY ph-summer photo, and gets 404 on ph-priv!
+    let gm_photos = hub.call("GET", "/v1/photos", Some(&grandma_tok), &[], None).await;
+    assert_eq!(gm_photos.status, StatusCode::OK, "{}", gm_photos.body);
+    let photo_ids: Vec<&str> = gm_photos.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(photo_ids, vec!["ph-summer"]);
+    let priv_get = hub
+        .call("GET", "/v1/photos/ph-priv", Some(&grandma_tok), &[], None)
+        .await;
+    assert_eq!(priv_get.status, StatusCode::NOT_FOUND, "{}", priv_get.body);
+
+    // Grandma cannot delete Mom's photo (403).
+    let del_ph = hub
+        .call("DELETE", "/v1/photos/ph-summer", Some(&grandma_tok), &[], None)
+        .await;
+    assert_eq!(del_ph.status, StatusCode::FORBIDDEN, "{}", del_ph.body);
+
+    // Grandma creates a comment (2-hop inheritance: comments -> photos -> albums)!
+    let cm = hub
+        .call(
+            "POST",
+            "/v1/comments?id=cm1",
+            Some(&grandma_tok),
+            &[],
+            Some(json!({"photo": "photos/ph-summer", "body": "So sweet!"})),
+        )
+        .await;
+    assert_eq!(cm.status, StatusCode::OK, "{}", cm.body);
+    assert_eq!(cm.body["created_by"], "people/grandma");
+
+    // Grandma can update her own comment; Grandpa can read it but gets 403 on update/delete!
+    let gm_edit = hub
+        .call(
+            "PATCH",
+            "/v1/comments/cm1",
+            Some(&grandma_tok),
+            &[],
+            Some(json!({"body": "So sweet!!"})),
+        )
+        .await;
+    assert_eq!(gm_edit.status, StatusCode::OK, "{}", gm_edit.body);
+    let gp_read = hub
+        .call("GET", "/v1/comments/cm1", Some(&grandpa_tok), &[], None)
+        .await;
+    assert_eq!(gp_read.status, StatusCode::OK, "{}", gp_read.body);
+    let gp_edit = hub
+        .call(
+            "PATCH",
+            "/v1/comments/cm1",
+            Some(&grandpa_tok),
+            &[],
+            Some(json!({"body": "Hacked"})),
+        )
+        .await;
+    assert_eq!(gp_edit.status, StatusCode::FORBIDDEN, "{}", gp_edit.body);
+
+    // Blob isolation: Grandma downloads b_summer (200), gets 404 on b_priv and b_tax!
+    let dl = |tok: &str, blob_id: &str| {
+        let router = hub.0.clone();
+        let auth = format!("Bearer {tok}");
+        let uri = format!("/v1/blobs/{blob_id}:download");
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("authorization", auth)
+                .body(Body::empty())
+                .unwrap();
+            router.oneshot(req).await.unwrap().status()
+        }
+    };
+    assert_eq!(dl(&grandma_tok, b_summer["id"].as_str().unwrap()).await, StatusCode::OK);
+    assert_eq!(dl(&grandma_tok, b_priv["id"].as_str().unwrap()).await, StatusCode::NOT_FOUND);
+    assert_eq!(dl(&grandma_tok, b_tax["id"].as_str().unwrap()).await, StatusCode::NOT_FOUND);
+
+    // Guest `people` projection: Grandma sees herself & Alex (creator of Summer/ph-summer),
+    // does NOT see Kid, and Alex's email/phone/role are stripped!
+    let gm_people = hub.call("GET", "/v1/people", Some(&grandma_tok), &[], None).await;
+    assert_eq!(gm_people.status, StatusCode::OK, "{}", gm_people.body);
+    let people_arr = gm_people.body["results"].as_array().unwrap();
+    let pids: Vec<&str> = people_arr.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert!(pids.contains(&"grandma"), "{pids:?}");
+    assert!(pids.contains(&"alex"), "{pids:?}");
+    assert!(!pids.contains(&"kid"), "kid should not leak to guest: {pids:?}");
+    let alex_proj = people_arr.iter().find(|p| p["id"] == "alex").unwrap();
+    assert!(alex_proj.get("email").is_none(), "email must be stripped: {alex_proj}");
+    assert!(alex_proj.get("phone").is_none(), "phone must be stripped: {alex_proj}");
+    assert!(alex_proj.get("role").is_none(), "role must be stripped: {alex_proj}");
+
+    // Reparenting guard: Aunt is editor on al-summer, viewer on al-bath -> moving ph-summer to al-bath is 403!
+    let aunt_inv = hub
+        .call(
+            "POST",
+            "/v1/apps/family-photos:inviteGuest",
+            Some(&mom_app_tok),
+            &[],
+            Some(json!({
+                "person": "people/aunt",
+                "grants": [
+                    { "target": "albums/al-summer", "role": "editor" },
+                    { "target": "albums/al-bath", "role": "viewer" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(aunt_inv.status, StatusCode::OK, "{}", aunt_inv.body);
+    let aunt_claim = hub
+        .call(
+            "POST",
+            &format!("/v1/invites/{}:claimForApp", aunt_inv.body["invite"]["id"].as_str().unwrap()),
+            None,
+            &[],
+            Some(json!({"secret": aunt_inv.body["secret"]})),
+        )
+        .await;
+    let aunt_app_tok = aunt_claim.body["access_token"].as_str().unwrap().to_string();
+    let move_ph = hub
+        .call(
+            "PATCH",
+            "/v1/photos/ph-summer",
+            Some(&aunt_app_tok),
+            &[],
+            Some(json!({"album": "albums/al-bath"})),
+        )
+        .await;
+    assert_eq!(move_ph.status, StatusCode::FORBIDDEN, "{}", move_ph.body);
+
+    // Sync invalidation: record Grandma's cursor, Mom revokes Grandparents grant on Summer ->
+    // Grandma's /v1/changes emits `op: "reset"` and /v1/photos is immediately empty!
+    let cur = hub.call("GET", "/v1/changes", Some(&grandma_tok), &[], None).await;
+    assert_eq!(cur.status, StatusCode::OK, "{}", cur.body);
+    let since = cur.body["next_cursor"].as_str().unwrap().to_string();
+
+    let rev = hub
+        .call("DELETE", &format!("/v1/grants/{summer_grant_id}"), Some(&mom_app_tok), &[], None)
+        .await;
+    assert_eq!(rev.status, StatusCode::OK, "{}", rev.body);
+
+    let feed = hub
+        .call("GET", &format!("/v1/changes?since={since}"), Some(&grandma_tok), &[], None)
+        .await;
+    assert_eq!(feed.status, StatusCode::OK, "{}", feed.body);
+    let events = feed.body["results"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["op"] == "reset" && e["reason"] == "permissions_changed"),
+        "expected reset event in feed: {events:?}"
+    );
+    let gm_photos_after = hub.call("GET", "/v1/photos", Some(&grandma_tok), &[], None).await;
+    assert_eq!(gm_photos_after.body["results"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn media_variants_view_only_policy_range_streaming_and_head() {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ColorType, Rgb, RgbImage};
+
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Install photo app with blob_policy.original_capability = "save_photo".
+    let manifest = json!({
+        "display_name": "Family Photos",
+        "permissions": [
+            "albums:write",
+            "photos:write",
+            "blobs:write_referenced",
+            "grants:manage",
+            "invites:create_guest"
+        ],
+        "collections": [
+            { "name": "albums", "fields": [{ "name": "title", "kind": "string", "required": true }] },
+            { "name": "photos", "fields": [
+                { "name": "album", "kind": "reference", "collection": "albums", "required": true },
+                { "name": "blob", "kind": "reference", "collection": "blobs", "required": true }
+            ]}
+        ],
+        "access": {
+            "member_default": "none",
+            "inheritance": [
+                { "collection": "photos", "via_field": "album", "target": "albums" }
+            ],
+            "capabilities": [
+                { "id": "save_photo", "display_name": "Save original photos", "default": false }
+            ],
+            "blob_policy": {
+                "original_capability": "save_photo"
+            },
+            "roles": {
+                "viewer": {
+                    "display_name": "View only",
+                    "records": { "albums": ["read"], "photos": ["read"] },
+                    "blobs": "read_referenced",
+                    "default_capabilities": { "save_photo": false }
+                }
+            }
+        },
+        "pages": { "entry": "index.html" }
+    });
+    install(
+        &hub,
+        &admin,
+        bundle("family-photos", "1.0.0", manifest, &[("index.html", "<h1>Photos</h1>")]),
+    )
+    .await;
+
+    // Build a 1000x500 JPEG with an EXIF APP1 block containing GPS text + Orientation=6.
+    let mut rgb = RgbImage::new(1000, 500);
+    for (x, y, px) in rgb.enumerate_pixels_mut() {
+        *px = Rgb([(x % 256) as u8, (y % 256) as u8, 200]);
+    }
+    let mut raw_jpg = Vec::new();
+    JpegEncoder::new_with_quality(&mut raw_jpg, 90)
+        .encode(rgb.as_raw(), 1000, 500, ColorType::Rgb8.into())
+        .unwrap();
+    let secret = b"HOME_GPS_COORDS\0";
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&6u16.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&0x010Eu16.to_le_bytes());
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&(secret.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&38u32.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(secret);
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(&tiff);
+    let mut jpg_with_exif = Vec::new();
+    jpg_with_exif.extend_from_slice(&raw_jpg[..2]);
+    jpg_with_exif.extend_from_slice(&[0xFF, 0xE1]);
+    jpg_with_exif.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+    jpg_with_exif.extend_from_slice(&app1);
+    jpg_with_exif.extend_from_slice(&raw_jpg[2..]);
+
+    // Stream upload image blob + create album & photo record.
+    let up_req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "image/jpeg")
+        .body(Body::from(jpg_with_exif.clone()))
+        .unwrap();
+    let up_res = raw(&hub, up_req).await;
+    assert_eq!(up_res.status(), StatusCode::OK);
+    let up_json: Value = serde_json::from_slice(&up_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let blob_path = up_json["path"].as_str().unwrap().to_string();
+
+    let al = hub
+        .call("POST", "/v1/albums?id=al-1", Some(&admin), &[], Some(json!({"title": "Trip"})))
+        .await;
+    assert_eq!(al.status, StatusCode::OK, "{}", al.body);
+    let ph = hub
+        .call("POST", "/v1/photos?id=ph-1", Some(&admin), &[], Some(json!({"album": "albums/al-1", "blob": blob_path})))
+        .await;
+    assert_eq!(ph.status, StatusCode::OK, "{}", ph.body);
+
+    // Invite Grandma as viewer (save_photo defaults to false).
+    let inv = hub
+        .call(
+            "POST",
+            "/v1/apps/family-photos:inviteGuest",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "display_name": "Grandma",
+                "grants": [{ "target": "albums/al-1", "role": "viewer" }]
+            })),
+        )
+        .await;
+    assert_eq!(inv.status, StatusCode::OK, "{}", inv.body);
+    let claim = hub
+        .call(
+            "POST",
+            &format!("/v1/invites/{}:claimForApp", inv.body["invite"]["id"].as_str().unwrap()),
+            None,
+            &[],
+            Some(json!({"secret": inv.body["secret"]})),
+        )
+        .await;
+    assert_eq!(claim.status, StatusCode::OK, "{}", claim.body);
+    let grandma_tok = claim.body["access_token"].as_str().unwrap().to_string();
+
+    // 1. Grandma asking for ?variant=original is denied (403).
+    let req = Request::builder()
+        .uri(format!("/v1/{blob_path}:download?variant=original"))
+        .header("authorization", format!("Bearer {grandma_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::FORBIDDEN);
+
+    // 2. Grandma calling bare :download gets EXIF-stripped `view` rendition (NOT raw EXIF bytes!).
+    let req = Request::builder()
+        .uri(format!("/v1/{blob_path}:download"))
+        .header("authorization", format!("Bearer {grandma_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-homestead-variant").unwrap(), "view");
+    assert_eq!(res.headers().get("cache-control").unwrap(), "private, no-cache");
+    assert_eq!(res.headers().get("accept-ranges").unwrap(), "bytes");
+    let view_etag = res.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    let view_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(!view_bytes.windows(b"HOME_GPS_COORDS".len()).any(|w| w == b"HOME_GPS_COORDS"));
+    let decoded_view = image::load_from_memory(&view_bytes).unwrap();
+    // EXIF orientation=6 rotated 1000x500 -> 500x1000 portrait
+    assert_eq!((decoded_view.width(), decoded_view.height()), (500, 1000));
+
+    // 3. If-None-Match returns 304 Not Modified.
+    let req = Request::builder()
+        .uri(format!("/v1/{blob_path}:download"))
+        .header("authorization", format!("Bearer {grandma_tok}"))
+        .header("if-none-match", &view_etag)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::NOT_MODIFIED);
+
+    // 4. Thumb variant scales to max 400px (200x400) and supports HEAD + Range!
+    let req = Request::builder()
+        .uri(format!("/v1/{blob_path}:download?variant=thumb"))
+        .header("authorization", format!("Bearer {grandma_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-homestead-variant").unwrap(), "thumb");
+    let thumb_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let decoded_thumb = image::load_from_memory(&thumb_bytes).unwrap();
+    assert_eq!((decoded_thumb.width(), decoded_thumb.height()), (200, 400));
+
+    // 5. Admin gets full original bytes with EXIF intact.
+    let req = Request::builder()
+        .uri(format!("/v1/{blob_path}:download?variant=original"))
+        .header("authorization", format!("Bearer {admin}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = raw(&hub, req).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-homestead-variant").unwrap(), "original");
+    let orig_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(orig_bytes.as_ref(), jpg_with_exif.as_slice());
+
+    // 6. HEAD + HTTP Range (206 Partial Content, suffix range, 416 Unsatisfiable).
+    let payload: Vec<u8> = (0u8..=99).collect();
+    let up_bin = raw(
+        &hub,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/blobs")
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "video/mp4")
+            .body(Body::from(payload.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(up_bin.status(), StatusCode::OK);
+    let bin_json: Value = serde_json::from_slice(&up_bin.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let bin_path = bin_json["path"].as_str().unwrap().to_string();
+
+    // HEAD probe
+    let head_res = raw(
+        &hub,
+        Request::builder()
+            .method("HEAD")
+            .uri(format!("/v1/{bin_path}:download"))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(head_res.status(), StatusCode::OK);
+    assert_eq!(head_res.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(head_res.headers().get("content-length").unwrap(), "100");
+    assert!(head_res.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+    // Range: bytes=10-29 -> 20 bytes
+    let r1 = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/{bin_path}:download"))
+            .header("authorization", format!("Bearer {admin}"))
+            .header("range", "bytes=10-29")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r1.headers().get("content-range").unwrap(), "bytes 10-29/100");
+    assert_eq!(r1.headers().get("content-length").unwrap(), "20");
+    assert_eq!(r1.into_body().collect().await.unwrap().to_bytes().as_ref(), &payload[10..30]);
+
+    // Suffix range: bytes=-15 -> last 15 bytes
+    let r2 = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/{bin_path}:download"))
+            .header("authorization", format!("Bearer {admin}"))
+            .header("range", "bytes=-15")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r2.headers().get("content-range").unwrap(), "bytes 85-99/100");
+    assert_eq!(r2.into_body().collect().await.unwrap().to_bytes().as_ref(), &payload[85..100]);
+
+    // Out of bounds range -> 416
+    let r3 = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/{bin_path}:download"))
+            .header("authorization", format!("Bearer {admin}"))
+            .header("range", "bytes=200-250")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r3.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(r3.headers().get("content-range").unwrap(), "bytes */100");
+}
+
+#[tokio::test]
+async fn deduplicated_backup_repo_db_only_gc_verify_portable_download_and_restore_from_folder() {
+    let (hub, admin) = TestHub::set_up().await;
+    let rec = hub
+        .call("POST", "/v1/homestead:createRecoveryKey", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(rec.status, StatusCode::OK, "{}", rec.body);
+    let key = rec.body["recovery_key"].as_str().unwrap().to_string();
+
+    let backup_dir = std::env::temp_dir().join(format!(
+        "homestead-dedup-hub-{}",
+        homestead_core::ids::random(10)
+    ));
+    std::fs::create_dir_all(&backup_dir).unwrap();
+
+    // Point backups at isolated directory and confirm default blob_mode is "deduplicated".
+    let set = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/backup-settings",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "folder": backup_dir.to_string_lossy(),
+                "enabled": true,
+                "keep": 2
+            })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["blob_mode"], "deduplicated");
+
+    // Upload two blobs (1.2 MB and 200 KB).
+    let pic1 = vec![0x42u8; 1200 * 1024];
+    let pic2 = vec![0x77u8; 200 * 1024];
+    let up1 = raw(
+        &hub,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/blobs")
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "image/jpeg")
+            .body(Body::from(pic1.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(up1.status(), StatusCode::OK);
+    let b1: Value = serde_json::from_slice(&up1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let up2 = raw(
+        &hub,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/blobs")
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "image/jpeg")
+            .body(Body::from(pic2.clone()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(up2.status(), StatusCode::OK);
+    let b2: Value = serde_json::from_slice(&up2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+    // Backup 1: encrypts both blobs once.
+    let bk1 = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(bk1.status, StatusCode::OK, "{}", bk1.body);
+    assert_eq!(bk1.body["format"], 2);
+    assert_eq!(bk1.body["blob_mode"], "deduplicated");
+    assert_eq!(bk1.body["new_blobs"], 2);
+    assert_eq!(bk1.body["reused_blobs"], 0);
+    assert!(bk1.body["snapshot_bytes"].as_u64().unwrap() < 900 * 1024);
+
+    // Backup 2: reuses both blobs (0 new_blobs!).
+    let bk2 = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(bk2.status, StatusCode::OK, "{}", bk2.body);
+    assert_eq!(bk2.body["new_blobs"], 0);
+    assert_eq!(bk2.body["reused_blobs"], 2);
+    let snap2_name = bk2.body["name"].as_str().unwrap().to_string();
+
+    // GET /v1/backups includes repo stats.
+    let listed = hub.call("GET", "/v1/backups", Some(&admin), &[], None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.body["repo"]["blob_count"], 2);
+    assert_eq!(listed.body["repo"]["snapshot_count"], 2);
+
+    // Verify latest backup (both header-only and full with recovery key).
+    let vh = hub
+        .call("POST", "/v1/homestead:verifyBackup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(vh.status, StatusCode::OK, "{}", vh.body);
+    assert_eq!(vh.body["ok"], true);
+    assert_eq!(vh.body["format"], 2);
+
+    let vf = hub
+        .call(
+            "POST",
+            "/v1/homestead:verifyBackup",
+            Some(&admin),
+            &[],
+            Some(json!({"recovery_key": key})),
+        )
+        .await;
+    assert_eq!(vf.status, StatusCode::OK, "{}", vf.body);
+    assert_eq!(vf.body["ok"], true);
+    assert_eq!(vf.body["decrypted_ok"], true);
+    assert_eq!(vf.body["files"], 2);
+
+    // Download mode=snapshot (tiny V2 file) vs default mode=portable (self-contained V1 stream).
+    let raw_snap = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/backups/{snap2_name}:download?mode=snapshot"))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(raw_snap.status(), StatusCode::OK);
+    let snap_bytes = raw_snap.into_body().collect().await.unwrap().to_bytes();
+
+    let port_res = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/backups/{snap2_name}:download"))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(port_res.status(), StatusCode::OK);
+    let port_bytes = port_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(port_bytes.starts_with(b"HSBK1\n"));
+    assert!(port_bytes.len() > snap_bytes.len() + 1000 * 1024);
+
+    // Restore directly from backup folder into a fresh hub via POST /v1/homestead:restoreFromFolder!
+    let fresh = TestHub::new();
+    let rf = raw(
+        &fresh,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/homestead:restoreFromFolder")
+            .header("content-type", "application/json")
+            .header("x-setup-code", SETUP_CODE)
+            .header("x-recovery-key", &key)
+            .body(Body::from(json!({"folder": backup_dir.to_string_lossy()}).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rf.status(), StatusCode::OK);
+    let dl1 = raw(
+        &fresh,
+        Request::builder()
+            .uri(format!("/v1/{}:download", b1["path"].as_str().unwrap()))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dl1.status(), StatusCode::OK);
+    assert_eq!(dl1.into_body().collect().await.unwrap().to_bytes().as_ref(), pic1.as_slice());
+
+    // Delete blob 2, set keep=1, take backup 3 -> GC reclaims blob 2!
+    let del = hub
+        .call("DELETE", &format!("/v1/{}", b2["path"].as_str().unwrap()), Some(&admin), &[], None)
+        .await;
+    assert_eq!(del.status, StatusCode::OK, "{}", del.body);
+    let k1 = hub
+        .call("PATCH", "/v1/homestead/backup-settings", Some(&admin), &[], Some(json!({"keep": 1})))
+        .await;
+    assert_eq!(k1.status, StatusCode::OK, "{}", k1.body);
+    let bk3 = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(bk3.status, StatusCode::OK, "{}", bk3.body);
+    assert_eq!(bk3.body["gc"]["aborted"], false);
+    assert_eq!(bk3.body["gc"]["removed_blobs"], 1);
+    assert_eq!(bk3.body["repo"]["blob_count"], 1);
+
+    // Switch to db_only mode -> snapshot has 0 files and restores cleanly via :restore!
+    let dbo = hub
+        .call(
+            "PATCH",
+            "/v1/homestead/backup-settings",
+            Some(&admin),
+            &[],
+            Some(json!({"blob_mode": "db_only", "keep": 1})),
+        )
+        .await;
+    assert_eq!(dbo.status, StatusCode::OK, "{}", dbo.body);
+    assert_eq!(dbo.body["blob_mode"], "db_only");
+
+    let bk4 = hub
+        .call("POST", "/v1/homestead:backup", Some(&admin), &[], Some(json!({})))
+        .await;
+    assert_eq!(bk4.status, StatusCode::OK, "{}", bk4.body);
+    assert_eq!(bk4.body["blob_mode"], "db_only");
+    assert_eq!(bk4.body["files"], 0);
+    assert_eq!(bk4.body["repo"]["blob_count"], 0);
+    let snap4_name = bk4.body["name"].as_str().unwrap().to_string();
+
+    let db_only_bytes = raw(
+        &hub,
+        Request::builder()
+            .uri(format!("/v1/backups/{snap4_name}:download?mode=snapshot"))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .into_body()
+    .collect()
+    .await
+    .unwrap()
+    .to_bytes();
+
+    let fresh_db = TestHub::new();
+    let r_db = raw(
+        &fresh_db,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/homestead:restore")
+            .header("x-setup-code", SETUP_CODE)
+            .header("x-recovery-key", &key)
+            .body(Body::from(db_only_bytes))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(r_db.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&backup_dir);
+}
+
 #[test]
 fn the_built_in_sources_match_the_sources_folder() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sources");
@@ -16355,8 +17406,5 @@ async fn gmail_builtin_source_sync_multi_attachment_and_history_state() {
     assert_eq!(test_res["next_state"]["history_id"], "900123", "{test_res}");
     assert_eq!(test_res["delivery"]["imported_count"], 1, "{test_res}");
 }
-
-
-
 
 

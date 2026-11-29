@@ -608,7 +608,7 @@ impl<'a> LensColumns<'a> {
     fn expr_at_version(&self, path: &str, target_ver: u32) -> Result<String> {
         let segments = filter::check_path(path)?;
         let base_col = match path {
-            "id" | "owner" | "create_time" | "update_time" | "delete_time" => {
+            "id" | "owner" | "created_by" | "create_time" | "update_time" | "delete_time" => {
                 return Ok(path.to_string());
             }
             _ => format!("json_extract(data, '$.{}')", segments.join(".")),

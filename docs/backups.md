@@ -16,37 +16,58 @@ earlier still need the old key.
 
 ## Backups
 
-A backup is one file: a database snapshot (`VACUUM INTO`) plus every file,
-encrypted with XChaCha20-Poly1305 in 1 MB chunks. The hub keeps a random
-data key, so it can back up on its own. Each backup carries that data key
-wrapped with a key derived from the recovery key (Argon2id). Chunks are
-numbered and the last one is marked, so a backup that's been cut off,
-reordered or tampered with fails to restore instead of half-restoring. See
-`crates/core/src/backup.rs` for the format.
+Backups use an encrypted, deduplicated repository inside your backup folder
+(Format 2, with full backward compatibility for Format 1 portable files).
+Everything is encrypted with XChaCha20-Poly1305 in 1 MB chunks using a random
+data key wrapped with a key derived from your recovery key (Argon2id). Chunks
+are numbered and authenticated with the header as AAD, so a cut-off, reordered,
+or tampered backup fails verification and restore instead of half-restoring.
+See `crates/core/src/backup.rs` for the format.
 
+- **Deduplicated mode (default, `blob_mode: "deduplicated"`):** each daily
+  `.hsbackup` snapshot holds only the encrypted SQLite database (`VACUUM INTO`)
+  and blob manifest, while every photo or file is encrypted **once** into
+  `<folder>/blobs/<2-hex>/<hmac>.hsblob` (keyed HMAC filenames prevent leaking
+  content hashes to cloud folders). Unchanged photos are never rewritten or
+  re-uploaded, regenerable thumbnail caches (`.variants/`) are excluded, and
+  pruning old snapshots automatically garbage-collects unreferenced `.hsblob`
+  files once no retained snapshot needs them.
+- **Database-only mode (`blob_mode: "db_only"`):** optional setting for tight
+  cloud quotas — daily `.hsbackup` snapshots contain only the encrypted
+  database (records, settings, apps, and people) without copying media blobs.
 - **When:** once a day while the hub runs, starting an hour after it
   starts. `POST /v1/homestead:backup` backs up right away.
 - **How many:** it keeps the newest 14 (`keep`, 1-365).
 - **Where:** `<db>.backups` by default. `PATCH /v1/homestead/backup-settings
-  {"folder": "/Volumes/Backup"}` changes it. Any folder works, including a
-  cloud-synced one, since it only ever holds ciphertext.
-- `GET /v1/backups` lists backups, and `GET /v1/backups/{name}:download`
-  downloads one.
+  {"folder": "/Volumes/Backup", "blob_mode": "deduplicated"}` changes it. Any
+  folder works, including a cloud-synced one, since it only ever holds
+  ciphertext.
+- `GET /v1/backups` lists snapshots along with deduplicated repository storage
+  stats (`repo`).
+- `GET /v1/backups/{name}:download` streams a self-contained portable
+  `.hsbackup` archive (assembling deduplicated blobs on the fly); add
+  `?mode=snapshot` to download the raw snapshot file directly.
+- `POST /v1/homestead:verifyBackup` checks the latest backup header, or with
+  `recovery_key` decrypts the database (`PRAGMA integrity_check`) and verifies
+  the AEAD tag and SHA-256 of every referenced deduplicated blob without
+  writing media to temp disk.
 - If a nightly backup fails, admins get a note.
 
 ## Moving to a new computer
 
 1. Install the desktop app on the new computer and open it. It opens on the
    setup screen.
-2. Choose **Restore a backup**, pick the file, and enter the recovery key.
-   This calls `POST /v1/homestead:restore` with the backup as the body and
-   the `X-Setup-Code` and `X-Recovery-Key` headers, and it works only
-   before setup.
+2. Choose **Restore a backup**, pick either your **Homestead Backups folder**
+   (calls `POST /v1/homestead:restoreFromFolder`, local-only, restoring
+   deduplicated photos directly from disk) or a portable `.hsbackup` file
+   (calls `POST /v1/homestead:restore`), and enter the recovery key. Both work
+   only before setup.
 3. Everything comes back: records, files, apps, shares, people and their
    sign-ins. Turn the old computer's Homestead off.
 
 Without the desktop app:
-`HOMESTEAD_RECOVERY_KEY=… homestead-hub --db new.db --restore homestead-….hsbackup`.
+`HOMESTEAD_RECOVERY_KEY=… homestead-hub --db new.db --restore /path/to/Homestead\ Backups`
+(accepts either a backup folder or a `.hsbackup` file).
 
 Passkeys are tied to the address they were made at. If the new computer
 serves the Homestead at a different address, sign in with the recovery key

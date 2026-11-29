@@ -102,18 +102,16 @@ fn restore(db: &str, from: &str, default_apps_dir: Option<std::path::PathBuf>) -
             line
         }
     };
-    let mut file = match std::fs::File::open(from) {
-        Ok(f) => std::io::BufReader::new(f),
-        Err(e) => {
-            eprintln!("can't open {from}: {e}");
-            return 1;
-        }
-    };
+    let from_path = std::path::Path::new(from);
+    if !from_path.exists() {
+        eprintln!("can't open {from}: path not found");
+        return 1;
+    }
     let open = match default_apps_dir {
         Some(dir) => homestead_core::Store::open_with_apps_dir(db, dir),
         None => homestead_core::Store::open(db),
     };
-    let result = open.and_then(|s| s.restore_backup(&mut file, key.trim()));
+    let result = open.and_then(|s| s.restore_backup_from_path(from_path, None, key.trim()));
     match result {
         Ok(info) => {
             println!(
