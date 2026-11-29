@@ -12,6 +12,12 @@ use crate::{HomesteadError, Result, SecureStore};
 const SESSION_KEY: &str = "homestead.session";
 const MTLS_KEY: &str = "homestead.mtls";
 
+/// Outcome of a conditional file download (`If-None-Match`).
+pub(crate) enum ConditionalDownload {
+    NotModified,
+    Downloaded(crate::DownloadedBlob),
+}
+
 /// What's kept in secure storage while signed in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Session {
@@ -527,6 +533,24 @@ impl Http {
         dest_path: &std::path::Path,
         progress: Option<&dyn crate::TransferProgress>,
     ) -> Result<crate::DownloadedBlob> {
+        match self.download_to_file_conditional(path, dest_path, None, progress)? {
+            ConditionalDownload::Downloaded(meta) => Ok(meta),
+            ConditionalDownload::NotModified => Err(crate::invalid(
+                "unexpected 304 Not Modified without If-None-Match",
+            )),
+        }
+    }
+
+    /// Streams `{hub}/{path}` to `dest_path`, optionally sending
+    /// `If-None-Match` so `304 Not Modified` returns [`ConditionalDownload::NotModified`]
+    /// without re-downloading bytes.
+    pub fn download_to_file_conditional(
+        &self,
+        path: &str,
+        dest_path: &std::path::Path,
+        if_none_match: Option<&str>,
+        progress: Option<&dyn crate::TransferProgress>,
+    ) -> Result<ConditionalDownload> {
         use std::io::Write;
 
         if let Some(parent) = dest_path.parent() {
@@ -539,12 +563,18 @@ impl Http {
         let mut s = self.session().ok_or_else(|| signed_out("not signed in"))?;
         for attempt in 0..2 {
             let url = format!("{}/{}", s.hub, path.trim_start_matches('/'));
-            let req = self.with_schema_header(
+            let mut req = self.with_schema_header(
                 self.transfer_agent()
                     .get(&url)
                     .set("authorization", &format!("Bearer {}", s.access)),
             );
+            if let Some(tag) = if_none_match.filter(|t| !t.trim().is_empty()) {
+                req = req.set("if-none-match", tag);
+            }
             match req.call() {
+                Ok(r) if r.status() == 304 => {
+                    return Ok(ConditionalDownload::NotModified);
+                }
                 Ok(r) => {
                     let content_type = r
                         .header("content-type")
@@ -612,13 +642,13 @@ impl Http {
                             dest_path.display()
                         )));
                     }
-                    return Ok(crate::DownloadedBlob {
+                    return Ok(ConditionalDownload::Downloaded(crate::DownloadedBlob {
                         file_path: dest_path.to_string_lossy().into_owned(),
                         content_type,
                         variant,
                         size_bytes: written,
                         etag,
-                    });
+                    }));
                 }
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
                     s = self.refresh(&s.access)?;
