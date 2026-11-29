@@ -24,6 +24,8 @@ export interface ActivityItem {
   collection: string;
   id: string;
   kind: "updated" | "removed";
+  label?: string;
+  actor?: string;
   time: string;
 }
 
@@ -31,7 +33,7 @@ interface HomesteadContextValue {
   homestead: HomesteadSummary | null;
   me: CurrentSession | null;
   types: CollectionType[];
-  badges: { proposals: number };
+  badges: { proposals: number; approvals: number };
   online: boolean;
   livePulse: number;
   recentActivity: ActivityItem[];
@@ -58,7 +60,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
   const [homestead, setHomesteadState] = useState<HomesteadSummary | null>(null);
   const [me, setMe] = useState<CurrentSession | null>(null);
   const [types, setTypes] = useState<CollectionType[]>([]);
-  const [badges, setBadges] = useState({ proposals: 0 });
+  const [badges, setBadges] = useState({ proposals: 0, approvals: 0 });
   const [online, setOnline] = useState(true);
   const [livePulse, setLivePulse] = useState(0);
   const [recentActivity, setRecentActivity] = useState<ActivityItem[]>([]);
@@ -121,9 +123,13 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
 
   const refreshBadges = useCallback(async () => {
     try {
-      const s = await api<{ open_proposals?: number }>("GET", "homestead/stats");
+      const s = await api<{ open_proposals?: number; pending_app_approvals?: number }>(
+        "GET",
+        "homestead/stats",
+      );
       setBadges({
         proposals: s.open_proposals || 0,
+        approvals: s.pending_app_approvals || 0,
       });
       setOnline(true);
     } catch (e: any) {
@@ -197,22 +203,44 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
           if (changes.length > 0) {
             setLivePulse((n) => n + 1);
             const now = new Date().toISOString();
-            setRecentActivity((prev) => {
-              const added: ActivityItem[] = changes.map((ch: any) => ({
-                collection: ch.collection || "",
-                id: ch.id || "",
-                kind: ch.remove ? "removed" : "updated",
-                time: now,
-              }));
-              return [...added.reverse(), ...prev].slice(0, 12);
+            const extractLabel = (rec: any): string | undefined => {
+              if (!rec || typeof rec !== "object") return undefined;
+              for (const k of ["title", "item", "name", "display_name", "merchant", "subject", "label"]) {
+                if (typeof rec[k] === "string" && rec[k].trim()) return rec[k].trim();
+              }
+              return undefined;
+            };
+            const parsed: ActivityItem[] = changes.map((ch: any) => {
+              const pathStr = typeof ch.path === "string" ? ch.path : "";
+              const [pathColl, pathId] = pathStr.includes("/") ? pathStr.split("/", 2) : ["", ""];
+              const collection = ch.collection || pathColl || "";
+              const id = ch.id || pathId || "";
+              const isRemoved = ch.op === "remove" || Boolean(ch.remove);
+              const rec = ch.record;
+              const rawActor = rec?.updated_by || rec?.created_by || "";
+              const actor =
+                typeof rawActor === "string" && rawActor
+                  ? rawActor.replace(/^(?:people|apps)\//, "")
+                  : undefined;
+              return {
+                collection,
+                id,
+                kind: isRemoved ? "removed" : "updated",
+                label: extractLabel(rec),
+                actor,
+                time: ch.time || now,
+              };
             });
+            setRecentActivity((prev) => [...parsed.reverse(), ...prev].slice(0, 12));
             refreshBadges();
-            const last = changes[changes.length - 1];
+            const last = parsed[parsed.length - 1];
             const collLabel = last?.collection ? words(last.collection) : "data";
             toast(
-              changes.length === 1
-                ? `Updated ${collLabel}`
-                : `${changes.length} household updates received`,
+              parsed.length === 1
+                ? last?.label
+                  ? `${last.kind === "removed" ? "Removed" : "Updated"} "${last.label}" in ${collLabel}`
+                  : `${last?.kind === "removed" ? "Removed item in" : "Updated"} ${collLabel}`
+                : `${parsed.length} household updates received`,
             );
           }
         } catch {

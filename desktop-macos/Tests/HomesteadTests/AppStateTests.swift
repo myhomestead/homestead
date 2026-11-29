@@ -50,14 +50,24 @@ final class AppStateTests: XCTestCase {
         }
 
         state.manualSetupCode = "CODE-123"
+        state.selectedEmblem = "🌲"
+        state.selectedAccentHex = "#25638f"
         try await state.submitWelcome()
 
         XCTAssertFalse(state.needsSetup)
         XCTAssertEqual(state.setupStep, .apps)
         XCTAssertEqual(state.session?.displayName, "Alex")
+        XCTAssertEqual(state.homestead?.displayName, "Alex's Homestead")
+        XCTAssertEqual(state.homestead?.emblem, "🌲")
+        XCTAssertEqual(state.homestead?.accentColor, "#25638f")
         XCTAssertFalse(state.catalog.isEmpty)
         let recordedName = await mock.completedSetupDisplayName
         XCTAssertEqual(recordedName, "Alex")
+
+        try await state.saveAppWish("Track our dog's meds")
+        XCTAssertEqual(state.appWishes, ["Track our dog's meds"])
+        let wishes = await mock.savedAppWishes
+        XCTAssertEqual(wishes, ["Track our dog's meds"])
     }
 
     func testInstallAppUpdatesInstalledListAndClearsSpinner() async throws {
@@ -123,5 +133,17 @@ final class AppStateTests: XCTestCase {
         running.tailscale = TailscaleStatus(active: true, running: true, origin: "https://ellis.ts.net")
         XCTAssertEqual(running.reachabilityLabel, "Tailscale")
         XCTAssertEqual(running.bestReachableURLString, "https://ellis.ts.net")
+    }
+
+    func testPrepareAssistantStepAndSelectDefaultAgent() async throws {
+        let mock = MockHubClient()
+        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
+
+        await state.prepareAssistantStep()
+        XCTAssertNil(state.agentHarnesses?.defaultAgent)
+        XCTAssertEqual(state.agentHarnesses?.mcpURL, "http://localhost:8787/mcp")
+
+        try await state.selectDefaultAgent("codex")
+        XCTAssertEqual(state.agentHarnesses?.defaultAgent, "codex")
     }
 }

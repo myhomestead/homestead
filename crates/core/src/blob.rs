@@ -27,6 +27,16 @@ CREATE TABLE IF NOT EXISTS blobs (
     create_time  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS blobs_by_hash ON blobs (sha256);
+CREATE TABLE IF NOT EXISTS blob_derived (
+    sha256                TEXT PRIMARY KEY,
+    extracted_text        TEXT,
+    page_count            INTEGER,
+    normalized_image_blob TEXT,
+    thumbnail_blob        TEXT,
+    ocr_engine            TEXT NOT NULL DEFAULT 'none',
+    status                TEXT NOT NULL DEFAULT 'ok',
+    update_time           TEXT NOT NULL
+);
 "#;
 
 /// The largest file the hub accepts, in bytes.
@@ -43,6 +53,26 @@ pub struct Blob {
     #[serde(skip)]
     pub creator: String,
     pub create_time: String,
+}
+
+/// Cached hub-side preprocessing output keyed by content `sha256`.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Default)]
+pub struct BlobDerived {
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_image_blob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_blob: Option<String>,
+    #[serde(default)]
+    pub ocr_engine: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub update_time: String,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -301,6 +331,64 @@ impl Store {
         let bytes = std::fs::read(self.blob_file(&blob.sha256))
             .map_err(|e| Error::Internal(format!("file for blobs/{id} is missing: {e}")))?;
         Ok((blob, bytes))
+    }
+
+    pub fn blob_bytes(&self, id: &str) -> Result<Vec<u8>> {
+        let (_, bytes) = self.read_blob(id)?;
+        Ok(bytes)
+    }
+
+    pub fn get_blob_derived(&self, sha256: &str) -> Result<Option<BlobDerived>> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT sha256, extracted_text, page_count, normalized_image_blob, thumbnail_blob, ocr_engine, status, update_time
+             FROM blob_derived WHERE sha256 = ?1",
+            params![sha256],
+            |r| {
+                let pc: Option<i64> = r.get(2)?;
+                Ok(BlobDerived {
+                    sha256: r.get(0)?,
+                    extracted_text: r.get(1)?,
+                    page_count: pc.and_then(|v| u32::try_from(v).ok()),
+                    normalized_image_blob: r.get(3)?,
+                    thumbnail_blob: r.get(4)?,
+                    ocr_engine: r.get(5)?,
+                    status: r.get(6)?,
+                    update_time: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn put_blob_derived(&self, derived: &BlobDerived) -> Result<()> {
+        let now = timefmt::now();
+        self.conn().execute(
+            "INSERT INTO blob_derived (
+                sha256, extracted_text, page_count, normalized_image_blob,
+                thumbnail_blob, ocr_engine, status, update_time
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(sha256) DO UPDATE SET
+                extracted_text = excluded.extracted_text,
+                page_count = excluded.page_count,
+                normalized_image_blob = excluded.normalized_image_blob,
+                thumbnail_blob = excluded.thumbnail_blob,
+                ocr_engine = excluded.ocr_engine,
+                status = excluded.status,
+                update_time = excluded.update_time",
+            params![
+                &derived.sha256,
+                &derived.extracted_text,
+                derived.page_count.map(i64::from),
+                &derived.normalized_image_blob,
+                &derived.thumbnail_blob,
+                &derived.ocr_engine,
+                if derived.status.is_empty() { "ok" } else { &derived.status },
+                &now
+            ],
+        )?;
+        Ok(())
     }
 
     /// Deletes a blob. The file goes too once no other blob shares it.

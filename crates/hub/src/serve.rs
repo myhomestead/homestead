@@ -23,6 +23,8 @@ pub struct Running {
     pub setup_code: Option<String>,
     /// Signs an admin in from this computer (`POST /v1/sessions:localSignIn`).
     pub local_key: String,
+    /// Active folder holding live on-disk installed apps and Agent Skills.
+    pub apps_dir: std::path::PathBuf,
 }
 
 impl Running {
@@ -44,7 +46,24 @@ pub async fn start(
     listener: tokio::net::TcpListener,
     origin: &str,
 ) -> Result<Running, String> {
-    let store = Store::open(db).map_err(|e| format!("could not open {db}: {e}"))?;
+    start_with_apps_dir(db, listener, origin, None).await
+}
+
+/// Like [`start`], with an optional default Apps folder (used by `homestead-hub`
+/// to default to a visible folder like `~/Homestead Apps` when no custom
+/// `apps_dir` setting has been saved yet).
+pub async fn start_with_apps_dir(
+    db: &str,
+    listener: tokio::net::TcpListener,
+    origin: &str,
+    default_apps_dir: Option<std::path::PathBuf>,
+) -> Result<Running, String> {
+    let store = match default_apps_dir {
+        Some(dir) => Store::open_with_apps_dir(db, dir),
+        None => Store::open(db),
+    }
+    .map_err(|e| format!("could not open {db}: {e}"))?;
+    let apps_dir = store.apps_dir();
     let needs_setup = store.needs_setup().unwrap_or(true);
     let local_key = crate::local_key_for(db)
         .map_err(|e| format!("could not write the local sign-in key: {e}"))?;
@@ -155,6 +174,7 @@ pub async fn start(
         origin,
         setup_code,
         local_key,
+        apps_dir,
     })
 }
 

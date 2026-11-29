@@ -4,24 +4,28 @@
       "id": "documents",
       "kind": "bundle",
       "display_name": "Documents",
-      "summary": "Store, organize, tag, and AI-classify household PDFs and photos. Automatically feeds medical and charitable receipts into the Receipts app when installed.",
+      "summary": "Private household vault and intake router. Automatically ingests from Gmail, watched folders, and Quick Drop, indexes full text, tracks deadlines & tax checklists, links related cases, and shares expiring CPA packets.",
       "author": "homestead",
       "category": "documents",
       "tags": [
         "documents",
         "pdfs",
         "scans",
-        "taxes"
+        "taxes",
+        "ingestion"
       ],
-      "version": "1.0.0",
+      "version": "2.0.0",
       "source": {
         "github": "rambleraptor/homestead2",
         "path": "examples/documents"
       },
-      "bundle_sha256": "28ba7a70b71f4ce87092be2a9ad5cc4e62ca8dd0e31bc804f7cbbb01e2662962",
+      "bundle_sha256": "19a4fa88290933a338918d24f362ea0bea171b119a6b423c05c0f481b8a1dd9d",
       "permissions": [
         "documents:write",
         "document_collections:write",
+        "document_rules:write",
+        "expected_documents:write",
+        "document_cases:write",
         "blobs:write",
         "blobs:read",
         "people:read",
@@ -30,7 +34,10 @@
       ],
       "collections": [
         "documents",
-        "document_collections"
+        "document_collections",
+        "document_rules",
+        "expected_documents",
+        "document_cases"
       ],
       "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/documents"
     },
@@ -51,7 +58,7 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/grocery-list"
       },
-      "bundle_sha256": "ee58cd063d36d69b84c0d012af216def7802efd392b5aa3a6ccf67f3e83441a4",
+      "bundle_sha256": "bd058670e1b24adf9eea9520f39d7acd19ffe8cf73b83ee5668a66c37a44cbb1",
       "permissions": [
         "grocery_items:write",
         "stores:write",
@@ -178,11 +185,12 @@
         "github": "rambleraptor/homestead2",
         "path": "examples/recipes"
       },
-      "bundle_sha256": "b8be605e6d59efd82e10c1f4fa59688fe4773ed677a5a405ba1fa5896298966e",
+      "bundle_sha256": "d60b27bf62a4151562adb3bd738fe62b486bb10d5331cfbca7c50c9e5cf091f4",
       "permissions": [
         "recipes:write",
         "cookbooks:write",
         "recipe_logs:write",
+        "grocery_items:write",
         "blobs:write",
         "blobs:read",
         "ai:use",

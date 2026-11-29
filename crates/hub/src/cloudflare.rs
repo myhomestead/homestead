@@ -475,6 +475,11 @@ fn cloudflared_path(hub: &Hub) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Returns true if a `cloudflared` executable is available on this computer.
+pub fn cloudflared_found(hub: &Hub) -> bool {
+    cloudflared_path(hub).is_some()
+}
+
 /// Keeps `cloudflared` running, restarting it with backoff.
 async fn run_cloudflared(weak: std::sync::Weak<Hub>, run: crate::frontdoor::RunControl) {
     use tokio::io::AsyncBufReadExt;

@@ -487,8 +487,10 @@ pub async fn get_request(
     )
 }
 
-/// `POST /v1/oauth-requests/{id}:approve {"read": ["receipts"], "read_seconds": 3600}`
-/// and `:deny`. Returns where to send the browser.
+/// `POST /v1/oauth-requests/{id}:approve` and `:deny`.
+/// Accepts either legacy `{"read": [...], "read_seconds": 3600}` or tiered
+/// persistent grants `{"read": [...], "write": [...], "propose": [...],
+/// "blobs_read": true, "include_builder": true, "read_seconds": null}`.
 pub async fn decide(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -505,13 +507,24 @@ pub async fn decide(
     let issuer = base_url(&hub, &headers);
     let to = match id_method.split_once(':') {
         Some((id, "approve")) => {
-            let read: Vec<String> = body["read"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
-            let seconds = body["read_seconds"].as_i64().unwrap_or(3600);
+            let str_list = |key: &str| -> Vec<String> {
+                body[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            };
+            let read = str_list("read");
+            let write = str_list("write");
+            let propose = str_list("propose");
+            let blobs_read = body["blobs_read"].as_bool().unwrap_or(false);
+            let include_builder = body["include_builder"].as_bool().unwrap_or(true);
+            let read_seconds = match body.get("read_seconds") {
+                Some(Value::Number(n)) => n.as_i64(),
+                Some(Value::Null) | None => None,
+                _ => None,
+            };
             let resolutions: HashMap<String, CollectionResolution> =
                 match body.get("collection_resolutions") {
                     None | Some(Value::Null) => HashMap::new(),
@@ -519,12 +532,19 @@ pub async fn decide(
                         ApiError(Error::invalid(format!("invalid collection_resolutions: {e}")))
                     })?,
                 };
-            hub.store.approve_authorization_with_resolutions(
+            let grants = homestead_core::oauth::AgentGrantSpec {
+                read,
+                write,
+                propose,
+                blobs_read,
+                include_builder,
+                read_seconds,
+            };
+            hub.store.approve_authorization_with_grants(
                 id,
                 &person,
                 role,
-                &read,
-                seconds,
+                &grants,
                 &issuer,
                 &resolutions,
             )?
@@ -540,6 +560,32 @@ pub async fn list_connections(State(hub): State<AppState>, Auth(who): Auth) -> A
     let (person, role) = signed_in_person(&who)?;
     let filter = (role != homestead_core::Role::Admin).then_some(person.as_str());
     ok_json(json!({"results": hub.store.agent_connections(filter)?}))
+}
+
+/// `PATCH /v1/agent-connections/{id}`: update an AI assistant's persistent
+/// per-collection permissions without reconnecting OAuth.
+pub async fn patch_connection(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let (person, role) = signed_in_person(&who)?;
+    let owner = hub.store.agent_connection_owner(&id)?;
+    if owner != person && role != homestead_core::Role::Admin {
+        return Err(ApiError(Error::PermissionDenied(
+            "only the person who connected it, or an admin, can update its permissions".into(),
+        )));
+    }
+    let grants: homestead_core::oauth::AgentGrantSpec = serde_json::from_slice(&body)
+        .map_err(|e| ApiError(Error::invalid(format!("invalid permissions payload: {e}"))))?;
+    let updated = hub
+        .store
+        .update_agent_connection_grants(&id, &person, role, &grants)?;
+    ok_json(
+        serde_json::to_value(updated)
+            .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
+    )
 }
 
 /// `DELETE /v1/agent-connections/{id}`: disconnect an agent.

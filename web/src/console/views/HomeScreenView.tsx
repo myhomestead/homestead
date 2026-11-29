@@ -21,7 +21,7 @@ import { api } from "@/lib/api";
 import { personInitials, timeOfDayGreeting, when } from "@/lib/format";
 import {
   getColorScheme,
-  homesteadTitle,
+  homesteadEmblem,
   setColorScheme,
   type ColorSchemeMode,
 } from "@/lib/theme";
@@ -29,9 +29,13 @@ import { registerPasskey } from "@/lib/webauthn";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
+import { CommandPalette } from "../components/CommandPalette";
 import { DevicePairingBar } from "../components/DevicePairingBar";
+import { InboxBar } from "../components/InboxBar";
+import { bestPhoneInvite } from "../components/InviteCard";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 import { promptForAgentTask } from "../components/WishForAppCard";
+import { EmptyState } from "@/components/shared/empty-state";
 import { QrCode } from "@/components/shared/qr-code";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -57,6 +61,77 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+
+function PersonalPhoneSignInContent({ personId }: { personId: string }) {
+  const [invite, setInvite] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    api("POST", "invites", { person: `people/${personId}`, max_devices: 3 })
+      .then((res) => {
+        if (!cancelled) setInvite(res);
+      })
+      .catch((e: any) => {
+        if (!cancelled) setErr(e?.message || "Could not create phone QR code.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [personId]);
+
+  if (loading) return <Skeleton className="h-44 w-full rounded-lg" />;
+  if (err) return <p className="text-xs text-destructive">{err}</p>;
+
+  const picked = bestPhoneInvite(invite);
+  const url = picked.url || invite?.invite_link || "";
+  const svg = picked.svg || invite?.qr_svg || "";
+
+  if (!svg && !url) {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Ask an admin to turn on Home Wi-Fi HTTPS, Tailscale, or a front door so phones can reach this Homestead.
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <p className="text-[13px] text-muted-foreground">
+        Scan this personal QR code with your phone camera to sign in without a password.
+      </p>
+      {svg && (
+        <div className="flex justify-center">
+          <QrCode svg={svg} className="size-44" />
+        </div>
+      )}
+      {url && (
+        <div className="space-y-2">
+          <pre className="overflow-x-auto rounded-lg border border-border bg-muted/50 px-3 py-2 font-mono text-xs text-foreground">
+            {url}
+          </pre>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="w-full"
+            onClick={async () => {
+              await navigator.clipboard.writeText(url).catch(() => {});
+              toast.success("Personal sign-in link copied");
+            }}
+          >
+            <Copy className="mr-1.5 size-3.5" />
+            Copy personal link
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function PhoneConnectContent() {
   const [connectCode, setConnectCode] = useState<any>(null);
@@ -260,13 +335,14 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
   const [scheme, setSchemeState] = useState<ColorSchemeMode>(() => getColorScheme());
   const [addingPasskey, setAddingPasskey] = useState(false);
   const [passkeyMsg, setPasskeyMsg] = useState("");
+  const [myPhoneOpen, setMyPhoneOpen] = useState(false);
   const [phoneOpen, setPhoneOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [conns, setConns] = useState<any[]>([]);
   const [connsLoaded, setConnsLoaded] = useState(false);
 
   const isAdmin = me?.role === "admin";
-  const adminBadgeCount = badges.proposals || 0;
+  const adminBadgeCount = (badges.proposals || 0) + (badges.approvals || 0);
   const personId = String(me?.principal || "").replace(/^people\//, "");
   const who = me?.display_name || personId || "You";
   const roleLabel = isAdmin ? "Admin" : isGuest ? "Guest" : "Family member";
@@ -338,30 +414,28 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
             </Avatar>
             <div className="min-w-0">
               <SheetTitle className="truncate text-base">{who}</SheetTitle>
-              <SheetDescription className="mt-0.5 flex items-center gap-2 text-xs">
-                <Badge variant={isAdmin ? "default" : "secondary"} className="h-5 px-2 text-[11px]">
-                  {roleLabel}
-                </Badge>
+              <SheetDescription className="mt-0.5 text-[13px] text-muted-foreground">
+                {roleLabel}
               </SheetDescription>
             </div>
           </div>
         </SheetHeader>
 
-        <div className="flex-1 space-y-5 overflow-y-auto overscroll-contain px-5 py-5">
+        <div className="flex-1 space-y-6 overflow-y-auto overscroll-contain px-5 py-5">
           {isAdmin && (
-            <div className="rounded-xl border border-primary/25 bg-accent/40 p-3.5">
+            <div className="rounded-xl border border-primary/20 bg-accent/45 p-4">
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                     <SlidersHorizontal className="size-4 text-primary" />
                     <span>Admin Console</span>
                     {adminBadgeCount > 0 && (
-                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px]">
+                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px] tabular-nums">
                         {adminBadgeCount}
                       </Badge>
                     )}
                   </div>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
+                  <p className="mt-0.5 text-[13px] text-muted-foreground">
                     Manage apps, people, data, backups, and settings.
                   </p>
                 </div>
@@ -380,10 +454,10 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
 
           {/* Appearance */}
           <section className="space-y-2">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <h3 className="text-[13px] font-medium text-muted-foreground">
               Appearance
             </h3>
-            <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-border bg-muted/40 p-1">
+            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-border bg-muted/45 p-1">
               {(
                 [
                   { id: "system", label: "Auto", icon: Monitor },
@@ -398,7 +472,7 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
                     type="button"
                     onClick={() => handleScheme(id)}
                     className={cn(
-                      "flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
+                      "flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-[background-color,color,box-shadow] duration-150",
                       active
                         ? "bg-card text-foreground shadow-2xs"
                         : "text-muted-foreground hover:text-foreground",
@@ -414,8 +488,8 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
 
           {/* Sign-in & devices */}
           <section className="space-y-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Sign-in & devices
+            <h3 className="text-[13px] font-medium text-muted-foreground">
+              Sign-in and devices
             </h3>
             {passkeysOk && (
               <div className="space-y-1.5">
@@ -434,6 +508,35 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
               </div>
             )}
 
+            {!isGuest && personId && (
+              <Collapsible open={myPhoneOpen} onOpenChange={setMyPhoneOpen}>
+                <CollapsibleTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full justify-between"
+                  >
+                    <span className="flex items-center">
+                      <Smartphone className="mr-2 size-4 text-primary" />
+                      Open on my phone (QR sign-in)
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "size-4 text-muted-foreground transition-transform",
+                        myPhoneOpen && "rotate-180",
+                      )}
+                    />
+                  </Button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="pt-2.5">
+                  <div className="rounded-xl border border-border bg-card p-3.5">
+                    {myPhoneOpen && <PersonalPhoneSignInContent personId={personId} />}
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            )}
+
             {!isGuest && (
               <Collapsible open={phoneOpen} onOpenChange={setPhoneOpen}>
                 <CollapsibleTrigger asChild>
@@ -444,8 +547,8 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
                     className="w-full justify-between"
                   >
                     <span className="flex items-center">
-                      <Smartphone className="mr-2 size-4 text-primary" />
-                      Connect a phone app
+                      <Smartphone className="mr-2 size-4 text-muted-foreground" />
+                      Connect a native app (iOS / Android)
                     </span>
                     <ChevronDown
                       className={cn(
@@ -468,43 +571,59 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
             <>
               <Separator />
 
-              {/* Ask an AI assistant */}
+              {/* App Studio (admins) or Wish for an app (family members) */}
               <section className="space-y-2.5">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  AI assistant
+                <h3 className="text-[13px] font-medium text-muted-foreground">
+                  Custom apps
                 </h3>
-                <Collapsible open={assistantOpen} onOpenChange={setAssistantOpen}>
-                  <CollapsibleTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="w-full justify-between"
-                    >
-                      <span className="flex items-center">
-                        <Sparkles className="mr-2 size-4 text-primary" />
-                        Ask an AI assistant
-                      </span>
-                      <ChevronDown
-                        className={cn(
-                          "size-4 text-muted-foreground transition-transform",
-                          assistantOpen && "rotate-180",
-                        )}
-                      />
-                    </Button>
-                  </CollapsibleTrigger>
-                  <CollapsibleContent className="pt-2.5">
-                    <div className="rounded-xl border border-border bg-card p-3.5">
-                      <AskAssistantForm />
-                    </div>
-                  </CollapsibleContent>
-                </Collapsible>
+                {isAdmin ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full justify-start"
+                    onClick={() => {
+                      onOpenChange(false);
+                      navigate("#/studio");
+                    }}
+                  >
+                    <Sparkles className="mr-2 size-4 text-primary" />
+                    Build or customize an app in App Studio
+                  </Button>
+                ) : (
+                  <Collapsible open={assistantOpen} onOpenChange={setAssistantOpen}>
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="w-full justify-between"
+                      >
+                        <span className="flex items-center">
+                          <Sparkles className="mr-2 size-4 text-primary" />
+                          Wish for a new app
+                        </span>
+                        <ChevronDown
+                          className={cn(
+                            "size-4 text-muted-foreground transition-transform",
+                            assistantOpen && "rotate-180",
+                          )}
+                        />
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent className="pt-2.5">
+                      <div className="rounded-xl border border-border bg-card p-3.5">
+                        <AskAssistantForm />
+                      </div>
+                    </CollapsibleContent>
+                  </Collapsible>
+                )}
               </section>
 
               {/* Connected phone apps and assistants */}
               <section className="space-y-2.5">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  Connected apps & assistants
+                <h3 className="text-[13px] font-medium text-muted-foreground">
+                  Connected apps and assistants
                 </h3>
                 {!connsLoaded ? (
                   <Skeleton className="h-14 w-full rounded-lg" />
@@ -568,41 +687,68 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
 
 interface HomeTopBarProps {
   onOpenAccount: () => void;
+  onOpenQuickJump?: () => void;
 }
 
-function HomeTopBar({ onOpenAccount }: HomeTopBarProps) {
+function HomeTopBar({ onOpenAccount, onOpenQuickJump }: HomeTopBarProps) {
   const { homestead, me, badges } = useHomestead();
   const isAdmin = me?.role === "admin";
-  const adminBadgeCount = badges.proposals || 0;
+  const adminBadgeCount = (badges.proposals || 0) + (badges.approvals || 0);
   const personId = String(me?.principal || "").replace(/^people\//, "");
   const who = me?.display_name || personId || "Account";
   const firstName = who.split(/\s+/)[0] || who;
+  const emblem = homesteadEmblem(homestead);
+  const homeName = (homestead?.display_name as string) || "Your Homestead";
 
   return (
-    <header className="sticky top-0 z-20 border-b border-border/70 bg-background/85 backdrop-blur-md">
-      <div className="mx-auto flex h-14 max-w-4xl items-center justify-between gap-3 px-4 sm:px-6">
+    <header className="sticky top-0 z-20 border-b border-border/60 bg-background/85 backdrop-blur-md">
+      <div className="mx-auto flex h-15 max-w-4xl items-center justify-between gap-3 px-4 sm:px-6">
         <a
           href="#/"
-          className="min-w-0 truncate text-base font-semibold tracking-tight text-foreground transition-opacity hover:opacity-80"
+          className="flex min-w-0 items-center gap-2.5 transition-opacity duration-150 hover:opacity-80"
         >
-          {homesteadTitle(homestead, "Your Homestead")}
+          <span
+            aria-hidden="true"
+            className="inline-flex size-8 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-accent text-base"
+          >
+            {emblem}
+          </span>
+          <span className="truncate text-base font-semibold tracking-tight text-foreground sm:text-[17px]">
+            {homeName}
+          </span>
         </a>
 
         <div className="flex shrink-0 items-center gap-2">
+          {onOpenQuickJump && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={onOpenQuickJump}
+              aria-label="Quick jump"
+              className="h-9 gap-2 rounded-full px-3 text-[13px] font-normal text-muted-foreground hover:bg-card hover:text-foreground"
+            >
+              <Search className="size-4" />
+              <span className="hidden sm:inline">Search</span>
+              <kbd className="hidden rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[11px] sm:inline">
+                ⌘K
+              </kbd>
+            </Button>
+          )}
           {isAdmin && (
             <Button
               asChild
               size="sm"
               variant="outline"
-              className="h-8 gap-1.5 rounded-full bg-card/80 px-3 text-xs font-medium"
+              className="h-9 gap-1.5 rounded-full bg-card/85 px-3.5 text-[13px] font-medium"
             >
               <a href="#/admin">
                 <SlidersHorizontal className="size-3.5 text-primary" />
                 <span>Admin</span>
                 {adminBadgeCount > 0 && (
-                  <Badge variant="default" className="ml-0.5 h-4 min-w-4 px-1 text-[10px]">
+                  <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold text-primary-foreground tabular-nums">
                     {adminBadgeCount}
-                  </Badge>
+                  </span>
                 )}
               </a>
             </Button>
@@ -612,10 +758,10 @@ function HomeTopBar({ onOpenAccount }: HomeTopBarProps) {
             type="button"
             onClick={onOpenAccount}
             aria-label="Account and tools"
-            className="inline-flex h-8 items-center gap-2 rounded-full border border-border bg-card/80 py-1 pr-2.5 pl-1 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            className="inline-flex h-9 items-center gap-2 rounded-full border border-border bg-card/85 py-1 pr-3 pl-1.5 text-[13px] font-medium text-foreground transition-[border-color,background-color] duration-150 hover:border-primary/40 hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <Avatar className="size-6">
-              <AvatarFallback className="bg-primary/15 text-[10px] font-semibold text-primary">
+              <AvatarFallback className="bg-primary/15 text-[11px] font-semibold text-primary">
                 {personInitials(who)}
               </AvatarFallback>
             </Avatar>
@@ -630,10 +776,10 @@ function HomeTopBar({ onOpenAccount }: HomeTopBarProps) {
 
 function SharesSection({ shares }: { shares: any[] }) {
   return (
-    <section className="space-y-3">
+    <section className="space-y-3.5">
       <div className="flex items-center gap-2">
         <Share2 className="size-4 text-muted-foreground" />
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+        <h2 className="text-base font-semibold tracking-tight text-foreground">
           Shared with you
         </h2>
       </div>
@@ -642,20 +788,18 @@ function SharesSection({ shares }: { shares: any[] }) {
           <a
             key={s.path || idx}
             href={`v1/${s.path}:open`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="group flex items-center justify-between gap-3 rounded-2xl border border-border bg-card p-4 transition-all hover:border-primary/40 hover:shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            className="group flex items-center justify-between gap-3 rounded-2xl border border-border bg-card p-4 transition-[border-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <div className="min-w-0">
-              <div className="truncate font-medium text-foreground">
+              <div className="truncate text-[15px] font-medium text-foreground">
                 {s.display_name || s.surface}
               </div>
-              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              <p className="mt-0.5 truncate text-[13px] text-muted-foreground">
                 {s.app_display_name || String(s.app || "").replace(/^apps\//, "")}
                 {s.update_time ? ` · ${when(s.update_time)}` : ""}
               </p>
             </div>
-            <ExternalLink className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary" />
+            <ExternalLink className="size-4 shrink-0 text-muted-foreground transition-colors duration-150 group-hover:text-primary" />
           </a>
         ))}
       </div>
@@ -664,12 +808,29 @@ function SharesSection({ shares }: { shares: any[] }) {
 }
 
 export function HomeScreenView() {
-  const { me } = useHomestead();
+  const { me, homestead } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [apps, setApps] = useState<any[]>([]);
   const [shares, setShares] = useState<any[]>([]);
   const [search, setSearch] = useState("");
   const [accountOpen, setAccountOpen] = useState(false);
+  const [showWelcomeBanner, setShowWelcomeBanner] = useState(() => {
+    try {
+      return localStorage.getItem("homestead.welcome.banner") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [cmdOpen, setCmdOpen] = useState(false);
+
+  const dismissWelcomeBanner = () => {
+    setShowWelcomeBanner(false);
+    try {
+      localStorage.removeItem("homestead.welcome.banner");
+    } catch {
+      // ignore
+    }
+  };
 
   const isAdmin = me?.role === "admin";
   const personId = String(me?.principal || "").replace(/^people\//, "");
@@ -702,110 +863,152 @@ export function HomeScreenView() {
   return (
     <div className="flex min-h-dvh flex-col bg-background">
       {isAdmin && <DevicePairingBar />}
-      <HomeTopBar onOpenAccount={() => setAccountOpen(true)} />
+      <HomeTopBar
+        onOpenAccount={() => setAccountOpen(true)}
+        onOpenQuickJump={() => setCmdOpen(true)}
+      />
 
       <main
         id="main"
         tabIndex={-1}
-        className="mx-auto w-full max-w-4xl flex-1 px-4 pt-8 pb-16 sm:px-6 sm:pt-12"
+        className="mx-auto w-full max-w-4xl flex-1 px-4 pt-6 pb-16 sm:px-6 sm:pt-8"
       >
         <PwaInstallBanner />
 
-        <div className="space-y-10">
-          {/* Greeting + Search */}
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-            <div>
-              <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
-                {firstName ? `${timeOfDayGreeting()}, ${firstName}` : timeOfDayGreeting()}
-              </h1>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {loading
-                  ? "Loading your apps…"
-                  : apps.length === 0
-                    ? "Your apps will live right here."
-                    : apps.length === 1
-                      ? "1 app ready to open"
-                      : `${apps.length} apps ready to open`}
-              </p>
+        {showWelcomeBanner && (
+          <div className="hs-anim-pop mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/25 bg-accent/60 px-4 py-3 text-sm">
+            <div className="flex items-center gap-2.5">
+              <Sparkles className="size-4 shrink-0 text-primary" />
+              <div>
+                <span className="font-semibold text-foreground">
+                  Welcome home to {(homestead?.display_name as string) || "your Homestead"}.
+                </span>{" "}
+                <span className="text-muted-foreground">
+                  {apps.length > 0
+                    ? `Try opening ${apps[0].display_name || "an app"}. Changes sync right to your family's phones.`
+                    : "Add a starter app or design a custom one in App Studio whenever you're ready."}
+                </span>
+              </div>
+            </div>
+            <Button size="sm" variant="ghost" onClick={dismissWelcomeBanner} className="h-8 text-[13px]">
+              Got it
+            </Button>
+          </div>
+        )}
+
+        <div className="space-y-9">
+          {/* Art-directed Homestead Greeting Stage */}
+          <section className="relative overflow-hidden rounded-3xl border border-border/80 bg-[#f3f6f1] shadow-[0_1px_2px_rgba(16,24,20,0.04),0_12px_32px_-16px_rgba(16,24,20,0.08)] dark:bg-[#1a221d]">
+            {/* Mobile artwork strip cleanly above greeting */}
+            <div className="relative h-36 w-full overflow-hidden sm:hidden">
+              <img
+                src="/console/art/home-hearth.jpg"
+                alt=""
+                className="size-full object-cover object-[82%_center] dark:opacity-75"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[#f3f6f1] to-transparent dark:from-[#1a221d]"
+              />
             </div>
 
-            {apps.length > 6 && (
-              <div className="relative w-full sm:w-64">
-                <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  type="search"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Find an app…"
-                  aria-label="Find an app"
-                  className="h-9 rounded-full bg-card pl-9 text-sm"
-                />
+            {/* Desktop panoramic artwork behind left clearing */}
+            <img
+              src="/console/art/home-hearth.jpg"
+              alt=""
+              className="pointer-events-none absolute inset-0 hidden size-full object-cover object-right opacity-95 sm:block dark:opacity-55"
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 hidden bg-gradient-to-r from-[#f3f6f1] via-[#f3f6f1]/68 to-transparent sm:block dark:from-[#18201b] dark:via-[#18201b]/88 dark:to-[#18201b]/20"
+            />
+
+            <div className="relative flex flex-col justify-between gap-4 px-5 pt-2 pb-5 sm:min-h-[192px] sm:flex-row sm:items-end sm:p-8">
+              <div className="max-w-md space-y-1.5">
+                <h1 className="text-[1.75rem] leading-[1.1] font-semibold tracking-[-0.03em] text-foreground sm:text-[2.25rem]">
+                  {firstName ? `${timeOfDayGreeting()}, ${firstName}` : timeOfDayGreeting()}
+                </h1>
+                <p className="text-[15px] text-muted-foreground tabular-nums">
+                  {loading
+                    ? "Loading your apps…"
+                    : apps.length === 0
+                      ? "Your family's apps will live right here."
+                      : apps.length === 1
+                        ? "1 app ready to open"
+                        : `${apps.length} apps ready to open`}
+                </p>
               </div>
-            )}
-          </div>
+
+              {apps.length > 6 && (
+                <div className="relative w-full sm:w-64">
+                  <Search className="pointer-events-none absolute top-1/2 left-3.5 size-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    type="search"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Find an app…"
+                    aria-label="Find an app"
+                    className="h-10 rounded-full bg-card/95 pl-10 text-sm shadow-2xs backdrop-blur-xs"
+                  />
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Universal Household Inbox drop-zone */}
+          <InboxBar />
 
           {/* Home Screen App Launcher Grid */}
           <section aria-label="Apps">
             {loading ? (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,minmax(6.75rem,1fr))] sm:gap-x-5 sm:gap-y-7">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(6rem,1fr))] gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] sm:gap-x-5 sm:gap-y-7">
                 {Array.from({ length: 6 }).map((_, idx) => (
                   <div key={idx} className="flex flex-col items-center gap-2.5 p-2">
-                    <Skeleton className="aspect-square size-[68px] rounded-[23%] sm:size-[76px]" />
+                    <Skeleton className="aspect-square size-[68px] rounded-[24%] sm:size-[76px]" />
                     <Skeleton className="h-3.5 w-16 rounded" />
                   </div>
                 ))}
               </div>
             ) : apps.length === 0 ? (
-              <Card className="border-dashed">
-                <CardContent className="flex flex-col items-center px-6 py-12 text-center">
-                  <div className="flex size-14 items-center justify-center rounded-2xl bg-accent text-2xl">
-                    🏡
-                  </div>
-                  <h2 className="mt-4 text-base font-semibold text-foreground">
-                    No apps installed yet
-                  </h2>
-                  <p className="mt-1 max-w-sm text-sm text-muted-foreground">
-                    {isAdmin
-                      ? "Install ready-made apps for your family or build a custom one in App Studio."
-                      : "Once an admin installs an app for your Homestead, it will show up here."}
-                  </p>
-                  {isAdmin && (
-                    <div className="mt-5 flex flex-wrap justify-center gap-2.5">
-                      <Button asChild>
-                        <a href="#/apps">Browse &amp; install apps</a>
-                      </Button>
-                      <Button asChild variant="outline">
-                        <a href="#/admin">Open Admin Console</a>
-                      </Button>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
+              <EmptyState
+                artwork="apps"
+                title="No apps installed yet"
+                detail={
+                  isAdmin
+                    ? "Add ready-made apps for your family or craft a custom one in App Studio."
+                    : "Once an admin adds an app for your Homestead, it will show up right here."
+                }
+                action={
+                  isAdmin ? (
+                    <Button asChild>
+                      <a href="#/apps">Explore apps</a>
+                    </Button>
+                  ) : undefined
+                }
+              />
             ) : filteredApps.length === 0 ? (
               <p className="py-8 text-center text-sm text-muted-foreground">
                 No apps match &ldquo;{search.trim()}&rdquo;.
               </p>
             ) : (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(5.75rem,1fr))] gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,minmax(6.75rem,1fr))] sm:gap-x-5 sm:gap-y-7">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(6rem,1fr))] gap-x-3 gap-y-6 sm:grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] sm:gap-x-5 sm:gap-y-7">
                 {filteredApps.map((a) => (
                   <a
                     key={a.id}
                     href={a.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
                     title={
                       a.description
-                        ? `${a.display_name || a.id} — ${a.description}`
+                        ? `${a.display_name || a.id}: ${a.description}`
                         : a.display_name || a.id
                     }
-                    className="group flex flex-col items-center gap-2 rounded-2xl p-2 text-center transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    className="group flex flex-col items-center gap-2.5 rounded-2xl p-2 text-center transition-colors duration-150 hover:bg-accent/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
                     <AppIcon
                       app={a}
                       size="lg"
-                      className="motion-safe:transition-transform motion-safe:duration-150 motion-safe:group-hover:-translate-y-0.5 motion-safe:group-hover:shadow-md motion-safe:group-active:scale-95"
+                      className="motion-safe:transition-[transform,box-shadow] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.22,1,0.36,1)] motion-safe:group-hover:-translate-y-1 motion-safe:group-hover:shadow-md motion-safe:group-active:scale-95"
                     />
-                    <span className="line-clamp-2 max-w-[6.5rem] overflow-clip text-xs leading-snug font-medium text-foreground sm:text-[13px]">
+                    <span className="line-clamp-2 max-w-[7rem] overflow-clip text-[13px] leading-snug font-medium text-foreground sm:text-sm">
                       {a.display_name || a.id}
                     </span>
                   </a>
@@ -814,15 +1017,15 @@ export function HomeScreenView() {
                 {isAdmin && !search.trim() && (
                   <a
                     href="#/apps"
-                    className="group flex flex-col items-center gap-2 rounded-2xl p-2 text-center transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    className="group flex flex-col items-center gap-2.5 rounded-2xl p-2 text-center transition-colors duration-150 hover:bg-accent/45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
                     <span
                       aria-hidden="true"
-                      className="inline-flex aspect-square size-[68px] shrink-0 items-center justify-center rounded-[23%] border-2 border-dashed border-border bg-card/60 text-muted-foreground transition-colors group-hover:border-primary/50 group-hover:text-primary motion-safe:transition-transform motion-safe:duration-150 motion-safe:group-hover:-translate-y-0.5 motion-safe:group-active:scale-95 sm:size-[76px]"
+                      className="inline-flex aspect-square size-[68px] shrink-0 items-center justify-center rounded-[24%] border-2 border-dashed border-border bg-card/70 text-muted-foreground transition-[border-color,color,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover:border-primary/50 group-hover:text-primary motion-safe:group-hover:-translate-y-1 motion-safe:group-active:scale-95 sm:size-[76px]"
                     >
                       <Plus className="size-7" strokeWidth={1.75} />
                     </span>
-                    <span className="max-w-[6.5rem] text-xs leading-snug font-medium text-muted-foreground group-hover:text-foreground sm:text-[13px]">
+                    <span className="max-w-[7rem] text-[13px] leading-snug font-medium text-muted-foreground group-hover:text-foreground sm:text-sm">
                       Add apps
                     </span>
                   </a>
@@ -837,6 +1040,7 @@ export function HomeScreenView() {
       </main>
 
       <AccountSheet open={accountOpen} onOpenChange={setAccountOpen} />
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />
     </div>
   );
 }
@@ -865,16 +1069,16 @@ export function GuestView() {
       <main
         id="main"
         tabIndex={-1}
-        className="mx-auto w-full max-w-4xl flex-1 px-4 pt-8 pb-16 sm:px-6 sm:pt-12"
+        className="mx-auto w-full max-w-4xl flex-1 px-4 pt-8 pb-16 sm:px-6 sm:pt-10"
       >
         <PwaInstallBanner />
 
         <div className="space-y-8">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
+          <div className="space-y-1">
+            <h1 className="text-[1.75rem] leading-[1.15] font-semibold tracking-[-0.025em] text-foreground sm:text-[2rem]">
               {firstName ? `${timeOfDayGreeting()}, ${firstName}` : timeOfDayGreeting()}
             </h1>
-            <p className="mt-1 text-sm text-muted-foreground">
+            <p className="text-[15px] text-muted-foreground">
               Pages shared with you on this Homestead
             </p>
           </div>
@@ -887,12 +1091,11 @@ export function GuestView() {
           ) : shares.length > 0 ? (
             <SharesSection shares={shares} />
           ) : (
-            <Card className="border-dashed">
-              <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                Nothing is shared with you right now. When your family shares a page with you, it
-                will appear here.
-              </CardContent>
-            </Card>
+            <EmptyState
+              artwork="shares"
+              title="Nothing shared yet"
+              detail="When your family shares a page with you, it will appear right here."
+            />
           )}
         </div>
       </main>

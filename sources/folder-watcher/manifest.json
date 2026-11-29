@@ -1,0 +1,59 @@
+{
+  "manifest_version": 1,
+  "kind": "source",
+  "id": "folder-watcher",
+  "display_name": "Watched Folder",
+  "version": "1.0.0",
+  "description": "Watches a local, iCloud Drive, or scanner folder and imports new or updated files into your Homestead.",
+  "capabilities": {
+    "fs": {
+      "mode": "read_and_archive"
+    }
+  },
+  "config": [
+    {
+      "name": "archive_mode",
+      "kind": "enum",
+      "label": "After importing",
+      "description": "Keep files in place or move imported files into a subfolder.",
+      "default": "keep",
+      "values": ["keep", "move_to_imported"]
+    },
+    {
+      "name": "archive_folder",
+      "kind": "string",
+      "label": "Archive subfolder",
+      "description": "Subfolder name used when moving imported files.",
+      "default": "Imported"
+    },
+    {
+      "name": "subfolder_tags",
+      "kind": "bool",
+      "label": "Tag from subfolders",
+      "description": "Add subfolder names (such as Taxes or Medical) as tags automatically.",
+      "default": true
+    },
+    {
+      "name": "extensions",
+      "kind": "string_list",
+      "label": "File extensions",
+      "description": "Allowed file extensions (leave empty for all files).",
+      "default": ["pdf", "png", "jpg", "jpeg", "heic", "webp", "txt", "html", "csv"]
+    },
+    {
+      "name": "ignore_hidden",
+      "kind": "bool",
+      "label": "Ignore hidden & temp files",
+      "description": "Skip dotfiles, .DS_Store, and partial downloads.",
+      "default": true
+    }
+  ],
+  "emits": ["file"],
+  "triggers": [
+    {
+      "kind": "watch",
+      "settle_ms": 1500,
+      "handler": "handlers/ingest.js"
+    }
+  ]
+}

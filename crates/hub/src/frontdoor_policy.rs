@@ -350,6 +350,9 @@ fn is_permanently_local_only(method: &Method, path: &str, host: &str) -> bool {
     if path.starts_with("/v1/homestead/ai-settings/openai-signin") {
         return true;
     }
+    if path == "/v1/homestead/app-storage-settings" && *method != Method::GET {
+        return true;
+    }
     if path == "/v1/homestead/agent-harnesses"
         || path == "/v1/agent-runs"
         || path.starts_with("/v1/agent-runs/")
@@ -394,6 +397,9 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
                 "/" | "/index.html"
                     | "/console/app.js"
                     | "/console/style.css"
+                    | "/console/art/home-hearth.jpg"
+                    | "/console/art/studio-atelier.jpg"
+                    | "/console/art/welcome-doorway.jpg"
                     | "/sw.js"
                     | "/manifest.webmanifest"
                     | "/icon.svg"
@@ -684,7 +690,8 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
                 || (*method == Method::POST
                     && (rest.ends_with(":issueToken")
                         || rest.ends_with(":rollback")
-                        || rest.ends_with(":inviteGuest"))))
+                        || rest.ends_with(":inviteGuest")
+                        || rest.ends_with(":syncFromDisk"))))
         {
             return true;
         }

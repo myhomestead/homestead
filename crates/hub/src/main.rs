@@ -1,8 +1,9 @@
 //! `homestead-hub`: runs a family's Homestead on this computer.
 //!
-//! Usage: `homestead-hub [--db <path>] [--listen <addr>] [--origin <url>]`
-//! Defaults: `homestead.db` in the current folder, 127.0.0.1:8787, and
-//! `http://localhost:8787` as the origin passkeys are bound to.
+//! Usage: `homestead-hub [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>]`
+//! Defaults: `homestead.db` in the current folder, `~/Homestead Apps` for live
+//! apps on disk, 127.0.0.1:8787, and `http://localhost:8787` as the origin
+//! passkeys are bound to.
 //!
 //! On first run it prints a one-time setup code. The desktop app passes it
 //! to `POST /v1/homestead:setup`.
@@ -16,6 +17,9 @@ async fn main() {
     let mut db = String::from("homestead.db");
     let mut listen = String::from("127.0.0.1:8787");
     let mut origin = String::from("http://localhost:8787");
+    let mut apps_dir: Option<std::path::PathBuf> = std::env::var_os("HOMESTEAD_APPS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let mut restore_from: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -27,11 +31,14 @@ async fn main() {
         };
         match arg.as_str() {
             "--db" => db = value("--db"),
+            "--apps-dir" => apps_dir = Some(std::path::PathBuf::from(value("--apps-dir"))),
             "--listen" => listen = value("--listen"),
             "--origin" => origin = value("--origin"),
             "--restore" => restore_from = Some(value("--restore")),
             "-h" | "--help" => {
-                println!("homestead-hub [--db <path>] [--listen <addr>] [--origin <url>]");
+                println!(
+                    "homestead-hub [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>]"
+                );
                 println!("homestead-hub [--db <path>] --restore <backup file>");
                 return;
             }
@@ -42,8 +49,10 @@ async fn main() {
         }
     }
 
+    let default_apps_dir = apps_dir.or_else(homestead_core::app_disk::default_visible_apps_dir);
+
     if let Some(from) = restore_from {
-        std::process::exit(restore(&db, &from));
+        std::process::exit(restore(&db, &from, default_apps_dir));
     }
 
     let listener = tokio::net::TcpListener::bind(&listen)
@@ -52,16 +61,18 @@ async fn main() {
             eprintln!("could not listen on {listen}: {e}");
             std::process::exit(1);
         });
-    let running = homestead_hub::serve::start(&db, listener, &origin)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        });
+    let running =
+        homestead_hub::serve::start_with_apps_dir(&db, listener, &origin, default_apps_dir)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            });
     println!(
         "Homestead hub serving {db} at http://{}/v1 (origin {origin})",
         running.addr
     );
+    println!("Apps folder: {}", running.apps_dir.display());
     if let Some(lan) = &running.lan_origin {
         println!("Home Wi-Fi: {lan}/");
     }
@@ -75,7 +86,7 @@ async fn main() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn restore(db: &str, from: &str) -> i32 {
+fn restore(db: &str, from: &str, default_apps_dir: Option<std::path::PathBuf>) -> i32 {
     if std::path::Path::new(db).exists() {
         eprintln!("{db} already exists; restore into a new database");
         return 1;
@@ -96,8 +107,11 @@ fn restore(db: &str, from: &str) -> i32 {
         eprintln!("can't open {from}: path not found");
         return 1;
     }
-    let result = homestead_core::Store::open(db)
-        .and_then(|s| s.restore_backup_from_path(from_path, None, key.trim()));
+    let open = match default_apps_dir {
+        Some(dir) => homestead_core::Store::open_with_apps_dir(db, dir),
+        None => homestead_core::Store::open(db),
+    };
+    let result = open.and_then(|s| s.restore_backup_from_path(from_path, None, key.trim()));
     match result {
         Ok(info) => {
             println!(

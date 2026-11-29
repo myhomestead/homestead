@@ -19,7 +19,9 @@ import { AuthorizeView } from "./views/AuthorizeView";
 import { GuestView, HomeScreenView } from "./views/HomeScreenView";
 import { SettingsView } from "./views/SettingsView";
 import { FrontDoorView } from "./views/FrontDoorView";
-import { StudioView } from "./views/StudioView";
+import { AiAgentsView } from "./views/AiAgentsView";
+import { SourcesView } from "./views/SourcesView";
+import { PipelineDetailView } from "./views/PipelineDetailView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -27,25 +29,54 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 function takeFragment() {
-  const params = new URLSearchParams(window.location.hash.slice(1));
-  const out = { setup: params.get("setup"), local: params.get("local") };
-  if (out.setup || out.local) {
-    window.history.replaceState(null, "", window.location.pathname + "#/");
+  const raw = window.location.hash.slice(1);
+  // Ignore route hashes like #/welcome?step=phone (they start with "/")
+  if (raw.startsWith("/")) {
+    return { setup: null, local: null, step: null, restore: false, route: null };
+  }
+  const params = new URLSearchParams(raw);
+  const out = {
+    setup: params.get("setup"),
+    local: params.get("local"),
+    step: params.get("step"),
+    restore: params.get("restore") === "1",
+    route: params.get("route"),
+  };
+  if (out.setup || out.local || out.step || out.restore || out.route) {
+    const dest = out.step
+      ? `#/welcome?step=${encodeURIComponent(out.step)}`
+      : out.route && out.route.startsWith("/")
+        ? `#${out.route}`
+        : "#/";
+    window.history.replaceState(null, "", window.location.pathname + dest);
   }
   return out;
 }
 
 function ConsoleRouter() {
-  const { homestead, me, hash, refreshHomestead, refreshSession, signOut } = useHomestead();
+  const { homestead, me, hash, navigate, refreshHomestead, refreshSession, signOut } = useHomestead();
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState("");
-  const [frag, setFrag] = useState<{ setup: string | null; local: string | null }>({ setup: null, local: null });
+  const [frag, setFrag] = useState<{
+    setup: string | null;
+    local: string | null;
+    step: string | null;
+    restore: boolean;
+    route: string | null;
+  }>({ setup: null, local: null, step: null, restore: false, route: null });
 
   const boot = useCallback(async () => {
     setBooting(true);
     setBootError("");
     const f = takeFragment();
     setFrag(f);
+    if (f.step) {
+      navigate(`#/welcome?step=${encodeURIComponent(f.step)}`);
+    } else if (f.route && f.route.startsWith("/")) {
+      navigate(`#${f.route}`);
+    } else if (f.setup || f.local || f.restore) {
+      navigate("#/");
+    }
     try {
       const hs = await refreshHomestead();
       if (!hs?.setup_complete) {
@@ -61,7 +92,7 @@ function ConsoleRouter() {
     } finally {
       setBooting(false);
     }
-  }, [refreshHomestead, refreshSession]);
+  }, [navigate, refreshHomestead, refreshSession]);
 
   useEffect(() => {
     boot();
@@ -113,6 +144,7 @@ function ConsoleRouter() {
       <SetupView
         setupCode={frag.setup}
         localKey={frag.local}
+        initialRestore={frag.restore}
         onComplete={async () => {
           await refreshHomestead();
           await refreshSession();
@@ -161,7 +193,7 @@ function ConsoleRouter() {
     return <HomeScreenView />;
   }
 
-  const hideChrome = path === "/welcome";
+  const hideChrome = path === "/welcome" || path.startsWith("/welcome?");
 
   let content = (
     <div className="space-y-2 py-8">
@@ -180,8 +212,8 @@ function ConsoleRouter() {
   let m: RegExpMatchArray | null;
   if (path === "/admin") {
     content = <HomeView />;
-  } else if (path === "/welcome") {
-    content = <WelcomeWizardView />;
+  } else if ((m = path.match(/^\/welcome(?:\?(.*))?$/))) {
+    content = <WelcomeWizardView query={m[1]} />;
   } else if (path === "/data") {
     content = <DataExplorerView />;
   } else if ((m = path.match(/^\/c\/([a-z_-]+)$/))) {
@@ -196,10 +228,12 @@ function ConsoleRouter() {
     content = <AppsView />;
   } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
     content = <AppDetailView id={m[1]} />;
-  } else if ((m = path.match(/^\/studio(?:\?(.*))?$/))) {
-    content = <StudioView runId={null} query={m[1]} />;
-  } else if ((m = path.match(/^\/studio\/([a-z0-9-]+)(?:\?(.*))?$/))) {
-    content = <StudioView runId={m[1]} query={m[2]} />;
+  } else if (path === "/ai" || path.startsWith("/studio")) {
+    content = <AiAgentsView />;
+  } else if (path === "/sources") {
+    content = <SourcesView />;
+  } else if ((m = path.match(/^\/sources\/([a-z0-9_-]+)$/))) {
+    content = <PipelineDetailView id={m[1]} />;
   } else if (path === "/proposals") {
     content = <ProposalsView />;
   } else if ((m = path.match(/^\/proposals\/([a-z0-9-]+)$/))) {

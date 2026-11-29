@@ -125,6 +125,10 @@ pub enum ProposalOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sandbox_preview_url: Option<String>,
     },
+    /// Installs or upgrades a one-way Source plugin bundle.
+    InstallSource {
+        files: std::collections::BTreeMap<String, String>,
+    },
 }
 
 /// Cross-app impact warning computed when an `AlterCollection` op removes,
@@ -167,6 +171,12 @@ pub fn derive_proposal_kind(ops: &[ProposalOp]) -> &'static str {
     let all_install = ops.iter().all(|o| matches!(o, ProposalOp::InstallApp { .. }));
     if all_install {
         return "app_install";
+    }
+    let all_source_install = ops
+        .iter()
+        .all(|o| matches!(o, ProposalOp::InstallSource { .. }));
+    if all_source_install {
+        return "source_install";
     }
     let all_records = ops
         .iter()
@@ -232,6 +242,13 @@ pub fn normalize_proposal_ops(body: &Value) -> Result<(String, Vec<ProposalOp>)>
                     sandbox_preview_url,
                 }],
             ))
+        }
+        "source_install" => {
+            let files: std::collections::BTreeMap<String, String> = serde_json::from_value(
+                body.get("files").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|e| Error::invalid(format!("files aren't valid: {e}")))?;
+            Ok(("source_install".into(), vec![ProposalOp::InstallSource { files }]))
         }
         "record_changes" => {
             let changes: Vec<Change> = serde_json::from_value(

@@ -146,6 +146,26 @@ pub struct Pages {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct InboxTrigger {
+    /// Plain-English description of what incoming items this handler accepts.
+    pub description: String,
+    /// Optional MIME patterns (e.g. `"application/pdf"`, `"image/*"`, `"text/*"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mime_types: Vec<String>,
+    /// Optional short example phrases or filenames to guide AI routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct IntakeConfig {
+    /// Envelope kinds this intake handler accepts (e.g. `"file"`, `"email"`).
+    pub accepts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Handler {
     pub id: String,
     pub file: String,
@@ -157,6 +177,12 @@ pub struct Handler {
     /// Whether the app's pages may run it for the signed-in person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_pages: bool,
+    /// Optional declarative participation in the Universal Household Inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<InboxTrigger>,
+    /// Optional ingestion intake declaration so pipelines can deliver items here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intake: Option<IntakeConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -183,7 +209,7 @@ pub fn default_namespace(app_id: &str) -> String {
     app_id.replace('-', "_")
 }
 
-fn check_file_path(path: &str) -> Result<()> {
+pub(crate) fn check_file_path(path: &str) -> Result<()> {
     let ok = !path.is_empty()
         && path.len() <= 200
         && !path.starts_with('/')
@@ -204,7 +230,7 @@ fn check_file_path(path: &str) -> Result<()> {
     }
 }
 
-fn check_semver(v: &str) -> Result<()> {
+pub(crate) fn check_semver(v: &str) -> Result<()> {
     let parts: Vec<&str> = v.split('.').collect();
     let ok = parts.len() == 3
         && parts
@@ -330,6 +356,49 @@ impl Manifest {
             if let Some(s) = &h.schedule {
                 parse_schedule(s)?;
             }
+            if let Some(inbox) = &h.inbox {
+                let desc = inbox.description.trim();
+                if desc.is_empty() || desc.chars().count() > 400 {
+                    return Err(Error::invalid(format!(
+                        "handler {} inbox.description must be 1-400 characters",
+                        h.id
+                    )));
+                }
+                if inbox.mime_types.len() > 16 {
+                    return Err(Error::invalid(format!(
+                        "handler {} inbox.mime_types may have at most 16 entries",
+                        h.id
+                    )));
+                }
+                for mt in &inbox.mime_types {
+                    let valid = mt.contains('/')
+                        && !mt.trim().is_empty()
+                        && mt.len() <= 80
+                        && mt
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "/*-+.".contains(c));
+                    if !valid {
+                        return Err(Error::invalid(format!(
+                            "handler {} inbox.mime_types entry \"{mt}\" is invalid",
+                            h.id
+                        )));
+                    }
+                }
+                if inbox.examples.len() > 10 {
+                    return Err(Error::invalid(format!(
+                        "handler {} inbox.examples may have at most 10 entries",
+                        h.id
+                    )));
+                }
+                for ex in &inbox.examples {
+                    if ex.trim().is_empty() || ex.chars().count() > 160 {
+                        return Err(Error::invalid(format!(
+                            "handler {} inbox.examples entries must be 1-160 characters",
+                            h.id
+                        )));
+                    }
+                }
+            }
             for t in &h.triggers {
                 if !schema::is_valid_collection_ref(&t.collection) {
                     return Err(Error::invalid(format!(
@@ -356,6 +425,35 @@ impl Manifest {
                         "handler {} triggers on {} but the app has no permission for it",
                         h.id, t.collection
                     )));
+                }
+            }
+            if let Some(intake) = &h.intake {
+                if intake.accepts.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "handler {} intake.accepts must list at least one kind",
+                        h.id
+                    )));
+                }
+                let mut seen_kinds = BTreeSet::new();
+                for kind in &intake.accepts {
+                    let valid = !kind.is_empty()
+                        && kind.len() <= 32
+                        && kind.starts_with(|c: char| c.is_ascii_lowercase())
+                        && kind
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+                    if !valid {
+                        return Err(Error::invalid(format!(
+                            "handler {} intake kind \"{kind}\" must be 1-32 lowercase letters, digits, _ or - starting with a letter",
+                            h.id
+                        )));
+                    }
+                    if !seen_kinds.insert(kind.as_str()) {
+                        return Err(Error::invalid(format!(
+                            "handler {} intake.accepts lists \"{kind}\" more than once",
+                            h.id
+                        )));
+                    }
                 }
             }
         }
@@ -472,6 +570,13 @@ impl Manifest {
                         .map(|o| format!("{o}d"))
                         .collect::<Vec<_>>()
                         .join(" or ")
+                ));
+            }
+            if let Some(intake) = &h.intake {
+                out.push(format!(
+                    "Receive imported {} items via \"{}\"",
+                    intake.accepts.join(" or "),
+                    h.id
                 ));
             }
         }
@@ -746,6 +851,12 @@ impl Store {
         Ok(key)
     }
 
+    /// Signs a canonical bundle digest with this Homestead's Ed25519 key.
+    pub(crate) fn sign_bundle_digest(&self, digest: &str) -> Result<String> {
+        let key = self.signing_key()?;
+        Ok(b64(key.sign(digest.as_bytes()).to_bytes().as_slice()))
+    }
+
     /// The public key browsers use to check app code, as base64.
     pub fn bundle_public_key(&self) -> Result<String> {
         Ok(b64(self.signing_key()?.verifying_key().as_bytes()))
@@ -942,7 +1053,9 @@ impl Store {
             }
         }
         let file_diff = if current_version.is_some() {
-            self.app_bundle(&manifest.id).ok().map(|old_files| {
+            self.app_installed_bundle(&manifest.id)
+                .ok()
+                .map(|old_files| {
                 let mut diff = BundleFileDiff::default();
                 for (path, new_bytes) in files {
                     match old_files.get(path) {
@@ -1093,6 +1206,10 @@ impl Store {
         }
         tx.commit()?;
         drop(conn);
+        if !self.ephemeral_apps {
+            crate::app_disk::provision_workspace(&self.apps_dir())?;
+        }
+        crate::app_disk::write_bundle_to_dir(&self.app_dir(&manifest.id), files)?;
         self.app(&manifest.id)
     }
 
@@ -1129,8 +1246,26 @@ impl Store {
         Ok(out)
     }
 
-    /// One file of the installed version.
+    fn installed_app_version(&self, app_id: &str) -> Result<String> {
+        self.conn()
+            .query_row(
+                "SELECT version FROM apps WHERE id = ?1 AND delete_time IS NULL AND version IS NOT NULL",
+                params![app_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("apps/{app_id} isn't installed")))
+    }
+
+    /// One file of an installed app — served live from disk when the app's
+    /// folder exists, falling back to the SQLite snapshot otherwise.
     pub fn app_file(&self, app_id: &str, path: &str) -> Result<Vec<u8>> {
+        let _version = self.installed_app_version(app_id)?;
+        let app_dir = self.app_dir(app_id);
+        if app_dir.is_dir() {
+            return crate::app_disk::read_file_from_dir(&app_dir, path)?
+                .ok_or_else(|| Error::NotFound(format!("apps/{app_id} has no file {path}")));
+        }
         self.conn()
             .query_row(
                 "SELECT f.content FROM apps a JOIN app_files f
@@ -1143,8 +1278,14 @@ impl Store {
             .ok_or_else(|| Error::NotFound(format!("apps/{app_id} has no file {path}")))
     }
 
-    /// All file paths in the installed version of an app.
+    /// All file paths of an installed app — read live from disk when the app's
+    /// folder exists, falling back to SQLite otherwise.
     pub fn app_file_paths(&self, app_id: &str) -> Result<std::collections::BTreeSet<String>> {
+        let _version = self.installed_app_version(app_id)?;
+        let app_dir = self.app_dir(app_id);
+        if app_dir.is_dir() {
+            return crate::app_disk::list_file_paths_in_dir(&app_dir);
+        }
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT f.path FROM apps a JOIN app_files f
@@ -1209,6 +1350,8 @@ impl Store {
                 manifest.display_name
             ],
         )?;
+        let version_files = self.app_installed_bundle(app_id)?;
+        crate::app_disk::write_bundle_to_dir(&self.app_dir(app_id), &version_files)?;
         self.app(app_id)
     }
 
@@ -1285,6 +1428,10 @@ impl Store {
                 .execute("DELETE FROM app_state WHERE app_id = ?1", [app_id])?;
         }
         self.delete_app(app_id)?;
+        let app_dir = self.app_dir(app_id);
+        if app_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&app_dir);
+        }
         Ok(stripped)
     }
 }
@@ -1715,8 +1862,8 @@ impl Store {
 }
 
 impl Store {
-    /// Every file of an app's installed version, for copying it elsewhere.
-    pub fn app_bundle(&self, app_id: &str) -> Result<Files> {
+    /// Every file of an app's last installed/signed snapshot in SQLite.
+    pub fn app_installed_bundle(&self, app_id: &str) -> Result<Files> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT f.path, f.content FROM apps a JOIN app_files f
@@ -1731,6 +1878,151 @@ impl Store {
             return Err(Error::NotFound(format!("apps/{app_id} isn't installed")));
         }
         Ok(files)
+    }
+
+    /// Every file of an installed app — read live from disk when the app's
+    /// folder exists, falling back to SQLite otherwise.
+    pub fn app_bundle(&self, app_id: &str) -> Result<Files> {
+        let _version = self.installed_app_version(app_id)?;
+        let app_dir = self.app_dir(app_id);
+        if app_dir.is_dir() {
+            let files = crate::app_disk::read_bundle_from_dir(&app_dir)?;
+            if !files.is_empty() {
+                return Ok(files);
+            }
+        }
+        self.app_installed_bundle(app_id)
+    }
+
+    /// Compares an installed app's live folder on disk against its last
+    /// installed/signed snapshot in SQLite.
+    pub fn app_disk_status(&self, app_id: &str) -> Result<crate::app_disk::AppDiskStatus> {
+        let _version = self.installed_app_version(app_id)?;
+        let app_dir = self.app_dir(app_id);
+        let disk_path = app_dir.to_string_lossy().into_owned();
+        if !app_dir.is_dir() {
+            return Ok(crate::app_disk::AppDiskStatus {
+                disk_path,
+                exists_on_disk: false,
+                modified_on_disk: false,
+                manifest_changed: false,
+                manifest_error: None,
+                disk_version: None,
+                added_files: Vec::new(),
+                modified_files: Vec::new(),
+                removed_files: Vec::new(),
+            });
+        }
+        let installed = self.app_installed_bundle(app_id)?;
+        let live = crate::app_disk::read_bundle_from_dir(&app_dir)?;
+        let mut added_files = Vec::new();
+        let mut modified_files = Vec::new();
+        let mut removed_files = Vec::new();
+        for (path, bytes) in &live {
+            match installed.get(path) {
+                None => added_files.push(path.clone()),
+                Some(old) if old != bytes => modified_files.push(path.clone()),
+                Some(_) => {}
+            }
+        }
+        for path in installed.keys() {
+            if !live.contains_key(path) {
+                removed_files.push(path.clone());
+            }
+        }
+        let modified_on_disk =
+            !added_files.is_empty() || !modified_files.is_empty() || !removed_files.is_empty();
+        let manifest_changed = live.get("manifest.json") != installed.get("manifest.json");
+        let (disk_version, manifest_error) = match live.get("manifest.json") {
+            None => (None, Some("manifest.json is missing on disk".into())),
+            Some(bytes) => match Manifest::parse(bytes) {
+                Err(e) => (None, Some(e.to_string())),
+                Ok(m) => {
+                    let ver = Some(m.version.clone());
+                    if m.id != app_id {
+                        (
+                            ver,
+                            Some(format!(
+                                "manifest.json id \"{}\" doesn't match app \"{app_id}\"",
+                                m.id
+                            )),
+                        )
+                    } else if let Err(e) = m.validate(&live) {
+                        (ver, Some(e.to_string()))
+                    } else {
+                        (ver, None)
+                    }
+                }
+            },
+        };
+        Ok(crate::app_disk::AppDiskStatus {
+            disk_path,
+            exists_on_disk: true,
+            modified_on_disk,
+            manifest_changed,
+            manifest_error,
+            disk_version,
+            added_files,
+            modified_files,
+            removed_files,
+        })
+    }
+
+    fn bundle_from_disk_for_sync(&self, app_id: &str) -> Result<Files> {
+        let current_version = self.installed_app_version(app_id)?;
+        let app_dir = self.app_dir(app_id);
+        if !app_dir.is_dir() {
+            return Err(Error::NotFound(format!(
+                "apps/{app_id} has no folder on disk at {}",
+                app_dir.display()
+            )));
+        }
+        let mut files = crate::app_disk::read_bundle_from_dir(&app_dir)?;
+        let raw_manifest = files
+            .get("manifest.json")
+            .ok_or_else(|| Error::invalid("manifest.json is missing on disk"))?;
+        let parsed = Manifest::parse(raw_manifest)?;
+        if parsed.id != app_id {
+            return Err(Error::invalid(format!(
+                "manifest.json id \"{}\" doesn't match app \"{app_id}\"",
+                parsed.id
+            )));
+        }
+        if version_key(&parsed.version) <= version_key(&current_version) {
+            let next_version = crate::app_disk::bump_patch_version(&current_version)
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "raise version above {current_version} in manifest.json"
+                    ))
+                })?;
+            let mut val: Value = serde_json::from_slice(raw_manifest)
+                .map_err(|e| Error::invalid(format!("manifest.json isn't valid: {e}")))?;
+            val["version"] = Value::String(next_version);
+            files.insert(
+                "manifest.json".into(),
+                serde_json::to_vec_pretty(&val).expect("json"),
+            );
+        }
+        Ok(files)
+    }
+
+    /// Previews syncing an app's live folder on disk into a new signed version
+    /// (showing permission/schema/file diffs and steward review notes).
+    pub fn preview_sync_from_disk(&self, app_id: &str) -> Result<InstallPreview> {
+        let files = self.bundle_from_disk_for_sync(app_id)?;
+        self.preview_install(&files)
+    }
+
+    /// Snapshots and installs an app's live folder on disk as a new signed
+    /// version, applying any approved `manifest.json` permission/schema updates.
+    pub fn sync_from_disk(
+        &self,
+        app_id: &str,
+        installer: &str,
+        resolutions: &HashMap<String, bindings::CollectionResolution>,
+    ) -> Result<crate::App> {
+        let files = self.bundle_from_disk_for_sync(app_id)?;
+        self.install_app_with_resolutions(&files, installer, resolutions)
     }
 }
 

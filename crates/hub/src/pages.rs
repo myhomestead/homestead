@@ -350,6 +350,34 @@ pub fn app_typescript_collections(
     Ok(out)
 }
 
+/// Writes `.homestead/homestead.d.ts`, `.homestead/modules.d.ts`, and
+/// `tsconfig.json` into a non-ephemeral installed app's live directory on disk.
+pub fn refresh_app_ide_files(hub: &crate::Hub, app_id: &str) {
+    if hub.store.is_ephemeral_apps() {
+        return;
+    }
+    let app_dir = hub.store.app_dir(app_id);
+    if !app_dir.is_dir() {
+        return;
+    }
+    if let Ok(collections) = app_typescript_collections(hub, app_id) {
+        let dts = sdk_typescript(&collections);
+        let _ = homestead_core::app_disk::provision_app_ide_files(&app_dir, &dts);
+    }
+}
+
+/// Refreshes IDE type definitions for every installed app on disk.
+pub fn refresh_all_app_ide_files(hub: &crate::Hub) {
+    if hub.store.is_ephemeral_apps() {
+        return;
+    }
+    if let Ok(apps) = hub.store.apps() {
+        for app in apps.into_iter().filter(|a| a.version.is_some()) {
+            refresh_app_ide_files(hub, &app.id);
+        }
+    }
+}
+
 /// Serves `path` from an app's installed version.
 pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
     match path {
@@ -431,14 +459,11 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
         .into_iter()
         .find(|v| v.current);
     let body_bytes = if crate::bundler::needs_compile(&path) {
+        let available = hub.store.app_file_paths(app_id)?;
+        let cache_key = crate::bundler::live_cache_key(&bytes, &available);
         let source = String::from_utf8(bytes)
             .map_err(|_| ApiError(Error::invalid(format!("{path} is not valid UTF-8"))))?;
-        let available = hub.store.app_file_paths(app_id)?;
-        let digest = version
-            .as_ref()
-            .map(|v| v.digest.as_str())
-            .unwrap_or(app_id);
-        let compiled = crate::bundler::compile_cached(digest, &path, &source, &available)
+        let compiled = crate::bundler::compile_cached(&cache_key, &path, &source, &available)
             .map_err(|e| ApiError(Error::invalid(e)))?;
         compiled.as_bytes().to_vec()
     } else {
@@ -717,6 +742,9 @@ const CONSOLE_JS: &str = include_str!("../console/app.js");
 const CONSOLE_CSS: &str = include_str!("../console/style.css");
 const CONSOLE_SW: &str = include_str!("../console/sw.js");
 const CONSOLE_APPLE_TOUCH_ICON: &[u8] = include_bytes!("../console/apple-touch-icon.png");
+const CONSOLE_ART_HOME_HEARTH: &[u8] = include_bytes!("../console/art/home-hearth.jpg");
+const CONSOLE_ART_STUDIO_ATELIER: &[u8] = include_bytes!("../console/art/studio-atelier.jpg");
+const CONSOLE_ART_WELCOME_DOORWAY: &[u8] = include_bytes!("../console/art/welcome-doorway.jpg");
 
 /// The console: the hub's own pages for running your Homestead, at `/`.
 fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
@@ -762,6 +790,28 @@ fn console(hub: &crate::Hub, path: &str) -> Option<Response> {
             HeaderValue::from_static("nosniff"),
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        return Some(res);
+    }
+    if let Some(art_bytes) = match path {
+        "/console/art/home-hearth.jpg" => Some(CONSOLE_ART_HOME_HEARTH),
+        "/console/art/studio-atelier.jpg" => Some(CONSOLE_ART_STUDIO_ATELIER),
+        "/console/art/welcome-doorway.jpg" => Some(CONSOLE_ART_WELCOME_DOORWAY),
+        _ => None,
+    } {
+        let mut res = (StatusCode::OK, art_bytes).into_response();
+        let h = res.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/jpeg"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
         return Some(res);
     }
     let (body, kind) = match path {

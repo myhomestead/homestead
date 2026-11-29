@@ -43,4 +43,5 @@ flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 socket2 = { version = "0.6", features = ["all"] }
 ring = "0.17"
+url = "2"
 oxc = { version = "0.160", features = ["semantic", "transformer", "codegen", "ast_visit"] }

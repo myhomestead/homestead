@@ -100,8 +100,7 @@ struct HomesteadApp: App {
                     }
                 }
         }
-        .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        .defaultSize(width: 680, height: 700)
         .defaultPosition(.center)
 
         Window("Hub Logs", id: "logs") {

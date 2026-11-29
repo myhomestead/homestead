@@ -16,11 +16,12 @@
     "github": "rambleraptor/homestead2",
     "path": "examples/recipes"
   },
-  "bundle_sha256": "b8be605e6d59efd82e10c1f4fa59688fe4773ed677a5a405ba1fa5896298966e",
+  "bundle_sha256": "d60b27bf62a4151562adb3bd738fe62b486bb10d5331cfbca7c50c9e5cf091f4",
   "permissions": [
     "recipes:write",
     "cookbooks:write",
     "recipe_logs:write",
+    "grocery_items:write",
     "blobs:write",
     "blobs:read",
     "ai:use",

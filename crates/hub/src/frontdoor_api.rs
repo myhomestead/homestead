@@ -43,7 +43,7 @@ pub async fn get(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         "caa_record": crate::frontdoor::caa_record_for(&hub),
         "job": hub.front_door.job.lock().expect("front door lock").clone(),
         "provider": hub.store.setting("front_door_provider")?,
-        "server": crate::digitalocean::summary(&hub)?,
+        "cloudflared_found": crate::cloudflare::cloudflared_found(&hub),
     }))
 }
 
@@ -148,9 +148,9 @@ fn field<'a>(body: &'a Value, key: &str) -> Result<&'a str, ApiError> {
         .ok_or_else(|| ApiError(Error::invalid(format!("{key} is required"))))
 }
 
-/// `POST /v1/homestead/front-door:checkToken`: validates a DigitalOcean or
+/// `POST /v1/homestead/front-door:checkToken` (and `:listZones`): validates a
 /// Cloudflare API token up front and returns the domains in that account so
-/// the wizard can offer a dropdown.
+/// the guided setup can offer a domain dropdown.
 pub async fn check_token(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -158,21 +158,21 @@ pub async fn check_token(
 ) -> ApiResult {
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
-    let provider = field(&body, "provider")?.to_string();
+    let provider = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cloudflare")
+        .to_string();
     let token = field(&body, "api_token")?.to_string();
-    if !matches!(provider.as_str(), "digitalocean" | "cloudflare") {
-        return Err(ApiError(Error::invalid(
-            "provider is digitalocean or cloudflare",
-        )));
+    if provider != "cloudflare" {
+        return Err(ApiError(Error::invalid("provider must be cloudflare")));
     }
     let h = hub.clone();
-    let p = provider.clone();
-    let domains = tokio::task::spawn_blocking(move || match p.as_str() {
-        "cloudflare" => crate::cloudflare::check_token(&h, &token),
-        _ => crate::digitalocean::check_token(&h, &token),
-    })
-    .await
-    .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
+    let domains = tokio::task::spawn_blocking(move || crate::cloudflare::check_token(&h, &token))
+        .await
+        .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
     ok_json(json!({
         "ok": true,
         "provider": provider,
@@ -255,9 +255,9 @@ pub async fn set_up(
             "the name must be 3-30 lowercase letters, digits and single hyphens",
         )));
     }
-    if !matches!(provider.as_str(), "cloudflare" | "digitalocean" | "shared") {
+    if !matches!(provider.as_str(), "cloudflare" | "shared") {
         return Err(ApiError(Error::invalid(
-            "provider is digitalocean, cloudflare, or shared",
+            "provider must be cloudflare or shared",
         )));
     }
     let domain = if provider == "shared" {
@@ -346,7 +346,7 @@ pub async fn set_up(
                 save(&h, &s, "shared")?;
                 Ok(json!({"origin": s.origin()}))
             })(),
-            _ => crate::digitalocean::set_up(&h, &body, &domain, &name, &progress),
+            _ => Err(Error::invalid("provider must be cloudflare or shared")),
         };
         let result = result.and_then(|out| {
             if h.has_front_door_runtime() {
@@ -415,14 +415,8 @@ fn get_json(hub: &Hub) -> ApiResult {
 pub async fn remove(
     State(hub): State<AppState>,
     Auth(who): Auth,
-    body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
-    let body = if body.is_empty() {
-        json!({})
-    } else {
-        crate::parse_json(&body)?
-    };
     let provider = hub
         .store
         .setting("front_door_provider")?
@@ -437,7 +431,6 @@ pub async fn remove(
         // Clean up whatever exists, even from a setup that failed halfway.
         let _ = &provider;
         crate::cloudflare::remove(&h)?;
-        crate::digitalocean::remove(&h, body["api_token"].as_str().unwrap_or(""))?;
         h.store.put_setting("front_door", "")?;
         h.store.put_setting("front_door_provider", "")?;
         h.store.put_setting("remote_access", "local")?;
