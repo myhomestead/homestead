@@ -1,4 +1,4 @@
-# Homestead2 architecture
+# Homestead architecture
 
 Status: active architecture. Everything listed below is built in this repo unless marked otherwise.
 
@@ -16,21 +16,26 @@ API say "hub" and "relay."
 
 ## Parts
 
-1. **Hub.** A background service on a Mac, Windows or Linux computer. It holds
-   the family SQLite database, manages dynamic collections and bindings, runs
-   sandboxed JS handlers, serves isolated web apps and the admin console, and
-   exposes the HTTP and MCP APIs. A native SwiftUI menu-bar app
-   (`desktop-macos/`) wraps it on macOS.
-2. **Relay, the "front door."** Optional. The hub dials out to it, so nothing
-   connects into the house. Traffic is end-to-end encrypted through the relay
-   (see `docs/frontdoor.md`). Tailscale and home Wi-Fi (`.local`) are also
-   supported.
-3. **Apps.** Bundled web apps hosted on isolated origins on the hub (a
-   `manifest.json`, live on-disk source files in a user-configurable Apps folder
-   with auto-provisioned Agent Skills, sandboxed QuickJS handlers) and native
-   phone/desktop apps using `homestead-client` (`docs/native-apps.md`,
-   `docs/native-library.md`).
-4. **Surfaces.** Small snapshot views shared with guests by invite link.
+1. **Hub.** A background service on a Mac, Linux, or Windows computer. It holds
+   the family SQLite database (with FTS5 global search), manages dynamic
+   collections, bindings, and lazy bidirectional schema lenses, runs sandboxed
+   QuickJS handlers and OXC-transpiled React/TSX app pages, routes the
+   Universal Household Inbox and one-way Source pipelines, serves the embedded
+   React admin console, and exposes the HTTP and MCP APIs. A native SwiftUI
+   menu-bar app (`desktop-macos/`) wraps it on macOS.
+2. **Front door (Cloudflare Tunnel or Relay).** Optional. The hub dials out
+   through a free Cloudflare Tunnel (`cloudflared`) or an optional self-hosted
+   end-to-end encrypted relay (`homestead-relay`, see `docs/frontdoor.md`), so
+   nothing opens an inbound port on your router. Home Wi-Fi (`.local` mDNS) and
+   Tailscale (Beta) are also supported.
+3. **Apps & Sources.** Bundled web apps hosted on zero-network isolated origins
+   on the hub (a `manifest.json`, live on-disk source files in a
+   user-configurable Apps folder with auto-provisioned Agent Skills, sandboxed
+   QuickJS handlers), one-way ingestion Source plugins (`sources/`, see
+   `docs/ingestion.md`), and the `homestead-client` native SDK for future
+   phone/desktop apps (`docs/native-apps.md`, `docs/native-library.md`).
+4. **Surfaces.** Small read-only snapshot views shared with guests by expiring
+   invite link.
 
 ## Data model
 
@@ -91,7 +96,7 @@ of tokens are stored.
 | Guest | Their device claims an invite link | 90 days past last use | Shared surfaces only (never raw records) |
 | Bundled app | Installed by an admin (or via approved proposal); pages mint 12-hour page tokens | Until uninstalled/revoked | Household records in the collections its scopes name, translated through its bindings |
 | Phone or web app | Someone approves an OAuth sign-in; an admin allows the app once for the family (`docs/native-apps.md`) | 1-hour access tokens, rotating 30-day refresh tokens | What the app was allowed, never more than the person who connected it |
-| Agent (or the CLI) | An admin or member approves an OAuth sign-in (`docs/agents.md`) | 1-hour access tokens, rotating 30-day refresh tokens | Inspect schemas, mesh via binding proposals, build in sandboxes, propose apps; read real collections only during an optional time-limited grant |
+| Agent (or the CLI) | An admin or member approves an OAuth 2.1 sign-in (`docs/agents.md`) | 1-hour access tokens, rotating 30-day refresh tokens | Persistent per-collection Read / Direct Write / Propose Only grants, global FTS5 search, optional `read_blob`, plus sandboxed App Builder & meshing tools |
 
 - Records owned by someone a caller can't see answer "not found," so their
   existence doesn't leak.
@@ -142,11 +147,11 @@ Follows AEP (<https://aep.dev>):
 
 | Topic | Decision |
 | --- | --- |
-| First customer | Families who aren't technical |
-| Stack | Rust core, Tauri desktop tray, SQLite, vanilla JS console & SDK, QuickJS handlers |
-| Data schemas | Platform primitives (`people`, `blobs`) only; apps declare schemas; bindings & agents mesh them |
+| First customer | Technical household admins & builders running a private household OS + AI backend |
+| Stack | Rust core & hub, SwiftUI macOS menu-bar app, SQLite (+ FTS5), React + Tailwind + shadcn/ui console & runtime, OXC TSX transpiler, QuickJS handlers |
+| Data schemas | Platform primitives (`people`, `blobs`) only; apps declare schemas; bindings, lazy bidirectional lenses & agents mesh them |
 | Native sign-in | Zero website required; schemas travel inside OAuth dynamic registration |
-| Remote access | Home Wi-Fi (`.local`), Tailscale, or optional end-to-end encrypted relay (front door) |
+| Remote access | Home Wi-Fi (`.local`), Cloudflare Tunnel (free front door), Tailscale (Beta), or optional self-hosted E2E relay |
 | Notifications | Copied links by default, optional SMTP email |
 | App installs | Admins approve installs, native apps, and proposals |
 | Recovery | The admin holds the recovery key |

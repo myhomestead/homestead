@@ -16,8 +16,8 @@ ask for what you want, for example "make us a chore chart where the kids earn
 points", or run `/mcp__homestead__build_app`.
 
 Approving lets Claude build in practice copies and suggest installs; an admin
-approves those under Proposals. You can disconnect it any time under Settings →
-Agents.
+approves those under Proposals. You can disconnect it any time under **AI &
+Agents**.
 
 It adds:
 

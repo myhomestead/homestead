@@ -147,8 +147,7 @@ Admins: `GET /v1/app-approvals`, `POST /v1/app-approvals/{app}:approve`
 
 ## Not done yet
 
-- Zero-typing mDNS discovery (`_homestead._tcp.local.`) for automatic Home
-  Wi-Fi detection.
+- First-party native iOS and Android apps (today `clients/` provides the `homestead-client` Rust/Swift/Kotlin library and phones use responsive web apps).
 - Push notifications (until then, apps receive live updates via
   `/v1/changes?wait=30`).
 - Per-person private records.
