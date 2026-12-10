@@ -26,9 +26,9 @@ on plain `http://192.168.x.x:8787` or `http://<name>.local:8787`.
 
 - **On home Wi-Fi right now:** You can still sign in with a one-tap invite QR
   code or a 6-digit Home Wi-Fi pairing code without a passkey.
-- **To enable passkeys on phones:** Turn on **Home Wi-Fi HTTPS**,
-  **Tailscale**, or a **Front door** under **Front door**.
-- **Just turned on Tailscale or a front door?** Open your new `https://…`
+- **To enable passkeys on phones:** Turn on **Cloudflare Tunnel** (or
+  **Tailscale** Beta) under **Remote access** (`#/front-door`).
+- **Just turned on Cloudflare Tunnel or Tailscale?** Open your new `https://…`
   address in your browser before adding a passkey—passkeys are bound to that
   exact address.
 
@@ -72,12 +72,11 @@ port `8787`. Stop the other process—or if running `homestead-hub` from the
 command line, pass `--listen 0.0.0.0:8788` (or another free port).
 
 ### Where does Homestead store my data?
-The desktop app stores your database (`homestead.db`), uploaded files, local
-sign-in key, and preferences in:
+The macOS desktop app stores your database (`homestead.db`), uploaded files,
+local sign-in key, and preferences in:
 
-- **macOS:** `~/Library/Application Support/dev.myhomestead.homestead2/`
-- **Windows:** `%APPDATA%\dev.myhomestead.homestead2\`
-- **Linux:** `~/.local/share/dev.myhomestead.homestead2/`
+- **macOS desktop app:** `~/Library/Application Support/dev.myhomestead.homestead2/`
+- **From source (`homestead-hub`):** wherever you point `--db` (default `./homestead.db` and `./homestead.db.files/`).
 
 ### How do I restore a backup onto a new computer?
 1. Install and launch Homestead on the new computer (before completing
@@ -89,19 +88,20 @@ For command-line restore options, see [Backups, recovery and moving](backups.md)
 
 ---
 
-## AI & App Studio
+## AI & Agents
 
 ### Cloud AI assistants (`claude.ai`, `chatgpt.com`) can't connect to my MCP URL
 Cloud web assistants run on external servers and cannot connect to
 `http://localhost:8787/mcp`. To connect a cloud web assistant over MCP, set up
-a **Front door** first so your Homestead has a public `https://…/mcp` address.
-Local desktop tools (like Claude Desktop, Claude Code, Codex, or Cursor on the
-same computer) can connect directly to `http://localhost:8787/mcp`.
+a **Cloudflare Tunnel** under **Remote access** (`#/front-door`) first so your
+Homestead has a public `https://…/mcp` address. Local desktop tools (like
+Claude Desktop, Claude Code, Codex, or Cursor on the same computer) can connect
+directly to `http://localhost:8787/mcp`.
 
 ### In-app AI features aren't responding
-Check **Settings → AI & Assistants**:
-- Make sure at least one provider is connected (ChatGPT sign-in, a running
-  local Ollama / LM Studio server, or an API key).
-- Click **Test** next to your configured model tier to confirm it's reachable.
-- If you enabled **Local only**, cloud models are intentionally blocked until
-  you start Ollama / LM Studio or turn off the local-only lock.
+Check **AI & Agents → In-App AI** (`#/ai`):
+- Make sure at least one provider is configured (a running local Ollama / LM
+  Studio server, or an optional Anthropic / OpenAI / Gemini API key).
+- Click **Test** to confirm the provider is reachable.
+- If you enabled **Local only** (globally or per app), cloud models are
+  intentionally blocked until you start Ollama / LM Studio or relax the lock.

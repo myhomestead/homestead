@@ -4,13 +4,11 @@ Native macOS menu bar app and Setup Assistant for Homestead, built with SwiftUI 
 
 ## What's included
 
-- **Setup Assistant (`540 × 530`, hidden title bar, draggable background)**:
-  - **Welcome**: pre-filled with your macOS user name, signature Homestead emblem, plus a sheet-attached Finder & drag-and-drop `Restore from Backup…` flow (also triggered by double-clicking any `.hsbackup` file in Finder).
-  - **Starter Apps**: native inset list with colored SF Symbol app badges, animated one-click install, and haptic feedback.
-  - **Connect Your Phone**: Retina CoreImage QR code using your Mac's direct home Wi-Fi IP, native `ShareLink` (AirDrop / Messages), animated Copy feedback, live connection detection with bounce animation, and native sheets for inviting others or enabling remote access.
-  - **Backups & Recovery**: grouped macOS `Form` with recovery key copy + typeset Emergency Recovery Kit (`Save PDF…` & `Print…`), detected cloud folders + sheet-attached Finder folder picker, and Launch at Login (`SMAppService`).
+- **Setup Assistant (embedded `WKWebView`, `680 × 620` min / `960 × 720` ideal)**:
+  - Hosts the live 3-step Setup Assistant (`SetupView` / `WelcomeWizardView`: Name & branding → Starter packs → Phone QR & optional Tailscale) with a native desktop bridge for Finder folder pickers, `.hsbackup` file restore, and local auto-sign-in.
+  - Also opens automatically when double-clicking any `.hsbackup` file in Finder.
 - **Menu Bar Popover (`MenuBarExtra`)**: dynamic state icon, glanceable health line (Wi-Fi/Tailscale + last backup time), one-click address copy, quick-open installed apps with `⌘1`–`⌘9` shortcuts, Back Up Now, Connect a Phone, Keep Mac Awake while plugged in, Option-key (`⌥`) diagnostics menu (Hub Logs, Restart, Reveal Data Folder), Settings (`⌘,`), and Quit (`⌘Q`).
-- **Native Settings (`⌘,`)**: General (with notifications & disk usage), Backups (history, Verify Latest, Reveal Folder), Network (copyable addresses + Phone QR popover), and About tabs.
+- **Native Settings (`⌘,`)**: General (with notifications, Launch at Login via `SMAppService`, & disk usage), Backups (history, Verify Latest, Reveal Folder), Network (copyable addresses + Phone QR popover), and About tabs.
 - **Mac Craft**: dynamic Dock & `⌘Tab` presence while windows are open, automatic refresh on Mac wake and Wi-Fi changes, live Hub Logs window, and generated multi-resolution `AppIcon.icns`.
 
 Data is stored in `~/Library/Application Support/dev.myhomestead.homestead2/` by default (override with `HOMESTEAD_DATA_DIR` and `HOMESTEAD_PORT` during development).
@@ -72,4 +70,4 @@ HOMESTEAD_WRITE_SNAPSHOTS=/tmp/homestead-snapshots swift test --package-path des
 open desktop-macos/build/Homestead.app
 ```
 
-Set `HOMESTEAD_CODESIGN_IDENTITY="Developer ID Application: …"` to sign with a Developer ID certificate (defaults to ad-hoc signing with identifier `dev.myhomestead.homestead2`).
+Set `HOMESTEAD_CODESIGN_IDENTITY="Developer ID Application: …"` to sign with a Developer ID certificate (defaults to ad-hoc signing with identifier `dev.myhomestead.homestead2`) and optionally `HOMESTEAD_APP_VERSION="0.2.0"` to stamp `Info.plist`. For automated CI releases with Apple notarization, configure `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_CODESIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_SPECIFIC_PASSWORD` in GitHub Actions secrets.

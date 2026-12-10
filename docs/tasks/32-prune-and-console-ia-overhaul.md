@@ -1,7 +1,7 @@
 # Task 32: Prune App Studio & Multi-Cloud Bloat + Console IA Overhaul
 
 Status: Done
-Depends on: [Task 19](./19-global-search-and-assistant-mcp.md), [Task 20](./20-universal-household-inbox.md)
+Depends on: [Task 30](./30-global-search-and-assistant-mcp.md), [Task 31](./31-universal-household-inbox.md)
 
 ## Goal
 Align the codebase and Console UX sharply with **Identity A (Private Household OS) + Identity B (Personal Data Backend for AI & Apps)** by removing high-maintenance distractions and elevating Homestead's real moats:

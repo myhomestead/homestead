@@ -1,71 +1,49 @@
-# The steward
+# The Steward
 
-The steward is the Homestead's own caretaker. It never changes anything by
-itself. Everything it wants done arrives as a proposal (proposer
-`steward`) that an admin approves, and that can be undone afterwards.
+The Steward is Homestead's built-in caretaker. It never changes your data on
+its own—everything it suggests arrives as a plain-language **Proposal**
+(proposer `steward`) that an admin reviews and can reverse with **1-click Undo**.
 
 ## Install reviews
 
-Every install preview (`POST /v1/apps:previewInstall`, and `app_install`
-proposals) carries a `review` list of notes, each `warning` or `info`:
+Every install preview (`POST /v1/apps:previewInstall` and `app_install`
+proposals) includes a `review` list of safety notes (`warning` or `info`):
 
-- `*:read`: reads every kind of record.
-- `people:write`: can change people, including roles.
-- `<collection>:write` when the code never adds or removes records. The
-  note suggests `<collection>:extend`.
-- Messages and guest sharing.
-- Schedules that run every minute.
-- Other sites mentioned in the code, which it can't reach anyway.
-- Handlers that build code at run time.
+- Broad scopes like `*:read` or `people:write`.
+- Over-broad `<collection>:write` scopes when the app only extends records
+  (suggesting `<collection>:extend`).
+- Schema overlap notes and proposed field mappings / bidirectional lenses.
+- Guest sharing surfaces, frequent schedules, or external URLs mentioned in app
+  code (which remain blocked by the zero-network sandbox).
 
-Separately, an install is refused if the app's `ext` namespace belongs to
-another app, so one app can't write another's fields.
+Separately, installs are refused if an app's `ext` namespace collides with
+another app.
 
-## Duplicates and merges
+## Duplicate detection & merge proposals
 
-Every six hours, or on demand with `POST /v1/homestead:runSteward`
-(admins), it pairs records that look like the same thing. Pairs must have
-the same owner, and the older record is kept.
+Every six hours—or on demand via `POST /v1/homestead:runSteward` (admins)—the
+Steward scans dynamic collections for likely duplicate records belonging to the
+same owner (such as identical file blobs, matching title + date + amount, or
+matching normalized names) and proposes keeping the older record.
 
-| Type | Same when |
-| --- | --- |
-| receipts | store, day and total |
-| transactions | description, day, amount and account |
-| events | title and start time |
-| places | name (and address, if any) |
-| photos, documents | the same file |
-| tasks | an open task with the same title on the same list |
+`people` records are never merged, since that would merge sign-ins.
 
-People are never merged, since that would merge sign-ins.
+When approved, a merge proposal:
+1. Fills in fields missing on the kept record.
+2. Combines list fields and preserves apps' `ext` fields.
+3. Records provenance under `ext.steward.merged_from`.
+4. Repoints references from other records to the kept record.
+5. Soft-deletes the duplicate record (fully reversible via Undo).
 
-A merge proposal:
-1. Fills in fields the kept record lacks.
-2. Joins lists such as attendees.
-3. Carries over apps' `ext` fields.
-4. Records `ext.steward.merged_from`.
-5. Points every record that referred to the other one at the kept one.
-6. Soft-deletes the other one.
+The same pair is never proposed twice, even after rejection.
 
-The same pair is never proposed twice, even after it's turned down. At most
-20 merges are proposed per run, and admins get one note in their feed.
+## AI summary wording
 
-## Where its model runs
+The Steward uses Homestead's unified In-App AI configuration (`AiService`,
+configured under **AI & Agents → In-App AI**, supporting local Ollama/LM Studio
+or an optional Anthropic/OpenAI/Gemini API key; legacy `steward-settings`
+configs using `claude-haiku-4-5` or localhost Ollama are automatically migrated).
 
-`GET/PATCH /v1/homestead/steward-settings`:
-
-```json
-{"enabled": true,
- "model": {"where": "off" | "this-computer" | "anthropic", "url": "...", "name": "...", "api_key": "..."}}
-```
-
-- **`off`** (the default): rules only.
-- **`this-computer`:** an OpenAI-compatible server on this computer, such as
-  Ollama (`http://localhost:11434`, model `llama3.2` by default). Only
-  localhost addresses are accepted.
-- **`anthropic`:** Claude through Anthropic's API (default model
-  `claude-haiku-5-5`). The key is write-only.
-
-The model only words a proposal's summary. The rules decide what's
-proposed. It sees the two records' core fields, never apps' notes. If it
-fails or is slow (20 seconds), the rules' own wording is used. Neither
-model path has been tried against a live server yet.
+Deterministic rules always decide *what* to propose—the optional model only
+writes a clearer human summary of the proposal. If AI is off, slow, or
+unavailable, Homestead falls back immediately to the deterministic summary.

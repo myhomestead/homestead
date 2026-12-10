@@ -1,7 +1,7 @@
 # Task 33: Personal Backend DX Kit, Starter App Mesh & Positioning Rewrite
 
 Status: Done
-Depends on: [Task 19](./19-global-search-and-assistant-mcp.md), [Task 20](./20-universal-household-inbox.md), [Task 21](./21-prune-and-console-ia-overhaul.md)
+Depends on: [Task 30](./30-global-search-and-assistant-mcp.md), [Task 31](./31-universal-household-inbox.md), [Task 32](./32-prune-and-console-ia-overhaul.md)
 
 ## Goal
 Complete the transition to **Identity A (Home Assistant for family data) + Identity B (Personal Data Backend for AI & vibe-coded apps)** across developer experience, starter apps, first-run onboarding, and documentation:

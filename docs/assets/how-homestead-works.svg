@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-label="How Homestead works: drop a file once into the Universal Inbox, apps mesh automatically in your private SQLite vault, and your AI assistants share the same data over OAuth MCP with 1-click Undo.">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f7f5f0"/>
+      <stop offset="100%" stop-color="#eef3ef"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2f6f4e"/>
+      <stop offset="100%" stop-color="#1f5539"/>
+    </linearGradient>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#182820" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="360" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="358" rx="17" fill="none" stroke="#d8e0d9" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="1.2" fill="#2f6f4e">HOW HOMESTEAD WORKS — ONE EXAMPLE IN 30 SECONDS</text>
+  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#182820">Drop a dental bill once. Every app &amp; AI assistant stays in sync.</text>
+
+  <!-- Step 1 Card -->
+  <g filter="url(#shadow)">
+    <rect x="36" y="96" width="268" height="218" rx="14" fill="#ffffff" stroke="#d8e0d9" stroke-width="1"/>
+  </g>
+  <rect x="54" y="114" width="66" height="24" rx="12" fill="#e6f2ec"/>
+  <text x="87" y="130" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#2f6f4e">STEP 1</text>
+  <text x="54" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="700" fill="#182820">Drop Anything Once</text>
+  <text x="54" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#4f5f56">Home Screen Inbox, local folder,</text>
+  <text x="54" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#4f5f56">or Gmail label auto-sync.</text>
+
+  <rect x="54" y="220" width="232" height="36" rx="8" fill="#f5f7f5" stroke="#dce3dd"/>
+  <text x="68" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#182820">dentist-receipt-2026.pdf</text>
+
+  <rect x="54" y="264" width="232" height="34" rx="8" fill="#f5f7f5" stroke="#dce3dd"/>
+  <text x="68" y="285" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#4f5f56">“add oat milk, eggs, cilantro”</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M 312 205 L 338 205" stroke="#2f6f4e" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M 332 199 L 340 205 L 332 211" fill="none" stroke="#2f6f4e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 2 Card -->
+  <g filter="url(#shadow)">
+    <rect x="346" y="96" width="268" height="218" rx="14" fill="#ffffff" stroke="#2f6f4e" stroke-width="1.5"/>
+  </g>
+  <rect x="364" y="114" width="66" height="24" rx="12" fill="url(#accent)"/>
+  <text x="397" y="130" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#ffffff">STEP 2</text>
+  <text x="364" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="700" fill="#182820">Private SQLite Vault</text>
+  <text x="364" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#4f5f56">Runs on your computer at home.</text>
+  <text x="364" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#4f5f56">Apps share data automatically:</text>
+
+  <rect x="364" y="220" width="232" height="36" rx="8" fill="#edf6f1" stroke="#b9d8c7"/>
+  <text x="378" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#1b4d33">Documents → HSA Receipts</text>
+
+  <rect x="364" y="264" width="232" height="34" rx="8" fill="#edf6f1" stroke="#b9d8c7"/>
+  <text x="378" y="285" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" fill="#1b4d33">Recipes ↔ Shared Grocery List</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M 622 205 L 648 205" stroke="#2f6f4e" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M 642 199 L 650 205 L 642 211" fill="none" stroke="#2f6f4e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 3 Card -->
+  <g filter="url(#shadow)">
+    <rect x="656" y="96" width="268" height="218" rx="14" fill="#ffffff" stroke="#d8e0d9" stroke-width="1"/>
+  </g>
+  <rect x="674" y="114" width="66" height="24" rx="12" fill="#e6f2ec"/>
+  <text x="707" y="130" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#2f6f4e">STEP 3</text>
+  <text x="674" y="164" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="700" fill="#182820">Use Anywhere + AI</text>
+  <text x="674" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#4f5f56">Family phones, Claude/ChatGPT</text>
+  <text x="674" y="203" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#4f5f56">over OAuth MCP, or custom apps.</text>
+
+  <rect x="674" y="220" width="232" height="36" rx="8" fill="#f5f7f5" stroke="#dce3dd"/>
+  <text x="688" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#182820">“What’s our 2026 HSA total?”</text>
+
+  <rect x="674" y="264" width="232" height="34" rx="8" fill="#f5f7f5" stroke="#dce3dd"/>
+  <text x="688" y="285" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#4f5f56">Encrypted backups · 1-click Undo</text>
+
+  <!-- Footer strip -->
+  <text x="480" y="340" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#4f5f56">Zero cloud databases · Zero-network sandboxed apps · Full JSON export anytime · MIT licensed</text>
+</svg>
