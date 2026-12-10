@@ -186,6 +186,9 @@ public final class AppState: ObservableObject {
     }
 
     public var bestReachableURLString: String? {
+        if let fdOrigin = homestead?.frontDoor?.origin, !fdOrigin.isEmpty {
+            return fdOrigin
+        }
         if let ts = tailscale, ts.active == true, let origin = homestead?.tailscaleOrigin ?? ts.origin {
             return origin
         }
@@ -434,8 +437,14 @@ public final class AppState: ObservableObject {
         Haptics.tap(.levelChange)
     }
 
-    func restoreFromBackup(fileURL: URL, recoveryKey: String) async throws {
-        let code = hubProcess.setupCode ?? manualSetupCode.trimmingCharacters(in: .whitespacesAndNewlines)
+    func restoreFromBackup(fileURL: URL, recoveryKey: String, setupCodeOverride: String? = nil) async throws {
+        let trimmedOverride = setupCodeOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code: String
+        if let trimmedOverride, !trimmedOverride.isEmpty {
+            code = trimmedOverride
+        } else {
+            code = hubProcess.setupCode ?? manualSetupCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         try await client.restoreBackup(fileURL: fileURL, setupCode: code, recoveryKey: recoveryKey)
         self.pendingRestoreFileURL = nil
         if let key = hubProcess.localKey {

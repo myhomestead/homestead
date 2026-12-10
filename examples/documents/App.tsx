@@ -776,7 +776,8 @@ export function App() {
     }
     if (labelParts.length > 0) p.set("label", labelParts.join(" / "));
     p.set("count", String(filteredDocs.length));
-    return `/#/studio?${p.toString()}`;
+    const base = hs?.hub ? hs.hub.replace(/\/$/, "") : "";
+    return `${base}/#/studio?${p.toString()}`;
   }, [typeFilter, collectionFilter, collectionsMap, filteredDocs.length]);
 
   // Collection handlers

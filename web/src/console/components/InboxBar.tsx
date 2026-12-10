@@ -187,8 +187,8 @@ export function InboxBar() {
             value={text}
             onChange={(e) => setText(e.target.value)}
             disabled={busy}
-            placeholder="Drop a receipt, PDF, recipe, or type “add oat milk and eggs”… (use #app to direct)"
-            className="h-10 rounded-xl bg-background pl-9 pr-3 text-sm"
+            placeholder="Drop a PDF, receipt, recipe, or note…"
+            className="h-10 rounded-xl bg-background pl-9 pr-3 text-base md:text-sm"
           />
         </div>
         <input

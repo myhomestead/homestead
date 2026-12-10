@@ -5,7 +5,8 @@ function run(event) {
   const req = (event && event.request) || {};
   const defaultTags = Array.isArray(cfg.default_tags) ? cfg.default_tags : [];
 
-  if (req.content_type === "application/json" && req.body_json && typeof req.body_json === "object") {
+  const isJson = String(req.content_type || "").toLowerCase().split(";")[0].trim() === "application/json";
+  if (isJson && req.body_json && typeof req.body_json === "object") {
     const j = req.body_json;
     const tags = [...defaultTags, ...(Array.isArray(j.tags) ? j.tags.map(String) : [])];
     const title = typeof j.title === "string" && j.title.trim() ? j.title.trim() : (j.url || "Quick note");

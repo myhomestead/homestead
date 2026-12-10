@@ -171,7 +171,22 @@ function ConsoleRouter() {
     );
   }
 
-  if (me.role === "member") return <HomeScreenView />;
+  if (me.role === "member") {
+    const recMatch = path.match(/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/);
+    if (recMatch) {
+      return (
+        <div className="min-h-dvh bg-background px-4 py-6 sm:px-8">
+          <div className="mx-auto max-w-4xl space-y-4">
+            <a href="#/" className="inline-flex items-center text-sm font-medium text-primary hover:underline">
+              ← Back to Home Screen
+            </a>
+            <RecordView name={recMatch[1]} id={recMatch[2]} />
+          </div>
+        </div>
+      );
+    }
+    return <HomeScreenView />;
+  }
   if (me.role === "guest") return <GuestView />;
 
   if (me.role !== "admin") {
@@ -228,8 +243,8 @@ function ConsoleRouter() {
     content = <AppsView />;
   } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
     content = <AppDetailView id={m[1]} />;
-  } else if (path === "/ai" || path.startsWith("/studio")) {
-    content = <AiAgentsView />;
+  } else if ((m = path.match(/^\/(?:ai|studio(?:\/[^?]*)?)(?:\?(.*))?$/))) {
+    content = <AiAgentsView query={m[1]} fromStudio={path.startsWith("/studio")} />;
   } else if (path === "/sources") {
     content = <SourcesView />;
   } else if ((m = path.match(/^\/sources\/([a-z0-9_-]+)$/))) {

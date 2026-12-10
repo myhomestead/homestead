@@ -83,10 +83,12 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
     hub.set_shared();
     if tokio::runtime::Handle::try_current().is_ok() {
         runtime::start(hub.clone());
-        steward::start(hub.clone());
-        backups::start(hub.clone());
-        inbox::start(hub.clone());
-        pipelines::start(hub.clone());
+        if !hub.is_sandbox() {
+            steward::start(hub.clone());
+            backups::start(hub.clone());
+            inbox::start(hub.clone());
+            pipelines::start(hub.clone());
+        }
     }
     Router::new()
         .route(

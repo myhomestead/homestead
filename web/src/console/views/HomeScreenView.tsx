@@ -787,7 +787,7 @@ function SharesSection({ shares }: { shares: any[] }) {
         {shares.map((s, idx) => (
           <a
             key={s.path || idx}
-            href={`v1/${s.path}:open`}
+            href={`/v1/${s.path}:open`}
             className="group flex items-center justify-between gap-3 rounded-2xl border border-border bg-card p-4 transition-[border-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <div className="min-w-0">

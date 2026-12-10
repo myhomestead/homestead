@@ -71,11 +71,14 @@ impl Drop for InFlightGuard {
 
 /// Starts background schedule and watched-folder loops inside the Tokio runtime.
 pub fn start(hub: Arc<Hub>) {
-    let hub_sched = hub.clone();
+    let weak_sched = Arc::downgrade(&hub);
     tokio::spawn(async move {
         let mut last_tick_minute = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         loop {
             tokio::time::sleep(SCHEDULER_TICK).await;
+            let Some(hub_sched) = weak_sched.upgrade() else {
+                break;
+            };
             let now_min = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
             let minute_advanced = now_min != last_tick_minute;
             if minute_advanced {
@@ -114,11 +117,14 @@ pub fn start(hub: Arc<Hub>) {
     });
 
     // Watched-folder polling & settle-debounce loop (works across macOS, Linux, iCloud Drive & NAS).
-    let hub_watch = hub;
+    let weak_watch = Arc::downgrade(&hub);
     tokio::spawn(async move {
         let mut did_startup_sweep = false;
         loop {
             tokio::time::sleep(WATCH_TICK).await;
+            let Some(hub_watch) = weak_watch.upgrade() else {
+                break;
+            };
             let Ok(pipelines) = hub_watch.store.list_pipelines() else {
                 continue;
             };

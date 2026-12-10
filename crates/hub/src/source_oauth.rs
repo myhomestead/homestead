@@ -345,36 +345,70 @@ pub async fn start_oauth(
     let pl_id_bg = pipeline_id.clone();
     let attempt_bg = attempt_id.clone();
     tokio::spawn(async move {
-        let accepted = tokio::time::timeout(CALLBACK_TIMEOUT, listener.accept()).await;
-        let Ok(Ok((mut stream, _))) = accepted else {
-            hub_bg.source_oauth.set_attempt(
-                &pl_id_bg,
-                PipelineOAuthAttempt {
-                    attempt_id: attempt_bg,
-                    state: "failed".into(),
-                    error: Some("Sign-in timed out before completing.".into()),
-                    account_label: None,
-                },
-            );
-            return;
+        let escape_html = |s: &str| -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;")
         };
-
-        let mut buf = [0u8; 8192];
-        let n = stream.read(&mut buf).await.unwrap_or(0);
-        let req_str = String::from_utf8_lossy(&buf[..n]);
-        let req_line = req_str.lines().next().unwrap_or("");
-        let target = req_line.split_whitespace().nth(1).unwrap_or("");
-        let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
-        let q = parse_query_params(query);
-
         let reply_html = |title: &str, body: &str| -> String {
+            let safe_title = escape_html(title);
+            let safe_body = escape_html(body);
             let html = format!(
-                "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head><body style='font-family:system-ui;max-width:460px;margin:64px auto;padding:24px'><h2>{title}</h2><p>{body}</p></body></html>"
+                "<!doctype html><html><head><meta charset='utf-8'><title>{safe_title}</title></head><body style='font-family:system-ui;max-width:460px;margin:64px auto;padding:24px'><h2>{safe_title}</h2><p>{safe_body}</p></body></html>"
             );
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
                 html.len()
             )
+        };
+
+        let deadline = tokio::time::Instant::now() + CALLBACK_TIMEOUT;
+        let (mut stream, q) = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                hub_bg.source_oauth.set_attempt(
+                    &pl_id_bg,
+                    PipelineOAuthAttempt {
+                        attempt_id: attempt_bg,
+                        state: "failed".into(),
+                        error: Some("Sign-in timed out before completing.".into()),
+                        account_label: None,
+                    },
+                );
+                return;
+            }
+            let accepted = tokio::time::timeout(remaining, listener.accept()).await;
+            let Ok(Ok((mut s, _))) = accepted else {
+                hub_bg.source_oauth.set_attempt(
+                    &pl_id_bg,
+                    PipelineOAuthAttempt {
+                        attempt_id: attempt_bg,
+                        state: "failed".into(),
+                        error: Some("Sign-in timed out before completing.".into()),
+                        account_label: None,
+                    },
+                );
+                return;
+            };
+            let mut buf = [0u8; 8192];
+            let n = match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => continue, // Ignore empty browser preconnects
+            };
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let req_line = req_str.lines().next().unwrap_or("");
+            let target = req_line.split_whitespace().nth(1).unwrap_or("");
+            let path = target.split('?').next().unwrap_or("");
+            if path == "/favicon.ico" || (!path.is_empty() && path != "/oauth/callback") {
+                let _ = s
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+            break (s, parse_query_params(query));
         };
 
         if let Some(err) = q.get("error") {

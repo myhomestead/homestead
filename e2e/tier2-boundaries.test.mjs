@@ -2701,8 +2701,8 @@ describe('Task 14 Boundaries — Wi-Fi Discovery, Desktop & Zero-Docker', () => 
   });
 
   it('desktop-macos handles stay-awake cleanup and terminates child processes on Quit', () => {
-    const hubProc = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/HubProcess.swift'), 'utf8');
-    const menuBar = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/MenuBarView.swift'), 'utf8');
+    const hubProc = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/HomesteadUI/HubProcess.swift'), 'utf8');
+    const menuBar = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/HomesteadUI/MenuBarView.swift'), 'utf8');
     assert.match(hubProc, /terminate\(\)/, 'HubProcess.swift must terminate child processes');
     assert.match(menuBar, /Quit Homestead/, 'MenuBarView.swift must handle Quit menu action');
     assert.match(hubProc, /caffeinate/, 'HubProcess.swift must use caffeinate for stay-awake');

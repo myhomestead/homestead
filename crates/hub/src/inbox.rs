@@ -638,6 +638,7 @@ pub async fn patch_settings(
     }
     if cur.watched_folder_enabled && !cur.watched_folder_path.is_empty() {
         let dir = PathBuf::from(&cur.watched_folder_path);
+        validate_watched_folder_path(&dir)?;
         if !dir.exists() {
             std::fs::create_dir_all(&dir).map_err(|e| {
                 ApiError(Error::invalid(format!(
@@ -656,6 +657,30 @@ pub async fn patch_settings(
         "auto_route_threshold": saved.auto_route_threshold,
         "folder_exists": exists,
     }))
+}
+
+fn validate_watched_folder_path(dir: &FsPath) -> Result<()> {
+    let normalized = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if normalized.parent().is_none() {
+        return Err(Error::invalid(
+            "choose a dedicated subfolder for the watched inbox, not the filesystem root",
+        ));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = std::fs::canonicalize(&home).unwrap_or_else(|_| PathBuf::from(&home));
+        let forbidden = [
+            home_path.clone(),
+            home_path.join("Desktop"),
+            home_path.join("Downloads"),
+            home_path.join("Documents"),
+        ];
+        if forbidden.iter().any(|f| f == &normalized) {
+            return Err(Error::invalid(
+                "choose a dedicated subfolder (for example ~/Documents/Homestead Inbox) rather than your home, Desktop, Downloads, or Documents root",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_ignored_watched_file(name: &str) -> bool {
@@ -693,6 +718,14 @@ pub fn scan_watched_folder_once(hub: &Arc<Hub>) -> Result<usize> {
         };
         if is_ignored_watched_file(&file_name) {
             continue;
+        }
+        // Wait briefly for in-progress copies/scans to settle before ingesting.
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                if modified.elapsed().is_ok_and(|d| d < Duration::from_millis(1500)) {
+                    continue;
+                }
+            }
         }
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
@@ -764,11 +797,14 @@ fn move_to_processed(src: &FsPath, processed_dir: &FsPath, file_name: &str) -> s
 
 /// Starts the background Local Watched Folder polling task (every 5 seconds).
 pub fn start(hub: Arc<Hub>) {
+    let weak = Arc::downgrade(&hub);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
-            let h = hub.clone();
+            let Some(h) = weak.upgrade() else {
+                break;
+            };
             let _ = tokio::task::spawn_blocking(move || scan_watched_folder_once(&h)).await;
         }
     });

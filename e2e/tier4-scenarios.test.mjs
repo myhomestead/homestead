@@ -1593,11 +1593,11 @@ ${minified}
 
       // Desktop stay-awake toggle & Quit cleanup
       const hubProc = fs.readFileSync(
-        path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/HubProcess.swift'),
+        path.join(REPO_ROOT, 'desktop-macos/Sources/HomesteadUI/HubProcess.swift'),
         'utf8',
       );
       const menuBar = fs.readFileSync(
-        path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/MenuBarView.swift'),
+        path.join(REPO_ROOT, 'desktop-macos/Sources/HomesteadUI/MenuBarView.swift'),
         'utf8',
       );
       assert.ok(menuBar.includes('Keep Mac awake while plugged in'));
