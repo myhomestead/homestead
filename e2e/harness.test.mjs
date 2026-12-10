@@ -507,7 +507,7 @@ describe('e2e/harness.mjs self-tests', () => {
       'const nested = `prefix · ${ok ? `inner ${"unverified app"}` : "ok"} · tail`;',
       'const multi = `<span class="badge">\nVerified\n</span>`;',
       'const urlWithHub = "Open https://example.com/hub to manage your hub settings";',
-      'const urlOnly = "https://github.com/rambleraptor/homestead2/hub";',
+      'const urlOnly = "https://github.com/myhomestead/homestead/hub";',
       'const apiOnly = "/v1/hub/status";',
       'const commentInStr = "keep // this hub text";',
       'const redirectWarn = `Signing in finishes at ${host}. Only continue if you trust that address.`;',

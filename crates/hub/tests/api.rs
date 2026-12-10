@@ -10279,7 +10279,7 @@ async fn registry_mock_remote_preview_install_tampered_rejection_updates_and_adv
         (
             "PATCH",
             "/v1/homestead/registry-settings",
-            Some(json!({"sources": ["rambleraptor/homestead2"]})),
+            Some(json!({"sources": ["myhomestead/homestead"]})),
         ),
     ] {
         let r = hub.call(method, path, Some(&maya), &[], body).await;
@@ -10291,7 +10291,7 @@ async fn registry_mock_remote_preview_install_tampered_rejection_updates_and_adv
         .call("GET", "/v1/homestead/registry-settings", Some(&admin), &[], None)
         .await;
     assert_eq!(settings.status, StatusCode::OK);
-    assert_eq!(settings.body["sources"], json!(["rambleraptor/homestead2"]));
+    assert_eq!(settings.body["sources"], json!(["myhomestead/homestead"]));
 
     let bad = hub
         .call(
