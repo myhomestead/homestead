@@ -74,7 +74,33 @@ struct HomesteadApp: App {
     init() {
         let options = DevLaunchOptions.current()
         self.launchOptions = options
-        _appState = StateObject(wrappedValue: AppState.configuredForLaunch(options))
+        let state = AppState.configuredForLaunch(options)
+        _appState = StateObject(wrappedValue: state)
+
+        // Wire lifecycle callbacks eagerly so Launch at Login (where no Setup window
+        // opens and MenuBarExtra's popover `.task` hasn't run yet) still boots the hub
+        // and handles `.hsbackup` file opens and termination cleanly.
+        appDelegate.onTerminate = { [weak state] in
+            Task { @MainActor in
+                state?.shutdown()
+            }
+        }
+        appDelegate.onOpenBackupFile = { [weak state] url in
+            Task { @MainActor in
+                state?.pendingRestoreFileURL = url
+                state?.setupOpenedExplicitly = true
+                state?.setupStep = .welcome
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        appDelegate.onDidFinishLaunching = { [weak state] in
+            Task { @MainActor in
+                guard let state else { return }
+                if !options.mockMode {
+                    await state.boot()
+                }
+            }
+        }
     }
 
     var body: some Scene {
@@ -82,8 +108,8 @@ struct HomesteadApp: App {
             MenuBarView()
                 .environmentObject(appState)
                 .task {
-                    wireDelegate()
-                    if !launchOptions.mockMode, appState.isStarting {
+                    wireWindowHandlers()
+                    if !launchOptions.mockMode {
                         await appState.boot()
                     }
                 }
@@ -94,8 +120,8 @@ struct HomesteadApp: App {
             SetupAssistantView()
                 .environmentObject(appState)
                 .task {
-                    wireDelegate()
-                    if !launchOptions.mockMode, appState.isStarting {
+                    wireWindowHandlers()
+                    if !launchOptions.mockMode {
                         await appState.boot()
                     }
                 }
@@ -123,14 +149,9 @@ struct HomesteadApp: App {
         }
     }
 
-    private func wireDelegate() {
+    private func wireWindowHandlers() {
         let open = openWindow
         let options = launchOptions
-        appDelegate.onTerminate = { [weak appState] in
-            Task { @MainActor in
-                appState?.shutdown()
-            }
-        }
         appDelegate.onOpenBackupFile = { [weak appState] url in
             Task { @MainActor in
                 appState?.pendingRestoreFileURL = url
@@ -140,17 +161,13 @@ struct HomesteadApp: App {
                 NSApp.activate(ignoringOtherApps: true)
             }
         }
-        appDelegate.onDidFinishLaunching = {
-            Task { @MainActor in
-                if options.openSetupOnLaunch {
-                    open(id: "setup")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                if options.openLogsOnLaunch {
-                    open(id: "logs")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-            }
+        if options.openSetupOnLaunch {
+            open(id: "setup")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if options.openLogsOnLaunch {
+            open(id: "logs")
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 }

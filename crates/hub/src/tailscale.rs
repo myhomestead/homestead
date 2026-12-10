@@ -76,9 +76,32 @@ pub fn parse_status_json(raw: &str, active: bool) -> Status {
     }
 }
 
-async fn run_tailscale(args: &[&str]) -> Result<std::process::Output, String> {
-    let fut = Command::new("tailscale").args(args).output();
-    match tokio::time::timeout(Duration::from_secs(5), fut).await {
+fn tailscale_bin() -> std::path::PathBuf {
+    let candidates = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+    ];
+    if let Some(found) = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" }))
+        .find(|p| p.is_file())
+    {
+        return found;
+    }
+    for c in candidates {
+        let p = std::path::PathBuf::from(c);
+        if p.is_file() {
+            return p;
+        }
+    }
+    std::path::PathBuf::from("tailscale")
+}
+
+async fn run_tailscale(args: &[&str], timeout_secs: u64) -> Result<std::process::Output, String> {
+    let fut = Command::new(tailscale_bin()).args(args).output();
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
         Ok(Ok(out)) => Ok(out),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err("not_installed".into()),
         Ok(Err(e)) => Err(e.to_string()),
@@ -87,7 +110,7 @@ async fn run_tailscale(args: &[&str]) -> Result<std::process::Output, String> {
 }
 
 pub async fn probe(active: bool) -> Status {
-    match run_tailscale(&["status", "--json"]).await {
+    match run_tailscale(&["status", "--json"], 5).await {
         Ok(out) if out.status.success() => {
             parse_status_json(&String::from_utf8_lossy(&out.stdout), active)
         }
@@ -166,7 +189,7 @@ pub async fn enable(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     };
     let port = hub.local_port().unwrap_or(8787);
     let target = format!("http://127.0.0.1:{port}");
-    let out = run_tailscale(&["serve", "--bg", &target])
+    let out = run_tailscale(&["serve", "--bg", &target], 30)
         .await
         .map_err(|e| ApiError(Error::FailedPrecondition(format!("Tailscale serve failed: {e}"))))?;
     if !out.status.success() {
@@ -199,7 +222,7 @@ pub async fn enable(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
 /// and returns to local network mode live.
 pub async fn disable(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
-    let _ = run_tailscale(&["serve", "--https=443", "off"]).await;
+    let _ = run_tailscale(&["serve", "--https=443", "off"], 15).await;
     hub.store.put_setting("tailscale_origin", "")?;
     hub.store.put_setting("remote_access", "local")?;
     hub.store

@@ -10,6 +10,7 @@ import {
   Pencil,
   Plus,
   Search,
+  ShoppingCart,
   Sparkles,
   Star,
   Trash2,
@@ -150,6 +151,7 @@ export function App() {
   const [currentScale, setCurrentScale] = useState(1);
   const [checkedIngredients, setCheckedIngredients] = useState<Set<number>>(new Set());
   const [doneSteps, setDoneSteps] = useState<Set<number>>(new Set());
+  const [sendingToGroceries, setSendingToGroceries] = useState(false);
   const [logFormOpen, setLogFormOpen] = useState(false);
   const [logForm, setLogForm] = useState<LogFormState>(emptyLogForm);
 
@@ -310,6 +312,32 @@ export function App() {
       : `${filteredCookbooks.length} ${filteredCookbooks.length === 1 ? "cookbook" : "cookbooks"}`;
 
   // Handlers
+  const handleAddToGroceries = async () => {
+    if (!hs || !viewingRecipe || sendingToGroceries) return;
+    setSendingToGroceries(true);
+    try {
+      const run = await hs.handlers.run("add-to-groceries", {
+        recipe_path: viewingRecipe.path,
+        scale: currentScale,
+      });
+      const res = run?.result || run;
+      if (res?.error) {
+        toast.error(res.error);
+      } else {
+        const count = Number(res?.added || 0);
+        toast.success(
+          count > 0
+            ? `Added ${count} ${count === 1 ? "ingredient" : "ingredients"} to Grocery List`
+            : "No ingredients found to add",
+        );
+      }
+    } catch (err: any) {
+      toast.error(err?.message || "Could not add ingredients to Grocery List");
+    } finally {
+      setSendingToGroceries(false);
+    }
+  };
+
   const openRecipeDetail = (path: string) => {
     setViewingRecipePath(path);
     setCurrentScale(1);
@@ -1015,27 +1043,41 @@ export function App() {
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-base font-semibold text-foreground">Ingredients</h3>
-                  <div
-                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/50 p-1"
-                    role="group"
-                    aria-label="Scale recipe"
-                  >
-                    <span className="px-1.5 text-xs text-muted-foreground">Scale:</span>
-                    {SCALE_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setCurrentScale(opt.value)}
-                        className={cn(
-                          "rounded-md px-2 py-0.5 text-xs font-medium transition-colors",
-                          currentScale === opt.value
-                            ? "bg-primary text-primary-foreground shadow-xs"
-                            : "text-muted-foreground hover:bg-card hover:text-foreground",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={
+                        sendingToGroceries || !(viewingRecipe.parsed_ingredients?.length > 0)
+                      }
+                      onClick={handleAddToGroceries}
+                    >
+                      <ShoppingCart className="size-3.5" />
+                      {sendingToGroceries ? "Adding…" : "Add to Grocery List"}
+                    </Button>
+                    <div
+                      className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/50 p-1"
+                      role="group"
+                      aria-label="Scale recipe"
+                    >
+                      <span className="px-1.5 text-xs text-muted-foreground">Scale:</span>
+                      {SCALE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setCurrentScale(opt.value)}
+                          className={cn(
+                            "rounded-md px-2 py-0.5 text-xs font-medium transition-colors",
+                            currentScale === opt.value
+                              ? "bg-primary text-primary-foreground shadow-xs"
+                              : "text-muted-foreground hover:bg-card hover:text-foreground",
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 

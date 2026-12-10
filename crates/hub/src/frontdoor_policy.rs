@@ -562,6 +562,10 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 | "/v1/agent-tasks"
                 | "/v1/agent-connections"
                 | "/v1/homestead:connectCode"
+                | "/v1/homestead/nav"
+                | "/v1/search"
+                | "/v1/inbox"
+                | "/v1/inbox/handlers"
                 | "/v1/permissions"
                 | "/v1/grants"
                 | "/v1/groups"
@@ -585,14 +589,41 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 return true;
             }
         }
+        if let Some(rest) = path.strip_prefix("/v1/inbox/") {
+            if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
+                return true;
+            }
+        }
     }
     if *method == Method::POST
         && matches!(
             path,
-            "/v1/blobs" | "/v1/ai:generate" | "/v1/proposals" | "/v1/agent-tasks"
+            "/v1/blobs"
+                | "/v1/blobs:exportZip"
+                | "/v1/ai:generate"
+                | "/v1/proposals"
+                | "/v1/agent-tasks"
+                | "/v1/inbox"
         )
     {
         return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/inbox/") {
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && *method == Method::POST
+            && (rest.ends_with(":route")
+                || rest.ends_with(":undo")
+                || rest.ends_with(":dismiss"))
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/v1/ingest/") {
+        if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') && *method == Method::POST
+        {
+            return true;
+        }
     }
     if let Some(rest) = path.strip_prefix("/v1/apps/") {
         if let Some((id, sub)) = rest.split_once('/') {
@@ -611,7 +642,9 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
             if rest.ends_with(":authorizePage") && *method == Method::GET {
                 return true;
             }
-            if rest.ends_with(":runHandler") && *method == Method::POST {
+            if (rest.ends_with(":runHandler") || rest.ends_with(":publishSurface"))
+                && *method == Method::POST
+            {
                 return true;
             }
             if !rest.contains(':') && *method == Method::GET {
@@ -626,8 +659,13 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
         }
     }
     if let Some(rest) = path.strip_prefix("/v1/blobs/") {
-        if !rest.is_empty() && !rest.contains('/') && *method == Method::DELETE {
-            return true;
+        if !rest.is_empty() && !rest.contains('/') {
+            if *method == Method::DELETE && !rest.contains(':') {
+                return true;
+            }
+            if *method == Method::POST && rest.ends_with(":inspect") {
+                return true;
+            }
         }
     }
     if let Some(rest) = path.strip_prefix("/v1/proposals/") {
@@ -642,8 +680,9 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
         }
     }
 
-    // Inbound MCP & OAuth token lifecycle (OAuth approval stays local-only in
-    // apps_and_shares so no rogue external app/agent can be authorized remotely).
+    // Inbound MCP & OAuth token lifecycle. `:approve` is allowed here so cloud
+    // AI clients (claude.ai, chatgpt.com) can complete OAuth over a front door,
+    // and is gated by `requires_step_up_over_front_door` (fresh passkey step-up).
     if *method == Method::GET
         && matches!(
             path,
@@ -672,7 +711,7 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
             if !rest.contains(':') && *method == Method::GET {
                 return true;
             }
-            if rest.ends_with(":deny") && *method == Method::POST {
+            if (rest.ends_with(":approve") || rest.ends_with(":deny")) && *method == Method::POST {
                 return true;
             }
         }
@@ -889,7 +928,6 @@ mod tests {
             (Method::DELETE, "/v1/apps/chores"),
             (Method::POST, "/v1/proposals/pr123:approve"),
             (Method::POST, "/v1/invites"),
-            (Method::POST, "/v1/oauth-requests/req1:approve"),
             (Method::PATCH, "/v1/homestead/ai-settings"),
             (Method::GET, "/v1/auth-events"),
             (Method::POST, "/v1/people/alex:revokeAllAccess"),
@@ -901,9 +939,33 @@ mod tests {
             );
         }
 
-        // Allowed family app usage & guest shares
+        // OAuth approval is reachable remotely for cloud MCP clients, but MUST
+        // require fresh passkey step-up confirmation over the front door.
+        assert!(allowed_in_apps_and_shares(
+            None,
+            &Method::POST,
+            "/v1/oauth-requests/req1:approve",
+            "ellis.front.test"
+        ));
+        assert!(requires_step_up_over_front_door(
+            &Method::POST,
+            "/v1/oauth-requests/req1:approve"
+        ));
+
+        // Allowed family app usage, Universal Inbox, search, nav & guest shares
         for (m, p) in [
             (Method::GET, "/v1/homestead"),
+            (Method::GET, "/v1/homestead/nav"),
+            (Method::GET, "/v1/search"),
+            (Method::GET, "/v1/inbox"),
+            (Method::GET, "/v1/inbox/handlers"),
+            (Method::POST, "/v1/inbox"),
+            (Method::POST, "/v1/inbox/in123:route"),
+            (Method::POST, "/v1/inbox/in123:undo"),
+            (Method::POST, "/v1/ingest/src123"),
+            (Method::POST, "/v1/blobs:exportZip"),
+            (Method::POST, "/v1/blobs/bl123:inspect"),
+            (Method::POST, "/v1/apps/documents:publishSurface"),
             (Method::POST, "/v1/sessions:startPasskeySignIn"),
             (Method::GET, "/v1/apps"),
             (Method::GET, "/v1/apps/chores:authorizePage"),

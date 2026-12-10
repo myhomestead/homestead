@@ -3,6 +3,7 @@ name = "homestead-relay"
 description = "Homestead2 front door: routes encrypted traffic to hubs by name without reading it"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 serde_json.workspace = true

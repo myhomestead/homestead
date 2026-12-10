@@ -320,6 +320,7 @@ pub async fn create_recovery_key(State(hub): State<AppState>, Auth(who): Auth) -
 /// is explicitly enabled (`"true"`).
 pub(crate) fn recover(
     hub: &Hub,
+    headers: &axum::http::HeaderMap,
     client_ip: &str,
     via_front_door: bool,
     body: &Value,
@@ -373,8 +374,9 @@ pub(crate) fn recover(
         .log_auth(&person, "session.start_recovery", &person)?;
     if body.get("set_cookie").and_then(Value::as_bool) == Some(true) {
         let token = session.token.clone();
-        return crate::auth::with_cookie(
+        return crate::auth::with_cookie_for_headers(
             hub,
+            headers,
             &session,
             Some(&token),
             homestead_core::auth::SESSION_SECONDS,

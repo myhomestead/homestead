@@ -24,16 +24,68 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web console and runtime
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+
+      - name: Import Developer ID certificate (if configured)
+        if: env.MACOS_CERT_P12_BASE64 != ''
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$MACOS_CERT_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$MACOS_CERT_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
       - name: Build Homestead.app
+        env:
+          HOMESTEAD_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY || '-' }}
+          HOMESTEAD_APP_VERSION: ${{ github.ref_name }}
         run: ./desktop-macos/build-app.sh
 
-      - name: Package macOS .dmg
+      - name: Package macOS .dmg (with /Applications symlink)
         run: |
+          DMG_STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R desktop-macos/build/Homestead.app "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
           hdiutil create \
             -volname "Homestead" \
-            -srcfolder desktop-macos/build/Homestead.app \
+            -srcfolder "$DMG_STAGE" \
             -ov -format UDZO \
             desktop-macos/build/Homestead-macOS.dmg
+
+      - name: Sign and notarize .dmg (if configured)
+        if: env.MACOS_CODESIGN_IDENTITY != '' && env.APPLE_ID != ''
+        env:
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          codesign --force --timestamp --sign "$MACOS_CODESIGN_IDENTITY" desktop-macos/build/Homestead-macOS.dmg
+          xcrun notarytool submit desktop-macos/build/Homestead-macOS.dmg \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+          xcrun stapler staple desktop-macos/build/Homestead-macOS.dmg
 
       - name: Upload release asset
         if: startsWith(github.ref, 'refs/tags/')
@@ -43,5 +95,5 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             desktop-macos/build/Homestead-macOS.dmg \
             --title "Homestead Desktop ${GITHUB_REF_NAME}" \
-            --notes "Native macOS SwiftUI app (.dmg)." \
+            --notes "Native macOS SwiftUI app (Apple Silicon, .dmg). Drag Homestead.app into Applications before launching." \
             --draft

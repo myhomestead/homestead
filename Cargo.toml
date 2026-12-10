@@ -5,6 +5,7 @@ members = ["crates/core", "crates/hub", "crates/cli", "crates/relay", "clients/h
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [workspace.dependencies]
 tokio-util = { version = "0.7", features = ["io"] }

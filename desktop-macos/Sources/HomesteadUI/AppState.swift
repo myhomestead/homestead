@@ -286,7 +286,26 @@ public final class AppState: ObservableObject {
 
     // MARK: - Boot & Lifecycle
 
+    private var bootTask: Task<Void, Never>?
+    private var hasBooted = false
+
     public func boot() async {
+        if hasBooted && startupError == nil && hubProcess.isRunning {
+            return
+        }
+        if let existing = bootTask {
+            await existing.value
+            return
+        }
+        let task = Task { @MainActor in
+            await self.performBoot()
+        }
+        bootTask = task
+        await task.value
+        bootTask = nil
+    }
+
+    private func performBoot() async {
         isStarting = true
         startupError = nil
 
@@ -307,6 +326,10 @@ public final class AppState: ObservableObject {
                     ready = true
                     break
                 }
+                if !hubProcess.isRunning && startupError != nil {
+                    isStarting = false
+                    return
+                }
                 try? await Task.sleep(for: .milliseconds(200))
             }
             if !ready {
@@ -321,6 +344,7 @@ public final class AppState: ObservableObject {
         }
 
         await refreshCoreState()
+        hasBooted = true
         isStarting = false
     }
 

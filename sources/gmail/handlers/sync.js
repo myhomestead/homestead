@@ -82,40 +82,69 @@ function loadLabelMap(state) {
   return map;
 }
 
-function fetchMessageIds(cfg, state, isPreview, limit) {
+function resolveSingleLabelId(query, labelMap) {
+  const m = /^label:("([^"]+)"|([^\s]+))$/i.exec(query);
+  if (!m) return null;
+  const target = (m[2] || m[3] || "").toLowerCase();
+  if (!target) return null;
+  for (const [id, name] of Object.entries(labelMap || {})) {
+    if (String(name || "").toLowerCase() === target || String(id || "").toLowerCase() === target) {
+      return id;
+    }
+  }
+  return null;
+}
+
+function fetchMessageIds(cfg, state, labelMap, isPreview, limit) {
   const query = String(cfg.query || "label:Homestead").trim();
   const lookback = Math.max(1, Number(cfg.lookback_days || 30));
 
-  // Try incremental history sync when we have a saved historyId and not previewing
-  if (!isPreview && state && state.history_id) {
-    const hRes = homestead.net.fetch(`${BASE}/history`, {
-      query: {
-        startHistoryId: String(state.history_id),
-        historyTypes: "messageAdded",
-        maxResults: String(limit),
-      },
-    });
-    if (hRes.ok) {
+  // Only use Gmail /history incremental sync when the filter is a single label
+  // that we can pass via `labelId` (otherwise /history returns the entire inbox).
+  const singleLabelId = resolveSingleLabelId(query, labelMap);
+  if (!isPreview && state && state.history_id && singleLabelId) {
+    const ids = [];
+    const seen = {};
+    let latestId = state.history_id;
+    let historyOk = true;
+    for (const hType of ["messageAdded", "labelAdded"]) {
+      const hRes = homestead.net.fetch(`${BASE}/history`, {
+        query: {
+          startHistoryId: String(state.history_id),
+          labelId: singleLabelId,
+          historyTypes: hType,
+          maxResults: String(limit),
+        },
+      });
+      if (!hRes.ok) {
+        if (hRes.status === 404) {
+          homestead.log("Saved Gmail historyId expired; falling back to search backfill.");
+        }
+        historyOk = false;
+        break;
+      }
       const hData = hRes.json();
-      const ids = [];
-      const seen = {};
+      if (hData.historyId) latestId = hData.historyId;
       for (const h of hData.history || []) {
-        for (const added of h.messagesAdded || []) {
-          const mid = added && added.message && added.message.id;
+        const entries = hType === "messageAdded" ? h.messagesAdded || [] : h.labelsAdded || [];
+        for (const item of entries) {
+          const mid = item && item.message && item.message.id;
           if (mid && !seen[mid]) {
             seen[mid] = true;
             ids.push(mid);
           }
         }
       }
-      return { ids, nextHistoryId: hData.historyId || state.history_id, fromHistory: true };
     }
-    if (hRes.status === 404) {
-      homestead.log("Saved Gmail historyId expired; falling back to search backfill.");
+    if (historyOk) {
+      return { ids, nextHistoryId: latestId, fromHistory: true };
     }
   }
 
-  const fullQuery = query ? `${query} newer_than:${lookback}d` : `newer_than:${lookback}d`;
+  // For compound Gmail search queries (or initial backfill), query Gmail search
+  // directly; Homestead's source ledger deduplicates previously ingested messages.
+  const windowDays = !isPreview && state && state.history_id ? Math.min(lookback, 7) : lookback;
+  const fullQuery = query ? `${query} newer_than:${windowDays}d` : `newer_than:${windowDays}d`;
   const ids = [];
   let pageToken = null;
   while (ids.length < limit) {
@@ -144,7 +173,7 @@ function run(event) {
 
   const state = homestead.state.get() || {};
   const labelMap = loadLabelMap(state);
-  const { ids, nextHistoryId } = fetchMessageIds(cfg, state, isPreview, limit);
+  const { ids, nextHistoryId } = fetchMessageIds(cfg, state, labelMap, isPreview, limit);
 
   let latestHistoryId = nextHistoryId || state.history_id || null;
   let emitted = 0;

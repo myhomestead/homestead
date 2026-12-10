@@ -193,6 +193,20 @@ public final class HubProcess {
             args.append(contentsOf: ["--apps-dir", dataDir.appendingPathComponent("apps", isDirectory: true).path])
         }
         proc.arguments = args
+        // macOS Finder-launched apps inherit a minimal PATH without Homebrew or
+        // Tailscale CLI paths. Augment PATH so `cloudflared`, `tailscale`,
+        // `pdftoppm`, and `tesseract` are discoverable out of the box.
+        var childEnv = env
+        let extraPaths = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Applications/Tailscale.app/Contents/MacOS",
+        ]
+        let existingPath = childEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        let parts = existingPath.split(separator: ":").map(String.init)
+        let mergedPath = (parts + extraPaths.filter { !parts.contains($0) }).joined(separator: ":")
+        childEnv["PATH"] = mergedPath
+        proc.environment = childEnv
 
         let outPipe = Pipe()
         let errPipe = Pipe()

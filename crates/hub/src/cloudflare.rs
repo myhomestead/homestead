@@ -468,11 +468,22 @@ fn cloudflared_path(hub: &Hub) -> Option<std::path::PathBuf> {
             return Some(beside);
         }
     }
-    std::env::var_os("PATH")
+    if let Some(found) = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .map(|d| d.join(exe))
         .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+    // macOS GUI bundles inherit a minimal PATH without Homebrew prefixes.
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = std::path::Path::new(dir).join(exe);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Returns true if a `cloudflared` executable is available on this computer.
@@ -495,7 +506,7 @@ async fn run_cloudflared(weak: std::sync::Weak<Hub>, run: crate::frontdoor::RunC
             .unwrap_or_default();
         let Some(path) = cloudflared_path(&hub) else {
             hub.front_door.set(json!({"state": "error", "provider": "cloudflare",
-                "error": "cloudflared isn't installed. The desktop app includes it; otherwise install it from Cloudflare."}));
+                "error": "cloudflared isn't installed. Install it (for example: brew install cloudflared) and Homestead will connect automatically."}));
             drop(hub);
             tokio::select! {
                 _ = run.stop.notified() => return,
