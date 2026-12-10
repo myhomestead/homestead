@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (clippy, test, registry)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Validate app registry
+        run: cargo run -p homestead-cli -- registry validate
+
+  web-and-js:
+    name: Web & JS (typecheck, build, tests, lint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Typecheck web frontend
+        run: npm --prefix web run typecheck
+
+      - name: Build console and hub UI runtime
+        run: npm --prefix web run build
+
+      - name: Run JS SDK tests
+        run: npm --prefix sdk/js test
+
+      - name: Syntax-check JavaScript files
+        run: make lint-js
+
+      - name: Run E2E harness unit tests
+        run: node --test e2e/harness.test.mjs
+
+  desktop-macos:
+    name: macOS Desktop (Swift + live Hub contract)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Build homestead-hub (debug)
+        run: cargo build -p homestead-hub
+
+      - name: Build macOS desktop package
+        run: swift build --package-path desktop-macos
+
+      - name: Run macOS Swift tests (including live Hub contract)
+        env:
+          HOMESTEAD_LIVE_HUB_TEST: "1"
+        run: swift test --package-path desktop-macos
