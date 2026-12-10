@@ -473,6 +473,18 @@ export function SetupView({
               <div className="flex flex-wrap items-center gap-2.5" role="radiogroup" aria-label="Accent color">
                 {ACCENT_PALETTE.map((preset) => {
                   const active = accent.toLowerCase() === preset.hex;
+                  const swatchClass =
+                    preset.id === "forest"
+                      ? "bg-[#2f6f4e]"
+                      : preset.id === "terracotta"
+                        ? "bg-[#b85437]"
+                        : preset.id === "ocean"
+                          ? "bg-[#25638f]"
+                          : preset.id === "plum"
+                            ? "bg-[#6d458a]"
+                            : preset.id === "amber"
+                              ? "bg-[#a6631b]"
+                              : "bg-[#3f556b]";
                   return (
                     <button
                       key={preset.id}
@@ -484,9 +496,9 @@ export function SetupView({
                       onClick={() => setAccent(preset.hex)}
                       className={cn(
                         "flex size-7 items-center justify-center rounded-full text-white transition-[transform,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                        swatchClass,
                         active && "ring-2 ring-foreground/80 ring-offset-2 ring-offset-card",
                       )}
-                      style={{ backgroundColor: preset.hex }}
                     >
                       {active && <Check className="size-3.5 stroke-[2.75]" />}
                     </button>

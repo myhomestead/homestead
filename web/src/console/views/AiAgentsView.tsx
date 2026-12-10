@@ -237,9 +237,16 @@ function ConnectionCard({
   );
 }
 
-export function AiAgentsView() {
+export function AiAgentsView({
+  query,
+  fromStudio = false,
+}: {
+  query?: string;
+  fromStudio?: boolean;
+}) {
   const { homestead, types } = useHomestead();
   const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState("assistants");
   const [connections, setConnections] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
   const [aiSettings, setAiSettings] = useState<any>(null);
@@ -259,6 +266,31 @@ export function AiAgentsView() {
   const [taskKind, setTaskKind] = useState("build_app");
   const [taskTitle, setTaskTitle] = useState("");
   const [taskDetail, setTaskDetail] = useState("");
+
+  useEffect(() => {
+    const params = new URLSearchParams(query || "");
+    const tabParam = params.get("tab");
+    const mode = params.get("mode");
+    const app = params.get("app");
+    const prompt = params.get("prompt");
+    if (tabParam && ["assistants", "backend", "in-app", "requests"].includes(tabParam)) {
+      setActiveTab(tabParam);
+    } else if (fromStudio || mode || app || prompt) {
+      setActiveTab("requests");
+    }
+    if (mode === "change" || mode === "fix") {
+      setTaskKind("improve_app");
+      if (app) {
+        setTaskTitle(mode === "fix" ? `Fix ${app}` : `Customize ${app}`);
+      }
+    } else if (mode === "new") {
+      setTaskKind("build_app");
+      if (app) setTaskTitle(`Build ${app}`);
+    }
+    if (prompt) {
+      setTaskDetail(prompt);
+    }
+  }, [query, fromStudio]);
 
   const load = useCallback(async () => {
     const [conns, tasksRes, aiRes, modelsRes, kitRes] = await Promise.all([
@@ -297,7 +329,8 @@ export function AiAgentsView() {
   const saveAiSettings = async () => {
     setSavingAi(true);
     try {
-      const providerForTier = aiMode === "cloud" ? "cloud" : "local";
+      const fastProvider = aiMode === "cloud" ? "cloud" : "local";
+      const smartVisionProvider = aiMode === "cloud" || aiMode === "hybrid" ? "cloud" : "local";
       const payload: Record<string, unknown> = {
         mode: aiMode,
         local_provider: {
@@ -305,9 +338,9 @@ export function AiAgentsView() {
           base_url: localUrl.trim(),
         },
         tiers: {
-          fast: { provider: providerForTier, model: fastModel.trim() },
-          smart: { provider: providerForTier, model: fastModel.trim() },
-          vision: { provider: providerForTier, model: (visionModel || fastModel).trim() },
+          fast: { provider: fastProvider, model: fastModel.trim() },
+          smart: { provider: smartVisionProvider, model: fastModel.trim() },
+          vision: { provider: smartVisionProvider, model: (visionModel || fastModel).trim() },
         },
       };
       if (aiMode === "cloud" || aiMode === "hybrid") {
@@ -373,7 +406,7 @@ export function AiAgentsView() {
         description="Connect Claude, ChatGPT, Cursor, or Gemini to your household data over MCP, use Homestead as a personal backend, and configure local-first in-app AI."
       />
 
-      <Tabs defaultValue="assistants" className="space-y-4">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
         <TabsList>
           <TabsTrigger value="assistants" className="gap-1.5">
             <Bot className="size-3.5" />
@@ -478,7 +511,7 @@ export function AiAgentsView() {
               <CardDescription>
                 Stop spinning up a new database, auth system, and hosting stack every time you build
                 a personal tool. Paste your live Homestead schema prompt into Claude Code, Cursor,
-                Codex, or Lovable — and deploy straight into your isolated family hub.
+                Codex, or Lovable — and deploy straight into your Homestead.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">

@@ -33,9 +33,15 @@ export function SchemaForm({
       if (spec.kind === "bool") {
         init[key] = Boolean(v);
       } else if (spec.kind === "money") {
+        const amt =
+          v && typeof v.amount === "number"
+            ? String(v.amount)
+            : v && typeof v.amount_minor === "number"
+              ? (v.amount_minor / 100).toFixed(2)
+              : "";
         init[key] = {
-          amount: v && typeof v.amount_minor === "number" ? (v.amount_minor / 100).toFixed(2) : "",
-          currency: (v && v.currency) || "USD",
+          amount: amt,
+          currency: (v && (v.currency_code || v.currency)) || "USD",
         };
       } else if (spec.kind === "timestamp") {
         init[key] = toDatetimeLocal(v);
@@ -72,8 +78,8 @@ export function SchemaForm({
           const n = Number(raw.amount);
           if (Number.isNaN(n)) throw new Error(`${words(key)} amount must be a number.`);
           payload[key] = {
-            amount_minor: Math.round(n * 100),
-            currency: (raw.currency || "USD").toUpperCase(),
+            amount: n,
+            currency_code: (raw.currency || "USD").toUpperCase(),
           };
         } else if (spec.kind === "timestamp") {
           if (!raw) continue;

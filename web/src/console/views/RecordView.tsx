@@ -157,7 +157,10 @@ export function RecordView({ name, id }: { name: string; id: string }) {
                   {words(k)}
                 </div>
                 <div className="sm:col-span-2 text-sm text-foreground break-words">
-                  {typeof v === "object" && v !== null && !("amount_minor" in v) ? (
+                  {typeof v === "object" &&
+                  v !== null &&
+                  !("amount_minor" in v) &&
+                  !("amount" in v && "currency_code" in v) ? (
                     <pre className="overflow-x-auto rounded-lg bg-muted/60 p-2.5 font-mono text-xs">
                       {JSON.stringify(v, null, 2)}
                     </pre>

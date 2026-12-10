@@ -520,6 +520,12 @@ fn pwa_manifest_response(name: &str, description: &str, accent_color: &str) -> R
         "theme_color": safe_accent,
         "icons": [
             {
+                "src": "/apple-touch-icon.png",
+                "sizes": "180x180",
+                "type": "image/png",
+                "purpose": "any"
+            },
+            {
                 "src": "/icon.svg",
                 "sizes": "any",
                 "type": "image/svg+xml",

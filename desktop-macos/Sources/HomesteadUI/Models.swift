@@ -2,6 +2,18 @@ import Foundation
 
 // MARK: - Homestead & Auth
 
+public struct FrontDoorSummary: Codable, Equatable, Sendable {
+    public let origin: String?
+    public let state: String?
+    public let provider: String?
+
+    public init(origin: String? = nil, state: String? = nil, provider: String? = nil) {
+        self.origin = origin
+        self.state = state
+        self.provider = provider
+    }
+}
+
 public struct HomesteadInfo: Codable, Equatable, Sendable {
     public let displayName: String?
     public let emblem: String?
@@ -12,6 +24,7 @@ public struct HomesteadInfo: Codable, Equatable, Sendable {
     public let lanIPOrigin: String?
     public let lanIP: String?
     public let tailscaleOrigin: String?
+    public let frontDoor: FrontDoorSummary?
 
     public init(
         displayName: String?,
@@ -22,7 +35,8 @@ public struct HomesteadInfo: Codable, Equatable, Sendable {
         lanOrigin: String?,
         lanIPOrigin: String?,
         lanIP: String?,
-        tailscaleOrigin: String?
+        tailscaleOrigin: String?,
+        frontDoor: FrontDoorSummary? = nil
     ) {
         self.displayName = displayName
         self.emblem = emblem
@@ -33,6 +47,7 @@ public struct HomesteadInfo: Codable, Equatable, Sendable {
         self.lanIPOrigin = lanIPOrigin
         self.lanIP = lanIP
         self.tailscaleOrigin = tailscaleOrigin
+        self.frontDoor = frontDoor
     }
 
     enum CodingKeys: String, CodingKey {
@@ -45,6 +60,7 @@ public struct HomesteadInfo: Codable, Equatable, Sendable {
         case lanIPOrigin = "lan_ip_origin"
         case lanIP = "lan_ip"
         case tailscaleOrigin = "tailscale_origin"
+        case frontDoor = "front_door"
     }
 }
 

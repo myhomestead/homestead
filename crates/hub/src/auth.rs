@@ -423,6 +423,11 @@ impl Hub {
             .map(|(ip, _)| ip.to_string())
     }
 
+    /// True when this `Hub` is an in-memory throwaway sandbox.
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
     /// Home Wi-Fi `.local` origin (e.g. `http://ellis-homestead.local:8787`),
     /// set when the hub is listening on the local network.
     pub fn lan_origin(&self) -> Option<String> {

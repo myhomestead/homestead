@@ -258,8 +258,13 @@ private struct SetupWebView: NSViewRepresentable {
                     return
                 }
                 let key = (payload["recoveryKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let setupCode = (payload["setupCode"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 do {
-                    try await appState.restoreFromBackup(fileURL: fileURL, recoveryKey: key)
+                    try await appState.restoreFromBackup(
+                        fileURL: fileURL,
+                        recoveryKey: key,
+                        setupCodeOverride: setupCode.isEmpty ? nil : setupCode
+                    )
                     resolveJS(id: id, value: ["ok": true])
                 } catch {
                     resolveJS(id: id, error: error.localizedDescription)

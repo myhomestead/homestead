@@ -107,7 +107,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
               {searchHits.map((hit) => (
                 <CommandItem
                   key={hit.path}
-                  value={`${hit.title} ${hit.collection} ${hit.snippet || ""}`}
+                  value={`${cmdQuery} ${hit.title} ${hit.collection} ${hit.snippet || ""}`}
                   onSelect={() => {
                     onOpenChange(false);
                     navigate(`#/r/${hit.collection}/${hit.id}`);

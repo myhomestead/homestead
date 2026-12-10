@@ -207,10 +207,30 @@ export async function connect(options = {}) {
       return Boolean(change && typeof change.path === "string" && change.path.startsWith(`${collection}/`));
     };
 
+    const waitForVisible = () => new Promise((resolve) => {
+      if (typeof document === "undefined" || !document.hidden) {
+        resolve();
+        return;
+      }
+      const done = () => {
+        if (stopped || controller.signal.aborted || !document.hidden) {
+          document.removeEventListener("visibilitychange", done);
+          controller.signal.removeEventListener("abort", done);
+          resolve();
+        }
+      };
+      document.addEventListener("visibilitychange", done);
+      controller.signal.addEventListener("abort", done, { once: true });
+    });
+
     (async () => {
       let cursor = opts.since !== undefined && opts.since !== null ? String(opts.since) : null;
       let backoff = initialBackoffMs;
       while (!stopped && !controller.signal.aborted) {
+        if (typeof document !== "undefined" && document.hidden) {
+          await waitForVisible();
+          if (stopped || controller.signal.aborted) break;
+        }
         try {
           if (cursor === null) {
             const initRes = await request("GET", "changes", undefined, {}, { signal: controller.signal });
@@ -543,7 +563,7 @@ function ensurePwaHead(doc) {
   };
   add('link[rel="manifest"]', "link", { rel: "manifest", href: "/manifest.webmanifest" });
   add('link[rel="icon"]', "link", { rel: "icon", href: "/icon.svg", type: "image/svg+xml" });
-  add('link[rel="apple-touch-icon"]', "link", { rel: "apple-touch-icon", href: "/icon.svg" });
+  add('link[rel="apple-touch-icon"]', "link", { rel: "apple-touch-icon", href: "/apple-touch-icon.png" });
   add('meta[name="theme-color"]', "meta", { name: "theme-color", content: "#2f6f4e" });
   add('meta[name="apple-mobile-web-app-capable"]', "meta", { name: "apple-mobile-web-app-capable", content: "yes" });
 }

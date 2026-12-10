@@ -72,11 +72,21 @@ export function DataExplorerView() {
       };
       const out: Record<string, unknown[]> = {};
       for (const t of ordered) {
-        const res = await api<{ results?: unknown[] }>(
-          "GET",
-          `${encodeURIComponent(t.name)}?max_page_size=1000`,
-        ).catch(() => ({ results: [] }));
-        out[t.name] = res.results || [];
+        const all: unknown[] = [];
+        let pageToken = "";
+        for (let page = 0; page < 100; page++) {
+          const qs = pageToken
+            ? `max_page_size=1000&page_token=${encodeURIComponent(pageToken)}`
+            : "max_page_size=1000";
+          const res = await api<{ results?: unknown[]; next_page_token?: string }>(
+            "GET",
+            `${encodeURIComponent(t.name)}?${qs}`,
+          ).catch(() => ({ results: [], next_page_token: "" }));
+          if (Array.isArray(res.results)) all.push(...res.results);
+          if (!res.next_page_token) break;
+          pageToken = res.next_page_token;
+        }
+        out[t.name] = all;
       }
       dump.collections = out;
       const blob = new Blob([JSON.stringify(dump, null, 2)], { type: "application/json" });

@@ -457,6 +457,11 @@ fn is_local_host(host_only: &str) -> bool {
     if matches!(host_only, "localhost" | "127.0.0.1" | "::1") {
         return true;
     }
+    if let Ok(ip) = host_only.parse::<std::net::Ipv4Addr>() {
+        if ip.is_private() || ip.is_loopback() || ip.is_link_local() {
+            return true;
+        }
+    }
     if let Some(prefix) = host_only.strip_suffix(".local") {
         return !prefix.is_empty()
             && !prefix.starts_with('.')

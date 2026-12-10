@@ -69,6 +69,16 @@ export function prettyValue(v: unknown, depth = 0): string {
     return v.map((x) => prettyValue(x, depth + 1)).filter(Boolean).join(", ");
   }
   if (isPlainObject(v)) {
+    if (typeof v.amount === "number" && typeof v.currency_code === "string") {
+      try {
+        return new Intl.NumberFormat(undefined, {
+          style: "currency",
+          currency: v.currency_code,
+        }).format(v.amount);
+      } catch {
+        return `${v.amount.toFixed(2)} ${v.currency_code}`;
+      }
+    }
     if (typeof v.amount_minor === "number" && typeof v.currency === "string") {
       try {
         return new Intl.NumberFormat(undefined, {
@@ -121,8 +131,19 @@ export function downloadText(filename: string, text: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function formatMoney(m?: { amount_minor?: number; currency?: string } | null): string {
-  if (!m || typeof m.amount_minor !== "number") return "";
+export function formatMoney(
+  m?: { amount?: number; currency_code?: string; amount_minor?: number; currency?: string } | null,
+): string {
+  if (!m) return "";
+  if (typeof m.amount === "number") {
+    const cur = m.currency_code || m.currency || "USD";
+    try {
+      return new Intl.NumberFormat(undefined, { style: "currency", currency: cur }).format(m.amount);
+    } catch {
+      return `${m.amount.toFixed(2)} ${cur}`;
+    }
+  }
+  if (typeof m.amount_minor !== "number") return "";
   const cur = m.currency || "USD";
   try {
     return new Intl.NumberFormat(undefined, { style: "currency", currency: cur }).format(m.amount_minor / 100);

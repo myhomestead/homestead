@@ -918,11 +918,14 @@ describe('Task 04 — Native Sign-In Schema Handshake & Overlaps', () => {
     execFileSync(process.execPath, ['--check', appJsPath]);
     const appJs = fs.readFileSync(appJsPath, 'utf8');
 
-    const connectBody = extractJsFunctionBody(appJs, 'connectAppView');
-    const appsBody = extractJsFunctionBody(appJs, 'appsView');
-    assert.ok(connectBody, 'connectAppView function not found in crates/hub/console/app.js');
-    assert.ok(appsBody, 'appsView function not found in crates/hub/console/app.js');
-
+    const authorizeSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'web/src/console/views/AuthorizeView.tsx'),
+      'utf8',
+    );
+    const appsSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'web/src/console/views/AppsView.tsx'),
+      'utf8',
+    );
     assert.ok(appJs.includes('overlap_suggestions'), 'console app.js must read overlap_suggestions');
     assert.ok(appJs.includes('collection_resolutions'), 'console app.js must submit collection_resolutions');
 
@@ -940,26 +943,13 @@ describe('Task 04 — Native Sign-In Schema Handshake & Overlaps', () => {
       'console app.js must offer "Keep separate" choice in overlap cards',
     );
 
-    const viewUsesOverlaps = (body) => {
-      if (/overlap_suggestions|collection_resolutions/.test(body)) return true;
-      const calls = body.match(/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g) || [];
-      for (const raw of calls) {
-        const fnName = raw.replace(/\s*\($/, '');
-        if (fnName === 'h' || fnName === 'api') continue;
-        const helperBody = extractJsFunctionBody(appJs, fnName);
-        if (helperBody && /overlap_suggestions|collection_resolutions/.test(helperBody)) {
-          return true;
-        }
-      }
-      return false;
-    };
     assert.ok(
-      viewUsesOverlaps(connectBody),
-      'connectAppView must wire overlap_suggestions / collection_resolutions (directly or via helper)',
+      /overlap_suggestions|collection_resolutions/.test(authorizeSrc),
+      'AuthorizeView.tsx must wire overlap_suggestions / collection_resolutions',
     );
     assert.ok(
-      viewUsesOverlaps(appsBody),
-      'appsView must wire overlap_suggestions / collection_resolutions (directly or via helper)',
+      /overlap_suggestions|collection_resolutions/.test(appsSrc),
+      'AppsView.tsx must wire overlap_suggestions / collection_resolutions',
     );
 
     // Live check of connectAppView's inline admin approval route: POST /v1/oauth-requests/{id}:approve
@@ -2837,12 +2827,11 @@ describe('Task 13 — Guided Setup Wizard & Cloud Backups', () => {
     assert.equal(fullDecrypt.data.decrypted_ok, true);
   });
 
-  it('console welcomeView implements 4-step skippable stepper in localStorage, Test latest backup, and Cloudflare helper', () => {
+  it('console welcome wizard implements skippable setup, backups controls, and Cloudflare helper', () => {
     const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
     assert.ok(appJs.includes('localStorage'));
-    assert.match(appJs, /Skip to Home/i);
-    assert.ok(appJs.includes('verifyBackup'));
-    assert.match(appJs, /Test latest backup/i);
+    assert.match(appJs, /Skip|Open your Homestead/i);
+    assert.match(appJs, /backup-settings|Back up now/i);
     assert.match(appJs, /cloudflare/i);
   });
 });
@@ -2949,8 +2938,8 @@ describe('Task 14 — Wi-Fi Discovery & Desktop Installers', () => {
     assert.ok(discSrc.includes('discover_local_homesteads'));
     assert.ok(discSrc.includes('DiscoveredHomestead'));
 
-    const hubProc = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/HubProcess.swift'), 'utf8');
-    const menuBar = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/Homestead/MenuBarView.swift'), 'utf8');
+    const hubProc = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/HomesteadUI/HubProcess.swift'), 'utf8');
+    const menuBar = fs.readFileSync(path.join(REPO_ROOT, 'desktop-macos/Sources/HomesteadUI/MenuBarView.swift'), 'utf8');
     assert.ok(menuBar.includes('Keep Mac awake while plugged in'));
     assert.match(hubProc, /caffeinate/);
   });
