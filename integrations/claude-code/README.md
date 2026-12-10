@@ -5,7 +5,7 @@ mesh apps there — both directly on disk in your Homestead Apps folder and over
 MCP.
 
 ```
-/plugin marketplace add rambleraptor/homestead2
+/plugin marketplace add myhomestead/homestead
 /plugin install homestead@homestead
 ```
 

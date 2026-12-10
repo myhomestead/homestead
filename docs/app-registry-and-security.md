@@ -24,7 +24,7 @@ Homestead does **not** use "verified / trusted / unverified" badges yet—there 
 
 ## 2. GitHub-Based App Registry (`registry/`)
 
-Living directly inside `rambleraptor/homestead2` gives zero-server hosting, immutable Git history, and PR-driven ecosystem activity:
+Living directly inside `myhomestead/homestead` gives zero-server hosting, immutable Git history, and PR-driven ecosystem activity:
 
 ```text
 registry/
@@ -82,7 +82,7 @@ registry/
 
 ### Supply-Chain Pinning Rules
 - External `bundle` entries **must** pin a full 40-hex-character Git `commit` SHA and canonical `bundle_sha256` (never floating branches like `main` or mutable tags).
-- In-repo bundles (`source.github == "rambleraptor/homestead2"`) pin their repo `path` and `bundle_sha256`, and also work offline from the hub's embedded examples.
+- In-repo bundles (`source.github == "myhomestead/homestead"`) pin their repo `path` and `bundle_sha256`, and also work offline from the hub's embedded examples.
 - Families/groups can optionally configure additional GitHub registry repos (like Homebrew taps) in Settings.
 
 ---
@@ -99,7 +99,7 @@ Every PR touching `registry/` runs automated verification:
 
 ## 4. Hub & Console Integration
 
-- `GET /v1/registry` (admins): fetches and caches `index.json` from configured registry repo(s) (default: `rambleraptor/homestead2`, with graceful offline fallback to built-in apps), annotating each entry with `installed_version`, `update_available`, and any matching `advisory`.
+- `GET /v1/registry` (admins): fetches and caches `index.json` from configured registry repo(s) (default: `myhomestead/homestead`, with graceful offline fallback to built-in apps), annotating each entry with `installed_version`, `update_available`, and any matching `advisory`.
 - `POST /v1/registry/{id}:preview` (admins): downloads the pinned bundle from GitHub, **verifies `bundle_sha256`**, and returns the full `apps:previewInstall` output (permissions, `collections`, `overlap_suggestions`, Steward security notes).
 - `POST /v1/registry/{id}:install` (admins): verifies `bundle_sha256` and installs with the admin's chosen `collection_resolutions`. Never auto-updates silently.
 - `homestead publish` (`crates/cli`): validates a local app bundle, computes `bundle_sha256`, and generates a ready-to-PR `registry/apps/<id>.json`.

@@ -11,7 +11,7 @@ use crate::examples::EXAMPLES;
 use crate::{ids, steward, Error, Result};
 
 /// Default GitHub repository hosting the official Homestead App Registry.
-pub const DEFAULT_REGISTRY_REPO: &str = "rambleraptor/homestead2";
+pub const DEFAULT_REGISTRY_REPO: &str = "myhomestead/homestead";
 
 /// Source location for a bundled web app (`kind: "bundle"`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
