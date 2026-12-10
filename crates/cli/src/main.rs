@@ -156,14 +156,23 @@ fn main() {
             loop {
                 match dev_install(&c, &d) {
                     Ok((state, app)) => {
-                        let host = c.base.split("://").nth(1).unwrap_or(&c.base);
-                        let scheme = c.base.split("://").next().unwrap_or("http");
+                        let preview_url = c
+                            .call(
+                                "POST",
+                                &format!("v1/sandboxes/{}:previewUrl", state.sandbox),
+                                Some(&serde_json::json!({ "app": state.app })),
+                            )
+                            .ok()
+                            .and_then(|v| v["url"].as_str().map(str::to_string))
+                            .unwrap_or_else(|| {
+                                let host = c.base.split("://").nth(1).unwrap_or(&c.base);
+                                let scheme = c.base.split("://").next().unwrap_or("http");
+                                format!("{scheme}://{}--{}.apps.{host}/", state.app, state.sandbox)
+                            });
                         println!(
-                            "Installed {} {} in sandbox {}. Preview: {scheme}://{}--{}.apps.{host}/",
+                            "Installed {} {} in sandbox {}. Preview: {preview_url}",
                             app["id"].as_str().unwrap_or("?"),
                             app["version"].as_str().unwrap_or("?"),
-                            state.sandbox,
-                            state.app,
                             state.sandbox
                         );
                     }
@@ -208,15 +217,27 @@ fn main() {
         Some("deploy") => {
             let d = dir(1);
             let c = client();
-            let preview = deploy_preview(&c, &d).unwrap_or_else(|e| fail(e));
-            println!(
-                "{} {} (installed: {}). It will be allowed to:",
-                preview["display_name"].as_str().unwrap_or("?"),
-                preview["version"].as_str().unwrap_or("?"),
-                preview["current_version"].as_str().unwrap_or("none")
-            );
-            for line in preview["permissions"].as_array().into_iter().flatten() {
-                println!("  • {}", line.as_str().unwrap_or(""));
+            match deploy_preview(&c, &d) {
+                Ok(preview) => {
+                    println!(
+                        "{} {} (installed: {}). It will be allowed to:",
+                        preview["display_name"].as_str().unwrap_or("?"),
+                        preview["version"].as_str().unwrap_or("?"),
+                        preview["current_version"].as_str().unwrap_or("none")
+                    );
+                    for line in preview["permissions"].as_array().into_iter().flatten() {
+                        println!("  • {}", line.as_str().unwrap_or(""));
+                    }
+                }
+                Err(e) if e.starts_with("403") => {
+                    let files = read_bundle(&d).unwrap_or_else(|err| fail(err));
+                    let summary = validate(&files).unwrap_or_else(|err| fail(err));
+                    println!("Will submit an install proposal for admin approval:");
+                    for line in summary {
+                        println!("  • {line}");
+                    }
+                }
+                Err(e) => fail(e),
             }
             if !has("--yes") {
                 print!("Go ahead? [y/N] ");

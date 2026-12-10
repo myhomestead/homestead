@@ -3,6 +3,7 @@ name = "homestead-client"
 description = "Connects phone, desktop and web apps to a family's Homestead: sign-in, a local copy that stays in sync, and offline changes. Used from Rust, or from Swift and Kotlin through UniFFI."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]

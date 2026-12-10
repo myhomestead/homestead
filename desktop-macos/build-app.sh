@@ -46,11 +46,17 @@ cp "$REPO_ROOT/target/release/homestead-hub" "$APP_DIR/Contents/Helpers/homestea
 cp "$ICON_CACHE" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$PLIST_SRC" "$APP_DIR/Contents/Info.plist"
 
+if [[ -n "${HOMESTEAD_APP_VERSION:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${HOMESTEAD_APP_VERSION#v}" "$APP_DIR/Contents/Info.plist"
+fi
+
 if command -v codesign >/dev/null 2>&1; then
   if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
-    codesign --force --deep --sign - --identifier dev.myhomestead.homestead2 "$APP_DIR"
+    codesign --force --sign - "$APP_DIR/Contents/Helpers/homestead-hub"
+    codesign --force --sign - --identifier dev.myhomestead.homestead2 "$APP_DIR"
   else
-    codesign --force --deep --options runtime --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_DIR/Contents/Helpers/homestead-hub"
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_DIR"
   fi
 fi
 

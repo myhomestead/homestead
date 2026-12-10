@@ -462,10 +462,12 @@ export function AppsView() {
     loadData();
   }, [loadData]);
 
-  const registryApps: any[] = useMemo(
-    () => (Array.isArray(registryRes.apps) ? registryRes.apps : []),
-    [registryRes],
-  );
+  const registryApps: any[] = useMemo(() => {
+    const raw = Array.isArray(registryRes.apps) ? registryRes.apps : [];
+    const installedIdSet = new Set(apps.map((a) => a.id));
+    // Hide legacy orphan demo app unless already installed in this household.
+    return raw.filter((entry: any) => entry.id !== "receipt-tagger" || installedIdSet.has(entry.id));
+  }, [registryRes, apps]);
   const registryAdvisories: any[] = useMemo(
     () => (Array.isArray(registryRes.advisories) ? registryRes.advisories : []),
     [registryRes],

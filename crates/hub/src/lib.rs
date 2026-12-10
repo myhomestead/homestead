@@ -580,14 +580,46 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|c| c.0)
     });
-    let loopback = !via_front_door && connect_ip.is_some_and(|c| c.ip().is_loopback());
+    // Reverse proxies on loopback (such as `tailscale serve`) forward remote peers
+    // over 127.0.0.1 with Tailscale / X-Forwarded-* headers. Never treat proxied
+    // requests as local-machine loopback.
+    let proxied_loopback = !via_front_door
+        && connect_ip.is_some_and(|c| c.ip().is_loopback())
+        && (req.headers().contains_key("tailscale-user-login")
+            || req.headers().contains_key("x-forwarded-for")
+            || req.headers().contains_key("forwarded")
+            || req.headers().contains_key("x-forwarded-host"));
+    let via_tailscale_https = proxied_loopback
+        && req
+            .headers()
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    if via_front_door || via_lan_https || via_tailscale_https {
+        req.headers_mut()
+            .insert("x-homestead-via-https", HeaderValue::from_static("1"));
+    }
+    let loopback =
+        !via_front_door && !proxied_loopback && connect_ip.is_some_and(|c| c.ip().is_loopback());
     if loopback {
         req.headers_mut()
             .insert("x-homestead-peer", HeaderValue::from_static("loopback"));
     }
+    let forwarded_ip = if proxied_loopback {
+        req.headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let ip_bucket = front_door_ip
         .as_deref()
         .and_then(client_ip_bucket)
+        .or_else(|| forwarded_ip.as_deref().and_then(client_ip_bucket))
         .or_else(|| connect_ip.and_then(|c| client_ip_bucket(&c.to_string())));
     if let Some(bucket) = ip_bucket {
         if let Ok(val) = HeaderValue::from_str(&bucket) {

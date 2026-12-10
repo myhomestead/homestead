@@ -3,6 +3,7 @@ name = "homestead-hub"
 description = "Homestead2 hub: serves the AEP-style API over the core data store"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 homestead-core = { path = "../core" }

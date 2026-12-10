@@ -26,7 +26,8 @@
 
       try {
         const hs = await connect();
-        const content = hs.share ? await hs.share.content() : {};
+        const raw = hs.share ? await hs.share.content() : {};
+        const content = raw && typeof raw.data === "object" && raw.data ? raw.data : (raw || {});
         const docs = Array.isArray(content.documents) ? content.documents : [];
         const total = docs.reduce((sum, d) => sum + (Number(d.amount) || 0), 0);
 

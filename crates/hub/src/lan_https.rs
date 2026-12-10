@@ -364,8 +364,11 @@ pub fn generate_local_ca_and_leaf(
     let dir = lan_dir(cert_dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
+    let now = time::OffsetDateTime::now_utc();
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.not_before = now - time::Duration::days(1);
+    ca_params.not_after = now + time::Duration::days(3650);
     ca_params
         .distinguished_name
         .push(DnType::CommonName, format!("{display_name} Local CA"));
@@ -400,6 +403,9 @@ pub fn generate_local_ca_and_leaf(
     dns_names.dedup();
 
     let mut leaf_params = CertificateParams::new(dns_names).map_err(|e| e.to_string())?;
+    // Apple/Chromium reject TLS leaf certs with >398-day validity; cap at 365 days.
+    leaf_params.not_before = now - time::Duration::days(1);
+    leaf_params.not_after = now + time::Duration::days(365);
     leaf_params
         .distinguished_name
         .push(DnType::CommonName, host.to_string());

@@ -430,8 +430,9 @@ pub async fn method(
                         "session": session,
                     });
                     if set_cookie {
-                        return auth::with_cookie(
+                        return auth::with_cookie_for_headers(
                             &hub,
+                            &headers,
                             &payload,
                             Some(&session.token),
                             homestead_core::auth::SESSION_SECONDS,

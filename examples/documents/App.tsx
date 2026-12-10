@@ -391,6 +391,8 @@ export function App() {
   // Share Packet dialog
   const [packetOpen, setPacketOpen] = useState(false);
   const [packetTitle, setPacketTitle] = useState("Shared Document Packet");
+  const [packetRecipient, setPacketRecipient] = useState("");
+  const [packetExpireDays, setPacketExpireDays] = useState("30");
   const [packetUrl, setPacketUrl] = useState("");
   const [publishingPacket, setPublishingPacket] = useState(false);
 
@@ -1177,9 +1179,18 @@ export function App() {
     setPublishingPacket(true);
     try {
       const files = [...new Set(targetDocs.map((d) => d.file).filter(Boolean))];
+      const chosenPerson =
+        packetRecipient || sortedPeople.find((p) => p.role === "guest")?.path || sortedPeople[0]?.path;
+      const people = chosenPerson ? [chosenPerson] : [];
+      const days = Number(packetExpireDays);
+      const expire_time =
+        Number.isFinite(days) && days > 0
+          ? new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString()
+          : undefined;
       const published = await hs.surfaces.publish("packet", {
-        people: sortedPeople.map((p) => p.path).slice(0, 1),
+        people,
         files,
+        ...(expire_time ? { expire_time } : {}),
         data: {
           title: packetTitle.trim() || "Shared Document Packet",
           documents: targetDocs.map((d) => ({
@@ -1217,7 +1228,7 @@ export function App() {
         const hitRes = await hs.records.list("documents", {
           search: query,
           search_mode: "auto",
-          page_size: 8,
+          max_page_size: 8,
         });
         if (Array.isArray(hitRes?.results) && hitRes.results.length > 0) {
           topDocs = hitRes.results;
@@ -1240,10 +1251,20 @@ export function App() {
 
       if (typeof hs.ai?.stream === "function") {
         let acc = "";
-        const finalRes = await hs.ai.stream({ tier: "smart", prompt }, (delta: string) => {
-          acc += delta;
-          setAskAnswer(acc);
-        });
+        const finalRes = await hs.ai.stream(
+          { tier: "smart", prompt },
+          (delta: string | { text?: string }) => {
+            const chunk =
+              typeof delta === "string"
+                ? delta
+                : delta && typeof delta.text === "string"
+                  ? delta.text
+                  : "";
+            if (!chunk) return;
+            acc += chunk;
+            setAskAnswer(acc);
+          },
+        );
         if (!acc && finalRes?.text) setAskAnswer(finalRes.text);
       } else if (typeof hs.ai?.generate === "function") {
         const res = await hs.ai.generate({ tier: "smart", prompt });
@@ -1555,18 +1576,6 @@ export function App() {
               {selectedPaths.size} selected
             </span>
             <div className="flex flex-wrap items-center gap-2">
-              {selectedPaths.size >= 2 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={mergingPdf}
-                  onClick={handleMergeSelected}
-                >
-                  <Layers className="size-3.5" />
-                  {mergingPdf ? "Merging…" : "Merge to PDF"}
-                </Button>
-              )}
               <Button
                 type="button"
                 size="sm"
@@ -2404,6 +2413,46 @@ export function App() {
                 required
               />
             </div>
+            {sortedPeople.length > 0 && (
+              <div className="space-y-1.5">
+                <Label htmlFor="packet-recipient">Recipient</Label>
+                <Select
+                  value={
+                    packetRecipient ||
+                    sortedPeople.find((p) => p.role === "guest")?.path ||
+                    sortedPeople[0]?.path ||
+                    ""
+                  }
+                  onValueChange={setPacketRecipient}
+                >
+                  <SelectTrigger id="packet-recipient">
+                    <SelectValue placeholder="Choose recipient" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {sortedPeople.map((p) => (
+                      <SelectItem key={p.path} value={p.path}>
+                        {p.display_name || p.id}
+                        {p.role === "guest" ? " (Guest)" : ""}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <Label htmlFor="packet-expiry">Link expires</Label>
+              <Select value={packetExpireDays} onValueChange={setPacketExpireDays}>
+                <SelectTrigger id="packet-expiry">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="7">In 7 days</SelectItem>
+                  <SelectItem value="30">In 30 days</SelectItem>
+                  <SelectItem value="90">In 90 days</SelectItem>
+                  <SelectItem value="0">Never</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
             {packetUrl && (
               <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-3 text-xs">
                 <div className="font-medium">Invite link ready:</div>
@@ -2510,28 +2559,6 @@ export function App() {
                       ))}
                     </SelectContent>
                   </Select>
-                </div>
-              )}
-
-              {/* Split PDF control (Task 27) */}
-              {activeDoc.mime_type === "application/pdf" && (
-                <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 p-2.5">
-                  <Scissors className="size-4 shrink-0 text-muted-foreground" />
-                  <Input
-                    value={splitRangesText}
-                    onChange={(e) => setSplitRangesText(e.target.value)}
-                    placeholder="Split PDF pages (e.g. 1-2, 3-4)"
-                    className="h-8 text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={splittingPdf || !splitRangesText.trim()}
-                    onClick={handleSplitPdf}
-                  >
-                    {splittingPdf ? "Splitting…" : "Split"}
-                  </Button>
                 </div>
               )}
 

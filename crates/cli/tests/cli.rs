@@ -245,7 +245,7 @@ fn registry_validate_checks_repo_and_catches_tampering_policy_and_stale_index() 
         "tags": ["list"],
         "version": "1.0.0",
         "source": {
-            "github": "rambleraptor/homestead2",
+            "github": "myhomestead/homestead",
             "path": "examples/mini-list"
         },
         "bundle_sha256": exact_sha,

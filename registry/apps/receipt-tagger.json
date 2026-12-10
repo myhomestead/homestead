@@ -12,7 +12,7 @@
   ],
   "version": "1.0.0",
   "source": {
-    "github": "rambleraptor/homestead2",
+    "github": "myhomestead/homestead",
     "path": "examples/receipt-tagger"
   },
   "bundle_sha256": "0e932beb716a0efe824eec9421201cabe166b5a8e0b5e6faf2450345fee265f5",
@@ -22,5 +22,5 @@
   "collections": [
     "receipts"
   ],
-  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/receipt-tagger"
+  "homepage": "https://github.com/myhomestead/homestead/tree/main/examples/receipt-tagger"
 }

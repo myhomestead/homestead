@@ -1072,13 +1072,14 @@ impl ResolvesServerCert for Certs {
 }
 
 fn self_signed(host: &str) -> std::result::Result<String, String> {
-    let ck =
-        rcgen::generate_simple_self_signed(vec![host.to_string()]).map_err(|e| e.to_string())?;
-    Ok(format!(
-        "{}{}",
-        ck.signing_key.serialize_pem(),
-        ck.cert.pem()
-    ))
+    let now = time::OffsetDateTime::now_utc();
+    let mut params = rcgen::CertificateParams::new(vec![host.to_string()])
+        .map_err(|e| e.to_string())?;
+    params.not_before = now - time::Duration::days(1);
+    params.not_after = now + time::Duration::days(365);
+    let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
+    Ok(format!("{}{}", key.serialize_pem(), cert.pem()))
 }
 
 /// A PEM file with a private key and its certificate chain.

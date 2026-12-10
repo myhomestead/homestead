@@ -50,6 +50,7 @@ const SKIP_BUNDLE_NAMES: &[&str] = &[
     "CLAUDE.md",
     ".claude",
     ".mcp.json",
+    "tsconfig.json",
 ];
 
 #[derive(Debug, Clone)]

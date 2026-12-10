@@ -14,10 +14,10 @@
   ],
   "version": "2.0.0",
   "source": {
-    "github": "rambleraptor/homestead2",
+    "github": "myhomestead/homestead",
     "path": "examples/documents"
   },
-  "bundle_sha256": "19a4fa88290933a338918d24f362ea0bea171b119a6b423c05c0f481b8a1dd9d",
+  "bundle_sha256": "6f4f637bbb824d25e419cd318d71cae819be132efec081de39e51869e8d08f5f",
   "permissions": [
     "documents:write",
     "document_collections:write",
@@ -37,5 +37,5 @@
     "expected_documents",
     "document_cases"
   ],
-  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/documents"
+  "homepage": "https://github.com/myhomestead/homestead/tree/main/examples/documents"
 }

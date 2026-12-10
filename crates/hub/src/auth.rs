@@ -558,11 +558,12 @@ impl Hub {
                 if host_only.eq_ignore_ascii_case(&lan_tls_host)
                     && matches!(crate::hosts::classify(&canonical_host), crate::hosts::Host::Hub)
                 {
+                    let flat = host_only.to_ascii_lowercase().ends_with(".local");
                     return crate::hosts::app_origin(
                         &format!("https://{canonical_host}"),
                         app_id,
                         self.sandbox.as_deref(),
-                        false,
+                        flat,
                     );
                 }
             }
@@ -576,6 +577,26 @@ impl Hub {
                     self.sandbox.as_deref(),
                     true,
                 );
+            }
+            // When a phone opens the hub via direct LAN IP (e.g. http://192.168.1.42:8787)
+            // while hub.origin() is still http://localhost:..., never point the phone at
+            // localhost — route apps via the mDNS hostname on the same port instead.
+            if let Ok(ip) = host_only.parse::<std::net::Ipv4Addr>() {
+                if (ip.is_private() || ip.is_link_local())
+                    && self.origin().starts_with("http://localhost")
+                    && !expected_mdns.is_empty()
+                {
+                    let mdns_host = match validated_port {
+                        Some(port) => format!("{expected_mdns}:{port}"),
+                        None => expected_mdns,
+                    };
+                    return crate::hosts::app_origin(
+                        &format!("http://{mdns_host}"),
+                        app_id,
+                        self.sandbox.as_deref(),
+                        true,
+                    );
+                }
             }
         }
         self.app_origin(app_id)
@@ -613,9 +634,56 @@ impl Hub {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Determines whether cookies for this request should use `__Host-` + `Secure`.
+    /// Uses per-request transport headers so plain HTTP Home Wi-Fi pairing/invites
+    /// still work even when an HTTPS remote origin is active.
+    pub fn request_is_https(&self, headers: &HeaderMap) -> bool {
+        if headers.get("x-homestead-via-https").is_some()
+            || headers.get("x-homestead-via-front-door").is_some()
+        {
+            return true;
+        }
+        if let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+            let host = raw_host
+                .split(':')
+                .next()
+                .unwrap_or(raw_host)
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
+            let is_plain_local = host == "localhost"
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host.ends_with(".local")
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_private() || ip.is_loopback() || ip.is_link_local());
+            if is_plain_local {
+                return false;
+            }
+        }
+        self.origin().starts_with("https://")
+    }
+
     /// `Set-Cookie` for a session token, or to clear it.
     pub fn session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
-        let is_https = self.origin().starts_with("https://");
+        self.session_cookie_with_https(self.origin().starts_with("https://"), token, max_age)
+    }
+
+    pub fn session_cookie_for_headers(
+        &self,
+        headers: &HeaderMap,
+        token: Option<&str>,
+        max_age: i64,
+    ) -> String {
+        self.session_cookie_with_https(self.request_is_https(headers), token, max_age)
+    }
+
+    fn session_cookie_with_https(
+        &self,
+        is_https: bool,
+        token: Option<&str>,
+        max_age: i64,
+    ) -> String {
         let secure = if is_https { "; Secure" } else { "" };
         // A sandbox's cookie stays under its own path, apart from the real one.
         let path = match &self.sandbox {
@@ -637,7 +705,34 @@ impl Hub {
     }
 }
 
+/// A JSON response that also sets (or clears) the session cookie, inferring
+/// HTTPS vs plain HTTP from the incoming request headers.
+pub(crate) fn with_cookie_for_headers(
+    hub: &Hub,
+    headers: &HeaderMap,
+    value: &impl serde::Serialize,
+    token: Option<&str>,
+    max_age: i64,
+) -> ApiResult {
+    let is_https = hub.request_is_https(headers);
+    let mut res = ok_json(value)?;
+    if let Ok(v) =
+        axum::http::HeaderValue::from_str(&hub.session_cookie_with_https(is_https, token, max_age))
+    {
+        res.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if token.is_none() && is_https {
+        // Also clear any legacy non-prefixed cookie on sign-out.
+        let legacy = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure");
+        if let Ok(v) = axum::http::HeaderValue::from_str(&legacy) {
+            res.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    Ok(res)
+}
+
 /// A JSON response that also sets (or clears) the session cookie.
+#[allow(dead_code)]
 pub(crate) fn with_cookie(
     hub: &Hub,
     value: &impl serde::Serialize,
@@ -1017,7 +1112,12 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
 /// `POST /v1/sessions:localSignIn {key, person}`: the desktop app, on the
 /// same computer, signs in an admin with the key the hub keeps beside its
 /// database. Only accepted over loopback.
-fn local_sign_in(hub: &Hub, peer_is_loopback: bool, body: &Value) -> ApiResult {
+fn local_sign_in(
+    hub: &Hub,
+    headers: &HeaderMap,
+    peer_is_loopback: bool,
+    body: &Value,
+) -> ApiResult {
     hub.limiter.check("local-sign-in", 20, TEN_MINUTES)?;
     let Some(expected) = &hub.local_key else {
         return Err(ApiError(Error::FailedPrecondition(
@@ -1075,8 +1175,9 @@ fn local_sign_in(hub: &Hub, peer_is_loopback: bool, body: &Value) -> ApiResult {
         &format!("people/{pid}"),
     )?;
     let token = session.token.clone();
-    with_cookie(
+    with_cookie_for_headers(
         hub,
+        headers,
         &session,
         Some(&token),
         homestead_core::auth::SESSION_SECONDS,
@@ -1156,7 +1257,7 @@ pub(crate) fn collection_method(
     let ip = client_ip(headers);
     let via_front_door = headers.get("x-homestead-via-front-door").is_some();
     match (collection, method) {
-        ("homestead", "setup") => setup(hub, ip, &body),
+        ("homestead", "setup") => setup(hub, headers, ip, &body),
         ("sessions", "startPasskeySignIn") => {
             let person = body
                 .get("person")
@@ -1285,8 +1386,9 @@ pub(crate) fn collection_method(
             hub.store.log_auth(&person, "session.start", &person)?;
             if wants_cookie(&body) {
                 let token = session.token.clone();
-                return with_cookie(
+                return with_cookie_for_headers(
                     hub,
+                    headers,
                     &session,
                     Some(&token),
                     homestead_core::auth::SESSION_SECONDS,
@@ -1365,13 +1467,13 @@ pub(crate) fn collection_method(
             hub.store.log_auth(&person, "session.step_up", &person)?;
             ok_json(json!({ "ok": true, "step_up_until": until }))
         }
-        ("sessions", "recover") => crate::backups::recover(hub, ip, via_front_door, &body),
+        ("sessions", "recover") => crate::backups::recover(hub, headers, ip, via_front_door, &body),
         ("sessions", "localSignIn") => {
             let loopback = headers
                 .get("x-homestead-peer")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ip| ip == "loopback");
-            local_sign_in(hub, loopback, &body)
+            local_sign_in(hub, headers, loopback, &body)
         }
         ("sessions", "signOut") => {
             if bearer(headers).is_none() && cookie(headers).is_some() {
@@ -1385,7 +1487,7 @@ pub(crate) fn collection_method(
             hub.store.revoke_token(token)?;
             hub.store
                 .log_auth(&who.path(), "session.end", &who.path())?;
-            with_cookie(hub, &json!({}), None, 0)
+            with_cookie_for_headers(hub, headers, &json!({}), None, 0)
         }
         (c, m) => Err(ApiError(Error::NotFound(format!(
             "no method named {c}:{m}"
@@ -1393,7 +1495,7 @@ pub(crate) fn collection_method(
     }
 }
 
-fn setup(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
+fn setup(hub: &Hub, headers: &HeaderMap, client_ip: &str, body: &Value) -> ApiResult {
     hub.limiter
         .check(&format!("setup:{client_ip}"), 10, TEN_MINUTES)?;
     hub.limiter.check("setup-global", 100, TEN_MINUTES)?;
@@ -1449,7 +1551,13 @@ fn setup(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
         .log_auth("setup", "homestead.setup", &token.principal)?;
     if wants_cookie(body) {
         let t = token.token.clone();
-        return with_cookie(hub, &token, Some(&t), homestead_core::auth::SESSION_SECONDS);
+        return with_cookie_for_headers(
+            hub,
+            headers,
+            &token,
+            Some(&t),
+            homestead_core::auth::SESSION_SECONDS,
+        );
     }
     ok_json(token)
 }
@@ -1720,12 +1828,23 @@ pub async fn list_app_versions(
 }
 
 /// `apps:previewInstall`: what an install would do, without doing it.
+/// Allowed for admins and authenticated builder agents (`proposals:write` / `sandboxes:write`).
 pub async fn preview_install(
     State(hub): State<AppState>,
     Auth(who): Auth,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    who.require_admin()?;
+    let allowed = who.is_admin()
+        || matches!(
+            who,
+            Principal::App { scopes, person: None, .. }
+            if scopes.iter().any(|s| s == "proposals:write" || s == "sandboxes:write")
+        );
+    if !allowed {
+        return Err(ApiError(Error::PermissionDenied(
+            "admins or builder tokens only".into(),
+        )));
+    }
     let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
     ok_json(hub.store.preview_install(&files)?)
 }
@@ -2892,7 +3011,13 @@ pub async fn invite_method(
             }
             if wants_cookie(&body) {
                 let t = token.token.clone();
-                return with_cookie(&hub, &out, Some(&t), homestead_core::auth::DEVICE_SECONDS);
+                return with_cookie_for_headers(
+                    &hub,
+                    &headers,
+                    &out,
+                    Some(&t),
+                    homestead_core::auth::DEVICE_SECONDS,
+                );
             }
             ok_json(out)
         }

@@ -1294,7 +1294,7 @@ ${minified}
       const inRepoEntry = {
         ...pubJson,
         source: {
-          github: 'rambleraptor/homestead2',
+          github: 'myhomestead/homestead',
           commit,
           path: 'examples/family-cookbook',
         },
@@ -1339,12 +1339,12 @@ ${minified}
 
       const settingsGet = await hub.json('/v1/homestead/registry-settings', { token: alexToken });
       assert.equal(settingsGet.status, 200, settingsGet.text);
-      assert.ok(settingsGet.data.sources.includes('rambleraptor/homestead2'));
+      assert.ok(settingsGet.data.sources.includes('myhomestead/homestead'));
 
       const settingsPatch = await hub.json('/v1/homestead/registry-settings', {
         method: 'PATCH',
         token: alexToken,
-        body: { sources: ['rambleraptor/homestead2'] },
+        body: { sources: ['myhomestead/homestead'] },
       });
       assert.equal(settingsPatch.status, 200, settingsPatch.text);
 

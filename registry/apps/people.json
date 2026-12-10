@@ -13,7 +13,7 @@
   ],
   "version": "1.0.0",
   "source": {
-    "github": "rambleraptor/homestead2",
+    "github": "myhomestead/homestead",
     "path": "examples/people"
   },
   "bundle_sha256": "fc97c96c1974699ac16b3710a0752c0819e26c2bd724c14af9518b87ca704905",
@@ -28,5 +28,5 @@
     "households",
     "person_relationships"
   ],
-  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/people"
+  "homepage": "https://github.com/myhomestead/homestead/tree/main/examples/people"
 }

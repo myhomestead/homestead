@@ -2298,21 +2298,21 @@ describe('Task 11 — GitHub App Registry & CLI', () => {
   it('Hub GET /v1/registry, GET/PATCH /v1/homestead/registry-settings, and POST /v1/registry/grocery-list:preview & :install work', async () => {
     const settings = await hub.json('/v1/homestead/registry-settings', { token: adminToken });
     assert.equal(settings.status, 200, settings.text);
-    assert.ok(settings.data.sources.includes('rambleraptor/homestead2'));
+    assert.ok(settings.data.sources.includes('myhomestead/homestead'));
 
     const patched = await hub.json('/v1/homestead/registry-settings', {
       method: 'PATCH',
       token: adminToken,
-      body: { sources: ['rambleraptor/homestead2', 'family/custom-apps'] },
+      body: { sources: ['myhomestead/homestead', 'family/custom-apps'] },
     });
     assert.equal(patched.status, 200, patched.text);
-    assert.deepEqual(patched.data.sources, ['rambleraptor/homestead2', 'family/custom-apps']);
+    assert.deepEqual(patched.data.sources, ['myhomestead/homestead', 'family/custom-apps']);
 
     // Restore default
     await hub.json('/v1/homestead/registry-settings', {
       method: 'PATCH',
       token: adminToken,
-      body: { sources: ['rambleraptor/homestead2'] },
+      body: { sources: ['myhomestead/homestead'] },
     });
 
     const catalog = await hub.json('/v1/registry', { token: adminToken });

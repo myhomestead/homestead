@@ -178,7 +178,8 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
   }
 
   const hasFrontDoor = Boolean(fd?.configured || fd?.origin);
-  const tailscaleEnabled = Boolean(ts?.enabled);
+  const tailscaleEnabled = Boolean(ts?.active);
+  const tailscaleReady = Boolean(ts?.running && ts?.origin);
   const currentMode = hasFrontDoor
     ? "Cloudflare Front Door"
     : tailscaleEnabled
@@ -239,7 +240,10 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
           <CardHeader className="pb-2">
             <div className="flex items-center justify-between">
               <Shield className="size-5 text-primary" />
-              {tailscaleEnabled && <Badge>Active</Badge>}
+              <div className="flex items-center gap-1.5">
+                <Badge variant="outline">Beta</Badge>
+                {tailscaleEnabled && <Badge>Active</Badge>}
+              </div>
             </div>
             <CardTitle className="pt-2 text-base">Tailscale (Private Mesh)</CardTitle>
             <CardDescription className="text-xs">
@@ -248,10 +252,10 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
-            {ts?.available ? (
+            {tailscaleReady || tailscaleEnabled ? (
               <>
-                {ts.url && (
-                  <p className="font-mono text-[11px] text-foreground break-all">{ts.url}</p>
+                {ts?.origin && (
+                  <p className="font-mono text-[11px] text-foreground break-all">{ts.origin}</p>
                 )}
                 <Button
                   type="button"
@@ -266,7 +270,15 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
                       ? "Disable Tailscale"
                       : "Enable Tailscale (1-click)"}
                 </Button>
+                <p className="text-muted-foreground">
+                  Beta note: Home screen &amp; admin console work over Tailscale; isolated per-app
+                  subdomains require Home Wi-Fi or Cloudflare Tunnel.
+                </p>
               </>
+            ) : ts?.installed ? (
+              <p className="text-muted-foreground">
+                {ts.detail || "Sign in to Tailscale and enable MagicDNS + HTTPS to turn this on."}
+              </p>
             ) : (
               <p className="text-muted-foreground">
                 Install and sign into{" "}

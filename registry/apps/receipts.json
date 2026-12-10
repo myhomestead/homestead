@@ -14,7 +14,7 @@
   ],
   "version": "1.0.0",
   "source": {
-    "github": "rambleraptor/homestead2",
+    "github": "myhomestead/homestead",
     "path": "examples/receipts"
   },
   "bundle_sha256": "fa2ffc677f12a82103b6af31adabbcd61f965ad950349941e091350882673ff2",
@@ -32,5 +32,5 @@
     "hsa_receipts",
     "charitable_receipts"
   ],
-  "homepage": "https://github.com/rambleraptor/homestead2/tree/main/examples/receipts"
+  "homepage": "https://github.com/myhomestead/homestead/tree/main/examples/receipts"
 }
