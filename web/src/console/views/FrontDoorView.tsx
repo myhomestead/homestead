@@ -5,6 +5,7 @@ import {
   Copy,
   ExternalLink,
   Loader2,
+  Lock,
   Shield,
   Terminal,
   Trash2,
@@ -29,6 +30,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 async function copyText(text: string, label = "Copied to clipboard") {
   try {
@@ -45,14 +47,19 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
   const [fd, setFd] = useState<any>(null);
   const [ts, setTs] = useState<any>(null);
 
+  // Shared name + E2E Relay state
+  const [name, setName] = useState("");
+  const [relayUri, setRelayUri] = useState("");
+
   // Cloudflare guided flow state
   const [cfToken, setCfToken] = useState("");
   const [checkingToken, setCheckingToken] = useState(false);
   const [zones, setZones] = useState<string[]>([]);
   const [domain, setDomain] = useState("");
-  const [name, setName] = useState("");
+
   const [settingUp, setSettingUp] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [tsBusy, setTsBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -75,7 +82,7 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
     }
   }, [homestead?.display_name, name]);
 
-  // Poll job while Cloudflare setup is running
+  // Poll job while Front Door setup is running
   useEffect(() => {
     if (fd?.job?.state !== "running") return;
     const timer = window.setInterval(async () => {
@@ -84,11 +91,11 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
         setFd(next);
         if (next.job?.state === "done") {
           setSettingUp(false);
-          toast.success("Cloudflare front door is ready");
+          toast.success("Front door is ready");
           await refreshHomestead();
         } else if (next.job?.state === "failed") {
           setSettingUp(false);
-          toast.error(next.job?.error || "Cloudflare setup failed");
+          toast.error(next.job?.error || "Front door setup failed");
         }
       }
     }, 1500);
@@ -119,6 +126,26 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
     }
   };
 
+  const setupRelay = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!relayUri.trim() || !name.trim()) {
+      toast.error("Paste your relay link and choose a Homestead name.");
+      return;
+    }
+    setSettingUp(true);
+    try {
+      await api("POST", "homestead/front-door:setUp", {
+        provider: "shared",
+        connect_uri: relayUri.trim(),
+        name: name.trim().toLowerCase(),
+      });
+      await load();
+    } catch (err: any) {
+      setSettingUp(false);
+      toast.error(err?.message || "Could not connect to relay");
+    }
+  };
+
   const setupCloudflare = async (e: FormEvent) => {
     e.preventDefault();
     if (!cfToken.trim() || !domain.trim() || !name.trim()) {
@@ -137,6 +164,23 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
     } catch (err: any) {
       setSettingUp(false);
       toast.error(err?.message || "Could not start Cloudflare Tunnel setup");
+    }
+  };
+
+  const testFrontDoor = async () => {
+    setTesting(true);
+    try {
+      const res = await api<{ ok?: boolean; detail?: string }>("POST", "homestead/front-door:test", {});
+      if (res.ok) {
+        toast.success(res.detail || "Front door is reachable over HTTPS");
+      } else {
+        toast.error(res.detail || "Front door check did not pass yet");
+      }
+      await load();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not test front door");
+    } finally {
+      setTesting(false);
     }
   };
 
@@ -178,18 +222,22 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
   }
 
   const hasFrontDoor = Boolean(fd?.configured || fd?.origin);
+  const isRelay = hasFrontDoor && fd?.kind === "relay";
+  const isCloudflare = hasFrontDoor && fd?.kind === "cloudflare";
   const tailscaleEnabled = Boolean(ts?.enabled);
-  const currentMode = hasFrontDoor
-    ? "Cloudflare Front Door"
-    : tailscaleEnabled
-      ? "Tailscale Private Mesh"
-      : "At Home Only (Home Wi-Fi)";
+  const currentMode = isRelay
+    ? "E2E Encrypted Relay"
+    : isCloudflare
+      ? "Cloudflare Tunnel Front Door"
+      : tailscaleEnabled
+        ? "Tailscale Private Mesh"
+        : "At Home Only (Home Wi-Fi)";
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Remote Access"
-        description="Stay strictly on Home Wi-Fi, connect your own devices over Tailscale, or open a free public Front Door on Cloudflare Tunnel for phones, guests, and cloud AI."
+        description="Stay on Home Wi-Fi, connect via an end-to-end encrypted Relay to easily share apps with extended family, or use Cloudflare Tunnel or Tailscale."
       />
 
       <Card className="border-primary/25 bg-accent/30">
@@ -215,7 +263,7 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2">
         {/* Card 1: At Home Only */}
         <Card>
           <CardHeader className="pb-2">
@@ -234,7 +282,44 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
           </CardContent>
         </Card>
 
-        {/* Card 2: Tailscale */}
+        {/* Card 2: E2E Encrypted Relay */}
+        <Card>
+          <CardHeader className="pb-2">
+            <div className="flex items-center justify-between">
+              <Lock className="size-5 text-primary" />
+              {isRelay && <Badge>Active</Badge>}
+            </div>
+            <CardTitle className="pt-2 text-base">E2E Encrypted Relay</CardTitle>
+            <CardDescription className="text-xs">
+              TLS terminates directly on your home computer (zero-knowledge relay). Ideal for
+              sharing apps and guest invite links with extended family—no VPN required.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            Connect to a community or self-hosted <code>homestead-relay</code> with a single link.
+          </CardContent>
+        </Card>
+
+        {/* Card 3: Cloudflare Tunnel */}
+        <Card>
+          <CardHeader className="pb-2">
+            <div className="flex items-center justify-between">
+              <Cloud className="size-5 text-primary" />
+              {isCloudflare && <Badge>Active</Badge>}
+            </div>
+            <CardTitle className="pt-2 text-base">Cloudflare Tunnel</CardTitle>
+            <CardDescription className="text-xs">
+              Free public HTTPS on your own domain with automatic per-app DNS via{" "}
+              <code>cloudflared</code>. Unlocks phones without VPNs, guest invites, and cloud AI.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            Privacy note: Cloudflare terminates TLS at its edge, so Cloudflare can see traffic
+            passing through the tunnel.
+          </CardContent>
+        </Card>
+
+        {/* Card 4: Tailscale */}
         <Card>
           <CardHeader className="pb-2">
             <div className="flex items-center justify-between">
@@ -283,64 +368,25 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
             )}
           </CardContent>
         </Card>
-
-        {/* Card 3: Cloudflare Tunnel */}
-        <Card>
-          <CardHeader className="pb-2">
-            <div className="flex items-center justify-between">
-              <Cloud className="size-5 text-primary" />
-              {hasFrontDoor && <Badge>Active</Badge>}
-            </div>
-            <CardTitle className="pt-2 text-base">Cloudflare Tunnel (Free Front Door)</CardTitle>
-            <CardDescription className="text-xs">
-              Free public HTTPS on your own domain with zero server to rent or maintain. Unlocks
-              family phones without VPNs, guest invite links, and cloud AI (claude.ai / chatgpt.com).
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            Privacy note: Cloudflare terminates TLS at its edge, so Cloudflare can see traffic
-            passing through the tunnel.
-          </CardContent>
-        </Card>
       </div>
 
-      {/* Cloudflare Guided Setup / Status */}
+      {/* Front Door Active Status or Setup */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Cloudflare Tunnel Setup</CardTitle>
+          <CardTitle className="text-base">
+            {hasFrontDoor
+              ? isRelay
+                ? "E2E Encrypted Relay"
+                : "Cloudflare Tunnel Front Door"
+              : "Open a Public Front Door"}
+          </CardTitle>
           <CardDescription>
-            Connect any domain on your free Cloudflare account in under a minute — Homestead creates
-            the tunnel, manages per-app DNS records, and runs <code>cloudflared</code> automatically.
+            {hasFrontDoor
+              ? "Your Homestead is reachable over HTTPS for family phones, extended-family invites, and cloud AI."
+              : "Choose an end-to-end encrypted Relay (zero-knowledge TLS on your home machine) or Cloudflare Tunnel on your own domain."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {!fd?.cloudflared_found && (
-            <Alert>
-              <Terminal className="size-4" />
-              <AlertTitle className="text-sm">cloudflared not detected yet</AlertTitle>
-              <AlertDescription className="text-xs space-y-1.5">
-                <p>
-                  Install <code>cloudflared</code> once on this computer so Homestead can keep your
-                  free tunnel open:
-                </p>
-                <div className="flex items-center gap-2">
-                  <code className="rounded bg-muted px-2 py-1 font-mono text-[11px]">
-                    brew install cloudflared
-                  </code>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="h-7 text-xs"
-                    onClick={() => copyText("brew install cloudflared", "Install command copied")}
-                  >
-                    Copy
-                  </Button>
-                </div>
-              </AlertDescription>
-            </Alert>
-          )}
-
           {hasFrontDoor ? (
             <div className="space-y-3 rounded-xl border border-border bg-muted/20 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -349,130 +395,230 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
                     Front door address: <code>{fd.origin}</code>
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    Status: <strong>{fd.status?.state || "configured"}</strong>
+                    Type: <strong>{isRelay ? "E2E Encrypted Relay" : "Cloudflare Tunnel"}</strong>{" "}
+                    · Status: <strong>{fd.status?.state || "configured"}</strong>
                     {fd.status?.error ? ` — ${fd.status.error}` : ""}
                   </p>
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="destructive"
-                  disabled={removing}
-                  onClick={removeFrontDoor}
-                >
-                  <Trash2 className="mr-1.5 size-3.5" />
-                  {removing ? "Removing…" : "Remove front door"}
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <form onSubmit={setupCloudflare} className="space-y-4">
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Label htmlFor="cf-token">1. Scoped Cloudflare API Token</Label>
-                  <a
-                    href="https://dash.cloudflare.com/profile/api-tokens"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-xs text-primary underline"
-                  >
-                    Create token in Cloudflare
-                    <ExternalLink className="size-3" />
-                  </a>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  Grant two permissions: <strong>Zone → DNS → Edit</strong> and{" "}
-                  <strong>Account → Cloudflare Tunnel → Edit</strong>.
-                </p>
-                <div className="flex gap-2">
-                  <Input
-                    id="cf-token"
-                    type="password"
-                    value={cfToken}
-                    onChange={(e) => setCfToken(e.target.value)}
-                    placeholder="Paste Cloudflare API token…"
-                  />
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"
+                    size="sm"
                     variant="outline"
-                    disabled={checkingToken || !cfToken.trim()}
-                    onClick={checkCloudflareToken}
+                    disabled={testing}
+                    onClick={testFrontDoor}
                   >
-                    {checkingToken ? (
-                      <Loader2 className="size-4 animate-spin" />
-                    ) : (
-                      "Load domains"
-                    )}
+                    {testing ? "Testing…" : "Test HTTPS"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="destructive"
+                    disabled={removing}
+                    onClick={removeFrontDoor}
+                  >
+                    <Trash2 className="mr-1.5 size-3.5" />
+                    {removing ? "Removing…" : "Remove front door"}
                   </Button>
                 </div>
               </div>
+            </div>
+          ) : (
+            <Tabs defaultValue="relay" className="space-y-4">
+              <TabsList>
+                <TabsTrigger value="relay" className="gap-1.5">
+                  <Lock className="size-3.5" />
+                  E2E Encrypted Relay
+                </TabsTrigger>
+                <TabsTrigger value="cloudflare" className="gap-1.5">
+                  <Cloud className="size-3.5" />
+                  Cloudflare Tunnel
+                </TabsTrigger>
+              </TabsList>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="cf-domain">2. Domain</Label>
-                  {zones.length > 0 ? (
-                    <Select value={domain} onValueChange={setDomain}>
-                      <SelectTrigger id="cf-domain">
-                        <SelectValue placeholder="Choose a domain" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {zones.map((z) => (
-                          <SelectItem key={z} value={z}>
-                            {z}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  ) : (
+              <TabsContent value="relay">
+                <form onSubmit={setupRelay} className="space-y-4">
+                  <p className="text-xs text-muted-foreground">
+                    Paste the <code>homestead-relay://</code> connection link from a Homestead
+                    relay (self-hosted or shared). TLS certificates are issued and terminated on
+                    this computer, so the relay only forwards encrypted bytes.
+                  </p>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="relay-uri">1. Relay connection link</Label>
                     <Input
-                      id="cf-domain"
-                      value={domain}
-                      onChange={(e) => setDomain(e.target.value)}
-                      placeholder="example.com"
+                      id="relay-uri"
+                      value={relayUri}
+                      onChange={(e) => setRelayUri(e.target.value)}
+                      placeholder="homestead-relay://front.example.com:7835?fp=..."
                     />
-                  )}
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="cf-name">3. Subdomain name</Label>
-                  <Input
-                    id="cf-name"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="ellis"
-                  />
-                </div>
-              </div>
-
-              {name && domain && (
-                <p className="text-xs text-muted-foreground">
-                  Your Homestead will live at{" "}
-                  <code className="font-semibold text-foreground">
-                    https://{name.trim().toLowerCase()}.{domain.trim().toLowerCase()}
-                  </code>
-                </p>
-              )}
-
-              {fd?.job?.state === "running" && (
-                <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs space-y-1">
-                  <div className="flex items-center gap-2 font-medium text-foreground">
-                    <Loader2 className="size-3.5 animate-spin" />
-                    Setting up Cloudflare Tunnel…
                   </div>
-                  {(fd.job.steps || []).map((s: string, i: number) => (
-                    <div key={i} className="text-muted-foreground">
-                      • {s}
+                  <div className="space-y-1.5 max-w-sm">
+                    <Label htmlFor="relay-name">2. Homestead subdomain name</Label>
+                    <Input
+                      id="relay-name"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="ellis"
+                    />
+                  </div>
+                  {fd?.job?.state === "running" && fd?.job?.provider === "shared" && (
+                    <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs space-y-1">
+                      <div className="flex items-center gap-2 font-medium text-foreground">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        Connecting to relay…
+                      </div>
+                      {(fd.job.steps || []).map((s: string, i: number) => (
+                        <div key={i} className="text-muted-foreground">
+                          • {s}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
+                  )}
+                  <Button type="submit" disabled={settingUp || fd?.job?.state === "running"}>
+                    {settingUp || fd?.job?.state === "running"
+                      ? "Connecting relay…"
+                      : "Connect E2E Relay"}
+                  </Button>
+                </form>
+              </TabsContent>
 
-              <Button type="submit" disabled={settingUp || fd?.job?.state === "running"}>
-                {settingUp || fd?.job?.state === "running"
-                  ? "Opening front door…"
-                  : "Turn on Cloudflare Front Door"}
-              </Button>
-            </form>
+              <TabsContent value="cloudflare" className="space-y-4">
+                {!fd?.cloudflared_found && (
+                  <Alert>
+                    <Terminal className="size-4" />
+                    <AlertTitle className="text-sm">cloudflared not detected yet</AlertTitle>
+                    <AlertDescription className="text-xs space-y-1.5">
+                      <p>
+                        Install <code>cloudflared</code> once on this computer so Homestead can keep
+                        your free tunnel open:
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <code className="rounded bg-muted px-2 py-1 font-mono text-[11px]">
+                          brew install cloudflared
+                        </code>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          onClick={() => copyText("brew install cloudflared", "Install command copied")}
+                        >
+                          Copy
+                        </Button>
+                      </div>
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                <form onSubmit={setupCloudflare} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <Label htmlFor="cf-token">1. Scoped Cloudflare API Token</Label>
+                      <a
+                        href="https://dash.cloudflare.com/profile/api-tokens"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-xs text-primary underline"
+                      >
+                        Create token in Cloudflare
+                        <ExternalLink className="size-3" />
+                      </a>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Grant two permissions: <strong>Zone → DNS → Edit</strong> and{" "}
+                      <strong>Account → Cloudflare Tunnel → Edit</strong>.
+                    </p>
+                    <div className="flex gap-2">
+                      <Input
+                        id="cf-token"
+                        type="password"
+                        value={cfToken}
+                        onChange={(e) => setCfToken(e.target.value)}
+                        placeholder="Paste Cloudflare API token…"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={checkingToken || !cfToken.trim()}
+                        onClick={checkCloudflareToken}
+                      >
+                        {checkingToken ? (
+                          <Loader2 className="size-4 animate-spin" />
+                        ) : (
+                          "Load domains"
+                        )}
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="cf-domain">2. Domain</Label>
+                      {zones.length > 0 ? (
+                        <Select value={domain} onValueChange={setDomain}>
+                          <SelectTrigger id="cf-domain">
+                            <SelectValue placeholder="Choose a domain" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {zones.map((z) => (
+                              <SelectItem key={z} value={z}>
+                                {z}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <Input
+                          id="cf-domain"
+                          value={domain}
+                          onChange={(e) => setDomain(e.target.value)}
+                          placeholder="example.com"
+                        />
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor="cf-name">3. Subdomain name</Label>
+                      <Input
+                        id="cf-name"
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder="ellis"
+                      />
+                    </div>
+                  </div>
+
+                  {name && domain && (
+                    <p className="text-xs text-muted-foreground">
+                      Your Homestead will live at{" "}
+                      <code className="font-semibold text-foreground">
+                        https://{name.trim().toLowerCase()}.{domain.trim().toLowerCase()}
+                      </code>
+                    </p>
+                  )}
+
+                  {fd?.job?.state === "running" && fd?.job?.provider === "cloudflare" && (
+                    <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs space-y-1">
+                      <div className="flex items-center gap-2 font-medium text-foreground">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        Setting up Cloudflare Tunnel…
+                      </div>
+                      {(fd.job.steps || []).map((s: string, i: number) => (
+                        <div key={i} className="text-muted-foreground">
+                          • {s}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <Button type="submit" disabled={settingUp || fd?.job?.state === "running"}>
+                    {settingUp || fd?.job?.state === "running"
+                      ? "Opening front door…"
+                      : "Turn on Cloudflare Front Door"}
+                  </Button>
+                </form>
+              </TabsContent>
+            </Tabs>
           )}
         </CardContent>
       </Card>

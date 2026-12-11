@@ -57,11 +57,7 @@ impl ServiceInfo {
             }
         });
         let origin = hub.origin();
-        let front_door = if origin.starts_with("https://") {
-            Some(origin)
-        } else {
-            hub.lan_https_origin()
-        };
+        let front_door = origin.starts_with("https://").then_some(origin);
         Self {
             slug,
             display_name,
