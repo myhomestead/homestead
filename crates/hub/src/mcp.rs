@@ -72,9 +72,9 @@ pub(crate) fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string", "enum": ["guide", "reference"]}}}},
         {"name": "get_example",
-         "description": "A complete, working example app or built-in source plugin to start from: documents, grocery-list, people, receipt-tagger, receipts, recipes, source:folder-watcher, source:gmail, or source:quick-drop. Without a name, lists them.",
+         "description": "A complete, working example app or built-in source plugin to start from: documents, grocery-list, people, receipts, recipes, source:folder-watcher, source:gmail, or source:quick-drop. Without a name, lists them.",
          "inputSchema": {"type": "object", "properties": {
-            "name": {"type": "string", "enum": ["documents", "grocery-list", "people", "receipt-tagger", "receipts", "recipes", "source:folder-watcher", "source:gmail", "source:quick-drop"]}}}},
+            "name": {"type": "string", "enum": ["documents", "grocery-list", "people", "receipts", "recipes", "source:folder-watcher", "source:gmail", "source:quick-drop"]}}}},
         {"name": "describe_homestead",
          "description": "This Homestead's registered collections (people plus app-defined schemas), active bindings, and installed apps with their permissions, extension namespaces, handlers and surfaces.",
          "inputSchema": {"type": "object", "properties": {}}},

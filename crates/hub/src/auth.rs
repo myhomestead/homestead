@@ -145,7 +145,6 @@ pub struct Hub {
     pub front_door: crate::frontdoor::FrontDoor,
     pub front_door_policy: crate::frontdoor_policy::PolicyState,
     pub pairings: crate::pairing::DevicePairings,
-    pub lan_https: crate::lan_https::LanHttps,
     pub source_oauth: crate::source_oauth::SourceOAuthState,
     pub pipelines: crate::pipelines::PipelineRunnerState,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
@@ -187,7 +186,6 @@ impl Hub {
             front_door: Default::default(),
             front_door_policy: Default::default(),
             pairings: Default::default(),
-            lan_https: Default::default(),
             source_oauth: Default::default(),
             pipelines: Default::default(),
             registry_cache: Mutex::new(None),
@@ -397,21 +395,6 @@ impl Hub {
         self.runtime_handle.get().map(|(_, dir)| dir.clone())
     }
 
-    pub(crate) fn runtime_parts(&self) -> Option<(axum::Router, std::path::PathBuf)> {
-        self.runtime_handle
-            .get()
-            .map(|(router, dir)| (router.clone(), dir.clone()))
-    }
-
-    pub fn lan_https_origin(&self) -> Option<String> {
-        self.lan_https.active_origin().or_else(|| {
-            crate::lan_https::Settings::load(self)
-                .ok()
-                .flatten()
-                .map(|s| s.origin())
-        })
-    }
-
     pub fn set_lan_info(&self, ip: std::net::Ipv4Addr, port: u16) {
         *self.lan_info.lock().expect("lan info lock") = Some((ip, port));
     }
@@ -513,13 +496,7 @@ impl Hub {
             } else {
                 None
             };
-            let lan_tls = if remote_access == "lan_https" {
-                self.lan_https_origin()
-            } else {
-                None
-            };
             let target = ts
-                .or(lan_tls)
                 .unwrap_or_else(|| self.local_origin.lock().expect("local origin lock").clone());
             self.set_origin(&target)?;
         }
@@ -554,18 +531,6 @@ impl Hub {
                 Some(port) => format!("{host_only}:{port}"),
                 None => host_only.to_string(),
             };
-            if let Some(lan_tls_host) = self.lan_https.active_host() {
-                if host_only.eq_ignore_ascii_case(&lan_tls_host)
-                    && matches!(crate::hosts::classify(&canonical_host), crate::hosts::Host::Hub)
-                {
-                    return crate::hosts::app_origin(
-                        &format!("https://{canonical_host}"),
-                        app_id,
-                        self.sandbox.as_deref(),
-                        false,
-                    );
-                }
-            }
             let expected_mdns = crate::lan::mdns_host(self);
             if host_only.eq_ignore_ascii_case(&expected_mdns)
                 && matches!(crate::hosts::classify(&canonical_host), crate::hosts::Host::Hub)
@@ -749,8 +714,6 @@ pub async fn get_homestead(State(hub): State<AppState>, headers: HeaderMap) -> A
             obj.remove("lan_ip");
             obj.remove("lan_origin");
             obj.remove("lan_ip_origin");
-            obj.remove("lan_https_origin");
-            obj.remove("lan_https");
             obj.remove("tailscale_origin");
             if let Some(fd) = obj.get_mut("front_door").and_then(Value::as_object_mut) {
                 let origin = fd.get("origin").cloned().unwrap_or(Value::Null);
@@ -768,9 +731,9 @@ pub async fn get_homestead(State(hub): State<AppState>, headers: HeaderMap) -> A
     ok_json(v)
 }
 
-/// Who can reach this Homestead: `local` (home network only), `lan_https`
-/// (trusted HTTPS on home Wi-Fi), `tailscale`, or `relay` (the front door).
-pub const REMOTE_ACCESS: &[&str] = &["local", "lan_https", "tailscale", "relay"];
+/// Who can reach this Homestead: `local` (home network only), `tailscale`,
+/// or `relay` (the front door — E2E relay or Cloudflare Tunnel).
+pub const REMOTE_ACCESS: &[&str] = &["local", "tailscale", "relay"];
 
 fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     let mut v = json!({
@@ -794,29 +757,12 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
             }
             None => Value::Null,
         },
-        "lan_https": match crate::lan_https::Settings::load(hub)? {
-            Some(s) => {
-                let origin = hub.lan_https.active_origin().unwrap_or_else(|| s.origin());
-                json!({
-                    "mode": s.mode,
-                    "host": s.host,
-                    "port": hub.lan_https.bound_port().unwrap_or(s.port),
-                    "origin": origin,
-                    "certificates": s.certificates,
-                    "status": hub.lan_https.status(),
-                })
-            }
-            None => Value::Null,
-        },
     });
     if let Some(lan_origin) = hub.lan_origin() {
         v["lan_origin"] = lan_origin.into();
     }
     if let Some(lan_ip_origin) = hub.lan_ip_origin() {
         v["lan_ip_origin"] = lan_ip_origin.into();
-    }
-    if let Some(lan_https_origin) = hub.lan_https_origin() {
-        v["lan_https_origin"] = lan_https_origin.into();
     }
     if let Some(lan_ip) = hub.lan_ip() {
         v["lan_ip"] = lan_ip.into();
@@ -2914,42 +2860,9 @@ pub async fn invite_method(
                 "invite.claim_app",
                 &format!("invites/{id} -> {}", claimed.app),
             )?;
-            let mut out = serde_json::to_value(&claimed)
+            let out = serde_json::to_value(&claimed)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             // Optional device mTLS certificate enrollment using the invite's
-            // admin-authorized proof of onboarding: key stays on the device,
-            // and the issued cert is bound to this connection_id so revoking
-            // the connection immediately revokes the cert.
-            if let Some(csr) = body
-                .get("csr_pem")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let app_id = claimed.app.strip_prefix("apps/");
-                let label = device_name
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or(app_id)
-                    .unwrap_or("App device");
-                let (record, cert_pem, ca_cert_pem) = crate::frontdoor_mtls::issue_from_csr(
-                    &hub,
-                    csr,
-                    &claimed.person,
-                    app_id,
-                    Some(&claimed.connection_id),
-                    label,
-                    "app",
-                )?;
-                hub.store.log_auth(
-                    &claimed.person,
-                    "front_door.mtls.issue",
-                    &format!("client-certs/{}", record.id),
-                )?;
-                out["client_cert"] = record.to_json();
-                out["cert_pem"] = cert_pem.into();
-                out["ca_cert_pem"] = ca_cert_pem.into();
-            }
             ok_json(out)
         }
         _ => Err(ApiError(Error::NotFound(format!(

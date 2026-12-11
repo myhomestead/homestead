@@ -123,36 +123,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../../../examples/people/types.ts"),
     ),
     (
-        "receipt-tagger",
-        "App.tsx",
-        include_str!("../../../examples/receipt-tagger/App.tsx"),
-    ),
-    (
-        "receipt-tagger",
-        "handlers/retag.js",
-        include_str!("../../../examples/receipt-tagger/handlers/retag.js"),
-    ),
-    (
-        "receipt-tagger",
-        "handlers/tag.js",
-        include_str!("../../../examples/receipt-tagger/handlers/tag.js"),
-    ),
-    (
-        "receipt-tagger",
-        "index.html",
-        include_str!("../../../examples/receipt-tagger/index.html"),
-    ),
-    (
-        "receipt-tagger",
-        "main.tsx",
-        include_str!("../../../examples/receipt-tagger/main.tsx"),
-    ),
-    (
-        "receipt-tagger",
-        "manifest.json",
-        include_str!("../../../examples/receipt-tagger/manifest.json"),
-    ),
-    (
         "receipts",
         "App.tsx",
         include_str!("../../../examples/receipts/App.tsx"),

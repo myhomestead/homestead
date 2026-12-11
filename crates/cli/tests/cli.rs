@@ -83,11 +83,10 @@ async fn new_dev_run_and_deploy() {
         assert!(!files.contains_key("AGENTS.md") && !files.contains_key("CLAUDE.md"), "agent notes stay out of the bundle");
 
         // Starting from an example renames it, fields and all.
-        let tags = new_from_example(&dir, "spend-sorter", "receipt-tagger").unwrap();
-        let bundle = read_bundle(&tags).unwrap();
+        let cloned = new_from_example(&dir, "pantry-list", "grocery-list").unwrap();
+        let bundle = read_bundle(&cloned).unwrap();
         let manifest = String::from_utf8(bundle["manifest.json"].clone()).unwrap();
-        assert!(manifest.contains("\"spend-sorter\""));
-        assert!(String::from_utf8(bundle["handlers/tag.js"].clone()).unwrap().contains("ext: { spend_sorter:"));
+        assert!(manifest.contains("\"pantry-list\""));
         assert!(validate(&bundle).is_ok());
         assert!(new_from_example(&dir, "x-app", "nope").is_err());
         let summary = validate(&files).unwrap();
@@ -201,7 +200,7 @@ fn registry_validate_checks_repo_and_catches_tampering_policy_and_stale_index() 
 
     // 1. Live repository registry validates cleanly.
     let report = homestead_cli::registry::validate_registry(&repo_registry).unwrap();
-    assert_eq!(report.apps_checked, 6);
+    assert_eq!(report.apps_checked, 5);
     assert_eq!(report.advisories_checked, 0);
 
     // 2. Build a temporary sandbox registry to test failure paths cleanly.

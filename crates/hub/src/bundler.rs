@@ -305,12 +305,12 @@ mod tests {
     }
 
     #[test]
-    fn compiles_all_six_bundled_examples_cleanly() {
+    fn compiles_all_bundled_examples_cleanly() {
         let mut by_app: HashMap<&str, BTreeSet<String>> = HashMap::new();
         for &(app_id, path, _) in homestead_core::examples::EXAMPLES {
             by_app.entry(app_id).or_default().insert(path.to_string());
         }
-        assert_eq!(by_app.len(), 6);
+        assert_eq!(by_app.len(), 5);
         let mut compiled_count = 0usize;
         for &(app_id, path, content) in homestead_core::examples::EXAMPLES {
             if !needs_compile(path) {

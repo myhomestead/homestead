@@ -1723,7 +1723,7 @@ if (location.href === '/home') {
                 .or_default()
                 .insert(path.to_string(), content.as_bytes().to_vec());
         }
-        assert_eq!(by_app.len(), 6, "expected all 6 bundled examples");
+        assert_eq!(by_app.len(), 5, "expected all 5 bundled examples");
         for (app_id, files) in by_app {
             let manifest = Manifest::parse(files.get("manifest.json").unwrap()).unwrap();
             manifest.validate(&files).unwrap();

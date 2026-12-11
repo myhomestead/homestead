@@ -275,24 +275,13 @@ pub fn start(hub: Arc<Hub>, router: Router, settings: Settings, cert_dir: PathBu
         cache: Mutex::default(),
         issuing: Mutex::default(),
     });
-    let tls_builder = rustls::ServerConfig::builder_with_provider(Arc::new(
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("TLS versions");
-    let mut tls = match crate::frontdoor_mtls::HomesteadClientCertVerifier::new(&hub) {
-        Ok(verifier) => tls_builder
-            .with_client_cert_verifier(verifier)
-            .with_cert_resolver(certs.clone()),
-        Err(why) => {
-            hub.front_door.set(json!({
-                "state": "error",
-                "host": settings.host(),
-                "error": format!("front door client-auth CA failed to initialize: {why}"),
-            }));
-            return;
-        }
-    };
+    .expect("TLS versions")
+    .with_no_client_auth()
+    .with_cert_resolver(certs.clone());
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let link = Link {
         hub: Arc::downgrade(&hub),
@@ -541,18 +530,12 @@ impl Link {
             .server_name()
             .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        let client_cert = self.hub.upgrade().and_then(|h| {
-            crate::frontdoor_mtls::peer_client_cert(&h, tls.get_ref().1.peer_certificates())
-        });
         let router = self.router.clone();
         let svc = tower::ServiceBuilder::new()
             .map_request(move |mut req: axum::http::Request<hyper::body::Incoming>| {
                 req.extensions_mut().insert(client.clone());
                 if let Some(ref s) = sni {
                     req.extensions_mut().insert(FrontDoorSni(s.clone()));
-                }
-                if let Some(ref cc) = client_cert {
-                    req.extensions_mut().insert(cc.clone());
                 }
                 req
             })

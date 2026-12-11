@@ -344,9 +344,6 @@ fn is_permanently_local_only(method: &Method, path: &str, host: &str) -> bool {
     if path == "/v1/device-pairings" || path.starts_with("/v1/device-pairings/") {
         return true;
     }
-    if path == "/v1/homestead/lan-https/ca.crt" {
-        return true;
-    }
     if path.starts_with("/v1/homestead/ai-settings/openai-signin") {
         return true;
     }
@@ -377,7 +374,6 @@ fn is_permanently_local_only(method: &Method, path: &str, host: &str) -> bool {
         || path == "/v1/homestead/front-door:remove"
         || path == "/v1/homestead/front-door:checkToken"
         || path == "/v1/homestead:restoreFromFolder"
-        || path == "/v1/sessions/current:issueClientCert"
         || (path == "/v1/homestead/front-door" && *method != Method::GET)
     {
         return true;

@@ -106,32 +106,6 @@
       "homepage": "https://github.com/myhomestead/homestead/tree/main/examples/people"
     },
     {
-      "id": "receipt-tagger",
-      "kind": "bundle",
-      "display_name": "Receipt Tagger",
-      "summary": "Sorts new receipts into categories and shows this month's spending by category.",
-      "author": "homestead",
-      "category": "finance",
-      "tags": [
-        "receipts",
-        "spending",
-        "budget"
-      ],
-      "version": "1.0.0",
-      "source": {
-        "github": "myhomestead/homestead",
-        "path": "examples/receipt-tagger"
-      },
-      "bundle_sha256": "0e932beb716a0efe824eec9421201cabe166b5a8e0b5e6faf2450345fee265f5",
-      "permissions": [
-        "receipts:extend"
-      ],
-      "collections": [
-        "receipts"
-      ],
-      "homepage": "https://github.com/myhomestead/homestead/tree/main/examples/receipt-tagger"
-    },
-    {
       "id": "receipts",
       "kind": "bundle",
       "display_name": "Receipts",

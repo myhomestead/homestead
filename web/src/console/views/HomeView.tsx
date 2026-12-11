@@ -86,7 +86,6 @@ export function HomeView() {
   const remoteAccess = homestead?.remote_access as string | undefined;
   const reachMap: Record<string, string> = {
     local: "on this network only",
-    lan_https: `on home Wi-Fi over HTTPS${homestead?.lan_https_origin ? ` (${homestead.lan_https_origin})` : ""}`,
     tailscale: `on this network and through Tailscale${homestead?.tailscale_origin ? ` (${homestead.tailscale_origin})` : ""}`,
     relay: "anywhere, through the front door",
   };
@@ -96,7 +95,6 @@ export function HomeView() {
       : `Reachable ${reachMap[remoteAccess || "local"] || ""}.`;
 
   const hasRemote =
-    remoteAccess === "lan_https" ||
     remoteAccess === "tailscale" ||
     (remoteAccess === "relay" && Boolean((homestead?.front_door as any)?.origin));
   const hasBackupKey = Boolean(data.backupSettings?.recovery_key_set);
@@ -277,7 +275,7 @@ export function HomeView() {
                 done: hasRemote,
                 title: "Reach from phones and anywhere",
                 detail: hasRemote
-                  ? `Open at ${(homestead?.front_door as any)?.origin || homestead?.tailscale_origin || homestead?.lan_https_origin || "Home Wi-Fi HTTPS"}.`
+                  ? `Open at ${(homestead?.front_door as any)?.origin || homestead?.tailscale_origin || "your remote address"}.`
                   : "Set up Home Wi-Fi HTTPS, Tailscale, or a front door so your family's phones and invited guests can connect.",
                 cta: (
                   <Button size="sm" variant={hasRemote ? "outline" : "default"} asChild>

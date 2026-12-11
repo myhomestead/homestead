@@ -893,17 +893,7 @@ async fn front_door_security_audit_hardening() {
     }
 
     // 4. Finding #5: Unauthenticated /v1/homestead over front door redacts internal/topology fields;
-    //    startPasskeySignIn returns uniform response; ca.crt is local-only.
-    let (st, _) = local_call(
-        running.addr,
-        "POST",
-        "/v1/homestead/lan-https:setUp",
-        Some(&admin),
-        Some(json!({ "mode": "self_signed", "port": 0 })),
-    )
-    .await;
-    assert_eq!(st, 200);
-
+    //    startPasskeySignIn returns uniform response.
     let res = https(tls_addr, "ellis.front.test", "GET", "/v1/homestead", None)
         .await
         .unwrap();
@@ -915,8 +905,6 @@ async fn front_door_security_audit_hardening() {
     for secret_key in [
         "lan_ip",
         "lan_origin",
-        "lan_https_origin",
-        "lan_https",
         "tailscale_origin",
     ] {
         assert!(
@@ -956,17 +944,6 @@ async fn front_door_security_audit_hardening() {
         ghost_user.split("\r\n\r\n").nth(1),
         "remote startPasskeySignIn must not distinguish existing vs nonexistent users"
     );
-
-    let ca_remote = https(
-        tls_addr,
-        "ellis.front.test",
-        "GET",
-        "/v1/homestead/lan-https/ca.crt",
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(ca_remote.starts_with("HTTP/1.1 403"), "ca.crt must be local-only: {ca_remote}");
 
     // 5. Finding #6: SNI <-> HTTP Host mismatch (and malformed port/userinfo) returns 421.
     for bad_host in ["evil.local", "ellis.front.test:@evil.com"] {

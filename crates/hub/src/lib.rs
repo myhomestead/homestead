@@ -27,12 +27,10 @@ pub mod frontdoor;
 pub use homestead_core::examples;
 pub mod appclients;
 pub mod frontdoor_api;
-pub mod frontdoor_mtls;
 pub mod frontdoor_policy;
 pub mod hosts;
 pub mod inbox;
 pub mod lan;
-pub mod lan_https;
 pub mod mcp;
 pub mod oauth;
 pub mod ops;
@@ -130,18 +128,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/front-door:remove",
             post(frontdoor_api::remove),
         )
-        .route(
-            "/v1/homestead/front-door/client-certs",
-            get(frontdoor_mtls::list_client_certs),
-        )
-        .route(
-            "/v1/homestead/front-door/client-certs/{id}",
-            delete(frontdoor_mtls::revoke_client_cert),
-        )
-        .route(
-            "/v1/sessions/current:issueClientCert",
-            post(frontdoor_mtls::issue_client_cert),
-        )
         .route("/v1/homestead/tailscale", get(tailscale::get))
         .route(
             "/v1/homestead/tailscale:enable",
@@ -151,17 +137,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/tailscale:disable",
             post(tailscale::disable),
         )
-        .route("/v1/homestead/lan-https", get(lan_https::get))
-        .route("/v1/homestead/lan-https:setUp", post(lan_https::set_up))
-        .route(
-            "/v1/homestead/lan-https:test",
-            post(lan_https::test_connection),
-        )
-        .route(
-            "/v1/homestead/lan-https:disable",
-            post(lan_https::disable),
-        )
-        .route("/v1/homestead/lan-https/ca.crt", get(lan_https::ca_cert))
         .route(
             "/v1/device-pairings",
             get(pairing::list).post(pairing::create),
@@ -570,16 +545,10 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
         req.headers_mut()
             .insert("x-homestead-via-front-door", HeaderValue::from_static("1"));
     }
-    let lan_https_peer = req
+    let connect_ip = req
         .extensions()
-        .get::<lan_https::LanHttpsClient>()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
-    let via_lan_https = lan_https_peer.is_some();
-    let connect_ip = lan_https_peer.or_else(|| {
-        req.extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|c| c.0)
-    });
     let loopback = !via_front_door && connect_ip.is_some_and(|c| c.ip().is_loopback());
     if loopback {
         req.headers_mut()
@@ -595,7 +564,7 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
         }
     }
     let mut res = next.run(req).await;
-    if via_front_door || via_lan_https {
+    if via_front_door {
         res.headers_mut().insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),

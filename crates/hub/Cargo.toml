@@ -26,7 +26,6 @@ futures-util.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
-p12-keystore.workspace = true
 time.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

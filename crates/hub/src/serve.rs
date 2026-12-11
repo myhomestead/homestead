@@ -92,21 +92,10 @@ pub async fn start_with_apps_dir(
     } else {
         None
     };
-    let lan_https_settings = store
-        .setting("lan_https")
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<crate::lan_https::Settings>(&s).ok());
-    let lan_https_origin = if remote_access == "lan_https" {
-        lan_https_settings.as_ref().map(|s| s.origin())
-    } else {
-        None
-    };
     let origin = front_door
         .as_ref()
         .map(|s| s.origin())
         .or(tailscale_origin)
-        .or(lan_https_origin)
         .unwrap_or_else(|| origin.to_string());
     let hub = Hub::new(
         store,
@@ -132,13 +121,6 @@ pub async fn start_with_apps_dir(
     hub.configure_front_door_runtime(router.clone(), cert_dir.clone(), local.clone());
     if front_door.is_some() {
         hub.apply_front_door()?;
-    }
-    if let Some(lan_cfg) = lan_https_settings {
-        if let Err(e) =
-            crate::lan_https::start_listener(hub.clone(), router.clone(), lan_cfg, cert_dir).await
-        {
-            eprintln!("Home Wi-Fi HTTPS startup warning: {e}");
-        }
     }
     let lan_origin = hub.lan_origin();
     let apps = hub
