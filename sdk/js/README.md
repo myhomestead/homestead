@@ -31,4 +31,13 @@ Two halves, one shape:
 Errors throw `HomesteadError` with the API's `status`, `title` and `detail`.
 A 401 sends the page back through sign-in.
 
+## Offline-First Caching & Sync
+
+App pages automatically get offline support out of the box (pass `{ offline: false }` to `connect()` to opt out):
+
+- **App shell caching:** Each app origin serves a platform-controlled service worker at `/sw.js` that caches static app shell assets (network-first) while never caching `/v1/*` API responses or auth tokens.
+- **Record & state cache:** Reads (`records.list`, `records.listAll`, `records.get`, `state.get`, `info`, `me`, `types`) are cached in IndexedDB per app origin and served automatically when offline.
+- **Optimistic mutation queue:** Offline writes (`records.create`, `update`, `delete`, `undelete`, `state.update`) update the local cache immediately, coalesce repeated edits to the same record, and replay in order on reconnect (remapping temporary offline paths to canonical server paths).
+- **Status & manual sync:** Observe connection/queue state via `homestead.offline.subscribe(fn)` or trigger a flush with `await homestead.offline.sync()`. The Homestead top nav bar also displays an automatic offline/syncing pill.
+
 Test: `node --test` (Node 22+).

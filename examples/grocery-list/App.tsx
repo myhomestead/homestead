@@ -109,6 +109,11 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [liveStatus, setLiveStatus] = useState<"on" | "reconnecting">("on");
+  const [offlineStatus, setOfflineStatus] = useState<{
+    online: boolean;
+    pending: number;
+    syncing: boolean;
+  }>({ online: true, pending: 0, syncing: false });
 
   const [itemsMap, setItemsMap] = useState<Map<string, GroceryItemRecord>>(() => new Map());
   const [storesMap, setStoresMap] = useState<Map<string, StoreRecord>>(() => new Map());
@@ -287,10 +292,12 @@ export function App() {
     let cancelled = false;
     let stopItems: (() => void) | null = null;
     let stopStores: (() => void) | null = null;
+    let stopOffline: (() => void) | null = null;
 
     const cleanup = () => {
       if (stopItems) stopItems();
       if (stopStores) stopStores();
+      if (stopOffline) stopOffline();
     };
 
     const onPageHide = () => cleanup();
@@ -301,6 +308,15 @@ export function App() {
         const client = await connectHomestead();
         if (cancelled) return;
         setHs(client);
+        if (client.offline && typeof client.offline.subscribe === "function") {
+          stopOffline = client.offline.subscribe((st: any) => {
+            setOfflineStatus({
+              online: Boolean(st?.online),
+              pending: Number(st?.pending || 0),
+              syncing: Boolean(st?.syncing),
+            });
+          });
+        }
         client.info?.().then((info) => applyTheme(info)).catch(() => {});
 
         const [records, stores, state] = await Promise.all([
@@ -327,7 +343,7 @@ export function App() {
           (change) => {
             setLiveStatus("on");
             const prev = itemsRef.current.get(change.path);
-            const isRemote = !wasTouchedLocally(change.path);
+            const isRemote = !change.local && !wasTouchedLocally(change.path);
 
             if (change.op === "remove") {
               setItemsMap((cur) => {
@@ -988,15 +1004,41 @@ export function App() {
           <div className="flex items-center gap-2">
             <Badge
               variant="outline"
-              className="gap-1.5 border-border bg-card font-normal text-muted-foreground"
+              className={cn(
+                "gap-1.5 border-border bg-card font-normal text-muted-foreground",
+                (!offlineStatus.online || offlineStatus.pending > 0) && "cursor-pointer",
+              )}
+              onClick={() => {
+                if (hs?.offline && offlineStatus.pending > 0) {
+                  hs.offline.sync().catch(() => {});
+                }
+              }}
             >
               <span
                 className={cn(
                   "size-2 rounded-full",
-                  liveStatus === "on" ? "bg-ok" : "bg-warn-ink animate-pulse",
+                  offlineStatus.syncing
+                    ? "bg-ok animate-pulse"
+                    : !offlineStatus.online
+                      ? "bg-warn-ink"
+                      : liveStatus === "on"
+                        ? "bg-ok"
+                        : "bg-warn-ink animate-pulse",
                 )}
               />
-              {liveStatus === "on" ? "Live sync on" : "Reconnecting…"}
+              {offlineStatus.syncing
+                ? offlineStatus.pending > 0
+                  ? `Syncing ${offlineStatus.pending}…`
+                  : "Syncing…"
+                : !offlineStatus.online
+                  ? offlineStatus.pending > 0
+                    ? `Offline · ${offlineStatus.pending} queued`
+                    : "Offline"
+                  : offlineStatus.pending > 0
+                    ? `${offlineStatus.pending} queued`
+                    : liveStatus === "on"
+                      ? "Live sync on"
+                      : "Reconnecting…"}
             </Badge>
 
             <DropdownMenu>

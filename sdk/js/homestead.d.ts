@@ -84,6 +84,8 @@ export interface ChangeEvent<T = Resource> {
   time?: string;
   cursor?: string;
   record?: T;
+  /** True when emitted locally after flushing an offline mutation. */
+  local?: boolean;
 }
 
 export interface WatchOptions {
@@ -236,6 +238,52 @@ export interface ShareContent {
   update_time: string;
 }
 
+export interface OfflineMutation {
+  id: number;
+  op: "create" | "update" | "delete" | "undelete" | "state_update";
+  collection?: string;
+  path?: string;
+  tempPath?: string | null;
+  body?: Record<string, unknown>;
+  opts?: Record<string, unknown>;
+  created_at: string;
+  updated_at?: string;
+  attempts: number;
+  last_error?: string;
+}
+
+export interface OfflineConflict {
+  id: number;
+  mutation: OfflineMutation;
+  status: number;
+  message: string;
+  failed_at: string;
+}
+
+export interface OfflineStatus {
+  online: boolean;
+  pending: number;
+  syncing: boolean;
+  lastSyncTime: string | null;
+  conflicts: OfflineConflict[];
+}
+
+export interface OfflineSyncResult {
+  synced: number;
+  remaining: number;
+  conflicts: OfflineConflict[];
+}
+
+export interface OfflineController {
+  status(): OfflineStatus;
+  subscribe(listener: (status: OfflineStatus) => void): () => void;
+  sync(): Promise<OfflineSyncResult>;
+  pending(): Promise<OfflineMutation[]>;
+  isPending(path: string): boolean;
+  clearCache(options?: { includePending?: boolean }): Promise<void>;
+  discardConflict(id: number): Promise<void>;
+}
+
 export interface PageClient {
   /** The hub's origin, e.g. http://localhost:8787. */
   hub: string;
@@ -245,6 +293,8 @@ export interface PageClient {
   info(): Promise<HomesteadInfo>;
   /** Returns live collection schemas visible in this Homestead. */
   types(): Promise<ListResult<CollectionSchema>>;
+  /** Offline cache & queued-mutation sync state. */
+  offline: OfflineController;
   /** Runs a handler marked "from_pages" for the signed-in person. */
   runHandler(handler: string, input?: unknown): Promise<{ status: string; result?: unknown; error?: string }>;
   handlers: {
@@ -299,7 +349,11 @@ export function connect(options?: {
   storage?: Storage | null;
   history?: History;
   nav?: boolean;
+  offline?: boolean;
+  offlineStore?: unknown;
 }): Promise<PageClient>;
+
+export function createMemoryOfflineStore(): unknown;
 
 export function hubOrigin(location?: Location): string;
 
