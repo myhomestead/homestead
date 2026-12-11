@@ -4629,6 +4629,50 @@ async fn pwa_manifests_icons_and_service_worker_are_served_for_console_and_apps(
     )
     .unwrap();
     assert!(sdk.contains("homestead-nav-bar"));
+
+    // App origins serve the platform-controlled offline service worker and apple-touch-icon fallback.
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/sw.js")
+            .header("host", "chores.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("service-worker-allowed")
+            .and_then(|v| v.to_str().ok()),
+        Some("/")
+    );
+    let app_sw = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(app_sw.contains("homestead-app-shell-"));
+    assert!(app_sw.contains("/v1/"));
+
+    let res = raw(
+        &hub,
+        Request::builder()
+            .uri("/apple-touch-icon.png")
+            .header("host", "chores.apps.localhost:8787")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
 }
 
 #[tokio::test]

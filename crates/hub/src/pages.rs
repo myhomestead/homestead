@@ -48,6 +48,7 @@ pub fn app_from_host(host: &str) -> Option<&str> {
 
 /// The page SDK and shared React + shadcn/ui runtime, served on every app origin at `/_homestead/*`.
 pub const SDK_JS: &str = include_str!("../../../sdk/js/homestead.js");
+pub const APP_SW_JS: &str = include_str!("../../../sdk/js/app-sw.js");
 pub const SDK_TYPES: &str = include_str!("../../../sdk/js/homestead.d.ts");
 pub const SDK_UI_CSS: &str = include_str!("../../../sdk/js/ui.css");
 pub const RUNTIME_REACT_JS: &str = include_str!("../runtime/react.js");
@@ -138,6 +139,11 @@ const RESERVED_TS_INTERFACES: &[&str] = &[
     "AiExtractResponse",
     "PageAiClient",
     "HandlerAiAPI",
+    "OfflineMutation",
+    "OfflineConflict",
+    "OfflineStatus",
+    "OfflineSyncResult",
+    "OfflineController",
 ];
 
 fn to_pascal_case(raw: &str) -> String {
@@ -381,6 +387,14 @@ pub fn refresh_all_app_ide_files(hub: &crate::Hub) {
 /// Serves `path` from an app's installed version.
 pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
     match path {
+        "/sw.js" | "/_homestead/sw.js" => {
+            let mut res = sdk_response(APP_SW_JS, "text/javascript; charset=utf-8");
+            res.headers_mut().insert(
+                header::HeaderName::from_static("service-worker-allowed"),
+                HeaderValue::from_static("/"),
+            );
+            return Ok(res);
+        }
         "/_homestead/sdk.js" => return Ok(sdk_response(SDK_JS, "text/javascript; charset=utf-8")),
         "/_homestead/react.js" => {
             return Ok(sdk_response(RUNTIME_REACT_JS, "text/javascript; charset=utf-8"));
@@ -450,6 +464,17 @@ pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, Api
                 .homestead_accent_color()
                 .unwrap_or(homestead_core::DEFAULT_ACCENT_COLOR);
             return Ok(icon_svg_response(&manifest.display_name, accent));
+        }
+        Err(_) if path == "apple-touch-icon.png" => {
+            let mut res = (StatusCode::OK, CONSOLE_APPLE_TOUCH_ICON).into_response();
+            let h = res.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            return Ok(res);
         }
         Err(e) => return Err(e.into()),
     };

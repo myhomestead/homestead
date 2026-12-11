@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { connect, hubOrigin, HomesteadError } from "../homestead.js";
+import { connect, createMemoryOfflineStore, hubOrigin, HomesteadError } from "../homestead.js";
 
 function fakeLocation(url) {
   const u = new URL(url);
@@ -500,5 +500,248 @@ test("ai.stream propagates AbortSignal cancellation cleanly", async () => {
   assert.deepEqual(seen, ["part1"]);
   assert.equal(cancelled, true);
 });
+
+test("offline cache serves records, sorting, filtering, state, and metadata when network drops", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  let offline = false;
+  const store = createMemoryOfflineStore();
+  const fetch = async (url) => {
+    if (offline) throw new TypeError("Failed to fetch");
+    if (url.startsWith("/v1/grocery_items")) {
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({
+          results: [
+            { path: "grocery_items/g2", id: "g2", item: "Bananas", checked: true, create_time: "2026-01-02T00:00:00Z" },
+            { path: "grocery_items/g1", id: "g1", item: "Apples", checked: false, create_time: "2026-01-01T00:00:00Z" },
+          ],
+        }),
+      };
+    }
+    if (url === "/v1/homestead") {
+      return { status: 200, ok: true, text: async () => JSON.stringify({ display_name: "Ellis Homestead" }) };
+    }
+    if (url === "/v1/apps/groceries/state") {
+      return { status: 200, ok: true, text: async () => JSON.stringify({ values: { default_store: "stores/s1" } }) };
+    }
+    return { status: 404, ok: false, text: async () => JSON.stringify({ title: "Not found" }) };
+  };
+
+  const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_off1", offlineStore: store });
+  const initial = await hs.records.listAll("grocery_items", { order_by: "create_time" });
+  assert.equal(initial.length, 2);
+  assert.equal((await hs.info()).display_name, "Ellis Homestead");
+  assert.equal((await hs.state.get()).default_store, "stores/s1");
+  assert.equal(hs.offline.status().online, true);
+
+  // Go offline and verify cached reads, ordering, filtering, get(), info(), and state.get().
+  offline = true;
+  const cachedAll = await hs.records.listAll("grocery_items", { order_by: "create_time" });
+  assert.deepEqual(cachedAll.map((r) => r.id), ["g1", "g2"]);
+  assert.equal(hs.offline.status().online, false);
+
+  const cachedDesc = await hs.records.list("grocery_items", { order_by: "-create_time", filter: "checked == false" });
+  assert.deepEqual(cachedDesc.results.map((r) => r.id), ["g1"]);
+
+  const single = await hs.records.get("grocery_items/g2");
+  assert.equal(single.item, "Bananas");
+  assert.equal((await hs.info()).display_name, "Ellis Homestead");
+  assert.equal((await hs.state.get()).default_store, "stores/s1");
+});
+
+test("offline create + update coalesces, remaps temp paths on sync, and notifies watchers locally", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  let offline = true;
+  const calls = [];
+  const store = createMemoryOfflineStore();
+  let changesCall = 0;
+
+  const fetch = async (url, init) => {
+    calls.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : undefined });
+    if (offline) throw new TypeError("Network offline");
+    if (url === "/v1/stores" && init.method === "POST") {
+      const b = JSON.parse(init.body);
+      return { status: 200, ok: true, text: async () => JSON.stringify({ ...b, id: "st_real", path: "stores/st_real", etag: '"r1"' }) };
+    }
+    if (url === "/v1/grocery_items" && init.method === "POST") {
+      const b = JSON.parse(init.body);
+      return { status: 200, ok: true, text: async () => JSON.stringify({ ...b, id: "gr_real", path: "grocery_items/gr_real", etag: '"r1"' }) };
+    }
+    if (url.startsWith("/v1/changes")) {
+      changesCall += 1;
+      if (changesCall === 1) {
+        return { status: 200, ok: true, text: async () => JSON.stringify({ results: [], next_cursor: "1" }) };
+      }
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => {
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+        }, { once: true });
+      });
+    }
+    return { status: 200, ok: true, text: async () => "{}" };
+  };
+
+  const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_off2", offlineStore: store });
+  const watchEvents = [];
+  const stopWatch = hs.records.watch("grocery_items", (c) => watchEvents.push(c), { wait: 25, initialBackoffMs: 5000 });
+
+  // Create a store offline, create an item referencing that store, update the item, and create+delete a cancelled item.
+  const tempStore = await hs.records.create("stores", { name: "Costco" });
+  assert.match(tempStore.path, /^stores\/off_/);
+
+  const tempItem = await hs.records.create("grocery_items", { item: "Oat milk", checked: false, store: tempStore.path });
+  const updatedItem = await hs.records.update(tempItem.path, { checked: true, quantity: "2 cartons" });
+  assert.equal(updatedItem.checked, true);
+  assert.equal(updatedItem.quantity, "2 cartons");
+
+  const tempCancel = await hs.records.create("grocery_items", { item: "Mistake" });
+  await hs.records.delete(tempCancel.path);
+
+  const pending = await hs.offline.pending();
+  assert.equal(pending.length, 2);
+  assert.equal(hs.offline.status().pending, 2);
+
+  // Cached list reflects the optimistic state and excludes the deleted temp item.
+  const offlineItems = await hs.records.listAll("grocery_items");
+  assert.equal(offlineItems.length, 1);
+  assert.equal(offlineItems[0].item, "Oat milk");
+  assert.equal(offlineItems[0].checked, true);
+
+  // Reconnect and sync!
+  offline = false;
+  calls.length = 0;
+  const syncRes = await hs.offline.sync();
+  assert.equal(syncRes.synced, 2);
+  assert.equal(syncRes.remaining, 0);
+  assert.equal(syncRes.conflicts.length, 0);
+  assert.equal(hs.offline.status().pending, 0);
+  assert.equal(hs.offline.status().online, true);
+
+  const postCalls = calls.filter((c) => c.method === "POST");
+  assert.equal(postCalls.length, 2);
+  assert.equal(postCalls[0].url, "/v1/stores");
+  assert.equal(postCalls[1].url, "/v1/grocery_items");
+  assert.equal(postCalls[1].body.store, "stores/st_real");
+  assert.equal(postCalls[1].body.checked, true);
+  assert.equal(postCalls[1].body.quantity, "2 cartons");
+
+  // Watcher was notified locally of the tempPath -> realPath swap.
+  assert.ok(watchEvents.some((e) => e.op === "remove" && e.path === tempItem.path && e.local === true));
+  assert.ok(watchEvents.some((e) => e.op === "upsert" && e.path === "grocery_items/gr_real" && e.local === true));
+
+  // Cache now holds the canonical server record and no temp paths.
+  assert.equal(await store.getRecord(tempItem.path), null);
+  assert.equal((await store.getRecord("grocery_items/gr_real")).store, "stores/st_real");
+
+  stopWatch();
+});
+
+test("offline update coalescing, delete superseding, 404 delete tolerance, conflicts, and state sync", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  const store = createMemoryOfflineStore();
+  await store.putRecord("grocery_items", { path: "grocery_items/g1", id: "g1", item: "Milk", checked: false, etag: '"r1"' });
+  await store.putRecord("grocery_items", { path: "grocery_items/g2", id: "g2", item: "Eggs", checked: false, etag: '"r1"' });
+  await store.putRecord("grocery_items", { path: "grocery_items/g3", id: "g3", item: "Bread", checked: false, etag: '"r1"' });
+  await store.setMeta("synced_collections", ["grocery_items"]);
+  await store.setMeta("state", { default_store: "stores/s1" });
+
+  let offline = true;
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : undefined });
+    if (offline) throw new TypeError("Offline");
+    if (url === "/v1/grocery_items/g1" && init.method === "PATCH") {
+      return { status: 412, ok: false, text: async () => JSON.stringify({ title: "Precondition failed", detail: "stale etag" }) };
+    }
+    if (url === "/v1/grocery_items/g2" && init.method === "DELETE") {
+      return { status: 404, ok: false, text: async () => JSON.stringify({ title: "Not found", detail: "already gone" }) };
+    }
+    if (url === "/v1/grocery_items/g3" && init.method === "PATCH") {
+      const b = JSON.parse(init.body);
+      return { status: 200, ok: true, text: async () => JSON.stringify({ path: "grocery_items/g3", id: "g3", item: "Bread", ...b, etag: '"r2"' }) };
+    }
+    if (url === "/v1/apps/groceries/state" && init.method === "PATCH") {
+      const b = JSON.parse(init.body);
+      return { status: 200, ok: true, text: async () => JSON.stringify({ values: { default_store: "stores/s1", ...b.values } }) };
+    }
+    return { status: 200, ok: true, text: async () => "{}" };
+  };
+
+  const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_off3", offlineStore: store });
+
+  // g1 will conflict (412) because of stale etag.
+  await hs.records.update("grocery_items/g1", { checked: true }, { etag: '"r1"' });
+  // g2 updated then deleted -> superseded by single DELETE (404 treated as synced).
+  await hs.records.update("grocery_items/g2", { checked: true });
+  await hs.records.delete("grocery_items/g2");
+  // g3 updated twice -> coalesced into single PATCH.
+  await hs.records.update("grocery_items/g3", { checked: true });
+  await hs.records.update("grocery_items/g3", { notes: "sourdough" });
+  // App state updated twice offline -> coalesced into single PATCH.
+  await hs.state.update({ default_store: "stores/s2" });
+  const mergedState = await hs.state.update({ theme: "compact" });
+  assert.deepEqual(mergedState, { default_store: "stores/s2", theme: "compact" });
+
+  assert.equal((await hs.offline.pending()).length, 4);
+
+  // Reconnect and sync: g1 conflicts without blocking g2, g3, and state!
+  offline = false;
+  calls.length = 0;
+  const res = await hs.offline.sync();
+  assert.equal(res.synced, 3);
+  assert.equal(res.remaining, 0);
+  assert.equal(res.conflicts.length, 1);
+  assert.equal(res.conflicts[0].status, 412);
+
+  const g3Call = calls.find((c) => c.url === "/v1/grocery_items/g3" && c.method === "PATCH");
+  assert.deepEqual(g3Call.body, { checked: true, notes: "sourdough" });
+  const stateCall = calls.find((c) => c.url === "/v1/apps/groceries/state" && c.method === "PATCH");
+  assert.deepEqual(stateCall.body, { values: { default_store: "stores/s2", theme: "compact" } });
+
+  // Discard conflict clears conflict list.
+  await hs.offline.discardConflict(res.conflicts[0].id);
+  assert.equal(hs.offline.status().conflicts.length, 0);
+});
+
+test("offline outbox persists across reconnects and offline: false bypasses caching", async () => {
+  const loc = fakeLocation("http://groceries.apps.localhost:8787/");
+  const sharedStore = createMemoryOfflineStore();
+  let offline = true;
+  const fetch = async (url, init) => {
+    if (offline) throw new TypeError("Offline");
+    if (url === "/v1/grocery_items" && init.method === "POST") {
+      const b = JSON.parse(init.body);
+      return { status: 200, ok: true, text: async () => JSON.stringify({ ...b, id: "gr99", path: "grocery_items/gr99" }) };
+    }
+    return { status: 200, ok: true, text: async () => JSON.stringify({ results: [] }) };
+  };
+
+  // First session queues a create while offline.
+  const hs1 = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_p1", offlineStore: sharedStore });
+  await hs1.records.create("grocery_items", { item: "Coffee beans" });
+  assert.equal(hs1.offline.status().pending, 1);
+
+  // Second session restarts offline using the same persistent store: sees queued item immediately.
+  const hs2 = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_p1", offlineStore: sharedStore });
+  assert.equal(hs2.offline.status().pending, 1);
+  const items = await hs2.records.listAll("grocery_items");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].item, "Coffee beans");
+
+  // Comes online and flushes cleanly.
+  offline = false;
+  const synced = await hs2.offline.sync();
+  assert.equal(synced.synced, 1);
+  assert.equal(synced.remaining, 0);
+
+  // With offline: false, network errors reject directly without queueing.
+  offline = true;
+  const hsNoOffline = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_p1", offline: false });
+  await assert.rejects(hsNoOffline.records.create("grocery_items", { item: "Tea" }), /Offline/);
+});
+
 
 

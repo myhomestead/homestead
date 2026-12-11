@@ -33,12 +33,34 @@ export interface HomesteadAiCapabilities {
   [key: string]: any;
 }
 
+export interface HomesteadOfflineStatus {
+  online: boolean;
+  pending: number;
+  syncing: boolean;
+  lastSyncTime: string | null;
+  conflicts: Array<{
+    id: number;
+    status: number;
+    message: string;
+    failed_at: string;
+  }>;
+}
+
 export interface HomesteadClient {
   hub?: string;
   token?: () => string;
   me?: () => Promise<any>;
   info?: () => Promise<{ display_name?: string; emblem?: string; accent_color?: string; ai?: { enabled?: boolean }; [key: string]: any }>;
   types?: () => Promise<any>;
+  offline?: {
+    status(): HomesteadOfflineStatus;
+    subscribe(listener: (status: HomesteadOfflineStatus) => void): () => void;
+    sync(): Promise<{ synced: number; remaining: number; conflicts: any[] }>;
+    pending(): Promise<any[]>;
+    isPending(path: string): boolean;
+    clearCache(opts?: { includePending?: boolean }): Promise<void>;
+    discardConflict(id: number): Promise<void>;
+  };
   homestead?: {
     get(): Promise<{ display_name?: string; emblem?: string; accent_color?: string; ai?: { enabled?: boolean } }>;
   };
