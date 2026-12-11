@@ -1,29 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
   Bell,
-  Briefcase,
   Check,
   CheckCircle2,
   CreditCard,
   Download,
-  FilePlus2,
   FileText,
   FolderOpen,
   Image as ImageIcon,
-  Layers,
-  Link2,
   MessageSquare,
   Pin,
   Plus,
-  Scissors,
   Search,
   Share2,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
-  Wand2,
 } from "lucide-react";
 import {
   Alert,
@@ -52,11 +44,6 @@ import {
   SelectTrigger,
   SelectValue,
   Skeleton,
-  Switch,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
   Textarea,
   toast,
   Toaster,
@@ -66,117 +53,8 @@ import { connect as connectHomestead } from "@homestead/sdk";
 type HomesteadClient = any;
 type HomesteadRecord = any;
 
-interface DocumentData {
-  title: string;
-  title_edited?: boolean;
-  file: string;
-  thumbnail?: string | null;
-  mime_type?: string;
-  file_name?: string;
-  extracted_text?: string | null;
-  doc_type?: string;
-  custom_type?: string | null;
-  parse_status?: "pending" | "parsed" | "unmatched" | "failed";
-  review_status?: "needs_review" | "confirmed" | "auto_filed";
-  confidence?: number;
-  summary?: string | null;
-  merchant_or_org?: string | null;
-  document_date?: string | null;
-  amount?: number | null;
-  tax_year?: number | null;
-  category?: string | null;
-  person_name?: string | null;
-  organization_ein?: string | null;
-  description_of_property?: string | null;
-  goods_or_services?: string | null;
-  donor_advised_fund?: string | null;
-  action_date?: string | null;
-  action_kind?: "none" | "due" | "renewal" | "expiration" | "follow_up";
-  action_summary?: string | null;
-  action_status?: "open" | "done" | "dismissed";
-  pinned_wallet?: boolean;
-  wallet_category?: "insurance" | "id" | "vehicle" | "medical" | "emergency" | "other";
-  source_kind?: string | null;
-  source_label?: string | null;
-  source_sender?: string | null;
-  source_url?: string | null;
-  group_key?: string | null;
-  tags?: string[];
-  collections?: string[];
-  people?: string[];
-  notes?: string | null;
-  ext?: {
-    receipts?: {
-      linked_resource?: string;
-      label?: string;
-    };
-    documents?: {
-      suggested_links?: Array<{
-        path: string;
-        title?: string;
-        reason?: string;
-      }>;
-    };
-    steward?: {
-      alternate_files?: Array<{
-        blob: string;
-        file_name?: string;
-        merged_from?: string;
-      }>;
-    };
-  };
-}
-
-interface CollectionData {
-  name: string;
-  description?: string;
-}
-
-interface RuleData {
-  name: string;
-  enabled?: boolean;
-  priority?: number;
-  match_sender?: string;
-  match_text?: string;
-  assign_doc_type?: string;
-  assign_custom_type?: string;
-  assign_tags?: string[];
-  assign_collection?: string;
-  extraction_prompt?: string;
-}
-
-interface ExpectedDocData {
-  label: string;
-  year: number;
-  doc_type?: string;
-  merchant_or_org?: string;
-  person?: string;
-  expected_month?: number;
-  status: "waiting" | "received" | "skipped";
-  matched_document?: string;
-  seeded_from?: string;
-}
-
-interface CaseData {
-  title: string;
-  status: "open" | "waiting" | "resolved";
-  category?: string;
-  person?: string;
-  opened_date?: string;
-  total_amount?: number;
-  notes?: string;
-}
-
-interface PersonData {
-  display_name?: string;
-  name?: string;
-}
-
 type DocumentRecord = HomesteadRecord;
 type CollectionRecord = HomesteadRecord;
-type RuleRecord = HomesteadRecord;
-type ExpectedDocRecord = HomesteadRecord;
-type CaseRecord = HomesteadRecord;
 type PersonRecord = HomesteadRecord;
 
 const DOC_TYPES = [
@@ -252,14 +130,6 @@ function extFromDoc(doc: DocumentRecord): string {
   return "bin";
 }
 
-function csvCell(v: unknown): string {
-  const s = String(v ?? "");
-  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
-
 function buildSnippet(text?: string | null, query?: string): string {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return "";
@@ -305,9 +175,6 @@ export function App() {
   const [collectionsMap, setCollectionsMap] = useState<Map<string, CollectionRecord>>(
     () => new Map(),
   );
-  const [rulesMap, setRulesMap] = useState<Map<string, RuleRecord>>(() => new Map());
-  const [expectedMap, setExpectedMap] = useState<Map<string, ExpectedDocRecord>>(() => new Map());
-  const [casesMap, setCasesMap] = useState<Map<string, CaseRecord>>(() => new Map());
   const [peopleMap, setPeopleMap] = useState<Map<string, PersonRecord>>(() => new Map());
 
   // Server-side FTS5 / Hybrid search state
@@ -362,8 +229,6 @@ export function App() {
   const [detailSaving, setDetailSaving] = useState(false);
   const [detailClassifying, setDetailClassifying] = useState(false);
   const [detailDeleting, setDetailDeleting] = useState(false);
-  const [splitRangesText, setSplitRangesText] = useState("");
-  const [splittingPdf, setSplittingPdf] = useState(false);
 
   // Ask My Documents dialog
   const [askOpen, setAskOpen] = useState(false);
@@ -372,31 +237,14 @@ export function App() {
   const [askCitations, setAskCitations] = useState<DocumentRecord[]>([]);
   const [asking, setAsking] = useState(false);
 
-  // Radar & Checklist dialog
-  const [radarOpen, setRadarOpen] = useState(false);
-  const [checklistYear, setChecklistYear] = useState(() => new Date().getFullYear());
-  const [seedingYear, setSeedingYear] = useState(false);
-
-  // Cases & Rules dialog
-  const [casesRulesOpen, setCasesRulesOpen] = useState(false);
-  const [newCaseTitle, setNewCaseTitle] = useState("");
-  const [newCaseCategory, setNewCaseCategory] = useState("Medical");
-  const [newRuleName, setNewRuleName] = useState("");
-  const [newRuleSender, setNewRuleSender] = useState("");
-  const [newRuleText, setNewRuleText] = useState("");
-  const [newRuleType, setNewRuleType] = useState(NONE_VALUE);
-  const [newRuleCustomType, setNewRuleCustomType] = useState("");
-  const [newRuleTags, setNewRuleTags] = useState("");
+  // Deadlines dialog
+  const [deadlinesOpen, setDeadlinesOpen] = useState(false);
 
   // Share Packet dialog
   const [packetOpen, setPacketOpen] = useState(false);
   const [packetTitle, setPacketTitle] = useState("Shared Document Packet");
   const [packetUrl, setPacketUrl] = useState("");
   const [publishingPacket, setPublishingPacket] = useState(false);
-
-  // Batch Merge / Export status
-  const [mergingPdf, setMergingPdf] = useState(false);
-  const [exportingZip, setExportingZip] = useState(false);
 
   const activeDetailPathRef = useRef<string | null>(null);
   activeDetailPathRef.current = activeDetailPath;
@@ -419,22 +267,6 @@ export function App() {
         ),
       ),
     [peopleMap],
-  );
-
-  const sortedRules = useMemo(
-    () =>
-      [...rulesMap.values()].sort(
-        (a, b) => Number(a.priority ?? 100) - Number(b.priority ?? 100),
-      ),
-    [rulesMap],
-  );
-
-  const sortedCases = useMemo(
-    () =>
-      [...casesMap.values()].sort((a, b) =>
-        String(b.create_time || "").localeCompare(String(a.create_time || "")),
-      ),
-    [casesMap],
   );
 
   const walletDocs = useMemo(
@@ -463,14 +295,6 @@ export function App() {
         )
         .sort((a, b) => String(a.action_date || "").localeCompare(String(b.action_date || ""))),
     [docsMap],
-  );
-
-  const yearExpectedDocs = useMemo(
-    () =>
-      [...expectedMap.values()]
-        .filter((e) => Number(e.year) === Number(checklistYear))
-        .sort((a, b) => Number(a.expected_month || 12) - Number(b.expected_month || 12)),
-    [expectedMap, checklistYear],
   );
 
   const personDisplayName = useCallback(
@@ -542,22 +366,16 @@ export function App() {
         setHs(client);
         client.info?.().then((info: any) => applyTheme(info)).catch(() => {});
 
-        const [docs, cols, people, rules, expected, cases] = await Promise.all([
+        const [docs, cols, people] = await Promise.all([
           client.records.listAll("documents", { order_by: "-create_time" }),
           client.records.listAll("document_collections", { order_by: "create_time" }),
           client.records.listAll("people"),
-          client.records.listAll("document_rules").catch(() => []),
-          client.records.listAll("expected_documents").catch(() => []),
-          client.records.listAll("document_cases").catch(() => []),
         ]);
         if (cancelled) return;
 
         setDocsMap(new Map(docs.map((d: any) => [d.path, d])));
         setCollectionsMap(new Map(cols.map((c: any) => [c.path, c])));
         setPeopleMap(new Map(people.map((p: any) => [p.path, p])));
-        setRulesMap(new Map(rules.map((r: any) => [r.path, r])));
-        setExpectedMap(new Map(expected.map((e: any) => [e.path, e])));
-        setCasesMap(new Map(cases.map((c: any) => [c.path, c])));
 
         setLoading(false);
 
@@ -565,9 +383,6 @@ export function App() {
           if (activeDetailPathRef.current === path) setActiveDetailPath(null);
         });
         watchInto(client, "document_collections", setCollectionsMap);
-        watchInto(client, "document_rules", setRulesMap);
-        watchInto(client, "expected_documents", setExpectedMap);
-        watchInto(client, "document_cases", setCasesMap);
       } catch (err: any) {
         if (!cancelled) {
           setError(err?.message || "Could not connect to Homestead.");
@@ -664,7 +479,6 @@ export function App() {
     setDetailActionDate(formatShortDate(doc.action_date));
     setDetailActionKind(doc.action_kind || "none");
     setDetailActionSummary(doc.action_summary || "");
-    setSplitRangesText("");
     setDetailStatus("");
   }, []);
 
@@ -758,25 +572,6 @@ export function App() {
     });
   };
 
-  // Studio "Build an app from these docs" handoff link (Task 28)
-  const studioBuildHref = useMemo(() => {
-    const p = new URLSearchParams();
-    p.set("mode", "build");
-    p.set("from_collection", "documents");
-    const labelParts: string[] = [];
-    if (typeFilter !== ALL_VALUE) {
-      labelParts.push(DOC_TYPE_LABEL.get(typeFilter) || typeFilter);
-      p.set("filter", `doc_type = "${typeFilter}"`);
-    }
-    if (collectionFilter !== ALL_VALUE) {
-      const colName = collectionsMap.get(collectionFilter)?.name || collectionFilter;
-      labelParts.push(colName);
-    }
-    if (labelParts.length > 0) p.set("label", labelParts.join(" / "));
-    p.set("count", String(filteredDocs.length));
-    return `/#/studio?${p.toString()}`;
-  }, [typeFilter, collectionFilter, collectionsMap, filteredDocs.length]);
-
   // Collection handlers
   const handleAddCollection = async (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -855,7 +650,6 @@ export function App() {
         doc_type: chosenType,
         parse_status: chosenType === "unknown" ? "pending" : "parsed",
         review_status: chosenType === "unknown" ? "needs_review" : "confirmed",
-        source_kind: "manual",
       };
       if (uploadCollection && uploadCollection !== NONE_VALUE) {
         body.collections = [uploadCollection];
@@ -932,61 +726,6 @@ export function App() {
     }
   };
 
-  const handleSplitPdf = async () => {
-    if (!hs || !activeDoc?.file || splittingPdf) return;
-    const parts = splitRangesText
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length === 0) {
-      setDetailStatus("Enter page ranges like 1-2, 3-5.");
-      return;
-    }
-    const ranges = parts
-      .map((part) => {
-        const [a, b] = part.split("-").map((n) => parseInt(n.trim(), 10));
-        if (!Number.isFinite(a) || a < 1) return null;
-        return [a, Number.isFinite(b) && b >= a ? b : a];
-      })
-      .filter(Boolean);
-    if (ranges.length === 0) {
-      setDetailStatus("Enter valid 1-based page ranges (e.g. 1-2, 3-4).");
-      return;
-    }
-    setSplittingPdf(true);
-    setDetailStatus("Splitting PDF…");
-    try {
-      const res = await hs.blobs.splitPdf(activeDoc.file, ranges);
-      const blobs = Array.isArray(res?.blobs) ? res.blobs : [];
-      for (let i = 0; i < blobs.length; i++) {
-        const b = blobs[i];
-        const created = await hs.records.create("documents", {
-          title: `${activeDoc.title} (Part ${i + 1})`,
-          title_edited: true,
-          file: b.path,
-          mime_type: "application/pdf",
-          file_name: `${slugify(activeDoc.title)}-part-${i + 1}.pdf`,
-          doc_type: activeDoc.doc_type || "unknown",
-          parse_status: "pending",
-          review_status: "needs_review",
-          source_kind: "split",
-        });
-        setDocsMap((cur) => {
-          const next = new Map(cur);
-          next.set(created.path, created);
-          return next;
-        });
-      }
-      setSplitRangesText("");
-      setDetailStatus(`Created ${blobs.length} split PDF document(s).`);
-      toast.success(`Split into ${blobs.length} PDFs`);
-    } catch (err: any) {
-      setDetailStatus(err?.message || "Could not split PDF.");
-    } finally {
-      setSplittingPdf(false);
-    }
-  };
-
   const handleDetailSave = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (!hs || !activeDoc || detailSaving) return;
@@ -1051,118 +790,7 @@ export function App() {
     }
   };
 
-  // Batch Merge to PDF (Task 27)
-  const handleMergeSelected = async () => {
-    if (!hs || selectedPaths.size < 2 || mergingPdf) return;
-    const docs = [...selectedPaths]
-      .map((p) => docsMap.get(p))
-      .filter((d): d is DocumentRecord => Boolean(d?.file));
-    if (docs.length < 2) return;
-    setMergingPdf(true);
-    try {
-      const merged = await hs.blobs.mergeToPdf(docs.map((d) => d.file));
-      const created = await hs.records.create("documents", {
-        title: `Merged (${docs.length} docs)`,
-        title_edited: true,
-        file: merged.path,
-        mime_type: "application/pdf",
-        file_name: `merged-${new Date().toISOString().slice(0, 10)}.pdf`,
-        doc_type: "other",
-        parse_status: "parsed",
-        review_status: "confirmed",
-        source_kind: "merge",
-      });
-      setDocsMap((cur) => {
-        const next = new Map(cur);
-        next.set(created.path, created);
-        return next;
-      });
-      setSelectedPaths(new Set());
-      toast.success(`Merged ${docs.length} documents into a single PDF`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not merge selected files.");
-    } finally {
-      setMergingPdf(false);
-    }
-  };
-
-  // Clean Human-Readable Archive Export (.zip) (Task 29)
-  const handleExportArchive = async () => {
-    if (!hs || exportingZip) return;
-    const targetDocs =
-      selectedPaths.size > 0
-        ? [...selectedPaths].map((p) => docsMap.get(p)).filter(Boolean)
-        : filteredDocs;
-    if (targetDocs.length === 0) {
-      toast.error("No documents to export.");
-      return;
-    }
-    setExportingZip(true);
-    try {
-      const seenNames = new Set<string>();
-      const entries: any[] = [];
-      const indexRows: any[] = [];
-      const csvLines = [
-        ["archive_path", "title", "doc_type", "merchant_or_org", "document_date", "amount", "tax_year", "tags"].join(","),
-      ];
-
-      for (const doc of targetDocs) {
-        const dateStr = formatShortDate(doc.document_date || doc.create_time) || "undated";
-        const year = doc.tax_year || (dateStr !== "undated" ? dateStr.slice(0, 4) : "undated");
-        const folder = slugify(doc.doc_type || "other");
-        const ext = extFromDoc(doc);
-        let candidate = `${year}/${folder}/${dateStr}_${slugify(doc.title || doc.file_name)}.${ext}`;
-        let suffix = 2;
-        while (seenNames.has(candidate)) {
-          candidate = `${year}/${folder}/${dateStr}_${slugify(doc.title || doc.file_name)}-${suffix}.${ext}`;
-          suffix++;
-        }
-        seenNames.add(candidate);
-        entries.push({ blob: doc.file, path_in_zip: candidate });
-        indexRows.push({
-          archive_path: candidate,
-          path: doc.path,
-          title: doc.title,
-          doc_type: doc.doc_type,
-          merchant_or_org: doc.merchant_or_org,
-          document_date: doc.document_date,
-          amount: doc.amount,
-          tax_year: doc.tax_year,
-          tags: doc.tags || [],
-        });
-        csvLines.push(
-          [
-            candidate,
-            doc.title,
-            doc.doc_type,
-            doc.merchant_or_org,
-            dateStr,
-            doc.amount ?? "",
-            doc.tax_year ?? "",
-            Array.isArray(doc.tags) ? doc.tags.join(";") : "",
-          ]
-            .map(csvCell)
-            .join(","),
-        );
-      }
-
-      entries.push({ path_in_zip: "index.csv", text_content: csvLines.join("\n") + "\n" });
-      entries.push({ path_in_zip: "index.json", text_content: JSON.stringify(indexRows, null, 2) + "\n" });
-
-      const zipBlob = await hs.blobs.exportZip("documents-archive.zip", entries);
-      triggerBlobDownload(
-        zipBlob,
-        `homestead-documents-${new Date().toISOString().slice(0, 10)}.zip`,
-      );
-      toast.success(`Exported ${targetDocs.length} documents to ZIP archive`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not export ZIP archive.");
-    } finally {
-      setExportingZip(false);
-    }
-  };
-
-  // Share Guest Packet (Task 27)
+  // Share Guest Packet
   const handlePublishPacket = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (!hs || publishingPacket) return;
@@ -1258,7 +886,7 @@ export function App() {
     }
   };
 
-  // Radar & Checklist actions (Task 26)
+  // Deadline reminder actions
   const handleActionStatus = async (doc: DocumentRecord, status: "done" | "dismissed") => {
     if (!hs) return;
     try {
@@ -1274,119 +902,7 @@ export function App() {
     }
   };
 
-  const handleSeedExpectedYear = async () => {
-    if (!hs || seedingYear) return;
-    setSeedingYear(true);
-    try {
-      const res = await hs.handlers.run("radar", {
-        action: "seed_expected_year",
-        year: checklistYear,
-      });
-      const expected = await hs.records.listAll("expected_documents");
-      setExpectedMap(new Map(expected.map((e: any) => [e.path, e])));
-      toast.success(`Seeded ${res?.result?.created ?? 0} expected documents for ${checklistYear}`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not generate checklist.");
-    } finally {
-      setSeedingYear(false);
-    }
-  };
-
-  // Cases & Rules actions (Task 27)
-  const handleCreateCase = async (ev: React.FormEvent) => {
-    ev.preventDefault();
-    if (!hs || !newCaseTitle.trim()) return;
-    try {
-      const created = await hs.records.create("document_cases", {
-        title: newCaseTitle.trim(),
-        status: "open",
-        category: newCaseCategory.trim() || "General",
-        opened_date: new Date().toISOString(),
-      });
-      setCasesMap((cur) => new Map(cur).set(created.path, created));
-      setNewCaseTitle("");
-      toast.success(`Created case ${created.title}`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not create case.");
-    }
-  };
-
-  const handleLinkCase = async (docPath: string, casePath: string) => {
-    if (!hs) return;
-    try {
-      await hs.handlers.run("suggest-links", {
-        action: "link_case",
-        document_path: docPath,
-        case_path: casePath,
-      });
-      toast.success("Linked document to case");
-    } catch (err: any) {
-      toast.error(err?.message || "Could not link case.");
-    }
-  };
-
-  const handleCreateRule = async (ev: React.FormEvent) => {
-    ev.preventDefault();
-    if (!hs || !newRuleName.trim()) return;
-    try {
-      const body: Record<string, any> = {
-        name: newRuleName.trim(),
-        enabled: true,
-        priority: sortedRules.length + 1,
-      };
-      if (newRuleSender.trim()) body.match_sender = newRuleSender.trim();
-      if (newRuleText.trim()) body.match_text = newRuleText.trim();
-      if (newRuleType !== NONE_VALUE) body.assign_doc_type = newRuleType;
-      if (newRuleCustomType.trim()) body.assign_custom_type = newRuleCustomType.trim();
-      const tags = parseTags(newRuleTags);
-      if (tags.length > 0) body.assign_tags = tags;
-
-      const created = await hs.records.create("document_rules", body);
-      setRulesMap((cur) => new Map(cur).set(created.path, created));
-      setNewRuleName("");
-      setNewRuleSender("");
-      setNewRuleText("");
-      setNewRuleType(NONE_VALUE);
-      setNewRuleCustomType("");
-      setNewRuleTags("");
-      toast.success(`Added filing rule "${created.name}"`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not create rule.");
-    }
-  };
-
-  const handleToggleRule = async (rule: RuleRecord) => {
-    if (!hs) return;
-    try {
-      const updated = await hs.records.update(rule.path, { enabled: !rule.enabled });
-      setRulesMap((cur) => new Map(cur).set(updated.path, updated));
-    } catch (err: any) {
-      toast.error(err?.message || "Could not update rule.");
-    }
-  };
-
-  const handleDeleteRule = async (rule: RuleRecord) => {
-    if (!hs) return;
-    try {
-      await hs.records.delete(rule.path);
-      setRulesMap((cur) => {
-        const next = new Map(cur);
-        next.delete(rule.path);
-        return next;
-      });
-      toast(`Deleted rule ${rule.name}`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not delete rule.");
-    }
-  };
-
   const activeLinkedLabel = linkedReceiptLabel(activeDoc);
-  const activeSuggestedLinks = Array.isArray(activeDoc?.ext?.documents?.suggested_links)
-    ? activeDoc.ext.documents.suggested_links
-    : [];
-  const activeAlternates = Array.isArray(activeDoc?.ext?.steward?.alternate_files)
-    ? activeDoc.ext.steward.alternate_files
-    : [];
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -1423,31 +939,21 @@ export function App() {
               <MessageSquare className="size-4" />
               Ask
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!hs}
-              onClick={() => setRadarOpen(true)}
-            >
-              <Bell className="size-4" />
-              Radar
-              {openActionDocs.length > 0 && (
+            {openActionDocs.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!hs}
+                onClick={() => setDeadlinesOpen(true)}
+              >
+                <Bell className="size-4" />
+                Deadlines
                 <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px] tabular-nums">
                   {openActionDocs.length}
                 </Badge>
-              )}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!hs}
-              onClick={() => setCasesRulesOpen(true)}
-            >
-              <Briefcase className="size-4" />
-              Cases & Rules
-            </Button>
+              </Button>
+            )}
             <Button
               type="button"
               variant={collectionsOpen ? "secondary" : "outline"}
@@ -1467,16 +973,6 @@ export function App() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={!hs || exportingZip}
-              onClick={handleExportArchive}
-            >
-              <Archive className="size-4" />
-              {exportingZip ? "Exporting…" : "Export ZIP"}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
               disabled={!hs}
               onClick={() => {
                 setPacketUrl("");
@@ -1485,12 +981,6 @@ export function App() {
             >
               <Share2 className="size-4" />
               Share Packet
-            </Button>
-            <Button type="button" variant="outline" size="sm" asChild>
-              <a href={studioBuildHref} target="_top">
-                <Wand2 className="size-4" />
-                Build app
-              </a>
             </Button>
             <Button
               type="button"
@@ -1555,18 +1045,6 @@ export function App() {
               {selectedPaths.size} selected
             </span>
             <div className="flex flex-wrap items-center gap-2">
-              {selectedPaths.size >= 2 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={mergingPdf}
-                  onClick={handleMergeSelected}
-                >
-                  <Layers className="size-3.5" />
-                  {mergingPdf ? "Merging…" : "Merge to PDF"}
-                </Button>
-              )}
               <Button
                 type="button"
                 size="sm"
@@ -1750,7 +1228,7 @@ export function App() {
             }
             detail={
               docsMap.size === 0
-                ? "Upload a PDF or photo, or connect Gmail or a watched folder under Sources."
+                ? "Upload a PDF or photo to get started. Homestead extracts full text for search and optionally classifies fields with AI."
                 : "Try clearing or adjusting your search query and filters."
             }
             action={
@@ -2087,303 +1565,72 @@ export function App() {
         </DialogContent>
       </Dialog>
 
-      {/* Radar & Annual Tax Checklist Dialog (Task 26) */}
-      <Dialog open={radarOpen} onOpenChange={setRadarOpen}>
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+      {/* Upcoming Deadlines Dialog */}
+      <Dialog open={deadlinesOpen} onOpenChange={setDeadlinesOpen}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle>Document Radar & Annual Checklist</DialogTitle>
+            <DialogTitle>Upcoming Deadlines</DialogTitle>
             <DialogDescription>
-              Track extracted renewals and due dates, and check off recurring annual tax forms.
+              Renewals, due dates, and expirations extracted from your documents.
             </DialogDescription>
           </DialogHeader>
 
-          <Tabs defaultValue="deadlines" className="space-y-4">
-            <TabsList>
-              <TabsTrigger value="deadlines">
-                Upcoming Deadlines ({openActionDocs.length})
-              </TabsTrigger>
-              <TabsTrigger value="checklist">
-                Annual Checklist ({yearExpectedDocs.length})
-              </TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="deadlines" className="space-y-2.5">
-              {openActionDocs.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  No open renewals, due dates, or expirations right now.
-                </p>
-              ) : (
-                <ul className="divide-y divide-border rounded-lg border border-border">
-                  {openActionDocs.map((doc) => (
-                    <li
-                      key={doc.path}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                    >
-                      <div className="space-y-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRadarOpen(false);
-                            openDetail(doc);
-                          }}
-                          className="text-left text-sm font-medium hover:underline"
-                        >
-                          {doc.title}
-                        </button>
-                        <div className="text-xs text-muted-foreground">
-                          <span className="capitalize">{doc.action_kind}</span> on{" "}
-                          <span className="font-medium tabular-nums">
-                            {formatShortDate(doc.action_date)}
-                          </span>
-                          {doc.action_summary ? ` — ${doc.action_summary}` : ""}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => handleActionStatus(doc, "done")}
-                        >
-                          Done
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => handleActionStatus(doc, "dismissed")}
-                        >
-                          Dismiss
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </TabsContent>
-
-            <TabsContent value="checklist" className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Label htmlFor="checklist-year">Year</Label>
-                  <Input
-                    id="checklist-year"
-                    type="number"
-                    value={checklistYear}
-                    onChange={(e) => setChecklistYear(Number(e.target.value) || new Date().getFullYear())}
-                    className="w-24"
-                  />
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={seedingYear}
-                  onClick={handleSeedExpectedYear}
+          {openActionDocs.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              No open renewals, due dates, or expirations right now.
+            </p>
+          ) : (
+            <ul className="divide-y divide-border rounded-lg border border-border">
+              {openActionDocs.map((doc) => (
+                <li
+                  key={doc.path}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
                 >
-                  <FilePlus2 className="size-4" />
-                  {seedingYear ? "Generating…" : `Generate from ${checklistYear - 1}`}
-                </Button>
-              </div>
-              {yearExpectedDocs.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  No expected documents for {checklistYear} yet. Generate from last year&apos;s tax forms or renewals.
-                </p>
-              ) : (
-                <ul className="divide-y divide-border rounded-lg border border-border">
-                  {yearExpectedDocs.map((item) => (
-                    <li
-                      key={item.path}
-                      className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
+                  <div className="space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeadlinesOpen(false);
+                        openDetail(doc);
+                      }}
+                      className="text-left text-sm font-medium hover:underline"
                     >
-                      <div>
-                        <div className="font-medium">{item.label}</div>
-                        <div className="text-xs text-muted-foreground">
-                          {item.merchant_or_org || item.doc_type || "Recurring"}
-                          {item.expected_month ? ` · Usually arrives month ${item.expected_month}` : ""}
-                        </div>
-                      </div>
-                      <Badge
-                        variant="secondary"
-                        className={cn(
-                          "capitalize",
-                          item.status === "received" && "bg-ok-soft text-ok-ink",
-                          item.status === "waiting" && "bg-warn-soft text-warn-ink",
-                        )}
-                      >
-                        {item.status}
-                      </Badge>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </TabsContent>
-          </Tabs>
+                      {doc.title}
+                    </button>
+                    <div className="text-xs text-muted-foreground">
+                      <span className="capitalize">{doc.action_kind}</span> on{" "}
+                      <span className="font-medium tabular-nums">
+                        {formatShortDate(doc.action_date)}
+                      </span>
+                      {doc.action_summary ? ` — ${doc.action_summary}` : ""}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => handleActionStatus(doc, "done")}
+                    >
+                      Done
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => handleActionStatus(doc, "dismissed")}
+                    >
+                      Dismiss
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
         </DialogContent>
       </Dialog>
 
-      {/* Cases & Filing Rules Dialog (Task 27) */}
-      <Dialog open={casesRulesOpen} onOpenChange={setCasesRulesOpen}>
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Cases & Custom Filing Rules</DialogTitle>
-            <DialogDescription>
-              Group related documents into cases and define automatic household filing rules.
-            </DialogDescription>
-          </DialogHeader>
-
-          <Tabs defaultValue="cases" className="space-y-4">
-            <TabsList>
-              <TabsTrigger value="cases">Cases ({sortedCases.length})</TabsTrigger>
-              <TabsTrigger value="rules">
-                <SlidersHorizontal className="mr-1.5 size-3.5" />
-                Filing Rules ({sortedRules.length})
-              </TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="cases" className="space-y-4">
-              <form onSubmit={handleCreateCase} className="flex flex-col gap-2 sm:flex-row">
-                <Input
-                  value={newCaseTitle}
-                  onChange={(e) => setNewCaseTitle(e.target.value)}
-                  placeholder="Case title (e.g. 2026 Dental Claim)"
-                  required
-                />
-                <Input
-                  value={newCaseCategory}
-                  onChange={(e) => setNewCaseCategory(e.target.value)}
-                  placeholder="Category"
-                  className="sm:w-36"
-                />
-                <Button type="submit" disabled={!newCaseTitle.trim()}>
-                  <Plus className="size-4" />
-                  Create
-                </Button>
-              </form>
-              {sortedCases.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No document cases yet.</p>
-              ) : (
-                <ul className="divide-y divide-border rounded-lg border border-border">
-                  {sortedCases.map((c) => (
-                    <li
-                      key={c.path}
-                      className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
-                    >
-                      <div>
-                        <div className="font-medium">{c.title}</div>
-                        <div className="text-xs text-muted-foreground">
-                          {c.category || "General"}
-                          {c.opened_date ? ` · Opened ${formatShortDate(c.opened_date)}` : ""}
-                        </div>
-                      </div>
-                      <Badge variant="secondary" className="capitalize">
-                        {c.status || "open"}
-                      </Badge>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </TabsContent>
-
-            <TabsContent value="rules" className="space-y-4">
-              <form onSubmit={handleCreateRule} className="space-y-2.5 rounded-lg border border-border p-3">
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <Input
-                    value={newRuleName}
-                    onChange={(e) => setNewRuleName(e.target.value)}
-                    placeholder="Rule name (e.g. HOA Statements)"
-                    required
-                  />
-                  <Input
-                    value={newRuleSender}
-                    onChange={(e) => setNewRuleSender(e.target.value)}
-                    placeholder="Match sender (e.g. billing@hoa.org)"
-                  />
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  <Input
-                    value={newRuleText}
-                    onChange={(e) => setNewRuleText(e.target.value)}
-                    placeholder="Match text (optional)"
-                  />
-                  <Input
-                    value={newRuleCustomType}
-                    onChange={(e) => setNewRuleCustomType(e.target.value)}
-                    placeholder="Custom type (e.g. HOA)"
-                  />
-                  <Input
-                    value={newRuleTags}
-                    onChange={(e) => setNewRuleTags(e.target.value)}
-                    placeholder="Tags (comma-separated)"
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <Select value={newRuleType} onValueChange={setNewRuleType}>
-                    <SelectTrigger className="w-48">
-                      <SelectValue placeholder="Assign built-in type" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value={NONE_VALUE}>Keep detected type</SelectItem>
-                      {DOC_TYPES.filter((t) => t.id !== "unknown").map((t) => (
-                        <SelectItem key={t.id} value={t.id}>
-                          {t.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Button type="submit" size="sm" disabled={!newRuleName.trim()}>
-                    <Plus className="size-4" />
-                    Add rule
-                  </Button>
-                </div>
-              </form>
-
-              {sortedRules.length === 0 ? (
-                <p className="text-sm text-muted-foreground">No custom filing rules yet.</p>
-              ) : (
-                <ul className="divide-y divide-border rounded-lg border border-border">
-                  {sortedRules.map((rule) => (
-                    <li
-                      key={rule.path}
-                      className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
-                    >
-                      <div className="space-y-0.5">
-                        <div className="font-medium">{rule.name}</div>
-                        <div className="text-xs text-muted-foreground">
-                          {[
-                            rule.match_sender ? `sender: ${rule.match_sender}` : "",
-                            rule.match_text ? `text: ${rule.match_text}` : "",
-                            rule.assign_custom_type ? `→ ${rule.assign_custom_type}` : "",
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Switch
-                          checked={rule.enabled !== false}
-                          onCheckedChange={() => handleToggleRule(rule)}
-                        />
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => handleDeleteRule(rule)}
-                          className="text-destructive"
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </TabsContent>
-          </Tabs>
-        </DialogContent>
-      </Dialog>
-
-      {/* Share Expiring Guest Packet Dialog (Task 27) */}
+      {/* Share Expiring Guest Packet Dialog */}
       <Dialog open={packetOpen} onOpenChange={setPacketOpen}>
         <DialogContent className="sm:max-w-lg">
           <form onSubmit={handlePublishPacket} className="space-y-4">
@@ -2510,79 +1757,6 @@ export function App() {
                       ))}
                     </SelectContent>
                   </Select>
-                </div>
-              )}
-
-              {/* Split PDF control (Task 27) */}
-              {activeDoc.mime_type === "application/pdf" && (
-                <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 p-2.5">
-                  <Scissors className="size-4 shrink-0 text-muted-foreground" />
-                  <Input
-                    value={splitRangesText}
-                    onChange={(e) => setSplitRangesText(e.target.value)}
-                    placeholder="Split PDF pages (e.g. 1-2, 3-4)"
-                    className="h-8 text-xs"
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={splittingPdf || !splitRangesText.trim()}
-                    onClick={handleSplitPdf}
-                  >
-                    {splittingPdf ? "Splitting…" : "Split"}
-                  </Button>
-                </div>
-              )}
-
-              {/* Suggested Links & Cases */}
-              {sortedCases.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border p-2.5 text-xs">
-                  <Link2 className="size-3.5 text-muted-foreground" />
-                  <span className="text-muted-foreground">Link to case:</span>
-                  {sortedCases.slice(0, 4).map((c) => (
-                    <Button
-                      key={c.path}
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-6 px-2 text-xs"
-                      onClick={() => handleLinkCase(activeDoc.path, c.path)}
-                    >
-                      {c.title}
-                    </Button>
-                  ))}
-                </div>
-              )}
-
-              {activeSuggestedLinks.length > 0 && (
-                <div className="space-y-1 rounded-lg border border-border bg-muted/25 p-2.5 text-xs">
-                  <div className="font-medium text-muted-foreground">Related documents</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {activeSuggestedLinks.map((s: any) => (
-                      <Button
-                        key={s.path}
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="h-6 px-2 text-xs"
-                        onClick={() => {
-                          const target = docsMap.get(s.path);
-                          if (target) openDetail(target);
-                        }}
-                      >
-                        {s.title || s.path}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {activeAlternates.length > 0 && (
-                <div className="space-y-1 rounded-lg border border-border bg-muted/25 p-2.5 text-xs text-muted-foreground">
-                  <div className="font-medium">
-                    Merged duplicate files preserved ({activeAlternates.length})
-                  </div>
                 </div>
               )}
 

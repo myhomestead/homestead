@@ -567,25 +567,6 @@ export function ProposalDetailView({ id }: { id: string }) {
     if (p.kind === "upsert_binding" && p.preview) {
       return <UpsertBindingPreview preview={p.preview} />;
     }
-    if (p.kind === "source_install" && p.preview) {
-      return (
-        <Card>
-          <CardContent className="space-y-2 pt-5">
-            <p className="text-sm font-semibold text-foreground">
-              Install one-way source: {p.preview.display_name || p.preview.id || ""}{" "}
-              {p.preview.version || ""}
-            </p>
-            {Array.isArray(p.preview.capability_summary) && (
-              <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
-                {p.preview.capability_summary.map((x: string, i: number) => (
-                  <li key={i}>{x}</li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
-      );
-    }
     if (p.kind === "app_install" && p.preview && p.preview.permissions) {
       const colls: any[] = Array.isArray(p.preview.collections) ? p.preview.collections : [];
       const fd = p.preview.file_diff || null;

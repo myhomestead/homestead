@@ -145,8 +145,6 @@ pub struct Hub {
     pub front_door: crate::frontdoor::FrontDoor,
     pub front_door_policy: crate::frontdoor_policy::PolicyState,
     pub pairings: crate::pairing::DevicePairings,
-    pub source_oauth: crate::source_oauth::SourceOAuthState,
-    pub pipelines: crate::pipelines::PipelineRunnerState,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     /// Tests only: let app descriptions come from plain HTTP on this
@@ -186,8 +184,6 @@ impl Hub {
             front_door: Default::default(),
             front_door_policy: Default::default(),
             pairings: Default::default(),
-            source_oauth: Default::default(),
-            pipelines: Default::default(),
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             local_documents: Default::default(),

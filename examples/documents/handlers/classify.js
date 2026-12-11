@@ -1,6 +1,5 @@
-// Classifies an uploaded or ingested document using hub preprocessing,
-// household-defined document_rules, and Homestead Vision/Fast AI.
-// Also extracts upcoming deadlines (Radar) and auto-checks expected_documents.
+// Classifies an uploaded document using hub preprocessing (PDF text / OCR)
+// and optional Homestead Vision AI.
 
 const DOC_TYPES = [
   "medical-receipt",
@@ -36,64 +35,6 @@ function matchPersonPath(name) {
   return matches.length === 1 ? matches[0].path : null;
 }
 
-function evaluateRules(doc, extractedText) {
-  let rules = [];
-  try {
-    rules = homestead.records.list("document_rules", { max_page_size: 100 }).results || [];
-  } catch (_) {
-    return null;
-  }
-  const active = rules
-    .filter((r) => r.enabled !== false)
-    .sort((a, b) => Number(a.priority || 100) - Number(b.priority || 100));
-
-  const senderHay = `${doc.source_sender || ""} ${doc.source_label || ""}`.toLowerCase();
-  const textHay = `${doc.title || ""} ${doc.file_name || ""} ${extractedText || ""}`.toLowerCase();
-
-  for (const rule of active) {
-    const senderMatch = !rule.match_sender || senderHay.includes(String(rule.match_sender).toLowerCase());
-    const textMatch = !rule.match_text || textHay.includes(String(rule.match_text).toLowerCase());
-    if ((rule.match_sender || rule.match_text) && senderMatch && textMatch) {
-      return rule;
-    }
-  }
-  return null;
-}
-
-function fulfillExpectedDocuments(docPath, docType, merchant, taxYear, docDate) {
-  const year =
-    Number.isInteger(taxYear) && taxYear >= 2000
-      ? taxYear
-      : docDate
-        ? new Date(docDate).getUTCFullYear()
-        : null;
-  if (!year || !merchant) return;
-  let waiting = [];
-  try {
-    waiting =
-      homestead.records.list("expected_documents", {
-        filter: `year == ${year} && status == "waiting"`,
-        max_page_size: 100,
-      }).results || [];
-  } catch (_) {
-    return;
-  }
-  const normMerchant = merchant.toLowerCase();
-  for (const exp of waiting) {
-    const expOrg = String(exp.merchant_or_org || "").toLowerCase();
-    const orgMatch = expOrg && (normMerchant.includes(expOrg) || expOrg.includes(normMerchant));
-    const typeMatch = !exp.doc_type || exp.doc_type === docType;
-    if (orgMatch && typeMatch) {
-      homestead.records.update(exp.path, {
-        status: "received",
-        matched_document: docPath,
-      });
-      homestead.log(`Matched expected document "${exp.label}" with ${docPath}`);
-      break;
-    }
-  }
-}
-
 function run(event) {
   const path = (event && (event.path || (event.input && event.input.path))) || null;
   const forcedType =
@@ -103,7 +44,7 @@ function run(event) {
   if (!doc || !doc.path) return { skipped: "missing_document" };
   if (!doc.file) return { skipped: "missing_file" };
 
-  // Populate hub-extracted text & thumbnail on manual uploads too
+  // Populate hub-extracted text & thumbnail on uploads
   let extractedText = doc.extracted_text || "";
   const prePatch = {};
   try {
@@ -121,42 +62,19 @@ function run(event) {
     // preprocessing is best-effort
   }
 
-  // Evaluate household-defined rules
-  const matchedRule = evaluateRules(doc, extractedText);
-  if (matchedRule) {
-    if (matchedRule.assign_custom_type) prePatch.custom_type = matchedRule.assign_custom_type;
-    if (Array.isArray(matchedRule.assign_tags) && matchedRule.assign_tags.length > 0) {
-      const merged = Array.from(new Set([...(doc.tags || []), ...matchedRule.assign_tags]));
-      prePatch.tags = merged;
-    }
-    if (matchedRule.assign_collection) {
-      const cols = Array.from(new Set([...(doc.collections || []), matchedRule.assign_collection]));
-      prePatch.collections = cols;
-    }
-  }
-
   const caps = homestead.ai.capabilities();
   if (!caps || !caps.available || (caps.tiers && caps.tiers.vision === false)) {
-    if (matchedRule && matchedRule.assign_doc_type && DOC_TYPES.includes(matchedRule.assign_doc_type)) {
-      prePatch.doc_type = matchedRule.assign_doc_type;
-      prePatch.parse_status = "parsed";
-    }
     if (Object.keys(prePatch).length > 0) {
       homestead.records.update(doc.path, prePatch);
     }
     return { skipped: "ai_unavailable", path: doc.path };
   }
 
-  const ruleDocType =
-    matchedRule && matchedRule.assign_doc_type && DOC_TYPES.includes(matchedRule.assign_doc_type)
-      ? matchedRule.assign_doc_type
-      : null;
-  const effectiveForced = forcedType && DOC_TYPES.includes(forcedType) ? forcedType : ruleDocType;
+  const effectiveForced = forcedType && DOC_TYPES.includes(forcedType) ? forcedType : null;
   const typeHint = effectiveForced
     ? `Treat this document as doc_type "${effectiveForced}".`
     : `Choose the best doc_type from: ${DOC_TYPES.join(", ")}.`;
   const textSnippet = extractedText ? `\n\nExtracted text preview:\n${extractedText.slice(0, 4000)}` : "";
-  const extraHint = matchedRule && matchedRule.extraction_prompt ? `\nHousehold rule hint: ${matchedRule.extraction_prompt}` : "";
 
   const extracted = homestead.ai.extract({
     tier: "vision",
@@ -166,7 +84,7 @@ function run(event) {
       "Extract structured metadata accurately without inventing numbers. " +
       "If there is a renewal date, expiration date, or payment due date, populate action_date (YYYY-MM-DD), action_kind, and action_summary. " +
       "For medical receipts, set category to one of Medical, Dental, Vision, or Rx.",
-    prompt: `${typeHint} Extract the title, summary, and any matching fields from this document.${extraHint}${textSnippet}`,
+    prompt: `${typeHint} Extract the title, summary, and any matching fields from this document.${textSnippet}`,
     schema: {
       type: "object",
       required: ["doc_type", "confidence"],
@@ -262,13 +180,6 @@ function run(event) {
   }
 
   homestead.records.update(doc.path, patch);
-  fulfillExpectedDocuments(
-    doc.path,
-    matchedType,
-    patch.merchant_or_org || doc.merchant_or_org,
-    patch.tax_year || doc.tax_year,
-    patch.document_date || doc.document_date,
-  );
   homestead.log(`Classified ${doc.path} as ${matchedType} (${Math.round(confidence * 100)}%)`);
   return {
     path: doc.path,

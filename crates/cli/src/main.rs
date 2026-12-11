@@ -75,7 +75,6 @@ fn main() {
                     | "--summary"
                     | "--path"
                     | "--out"
-                    | "--kind"
             ) {
                 skip = true;
                 continue;
@@ -126,17 +125,13 @@ fn main() {
             let id = positional
                 .get(1)
                 .unwrap_or_else(|| fail("new needs an id, like chores"));
-            let root = if flag("--kind").as_deref() == Some("source") {
-                homestead_cli::new_source(&PathBuf::from("."), id)
-            } else {
-                match (flag("--from"), flag("--template")) {
-                    (Some(example), _) => new_from_example(&PathBuf::from("."), id, &example),
-                    (None, Some(t)) if t == "react" => new_react_app(&PathBuf::from("."), id),
-                    (None, Some(other)) => {
-                        fail(format!("unknown template \"{other}\"; supported: react"))
-                    }
-                    (None, None) => new_app(&PathBuf::from("."), id),
+            let root = match (flag("--from"), flag("--template")) {
+                (Some(example), _) => new_from_example(&PathBuf::from("."), id, &example),
+                (None, Some(t)) if t == "react" => new_react_app(&PathBuf::from("."), id),
+                (None, Some(other)) => {
+                    fail(format!("unknown template \"{other}\"; supported: react"))
                 }
+                (None, None) => new_app(&PathBuf::from("."), id),
             }
             .unwrap_or_else(|e| fail(e));
             println!("Made {}. Next: cd {id} && homestead validate", root.display());

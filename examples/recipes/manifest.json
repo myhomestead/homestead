@@ -120,15 +120,6 @@
       "id": "add-to-groceries",
       "file": "handlers/add-to-groceries.js",
       "from_pages": true
-    },
-    {
-      "id": "inbox",
-      "file": "handlers/inbox.js",
-      "inbox": {
-        "description": "Cooking recipes pasted as text, recipe URLs, or cookbook/screenshot photos",
-        "mime_types": ["text/*", "image/*"],
-        "examples": ["Pasta Carbonara ingredients: 1 lb spaghetti, 4 eggs...", "cookbook-page.jpg"]
-      }
     }
   ]
 }

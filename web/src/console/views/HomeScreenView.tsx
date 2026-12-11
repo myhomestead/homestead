@@ -31,7 +31,6 @@ import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
 import { CommandPalette } from "../components/CommandPalette";
 import { DevicePairingBar } from "../components/DevicePairingBar";
-import { InboxBar } from "../components/InboxBar";
 import { bestPhoneInvite } from "../components/InviteCard";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 import { promptForAgentTask } from "../components/WishForAppCard";
@@ -954,9 +953,6 @@ export function HomeScreenView() {
               )}
             </div>
           </section>
-
-          {/* Universal Household Inbox drop-zone */}
-          <InboxBar />
 
           {/* Home Screen App Launcher Grid */}
           <section aria-label="Apps">

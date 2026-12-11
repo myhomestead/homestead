@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   Bot,
-  Cable,
   Database,
   DoorOpen,
   FileText,
@@ -185,15 +184,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
               >
                 <LayoutGrid className="mr-2 size-4" />
                 Apps &amp; Catalog
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/sources");
-                }}
-              >
-                <Cable className="mr-2 size-4" />
-                Sources &amp; Pipelines
               </CommandItem>
               <CommandItem
                 onSelect={() => {

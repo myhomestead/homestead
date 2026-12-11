@@ -187,11 +187,6 @@ pub struct Store {
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
     /// In-memory cache of cloud AI secrets (also used for `open_in_memory`).
     pub(crate) ai_secrets: Mutex<crate::ai::AiSecrets>,
-    /// Optional local `0o600` sidecar file (`<db>.source-secrets`) holding
-    /// ingestion pipeline credentials strictly outside SQLite and `blob_dir`.
-    pub(crate) source_secret_path: Option<std::path::PathBuf>,
-    /// In-memory cache of source secrets (also used for `open_in_memory`).
-    pub(crate) source_secrets: Mutex<crate::ingest::SourceSecretsStore>,
 }
 
 
@@ -224,13 +219,11 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::lenses::SCHEMA)?;
     conn.execute_batch(crate::agent_tasks::SCHEMA)?;
     conn.execute_batch(crate::ai::SCHEMA)?;
-    conn.execute_batch(crate::ingest::SCHEMA)?;
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
     conn.execute_batch(crate::connect::SCHEMA)?;
     conn.execute_batch(crate::access::SCHEMA)?;
     conn.execute_batch(crate::search::SCHEMA)?;
-    conn.execute_batch(crate::inbox::SCHEMA)?;
     for (table, column, decl) in [
         ("collections", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
         ("collections", "member_default", "TEXT NOT NULL DEFAULT 'write'"),
@@ -295,15 +288,12 @@ impl Store {
         dir.push(".files");
         let mut secret = path.as_os_str().to_owned();
         secret.push(".ai-secrets");
-        let mut source_secret = path.as_os_str().to_owned();
-        source_secret.push(".source-secrets");
         Self::init(
             Connection::open(path)?,
             dir.into(),
             default_apps_dir,
             false,
             Some(secret.into()),
-            Some(source_secret.into()),
         )
     }
 
@@ -312,7 +302,7 @@ impl Store {
         let id = ids::random(12);
         let dir = std::env::temp_dir().join(format!("homestead-{id}"));
         let apps = std::env::temp_dir().join(format!("homestead-apps-{id}"));
-        Self::init(Connection::open_in_memory()?, dir, apps, true, None, None)
+        Self::init(Connection::open_in_memory()?, dir, apps, true, None)
     }
 
     fn init(
@@ -321,7 +311,6 @@ impl Store {
         default_apps_dir: std::path::PathBuf,
         ephemeral_apps: bool,
         ai_secret_path: Option<std::path::PathBuf>,
-        source_secret_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(&blob_dir)
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
@@ -342,10 +331,6 @@ impl Store {
             .as_deref()
             .map(crate::ai::read_secrets_file)
             .unwrap_or_default();
-        let initial_source_secrets = source_secret_path
-            .as_deref()
-            .map(crate::ingest::read_source_secrets_file)
-            .unwrap_or_default();
         let store = Store {
             conn: Mutex::new(conn),
             blob_dir,
@@ -354,8 +339,6 @@ impl Store {
             ephemeral_apps,
             ai_secret_path,
             ai_secrets: Mutex::new(initial_secrets),
-            source_secret_path,
-            source_secrets: Mutex::new(initial_source_secrets),
         };
         if !ephemeral_apps {
             store.ensure_apps_on_disk()?;

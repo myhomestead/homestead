@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  CheckCircle2,
   Copy,
   Download,
-  FolderInput,
   FolderOpen,
   HardDrive,
   KeyRound,
@@ -22,7 +20,6 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -51,12 +48,6 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [displayName, setDisplayName] = useState("");
   const [savingName, setSavingName] = useState(false);
 
-  // Watched Inbox Folder
-  const [watchEnabled, setWatchEnabled] = useState(false);
-  const [watchPath, setWatchPath] = useState("");
-  const [folderExists, setFolderExists] = useState(false);
-  const [savingInbox, setSavingInbox] = useState(false);
-
   // Live Apps Folder (on-disk editing + Agent Skills)
   const [appStorageSettings, setAppStorageSettings] = useState<any>(null);
   const [appStorageFolder, setAppStorageFolder] = useState("");
@@ -75,18 +66,12 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [events, setEvents] = useState<any[]>([]);
 
   const load = useCallback(async () => {
-    const [inboxRes, appStorageRes, bkSettings, bkList, evRes] = await Promise.all([
-      api<any>("GET", "homestead/inbox-settings").catch(() => null),
+    const [appStorageRes, bkSettings, bkList, evRes] = await Promise.all([
       api<any>("GET", "homestead/app-storage-settings").catch(() => null),
       api<any>("GET", "homestead/backup-settings").catch(() => null),
       api<{ results?: any[]; repo?: any }>("GET", "backups").catch(() => ({ results: [], repo: null })),
       api<{ results?: any[] }>("GET", "auth-events").catch(() => ({ results: [] })),
     ]);
-    if (inboxRes) {
-      setWatchEnabled(Boolean(inboxRes.watched_folder_enabled));
-      setWatchPath(inboxRes.watched_folder_path || "");
-      setFolderExists(Boolean(inboxRes.folder_exists));
-    }
     if (appStorageRes) {
       setAppStorageSettings(appStorageRes);
       setAppStorageFolder(appStorageRes.folder || "");
@@ -121,22 +106,6 @@ export function SettingsView({ query: _query }: { query?: string }) {
       toast.error(err?.message || "Could not save name");
     } finally {
       setSavingName(false);
-    }
-  };
-
-  const saveInboxSettings = async () => {
-    setSavingInbox(true);
-    try {
-      const res = await api<any>("PATCH", "homestead/inbox-settings", {
-        watched_folder_enabled: watchEnabled,
-        watched_folder_path: watchPath.trim(),
-      });
-      setFolderExists(Boolean(res?.folder_exists));
-      toast.success("Saved Watched Inbox Folder settings");
-    } catch (err: any) {
-      toast.error(err?.message || "Could not save watched folder");
-    } finally {
-      setSavingInbox(false);
     }
   };
 
@@ -176,8 +145,6 @@ export function SettingsView({ query: _query }: { query?: string }) {
     }
   };
 
-  const origin = (homestead?.origin as string) || window.location.origin;
-
   if (loading) {
     return (
       <div className="space-y-4">
@@ -191,78 +158,10 @@ export function SettingsView({ query: _query }: { query?: string }) {
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        description="Configure your local Watched Inbox Folder, encrypted backups, Homestead identity, and security audit log. AI & MCP live under AI & Agents; Tailscale & Cloudflare live under Remote Access."
+        description="Configure your apps folder, encrypted backups, Homestead identity, and security audit log. AI & MCP live under AI & Agents; remote access lives under Remote Access."
       />
 
-      {/* 1. Watched Inbox Folder & iOS Shortcut */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center gap-2">
-            <FolderInput className="size-4 text-primary" />
-            <CardTitle className="text-base">Universal Inbox &amp; Local Watched Folder</CardTitle>
-          </div>
-          <CardDescription>
-            Drop PDFs, scanned bills, or photos into a local folder (such as an iCloud Drive folder)
-            and Homestead automatically ingests, routes, and moves processed files into{" "}
-            <code>Processed/</code>.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="flex items-center gap-2.5">
-            <Checkbox
-              id="watch-enabled"
-              checked={watchEnabled}
-              onCheckedChange={(v) => setWatchEnabled(Boolean(v))}
-            />
-            <Label htmlFor="watch-enabled" className="cursor-pointer text-sm">
-              Watch a local folder for incoming files
-            </Label>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Input
-              value={watchPath}
-              onChange={(e) => setWatchPath(e.target.value)}
-              placeholder="/Users/you/Documents/Homestead Inbox"
-              className="flex-1 min-w-[260px]"
-            />
-            <Button type="button" disabled={savingInbox} onClick={saveInboxSettings}>
-              <Save className="mr-1.5 size-4" />
-              {savingInbox ? "Saving…" : "Save folder"}
-            </Button>
-          </div>
-          {watchEnabled && folderExists && (
-            <p className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400">
-              <CheckCircle2 className="size-3.5" />
-              Watching folder every 5 seconds — processed files move to <code>Processed/</code>.
-            </p>
-          )}
-          <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs space-y-1.5">
-            <div className="font-medium text-foreground">iOS Share Sheet / Apple Shortcut endpoint</div>
-            <p className="text-muted-foreground">
-              Send any PDF, photo, or URL from an Apple Shortcut with a <code>POST</code> request:
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <code className="rounded bg-background px-2 py-1 font-mono text-[11px]">
-                POST {origin.replace(/\/$/, "")}/v1/inbox?file_name=scan.pdf&amp;source=shortcut
-              </code>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 text-xs"
-                onClick={() =>
-                  copyText(`${origin.replace(/\/$/, "")}/v1/inbox?source=shortcut`, "Inbox URL copied")
-                }
-              >
-                <Copy className="mr-1 size-3" />
-                Copy URL
-              </Button>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 1b. Live Apps Folder */}
+      {/* 1. Live Apps Folder */}
       {appStorageSettings && (
         <Card>
           <CardHeader>

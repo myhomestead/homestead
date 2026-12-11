@@ -369,26 +369,6 @@ pub struct Pages {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct InboxTrigger {
-    /// Plain-English description of what incoming items this handler accepts.
-    pub description: String,
-    /// Optional MIME patterns (e.g. `"application/pdf"`, `"image/*"`, `"text/*"`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mime_types: Vec<String>,
-    /// Optional short example phrases or filenames to guide AI routing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub examples: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct IntakeConfig {
-    /// Envelope kinds this intake handler accepts (e.g. `"file"`, `"email"`).
-    pub accepts: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct Handler {
     pub id: String,
     pub file: String,
@@ -400,12 +380,6 @@ pub struct Handler {
     /// Whether the app's pages may run it for the signed-in person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_pages: bool,
-    /// Optional declarative participation in the Universal Household Inbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inbox: Option<InboxTrigger>,
-    /// Optional ingestion intake declaration so pipelines can deliver items here.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub intake: Option<IntakeConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -582,49 +556,6 @@ impl Manifest {
             if let Some(s) = &h.schedule {
                 parse_schedule(s)?;
             }
-            if let Some(inbox) = &h.inbox {
-                let desc = inbox.description.trim();
-                if desc.is_empty() || desc.chars().count() > 400 {
-                    return Err(Error::invalid(format!(
-                        "handler {} inbox.description must be 1-400 characters",
-                        h.id
-                    )));
-                }
-                if inbox.mime_types.len() > 16 {
-                    return Err(Error::invalid(format!(
-                        "handler {} inbox.mime_types may have at most 16 entries",
-                        h.id
-                    )));
-                }
-                for mt in &inbox.mime_types {
-                    let valid = mt.contains('/')
-                        && !mt.trim().is_empty()
-                        && mt.len() <= 80
-                        && mt
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "/*-+.".contains(c));
-                    if !valid {
-                        return Err(Error::invalid(format!(
-                            "handler {} inbox.mime_types entry \"{mt}\" is invalid",
-                            h.id
-                        )));
-                    }
-                }
-                if inbox.examples.len() > 10 {
-                    return Err(Error::invalid(format!(
-                        "handler {} inbox.examples may have at most 10 entries",
-                        h.id
-                    )));
-                }
-                for ex in &inbox.examples {
-                    if ex.trim().is_empty() || ex.chars().count() > 160 {
-                        return Err(Error::invalid(format!(
-                            "handler {} inbox.examples entries must be 1-160 characters",
-                            h.id
-                        )));
-                    }
-                }
-            }
             for t in &h.triggers {
                 if !schema::is_valid_collection_ref(&t.collection) {
                     return Err(Error::invalid(format!(
@@ -651,35 +582,6 @@ impl Manifest {
                         "handler {} triggers on {} but the app has no permission for it",
                         h.id, t.collection
                     )));
-                }
-            }
-            if let Some(intake) = &h.intake {
-                if intake.accepts.is_empty() {
-                    return Err(Error::invalid(format!(
-                        "handler {} intake.accepts must list at least one kind",
-                        h.id
-                    )));
-                }
-                let mut seen_kinds = BTreeSet::new();
-                for kind in &intake.accepts {
-                    let valid = !kind.is_empty()
-                        && kind.len() <= 32
-                        && kind.starts_with(|c: char| c.is_ascii_lowercase())
-                        && kind
-                            .chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
-                    if !valid {
-                        return Err(Error::invalid(format!(
-                            "handler {} intake kind \"{kind}\" must be 1-32 lowercase letters, digits, _ or - starting with a letter",
-                            h.id
-                        )));
-                    }
-                    if !seen_kinds.insert(kind.as_str()) {
-                        return Err(Error::invalid(format!(
-                            "handler {} intake.accepts lists \"{kind}\" more than once",
-                            h.id
-                        )));
-                    }
                 }
             }
         }
@@ -796,13 +698,6 @@ impl Manifest {
                         .map(|o| format!("{o}d"))
                         .collect::<Vec<_>>()
                         .join(" or ")
-                ));
-            }
-            if let Some(intake) = &h.intake {
-                out.push(format!(
-                    "Receive imported {} items via \"{}\"",
-                    intake.accepts.join(" or "),
-                    h.id
                 ));
             }
         }
@@ -1075,12 +970,6 @@ impl Store {
             params![b64(key.as_bytes())],
         )?;
         Ok(key)
-    }
-
-    /// Signs a canonical bundle digest with this Homestead's Ed25519 key.
-    pub(crate) fn sign_bundle_digest(&self, digest: &str) -> Result<String> {
-        let key = self.signing_key()?;
-        Ok(b64(key.sign(digest.as_bytes()).to_bytes().as_slice()))
     }
 
     /// The public key browsers use to check app code, as base64.
