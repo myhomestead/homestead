@@ -164,16 +164,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 }}
               >
                 <LayoutDashboard className="mr-2 size-4" />
-                Admin Overview
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/data");
-                }}
-              >
-                <Database className="mr-2 size-4" />
-                Data &amp; Mesh
+                Home
               </CommandItem>
               <CommandItem
                 onSelect={() => {
@@ -182,16 +173,16 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 }}
               >
                 <LayoutGrid className="mr-2 size-4" />
-                Apps &amp; Catalog
+                Apps &amp; Registry
               </CommandItem>
               <CommandItem
                 onSelect={() => {
                   onOpenChange(false);
-                  navigate("#/ai");
+                  navigate("#/data");
                 }}
               >
-                <Bot className="mr-2 size-4" />
-                AI &amp; Agents
+                <Database className="mr-2 size-4" />
+                Data
               </CommandItem>
               <CommandItem
                 onSelect={() => {
@@ -200,7 +191,16 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 }}
               >
                 <Users className="mr-2 size-4" />
-                People and sharing
+                People &amp; Invites
+              </CommandItem>
+              <CommandItem
+                onSelect={() => {
+                  onOpenChange(false);
+                  navigate("#/ai");
+                }}
+              >
+                <Bot className="mr-2 size-4" />
+                AI &amp; MCP
               </CommandItem>
               <CommandItem
                 onSelect={() => {
@@ -209,7 +209,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 }}
               >
                 <DoorOpen className="mr-2 size-4" />
-                Front door &amp; remote access
+                Remote Access
               </CommandItem>
               <CommandItem
                 onSelect={() => {

@@ -2820,7 +2820,7 @@ async fn agents_get_the_guide_examples_resources_and_prompts() {
 
     let (err, guide) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err);
-    assert!(guide.as_str().unwrap().contains("Before you propose"));
+    assert!(guide.as_str().unwrap().contains("Before you deploy"));
     let (_, reference) = tool(&hub, &agent, "read_docs", json!({"topic": "reference"})).await;
     assert!(reference.as_str().unwrap().contains("## Manifest"));
 
@@ -7773,8 +7773,7 @@ async fn sandbox_ai_stub_and_live_five_call_cap_with_blob_isolation() {
             let mut tmp = [0u8; 4096];
             let mut header_end = None;
             let mut content_len = 0usize;
-            loop {
-                let Ok(k) = stream.read(&mut tmp) else { break };
+            while let Ok(k) = stream.read(&mut tmp) {
                 if k == 0 {
                     break;
                 }

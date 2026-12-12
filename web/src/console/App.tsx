@@ -4,7 +4,6 @@ import { HomesteadProvider, useHomestead } from "./context/HomesteadContext";
 import { ConsoleShell } from "./components/ConsoleShell";
 import { SetupView } from "./views/SetupView";
 import { SignInView, safeSignInNext } from "./views/SignInView";
-import { WelcomeWizardView, wizardIsActive } from "./views/WelcomeWizardView";
 import { HomeView } from "./views/HomeView";
 import { DataExplorerView } from "./views/DataExplorerView";
 import { CollectionView } from "./views/CollectionView";
@@ -39,11 +38,7 @@ function takeFragment() {
     route: params.get("route"),
   };
   if (out.setup || out.local || out.step || out.restore || out.route) {
-    const dest = out.step
-      ? `#/welcome?step=${encodeURIComponent(out.step)}`
-      : out.route && out.route.startsWith("/")
-        ? `#${out.route}`
-        : "#/";
+    const dest = out.route && out.route.startsWith("/") ? `#${out.route}` : "#/";
     window.history.replaceState(null, "", window.location.pathname + dest);
   }
   return out;
@@ -66,12 +61,10 @@ function ConsoleRouter() {
     setBootError("");
     const f = takeFragment();
     setFrag(f);
-    if (f.step) {
-      navigate(`#/welcome?step=${encodeURIComponent(f.step)}`);
-    } else if (f.route && f.route.startsWith("/")) {
+    if (f.route && f.route.startsWith("/")) {
       navigate(`#${f.route}`);
-    } else if (f.setup || f.local || f.restore) {
-      navigate("#/");
+    } else if (f.setup || f.local || f.restore || f.step) {
+      navigate("#/admin");
     }
     try {
       const hs = await refreshHomestead();
@@ -99,12 +92,6 @@ function ConsoleRouter() {
     const next = safeSignInNext(hash);
     if (next) {
       window.location.replace(next);
-    }
-  }, [me, hash]);
-
-  useEffect(() => {
-    if (me?.role === "admin" && wizardIsActive() && (!hash || hash === "#" || hash === "#/")) {
-      window.location.hash = "#/welcome";
     }
   }, [me, hash]);
 
@@ -189,8 +176,6 @@ function ConsoleRouter() {
     return <HomeScreenView />;
   }
 
-  const hideChrome = path === "/welcome" || path.startsWith("/welcome?");
-
   let content = (
     <div className="space-y-2 py-8">
       <h1 className="text-2xl font-semibold">Not found</h1>
@@ -199,17 +184,15 @@ function ConsoleRouter() {
           Go to Home Screen
         </a>
         <a href="#/admin" className="text-primary underline underline-offset-4">
-          Go to Admin Overview
+          Go to Admin Home
         </a>
       </p>
     </div>
   );
 
   let m: RegExpMatchArray | null;
-  if (path === "/admin") {
+  if (path === "/admin" || path === "/welcome" || path.startsWith("/welcome?")) {
     content = <HomeView />;
-  } else if ((m = path.match(/^\/welcome(?:\?(.*))?$/))) {
-    content = <WelcomeWizardView query={m[1]} />;
   } else if (path === "/data") {
     content = <DataExplorerView />;
   } else if ((m = path.match(/^\/c\/([a-z_-]+)$/))) {
@@ -232,7 +215,7 @@ function ConsoleRouter() {
     content = <FrontDoorView query={m[1]} />;
   }
 
-  return <ConsoleShell hideChrome={hideChrome}>{content}</ConsoleShell>;
+  return <ConsoleShell>{content}</ConsoleShell>;
 }
 
 export function App() {

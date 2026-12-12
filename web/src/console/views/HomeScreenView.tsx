@@ -216,7 +216,7 @@ interface AccountSheetProps {
 }
 
 function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps) {
-  const { homestead, me, badges, navigate, signOut } = useHomestead();
+  const { homestead, me, navigate, signOut } = useHomestead();
   const [scheme, setSchemeState] = useState<ColorSchemeMode>(() => getColorScheme());
   const [addingPasskey, setAddingPasskey] = useState(false);
   const [passkeyMsg, setPasskeyMsg] = useState("");
@@ -227,7 +227,6 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
   const [connsLoaded, setConnsLoaded] = useState(false);
 
   const isAdmin = me?.role === "admin";
-  const adminBadgeCount = (badges.proposals || 0) + (badges.approvals || 0);
   const personId = String(me?.principal || "").replace(/^people\//, "");
   const who = me?.display_name || personId || "You";
   const roleLabel = isAdmin ? "Admin" : isGuest ? "Guest" : "Family member";
@@ -314,11 +313,6 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
                   <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
                     <SlidersHorizontal className="size-4 text-primary" />
                     <span>Admin Console</span>
-                    {adminBadgeCount > 0 && (
-                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px] tabular-nums">
-                        {adminBadgeCount}
-                      </Badge>
-                    )}
                   </div>
                   <p className="mt-0.5 text-[13px] text-muted-foreground">
                     Manage apps, people, data, backups, and settings.
@@ -549,9 +543,8 @@ interface HomeTopBarProps {
 }
 
 function HomeTopBar({ onOpenAccount, onOpenQuickJump }: HomeTopBarProps) {
-  const { homestead, me, badges } = useHomestead();
+  const { homestead, me } = useHomestead();
   const isAdmin = me?.role === "admin";
-  const adminBadgeCount = (badges.proposals || 0) + (badges.approvals || 0);
   const personId = String(me?.principal || "").replace(/^people\//, "");
   const who = me?.display_name || personId || "Account";
   const firstName = who.split(/\s+/)[0] || who;
@@ -603,11 +596,6 @@ function HomeTopBar({ onOpenAccount, onOpenQuickJump }: HomeTopBarProps) {
               <a href="#/admin">
                 <SlidersHorizontal className="size-3.5 text-primary" />
                 <span>Admin</span>
-                {adminBadgeCount > 0 && (
-                  <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold text-primary-foreground tabular-nums">
-                    {adminBadgeCount}
-                  </span>
-                )}
               </a>
             </Button>
           )}

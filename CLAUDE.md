@@ -7,14 +7,16 @@
 - `people` (and `blobs` for files) are the only built-in platform primitives in
   `crates/core/src/schema.rs`. Never add hardcoded domain types or starter
   schema templates; apps declare their own `collections` (stored dynamically in
-  SQLite) and mesh via `app_collection_bindings` (`crates/core/src/bindings.rs`).
-  Keep app-specific annotations and unmapped spillover fields under `ext.<app>`,
-  never at the top level of another collection.
+  SQLite) and extend existing collections safely via additive fields or
+  `ext.<app>` (never writing unowned top-level fields on another collection).
 - Every write goes through `Store` so it lands in the `changes` log.
 - User-facing text says "your Homestead," "invite" and "front door," never
   "hub." Code and docs say "hub" and "relay." Never show trusted/verified/unverified
   app badges in user-facing UI.
-- Before committing, run `cargo test`, `cargo clippy --all-targets -- -D warnings`,
-  `node --check` on modified JavaScript files, and (on macOS when changing
+- Before committing, run `cargo test --workspace`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `npm --prefix web run typecheck && npm --prefix web run build`,
+  `npm --prefix sdk/js test && make lint-js`,
+  `cargo run -p homestead-cli -- registry validate`, and (on macOS when changing
   `desktop-macos/` or hub API shapes) `swift build --package-path desktop-macos`
   and `swift test --package-path desktop-macos`.

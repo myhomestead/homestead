@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Bot, Database, Download, GitBranch, Inbox, Layers, Search } from "lucide-react";
+import { Bot, Database, Download, GitBranch, Layers, Search } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { collectionIcon, title, words } from "@/lib/format";
@@ -100,7 +100,7 @@ export function DataExplorerView() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Data & Mesh"
+        title="Data"
         description={
           loading
             ? "Loading your household vault…"
@@ -114,15 +114,15 @@ export function DataExplorerView() {
         }
       />
 
-      <Tabs defaultValue="mesh" className="space-y-4">
+      <Tabs defaultValue="collections" className="space-y-4">
         <TabsList>
-          <TabsTrigger value="mesh" className="gap-1.5">
-            <GitBranch className="size-3.5" />
-            Mesh Overview
-          </TabsTrigger>
           <TabsTrigger value="collections" className="gap-1.5">
             <Database className="size-3.5" />
             Collections ({ordered.length})
+          </TabsTrigger>
+          <TabsTrigger value="mesh" className="gap-1.5">
+            <GitBranch className="size-3.5" />
+            Apps &amp; Access
           </TabsTrigger>
         </TabsList>
 
@@ -160,10 +160,6 @@ export function DataExplorerView() {
                         <div className="flex items-center gap-1.5">
                           <Badge variant="secondary" className="text-[11px] font-normal">
                             {c.record_count} {c.record_count === 1 ? "item" : "items"}
-                          </Badge>
-                          <Badge variant="outline" className="text-[11px] font-normal">
-                            v{c.schema_version}
-                            {c.lens_count > 0 ? ` · ${c.lens_count} lens` : ""}
                           </Badge>
                         </div>
                       </div>
@@ -219,22 +215,14 @@ export function DataExplorerView() {
                 ))}
               </div>
 
-              {meshApps.some((a) => a.triggers?.length > 0 || a.inbox_handlers?.length > 0) && (
+              {meshApps.some((a) => a.triggers?.length > 0) && (
                 <Card>
                   <CardHeader className="pb-2">
-                    <CardTitle className="text-sm">Active Automations (Bridges &amp; Inbox)</CardTitle>
+                    <CardTitle className="text-sm">Active Triggers</CardTitle>
                   </CardHeader>
                   <CardContent className="space-y-2 text-xs">
                     {meshApps.map((a) => (
                       <div key={a.id} className="space-y-1">
-                        {a.inbox_handlers?.map((ih: any) => (
-                          <div key={`${a.id}-${ih.handler}`} className="flex items-center gap-2 text-foreground">
-                            <Inbox className="size-3.5 text-primary" />
-                            <span>
-                              <strong>Inbox</strong> → <strong>{a.display_name}</strong> ({ih.description})
-                            </span>
-                          </div>
-                        ))}
                         {a.triggers?.map((tr: any, idx: number) => (
                           <div key={`${a.id}-tr-${idx}`} className="flex items-center gap-2 text-foreground">
                             <GitBranch className="size-3.5 text-primary" />

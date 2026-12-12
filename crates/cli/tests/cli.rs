@@ -72,8 +72,8 @@ async fn new_dev_run_and_deploy() {
         assert!(new_app(&dir, "Bad_Id").is_err());
 
         let agents = std::fs::read_to_string(app.join("AGENTS.md")).unwrap();
-        assert!(agents.contains("homestead dev") && agents.contains("## Rules that save you a rejected proposal"));
-        assert!(agents.contains("## Patterns") && !agents.contains("## Before you propose"));
+        assert!(agents.contains("homestead dev") && agents.contains("## Rules for clean, safe apps"));
+        assert!(agents.contains("## Patterns") && !agents.contains("## Before you deploy"));
         assert_eq!(std::fs::read_to_string(app.join("CLAUDE.md")).unwrap(), "@AGENTS.md\n");
 
         let files = read_bundle(&app).unwrap();

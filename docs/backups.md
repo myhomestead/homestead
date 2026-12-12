@@ -26,22 +26,21 @@ See `crates/core/src/backup.rs` for the format.
 
 - **Deduplicated mode (default, `blob_mode: "deduplicated"`):** each daily
   `.hsbackup` snapshot holds only the encrypted SQLite database (`VACUUM INTO`)
-  and blob manifest, while every photo or file is encrypted **once** into
+  and blob manifest, while every file is encrypted **once** into
   `<folder>/blobs/<2-hex>/<hmac>.hsblob` (keyed HMAC filenames prevent leaking
-  content hashes to cloud folders). Unchanged photos are never rewritten or
-  re-uploaded, regenerable thumbnail caches (`.variants/`) are excluded, and
-  pruning old snapshots automatically garbage-collects unreferenced `.hsblob`
-  files once no retained snapshot needs them.
+  content hashes to cloud folders). Unchanged files are never rewritten or
+  re-uploaded, and pruning old snapshots automatically garbage-collects
+  unreferenced `.hsblob` files once no retained snapshot needs them.
 - **Database-only mode (`blob_mode: "db_only"`):** optional setting for tight
   cloud quotas — daily `.hsbackup` snapshots contain only the encrypted
-  database (records, settings, apps, and people) without copying media blobs.
+  database (records, settings, apps, and people) without copying file blobs.
 - **When:** once a day while the hub runs, starting an hour after it
   starts. `POST /v1/homestead:backup` backs up right away.
 - **How many:** it keeps the newest 14 (`keep`, 1-365).
 - **Where:** `<db>.backups` by default. `PATCH /v1/homestead/backup-settings
   {"folder": "/Volumes/Backup", "blob_mode": "deduplicated"}` changes it. Any
-  folder works, including a cloud-synced one, since it only ever holds
-  ciphertext.
+  folder works, including a cloud-synced one (iCloud Drive, Dropbox, Google
+  Drive, OneDrive), since it only ever holds ciphertext.
 - `GET /v1/backups` lists snapshots along with deduplicated repository storage
   stats (`repo`).
 - `GET /v1/backups/{name}:download` streams a self-contained portable
@@ -50,16 +49,16 @@ See `crates/core/src/backup.rs` for the format.
 - `POST /v1/homestead:verifyBackup` checks the latest backup header, or with
   `recovery_key` decrypts the database (`PRAGMA integrity_check`) and verifies
   the AEAD tag and SHA-256 of every referenced deduplicated blob without
-  writing media to temp disk.
+  writing files to temp disk.
 - If a nightly backup fails, admins get a note.
 
 ## Moving to a new computer
 
-1. Install the desktop app on the new computer and open it. It opens on the
-   setup screen.
+1. Install the macOS desktop app (or `homestead-hub`) on the new computer and
+   open it. It opens on the setup screen.
 2. Choose **Restore a backup**, pick either your **Homestead Backups folder**
    (calls `POST /v1/homestead:restoreFromFolder`, local-only, restoring
-   deduplicated photos directly from disk) or a portable `.hsbackup` file
+   deduplicated files directly from disk) or a portable `.hsbackup` file
    (calls `POST /v1/homestead:restore`), and enter the recovery key. Both work
    only before setup.
 3. Everything comes back: records, files, apps, shares, people and their
@@ -71,13 +70,14 @@ Without the desktop app:
 
 Passkeys are tied to the address they were made at. If the new computer
 serves the Homestead at a different address, sign in with the recovery key
-or local sign-in and add new passkeys. Through the front door, the address
+or local sign-in and add new passkeys. Through a front door, the address
 stays the same.
 
-## Sync for native apps
+## Change feed & offline sync
 
 `GET /v1/changes` is a feed of changes since a cursor, filtered to what the
-caller may see. See `docs/apps.md`.
+caller may see. The offline-first Web SDK uses it for live updates and
+reconnecting offline edits. See `docs/apps.md`.
 
 ## The access log
 
@@ -88,8 +88,7 @@ are in `GET /v1/auth-events`.
 
 ## Not done yet
 
-- Copying backups off-site on their own, for example to a family member's
-  Homestead.
+- Copying backups off-site peer-to-peer to another family member's Homestead.
 - Restoring one record or file from a backup. For now it's all or nothing;
   undo and revisions cover most mistakes.
 - Choosing what time of day backups run.
