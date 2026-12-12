@@ -42,46 +42,39 @@ data — with zero cloud databases, zero silos, and 1-click Undo.
 
 ## Quick Start
 
-### 1. Run Homestead at home (macOS menu-bar app — recommended)
+### 1. Run Homestead via the CLI (macOS & Linux — recommended)
 
-1. Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
-   [`desktop-macos/`](desktop-macos/README.md)).
-2. Open **Homestead**. It runs quietly in your menu bar and opens the Setup
-   Assistant already signed in on your Mac.
-3. Install starter apps from the registry (**Documents**, **Grocery List**,
-   **Recipes**, **Receipts**, **People**), scan the QR code on your partner's
-   phone, and save your encrypted backup recovery key.
+Install the `homestead` CLI and `homestead-hub`, then start your Homestead:
+
+```sh
+cargo install --path crates/hub --path crates/cli
+homestead up --open
+```
+
+Your browser opens a single-screen setup with starter apps (**Documents**,
+**Grocery List**, **Recipes**) and optional sample items pre-selected.
+
+### 2. Or use the macOS menu-bar tray companion
+
+Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
+[`desktop-macos/`](desktop-macos/README.md)). It supervises `homestead-hub` in
+your menu bar with **Start at login**, **Keep Mac awake while plugged in**, and
+a native **Quick Start** window.
+
+### 3. Connect an AI assistant, invite family, or remix an app
+
+```sh
+homestead login --hub http://localhost:8787
+homestead mcp                         # prints Claude Code / Cursor MCP config
+homestead invite Sam                  # prints invite link + terminal QR code
+homestead apps install receipts       # install from the App Registry
+homestead pull documents && cd documents && homestead dev   # live sandbox preview
+homestead deploy                      # install directly onto your Homestead
+homestead backup                      # create an encrypted deduplicated backup
+```
 
 Read the **[Getting Started Guide](docs/getting-started.md)** and
 **[User Guide](docs/guide.md)**.
-
-### 2. Or run from source
-
-```sh
-cargo run -p homestead-hub -- --db homestead.db --listen 0.0.0.0:8787
-```
-
-Open the one-time setup link printed in the terminal to finish setup.
-
-### 3. Connect an AI assistant or build an app
-
-Connect Claude Code, Claude Desktop, Cursor, ChatGPT, or Gemini over MCP (see
-[docs/agents.md](docs/agents.md)):
-
-```sh
-claude mcp add --transport http homestead http://localhost:8787/mcp
-```
-
-Or scaffold a zero-build React + TypeScript app backed by your Homestead using
-the CLI (or copy your live **Backend Prompt** from **AI & MCP**):
-
-```sh
-cargo install --path crates/cli
-homestead login --hub http://localhost:8787
-homestead new chores --template react && cd chores
-homestead dev           # live sandbox preview with sample data
-homestead deploy        # installs directly onto your Homestead
-```
 
 ---
 

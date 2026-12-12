@@ -130,10 +130,3 @@ public struct HubLogsView: View {
         }
     }
 }
-
-#if DEBUG
-#Preview("Hub Logs") {
-    HubLogsView()
-        .environmentObject(AppState.preview(.running))
-}
-#endif

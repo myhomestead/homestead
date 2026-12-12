@@ -106,7 +106,11 @@ final class HubLiveIntegrationTests: XCTestCase {
         let code = try XCTUnwrap(setupCodeBox.get(), "Did not capture Setup code from homestead-hub stdout")
 
         // Complete setup
-        let issued = try await client.completeSetup(setupCode: code, displayName: "Alex Test")
+        let issued = try await client.completeSetup(
+            setupCode: code,
+            displayName: "Alex Test",
+            homesteadName: "Alex's Homestead"
+        )
         XCTAssertFalse(issued.token.isEmpty)
         XCTAssertEqual(issued.principal, "people/alex-test")
 
@@ -116,15 +120,13 @@ final class HubLiveIntegrationTests: XCTestCase {
         let session = try await client.currentSession()
         XCTAssertEqual(session.principal, "people/alex-test")
 
-        // Verify core dashboard & onboarding endpoints decode cleanly against real Rust JSON
+        // Install a starter app, seed sample data, and verify core dashboard endpoints
+        try await client.installRegistryApp(id: "grocery-list")
+        try await client.seedSampleData()
+
         let apps = try await client.listApps()
-        XCTAssertNotNil(apps)
-
-        let invite = try await client.createInvite(person: session.principal)
-        XCTAssertFalse(invite.inviteLink.isEmpty)
-
-        let events = try await client.onboardingEvents()
-        XCTAssertNotNil(events.recentSessions)
+        XCTAssertEqual(apps.count, 1)
+        XCTAssertEqual(apps[0].id, "grocery-list")
 
         let backupSettings = try await client.backupSettings()
         XCTAssertFalse(backupSettings.recoveryKeySet)
@@ -144,7 +146,8 @@ final class HubLiveIntegrationTests: XCTestCase {
         XCTAssertTrue(verify.ok)
 
         let stats = try await client.stats()
-        XCTAssertNotNil(stats.apps)
+        XCTAssertEqual(stats.apps, 1)
+        XCTAssertGreaterThan(stats.sampleDataCount ?? 0, 0)
     }
 
     private func allocateFreeLoopbackPort() throws -> UInt16 {

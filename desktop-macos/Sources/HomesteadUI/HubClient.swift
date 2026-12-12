@@ -31,8 +31,6 @@ public actor HubClient: HubAPI {
         self.bearerToken = token
     }
 
-    // MARK: - Core HTTP
-
     private func request<T: Decodable>(
         _ method: String,
         path: String,
@@ -107,31 +105,6 @@ public actor HubClient: HubAPI {
         return issued
     }
 
-    public func updateHomestead(displayName: String?, emblem: String?, accentColor: String?) async throws -> HomesteadInfo {
-        var body: [String: Any] = [:]
-        if let displayName, !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            body["display_name"] = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if let emblem, !emblem.isEmpty {
-            body["emblem"] = emblem
-        }
-        if let accentColor, !accentColor.isEmpty {
-            body["accent_color"] = accentColor
-        }
-        return try await request("PATCH", path: "/v1/homestead", body: body)
-    }
-
-    public func createAppWish(title: String) async throws {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        _ = try await rawRequest("POST", path: "/v1/agent-tasks", body: [
-            "kind": "build_app",
-            "title": trimmed,
-            "detail": trimmed,
-            "context": ["source": "macos-setup"],
-        ])
-    }
-
     public func localSignIn(localKey: String) async throws -> IssuedToken {
         let issued: IssuedToken = try await request("POST", path: "/v1/sessions:localSignIn", body: [
             "key": localKey,
@@ -157,114 +130,54 @@ public actor HubClient: HubAPI {
         )
     }
 
-    // MARK: - Apps
+    public func restoreBackupFromFolder(folderURL: URL, setupCode: String, recoveryKey: String) async throws {
+        _ = try await rawRequest(
+            "POST",
+            path: "/v1/homestead:restoreFromFolder",
+            body: ["folder": folderURL.path],
+            extraHeaders: [
+                "X-Setup-Code": setupCode,
+                "X-Recovery-Key": recoveryKey,
+            ]
+        )
+    }
+
+    // MARK: - Apps & Samples
 
     public func listApps() async throws -> [InstalledApp] {
         let res: InstalledAppsResponse = try await request("GET", path: "/v1/apps")
         return res.results
     }
 
-    public func listCatalog() async -> [CatalogItem] {
-        if let registry: RegistryResponse = try? await request("GET", path: "/v1/registry"),
-           let apps = registry.apps, !apps.isEmpty {
-            return apps.map { app in
-                let rawURL = app.links?.homepage ?? app.links?.ios ?? app.links?.android
-                return CatalogItem(
-                    id: app.id,
-                    displayName: app.displayName ?? app.id,
-                    summary: app.summary ?? "",
-                    isNative: app.kind == "native",
-                    externalURL: rawURL.flatMap(URL.init(string:)),
-                    isFallbackExample: false
-                )
-            }
-        }
-        if let examples: ExamplesResponse = try? await request("GET", path: "/v1/examples") {
-            return examples.results.map { ex in
-                CatalogItem(
-                    id: ex.id,
-                    displayName: ex.displayName,
-                    summary: ex.description ?? "",
-                    isNative: false,
-                    externalURL: nil,
-                    isFallbackExample: true
-                )
-            }
-        }
-        return []
+    public func installRegistryApp(id: String) async throws {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        _ = try await rawRequest("POST", path: "/v1/registry/\(encoded):install", body: [:])
     }
 
-    public func installCatalogItem(_ item: CatalogItem) async throws {
-        if item.isFallbackExample {
-            _ = try await rawRequest("POST", path: "/v1/apps:installExample", body: ["id": item.id])
-        } else {
-            let encoded = item.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.id
-            _ = try await rawRequest("POST", path: "/v1/registry/\(encoded):install", body: [:])
-        }
+    public func seedSampleData() async throws {
+        _ = try await rawRequest("POST", path: "/v1/homestead:seedSampleData", body: [:])
     }
 
-    // MARK: - Phone, Invites & Network
-
-    public func createInvite(person: String) async throws -> InviteResponse {
-        try await request("POST", path: "/v1/invites", body: ["person": person])
+    public func stats() async throws -> HomesteadStats {
+        try await request("GET", path: "/v1/homestead/stats")
     }
 
-    public func createPerson(displayName: String, role: String) async throws -> PersonRecord {
-        let id = Self.idFromName(displayName)
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
-        return try await request("POST", path: "/v1/people?id=\(encoded)", body: [
-            "display_name": displayName,
-            "role": role,
-        ])
-    }
-
-    public func onboardingEvents() async throws -> OnboardingEvents {
-        try await request("GET", path: "/v1/homestead/onboarding-events")
-    }
-
-    public func tailscaleStatus() async throws -> TailscaleStatus {
-        try await request("GET", path: "/v1/homestead/tailscale")
-    }
-
-    public func enableTailscale() async throws {
-        _ = try await rawRequest("POST", path: "/v1/homestead/tailscale:enable", body: [:])
-    }
-
-    public func connectSharedFrontDoor(uri: String, name: String) async throws {
-        _ = try await rawRequest("POST", path: "/v1/homestead/front-door:setUp", body: [
-            "provider": "shared",
-            "connect_uri": uri,
-            "name": name,
-        ])
-    }
-
-    // MARK: - App Storage
-
-    public func appStorageSettings() async throws -> AppStorageSettings {
-        try await request("GET", path: "/v1/homestead/app-storage-settings")
-    }
-
-    public func updateAppStorageSettings(folder: String) async throws -> AppStorageSettings {
-        try await request("PATCH", path: "/v1/homestead/app-storage-settings", body: ["folder": folder])
-    }
-
-    // MARK: - Backups & Recovery
+    // MARK: - Backups & Storage
 
     public func backupSettings() async throws -> BackupSettings {
         try await request("GET", path: "/v1/homestead/backup-settings")
     }
 
+    public func updateBackupSettings(folder: String?, enabled: Bool?) async throws -> BackupSettings {
+        var body: [String: Any] = [:]
+        if let folder { body["folder"] = folder }
+        if let enabled { body["enabled"] = enabled }
+        return try await request("PATCH", path: "/v1/homestead/backup-settings", body: body)
+    }
+
     public func createRecoveryKey() async throws -> String {
         let res: RecoveryKeyResponse = try await request("POST", path: "/v1/homestead:createRecoveryKey", body: [:])
         return res.recoveryKey
-    }
-
-    public func updateBackupSettings(folder: String?, enabled: Bool) async throws -> BackupSettings {
-        var body: [String: Any] = ["enabled": enabled]
-        if let folder, !folder.isEmpty {
-            body["folder"] = folder
-        }
-        return try await request("PATCH", path: "/v1/homestead/backup-settings", body: body)
     }
 
     public func runBackupNow() async throws {
@@ -283,51 +196,30 @@ public actor HubClient: HubAPI {
         return try await request("POST", path: "/v1/homestead:verifyBackup", body: body)
     }
 
-    public func stats() async throws -> HomesteadStats {
-        try await request("GET", path: "/v1/homestead/stats")
-    }
-
-    // MARK: - AI Assistants & OAuth
-
-    public func agentHarnesses() async throws -> AgentHarnessesStatus {
-        try await request("GET", path: "/v1/homestead/agent-harnesses")
-    }
-
-    public func setDefaultAgent(_ agentID: String) async throws -> AgentHarnessesStatus {
-        try await request("PATCH", path: "/v1/homestead/agent-harnesses", body: [
-            "default_agent": agentID,
-        ])
-    }
-
-    public func startChatGptSignIn(forceConsent: Bool = false) async throws -> ChatGptSignInStart {
-        let body: [String: Any] = forceConsent ? ["force_consent": true] : [:]
-        return try await request("POST", path: "/v1/homestead/ai-settings/openai-signin:start", body: body)
-    }
-
-    public func chatGptSignInStatus() async throws -> ChatGptSignInStatus {
-        try await request("GET", path: "/v1/homestead/ai-settings/openai-signin")
+    public func appStorageSettings() async throws -> AppStorageSettings {
+        try await request("GET", path: "/v1/homestead/app-storage-settings")
     }
 
     // MARK: - Helpers
 
     public static func idFromName(_ name: String) -> String {
-        let lowered = name.lowercased()
+        let lower = name.lowercased()
         var out = ""
-        var lastDash = true
-        for scalar in lowered.unicodeScalars {
-            if CharacterSet.alphanumerics.contains(scalar) && scalar.isASCII {
+        var prevDash = false
+        for scalar in lower.unicodeScalars {
+            if (scalar >= "a" && scalar <= "z") || (scalar >= "0" && scalar <= "9") {
                 out.unicodeScalars.append(scalar)
-                lastDash = false
-            } else if !lastDash && !out.isEmpty {
+                prevDash = false
+            } else if !prevDash && !out.isEmpty {
                 out.append("-")
-                lastDash = true
+                prevDash = true
             }
-            if out.count >= 32 { break }
         }
-        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        guard let first = trimmed.first, first.isASCII && first.isLetter else {
-            return "person-\(String(UUID().uuidString.prefix(6)).lowercased())"
+        while out.hasSuffix("-") { out.removeLast() }
+        if out.isEmpty { return "admin" }
+        if let first = out.unicodeScalars.first, !(first >= "a" && first <= "z") {
+            out = "p-\(out)"
         }
-        return trimmed
+        return String(out.prefix(63))
     }
 }

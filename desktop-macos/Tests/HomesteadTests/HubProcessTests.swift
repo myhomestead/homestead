@@ -30,45 +30,18 @@ final class HubProcessTests: XCTestCase {
         try "secret-local-key\n".write(to: proc.localKeyFileURL, atomically: true, encoding: .utf8)
         XCTAssertEqual(proc.consoleURL.absoluteString, "http://localhost:19999/#local=secret-local-key")
         XCTAssertEqual(
-            proc.consoleURL(route: "/proposals").absoluteString,
-            "http://localhost:19999/#local=secret-local-key&route=/proposals"
-        )
-        XCTAssertEqual(
-            proc.setupURL(step: .phone).absoluteString,
-            "http://localhost:19999/#local=secret-local-key&step=phone"
-        )
-        XCTAssertEqual(
-            proc.setupURL(step: .welcome, restore: true).absoluteString,
-            "http://localhost:19999/#local=secret-local-key&restore=1"
+            proc.consoleURL(route: "/settings").absoluteString,
+            "http://localhost:19999/#local=secret-local-key&route=/settings"
         )
     }
 
     func testDevLaunchOptionsParsing() {
-        let empty = DevLaunchOptions.parse(arguments: ["Homestead"], environment: [:])
-        XCTAssertFalse(empty.mockMode)
-        XCTAssertFalse(empty.openSetupOnLaunch)
-        XCTAssertNil(empty.initialSetupStep)
+        let empty = DevLaunchOptions.current(arguments: ["Homestead"])
+        XCTAssertFalse(empty.openQuickStartOnLaunch)
         XCTAssertFalse(empty.openLogsOnLaunch)
 
-        let cli = DevLaunchOptions.parse(
-            arguments: ["Homestead", "--mock-state=phoneConnected", "--step=backups", "--open-logs"],
-            environment: [:]
-        )
-        XCTAssertTrue(cli.mockMode)
-        XCTAssertEqual(cli.mockState, .phoneConnected)
-        XCTAssertTrue(cli.openSetupOnLaunch)
-        XCTAssertEqual(cli.initialSetupStep, .backups)
+        let cli = DevLaunchOptions.current(arguments: ["Homestead", "--open-quickstart", "--open-logs"])
+        XCTAssertTrue(cli.openQuickStartOnLaunch)
         XCTAssertTrue(cli.openLogsOnLaunch)
-
-        let env = DevLaunchOptions.parse(
-            arguments: ["Homestead"],
-            environment: [
-                "HOMESTEAD_MOCK": "1",
-                "HOMESTEAD_SETUP_STEP": "phone",
-            ]
-        )
-        XCTAssertTrue(env.mockMode)
-        XCTAssertTrue(env.openSetupOnLaunch)
-        XCTAssertEqual(env.initialSetupStep, .phone)
     }
 }

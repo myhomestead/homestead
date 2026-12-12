@@ -1,469 +1,198 @@
 import Foundation
 
-// MARK: - Homestead & Auth
+// MARK: - Hub API Models
 
-public struct HomesteadInfo: Codable, Equatable, Sendable {
+public struct HomesteadInfo: Decodable, Sendable, Equatable {
     public let displayName: String?
-    public let emblem: String?
-    public let accentColor: String?
-    public let setupComplete: Bool
-    public let remoteAccess: String?
+    public let origin: String?
     public let lanOrigin: String?
-    public let lanIPOrigin: String?
-    public let lanIP: String?
     public let tailscaleOrigin: String?
-
-    public init(
-        displayName: String?,
-        emblem: String? = nil,
-        accentColor: String? = nil,
-        setupComplete: Bool,
-        remoteAccess: String?,
-        lanOrigin: String?,
-        lanIPOrigin: String?,
-        lanIP: String?,
-        tailscaleOrigin: String?
-    ) {
-        self.displayName = displayName
-        self.emblem = emblem
-        self.accentColor = accentColor
-        self.setupComplete = setupComplete
-        self.remoteAccess = remoteAccess
-        self.lanOrigin = lanOrigin
-        self.lanIPOrigin = lanIPOrigin
-        self.lanIP = lanIP
-        self.tailscaleOrigin = tailscaleOrigin
-    }
+    public let remoteAccess: String?
+    public let setupComplete: Bool
+    public let frontDoor: FrontDoorSummary?
 
     enum CodingKeys: String, CodingKey {
         case displayName = "display_name"
-        case emblem
-        case accentColor = "accent_color"
-        case setupComplete = "setup_complete"
-        case remoteAccess = "remote_access"
+        case origin
         case lanOrigin = "lan_origin"
-        case lanIPOrigin = "lan_ip_origin"
-        case lanIP = "lan_ip"
         case tailscaleOrigin = "tailscale_origin"
+        case remoteAccess = "remote_access"
+        case setupComplete = "setup_complete"
+        case frontDoor = "front_door"
+    }
+
+    public init(
+        displayName: String? = nil,
+        origin: String? = nil,
+        lanOrigin: String? = nil,
+        tailscaleOrigin: String? = nil,
+        remoteAccess: String? = nil,
+        setupComplete: Bool = false,
+        frontDoor: FrontDoorSummary? = nil
+    ) {
+        self.displayName = displayName
+        self.origin = origin
+        self.lanOrigin = lanOrigin
+        self.tailscaleOrigin = tailscaleOrigin
+        self.remoteAccess = remoteAccess
+        self.setupComplete = setupComplete
+        self.frontDoor = frontDoor
     }
 }
 
-public struct IssuedToken: Codable, Sendable {
-    public let token: String
-    public let principal: String
+public struct FrontDoorSummary: Decodable, Sendable, Equatable {
+    public let origin: String?
+    public let status: String?
 
-    public init(token: String, principal: String) {
+    public init(origin: String? = nil, status: String? = nil) {
+        self.origin = origin
+        self.status = status
+    }
+}
+
+public struct CurrentSession: Decodable, Sendable, Equatable {
+    public let principal: String
+    public let role: String?
+    public let displayName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case principal, role
+        case displayName = "display_name"
+    }
+
+    public init(principal: String, role: String? = nil, displayName: String? = nil) {
+        self.principal = principal
+        self.role = role
+        self.displayName = displayName
+    }
+}
+
+public struct IssuedToken: Decodable, Sendable {
+    public let token: String
+    public let principal: String?
+
+    public init(token: String, principal: String? = nil) {
         self.token = token
         self.principal = principal
     }
 }
 
-public struct CurrentSession: Codable, Sendable {
-    public let principal: String
-    public let displayName: String?
-    public let role: String?
-
-    public init(principal: String, displayName: String?, role: String?) {
-        self.principal = principal
-        self.displayName = displayName
-        self.role = role
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case principal
-        case displayName = "display_name"
-        case role
-    }
-}
-
-// MARK: - Apps & Catalog
-
-public struct InstalledApp: Codable, Identifiable, Equatable, Sendable {
+public struct InstalledApp: Decodable, Identifiable, Sendable, Equatable {
     public let id: String
     public let displayName: String
     public let description: String?
+    public let version: String?
     public let hasPages: Bool?
     public let url: String?
 
-    public init(id: String, displayName: String, description: String?, hasPages: Bool?, url: String?) {
-        self.id = id
-        self.displayName = displayName
-        self.description = description
-        self.hasPages = hasPages
-        self.url = url
-    }
-
     enum CodingKeys: String, CodingKey {
         case id
         case displayName = "display_name"
-        case description
+        case description, version
         case hasPages = "has_pages"
         case url
     }
-}
-
-public struct InstalledAppsResponse: Codable, Sendable {
-    public let results: [InstalledApp]
-
-    public init(results: [InstalledApp]) {
-        self.results = results
-    }
-}
-
-public struct ExampleApp: Codable, Identifiable, Sendable {
-    public let id: String
-    public let displayName: String
-    public let description: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case displayName = "display_name"
-        case description
-    }
-}
-
-public struct ExamplesResponse: Codable, Sendable {
-    public let results: [ExampleApp]
-}
-
-public struct RegistryApp: Codable, Identifiable, Sendable {
-    public let id: String
-    public let kind: String?
-    public let displayName: String?
-    public let summary: String?
-    public let links: RegistryLinks?
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case kind
-        case displayName = "display_name"
-        case summary
-        case links
-    }
-}
-
-public struct RegistryLinks: Codable, Sendable {
-    public let homepage: String?
-    public let ios: String?
-    public let android: String?
-}
-
-public struct RegistryResponse: Codable, Sendable {
-    public let apps: [RegistryApp]?
-    public let offline: Bool?
-}
-
-public struct CatalogItem: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let displayName: String
-    public let summary: String
-    public let isNative: Bool
-    public let externalURL: URL?
-    public let isFallbackExample: Bool
 
     public init(
         id: String,
         displayName: String,
-        summary: String,
-        isNative: Bool,
-        externalURL: URL?,
-        isFallbackExample: Bool
+        description: String? = nil,
+        version: String? = nil,
+        hasPages: Bool? = true,
+        url: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
-        self.summary = summary
-        self.isNative = isNative
-        self.externalURL = externalURL
-        self.isFallbackExample = isFallbackExample
+        self.description = description
+        self.version = version
+        self.hasPages = hasPages
+        self.url = url
     }
 }
 
-// MARK: - People, Invites & Onboarding
+public struct InstalledAppsResponse: Decodable, Sendable {
+    public let results: [InstalledApp]
+}
 
-public struct PersonRecord: Codable, Identifiable, Sendable {
-    public let id: String
-    public let displayName: String
-    public let role: String?
-
-    public init(id: String, displayName: String, role: String?) {
-        self.id = id
-        self.displayName = displayName
-        self.role = role
-    }
+public struct HomesteadStats: Decodable, Sendable {
+    public let collections: [String: Int]?
+    public let apps: Int?
+    public let files: Int?
+    public let sampleDataCount: Int?
 
     enum CodingKeys: String, CodingKey {
-        case id
-        case displayName = "display_name"
-        case role
+        case collections, apps, files
+        case sampleDataCount = "sample_data_count"
     }
-}
-
-public struct InviteResponse: Codable, Equatable, Sendable {
-    public let id: String
-    public let person: String
-    public let inviteLink: String
-    public let phonesCanReach: Bool
-    public let lanInviteLink: String?
-    public let lanIPInviteLink: String?
-    public let maxDevices: Int?
 
     public init(
-        id: String,
-        person: String,
-        inviteLink: String,
-        phonesCanReach: Bool,
-        lanInviteLink: String?,
-        lanIPInviteLink: String?,
-        maxDevices: Int?
+        collections: [String: Int]? = nil,
+        apps: Int? = nil,
+        files: Int? = nil,
+        sampleDataCount: Int? = nil
     ) {
-        self.id = id
-        self.person = person
-        self.inviteLink = inviteLink
-        self.phonesCanReach = phonesCanReach
-        self.lanInviteLink = lanInviteLink
-        self.lanIPInviteLink = lanIPInviteLink
-        self.maxDevices = maxDevices
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case person
-        case inviteLink = "invite_link"
-        case phonesCanReach = "phones_can_reach"
-        case lanInviteLink = "lan_invite_link"
-        case lanIPInviteLink = "lan_ip_invite_link"
-        case maxDevices = "max_devices"
-    }
-
-    public enum ReachabilityMode: Equatable, Sendable {
-        case remote
-        case lanIP
-        case lanMDNS
-        case localOnly
-    }
-
-    public var bestPhoneEndpoint: (url: String?, mode: ReachabilityMode) {
-        if phonesCanReach {
-            return (inviteLink, .remote)
-        }
-        if let ipLink = lanIPInviteLink, !ipLink.isEmpty {
-            return (ipLink, .lanIP)
-        }
-        if let lanLink = lanInviteLink, !lanLink.isEmpty {
-            return (lanLink, .lanMDNS)
-        }
-        return (nil, .localOnly)
+        self.collections = collections
+        self.apps = apps
+        self.files = files
+        self.sampleDataCount = sampleDataCount
     }
 }
 
-public struct OnboardingSession: Codable, Identifiable, Sendable {
-    public let id: String
-    public let displayName: String?
-    public let principal: String?
-    public let invite: String?
-
-    public init(id: String, displayName: String?, principal: String?, invite: String?) {
-        self.id = id
-        self.displayName = displayName
-        self.principal = principal
-        self.invite = invite
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case displayName = "display_name"
-        case principal
-        case invite
-    }
-}
-
-public struct OnboardingInvite: Codable, Identifiable, Sendable {
-    public let id: String
-    public let claimedDevices: Int?
-
-    public init(id: String, claimedDevices: Int?) {
-        self.id = id
-        self.claimedDevices = claimedDevices
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case claimedDevices = "claimed_devices"
-    }
-}
-
-public struct OnboardingEvents: Codable, Sendable {
-    public let recentSessions: [OnboardingSession]?
-    public let invites: [OnboardingInvite]?
-
-    public init(recentSessions: [OnboardingSession]?, invites: [OnboardingInvite]?) {
-        self.recentSessions = recentSessions
-        self.invites = invites
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case recentSessions = "recent_sessions"
-        case invites
-    }
-}
-
-// MARK: - Tailscale & Backups
-
-public struct TailscaleStatus: Codable, Equatable, Sendable {
-    public let active: Bool?
-    public let running: Bool?
-    public let origin: String?
-
-    public init(active: Bool?, running: Bool?, origin: String?) {
-        self.active = active
-        self.running = running
-        self.origin = origin
-    }
-}
-
-public struct SuggestedFolder: Codable, Identifiable, Equatable, Sendable {
-    public let name: String
-    public let path: String
-    public var id: String { path }
-
-    public init(name: String, path: String) {
-        self.name = name
-        self.path = path
-    }
-}
-
-public struct AppStorageSettings: Codable, Equatable, Sendable {
-    public let folder: String
-    public let defaultFolder: String
-    public let isCustom: Bool
-    public let skills: [String]
-
-    public init(folder: String, defaultFolder: String, isCustom: Bool, skills: [String]) {
-        self.folder = folder
-        self.defaultFolder = defaultFolder
-        self.isCustom = isCustom
-        self.skills = skills
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case folder
-        case defaultFolder = "default_folder"
-        case isCustom = "is_custom"
-        case skills
-    }
-}
-
-public struct BackupSettings: Codable, Equatable, Sendable {
+public struct BackupSettings: Decodable, Sendable {
     public let enabled: Bool
-    public let folder: String
+    public let folder: String?
     public let recoveryKeySet: Bool
-    public let suggestedFolders: [SuggestedFolder]?
 
-    public init(enabled: Bool, folder: String, recoveryKeySet: Bool, suggestedFolders: [SuggestedFolder]?) {
+    enum CodingKeys: String, CodingKey {
+        case enabled, folder
+        case recoveryKeySet = "recovery_key_set"
+    }
+
+    public init(enabled: Bool = false, folder: String? = nil, recoveryKeySet: Bool = false) {
         self.enabled = enabled
         self.folder = folder
         self.recoveryKeySet = recoveryKeySet
-        self.suggestedFolders = suggestedFolders
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case enabled
-        case folder
-        case recoveryKeySet = "recovery_key_set"
-        case suggestedFolders = "suggested_folders"
     }
 }
 
-public struct BackupFileEntry: Codable, Identifiable, Equatable, Sendable {
-    public let name: String
-    public let path: String?
-    public let createTime: String?
-    public let homestead: String?
-    public let sizeBytes: UInt64?
-
+public struct BackupEntry: Decodable, Identifiable, Sendable {
     public var id: String { name }
-
-    public init(name: String, path: String?, createTime: String?, homestead: String?, sizeBytes: UInt64?) {
-        self.name = name
-        self.path = path
-        self.createTime = createTime
-        self.homestead = homestead
-        self.sizeBytes = sizeBytes
-    }
+    public let name: String
+    public let createTime: String?
+    public let sizeBytes: Int64?
 
     enum CodingKeys: String, CodingKey {
         case name
-        case path
         case createTime = "create_time"
-        case homestead
         case sizeBytes = "size_bytes"
     }
+
+    public init(name: String, createTime: String? = nil, sizeBytes: Int64? = nil) {
+        self.name = name
+        self.createTime = createTime
+        self.sizeBytes = sizeBytes
+    }
 }
 
-public struct BackupListResponse: Codable, Equatable, Sendable {
-    public let results: [BackupFileEntry]
-    public let folder: String?
-    public let lastBackupTime: String?
+public struct BackupListResponse: Decodable, Sendable {
+    public let results: [BackupEntry]
 
-    public init(results: [BackupFileEntry], folder: String?, lastBackupTime: String?) {
+    public init(results: [BackupEntry] = []) {
         self.results = results
-        self.folder = folder
-        self.lastBackupTime = lastBackupTime
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case results
-        case folder
-        case lastBackupTime = "last_backup_time"
     }
 }
 
-public struct BackupVerifyResponse: Codable, Equatable, Sendable {
+public struct BackupVerifyResponse: Decodable, Sendable {
     public let ok: Bool
-    public let backupName: String?
-    public let sizeBytes: UInt64?
-    public let decryptedOK: Bool?
     public let detail: String?
 
-    public init(ok: Bool, backupName: String?, sizeBytes: UInt64?, decryptedOK: Bool?, detail: String?) {
+    public init(ok: Bool, detail: String? = nil) {
         self.ok = ok
-        self.backupName = backupName
-        self.sizeBytes = sizeBytes
-        self.decryptedOK = decryptedOK
         self.detail = detail
     }
-
-    enum CodingKeys: String, CodingKey {
-        case ok
-        case backupName = "backup_name"
-        case sizeBytes = "size_bytes"
-        case decryptedOK = "decrypted_ok"
-        case detail
-    }
 }
 
-public struct HomesteadStats: Codable, Equatable, Sendable {
-    public let apps: Int?
-    public let openProposals: Int?
-    public let pendingAppApprovals: Int?
-    public let files: Int?
-
-    public init(apps: Int?, openProposals: Int?, pendingAppApprovals: Int? = nil, files: Int?) {
-        self.apps = apps
-        self.openProposals = openProposals
-        self.pendingAppApprovals = pendingAppApprovals
-        self.files = files
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case apps
-        case openProposals = "open_proposals"
-        case pendingAppApprovals = "pending_app_approvals"
-        case files
-    }
-}
-
-public struct RecoveryKeyResponse: Codable, Sendable {
+public struct RecoveryKeyResponse: Decodable, Sendable {
     public let recoveryKey: String
 
     enum CodingKeys: String, CodingKey {
@@ -471,173 +200,135 @@ public struct RecoveryKeyResponse: Codable, Sendable {
     }
 }
 
-public struct ProblemDetail: Codable, Sendable {
+public struct AppStorageSettings: Decodable, Sendable {
+    public let appsDir: String
+
+    enum CodingKeys: String, CodingKey {
+        case appsDir = "apps_dir"
+    }
+
+    public init(appsDir: String) {
+        self.appsDir = appsDir
+    }
+}
+
+public struct ProblemDetail: Decodable, Sendable {
     public let title: String?
     public let detail: String?
 }
 
-// MARK: - AI Assistants & OAuth
+// MARK: - Starter Apps
 
-public struct AgentHarnessItem: Codable, Identifiable, Equatable, Sendable {
+public struct StarterAppOption: Identifiable, Sendable {
     public let id: String
-    public let displayName: String?
-    public let runnable: Bool?
-    public let installed: Bool?
-    public let connected: Bool?
-    public let sharingEnabled: Bool?
-    public let email: String?
-    public let version: String?
+    public let name: String
+    public let summary: String
+    public let symbol: String
+    public let defaultSelected: Bool
 
-    public init(
-        id: String,
-        displayName: String?,
-        runnable: Bool?,
-        installed: Bool?,
-        connected: Bool?,
-        sharingEnabled: Bool?,
-        email: String?,
-        version: String?
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.runnable = runnable
-        self.installed = installed
-        self.connected = connected
-        self.sharingEnabled = sharingEnabled
-        self.email = email
-        self.version = version
+    public static let defaults: [StarterAppOption] = [
+        StarterAppOption(
+            id: "documents",
+            name: "Documents",
+            summary: "Private vault with search & guest share packets",
+            symbol: "doc.text.fill",
+            defaultSelected: true
+        ),
+        StarterAppOption(
+            id: "grocery-list",
+            name: "Grocery List",
+            summary: "Shared offline-ready shopping list",
+            symbol: "cart.fill",
+            defaultSelected: true
+        ),
+        StarterAppOption(
+            id: "recipes",
+            name: "Recipes",
+            summary: "Household recipes that push to Grocery List",
+            symbol: "fork.knife",
+            defaultSelected: true
+        ),
+        StarterAppOption(
+            id: "receipts",
+            name: "Receipts",
+            summary: "HSA medical & charitable donation tracker",
+            symbol: "receipt.fill",
+            defaultSelected: false
+        ),
+        StarterAppOption(
+            id: "people",
+            name: "People",
+            summary: "Household member profiles & details",
+            symbol: "person.2.fill",
+            defaultSelected: false
+        ),
+    ]
+}
+
+// MARK: - Launch Options
+
+public struct DevLaunchOptions: Sendable, Equatable {
+    public var openQuickStartOnLaunch: Bool
+    public var openLogsOnLaunch: Bool
+
+    public init(openQuickStartOnLaunch: Bool = false, openLogsOnLaunch: Bool = false) {
+        self.openQuickStartOnLaunch = openQuickStartOnLaunch
+        self.openLogsOnLaunch = openLogsOnLaunch
     }
 
-    enum CodingKeys: String, CodingKey {
-        case id
-        case displayName = "display_name"
-        case runnable
-        case installed
-        case connected
-        case sharingEnabled = "sharing_enabled"
-        case email
-        case version
+    public static func current(arguments: [String] = ProcessInfo.processInfo.arguments) -> DevLaunchOptions {
+        DevLaunchOptions(
+            openQuickStartOnLaunch: arguments.contains("--open-setup") || arguments.contains("--open-quickstart"),
+            openLogsOnLaunch: arguments.contains("--open-logs")
+        )
     }
 }
 
-public struct AgentHarnessesStatus: Codable, Equatable, Sendable {
-    public let defaultAgent: String?
-    public let mcpURL: String?
-    public let connectedMCPCount: Int?
-    public let harnesses: [AgentHarnessItem]
+// MARK: - Hub API Protocol
 
-    public init(
-        defaultAgent: String?,
-        mcpURL: String?,
-        connectedMCPCount: Int?,
-        harnesses: [AgentHarnessItem]
-    ) {
-        self.defaultAgent = defaultAgent
-        self.mcpURL = mcpURL
-        self.connectedMCPCount = connectedMCPCount
-        self.harnesses = harnesses
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case defaultAgent = "default_agent"
-        case mcpURL = "mcp_url"
-        case connectedMCPCount = "connected_mcp_count"
-        case harnesses
-    }
+public protocol HubAPI: Sendable {
+    func setToken(_ token: String?) async
+    func getHomestead() async throws -> HomesteadInfo
+    func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken
+    func localSignIn(localKey: String) async throws -> IssuedToken
+    func currentSession() async throws -> CurrentSession
+    func restoreBackup(fileURL: URL, setupCode: String, recoveryKey: String) async throws
+    func restoreBackupFromFolder(folderURL: URL, setupCode: String, recoveryKey: String) async throws
+    func listApps() async throws -> [InstalledApp]
+    func installRegistryApp(id: String) async throws
+    func seedSampleData() async throws
+    func stats() async throws -> HomesteadStats
+    func backupSettings() async throws -> BackupSettings
+    func updateBackupSettings(folder: String?, enabled: Bool?) async throws -> BackupSettings
+    func createRecoveryKey() async throws -> String
+    func runBackupNow() async throws
+    func listBackups() async throws -> BackupListResponse
+    func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse
+    func appStorageSettings() async throws -> AppStorageSettings
 }
 
-public struct ChatGptSignInStart: Codable, Equatable, Sendable {
-    public let attemptID: String
-    public let authorizeURL: String
+// MARK: - Formatters
 
-    public init(attemptID: String, authorizeURL: String) {
-        self.attemptID = attemptID
-        self.authorizeURL = authorizeURL
-    }
+public enum Formatters {
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
 
-    enum CodingKeys: String, CodingKey {
-        case attemptID = "attempt_id"
-        case authorizeURL = "authorize_url"
-    }
-}
+    private static let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
 
-public struct ChatGptSignInAttempt: Codable, Equatable, Sendable {
-    public let attemptID: String
-    public let state: String
-    public let error: String?
-    public let email: String?
-    public let sharingEnabled: Bool?
-
-    public init(
-        attemptID: String,
-        state: String,
-        error: String?,
-        email: String?,
-        sharingEnabled: Bool?
-    ) {
-        self.attemptID = attemptID
-        self.state = state
-        self.error = error
-        self.email = email
-        self.sharingEnabled = sharingEnabled
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case attemptID = "attempt_id"
-        case state
-        case error
-        case email
-        case sharingEnabled = "sharing_enabled"
-    }
-}
-
-public struct ChatGptSignInStatus: Codable, Equatable, Sendable {
-    public let connected: Bool
-    public let sharingEnabled: Bool
-    public let attempt: ChatGptSignInAttempt?
-
-    public init(connected: Bool, sharingEnabled: Bool, attempt: ChatGptSignInAttempt?) {
-        self.connected = connected
-        self.sharingEnabled = sharingEnabled
-        self.attempt = attempt
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case connected
-        case sharingEnabled = "sharing_enabled"
-        case attempt
-    }
-}
-
-// MARK: - Formatting Helpers
-
-public enum HomesteadFormatters {
-    public static func parseISO8601(_ value: String) -> Date? {
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFrac.date(from: value) {
-            return date
+    public static func relativeDate(from iso: String?) -> String {
+        guard let iso, !iso.isEmpty else { return "Never" }
+        guard let date = isoFractional.date(from: iso) ?? isoBasic.date(from: iso) else {
+            return iso
         }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: value)
-    }
-
-    public static func relativeTime(fromISO8601 value: String?, now: Date = Date()) -> String? {
-        guard let value, !value.isEmpty, let date = parseISO8601(value) else {
-            return nil
-        }
-        let elapsed = now.timeIntervalSince(date)
-        if elapsed < 60 {
-            return "just now"
-        }
-        let fmt = RelativeDateTimeFormatter()
-        fmt.unitsStyle = .abbreviated
-        return fmt.localizedString(for: date, relativeTo: now)
-    }
-
-    public static func byteCount(_ bytes: UInt64?) -> String {
-        guard let bytes else { return "—" }
-        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        let rel = RelativeDateTimeFormatter()
+        rel.unitsStyle = .abbreviated
+        return rel.localizedString(for: date, relativeTo: Date())
     }
 }

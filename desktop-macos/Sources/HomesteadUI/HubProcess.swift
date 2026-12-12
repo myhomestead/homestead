@@ -46,7 +46,7 @@ public final class HubProcess {
     private var logLines: [String] = []
     private let maxLogLines = 500
 
-    public private(set) var setupCode: String?
+    public internal(set) var setupCode: String?
     public var onLogLine: ((String) -> Void)?
     public var onUnexpectedExit: ((Int32) -> Void)?
 
@@ -131,26 +131,6 @@ public final class HubProcess {
             if let route, route.hasPrefix("/") {
                 return URL(string: "\(origin)/#\(route)")!
             }
-            return URL(string: "\(origin)/")!
-        }
-        return URL(string: "\(origin)/#\(parts.joined(separator: "&"))")!
-    }
-
-    public func setupURL(step: SetupStep, restore: Bool = false) -> URL {
-        let origin = "http://localhost:\(listenPort)"
-        var parts: [String] = []
-        if let code = setupCode, !code.isEmpty {
-            parts.append("setup=\(code)")
-        }
-        if let key = localKey, !key.isEmpty {
-            parts.append("local=\(key)")
-        }
-        if restore {
-            parts.append("restore=1")
-        } else if step != .welcome {
-            parts.append("step=\(step.webQueryName)")
-        }
-        if parts.isEmpty {
             return URL(string: "\(origin)/")!
         }
         return URL(string: "\(origin)/#\(parts.joined(separator: "&"))")!
