@@ -42,9 +42,9 @@ This folder is your personal Homestead workspace.
 
 - `apps/` — Live source code for every installed app. Edit `.tsx`, `.ts`, `.js`, `.css`, `.html`, or `handlers/*.js` and refresh your browser — Homestead compiles TypeScript in Rust automatically with zero build step.
 - `data/` — Your private SQLite database (`homestead.db`), uploaded files, local sign-in key, and default encrypted backups. **Gitignored by default** so you can `git init` this folder to version-control your apps without committing personal data.
-- `.homestead/` — Live generated `schema.json` and TypeScript definitions (`homestead.d.ts`, `modules.d.ts`) for all registered household collections.
-- `.mcp.json` — Auto-generated MCP server config so Claude Code and Cursor connect to this Homestead automatically when you open this folder.
-- `AGENTS.md` / `CLAUDE.md` & `.agents/skills/` — Instructions and skills for AI coding assistants working in this folder.
+- `.homestead/` — Live generated `schema.json`, `AGENTS.md` (managed by Homestead), and TypeScript definitions (`homestead.d.ts`, `modules.d.ts`) for all registered household collections.
+- `.mcp.json` & `.cursor/mcp.json` — Auto-generated MCP server config (merges the `homestead` entry without clobbering other servers) so Claude Code and Cursor connect automatically when you open this folder.
+- `AGENTS.md` / `CLAUDE.md` & `.agents/skills/` — Your household notes (`AGENTS.md`, never overwritten by Homestead) plus managed skills for AI coding assistants working in this folder.
 
 ## Common commands
 
@@ -68,6 +68,7 @@ data/
 apps/*/.homestead/
 .homestead-dev.json
 .mcp.json
+.cursor/mcp.json
 
 # OS & editor noise
 .DS_Store
@@ -75,19 +76,19 @@ node_modules/
 *.log
 "#;
 
-/// Root `AGENTS.md` written into the Homestead workspace directory so any coding
-/// agent pointed at `~/homestead` immediately knows how live editing, schemas,
-/// skills, and manifest approvals work.
-pub const WORKSPACE_AGENTS_MD: &str = r#"# Your Homestead Workspace
+/// Hub-managed workspace instructions written to `.homestead/AGENTS.md` on
+/// every startup/sync so agents always get up-to-date Homestead rules without
+/// overwriting user edits in the root `AGENTS.md`.
+pub const WORKSPACE_MANAGED_AGENTS_MD: &str = r#"# Your Homestead Workspace
 
-This folder holds your Homestead's live apps (`apps/`), private SQLite vault (`data/`, gitignored), live schemas (`.homestead/schema.json` and `.homestead/homestead.d.ts`), and MCP config (`.mcp.json`).
+This folder holds your Homestead's live apps (`apps/`), private SQLite vault (`data/`, gitignored), live schemas (`.homestead/schema.json` and `.homestead/homestead.d.ts`), and MCP config (`.mcp.json` / `.cursor/mcp.json`).
 
 ## How this folder works
 
 - **Read `.homestead/schema.json` first:** It lists every live SQLite collection, its fields, and which apps touch it.
 - **Code edits in `apps/<id>/` are live immediately:** Changes to `.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.html`, and `handlers/*.js` take effect right away — just refresh the browser or trigger the handler again. Homestead compiles `.tsx`/`.ts`/`.jsx` in Rust automatically (no `npm install` or build step).
 - **Manifest changes need explicit sync:** Edits to `apps/<id>/manifest.json` (permissions, collections, handlers, surfaces, AI settings) are never activated silently. Ask the user to click **Sync from disk** on `#/apps/<id>` or run `homestead validate apps/<id>` and `homestead deploy apps/<id>`.
-- **Creating a brand-new app:** Put a new folder under `apps/<new-id>/` with `manifest.json` and `index.html`. Homestead auto-detects it in **Apps & Registry** for 1-click **Preview & Install** (or test it safely in a throwaway sandbox first with `homestead dev apps/<new-id>`).
+- **Creating a brand-new app:** Put a new folder under `apps/<new-id>/` with `manifest.json` and `index.html` (or run `homestead new <new-id>` from this folder). Homestead auto-detects it in **Apps & Registry** for 1-click **Preview & Install**, or test it safely in a throwaway sandbox first with `homestead dev apps/<new-id>`.
 - **Never commit or edit `data/` directly:** All record writes must go through the Homestead API / SDK so they land in the `changes` log and FTS5 index.
 
 ## Agent Skills
@@ -97,6 +98,17 @@ Detailed Homestead workflows live in `.agents/skills/` (mirrored in `.claude/ski
 - `homestead-build-app` — creating or remixing an app (zero-build React/TSX + `@homestead/ui`, offline-first Web SDK, strict CSP, minimal scopes)
 - `homestead-edit-app` — editing and debugging an installed app in `apps/<id>/` and syncing manifest updates
 - `homestead-handlers-and-ai` — QuickJS handlers, schedules, triggers, typed links, guest surfaces, and local-first `homestead.ai`
+"#;
+
+/// User-owned root `AGENTS.md` created once if missing. Includes the managed
+/// `.homestead/AGENTS.md` and leaves space for household-specific preferences
+/// that Homestead will never overwrite.
+pub const WORKSPACE_AGENTS_MD: &str = r#"@.homestead/AGENTS.md
+
+## Household Notes
+
+Add your household's preferences, naming conventions, currency, or design notes below.
+Homestead never overwrites this file (managed Homestead instructions stay updated in `.homestead/AGENTS.md`).
 "#;
 
 pub const WORKSPACE_CLAUDE_MD: &str = "@AGENTS.md\n";

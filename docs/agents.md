@@ -43,12 +43,15 @@ agent-ready project:
   Homestead folder** for 1-click Preview & Install)
 - `data/` — private SQLite database, uploaded files, and local keys (gitignored
   by default)
-- `.mcp.json` — pre-configured MCP server entry pointing at your live `/mcp`
-  endpoint
-- `.homestead/schema.json` & `.homestead/homestead.d.ts` — live schema and
-  typed SDK definitions kept in sync automatically
-- `README.md`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`, and Agent Skills under
-  `.agents/skills/` and `.claude/skills/`
+- `.mcp.json` & `.cursor/mcp.json` — pre-configured MCP server entry pointing at
+  your live `/mcp` endpoint (merges the `homestead` server key without
+  clobbering other servers)
+- `.homestead/schema.json`, `.homestead/homestead.d.ts` & `.homestead/AGENTS.md`
+  — live schema, typed SDK definitions, and managed Homestead instructions kept
+  in sync automatically
+- `README.md`, `AGENTS.md` (user-editable household notes, never overwritten),
+  `CLAUDE.md`, `.gitignore`, and Agent Skills under `.agents/skills/` and
+  `.claude/skills/`
 
 Point Claude Code, Cursor, or Codex directly at `~/homestead` — code edits
 inside `apps/<id>/` take effect immediately, while `manifest.json` changes wait

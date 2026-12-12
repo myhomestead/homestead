@@ -356,14 +356,21 @@ pub fn provision_workspace(workspace_dir: &Path) -> Result<()> {
         write_if_changed(&gitignore, crate::skills::WORKSPACE_GITIGNORE.as_bytes())?;
     }
 
+    // Managed instructions always stay fresh under `.homestead/AGENTS.md`, while
+    // the root `AGENTS.md` and `CLAUDE.md` are created once so household notes
+    // added by the user are never overwritten on restart.
     write_if_changed(
-        &workspace_dir.join("AGENTS.md"),
-        crate::skills::WORKSPACE_AGENTS_MD.as_bytes(),
+        &workspace_dir.join(".homestead").join("AGENTS.md"),
+        crate::skills::WORKSPACE_MANAGED_AGENTS_MD.as_bytes(),
     )?;
-    write_if_changed(
-        &workspace_dir.join("CLAUDE.md"),
-        crate::skills::WORKSPACE_CLAUDE_MD.as_bytes(),
-    )?;
+    let agents_md = workspace_dir.join("AGENTS.md");
+    if !agents_md.exists() {
+        write_if_changed(&agents_md, crate::skills::WORKSPACE_AGENTS_MD.as_bytes())?;
+    }
+    let claude_md = workspace_dir.join("CLAUDE.md");
+    if !claude_md.exists() {
+        write_if_changed(&claude_md, crate::skills::WORKSPACE_CLAUDE_MD.as_bytes())?;
+    }
     write_if_changed(
         &workspace_dir.join(".homestead").join("modules.d.ts"),
         crate::skills::APP_MODULES_DTS.as_bytes(),
@@ -380,10 +387,41 @@ pub fn provision_workspace(workspace_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Merges the `homestead` entry into `mcpServers` in an MCP JSON config file
+/// without clobbering any other MCP servers the user has configured.
+fn upsert_mcp_config(path: &Path, mcp_url: &str) -> Result<()> {
+    let mut root: serde_json::Value = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let obj = root.as_object_mut().expect("root is JSON object");
+    if !obj.get("mcpServers").is_some_and(|v| v.is_object()) {
+        obj.insert(
+            "mcpServers".to_string(),
+            serde_json::Value::Object(serde_json::Map::new()),
+        );
+    }
+    if let Some(servers) = obj.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+        servers.insert(
+            "homestead".to_string(),
+            serde_json::json!({
+                "type": "http",
+                "url": mcp_url
+            }),
+        );
+    }
+
+    let formatted = serde_json::to_string_pretty(&root).unwrap_or_default();
+    write_if_changed(path, format!("{formatted}\n").as_bytes())
+}
+
 /// Writes live workspace-level schema files (`.homestead/schema.json`,
-/// `.homestead/homestead.d.ts`, `.homestead/modules.d.ts`) and optional
-/// `.mcp.json` at the workspace root so editors and AI agents always see
-/// up-to-date collections and MCP configuration.
+/// `.homestead/homestead.d.ts`, `.homestead/modules.d.ts`,
+/// `.homestead/AGENTS.md`) and merges the `homestead` MCP server entry into
+/// `.mcp.json` and `.cursor/mcp.json` so editors and AI agents always see
+/// up-to-date collections and MCP configuration without losing custom entries.
 pub fn provision_workspace_metadata(
     workspace_dir: &Path,
     schema_json: &str,
@@ -400,23 +438,98 @@ pub fn provision_workspace_metadata(
         &meta_dir.join("modules.d.ts"),
         crate::skills::APP_MODULES_DTS.as_bytes(),
     )?;
+    write_if_changed(
+        &meta_dir.join("AGENTS.md"),
+        crate::skills::WORKSPACE_MANAGED_AGENTS_MD.as_bytes(),
+    )?;
     if let Some(origin) = mcp_origin {
         let mcp_url = format!("{}/mcp", origin.trim_end_matches('/'));
-        let mcp_json = serde_json::to_string_pretty(&serde_json::json!({
-            "mcpServers": {
-                "homestead": {
-                    "type": "http",
-                    "url": mcp_url
-                }
-            }
-        }))
-        .unwrap_or_default();
-        write_if_changed(
-            &workspace_dir.join(".mcp.json"),
-            format!("{mcp_json}\n").as_bytes(),
-        )?;
+        upsert_mcp_config(&workspace_dir.join(".mcp.json"), &mcp_url)?;
+        upsert_mcp_config(&workspace_dir.join(".cursor").join("mcp.json"), &mcp_url)?;
     }
     Ok(())
+}
+
+/// Legacy pre-`~/homestead` data or apps locations found on disk when starting
+/// a brand-new database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyLocations {
+    pub legacy_db: Option<PathBuf>,
+    pub legacy_apps_dir: Option<PathBuf>,
+}
+
+impl LegacyLocations {
+    pub fn is_empty(&self) -> bool {
+        self.legacy_db.is_none() && self.legacy_apps_dir.is_none()
+    }
+}
+
+/// Checks whether legacy pre-`~/homestead` data or app folders exist when
+/// `db_path` has not been created yet. Returns empty once `db_path` exists.
+pub fn detect_legacy_locations(workspace_dir: &Path, db_path: &Path) -> LegacyLocations {
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    else {
+        return LegacyLocations {
+            legacy_db: None,
+            legacy_apps_dir: None,
+        };
+    };
+    detect_legacy_locations_with_home(&home, workspace_dir, db_path)
+}
+
+/// Testable core of [`detect_legacy_locations`].
+pub fn detect_legacy_locations_with_home(
+    home: &Path,
+    workspace_dir: &Path,
+    db_path: &Path,
+) -> LegacyLocations {
+    if db_path.exists() {
+        return LegacyLocations {
+            legacy_db: None,
+            legacy_apps_dir: None,
+        };
+    }
+
+    let candidate_dbs = [
+        home.join("Library")
+            .join("Application Support")
+            .join("dev.myhomestead.homestead2")
+            .join("homestead.db"),
+        home.join(".local")
+            .join("share")
+            .join("homestead")
+            .join("homestead.db"),
+    ];
+    let legacy_db = candidate_dbs
+        .into_iter()
+        .find(|p| p != db_path && p.is_file());
+
+    let candidate_apps = home.join("Homestead Apps");
+    let legacy_apps_dir = if candidate_apps != workspace_dir
+        && candidate_apps != workspace_dir.join("apps")
+        && candidate_apps.is_dir()
+        && std::fs::read_dir(&candidate_apps)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                !s.starts_with('.') && e.path().is_dir()
+            }) {
+        Some(candidate_apps)
+    } else {
+        None
+    };
+
+    LegacyLocations {
+        legacy_db,
+        legacy_apps_dir,
+    }
 }
 
 /// An unregistered app folder found inside `<workspace>/apps/` that contains a
@@ -816,6 +929,90 @@ mod tests {
             std::fs::read_to_string(store2.app_dir("notes").join("index.html")).unwrap(),
             "<h1>live edit backed up</h1>"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_provisioning_merges_mcp_and_preserves_user_agents_md() {
+        let root = temp_dir("mcp-and-agents");
+        let ws = root.join("homestead");
+        provision_workspace(&ws).unwrap();
+
+        // User adds custom household notes to AGENTS.md and a second MCP server to .mcp.json.
+        let custom_agents = "@.homestead/AGENTS.md\n\n## Household Notes\n- Use USD.\n";
+        std::fs::write(ws.join("AGENTS.md"), custom_agents).unwrap();
+        std::fs::write(
+            ws.join(".mcp.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "github": { "command": "gh-mcp" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Re-provision workspace and metadata.
+        provision_workspace(&ws).unwrap();
+        provision_workspace_metadata(
+            &ws,
+            r#"{"collections":[]}"#,
+            "// types",
+            Some("http://localhost:8787"),
+        )
+        .unwrap();
+
+        // User notes in AGENTS.md survive while managed .homestead/AGENTS.md stays up to date.
+        assert_eq!(std::fs::read_to_string(ws.join("AGENTS.md")).unwrap(), custom_agents);
+        assert!(ws.join(".homestead/AGENTS.md").is_file());
+
+        // .mcp.json preserves the existing "github" server while adding "homestead".
+        let mcp: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(ws.join(".mcp.json")).unwrap()).unwrap();
+        assert_eq!(mcp["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(
+            mcp["mcpServers"]["homestead"]["url"],
+            "http://localhost:8787/mcp"
+        );
+
+        // .cursor/mcp.json is also provisioned with the homestead entry.
+        let cursor_mcp: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ws.join(".cursor/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cursor_mcp["mcpServers"]["homestead"]["url"],
+            "http://localhost:8787/mcp"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_locations_detected_only_when_new_db_missing() {
+        let root = temp_dir("legacy-detect");
+        let fake_home = root.join("home");
+        let old_db = fake_home
+            .join("Library/Application Support/dev.myhomestead.homestead2/homestead.db");
+        std::fs::create_dir_all(old_db.parent().unwrap()).unwrap();
+        std::fs::write(&old_db, b"legacy").unwrap();
+
+        let old_apps = fake_home.join("Homestead Apps");
+        std::fs::create_dir_all(old_apps.join("grocery-list")).unwrap();
+
+        let new_ws = fake_home.join("homestead");
+        let new_db = new_ws.join("data/homestead.db");
+
+        let found = detect_legacy_locations_with_home(&fake_home, &new_ws, &new_db);
+        assert_eq!(found.legacy_db.as_deref(), Some(old_db.as_path()));
+        assert_eq!(found.legacy_apps_dir.as_deref(), Some(old_apps.as_path()));
+
+        // Once the new DB exists, no startup notice is emitted.
+        std::fs::create_dir_all(new_db.parent().unwrap()).unwrap();
+        std::fs::write(&new_db, b"new").unwrap();
+        let after = detect_legacy_locations_with_home(&fake_home, &new_ws, &new_db);
+        assert!(after.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

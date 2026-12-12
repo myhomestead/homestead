@@ -37,6 +37,23 @@ pub fn default_data_dir() -> PathBuf {
     default_workspace_dir().join("data")
 }
 
+/// Returns `<cwd>/apps` when `cwd` is a Homestead workspace root (has an
+/// `apps/` directory alongside `.homestead/`, `data/`, or `.mcp.json`), so
+/// `homestead new <id>` and `homestead pull <id>` place apps directly inside
+/// `~/homestead/apps/<id>` for automatic discovery. Otherwise returns `cwd`.
+pub fn resolve_app_scaffold_parent(cwd: &Path) -> PathBuf {
+    let apps = cwd.join("apps");
+    if apps.is_dir()
+        && (cwd.join(".homestead").is_dir()
+            || cwd.join("data").is_dir()
+            || cwd.join(".mcp.json").is_file())
+    {
+        apps
+    } else {
+        cwd.to_path_buf()
+    }
+}
+
 /// Locates the `homestead-hub` executable:
 /// 1. `HOMESTEAD_HUB_BIN` environment override
 /// 2. Sibling of the currently running `homestead` executable
@@ -402,4 +419,28 @@ pub fn verify_backup(client: &Client, recovery_key: Option<&str>) -> Result<Valu
         None => json!({}),
     };
     client.call("POST", "v1/homestead:verifyBackup", Some(&body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_app_scaffold_parent;
+
+    #[test]
+    fn resolve_app_scaffold_parent_uses_apps_inside_workspace_root() {
+        let base = std::env::temp_dir().join(format!(
+            "homestead-cli-scaffold-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(resolve_app_scaffold_parent(&plain), plain);
+
+        let ws = base.join("homestead");
+        std::fs::create_dir_all(ws.join("apps")).unwrap();
+        std::fs::create_dir_all(ws.join("data")).unwrap();
+        assert_eq!(resolve_app_scaffold_parent(&ws), ws.join("apps"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
