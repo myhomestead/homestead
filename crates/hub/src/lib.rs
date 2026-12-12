@@ -773,6 +773,7 @@ async fn create_type(
     let created = hub.store.register_collection(&spec, &who.path())?;
     hub.store
         .log_auth(&who.path(), "type.create", &format!("types/{}", created.name))?;
+    crate::pages::refresh_all_app_ide_files(&hub);
     ok_json(created)
 }
 

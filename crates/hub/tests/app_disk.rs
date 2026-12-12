@@ -139,12 +139,46 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     assert!(notes_dir.join("tsconfig.json").is_file());
     assert!(initial_workspace.join("README.md").is_file());
     assert!(initial_workspace.join(".gitignore").is_file());
+    assert!(initial_workspace.join(".homestead/AGENTS.md").is_file());
     assert!(initial_workspace.join(".homestead/schema.json").is_file());
     assert!(initial_workspace.join(".homestead/homestead.d.ts").is_file());
     assert!(initial_workspace.join(".mcp.json").is_file());
+    assert!(initial_workspace.join(".cursor/mcp.json").is_file());
     assert!(initial_workspace
         .join(".agents/skills/homestead-edit-app/SKILL.md")
         .is_file());
+
+    // 2a. Creating a custom collection via POST /v1/types immediately refreshes workspace schema & types.
+    let (status, type_text) = send(
+        &app,
+        "POST",
+        "/v1/types",
+        None,
+        Some(&admin),
+        Some(json!({
+            "name": "bookmarks",
+            "description": "Household saved links",
+            "fields": [
+                {"name": "title", "kind": "string", "required": true},
+                {"name": "url", "kind": "string", "required": true}
+            ]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{type_text}");
+    let schema_text =
+        std::fs::read_to_string(initial_workspace.join(".homestead/schema.json")).unwrap();
+    assert!(
+        schema_text.contains("\"bookmarks\""),
+        "schema.json should refresh after POST /v1/types: {schema_text}"
+    );
+    let dts_text =
+        std::fs::read_to_string(initial_workspace.join(".homestead/homestead.d.ts")).unwrap();
+    assert!(
+        dts_text.contains("interface Bookmark"),
+        "homestead.d.ts should refresh after POST /v1/types"
+    );
 
     // 2b. Drop a brand-new app folder into apps/ -> auto-discovered, previewed & installed!
     let chores_dir = initial_workspace.join("apps/chores");

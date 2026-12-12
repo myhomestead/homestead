@@ -72,6 +72,31 @@ async fn main() {
         std::process::exit(restore(&db, &from, resolved_workspace));
     }
 
+    if let Some(ws) = &resolved_workspace {
+        let legacy = homestead_core::app_disk::detect_legacy_locations(ws, std::path::Path::new(&db));
+        if !legacy.is_empty() {
+            eprintln!(
+                "Note: Starting a fresh Homestead in {} while older Homestead files were found:",
+                ws.display()
+            );
+            if let Some(old_db) = &legacy.legacy_db {
+                eprintln!("  • Previous database: {}", old_db.display());
+                eprintln!(
+                    "    To keep using it, move homestead.db* into {} (or pass --db \"{}\").",
+                    ws.join("data").display(),
+                    old_db.display()
+                );
+            }
+            if let Some(old_apps) = &legacy.legacy_apps_dir {
+                eprintln!("  • Previous apps folder: {}", old_apps.display());
+                eprintln!(
+                    "    Move your app folders into {} if you want to keep local edits.",
+                    ws.join("apps").display()
+                );
+            }
+        }
+    }
+
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| {

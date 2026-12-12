@@ -580,25 +580,35 @@ fn main() {
             let id = positional
                 .get(1)
                 .unwrap_or_else(|| fail("new needs an id, like chores"));
+            let parent = ops::resolve_app_scaffold_parent(std::path::Path::new("."));
             let root = match (flag("--from"), flag("--template")) {
-                (Some(example), _) => new_from_example(&PathBuf::from("."), id, &example),
-                (None, Some(t)) if t == "react" => new_react_app(&PathBuf::from("."), id),
+                (Some(example), _) => new_from_example(&parent, id, &example),
+                (None, Some(t)) if t == "react" => new_react_app(&parent, id),
                 (None, Some(other)) => {
                     fail(format!("unknown template \"{other}\"; supported: react"))
                 }
-                (None, None) => new_app(&PathBuf::from("."), id),
+                (None, None) => new_app(&parent, id),
             }
             .unwrap_or_else(|e| fail(e));
-            println!("Made {}. Next: cd {id} && homestead dev", root.display());
+            let rel = root.strip_prefix(".").unwrap_or(&root);
+            println!(
+                "Made {}. Next: cd {} && homestead dev",
+                rel.display(),
+                rel.display()
+            );
         }
         Some("pull") => {
             let app_id = positional
                 .get(1)
                 .unwrap_or_else(|| fail("pull needs an app id, e.g. `homestead pull documents`"));
-            let target = positional
-                .get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(app_id));
+            let target = positional.get(2).map(PathBuf::from).unwrap_or_else(|| {
+                let parent = ops::resolve_app_scaffold_parent(std::path::Path::new("."));
+                let joined = parent.join(app_id);
+                joined
+                    .strip_prefix(".")
+                    .map(PathBuf::from)
+                    .unwrap_or(joined)
+            });
             let from_registry = has("--from-registry");
             let c = load_config().ok().map(Client::from_config);
             let (dest, src) = ops::pull_app(c.as_ref(), app_id, &target, from_registry)
