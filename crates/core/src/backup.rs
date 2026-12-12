@@ -1199,7 +1199,6 @@ impl Store {
             crate::store::ensure_schema(&conn)?;
         }
         self.clear_ai_secret_after_restore();
-        self.clear_source_secrets_after_restore();
         let _ = self.put_setting(crate::app_disk::APPS_DIR_SETTING, "");
         if files_dir.is_dir() {
             for (rel, path) in walk(files_dir)? {
@@ -2122,75 +2121,5 @@ mod tests {
         }
         assert!(corrupted);
         assert!(verify_backup_path(&repo.0.join("homestead-20261128-030000.hsbackup"), &key).is_err());
-    }
-
-    #[test]
-    fn source_secrets_are_excluded_from_backup_and_cleared_on_restore() {
-        let dir = std::env::temp_dir().join(format!(
-            "homestead-backup-src-secrets-{}",
-            crate::ids::random(8)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db1 = dir.join("one.db");
-        let db2 = dir.join("two.db");
-
-        let store1 = Store::open(&db1).unwrap();
-        store1
-            .complete_setup("Secret Test Homestead", "alex", "Alex")
-            .unwrap();
-        let mut doc_files = crate::app::Files::new();
-        for &(app_id, path, content) in crate::examples::EXAMPLES {
-            if app_id == "documents" {
-                doc_files.insert(path.to_string(), content.as_bytes().to_vec());
-            }
-        }
-        store1.install_app(&doc_files, "people/alex").unwrap();
-        let gmail_files = crate::examples::source_example_files("gmail").unwrap();
-        store1.install_source(&gmail_files, "people/alex").unwrap();
-        let pl = store1
-            .create_pipeline(crate::ingest::NewPipeline {
-                display_name: "Gmail".into(),
-                source_id: "gmail".into(),
-                target_app_id: "documents".into(),
-                intake_handler_id: "intake".into(),
-                config: serde_json::json!({}),
-                defaults: serde_json::json!({}),
-                folder_path: None,
-                enabled: true,
-                schedule_override: None,
-            })
-            .unwrap();
-        store1
-            .update_source_secrets(
-                &pl.id,
-                crate::ingest::SourceSecretsPatch {
-                    oauth_refresh_token: Some(Some("super-secret-refresh-token".into())),
-                    oauth_access_token: Some(Some("super-secret-access-token".into())),
-                    api_key: Some(Some("super-secret-api-key".into())),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert!(store1.source_auth_status(&pl.id).connected);
-
-        let key = store1.create_recovery_key().unwrap();
-        let mut backup_bytes = Vec::new();
-        store1.write_backup(&mut backup_bytes).unwrap();
-
-        // Restore into a second store; verify backup did not carry secrets.
-        let store2 = Store::open(&db2).unwrap();
-        store2
-            .restore_backup(&mut backup_bytes.as_slice(), &key)
-            .unwrap();
-        assert!(
-            !store2.source_auth_status(&pl.id).connected,
-            "OAuth refresh token must not be carried in backups"
-        );
-        assert!(
-            store2.source_secrets(&pl.id).api_key.is_none(),
-            "API key must not be carried in backups"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

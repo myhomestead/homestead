@@ -14,26 +14,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "documents",
-        "handlers/inbox.js",
-        include_str!("../../../examples/documents/handlers/inbox.js"),
-    ),
-    (
-        "documents",
-        "handlers/intake.js",
-        include_str!("../../../examples/documents/handlers/intake.js"),
-    ),
-    (
-        "documents",
-        "handlers/radar.js",
-        include_str!("../../../examples/documents/handlers/radar.js"),
-    ),
-    (
-        "documents",
-        "handlers/suggest-links.js",
-        include_str!("../../../examples/documents/handlers/suggest-links.js"),
-    ),
-    (
-        "documents",
         "index.html",
         include_str!("../../../examples/documents/index.html"),
     ),
@@ -71,11 +51,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         "grocery-list",
         "handlers/categorize.js",
         include_str!("../../../examples/grocery-list/handlers/categorize.js"),
-    ),
-    (
-        "grocery-list",
-        "handlers/inbox.js",
-        include_str!("../../../examples/grocery-list/handlers/inbox.js"),
     ),
     (
         "grocery-list",
@@ -174,11 +149,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "recipes",
-        "handlers/inbox.js",
-        include_str!("../../../examples/recipes/handlers/inbox.js"),
-    ),
-    (
-        "recipes",
         "index.html",
         include_str!("../../../examples/recipes/index.html"),
     ),
@@ -203,78 +173,3 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../../../examples/recipes/types.ts"),
     ),
 ];
-
-/// Built-in one-way Source plugins embedded from `sources/`.
-pub const BUILTIN_SOURCES: &[(&str, &str, &str)] = &[
-    (
-        "folder-watcher",
-        "handlers/ingest.js",
-        include_str!("../../../sources/folder-watcher/handlers/ingest.js"),
-    ),
-    (
-        "folder-watcher",
-        "manifest.json",
-        include_str!("../../../sources/folder-watcher/manifest.json"),
-    ),
-    (
-        "gmail",
-        "handlers/sync.js",
-        include_str!("../../../sources/gmail/handlers/sync.js"),
-    ),
-    (
-        "gmail",
-        "manifest.json",
-        include_str!("../../../sources/gmail/manifest.json"),
-    ),
-    (
-        "quick-drop",
-        "handlers/receive.js",
-        include_str!("../../../sources/quick-drop/handlers/receive.js"),
-    ),
-    (
-        "quick-drop",
-        "manifest.json",
-        include_str!("../../../sources/quick-drop/manifest.json"),
-    ),
-];
-
-/// Returns all files for a built-in Source plugin ID (`folder-watcher`, `gmail`, `quick-drop`).
-pub fn source_example_files(id: &str) -> Option<crate::app::Files> {
-    let mut files = crate::app::Files::new();
-    for &(src_id, path, content) in BUILTIN_SOURCES {
-        if src_id == id {
-            files.insert(path.to_string(), content.as_bytes().to_vec());
-        }
-    }
-    if files.is_empty() {
-        None
-    } else {
-        Some(files)
-    }
-}
-
-/// Summaries of all built-in Source plugins for catalog UIs and CLI helpers.
-pub fn list_source_examples() -> Vec<serde_json::Value> {
-    let mut ids = std::collections::BTreeSet::new();
-    for &(src_id, _, _) in BUILTIN_SOURCES {
-        ids.insert(src_id);
-    }
-    let mut out = Vec::new();
-    for id in ids {
-        if let Some(files) = source_example_files(id) {
-            if let Ok(m) = crate::ingest::parse_and_validate_source_bundle(&files) {
-                out.push(serde_json::json!({
-                    "id": m.id,
-                    "display_name": m.display_name,
-                    "version": m.version,
-                    "description": m.description,
-                    "emits": m.emits,
-                    "capabilities": m.capabilities,
-                    "capability_summary": m.capability_summary(),
-                    "config": m.config,
-                }));
-            }
-        }
-    }
-    out
-}

@@ -2740,63 +2740,6 @@ pub fn generate_for_steward(hub: &Hub, prompt: &str, max_tokens: u32) -> Option<
     (!text.is_empty() && text.len() < 600).then_some(text)
 }
 
-/// Calls Homestead's configured AI model (`vision` if blobs are attached and
-/// vision is available, otherwise `fast`) to route an incoming Universal Inbox
-/// item to the single best matching app. Returns `None` when AI is off or
-/// unavailable so the caller can fall back cleanly to `needs_review`.
-pub fn classify_for_inbox(
-    hub: &Hub,
-    prompt: &str,
-    blobs: Vec<String>,
-    schema: Value,
-) -> Option<Value> {
-    let admin = Principal::Person {
-        id: "inbox".into(),
-        role: homestead_core::Role::Admin,
-    };
-    let ctx = AiContext {
-        principal: &admin,
-        actor_override: Some("inbox"),
-        enforce_app_policy: false,
-        sandbox_stub: false,
-        timeout: Some(Duration::from_secs(20)),
-    };
-    let use_vision = !blobs.is_empty();
-    let req = AiRequest {
-        system: Some(
-            "You route incoming household files, links, and quick notes to the single best installed Homestead app. Return strict JSON matching the schema."
-                .into(),
-        ),
-        prompt: prompt.to_string(),
-        tier: Some(if use_vision { "vision" } else { "fast" }.into()),
-        blobs: if use_vision { blobs } else { Vec::new() },
-        schema: Some(schema.clone()),
-        max_tokens: Some(300),
-        ..AiRequest::default()
-    };
-    if let Ok(resp) = AiService::generate(&hub.store, &ctx, &req) {
-        if let Some(data) = resp.data {
-            return Some(data);
-        }
-    }
-    // If vision failed or isn't configured, fall back to text-only fast tier.
-    if use_vision {
-        let fallback = AiRequest {
-            system: req.system,
-            prompt: prompt.to_string(),
-            tier: Some("fast".into()),
-            blobs: Vec::new(),
-            schema: Some(schema),
-            max_tokens: Some(300),
-            ..AiRequest::default()
-        };
-        if let Ok(resp) = AiService::generate(&hub.store, &ctx, &fallback) {
-            return resp.data;
-        }
-    }
-    None
-}
-
 // ---------- Local Model Discovery ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

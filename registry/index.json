@@ -4,28 +4,24 @@
       "id": "documents",
       "kind": "bundle",
       "display_name": "Documents",
-      "summary": "Private household vault and intake router. Automatically ingests from Gmail, watched folders, and Quick Drop, indexes full text, tracks deadlines & tax checklists, links related cases, and shares expiring CPA packets.",
+      "summary": "Private household document vault. Upload PDFs and scans, index full text with FTS5, classify with optional AI, pin cards to Quick-Access Wallet, and share expiring guest packets.",
       "author": "homestead",
       "category": "documents",
       "tags": [
         "documents",
         "pdfs",
         "scans",
-        "taxes",
-        "ingestion"
+        "taxes"
       ],
       "version": "2.0.0",
       "source": {
         "github": "myhomestead/homestead",
         "path": "examples/documents"
       },
-      "bundle_sha256": "19a4fa88290933a338918d24f362ea0bea171b119a6b423c05c0f481b8a1dd9d",
+      "bundle_sha256": "1ae75bca00423ee1427fc0cd106bfe031db3f974bdc9c6c4e251fc3bca4568d7",
       "permissions": [
         "documents:write",
         "document_collections:write",
-        "document_rules:write",
-        "expected_documents:write",
-        "document_cases:write",
         "blobs:write",
         "blobs:read",
         "people:read",
@@ -34,10 +30,7 @@
       ],
       "collections": [
         "documents",
-        "document_collections",
-        "document_rules",
-        "expected_documents",
-        "document_cases"
+        "document_collections"
       ],
       "homepage": "https://github.com/myhomestead/homestead/tree/main/examples/documents"
     },
@@ -58,7 +51,7 @@
         "github": "myhomestead/homestead",
         "path": "examples/grocery-list"
       },
-      "bundle_sha256": "b93fecfa37c5c034023e3c412c7d021606831240801b69186c750519cdcfbbc5",
+      "bundle_sha256": "3fa837c8f24f4f27806d9a87230388cdce4dd768a1672fbea610faa331081310",
       "permissions": [
         "grocery_items:write",
         "stores:write",
@@ -159,7 +152,7 @@
         "github": "myhomestead/homestead",
         "path": "examples/recipes"
       },
-      "bundle_sha256": "d60b27bf62a4151562adb3bd738fe62b486bb10d5331cfbca7c50c9e5cf091f4",
+      "bundle_sha256": "269e48b6adc8b5a1c7c282a088e8f79cf07613c1a6db9682cdaf369dc2170b99",
       "permissions": [
         "recipes:write",
         "cookbooks:write",

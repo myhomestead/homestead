@@ -103,8 +103,6 @@ const PRELUDE: &str = r#"
       get: (path) => call("blobs.get", path),
       readText: (path) => call("blobs.readText", path),
       inspect: (path, options = {}) => call("blobs.inspect", path, options),
-      mergeToPdf: (paths) => call("blobs.mergeToPdf", paths),
-      splitPdf: (path, ranges) => call("blobs.splitPdf", path, ranges),
     }),
     surfaces: Object.freeze({
       publish: (surface, options = {}) => call("surfaces.publish", surface, options),
@@ -1050,34 +1048,6 @@ fn host_call_internal(
             }
             let (_, bytes) = hub.store.read_blob(id)?;
             Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
-        }
-        "blobs.mergeToPdf" => {
-            who.check(Access::Read, "blobs", None)?;
-            who.check(Access::Write, "blobs", Some("household"))?;
-            let paths: Vec<String> = serde_json::from_value(arg(0))
-                .map_err(|_| Error::invalid("mergeToPdf requires an array of blob paths"))?;
-            let created = crate::preprocess::merge_blobs_to_pdf(
-                &hub.store,
-                &paths,
-                "household",
-                &who.path(),
-            )?;
-            serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
-        }
-        "blobs.splitPdf" => {
-            who.check(Access::Read, "blobs", None)?;
-            who.check(Access::Write, "blobs", Some("household"))?;
-            let path = text(0, "a blob path")?;
-            let ranges: Vec<(u32, u32)> = serde_json::from_value(arg(1))
-                .map_err(|_| Error::invalid("splitPdf requires [[start, end], ...] page ranges"))?;
-            let created = crate::preprocess::split_pdf_blob(
-                &hub.store,
-                &path,
-                &ranges,
-                "household",
-                &who.path(),
-            )?;
-            serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
         }
         "surfaces.get" => crate::surfaces::get_from_app(hub, who, &text(0, "a share path")?),
         "surfaces.publish" => {

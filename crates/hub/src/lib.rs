@@ -29,22 +29,18 @@ pub mod appclients;
 pub mod frontdoor_api;
 pub mod frontdoor_policy;
 pub mod hosts;
-pub mod inbox;
 pub mod lan;
 pub mod mcp;
 pub mod oauth;
 pub mod ops;
 pub mod pages;
 pub mod pairing;
-pub mod pipelines;
 pub mod preprocess;
 pub mod proposals;
 pub mod registry;
 pub mod runtime;
 pub mod sandboxes;
 pub mod serve;
-pub mod source_oauth;
-pub mod source_runtime;
 pub mod steward;
 pub mod surfaces;
 pub mod sync;
@@ -83,8 +79,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         runtime::start(hub.clone());
         steward::start(hub.clone());
         backups::start(hub.clone());
-        inbox::start(hub.clone());
-        pipelines::start(hub.clone());
     }
     Router::new()
         .route(
@@ -182,18 +176,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
         .route("/v1/ai:generate", post(ai::post_generate))
         .route("/v1/search", get(search_records))
-        .route(
-            "/v1/inbox",
-            get(inbox::list)
-                .post(inbox::submit)
-                .layer(DefaultBodyLimit::max(homestead_core::blob::MAX_BLOB_BYTES)),
-        )
-        .route("/v1/inbox/handlers", get(inbox::list_handlers))
-        .route("/v1/inbox/{id}", post(inbox::method))
-        .route(
-            "/v1/homestead/inbox-settings",
-            get(inbox::get_settings).patch(inbox::patch_settings),
-        )
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
         .route(
@@ -241,69 +223,12 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .post(blobs::upload)
                 .layer(DefaultBodyLimit::disable()),
         )
-        .route("/v1/blobs:mergeToPdf", post(blobs::merge_to_pdf))
-        .route("/v1/blobs:splitPdf", post(blobs::split_pdf))
-        .route("/v1/blobs:exportZip", post(blobs::export_zip))
         .route(
             "/v1/blobs/{id}",
             get(blobs::get)
                 .head(blobs::head)
                 .post(blobs::method)
                 .delete(blobs::delete),
-        )
-        .route("/v1/sources", get(pipelines::list_sources))
-        .route("/v1/sources/examples", get(pipelines::list_source_examples))
-        .route(
-            "/v1/sources:previewInstall",
-            post(pipelines::preview_source_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/sources:install",
-            post(pipelines::install_source).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/sources:installExample",
-            post(pipelines::install_source_example),
-        )
-        .route(
-            "/v1/sources/{id}",
-            get(pipelines::get_source).post(pipelines::source_action),
-        )
-        .route(
-            "/v1/pipelines",
-            get(pipelines::list_pipelines).post(pipelines::create_pipeline),
-        )
-        .route(
-            "/v1/pipelines/{id}",
-            get(pipelines::get_pipeline)
-                .patch(pipelines::update_pipeline)
-                .delete(pipelines::delete_pipeline)
-                .post(pipelines::pipeline_action),
-        )
-        .route(
-            "/v1/pipelines/{id}/secrets",
-            axum::routing::patch(pipelines::patch_pipeline_secrets),
-        )
-        .route(
-            "/v1/pipelines/{id}/oauth-status",
-            get(source_oauth::get_oauth_status),
-        )
-        .route(
-            "/v1/pipelines/{id}/runs",
-            get(pipelines::list_pipeline_runs),
-        )
-        .route(
-            "/v1/pipelines/{id}/runs/{run_id}",
-            post(pipelines::pipeline_run_action),
-        )
-        .route(
-            "/v1/pipelines/{id}/items",
-            get(pipelines::list_pipeline_items),
-        )
-        .route(
-            "/v1/ingest/{id}",
-            post(pipelines::receive_webhook)
-                .layer(DefaultBodyLimit::max(homestead_core::ingest::MAX_WEBHOOK_BODY_BYTES)),
         )
         .route("/v1/shares", get(surfaces::list))
         .route(
@@ -814,25 +739,12 @@ async fn homestead_mesh(State(hub): State<AppState>, Auth(who): Auth) -> ApiResu
                     })
                 })
                 .collect();
-            let inbox_handlers: Vec<Value> = m
-                .handlers
-                .iter()
-                .filter_map(|h| {
-                    let ib = h.inbox.as_ref()?;
-                    Some(json!({
-                        "handler": h.id,
-                        "description": ib.description,
-                        "mime_types": ib.mime_types,
-                    }))
-                })
-                .collect();
             json!({
                 "id": m.id,
                 "display_name": m.display_name,
                 "version": m.version,
                 "permissions": m.permissions,
                 "triggers": triggers,
-                "inbox_handlers": inbox_handlers,
             })
         })
         .collect();
@@ -911,8 +823,7 @@ async fn homestead_backend_prompt(State(hub): State<AppState>, Auth(who): Auth) 
         "\n## Key Conventions\n\
          1. Reuse existing collections above when possible, or declare new `collections` in `manifest.json` (never hardcode external API keys or cloud databases).\n\
          2. Bundled apps run on isolated zero-network origins and use `homestead.ai` for vision/classification/extraction.\n\
-         3. Add an optional `handlers[].inbox` descriptor in `manifest.json` if this app should receive files or quick notes dropped into the Universal Household Inbox.\n\
-         4. Connect via MCP (`describe_homestead`, `create_sandbox`, `sandbox_install`, `validate_app`, `propose_app`) or deploy with `homestead deploy`.\n",
+         3. Connect via MCP (`describe_homestead`, `create_sandbox`, `sandbox_install`, `validate_app`, `propose_app`) or deploy with `homestead deploy`.\n",
     );
 
     ok_json(json!({

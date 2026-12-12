@@ -1754,10 +1754,6 @@ export async function connect(options = {}) {
       downloadText: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).text(),
       inspect: (path) => request("GET", `${blobPath(path)}:inspect`),
       reprocess: (path) => request("POST", `${blobPath(path)}:reprocess`),
-      mergeToPdf: (blobs) => request("POST", "blobs:mergeToPdf", { blobs }),
-      splitPdf: (blob, ranges) => request("POST", "blobs:splitPdf", { blob, ranges }),
-      exportZip: async (archiveName, entries) =>
-        (await requestRaw("POST", "blobs:exportZip", { archive_name: archiveName, entries })).blob(),
       delete: (path) => request("DELETE", blobPath(path)),
     },
     surfaces: {

@@ -24,8 +24,6 @@ pub mod examples;
 pub mod feed;
 pub mod filter;
 pub mod ids;
-pub mod inbox;
-pub mod ingest;
 pub mod lenses;
 pub mod media;
 pub mod merge;
@@ -63,13 +61,6 @@ pub use bindings::{
 };
 pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
-pub use inbox::{InboxItem, InboxSettings};
-pub use ingest::{
-    FinishSourceRun, IngestBlob, IngestHints, IngestItem, IngestedItemRecord, InstalledSource,
-    NewPipeline, Pipeline, SourceAuthStatus, SourceCapabilities, SourceConfigField,
-    SourceInstallPreview, SourceManifest, SourceRun, SourceSecrets, SourceSecretsPatch,
-    SourceTrigger, UpdatePipeline,
-};
 pub use lenses::{CollectionHistoryEntry, LensOp, LensStep, StoredLens};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use search::SearchHit;

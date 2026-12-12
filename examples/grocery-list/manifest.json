@@ -54,15 +54,6 @@
       "triggers": [
         { "collection": "grocery_items", "on": ["create"] }
       ]
-    },
-    {
-      "id": "inbox",
-      "file": "handlers/inbox.js",
-      "inbox": {
-        "description": "Quick grocery items, shopping lists, and pantry restock notes",
-        "mime_types": ["text/*"],
-        "examples": ["add oat milk, eggs, and cilantro", "buy paper towels and coffee"]
-      }
     }
   ]
 }

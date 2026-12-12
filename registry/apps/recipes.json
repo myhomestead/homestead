@@ -16,7 +16,7 @@
     "github": "myhomestead/homestead",
     "path": "examples/recipes"
   },
-  "bundle_sha256": "d60b27bf62a4151562adb3bd738fe62b486bb10d5331cfbca7c50c9e5cf091f4",
+  "bundle_sha256": "269e48b6adc8b5a1c7c282a088e8f79cf07613c1a6db9682cdaf369dc2170b99",
   "permissions": [
     "recipes:write",
     "cookbooks:write",
