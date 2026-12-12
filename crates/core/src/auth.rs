@@ -400,10 +400,9 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
 }
 
 /// Scopes that aren't record collections. `blobs` covers files; the rest
-/// are for builder agents: `sandboxes` (make throwaway Homesteads),
-/// `proposals` (suggest changes for an admin to approve) and `schema`
-/// (read the types and installed apps).
-pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "proposals", "schema"];
+/// are for builder agents: `sandboxes` (make throwaway Homesteads) and
+/// `schema` (read the types and installed apps).
+pub const SERVICE_SCOPES: &[&str] = &["blobs", "sandboxes", "schema"];
 
 pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
     if scopes.is_empty() {
@@ -903,6 +902,27 @@ impl Store {
         scopes: Vec<String>,
     ) -> Result<App> {
         validate_scopes(&scopes)?;
+        self.insert_app_row(id, display_name, scopes)
+    }
+
+    pub(crate) fn create_agent_app(
+        &self,
+        id: &str,
+        display_name: &str,
+        scopes: Vec<String>,
+    ) -> Result<App> {
+        if !scopes.is_empty() {
+            validate_scopes(&scopes)?;
+        }
+        self.insert_app_row(Some(id), display_name, scopes)
+    }
+
+    fn insert_app_row(
+        &self,
+        id: Option<&str>,
+        display_name: &str,
+        scopes: Vec<String>,
+    ) -> Result<App> {
         if display_name.trim().is_empty() {
             return Err(Error::invalid("an app needs a display_name"));
         }
@@ -1015,11 +1035,6 @@ impl Store {
             params![id, now],
         )?;
         conn.execute("DELETE FROM app_grants WHERE app_id = ?1", params![id])?;
-        conn.execute(
-            "DELETE FROM app_collection_bindings WHERE app_id = ?1",
-            params![id],
-        )?;
-        conn.execute("DELETE FROM app_schemas WHERE app_id = ?1", params![id])?;
         Ok(())
     }
 

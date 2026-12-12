@@ -73,8 +73,6 @@ Detailed Homestead workflows live in `.agents/skills/` (mirrored in
   schema evolution, and syncing manifest updates
 - `homestead-handlers-and-ai` — QuickJS handlers, schedules, triggers,
   bridges, guest surfaces, and Homestead AI
-- `homestead-mesh-schemas` — connecting apps with declarative bindings and
-  resolving overlapping collections
 "#;
 
 pub const WORKSPACE_CLAUDE_MD: &str = "@AGENTS.md\n";

@@ -1,11 +1,12 @@
-//! An MCP server for builder agents, at `POST /mcp` (Streamable HTTP,
-//! JSON responses). Agents authenticate with an app token, usually one with
-//! `schema:read`, `sandboxes:write` and `proposals:write`.
+//! An MCP server for household assistants and app builder agents, at `POST /mcp`
+//! (Streamable HTTP, JSON responses). Agents authenticate with an OAuth token
+//! scoped to the collections and builder tools (`schema:read`, `sandboxes:write`)
+//! the person granted.
 //!
-//! The loop it supports: read the docs and the Homestead's shape, make a
-//! sandbox, install and run an app there against sample data, preview its
-//! pages, then propose it for real. Agents never install on the real
-//! Homestead; an admin approves the proposal.
+//! The build loop: read the docs and the Homestead's shape, make a sandbox,
+//! install and run an app there against sample data, preview its pages, and
+//! verify it with `validate_app` before deploying with `homestead deploy` or
+//! installing in the console.
 
 use std::sync::Arc;
 
@@ -28,21 +29,16 @@ const GUIDE: &str = include_str!("../../../docs/building.md");
 
 pub(crate) const INSTRUCTIONS: &str = "This is a Homestead: a private household data server and personal backend kept at home. \
 Homestead has only `people` and `blobs` built in — apps declare their own schemas (`collections`) and \
-mesh together with declarative bindings (`list_schemas`, `suggest_bindings`, `propose_binding`) \
-or reactive Bridge apps (`triggers` + `homestead.links`). \
+can collaborate across shared collections, `ext.<app>` namespaces, and reactive triggers (`triggers` + `homestead.links`). \
 You can act in two modes depending on the permissions granted to your connection: \
 (1) **Household Assistant**: use `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
 to answer questions from the household's real records; use `create_record` / `update_record` on collections \
-where direct write was granted, or `propose_changes` when changes require admin approval. \
-(2) **App & Source Builder**: check `list_agent_tasks` first when asked to help with a queued household request, \
-schema overlap, or breaking schema migration (`claim_agent_task` → build/propose → `complete_agent_task`). \
-Before building, call `read_docs`, `describe_homestead`, and `list_schemas`; start from the closest `get_example` \
-(or inspect existing/community apps with `get_app_files`, `list_registry_apps`, and `get_registry_app_files`). \
+where direct write was granted. \
+(2) **App Builder**: call `read_docs`, `describe_homestead`, and `list_schemas`; start from the closest `get_example` \
+(or inspect existing/registry apps with `get_app_files`, `list_registry_apps`, and `get_registry_app_files`). \
 The build loop: `create_sandbox`, `sandbox_install`, iterate with `sandbox_patch_files`, prove it works with \
-`sandbox_run_handler`, `sandbox_call`, `sandbox_preview`, `sandbox_open_share`, and `sandbox_test_proposal`, \
-`validate_app` until the steward has no warnings, show the preview link and permissions, then `propose_app` \
-(or `propose_binding` / `propose`) and `get_proposal`. Ask for the fewest permissions that work, and never \
-install apps for real yourself.";
+`sandbox_run_handler`, `sandbox_call`, `sandbox_preview`, and `sandbox_open_share`, and run \
+`validate_app` until there are no unexpected warnings. Ask for the fewest permissions that work.";
 
 pub(crate) fn tools() -> Value {
     let files = json!({
@@ -76,30 +72,11 @@ pub(crate) fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {
             "name": {"type": "string", "enum": ["documents", "grocery-list", "people", "receipts", "recipes"]}}}},
         {"name": "describe_homestead",
-         "description": "This Homestead's registered collections (people plus app-defined schemas), active bindings, and installed apps with their permissions, extension namespaces, handlers and surfaces.",
+         "description": "This Homestead's registered collections (people plus app-defined schemas) and installed apps with their permissions, extension namespaces, handlers and surfaces.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "list_schemas",
-         "description": "List all registered household collections, all saved app_schemas, and all active app-to-collection bindings.",
+         "description": "List all registered household collections and their field schemas.",
          "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "suggest_bindings",
-         "description": "Suggest candidate field_map bindings between an app's declared schema (or an existing household collection) and overlapping household collections.",
-         "inputSchema": {"type": "object", "properties": {
-            "app_id": {"type": "string", "description": "App id whose declared collections should be checked for overlaps."},
-            "source_collection": {"type": "string", "description": "Collection name to match against other household collections (standalone or narrowed within app_id)."},
-            "target_collection": {"type": "string", "description": "Optional target household collection to evaluate against."}}}},
-        {"name": "propose_binding",
-         "description": "Propose creating or updating an app collection binding (upsert_binding Proposal) with a dry-run projection preview of existing records for an admin to approve.",
-         "inputSchema": {"type": "object", "properties": {
-            "title": {"type": "string", "description": "Short proposal title (auto-generated if omitted)."},
-            "summary": {"type": "string", "description": "Plain-language explanation of the mapping for the admin."},
-            "binding": {"type": "object", "description": "NewBinding object ({app_id, app_collection, schema_version?, target_collection, filter?, defaults?, field_map?}). Flat top-level fields are also accepted."},
-            "app_id": {"type": "string"},
-            "app_collection": {"type": "string"},
-            "schema_version": {"type": "integer"},
-            "target_collection": {"type": "string"},
-            "filter": {"type": "string"},
-            "defaults": {"type": "object"},
-            "field_map": {"type": "object", "additionalProperties": {"type": "string"}}}}},
         {"name": "search_records",
          "description": "Full-text search (FTS5) across all household collections you have permission to read. Returns matching paths, titles, snippets, and update times.",
          "inputSchema": {"type": "object", "required": ["query"], "properties": {
@@ -122,7 +99,7 @@ pub(crate) fn tools() -> Value {
             "rel": {"type": "string", "description": "Optional relationship name filter"},
             "direction": {"type": "string", "enum": ["both", "from", "to"]}}}},
         {"name": "create_record",
-         "description": "Create a real household record directly in a collection where you have direct write permission (all writes are audited with 1-click Undo). If you only have propose permission, use propose_changes instead.",
+         "description": "Create a real household record directly in a collection where you have direct write permission (all writes are audited with 1-click Undo).",
          "inputSchema": {"type": "object", "required": ["collection", "body"], "properties": {
             "collection": {"type": "string"},
             "id": {"type": "string", "description": "Optional lowercase record id"},
@@ -196,45 +173,7 @@ pub(crate) fn tools() -> Value {
          "description": "Fetch one of an app's pages from the sandbox (raw, no JavaScript run), plus a link that opens it in a browser already signed in, with the page's API calls going to the sandbox.",
          "inputSchema": {"type": "object", "required": ["sandbox", "app"], "properties": {
             "sandbox": {"type": "string"}, "app": {"type": "string"}, "path": {"type": "string", "description": "Default: the entry page."},
-            "as": {"type": "string", "description": "Optional sandbox person for the signed preview link, e.g. people/sandbox-admin (default), people/sam (member), or people/june (guest)."}}}},
-        {"name": "sandbox_test_proposal",
-         "description": "Dry-run (and optionally apply) a unified ops-based Proposal inside a sandbox to verify alter_collection schemas, declarative lenses, additive JS compute() scripts, blast radius, and bindings before proposing on the real Homestead.",
-         "inputSchema": {"type": "object", "required": ["sandbox", "ops"], "properties": {
-            "sandbox": {"type": "string"},
-            "ops": {"type": "array", "items": {"type": "object"}, "description": "Ordered ProposalOp entries (alter_collection, mutate_record, upsert_binding, sync_app_schema, install_app)."},
-            "apply": {"type": "boolean", "description": "If true, also apply the proposal inside the sandbox so subsequent sandbox_call queries see the evolved state. Default: false (SAVEPOINT dry-run only)."}}}},
-        {"name": "propose",
-         "description": "Submit a unified ops-based Proposal (combining alter_collection with declarative lenses or additive JS transforms, upsert_binding, mutate_record, sync_app_schema, and/or install_app) on the real Homestead for admin approval.",
-         "inputSchema": {"type": "object", "required": ["title", "ops"], "properties": {
-            "title": {"type": "string"},
-            "summary": {"type": "string", "description": "What it changes and why, for the admin."},
-            "ops": {"type": "array", "items": {"type": "object"}}}}},
-        {"name": "propose_app",
-         "description": "Propose installing or upgrading the app on the real Homestead. An admin reviews and approves it.",
-         "inputSchema": {"type": "object", "required": ["title", "files"], "properties": {
-            "title": {"type": "string"}, "summary": {"type": "string", "description": "What it does and why, for the admin."},
-            "files": files, "binary_files": binary,
-            "sandbox_preview_url": {"type": "string", "description": "Optional sandbox preview URL from sandbox_preview so the admin can try the app live while reviewing the proposal."}}}},
-        {"name": "propose_changes",
-         "description": "Propose record changes on the real Homestead: [{op: create, collection, id?, body} | {op: update, path, patch} | {op: delete, path}].",
-         "inputSchema": {"type": "object", "required": ["title", "changes"], "properties": {
-            "title": {"type": "string"}, "summary": {"type": "string"}, "changes": {"type": "array", "items": {"type": "object"}}}}},
-        {"name": "get_proposal",
-         "description": "See a proposal's state: open, applied, rejected (with the reason), failed or reverted.",
-         "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}},
-        {"name": "list_agent_tasks",
-         "description": "List queued agent tasks waiting for an AI assistant (app build requests, app changes, remixes, schema meshing handoffs, breaking schema migrations, or custom requests) with full structured context.",
-         "inputSchema": {"type": "object", "properties": {
-            "state": {"type": "string", "enum": ["open", "claimed", "done", "dismissed", "all"], "description": "Filter by task state. Defaults to \"open\"."}}}},
-        {"name": "claim_agent_task",
-         "description": "Claim an open agent task to mark it in-progress for the connected assistant.",
-         "inputSchema": {"type": "object", "required": ["id"], "properties": {
-            "id": {"type": "string", "description": "Agent task id (e.g. at12345678 or agent-tasks/at12345678)."}}}},
-        {"name": "complete_agent_task",
-         "description": "Mark an agent task done after submitting a Proposal, optionally linking the submitted proposal path.",
-         "inputSchema": {"type": "object", "required": ["id"], "properties": {
-            "id": {"type": "string", "description": "Agent task id (e.g. at12345678 or agent-tasks/at12345678)."},
-            "proposal": {"type": "string", "description": "Optional linked proposal path (e.g. proposals/pr12345678)."}}}}
+            "as": {"type": "string", "description": "Optional sandbox person for the signed preview link, e.g. people/sandbox-admin (default), people/sam (member), or people/june (guest)."}}}}
     ]);
     if let Some(items) = list.as_array_mut() {
         if let Some(extra) = builder_tools.as_array() {
@@ -250,7 +189,6 @@ pub(crate) fn tools() -> Value {
                     | "get_example"
                     | "describe_homestead"
                     | "list_schemas"
-                    | "suggest_bindings"
                     | "search_records"
                     | "get_record"
                     | "read_blob"
@@ -260,8 +198,6 @@ pub(crate) fn tools() -> Value {
                     | "get_app_files"
                     | "list_registry_apps"
                     | "get_registry_app_files"
-                    | "get_proposal"
-                    | "list_agent_tasks"
             );
             item["annotations"] = if is_read_only {
                 read_only.clone()
@@ -280,8 +216,6 @@ pub const TOOL_NAMES: &[&str] = &[
     "get_example",
     "describe_homestead",
     "list_schemas",
-    "suggest_bindings",
-    "propose_binding",
     "search_records",
     "get_record",
     "read_blob",
@@ -300,14 +234,6 @@ pub const TOOL_NAMES: &[&str] = &[
     "sandbox_call",
     "sandbox_open_share",
     "sandbox_preview",
-    "sandbox_test_proposal",
-    "propose",
-    "propose_app",
-    "propose_changes",
-    "get_proposal",
-    "list_agent_tasks",
-    "claim_agent_task",
-    "complete_agent_task",
 ];
 
 fn with_mcp_headers(mut res: Response, protocol_version: &str) -> Response {
@@ -623,11 +549,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 }
                 readable
             };
-            let bindings = if has_schema_read {
-                hub.store.bindings(None, None)?
-            } else {
-                Vec::new()
-            };
             let apps: Vec<Value> = if has_schema_read {
                 hub.store
                     .installed_manifests()?
@@ -671,11 +592,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 "permissions": permissions,
                 "can_read_blobs": who.can(Access::Read, "blobs"),
                 "can_build": has_schema_read,
-                "core_types": collections,
-                "permissions": permissions,
-                "can_read_blobs": who.can(Access::Read, "blobs"),
-                "can_build": has_schema_read,
-                "bindings": bindings,
                 "service_scopes": homestead_core::auth::SERVICE_SCOPES,
                 "installed_apps": apps,
                 "you": who.path(),
@@ -685,115 +601,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             require_scope(who, "schema:read")?;
             Ok(json!({
                 "collections": hub.store.collections()?,
-                "app_schemas": hub.store.all_app_schemas()?,
-                "bindings": hub.store.bindings(None, None)?,
             }))
-        }
-        "suggest_bindings" => {
-            require_scope(who, "schema:read")?;
-            let app_id = args
-                .get("app_id")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty());
-            let source_collection = args
-                .get("source_collection")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty());
-            let target_collection = args
-                .get("target_collection")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty());
-
-            let suggestions = match (app_id, source_collection) {
-                (Some(aid), src_opt) => {
-                    let declared_all = if let Some(schema) = hub.store.app_schema(aid, None)? {
-                        schema.collections
-                    } else if let Some(manifest) = hub.store.manifest(aid)? {
-                        manifest.collections
-                    } else {
-                        return Err(Error::NotFound(format!("no schema found for apps/{aid}")));
-                    };
-                    let declared = match src_opt {
-                        Some(src) => {
-                            let found: Vec<_> = declared_all
-                                .into_iter()
-                                .filter(|c| c.name == src)
-                                .collect();
-                            if !found.is_empty() {
-                                found
-                            } else {
-                                vec![hub.store.collection(src)?]
-                            }
-                        }
-                        None => declared_all,
-                    };
-                    let own_targets: Vec<String> = if target_collection.is_none() {
-                        hub.store
-                            .active_bindings_for_app(aid, None)?
-                            .into_iter()
-                            .map(|b| b.target_collection)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let exclude: Vec<&str> = own_targets.iter().map(String::as_str).collect();
-                    homestead_core::bindings::suggest_overlaps_for_collections(
-                        &hub.store,
-                        aid,
-                        &declared,
-                        &exclude,
-                        target_collection,
-                    )?
-                }
-                (None, Some(src)) => {
-                    let coll = hub.store.collection(src)?;
-                    homestead_core::bindings::suggest_overlaps_for_collections(
-                        &hub.store,
-                        src,
-                        &[coll],
-                        &[src],
-                        target_collection,
-                    )?
-                }
-                (None, None) => {
-                    return Err(Error::invalid("provide app_id or source_collection"));
-                }
-            };
-            Ok(json!({"suggestions": suggestions}))
-        }
-        "propose_binding" => {
-            let mut body = args
-                .as_object()
-                .cloned()
-                .ok_or_else(|| Error::invalid("arguments must be a JSON object"))?;
-            body.insert("kind".into(), "upsert_binding".into());
-            let has_title = body
-                .get("title")
-                .and_then(Value::as_str)
-                .is_some_and(|t| !t.trim().is_empty());
-            if !has_title {
-                let src = body
-                    .get("binding")
-                    .and_then(Value::as_object)
-                    .unwrap_or(&body);
-                let app_id = src.get("app_id").and_then(Value::as_str).unwrap_or("app");
-                let app_coll = src
-                    .get("app_collection")
-                    .and_then(Value::as_str)
-                    .unwrap_or("collection");
-                let target_coll = src
-                    .get("target_collection")
-                    .and_then(Value::as_str)
-                    .unwrap_or("target");
-                body.insert(
-                    "title".into(),
-                    format!("Bind {app_id} {app_coll} to {target_coll}").into(),
-                );
-            }
-            if !body.contains_key("summary") {
-                body.insert("summary".into(), "".into());
-            }
-            crate::proposals::propose(hub, who, &Value::Object(body)).map_err(|e| e.0)
         }
         "search_records" => {
             let query = s(args, "query")?;
@@ -890,7 +698,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             let collection = s(args, "collection")?;
             if !who.can(Access::Write, collection) {
                 return Err(Error::PermissionDenied(format!(
-                    "direct write is not enabled for \"{collection}\"; use `propose_changes` to submit a change for admin approval"
+                    "direct write is not enabled for \"{collection}\""
                 )));
             }
             let id = args
@@ -910,7 +718,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             let (collection, id) = ops::split_path(path)?;
             if !who.can(Access::Write, collection) {
                 return Err(Error::PermissionDenied(format!(
-                    "direct write is not enabled for \"{collection}\"; use `propose_changes` to submit a change for admin approval"
+                    "direct write is not enabled for \"{collection}\""
                 )));
             }
             let patch = args
@@ -1244,76 +1052,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     .unwrap_or_else(|_| format!("{}/", hub.origin())),
             }))
         }
-        "sandbox_test_proposal" => {
-            let sandbox = s(args, "sandbox")?;
-            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
-            let admin = Principal::Person {
-                id: "sandbox-admin".into(),
-                role: homestead_core::Role::Admin,
-            };
-            let (_, ops_list) = homestead_core::proposal::normalize_proposal_ops(args)?;
-            let op_previews =
-                crate::proposals::preview_ops(&child, &admin, &ops_list).map_err(|e| e.0)?;
-            let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
-            if apply {
-                let body = json!({
-                    "title": "Sandbox test proposal",
-                    "summary": "Applied via sandbox_test_proposal",
-                    "ops": ops_list,
-                });
-                let created = crate::proposals::propose(&child, &admin, &body).map_err(|e| e.0)?;
-                let pid = created["id"].as_str().unwrap_or_default().to_string();
-                let payload = child.store.proposal_payload(&pid)?;
-                let applied = crate::proposals::apply_ops_for_test(&child, &admin, &pid, &payload)?;
-                let _ = child.store.decide_proposal(
-                    &pid,
-                    &["open"],
-                    "applied",
-                    &admin.path(),
-                    Some(&applied),
-                    None,
-                );
-                Ok(json!({
-                    "applied": true,
-                    "proposal": format!("proposals/{pid}"),
-                    "ops": op_previews,
-                }))
-            } else {
-                Ok(json!({
-                    "applied": false,
-                    "ops": op_previews,
-                }))
-            }
-        }
-        "propose" => {
-            let body = json!({
-                "title": s(args, "title")?,
-                "summary": args.get("summary").cloned().unwrap_or_else(|| "".into()),
-                "ops": args.get("ops").cloned().unwrap_or(Value::Null),
-            });
-            crate::proposals::propose(hub, who, &body).map_err(|e| e.0)
-        }
-        "propose_app" | "propose_changes" => {
-            let mut body = if name == "propose_app" {
-                bundle_body(args)?
-            } else {
-                json!({"changes": args.get("changes").cloned().unwrap_or(Value::Null)})
-            };
-            body["kind"] = if name == "propose_app" {
-                "app_install"
-            } else {
-                "record_changes"
-            }
-            .into();
-            body["title"] = s(args, "title")?.into();
-            body["summary"] = args.get("summary").cloned().unwrap_or_else(|| "".into());
-            if name == "propose_app" {
-                if let Some(u) = args.get("sandbox_preview_url").and_then(Value::as_str) {
-                    body["sandbox_preview_url"] = json!(u);
-                }
-            }
-            crate::proposals::propose(hub, who, &body).map_err(|e| e.0)
-        }
         "sandbox_open_share" => {
             let sandbox = s(args, "sandbox")?;
             let share = s(args, "share")?;
@@ -1338,46 +1076,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 "url": format!("{}/{page}?share={sid}#homestead_token={}", child.app_origin(&app), token.token),
                 "note": "Opens the shared page as that guest would see it. The link works for 2 hours.",
             }))
-        }
-        "get_proposal" => {
-            let id = s(args, "id")?;
-            let id = id.strip_prefix("proposals/").unwrap_or(id);
-            let p = hub.store.proposal(id)?;
-            if !who.is_admin() && p.proposer != who.path() {
-                return Err(Error::NotFound(format!("proposals/{id} not found")));
-            }
-            serde_json::to_value(crate::proposals::view_proposal(hub, who, p))
-                .map_err(|e| Error::Internal(e.to_string()))
-        }
-        "list_agent_tasks" => {
-            require_scope(who, "proposals:write")?;
-            let state = match args.get("state").and_then(Value::as_str).map(str::trim) {
-                None | Some("") => Some("open"),
-                Some("all") => None,
-                Some(other) => Some(other),
-            };
-            let tasks = hub.store.agent_tasks(state)?;
-            Ok(json!({
-                "agent_tasks": tasks,
-                "results": tasks,
-            }))
-        }
-        "claim_agent_task" => {
-            require_scope(who, "proposals:write")?;
-            let id = s(args, "id")?;
-            let task = hub.store.claim_agent_task(id, &who.path())?;
-            hub.store
-                .log_auth(&who.path(), "agent_task.claim", &task.path)?;
-            serde_json::to_value(task).map_err(|e| Error::Internal(e.to_string()))
-        }
-        "complete_agent_task" => {
-            require_scope(who, "proposals:write")?;
-            let id = s(args, "id")?;
-            let proposal = args.get("proposal").and_then(Value::as_str);
-            let task = hub.store.complete_agent_task(id, proposal, &who.path())?;
-            hub.store
-                .log_auth(&who.path(), "agent_task.complete", &task.path)?;
-            serde_json::to_value(task).map_err(|e| Error::Internal(e.to_string()))
         }
         other => {
             let _ = Access::Read;
@@ -1501,10 +1199,10 @@ fn read_resource(uri: &str) -> Option<(&'static str, &'static str)> {
 fn prompts() -> Value {
     json!([
         {"name": "build_app", "title": "Build a Homestead app",
-         "description": "Build a new app for this Homestead, in a sandbox, and propose it",
+         "description": "Build and verify a new app for this Homestead in a sandbox",
          "arguments": [{"name": "idea", "description": "What the family wants, in their words", "required": true}]},
         {"name": "change_app", "title": "Change a Homestead app",
-         "description": "Change an installed app and propose the new version",
+         "description": "Modify an installed app and verify it in a sandbox",
          "arguments": [
             {"name": "app", "description": "The app's id", "required": true},
             {"name": "change", "description": "What should be different", "required": true}]},
@@ -1512,12 +1210,7 @@ fn prompts() -> Value {
          "description": "Clone an installed or registry app and customize it for your family",
          "arguments": [
             {"name": "source_app", "description": "The installed or registry app id to remix", "required": true},
-            {"name": "idea", "description": "How you want to customize or reshape it", "required": true},
-            {"name": "mode", "description": "Optional: \"new_app\" (default, fork with a new id) or \"keep_data\" (mesh with existing collections)", "required": false}]},
-        {"name": "mesh_apps", "title": "Connect two Homestead apps",
-         "description": "Mesh overlapping app schemas via declarative bindings or build a reactive Bridge handler using triggers and homestead.links",
-         "arguments": [
-            {"name": "goal", "description": "How the apps should work together", "required": true}]},
+            {"name": "idea", "description": "How you want to customize or reshape it", "required": true}]},
     ])
 }
 
@@ -1531,11 +1224,11 @@ fn prompt(name: &str, args: &Value) -> Option<Value> {
     };
     let text = match name {
         "build_app" => format!(
-            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: inspect describe_homestead and list_schemas (apps declare their own collections in manifest.json; only people and blobs are built in), start from the closest example or registry app (get_example / list_registry_apps), build and test in a sandbox (as a member and a guest too), fix every steward warning, show me the preview link and the permission list in plain words, then propose it with propose_app (passing sandbox_preview_url).",
+            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: inspect describe_homestead and list_schemas (apps declare their own collections in manifest.json; only people and blobs are built in), start from the closest example or registry app (get_example / list_registry_apps), build and test in a sandbox (as a member and a guest too), fix every review warning with validate_app, and share the sandbox preview link and permission list.",
             arg("idea")
         ),
         "change_app" => format!(
-            "Change the installed app \"{}\": {}\n\nFirst call get_app_files for \"{}\" to inspect its actual manifest and source files, plus read_docs, describe_homestead, and list_schemas. Create a sandbox (copy_apps: true), iterate cleanly with sandbox_patch_files (which auto-bumps the patch version) and sandbox_preview, run validate_app until there are no unexpected steward warnings, show me the preview link and what changed, then propose the upgrade with propose_app (passing sandbox_preview_url).",
+            "Change the installed app \"{}\": {}\n\nFirst call get_app_files for \"{}\" to inspect its actual manifest and source files, plus read_docs, describe_homestead, and list_schemas. Create a sandbox (copy_apps: true), iterate cleanly with sandbox_patch_files (which auto-bumps the patch version) and sandbox_preview, run validate_app until there are no unexpected warnings, and share the preview link and summary of changes.",
             arg("app"),
             arg("change"),
             arg("app")
@@ -1543,20 +1236,10 @@ fn prompt(name: &str, args: &Value) -> Option<Value> {
         "remix_app" => {
             let source = arg("source_app");
             let idea = arg("idea");
-            let mode = arg("mode");
-            let mode_note = if mode == "keep_data" {
-                "Keep the family's existing data accessible by reusing or binding to the existing collection (via propose_binding if needed)."
-            } else {
-                "Fork this as a separate app with a fresh lowercase id and set manifest.remixed_from to record its origin."
-            };
             format!(
-                "Remix the app \"{source}\": {idea}\n\n{mode_note}\n\nFirst load its source bundle with get_app_files (if installed) or get_registry_app_files (if from the registry), plus read_docs, describe_homestead, and list_schemas. Build and verify the remixed app in a sandbox (create_sandbox, sandbox_install / sandbox_patch_files, sandbox_preview as admin/member/guest), run validate_app, show me the preview link and permissions, then propose it with propose_app (passing sandbox_preview_url)."
+                "Remix the app \"{source}\": {idea}\n\nFork this as a separate app with a fresh lowercase id and set manifest.remixed_from to record its origin. First load its source bundle with get_app_files (if installed) or get_registry_app_files (if from the registry), plus read_docs, describe_homestead, and list_schemas. Build and verify the remixed app in a sandbox (create_sandbox, sandbox_install / sandbox_patch_files, sandbox_preview as admin/member/guest), run validate_app, and share the preview link and permissions."
             )
         }
-        "mesh_apps" => format!(
-            "Connect apps on our Homestead: {}\n\nCall list_schemas and suggest_bindings first. For 1-to-1 overlapping collections, use propose_binding (with field_map/filter/defaults) so an admin can review the projection preview and approve. For cross-domain workflows, build a small Bridge app with triggers and homestead.links in a sandbox and propose it with propose_app.",
-            arg("goal")
-        ),
         _ => return None,
     };
     Some(json!({

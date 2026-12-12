@@ -769,24 +769,13 @@ pub fn deploy_preview(client: &Client, dir: &Path) -> Result<Value> {
     client.call("POST", "v1/apps:previewInstall", Some(&encode(&files)))
 }
 
-/// Installs directly as an admin, or proposes when the token can't install.
+/// Installs or upgrades an app directly on the Homestead (admins only).
 pub fn deploy(client: &Client, dir: &Path) -> Result<Value> {
     let files = read_bundle(dir)?;
     validate(&files)?;
     let bundle = encode(&files);
-    match client.call("POST", "v1/apps:install", Some(&bundle)) {
-        Ok(app) => Ok(json!({"installed": app})),
-        Err(e) if e.starts_with("403") => {
-            let manifest = Manifest::parse(&files["manifest.json"]).map_err(|e| e.to_string())?;
-            let mut body = bundle;
-            body["kind"] = "app_install".into();
-            body["title"] =
-                format!("Install {} {}", manifest.display_name, manifest.version).into();
-            body["summary"] = manifest.description.clone().into();
-            Ok(json!({"proposed": client.call("POST", "v1/proposals", Some(&body))?}))
-        }
-        Err(e) => Err(e),
-    }
+    let app = client.call("POST", "v1/apps:install", Some(&bundle))?;
+    Ok(json!({"installed": app}))
 }
 
 #[cfg(test)]

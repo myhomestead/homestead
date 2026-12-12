@@ -2789,9 +2789,35 @@ pub fn infer_vision_capability(name: &str, families: &[String]) -> bool {
     })
 }
 
+fn is_loopback_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(ipv6_rest) = authority.strip_prefix("[::1]") {
+        if ipv6_rest.is_empty() {
+            return true;
+        }
+        return ipv6_rest
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    host_ok && port_ok
+}
+
 fn probe_ollama_models(base: &str) -> Option<DetectedAiProvider> {
     let base = base.trim().trim_end_matches('/');
-    if base.is_empty() || !crate::steward::is_loopback_http_url(base) {
+    if base.is_empty() || !is_loopback_http_url(base) {
         return None;
     }
     let agent = ureq::AgentBuilder::new()
@@ -2843,7 +2869,7 @@ fn probe_ollama_models(base: &str) -> Option<DetectedAiProvider> {
 
 fn probe_lmstudio_models(base: &str) -> Option<DetectedAiProvider> {
     let base = base.trim().trim_end_matches('/');
-    if base.is_empty() || !crate::steward::is_loopback_http_url(base) {
+    if base.is_empty() || !is_loopback_http_url(base) {
         return None;
     }
     let agent = ureq::AgentBuilder::new()

@@ -175,18 +175,7 @@ pub fn make(
             .filter(|a| a.version.is_some())
         {
             let files = hub.store.app_bundle(&app.id)?;
-            let mut resolutions = std::collections::HashMap::new();
-            for b in hub.store.bindings(Some(&app.id), None)? {
-                resolutions.entry(b.app_collection).or_insert(
-                    homestead_core::bindings::CollectionResolution::BindExisting {
-                        target_collection: b.target_collection,
-                        filter: b.filter,
-                        defaults: b.defaults,
-                        field_map: b.field_map,
-                    },
-                );
-            }
-            store.install_app_with_resolutions(&files, "people/sandbox-admin", &resolutions)?;
+            store.install_app(&files, "people/sandbox-admin")?;
             let parent_policy = hub.store.app_ai_policy(&app.id)?;
             if !parent_policy.update_time.is_empty()
                 || parent_policy.local_only

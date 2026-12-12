@@ -3,7 +3,6 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Circle,
-  Inbox,
   LayoutGrid,
   Plus,
   Sparkles,
@@ -33,28 +32,21 @@ export function HomeView() {
   });
 
   const load = useCallback(async () => {
-    const [stats, proposals, backupSettings, examples, appsRes, tasksRes, peopleRes, runsRes] =
+    const [stats, backupSettings, examples, appsRes, peopleRes] =
       await Promise.all([
         api<any>("GET", "homestead/stats").catch(() => null),
-        api<any>("GET", "proposals?state=open").catch(() => ({ results: [] })),
         api<any>("GET", "homestead/backup-settings").catch(() => null),
         api<any>("GET", "examples").catch(() => ({ results: [] })),
         api<any>("GET", "apps").catch(() => ({ results: [] })),
-        api<any>("GET", "agent-tasks?state=open").catch(() => ({ agent_tasks: [] })),
         api<any>("GET", "people?max_page_size=20").catch(() => ({ results: [] })),
-        api<any>("GET", "agent-runs").catch(() => ({ agent_runs: [] })),
       ]);
     setData({
       stats,
-      proposals: proposals?.results || [],
       backupSettings,
       examples: examples?.results || [],
       apps: appsRes?.results || [],
-      openTasks: Array.isArray(tasksRes?.agent_tasks) ? tasksRes.agent_tasks : tasksRes?.results || [],
       people: peopleRes?.results || [],
-      activeRuns: (Array.isArray(runsRes?.agent_runs) ? runsRes.agent_runs : runsRes?.results || [])
-        .filter((r: any) => r.state === "running" || r.state === "queued")
-        .slice(0, 3),
+      activeRuns: [],
     });
     setLoading(false);
   }, []);
@@ -172,40 +164,6 @@ export function HomeView() {
       )}
 
       <PwaInstallBanner />
-
-      {/* Action Banners */}
-      {(data.proposals.length > 0 || data.openTasks.length > 0) && (
-        <div className="space-y-2.5">
-          {data.proposals.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-accent/50 px-4 py-3 text-sm">
-              <div className="flex items-center gap-2.5">
-                <Inbox className="size-4 text-primary" />
-                <span>
-                  <strong className="font-semibold">{data.proposals.length}</strong> suggested{" "}
-                  {data.proposals.length === 1 ? "change is" : "changes are"} waiting for you.
-                </span>
-              </div>
-              <Button size="sm" asChild>
-                <a href="#/proposals">Review</a>
-              </Button>
-            </div>
-          )}
-          {data.openTasks.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-sm">
-              <div className="flex items-center gap-2.5">
-                <Sparkles className="size-4 text-primary" />
-                <span>
-                  <strong className="font-semibold">{data.openTasks.length}</strong>{" "}
-                  {data.openTasks.length === 1 ? "task is" : "tasks are"} waiting for your AI assistant.
-                </span>
-              </div>
-              <Button size="sm" variant="outline" asChild>
-                <a href="#/proposals">Open tasks</a>
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
 
       {/* Active AI runs */}
       {data.activeRuns.length > 0 && (

@@ -13,8 +13,6 @@ import { PeopleView } from "./views/PeopleView";
 import { PersonView } from "./views/PersonView";
 import { AppsView } from "./views/AppsView";
 import { AppDetailView } from "./views/AppDetailView";
-import { ProposalsView } from "./views/ProposalsView";
-import { ProposalDetailView } from "./views/ProposalDetailView";
 import { AuthorizeView } from "./views/AuthorizeView";
 import { GuestView, HomeScreenView } from "./views/HomeScreenView";
 import { SettingsView } from "./views/SettingsView";
@@ -228,10 +226,6 @@ function ConsoleRouter() {
     content = <AppDetailView id={m[1]} />;
   } else if (path === "/ai" || path.startsWith("/studio")) {
     content = <AiAgentsView />;
-  } else if (path === "/proposals") {
-    content = <ProposalsView />;
-  } else if ((m = path.match(/^\/proposals\/([a-z0-9-]+)$/))) {
-    content = <ProposalDetailView id={m[1]} />;
   } else if ((m = path.match(/^\/settings(?:\?(.*))?$/))) {
     content = <SettingsView query={m[1]} />;
   } else if ((m = path.match(/^\/front-door(?:\?(.*))?$/))) {

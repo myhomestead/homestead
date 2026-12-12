@@ -2,40 +2,27 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
-  Copy,
   ExternalLink,
   FolderUp,
-  Play,
   Search,
   Sparkles,
   WifiOff,
 } from "lucide-react";
-import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { title, when, words } from "@/lib/format";
+import { title, words } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
 import { InstallCard, readBundle } from "../components/InstallCard";
-import { WishForAppCard, promptForAgentTask } from "../components/WishForAppCard";
 import { EmptyState } from "@/components/shared/empty-state";
 import { PageHeader } from "@/components/shared/page-header";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 
 export function installedAppAdvisory(
   app: any,
@@ -55,214 +42,6 @@ export function installedAppAdvisory(
       if (!patterns.length) return true;
       return patterns.some((p: string) => p === "*" || p === "all" || p === app.version);
     }) || null
-  );
-}
-
-function taskKindLabel(kind?: string): string {
-  const map: Record<string, string> = {
-    build_app: "Build app",
-    change_app: "Change app",
-    remix_app: "Remix app",
-    mesh_schemas: "Connect apps",
-    schema_migration: "Schema migration",
-    custom: "Request",
-  };
-  return (kind && map[kind]) || words(String(kind || "task"));
-}
-
-async function copyToClipboard(text: string, label = "Copied to clipboard") {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.success(label);
-  } catch {
-    window.prompt("Copy this:", text);
-  }
-}
-
-function InlineAgentTasksCard() {
-  const { me, navigate } = useHomestead();
-  const isAdmin = me?.role === "admin";
-  const [kind, setKind] = useState("build_app");
-  const [taskTitle, setTaskTitle] = useState("");
-  const [detail, setDetail] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [created, setCreated] = useState<any>(null);
-  const [tasks, setTasks] = useState<any[]>([]);
-
-  const loadTasks = useCallback(async () => {
-    const res = await api("GET", "agent-tasks").catch(() => ({ agent_tasks: [] }));
-    const all = Array.isArray(res.agent_tasks) ? res.agent_tasks : res.results || [];
-    setTasks(all.filter((t: any) => t.state === "open" || t.state === "claimed"));
-  }, []);
-
-  useEffect(() => {
-    loadTasks();
-  }, [loadTasks]);
-
-  const handleAddTask = async () => {
-    const trimmed = taskTitle.trim();
-    if (!trimmed) {
-      toast.error("Type a short request first.");
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await api("POST", "agent-tasks", {
-        kind,
-        title: trimmed,
-        detail: detail.trim(),
-        context: {},
-      });
-      setTaskTitle("");
-      setDetail("");
-      setCreated(res);
-      toast.success(`Added "${res.title}" to your assistant's task queue.`);
-      await loadTasks();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not add task");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDismiss = async (task: any) => {
-    try {
-      await api("POST", `agent-tasks/${encodeURIComponent(task.id)}:dismiss`, {});
-      toast.success("Task dismissed");
-      await loadTasks();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not dismiss task");
-    }
-  };
-
-  return (
-    <Card>
-      <CardHeader className="pb-3">
-        <CardDescription>
-          Describe what you want in plain English, then hand it off to your connected AI assistant
-          (Claude, ChatGPT, Gemini, or Cursor) over MCP.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label htmlFor="apps-task-kind">What would you like help with?</Label>
-            <Select value={kind} onValueChange={setKind}>
-              <SelectTrigger id="apps-task-kind" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="build_app">Build a new app</SelectItem>
-                <SelectItem value="change_app">Change an existing app</SelectItem>
-                <SelectItem value="remix_app">Remix an app</SelectItem>
-                <SelectItem value="mesh_schemas">Connect two apps together</SelectItem>
-                <SelectItem value="custom">Something else</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="apps-task-title">Request</Label>
-            <Input
-              id="apps-task-title"
-              value={taskTitle}
-              onChange={(e) => setTaskTitle(e.target.value)}
-              placeholder='e.g. "Build a family recipe book" or "Connect MealPlanner to GroceryGo"'
-            />
-          </div>
-        </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="apps-task-detail">Extra details (optional)</Label>
-          <Textarea
-            id="apps-task-detail"
-            value={detail}
-            onChange={(e) => setDetail(e.target.value)}
-            placeholder="Optional details (what fields, pages, or connections you want)…"
-            rows={3}
-          />
-        </div>
-        <div>
-          <Button type="button" disabled={saving} onClick={handleAddTask}>
-            {saving ? "Adding…" : "Add task"}
-          </Button>
-        </div>
-
-        {created && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/50 px-3 py-2.5 text-sm">
-            <span>Added &ldquo;{created.title}&rdquo; to your assistant&apos;s task queue.</span>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                type="button"
-                size="sm"
-                onClick={() =>
-                  copyToClipboard(promptForAgentTask(created), "Prompt copied to clipboard")
-                }
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                Copy prompt for your assistant
-              </Button>
-            </div>
-          </div>
-        )}
-
-        <div className="space-y-2 pt-2">
-          {tasks.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              No open tasks right now. Add a request above and hand it off to your AI assistant.
-            </p>
-          ) : (
-            tasks.map((t) => (
-              <div
-                key={t.id}
-                className="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-3 sm:flex-row sm:items-start sm:justify-between"
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant={t.kind === "schema_migration" ? "destructive" : "secondary"}>
-                      {taskKindLabel(t.kind)}
-                    </Badge>
-                    <span className="font-medium text-sm text-foreground">{t.title}</span>
-                  </div>
-                  {t.detail && (
-                    <p className="text-xs text-muted-foreground whitespace-pre-wrap">{t.detail}</p>
-                  )}
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <Badge variant="outline">
-                      {t.state === "claimed"
-                        ? `In progress (${t.claimed_by || "assistant"})`
-                        : "Waiting"}
-                    </Badge>
-                    <span>Asked by {String(t.created_by || "").replace("people/", "")}</span>
-                    {t.create_time && <span>{when(t.create_time)}</span>}
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2 shrink-0">
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() =>
-                      copyToClipboard(promptForAgentTask(t), "Prompt copied to clipboard")
-                    }
-                  >
-                    <Copy className="mr-1.5 size-3.5" />
-                    Copy prompt for your assistant
-                  </Button>
-                  {isAdmin && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="destructive"
-                      onClick={() => handleDismiss(t)}
-                    >
-                      Dismiss
-                    </Button>
-                  )}
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </CardContent>
-    </Card>
   );
 }
 
@@ -785,10 +564,7 @@ export function AppsView() {
         )}
       </section>
 
-      {/* Wish for an app */}
-      <WishForAppCard source="apps" />
-
-      {/* Power-user tools tucked cleanly behind a disclosure */}
+      {/* Local folder install */}
       <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
         <CollapsibleTrigger asChild>
           <button
@@ -801,15 +577,10 @@ export function AppsView() {
                 advancedOpen && "rotate-180",
               )}
             />
-            <span>More app tools (manual task queue and local folder install)</span>
+            <span>Install from a local folder</span>
           </button>
         </CollapsibleTrigger>
         <CollapsibleContent className="mt-4 space-y-6">
-          <section className="space-y-3">
-            <h2 className="text-base font-semibold tracking-tight">Ask your AI assistant</h2>
-            <InlineAgentTasksCard />
-          </section>
-
           <section className="space-y-3">
             <h2 className="text-base font-semibold tracking-tight">Install from a folder</h2>
             <Card>

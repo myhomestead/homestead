@@ -49,7 +49,6 @@ CREATE TABLE IF NOT EXISTS agent_connections (
     read_scopes     TEXT NOT NULL DEFAULT '[]',
     read_until      TEXT,
     write_scopes    TEXT NOT NULL DEFAULT '[]',
-    propose_scopes  TEXT NOT NULL DEFAULT '[]',
     blobs_read      INTEGER NOT NULL DEFAULT 0,
     include_builder INTEGER NOT NULL DEFAULT 1,
     refresh_hash    TEXT,
@@ -73,8 +72,8 @@ const CODE_SECONDS: i64 = 120;
 /// The longest a person can let an agent read real data in one timed approval.
 pub const MAX_READ_SECONDS: i64 = 24 * 3600;
 
-/// What an approved builder agent may do: build in sandboxes and propose.
-pub const BUILD_SCOPES: &[&str] = &["schema:read", "sandboxes:write", "proposals:write"];
+/// What an approved builder agent may do: read schemas and build in sandboxes.
+pub const BUILD_SCOPES: &[&str] = &["schema:read", "sandboxes:write"];
 /// The one OAuth scope clients ask for.
 pub const SCOPE: &str = "build";
 
@@ -144,13 +143,10 @@ pub struct AgentGrantSpec {
     /// Collections granted direct write access (`<c>:write`, implies read).
     #[serde(default)]
     pub write: Vec<String>,
-    /// Collections granted read + proposal access (`<c>:read` + `proposals:write`).
-    #[serde(default)]
-    pub propose: Vec<String>,
     /// Whether `read_blob` (`blobs:read`) is enabled for this assistant.
     #[serde(default)]
     pub blobs_read: bool,
-    /// Whether app-builder tools (`schema:read`, `sandboxes:write`, `proposals:write`) are enabled.
+    /// Whether app-builder tools (`schema:read`, `sandboxes:write`) are enabled.
     #[serde(default = "default_true")]
     pub include_builder: bool,
     /// Optional time limit in seconds. `None` means persistent until disconnected.
@@ -165,7 +161,6 @@ fn default_true() -> bool {
 struct ValidatedAgentGrants {
     read_scopes: Vec<String>,
     write_scopes: Vec<String>,
-    propose_scopes: Vec<String>,
     read_until: Option<String>,
 }
 
@@ -179,7 +174,6 @@ pub struct Connection {
     pub person: String,
     pub read_scopes: Vec<String>,
     pub write_scopes: Vec<String>,
-    pub propose_scopes: Vec<String>,
     pub blobs_read: bool,
     pub include_builder: bool,
     pub read_until: Option<String>,
@@ -440,7 +434,6 @@ impl Store {
         let grants = AgentGrantSpec {
             read: read.to_vec(),
             write: Vec::new(),
-            propose: Vec::new(),
             blobs_read: false,
             include_builder: true,
             read_seconds: if read.is_empty() {
@@ -469,25 +462,29 @@ impl Store {
         }
         let req = self.authorization_request(id)?;
         let validated = self.validate_agent_grants(role, grants)?;
-        let mut base_scopes: Vec<String> = if grants.include_builder {
+        let base_scopes: Vec<String> = if grants.include_builder {
             BUILD_SCOPES.iter().map(|s| s.to_string()).collect()
         } else {
             Vec::new()
         };
-        if !validated.propose_scopes.is_empty()
-            && !base_scopes.iter().any(|s| s == "proposals:write")
+        if base_scopes.is_empty()
+            && validated.read_scopes.is_empty()
+            && validated.write_scopes.is_empty()
+            && !grants.blobs_read
         {
-            base_scopes.push("proposals:write".into());
+            return Err(Error::invalid(
+                "grant at least one permission or enable app builder tools",
+            ));
         }
-        let app = self.create_app(Some(&ids::generate("ag")), &req.client_name, base_scopes)?;
+        let app = self.create_agent_app(&ids::generate("ag"), &req.client_name, base_scopes)?;
         let conn_id = ids::generate("ac");
         let code = secret('c');
         {
             let conn = self.conn();
             conn.execute(
                 "INSERT INTO agent_connections
-                    (id, client_id, app_id, person, scope, read_scopes, read_until, write_scopes, propose_scopes, blobs_read, include_builder, create_time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    (id, client_id, app_id, person, scope, read_scopes, read_until, write_scopes, blobs_read, include_builder, create_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     conn_id,
                     req.client_id,
@@ -497,7 +494,6 @@ impl Store {
                     serde_json::to_string(&validated.read_scopes).expect("json"),
                     validated.read_until,
                     serde_json::to_string(&validated.write_scopes).expect("json"),
-                    serde_json::to_string(&validated.propose_scopes).expect("json"),
                     i64::from(grants.blobs_read),
                     i64::from(grants.include_builder),
                     timefmt::now()
@@ -533,7 +529,6 @@ impl Store {
         let mut seen = std::collections::BTreeSet::new();
         let mut read_scopes = Vec::new();
         let mut write_scopes = Vec::new();
-        let mut propose_scopes = Vec::new();
 
         for c in &grants.write {
             let coll = self.collection(c)?;
@@ -544,18 +539,6 @@ impl Store {
             }
             if seen.insert(coll.name.clone()) {
                 write_scopes.push(format!("{}:write", coll.name));
-                read_scopes.push(format!("{}:read", coll.name));
-            }
-        }
-        for c in &grants.propose {
-            let coll = self.collection(c)?;
-            if coll.name == "people" && role != Role::Admin {
-                return Err(Error::PermissionDenied(
-                    "only admins can let an agent read people".into(),
-                ));
-            }
-            if seen.insert(coll.name.clone()) {
-                propose_scopes.push(coll.name.clone());
                 read_scopes.push(format!("{}:read", coll.name));
             }
         }
@@ -586,7 +569,6 @@ impl Store {
         Ok(ValidatedAgentGrants {
             read_scopes,
             write_scopes,
-            propose_scopes,
             read_until,
         })
     }
@@ -610,29 +592,23 @@ impl Store {
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("agent-connections/{id} not found")))?;
         let validated = self.validate_agent_grants(role, grants)?;
-        let mut base_scopes: Vec<String> = if grants.include_builder {
+        let base_scopes: Vec<String> = if grants.include_builder {
             BUILD_SCOPES.iter().map(|s| s.to_string()).collect()
         } else {
             Vec::new()
         };
-        if !validated.propose_scopes.is_empty()
-            && !base_scopes.iter().any(|s| s == "proposals:write")
-        {
-            base_scopes.push("proposals:write".into());
-        }
         {
             let conn = self.conn();
             conn.execute(
                 "UPDATE agent_connections
-                 SET read_scopes = ?2, read_until = ?3, write_scopes = ?4, propose_scopes = ?5,
-                     blobs_read = ?6, include_builder = ?7
+                 SET read_scopes = ?2, read_until = ?3, write_scopes = ?4,
+                     blobs_read = ?5, include_builder = ?6
                  WHERE id = ?1",
                 params![
                     id,
                     serde_json::to_string(&validated.read_scopes).expect("json"),
                     validated.read_until,
                     serde_json::to_string(&validated.write_scopes).expect("json"),
-                    serde_json::to_string(&validated.propose_scopes).expect("json"),
                     i64::from(grants.blobs_read),
                     i64::from(grants.include_builder),
                 ],
@@ -869,7 +845,7 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.app_id, c.person, c.read_scopes, c.read_until, c.create_time, c.last_used_time, a.display_name,
-                    c.write_scopes, c.propose_scopes, c.blobs_read, c.include_builder
+                    c.write_scopes, c.blobs_read, c.include_builder
              FROM agent_connections c JOIN apps a ON a.id = c.app_id AND a.delete_time IS NULL
              WHERE c.revoke_time IS NULL AND (?1 IS NULL OR c.person = ?1)
                AND c.refresh_expire > ?2
@@ -879,9 +855,8 @@ impl Store {
             let id: String = r.get(0)?;
             let scopes: String = r.get(3)?;
             let write_raw: String = r.get(8)?;
-            let propose_raw: String = r.get(9)?;
-            let blobs_read: i64 = r.get(10)?;
-            let include_builder: i64 = r.get(11)?;
+            let blobs_read: i64 = r.get(9)?;
+            let include_builder: i64 = r.get(10)?;
             Ok(Connection {
                 path: format!("agent-connections/{id}"),
                 id,
@@ -890,7 +865,6 @@ impl Store {
                 person: r.get(2)?,
                 read_scopes: serde_json::from_str(&scopes).unwrap_or_default(),
                 write_scopes: serde_json::from_str(&write_raw).unwrap_or_default(),
-                propose_scopes: serde_json::from_str(&propose_raw).unwrap_or_default(),
                 blobs_read: blobs_read != 0,
                 include_builder: include_builder != 0,
                 read_until: r.get(4)?,
@@ -927,15 +901,15 @@ impl Store {
 /// Assistant data scopes an agent holds right now (either persistent with
 /// `read_until IS NULL`, or within an unexpired timed window).
 pub(crate) fn temporary_scopes(conn: &rusqlite::Connection, app: &str) -> Result<Vec<String>> {
-    let row: Option<(String, Option<String>, String, String, i64)> = conn
+    let row: Option<(String, Option<String>, String, i64)> = conn
         .query_row(
-            "SELECT read_scopes, read_until, write_scopes, propose_scopes, blobs_read
+            "SELECT read_scopes, read_until, write_scopes, blobs_read
              FROM agent_connections WHERE app_id = ?1 AND revoke_time IS NULL",
             params![app],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((read_raw, until, write_raw, propose_raw, blobs_read)) = row else {
+    let Some((read_raw, until, write_raw, blobs_read)) = row else {
         return Ok(vec![]);
     };
     if let Some(until) = until {
@@ -946,13 +920,6 @@ pub(crate) fn temporary_scopes(conn: &rusqlite::Connection, app: &str) -> Result
     let mut out: Vec<String> = serde_json::from_str(&read_raw).unwrap_or_default();
     let writes: Vec<String> = serde_json::from_str(&write_raw).unwrap_or_default();
     out.extend(writes);
-    let proposes: Vec<String> = serde_json::from_str(&propose_raw).unwrap_or_default();
-    for coll in proposes {
-        let r = format!("{coll}:read");
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    }
     if blobs_read != 0 && !out.iter().any(|s| s == "blobs:read") {
         out.push("blobs:read".into());
     }

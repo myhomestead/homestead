@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, State};
 use flate2::read::GzDecoder;
 use homestead_core::app::{Files, Manifest, MAX_BUNDLE_BYTES};
-use homestead_core::bindings::{suggest_overlaps, CollectionResolution};
 use homestead_core::registry::{
     builtin_example_files, builtin_index, is_newer_version, matching_advisory, validate_entry,
     validate_github_repo, validate_rel_path, Advisory, RegistryEntry, RegistryIndex,
@@ -808,27 +807,9 @@ pub async fn method(
                 ))));
             }
             let preview = hub.store.preview_install(&files)?;
-            let existing_bound: HashSet<&str> = preview
-                .collections
-                .iter()
-                .filter(|c| c.status == "existing")
-                .map(|c| c.name.as_str())
-                .collect();
-            let candidate_declared: Vec<_> = manifest
-                .collections
-                .iter()
-                .filter(|c| !existing_bound.contains(c.name.as_str()))
-                .cloned()
-                .collect();
-            let overlaps = suggest_overlaps(&hub.store, &manifest.id, &candidate_declared)?;
             let mut val = serde_json::to_value(&preview)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "overlap_suggestions".into(),
-                    serde_json::to_value(&overlaps)
-                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
-                );
                 obj.insert(
                     "registry_entry".into(),
                     json!({
@@ -857,19 +838,8 @@ pub async fn method(
                     manifest.id, entry.id
                 ))));
             }
-            let parsed = crate::parse_json(&body)?;
-            let resolutions: HashMap<String, CollectionResolution> =
-                match parsed.get("collection_resolutions") {
-                    None | Some(Value::Null) => HashMap::new(),
-                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                        ApiError(Error::invalid(format!(
-                            "collection_resolutions isn't valid: {e}"
-                        )))
-                    })?,
-                };
-            let app = hub
-                .store
-                .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
+            let _ = crate::parse_json(&body)?;
+            let app = hub.store.install_app(&files, &who.path())?;
             crate::pages::refresh_app_ide_files(&hub, &app.id);
             hub.front_door.names_changed.notify_one();
             hub.store.log_auth(

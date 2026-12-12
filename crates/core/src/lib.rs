@@ -10,23 +10,19 @@
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
 pub mod access;
-pub mod agent_tasks;
 pub mod ai;
 pub mod app;
 pub mod app_disk;
 pub mod auth;
 pub mod backup;
-pub mod bindings;
 pub mod blob;
 pub mod error;
 pub mod examples;
 pub mod feed;
 pub mod filter;
 pub mod ids;
-pub mod lenses;
 pub mod merge;
 pub mod oauth;
-pub mod proposal;
 pub mod registry;
 pub mod schema;
 pub mod search;
@@ -38,7 +34,6 @@ pub mod store;
 pub mod timefmt;
 
 pub use access::{RecordVerb, VisibilityFilter};
-pub use agent_tasks::AgentTask;
 pub use ai::{
     AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,
     CloudProviderConfig, LocalProviderConfig, TierAssignment, TierMap,
@@ -49,13 +44,8 @@ pub use auth::{
     OnboardingEvents, OnboardingInvite, OnboardingSession, Passkey, Principal, Role,
     ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR, DEFAULT_EMBLEM,
 };
-pub use bindings::{
-    AppSchemaRecord, Binding, CollectionResolution, EvolutionTier, NewBinding, SchemaChange,
-    SchemaDiff,
-};
 pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
-pub use lenses::{CollectionHistoryEntry, LensOp, LensStep, StoredLens};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use search::SearchHit;
 pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};

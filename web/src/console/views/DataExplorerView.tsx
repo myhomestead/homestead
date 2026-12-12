@@ -136,7 +136,7 @@ export function DataExplorerView() {
             <EmptyState
               icon={<GitBranch className="size-8 text-muted-foreground" />}
               title="No meshed collections yet"
-              detail="Install starter apps (like Documents + Receipts or Recipes + Grocery List) to see how your apps, bindings, and AI assistants share household data."
+              detail="Install starter apps (like Documents, Receipts, Recipes, or Grocery List) to see how your apps and AI assistants share household data."
               action={
                 <Button asChild>
                   <a href="#/apps">Browse apps</a>

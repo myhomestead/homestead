@@ -33,7 +33,6 @@ import { CommandPalette } from "../components/CommandPalette";
 import { DevicePairingBar } from "../components/DevicePairingBar";
 import { bestPhoneInvite } from "../components/InviteCard";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
-import { promptForAgentTask } from "../components/WishForAppCard";
 import { EmptyState } from "@/components/shared/empty-state";
 import { QrCode } from "@/components/shared/qr-code";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -206,119 +205,6 @@ function PhoneConnectContent() {
       <pre className="overflow-x-auto rounded-lg border border-border bg-muted/50 px-3 py-2 font-mono text-xs text-foreground">
         {connectCode.url}
       </pre>
-    </div>
-  );
-}
-
-function AskAssistantForm() {
-  const [kind, setKind] = useState("build_app");
-  const [taskTitle, setTaskTitle] = useState("");
-  const [detail, setDetail] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [created, setCreated] = useState<any>(null);
-
-  const handleSubmit = async () => {
-    const trimmed = taskTitle.trim();
-    if (!trimmed) {
-      toast.error("Type a short request first.");
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await api("POST", "agent-tasks", {
-        kind,
-        title: trimmed,
-        detail: detail.trim(),
-        context: {},
-      });
-      setTaskTitle("");
-      setDetail("");
-      setCreated(res);
-      toast.success(`Added "${res.title}" to your assistant's task queue.`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not add task");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleCopyPrompt = async (task: any) => {
-    const text = promptForAgentTask(task);
-    try {
-      await navigator.clipboard.writeText(text);
-      toast.success("Prompt copied to clipboard");
-    } catch {
-      window.prompt("Copy this:", text);
-    }
-  };
-
-  return (
-    <div className="space-y-3">
-      <p className="text-xs text-muted-foreground">
-        Describe what you want in plain English, then run it with Codex or Gemini CLI on this
-        computer, or copy the prompt into Claude, ChatGPT, Gemini, or Cursor.
-      </p>
-      <div className="space-y-1.5">
-        <Label htmlFor="member-task-kind" className="text-xs">
-          What would you like help with?
-        </Label>
-        <Select value={kind} onValueChange={setKind}>
-          <SelectTrigger id="member-task-kind" className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="build_app">Build a new app</SelectItem>
-            <SelectItem value="change_app">Change an existing app</SelectItem>
-            <SelectItem value="remix_app">Remix an app</SelectItem>
-            <SelectItem value="mesh_schemas">Connect two apps together</SelectItem>
-            <SelectItem value="custom">Something else</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
-      <div className="space-y-1.5">
-        <Label htmlFor="member-task-title" className="text-xs">
-          Request
-        </Label>
-        <Input
-          id="member-task-title"
-          value={taskTitle}
-          onChange={(e) => setTaskTitle(e.target.value)}
-          placeholder='e.g. "Build a family recipe book"'
-        />
-      </div>
-      <div className="space-y-1.5">
-        <Label htmlFor="member-task-detail" className="text-xs">
-          Extra details (optional)
-        </Label>
-        <Textarea
-          id="member-task-detail"
-          value={detail}
-          onChange={(e) => setDetail(e.target.value)}
-          placeholder="What fields, pages, or connections you want…"
-          rows={3}
-        />
-      </div>
-      <Button type="button" size="sm" disabled={saving} onClick={handleSubmit} className="w-full">
-        {saving ? "Adding…" : "Add task"}
-      </Button>
-
-      {created && (
-        <div className="space-y-2 rounded-lg border border-primary/25 bg-accent/50 p-3 text-xs">
-          <p className="text-foreground">
-            Added &ldquo;{created.title}&rdquo; to your assistant&apos;s task queue.
-          </p>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="w-full"
-            onClick={() => handleCopyPrompt(created)}
-          >
-            <Copy className="mr-1.5 size-3.5" />
-            Copy prompt (Claude / MCP)
-          </Button>
-        </div>
-      )}
     </div>
   );
 }
@@ -587,36 +473,9 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
                     }}
                   >
                     <Sparkles className="mr-2 size-4 text-primary" />
-                    Build or customize an app in App Studio
+                    AI &amp; Agents
                   </Button>
-                ) : (
-                  <Collapsible open={assistantOpen} onOpenChange={setAssistantOpen}>
-                    <CollapsibleTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="w-full justify-between"
-                      >
-                        <span className="flex items-center">
-                          <Sparkles className="mr-2 size-4 text-primary" />
-                          Wish for a new app
-                        </span>
-                        <ChevronDown
-                          className={cn(
-                            "size-4 text-muted-foreground transition-transform",
-                            assistantOpen && "rotate-180",
-                          )}
-                        />
-                      </Button>
-                    </CollapsibleTrigger>
-                    <CollapsibleContent className="pt-2.5">
-                      <div className="rounded-xl border border-border bg-card p-3.5">
-                        <AskAssistantForm />
-                      </div>
-                    </CollapsibleContent>
-                  </Collapsible>
-                )}
+                ) : null}
               </section>
 
               {/* Connected phone apps and assistants */}
