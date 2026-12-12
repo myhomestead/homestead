@@ -323,6 +323,9 @@ export interface PageClient {
     upload(file: File | globalThis.Blob, options?: { owner?: string }): Promise<Blob>;
     download(path: string): Promise<globalThis.Blob>;
     downloadText(path: string): Promise<string>;
+    /** Extracts safe PDF/text metadata and preview text for a stored blob. */
+    inspect(path: string): Promise<Record<string, unknown>>;
+    reprocess(path: string): Promise<Record<string, unknown>>;
     delete(path: string): Promise<Record<string, unknown>>;
   };
   surfaces: {
