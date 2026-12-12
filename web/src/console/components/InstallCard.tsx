@@ -252,9 +252,22 @@ export function InstallCard({
       <CardContent className="space-y-4">
         <Alert className="border-primary/25 bg-accent/50">
           <ShieldCheck className="size-4 text-primary" />
-          <AlertDescription className="text-foreground">
-            Runs privately inside your Homestead. Its server code has no internet access, and its
-            pages are restricted to your Homestead.
+          <AlertDescription className="space-y-2 text-foreground">
+            <p>
+              Runs privately inside your Homestead. Its server code has no internet access, and its
+              pages run on an isolated origin.
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              <Badge variant="secondary" className="font-normal text-[11px]">
+                Zero outbound network
+              </Badge>
+              <Badge variant="secondary" className="font-normal text-[11px]">
+                Isolated browser origin
+              </Badge>
+              <Badge variant="secondary" className="font-normal text-[11px]">
+                1-click Undo
+              </Badge>
+            </div>
           </AlertDescription>
         </Alert>
 

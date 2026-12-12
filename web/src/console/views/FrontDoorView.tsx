@@ -273,12 +273,12 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
             </div>
             <CardTitle className="pt-2 text-base">At Home Only</CardTitle>
             <CardDescription className="text-xs">
-              Zero internet exposure. Family phones connect automatically on your home Wi-Fi via
-              QR code or 6-digit pairing.
+              <strong>Best for local-only use.</strong> Zero internet exposure — family phones
+              connect automatically on home Wi-Fi via QR code or 6-digit pairing.
             </CardDescription>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            Works with local AI assistants (Claude Desktop, Claude Code, Cursor) on this computer.
+            Works immediately with local AI tools (Claude Code, Claude Desktop, Cursor) and the CLI.
           </CardContent>
         </Card>
 
@@ -291,12 +291,13 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
             </div>
             <CardTitle className="pt-2 text-base">E2E Encrypted Relay</CardTitle>
             <CardDescription className="text-xs">
-              TLS terminates directly on your home computer (zero-knowledge relay). Ideal for
-              sharing apps and guest invite links with extended family—no VPN required.
+              <strong>Best for sharing with extended family privately.</strong> TLS terminates on
+              your home computer so the relay sees only ciphertext — paired with sandboxed guest
+              surfaces, no VPN required.
             </CardDescription>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            Connect to a community or self-hosted <code>homestead-relay</code> with a single link.
+            Connect to a shared or self-hosted <code>homestead-relay</code> with one link.
           </CardContent>
         </Card>
 
@@ -309,8 +310,9 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
             </div>
             <CardTitle className="pt-2 text-base">Cloudflare Tunnel</CardTitle>
             <CardDescription className="text-xs">
-              Free public HTTPS on your own domain with automatic per-app DNS via{" "}
-              <code>cloudflared</code>. Unlocks phones without VPNs, guest invites, and cloud AI.
+              <strong>Best for your own domain &amp; cloud AI.</strong> Free public HTTPS with
+              automatic per-app DNS via <code>cloudflared</code> — unlocks phones without VPNs,
+              guest invites, and <code>claude.ai</code> / <code>chatgpt.com</code> MCP.
             </CardDescription>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
@@ -328,8 +330,8 @@ export function FrontDoorView({ query: _query }: { query?: string }) {
             </div>
             <CardTitle className="pt-2 text-base">Tailscale (Private Mesh)</CardTitle>
             <CardDescription className="text-xs">
-              End-to-end encrypted private network for your own phones and laptops. Zero third-party
-              TLS termination and no public URL.
+              <strong>Best for just your own devices.</strong> End-to-end encrypted private network
+              for your phones and laptops — zero third-party TLS termination and no public URL.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">

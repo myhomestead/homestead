@@ -206,12 +206,12 @@ export function AppsView() {
   return (
     <div className="space-y-8">
       <PageHeader
-        title="Apps"
+        title="Apps & Registry"
         actions={
           <Button asChild>
-            <a href="#/studio?mode=build">
+            <a href="#/ai?mode=build">
               <Sparkles className="mr-1.5 size-4" />
-              Build an app with AI
+              Build an app
             </a>
           </Button>
         }
@@ -320,7 +320,7 @@ export function AppsView() {
                     )}
                     {a.version && (
                       <Button asChild size="sm" variant="outline">
-                        <a href={`#/studio?mode=change&app=${encodeURIComponent(a.id)}`}>
+                        <a href={`#/ai?mode=change&app=${encodeURIComponent(a.id)}`}>
                           Customize
                         </a>
                       </Button>
@@ -339,7 +339,7 @@ export function AppsView() {
           <EmptyState
             artwork="apps"
             title="No apps installed yet"
-            detail="Pick a ready-made app below or craft your own in App Studio."
+            detail="Install a ready-made starter app below or build your own with AI or the CLI."
           />
         )}
       </section>
@@ -511,7 +511,7 @@ export function AppsView() {
                         </Button>
                         <Button asChild size="sm" variant="ghost">
                           <a
-                            href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
+                            href={`#/ai?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
                           >
                             Remix
                           </a>
@@ -528,7 +528,7 @@ export function AppsView() {
                         <div className="flex items-center gap-1">
                           <Button asChild size="sm" variant="ghost">
                             <a
-                              href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
+                              href={`#/ai?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
                             >
                               Remix
                             </a>
@@ -549,7 +549,7 @@ export function AppsView() {
                         </Button>
                         <Button asChild size="sm" variant="ghost">
                           <a
-                            href={`#/studio?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
+                            href={`#/ai?mode=remix&source=registry&app=${encodeURIComponent(entry.id)}`}
                           >
                             Remix
                           </a>

@@ -1,7 +1,6 @@
 import { useEffect, useState, type DragEvent, type FormEvent } from "react";
 import { ArrowLeft, Check, ChevronDown, RotateCcw, Upload } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { desktopBridge } from "@/lib/desktop-bridge";
 import { idFromName } from "@/lib/format";
 import {
   ACCENT_PALETTE,
@@ -15,6 +14,7 @@ import { SetupLayout } from "../components/SetupLayout";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
 interface SetupViewProps {
@@ -24,33 +24,64 @@ interface SetupViewProps {
   onComplete: () => Promise<void>;
 }
 
+const STARTER_APPS = [
+  {
+    id: "documents",
+    name: "Documents",
+    summary: "Private vault with search & guest share packets",
+    defaultChecked: true,
+  },
+  {
+    id: "grocery-list",
+    name: "Grocery List",
+    summary: "Shared offline-ready shopping list",
+    defaultChecked: true,
+  },
+  {
+    id: "recipes",
+    name: "Recipes",
+    summary: "Household recipes that push to Grocery List",
+    defaultChecked: true,
+  },
+  {
+    id: "receipts",
+    name: "Receipts",
+    summary: "HSA medical & charitable donation tracker",
+    defaultChecked: false,
+  },
+  {
+    id: "people",
+    name: "People",
+    summary: "Household member profiles & details",
+    defaultChecked: false,
+  },
+];
+
 export function SetupView({
   setupCode,
   localKey,
   initialRestore = false,
   onComplete,
 }: SetupViewProps) {
-  const desktopInfo = desktopBridge.initialState();
-  const pendingRestoreName = desktopInfo?.pendingRestoreName || null;
-
-  const [mode, setMode] = useState<"setup" | "restore">(
-    initialRestore || pendingRestoreName ? "restore" : "setup",
-  );
+  const [mode, setMode] = useState<"setup" | "restore">(initialRestore ? "restore" : "setup");
   const [code, setCode] = useState(setupCode || "");
-  const [name, setName] = useState(() => desktopInfo?.defaultAdminName || "");
+  const [name, setName] = useState("");
   const [homesteadName, setHomesteadName] = useState("");
   const [homesteadNameTouched, setHomesteadNameTouched] = useState(false);
   const [emblem, setEmblem] = useState(DEFAULT_EMBLEM);
   const [accent, setAccent] = useState(DEFAULT_ACCENT_COLOR);
   const [customizeOpen, setCustomizeOpen] = useState(false);
 
-  const [recoveryKey, setRecoveryKey] = useState("");
-  const [restoreSource, setRestoreSource] = useState<"folder" | "file">(
-    pendingRestoreName ? "file" : "folder",
+  const [selectedApps, setSelectedApps] = useState<string[]>(() =>
+    STARTER_APPS.filter((a) => a.defaultChecked).map((a) => a.id),
   );
+  const [includeSampleData, setIncludeSampleData] = useState(true);
+  const [statusNote, setStatusNote] = useState("");
+
+  const [recoveryKey, setRecoveryKey] = useState("");
+  const [restoreSource, setRestoreSource] = useState<"folder" | "file">("folder");
   const [folderPath, setFolderPath] = useState("");
   const [file, setFile] = useState<File | null>(null);
-  const [usePendingDesktopFile, setUsePendingDesktopFile] = useState(Boolean(pendingRestoreName));
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -70,6 +101,10 @@ export function SetupView({
     ? homesteadName.trim() || suggestedHomeName
     : suggestedHomeName;
 
+  const toggleApp = (id: string) => {
+    setSelectedApps((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
   const handleSetup = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
@@ -79,6 +114,7 @@ export function SetupView({
       return;
     }
     setBusy(true);
+    setStatusNote("Creating your Homestead…");
     try {
       await api("POST", "homestead:setup", {
         setup_code: code.trim(),
@@ -89,13 +125,27 @@ export function SetupView({
         display_name: trimmedName,
         set_cookie: true,
       });
-      await desktopBridge.notifyStateChanged();
+
+      if (selectedApps.length > 0) {
+        setStatusNote(
+          `Installing ${selectedApps.length} starter ${selectedApps.length === 1 ? "app" : "apps"}…`,
+        );
+        for (const appId of selectedApps) {
+          await api("POST", `registry/${encodeURIComponent(appId)}:install`, {}).catch(() => {});
+        }
+        if (includeSampleData) {
+          setStatusNote("Adding sample items so you can explore…");
+          await api("POST", "homestead:seedSampleData", {}).catch(() => {});
+        }
+      }
+
       window.location.hash = "#/admin";
       await onComplete();
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {
       setBusy(false);
+      setStatusNote("");
     }
   };
 
@@ -107,7 +157,7 @@ export function SetupView({
         setError("Enter the path to your Homestead Backups folder.");
         return;
       }
-    } else if (!file && !usePendingDesktopFile) {
+    } else if (!file) {
       setError("Choose or drop a .hsbackup file.");
       return;
     }
@@ -126,8 +176,6 @@ export function SetupView({
         });
         const body = await res.json();
         if (!res.ok) throw new ApiError(res.status, body);
-      } else if (usePendingDesktopFile && !file) {
-        await desktopBridge.restorePendingBackup(code.trim(), recoveryKey.trim());
       } else {
         const res = await fetch("/v1/homestead:restore", {
           method: "POST",
@@ -144,15 +192,6 @@ export function SetupView({
       if (localKey) {
         await api("POST", "sessions:localSignIn", { key: localKey }).catch(() => {});
       }
-      try {
-        localStorage.setItem("homestead.wizard.done", "1");
-      } catch {
-        // ignore
-      }
-      if (desktopBridge.isDesktop()) {
-        await desktopBridge.finishSetup(true);
-        return;
-      }
       window.location.hash = "#/";
       window.location.reload();
     } catch (err: any) {
@@ -168,7 +207,6 @@ export function SetupView({
     const dropped = e.dataTransfer.files?.[0];
     if (dropped) {
       setFile(dropped);
-      setUsePendingDesktopFile(false);
     }
   };
 
@@ -245,7 +283,7 @@ export function SetupView({
                 required
               />
               <p className="text-xs text-muted-foreground">
-                Restores the latest snapshot and all deduplicated photos directly from disk.
+                Restores the latest snapshot and all deduplicated files directly from disk.
               </p>
             </div>
           ) : (
@@ -271,8 +309,6 @@ export function SetupView({
                 <Upload className="size-5 text-muted-foreground" />
                 {file ? (
                   <span className="font-medium text-foreground">{file.name}</span>
-                ) : usePendingDesktopFile && pendingRestoreName ? (
-                  <span className="font-medium text-foreground">{pendingRestoreName}</span>
                 ) : (
                   <span className="text-muted-foreground">
                     Drop a .hsbackup file here, or click to browse
@@ -285,10 +321,7 @@ export function SetupView({
                   className="sr-only"
                   onChange={(e) => {
                     const picked = e.target.files?.[0] || null;
-                    if (picked) {
-                      setFile(picked);
-                      setUsePendingDesktopFile(false);
-                    }
+                    if (picked) setFile(picked);
                   }}
                 />
               </label>
@@ -344,7 +377,7 @@ export function SetupView({
       onEmblemClick={() => setCustomizeOpen((prev) => !prev)}
       emblemAriaLabel="Customize Homestead emblem and color"
       title="Set up your Homestead"
-      subtitle="Private family apps on this computer. No cloud accounts needed."
+      subtitle="Your private personal backend for household apps. One SQLite vault, zero cloud silos."
       footer={
         <>
           <span>Moving from another computer?</span>
@@ -450,9 +483,7 @@ export function SetupView({
                       onClick={() => setEmblem(emoji)}
                       className={cn(
                         "flex size-9 items-center justify-center rounded-xl text-lg transition-[background-color,box-shadow,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]",
-                        active
-                          ? "bg-accent ring-2 ring-primary"
-                          : "bg-muted/50 hover:bg-muted",
+                        active ? "bg-accent ring-2 ring-primary" : "bg-muted/50 hover:bg-muted",
                       )}
                     >
                       {emoji}
@@ -491,6 +522,54 @@ export function SetupView({
           </div>
         )}
 
+        {/* Starter apps */}
+        <div className="space-y-2.5 border-t border-border/80 pt-4">
+          <div>
+            <span className="block text-sm font-medium text-foreground">Starter apps</span>
+            <p className="text-xs text-muted-foreground">
+              Install ready-made sandboxed apps to use or remix right away.
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            {STARTER_APPS.map((app) => {
+              const checked = selectedApps.includes(app.id);
+              return (
+                <label
+                  key={app.id}
+                  className={cn(
+                    "flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 transition-colors",
+                    checked
+                      ? "border-primary/40 bg-accent/40"
+                      : "border-border/80 bg-card hover:border-border",
+                  )}
+                >
+                  <Checkbox
+                    checked={checked}
+                    onCheckedChange={() => toggleApp(app.id)}
+                    className="mt-0.5"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-medium text-foreground">{app.name}</div>
+                    <div className="text-xs text-muted-foreground">{app.summary}</div>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+
+          {selectedApps.length > 0 && (
+            <label className="flex cursor-pointer items-center gap-2.5 pt-1 text-xs text-muted-foreground">
+              <Checkbox
+                checked={includeSampleData}
+                onCheckedChange={(v) => setIncludeSampleData(Boolean(v))}
+              />
+              <span>
+                Include a few sample items so I can explore right away (removable in 1 click)
+              </span>
+            </label>
+          )}
+        </div>
+
         {error && (
           <Alert variant="destructive">
             <AlertDescription>{error}</AlertDescription>
@@ -502,7 +581,7 @@ export function SetupView({
           className="h-11 w-full text-[15px] font-medium"
           disabled={busy || !name.trim()}
         >
-          {busy ? "Creating your Homestead…" : "Continue"}
+          {busy ? statusNote || "Creating your Homestead…" : "Create my Homestead"}
         </Button>
       </form>
     </SetupLayout>

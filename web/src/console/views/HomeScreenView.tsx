@@ -92,7 +92,8 @@ function PersonalPhoneSignInContent({ personId }: { personId: string }) {
   if (!svg && !url) {
     return (
       <p className="text-xs text-muted-foreground">
-        Ask an admin to turn on Home Wi-Fi HTTPS, Tailscale, or a front door so phones can reach this Homestead.
+        Ask an admin to turn on Tailscale or a front door so phones can reach this Homestead away
+        from home.
       </p>
     );
   }
@@ -131,84 +132,6 @@ function PersonalPhoneSignInContent({ personId }: { personId: string }) {
   );
 }
 
-function PhoneConnectContent() {
-  const [connectCode, setConnectCode] = useState<any>(null);
-  const [loaded, setLoaded] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    api("GET", "homestead:connectCode")
-      .then((c) => {
-        if (!cancelled) setConnectCode(c);
-      })
-      .catch(() => {
-        if (!cancelled) setConnectCode(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoaded(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  if (!loaded) {
-    return <Skeleton className="h-44 w-full rounded-lg" />;
-  }
-
-  if (!connectCode) {
-    return (
-      <p className="text-xs text-muted-foreground">
-        Could not load a phone connection code right now.
-      </p>
-    );
-  }
-
-  if (!connectCode.phones_can_reach) {
-    if (connectCode.lan_url && connectCode.lan_svg) {
-      return (
-        <div className="space-y-3">
-          <p className="text-xs text-muted-foreground">
-            On the same home Wi-Fi, scan this code on your phone or open:
-          </p>
-          <div className="flex justify-center">
-            <QrCode svg={connectCode.lan_svg} className="size-48" />
-          </div>
-          <pre className="overflow-x-auto rounded-lg border border-border bg-muted/50 px-3 py-2 font-mono text-xs text-foreground">
-            {connectCode.lan_url}
-          </pre>
-          <p className="text-xs text-muted-foreground">
-            Want to reach your Homestead away from home too? An admin can turn on a front door or
-            Tailscale.
-          </p>
-        </div>
-      );
-    }
-    return (
-      <p className="text-xs text-muted-foreground">
-        Phones reach your Homestead on home Wi-Fi or through its front door. Once an admin turns one
-        on, the code to scan shows here.
-      </p>
-    );
-  }
-
-  return (
-    <div className="space-y-3">
-      <p className="text-xs text-muted-foreground">
-        In an app that works with Homestead, choose to connect, then scan this or type the address:
-      </p>
-      {connectCode.svg && (
-        <div className="flex justify-center">
-          <QrCode svg={connectCode.svg} className="size-48" />
-        </div>
-      )}
-      <pre className="overflow-x-auto rounded-lg border border-border bg-muted/50 px-3 py-2 font-mono text-xs text-foreground">
-        {connectCode.url}
-      </pre>
-    </div>
-  );
-}
-
 interface AccountSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -221,8 +144,6 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
   const [addingPasskey, setAddingPasskey] = useState(false);
   const [passkeyMsg, setPasskeyMsg] = useState("");
   const [myPhoneOpen, setMyPhoneOpen] = useState(false);
-  const [phoneOpen, setPhoneOpen] = useState(false);
-  const [assistantOpen, setAssistantOpen] = useState(false);
   const [conns, setConns] = useState<any[]>([]);
   const [connsLoaded, setConnsLoaded] = useState(false);
 
@@ -416,46 +337,17 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
               </Collapsible>
             )}
 
-            {!isGuest && (
-              <Collapsible open={phoneOpen} onOpenChange={setPhoneOpen}>
-                <CollapsibleTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="w-full justify-between"
-                  >
-                    <span className="flex items-center">
-                      <Smartphone className="mr-2 size-4 text-muted-foreground" />
-                      Connect a native app (iOS / Android)
-                    </span>
-                    <ChevronDown
-                      className={cn(
-                        "size-4 text-muted-foreground transition-transform",
-                        phoneOpen && "rotate-180",
-                      )}
-                    />
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="pt-2.5">
-                  <div className="rounded-xl border border-border bg-card p-3.5">
-                    {phoneOpen && <PhoneConnectContent />}
-                  </div>
-                </CollapsibleContent>
-              </Collapsible>
-            )}
           </section>
 
           {!isGuest && (
             <>
               <Separator />
 
-              {/* App Studio (admins) or Wish for an app (family members) */}
-              <section className="space-y-2.5">
-                <h3 className="text-[13px] font-medium text-muted-foreground">
-                  Custom apps
-                </h3>
-                {isAdmin ? (
+              {isAdmin && (
+                <section className="space-y-2.5">
+                  <h3 className="text-[13px] font-medium text-muted-foreground">
+                    AI &amp; custom apps
+                  </h3>
                   <Button
                     type="button"
                     variant="outline"
@@ -463,19 +355,19 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
                     className="w-full justify-start"
                     onClick={() => {
                       onOpenChange(false);
-                      navigate("#/studio");
+                      navigate("#/ai");
                     }}
                   >
                     <Sparkles className="mr-2 size-4 text-primary" />
-                    AI &amp; Agents
+                    AI &amp; MCP
                   </Button>
-                ) : null}
-              </section>
+                </section>
+              )}
 
-              {/* Connected phone apps and assistants */}
+              {/* Connected assistants */}
               <section className="space-y-2.5">
                 <h3 className="text-[13px] font-medium text-muted-foreground">
-                  Connected apps and assistants
+                  Connected assistants
                 </h3>
                 {!connsLoaded ? (
                   <Skeleton className="h-14 w-full rounded-lg" />
@@ -513,7 +405,7 @@ function AccountSheet({ open, onOpenChange, isGuest = false }: AccountSheetProps
                   </div>
                 ) : (
                   <p className="text-xs text-muted-foreground">
-                    No phone apps or assistants connected yet.
+                    No AI assistants connected yet.
                   </p>
                 )}
               </section>
@@ -731,8 +623,8 @@ export function HomeScreenView() {
                 </span>{" "}
                 <span className="text-muted-foreground">
                   {apps.length > 0
-                    ? `Try opening ${apps[0].display_name || "an app"}. Changes sync right to your family's phones.`
-                    : "Add a starter app or design a custom one in App Studio whenever you're ready."}
+                    ? `Try opening ${apps[0].display_name || "an app"}. Changes sync right to your family's phones — even offline.`
+                    : "Install a starter app from the registry or build your own in AI & MCP."}
                 </span>
               </div>
             </div>
@@ -818,7 +710,7 @@ export function HomeScreenView() {
                 title="No apps installed yet"
                 detail={
                   isAdmin
-                    ? "Add ready-made apps for your family or craft a custom one in App Studio."
+                    ? "Install ready-made starter apps from the registry or build your own with AI or the CLI."
                     : "Once an admin adds an app for your Homestead, it will show up right here."
                 }
                 action={

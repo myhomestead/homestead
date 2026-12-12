@@ -290,15 +290,15 @@ export function AppDetailView({ id }: { id: string }) {
             )}
             {app.version && (
               <Button asChild variant="outline">
-                <a href={`#/studio?mode=change&app=${encodeURIComponent(id)}`}>
+                <a href={`#/ai?mode=change&app=${encodeURIComponent(id)}`}>
                   <Sparkles className="mr-1.5 size-3.5" />
-                  Customize with AI
+                  Customize
                 </a>
               </Button>
             )}
             {app.version && (
               <Button asChild variant="outline">
-                <a href={`#/studio?mode=remix&source=installed&app=${encodeURIComponent(id)}`}>
+                <a href={`#/ai?mode=remix&source=installed&app=${encodeURIComponent(id)}`}>
                   Remix
                 </a>
               </Button>
@@ -308,6 +308,27 @@ export function AppDetailView({ id }: { id: string }) {
       />
 
       {app.description && <p className="text-sm text-foreground">{app.description}</p>}
+
+      {/* Containment summary */}
+      {app.version && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-primary/20 bg-accent/35 px-3.5 py-2.5 text-xs text-foreground">
+          <Badge variant="secondary" className="font-normal">
+            Zero outbound network in handlers
+          </Badge>
+          <Badge variant="secondary" className="font-normal">
+            Isolated browser origin
+          </Badge>
+          {Array.isArray(app.scopes) && app.scopes.length > 0 && (
+            <Badge variant="secondary" className="font-normal">
+              Scoped to: {app.scopes.slice(0, 4).join(", ")}
+              {app.scopes.length > 4 ? ` +${app.scopes.length - 4}` : ""}
+            </Badge>
+          )}
+          <Badge variant="secondary" className="font-normal">
+            1-click Undo
+          </Badge>
+        </div>
+      )}
 
       {/* Files on disk */}
       {isAdmin && app.disk_path && (
@@ -617,7 +638,7 @@ export function AppDetailView({ id }: { id: string }) {
                           {fixPrompt && (
                             <Button asChild size="sm" variant="outline">
                               <a
-                                href={`#/studio?mode=change&app=${encodeURIComponent(id)}&prompt=${encodeURIComponent(fixPrompt)}`}
+                                href={`#/ai?mode=change&app=${encodeURIComponent(id)}&prompt=${encodeURIComponent(fixPrompt)}`}
                               >
                                 Fix with AI
                               </a>

@@ -207,8 +207,8 @@ function ConsoleRouter() {
     content = <AppsView />;
   } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
     content = <AppDetailView id={m[1]} />;
-  } else if (path === "/ai" || path.startsWith("/studio")) {
-    content = <AiAgentsView />;
+  } else if ((m = path.match(/^\/(?:ai|studio)(?:\?(.*))?$/))) {
+    content = <AiAgentsView query={m[1]} />;
   } else if ((m = path.match(/^\/settings(?:\?(.*))?$/))) {
     content = <SettingsView query={m[1]} />;
   } else if ((m = path.match(/^\/front-door(?:\?(.*))?$/))) {
