@@ -930,6 +930,26 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         "open_proposals": 0,
         "pending_app_approvals": 0,
         "files": hub.store.blobs(None, 1000)?.len(),
+        "sample_data_count": homestead_core::seed::sample_data_count(&hub.store).unwrap_or(0),
+    }))
+}
+
+/// `POST /v1/homestead:seedSampleData`: seeds sample items for installed starter apps (admins).
+pub async fn seed_sample_data(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let created = homestead_core::seed::seed_starter_samples(&hub.store, &who.path())?;
+    ok_json(json!({
+        "created": created,
+        "count": created.len(),
+    }))
+}
+
+/// `POST /v1/homestead:clearSampleData`: removes tracked starter sample items (admins).
+pub async fn clear_sample_data(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let cleared = homestead_core::seed::clear_starter_samples(&hub.store, &who.path())?;
+    ok_json(json!({
+        "cleared": cleared,
     }))
 }
 

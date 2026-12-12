@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowUpRight,
+  Bot,
   CheckCircle2,
   Circle,
+  Code2,
   LayoutGrid,
   Plus,
   Sparkles,
+  Trash2,
 } from "lucide-react";
+import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { collectionIcon, personInitials, timeOfDayGreeting, title, when, words } from "@/lib/format";
 import { homesteadEmblem } from "@/lib/theme";
@@ -20,9 +24,10 @@ import { AppIcon } from "../components/AppIcon";
 import { PwaInstallBanner } from "../components/PwaInstallBanner";
 
 export function HomeView() {
-  const { homestead, me, types, recentActivity } = useHomestead();
+  const { homestead, me, types, recentActivity, refreshTypes } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<any>(null);
+  const [clearingSamples, setClearingSamples] = useState(false);
   const [checklistHidden, setChecklistHidden] = useState(() => {
     try {
       return localStorage.getItem("homestead.checklist.dismissed") === "1";
@@ -32,21 +37,19 @@ export function HomeView() {
   });
 
   const load = useCallback(async () => {
-    const [stats, backupSettings, examples, appsRes, peopleRes] =
-      await Promise.all([
-        api<any>("GET", "homestead/stats").catch(() => null),
-        api<any>("GET", "homestead/backup-settings").catch(() => null),
-        api<any>("GET", "examples").catch(() => ({ results: [] })),
-        api<any>("GET", "apps").catch(() => ({ results: [] })),
-        api<any>("GET", "people?max_page_size=20").catch(() => ({ results: [] })),
-      ]);
+    const [stats, backupSettings, appsRes, peopleRes, connsRes] = await Promise.all([
+      api<any>("GET", "homestead/stats").catch(() => null),
+      api<any>("GET", "homestead/backup-settings").catch(() => null),
+      api<any>("GET", "apps").catch(() => ({ results: [] })),
+      api<any>("GET", "people?max_page_size=20").catch(() => ({ results: [] })),
+      api<any>("GET", "agent-connections").catch(() => ({ results: [] })),
+    ]);
     setData({
       stats,
       backupSettings,
-      examples: examples?.results || [],
       apps: appsRes?.results || [],
       people: peopleRes?.results || [],
-      activeRuns: [],
+      connections: connsRes?.results || [],
     });
     setLoading(false);
   }, []);
@@ -54,6 +57,24 @@ export function HomeView() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const clearSamples = async () => {
+    setClearingSamples(true);
+    try {
+      const res = await api<{ cleared?: number }>("POST", "homestead:clearSampleData", {});
+      toast.success(
+        res.cleared
+          ? `Removed ${res.cleared} sample ${res.cleared === 1 ? "item" : "items"}`
+          : "Sample items cleared",
+      );
+      await refreshTypes();
+      await load();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not clear sample items");
+    } finally {
+      setClearingSamples(false);
+    }
+  };
 
   if (loading || !data) {
     return (
@@ -71,7 +92,12 @@ export function HomeView() {
     );
   }
 
-  const safeStats = data.stats || { collections: {}, apps: data.apps.length, files: 0 };
+  const safeStats = data.stats || {
+    collections: {},
+    apps: data.apps.length,
+    files: 0,
+    sample_data_count: 0,
+  };
   const launchable = data.apps.filter((a: any) => a.has_pages && a.url);
   const whoName = me?.display_name || (me?.principal || "").replace(/^people\//, "");
 
@@ -94,9 +120,13 @@ export function HomeView() {
   const appsCount = safeStats.apps || 0;
   const hasFamily = peopleCount > 1;
   const hasApps = appsCount > 0;
-  const allDone = hasRemote && hasBackupKey && hasFamily && hasApps;
+  const hasAssistant = (data.connections || []).length > 0;
+  const sampleCount = Number(safeStats.sample_data_count || 0);
+  const allDone = hasRemote && hasBackupKey && hasFamily && hasApps && hasAssistant;
   const emblem = homesteadEmblem(homestead);
   const homeName = (homestead?.display_name as string) || "Your Homestead";
+  const documentsApp = launchable.find((a: any) => a.id === "documents");
+  const recipesApp = launchable.find((a: any) => a.id === "recipes");
 
   return (
     <div className="space-y-8">
@@ -122,19 +152,46 @@ export function HomeView() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button asChild>
-            <a href="#/studio">
-              <Sparkles className="mr-1.5 size-4" />
-              App Studio
+            <a href="#/ai?mode=build">
+              <Code2 className="mr-1.5 size-4" />
+              Build or remix
             </a>
           </Button>
           <Button asChild variant="outline">
             <a href="#/apps">
               <LayoutGrid className="mr-1.5 size-4" />
-              Browse apps
+              Apps &amp; Registry
             </a>
           </Button>
         </div>
       </div>
+
+      {/* Sample data banner */}
+      {sampleCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/25 bg-accent/45 px-4 py-3 text-sm">
+          <div className="flex items-center gap-2.5">
+            <Sparkles className="size-4 shrink-0 text-primary" />
+            <div>
+              <span className="font-medium text-foreground">
+                Exploring with {sampleCount} sample {sampleCount === 1 ? "item" : "items"}.
+              </span>{" "}
+              <span className="text-muted-foreground">
+                Clear them anytime in one click — your own records stay untouched.
+              </span>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={clearingSamples}
+            onClick={clearSamples}
+          >
+            <Trash2 className="mr-1.5 size-3.5" />
+            {clearingSamples ? "Clearing…" : "Clear sample items"}
+          </Button>
+        </div>
+      )}
 
       {/* Household Members Strip */}
       {data.people.length > 0 && (
@@ -165,105 +222,117 @@ export function HomeView() {
 
       <PwaInstallBanner />
 
-      {/* Active AI runs */}
-      {data.activeRuns.length > 0 && (
-        <section className="space-y-3">
-          <h2 className="text-lg font-semibold tracking-tight">Your AI assistant is working</h2>
-          <div className="grid gap-3">
-            {data.activeRuns.map((run: any) => (
-              <Card key={run.id}>
-                <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4">
-                  <div>
-                    <div className="font-medium text-foreground">{run.title || run.goal || "AI Run"}</div>
-                    <p className="text-xs text-muted-foreground">Status: {run.state}</p>
-                  </div>
-                  <Button size="sm" variant="outline" asChild>
-                    <a href={`#/studio/${run.id}`}>View progress</a>
-                  </Button>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* Get Started Checklist */}
+      {/* Interactive Try-It & Setup Guide */}
       {!checklistHidden && !allDone && (
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
             <div>
-              <CardTitle className="text-base">Get started</CardTitle>
-              <CardDescription>Finish setting up your family's Homestead</CardDescription>
+              <CardTitle className="text-base">Make it yours</CardTitle>
+              <CardDescription>
+                Try the four pieces that make Homestead different from cloud app silos
+              </CardDescription>
             </div>
-            <div className="flex items-center gap-2">
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  try {
-                    localStorage.setItem("homestead.checklist.dismissed", "1");
-                  } catch {
-                    // ignore
-                  }
-                  setChecklistHidden(true);
-                }}
-              >
-                Hide
-              </Button>
-            </div>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                try {
+                  localStorage.setItem("homestead.checklist.dismissed", "1");
+                } catch {
+                  // ignore
+                }
+                setChecklistHidden(true);
+              }}
+            >
+              Hide
+            </Button>
           </CardHeader>
           <CardContent className="divide-y divide-border">
             {[
               {
-                done: hasBackupKey,
-                title: "Encrypted backups",
-                detail: hasBackupKey
-                  ? `Saving to ${data.backupSettings?.folder || "default folder"} (choose iCloud Drive or Dropbox in Settings for off-site copies).`
-                  : "Create a recovery key in Settings to turn on daily encrypted backups.",
+                done: hasApps,
+                title: "See sandboxed apps share one SQLite vault",
+                detail: recipesApp
+                  ? "Open Recipes, push ingredients to Grocery List, then inspect the shared grocery_items collection in Data."
+                  : hasApps
+                    ? `${appsCount} sandboxed ${appsCount === 1 ? "app" : "apps"} installed — inspect their shared collections in Data.`
+                    : "Install starter apps like Documents, Grocery List, and Recipes from the registry.",
+                cta: recipesApp ? (
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="outline" asChild>
+                      <a href={recipesApp.url}>Open Recipes</a>
+                    </Button>
+                    <Button size="sm" variant="ghost" asChild>
+                      <a href="#/data">Data</a>
+                    </Button>
+                  </div>
+                ) : (
+                  <Button size="sm" variant="outline" asChild>
+                    <a href="#/apps">Browse registry</a>
+                  </Button>
+                ),
+              },
+              {
+                done: hasAssistant,
+                title: "Connect Claude Code, Cursor, or ChatGPT (MCP)",
+                detail: hasAssistant
+                  ? `${data.connections.length} AI ${data.connections.length === 1 ? "assistant" : "assistants"} connected over OAuth 2.1 MCP.`
+                  : "Plug your coding assistant into /mcp or pull an app locally with the CLI to remix it in a live sandbox.",
                 cta: (
                   <Button size="sm" variant="outline" asChild>
-                    <a href="#/settings?tab=backups">Backup settings</a>
+                    <a href="#/ai">
+                      <Bot className="mr-1.5 size-3.5" />
+                      AI &amp; MCP
+                    </a>
                   </Button>
                 ),
               },
               {
                 done: hasRemote,
-                title: "Reach from phones and anywhere",
+                title: "Share securely with extended family (no VPN)",
                 detail: hasRemote
-                  ? `Open at ${(homestead?.front_door as any)?.origin || homestead?.tailscale_origin || "your remote address"}.`
-                  : "Set up Home Wi-Fi HTTPS, Tailscale, or a front door so your family's phones and invited guests can connect.",
+                  ? `Reachable at ${(homestead?.front_door as any)?.origin || homestead?.tailscale_origin || "your remote address"}.`
+                  : documentsApp
+                    ? "Turn on an E2E Encrypted Relay, Cloudflare Tunnel, or Tailscale — then share a Guest Packet from Documents."
+                    : "Turn on an E2E Encrypted Relay, Cloudflare Tunnel, or Tailscale so phones and guests can reach your Homestead.",
                 cta: (
-                  <Button size="sm" variant={hasRemote ? "outline" : "default"} asChild>
-                    <a href="#/front-door">{hasRemote ? "Manage" : "Set up remote access"}</a>
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    {documentsApp && (
+                      <Button size="sm" variant="ghost" asChild>
+                        <a href={documentsApp.url}>Documents</a>
+                      </Button>
+                    )}
+                    <Button size="sm" variant={hasRemote ? "outline" : "default"} asChild>
+                      <a href="#/front-door">{hasRemote ? "Manage" : "Remote access"}</a>
+                    </Button>
+                  </div>
                 ),
               },
               {
-                done: hasFamily,
-                title: "Add your family",
-                detail: hasFamily
-                  ? `${peopleCount} people added.`
-                  : "Add family members and scan a QR code on their phones to sign them in.",
+                done: hasFamily && hasBackupKey,
+                title: "Invite household & save recovery key",
+                detail:
+                  hasFamily && hasBackupKey
+                    ? `${peopleCount} people added · daily encrypted backups active.`
+                    : !hasBackupKey
+                      ? "Save your emergency recovery key in Settings to turn on daily encrypted backups, and invite your household via QR."
+                      : "Add family members and scan a QR code on their phone so offline-ready apps sync automatically.",
                 cta: (
-                  <Button size="sm" variant="outline" asChild>
-                    <a href="#/people">People</a>
-                  </Button>
-                ),
-              },
-              {
-                done: hasApps,
-                title: "Add starter apps",
-                detail: hasApps
-                  ? `${appsCount} app${appsCount === 1 ? "" : "s"} installed.`
-                  : "Pick ready-made family apps or craft a custom one in App Studio.",
-                cta: (
-                  <Button size="sm" variant="outline" asChild>
-                    <a href="#/apps">Browse apps</a>
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="outline" asChild>
+                      <a href="#/people">People</a>
+                    </Button>
+                    <Button size="sm" variant="outline" asChild>
+                      <a href="#/settings?tab=backups">Backups</a>
+                    </Button>
+                  </div>
                 ),
               },
             ].map((row) => (
-              <div key={row.title} className="flex flex-col gap-3 py-3.5 first:pt-1 last:pb-1 sm:flex-row sm:items-center sm:justify-between">
+              <div
+                key={row.title}
+                className="flex flex-col gap-3 py-3.5 first:pt-1 last:pb-1 sm:flex-row sm:items-center sm:justify-between"
+              >
                 <div className="flex items-start gap-3">
                   {row.done ? (
                     <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-ok" />
@@ -314,12 +383,20 @@ export function HomeView() {
                   <Button size="sm" asChild>
                     <a href={a.url}>Open</a>
                   </Button>
-                  <a
-                    href={`#/apps/${a.id}`}
-                    className="text-[13px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
-                  >
-                    Manage
-                  </a>
+                  <div className="flex items-center gap-3">
+                    <a
+                      href={`#/ai?mode=change&app=${encodeURIComponent(a.id)}`}
+                      className="text-[13px] font-medium text-muted-foreground transition-colors duration-150 hover:text-primary"
+                    >
+                      Remix
+                    </a>
+                    <a
+                      href={`#/apps/${a.id}`}
+                      className="text-[13px] font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                    >
+                      Manage
+                    </a>
+                  </div>
                 </div>
               </div>
             ))}
@@ -328,10 +405,10 @@ export function HomeView() {
           <EmptyState
             artwork="apps"
             title="No apps installed yet"
-            detail="Add a ready-made app from the catalog or design a custom one in App Studio."
+            detail="Install a ready-made starter app from the registry or build your own with AI or the CLI."
             action={
               <Button asChild>
-                <a href="#/apps">Explore apps</a>
+                <a href="#/apps">Browse registry</a>
               </Button>
             }
           />
@@ -377,7 +454,10 @@ export function HomeView() {
           <Card>
             <CardContent className="divide-y divide-border py-1">
               {recentActivity.slice(0, 5).map((ev, idx) => (
-                <div key={`${ev.collection}-${ev.id}-${idx}`} className="flex items-center justify-between gap-3 py-3 text-sm">
+                <div
+                  key={`${ev.collection}-${ev.id}-${idx}`}
+                  className="flex items-center justify-between gap-3 py-3 text-sm"
+                >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <span aria-hidden="true">{collectionIcon(ev.collection)}</span>
                     {ev.kind === "removed" ? (
@@ -388,7 +468,11 @@ export function HomeView() {
                       </span>
                     ) : (
                       <a
-                        href={ev.collection && ev.id ? `#/r/${ev.collection}/${ev.id}` : `#/c/${ev.collection}`}
+                        href={
+                          ev.collection && ev.id
+                            ? `#/r/${ev.collection}/${ev.id}`
+                            : `#/c/${ev.collection}`
+                        }
                         className="truncate font-medium text-foreground hover:text-primary hover:underline"
                       >
                         {ev.label

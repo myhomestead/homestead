@@ -290,7 +290,7 @@ export function SignInView() {
                     </div>
                   ) : (
                     <p className="text-[13px] text-muted-foreground">
-                      Passkeys require HTTPS. Turn on Home Wi-Fi HTTPS or remote access in Settings
+                      Passkeys require HTTPS. Turn on Tailscale or a front door under Remote Access
                       to enable one-tap Face ID or Touch ID sign-in.
                     </p>
                   )}

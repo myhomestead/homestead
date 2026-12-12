@@ -85,6 +85,8 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/homestead/nav", get(auth::nav))
         .route("/v1/homestead/stats", get(auth::stats))
+        .route("/v1/homestead:seedSampleData", post(auth::seed_sample_data))
+        .route("/v1/homestead:clearSampleData", post(auth::clear_sample_data))
         .route("/v1/homestead/mesh", get(homestead_mesh))
         .route("/v1/homestead/backend-prompt", get(homestead_backend_prompt))
         .route(

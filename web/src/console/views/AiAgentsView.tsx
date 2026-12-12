@@ -228,13 +228,23 @@ function ConnectionCard({
   );
 }
 
-export function AiAgentsView() {
+export function AiAgentsView({ query }: { query?: string }) {
   const { homestead, types } = useHomestead();
+  const params = new URLSearchParams(query || "");
+  const routeMode = params.get("mode") || "";
+  const routeApp = params.get("app") || "";
+  const routeSource = params.get("source") || "installed";
+  const routePrompt = params.get("prompt") || "";
+  const routeTab = params.get("tab") || "";
+  const hasBuildContext = Boolean(routeMode || routeApp || routePrompt || routeTab === "build");
+
+  const [activeTab, setActiveTab] = useState(hasBuildContext ? "backend" : "assistants");
   const [loading, setLoading] = useState(true);
   const [connections, setConnections] = useState<any[]>([]);
   const [aiSettings, setAiSettings] = useState<any>(null);
   const [detected, setDetected] = useState<any[]>([]);
   const [backendKit, setBackendKit] = useState<any>(null);
+  const [targetApp, setTargetApp] = useState<any>(null);
 
   // In-app AI form state
   const [aiMode, setAiMode] = useState("off");
@@ -245,14 +255,24 @@ export function AiAgentsView() {
   const [visionModel, setVisionModel] = useState("");
   const [savingAi, setSavingAi] = useState(false);
 
+  useEffect(() => {
+    if (hasBuildContext) {
+      setActiveTab("backend");
+    }
+  }, [hasBuildContext, routeApp, routeMode]);
+
   const load = useCallback(async () => {
-    const [conns, aiRes, modelsRes, kitRes] = await Promise.all([
+    const [conns, aiRes, modelsRes, kitRes, appRes] = await Promise.all([
       api<{ results?: any[] }>("GET", "agent-connections").catch(() => ({ results: [] })),
       api<any>("GET", "homestead/ai-settings").catch(() => null),
       api<any>("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
       api<any>("GET", "homestead/backend-prompt").catch(() => null),
+      routeApp && routeSource !== "registry"
+        ? api<any>("GET", `apps/${encodeURIComponent(routeApp)}`).catch(() => null)
+        : Promise.resolve(null),
     ]);
     setConnections(conns.results || []);
+    setTargetApp(appRes);
     if (aiRes) {
       setAiSettings(aiRes);
       setAiMode(aiRes.mode || "off");
@@ -264,7 +284,7 @@ export function AiAgentsView() {
     setDetected(modelsRes?.providers || []);
     setBackendKit(kitRes);
     setLoading(false);
-  }, []);
+  }, [routeApp, routeSource]);
 
   useEffect(() => {
     load();
@@ -327,14 +347,34 @@ export function AiAgentsView() {
     );
   }
 
+  const contextualPrompt = routeApp
+    ? [
+        routePrompt
+          ? routePrompt
+          : routeMode === "remix"
+            ? `Remix the Homestead app "${routeApp}" (${routeSource === "registry" ? "from the Homestead registry" : "currently installed on my Homestead"}) into a customized version for my household.`
+            : `Customize the installed Homestead app "${routeApp}" on my Homestead.`,
+        "",
+        `Use the connected Homestead MCP server (${mcpUrl}):`,
+        routeSource === "registry"
+          ? `1. Call get_registry_app_files(id: "${routeApp}") and read_docs(topic: "guide").`
+          : `1. Call get_app_files(id: "${routeApp}") and read_docs(topic: "guide").`,
+        "2. Create an isolated sandbox with create_sandbox(), install your changes with sandbox_install() / sandbox_patch_files(), and verify every handler with sandbox_run_handler() and page with sandbox_preview().",
+        "3. Run validate_app() and make sure there are zero security warnings before I deploy.",
+        targetApp?.disk_path
+          ? `4. Or edit files directly in ${targetApp.disk_path} — Homestead compiles .tsx/.ts live on refresh.`
+          : `4. Or work locally with the CLI: homestead pull ${routeApp} && cd ${routeApp} && homestead dev`,
+      ].join("\n")
+    : backendKit?.prompt || "";
+
   return (
     <div className="space-y-6">
       <PageHeader
-        title="AI & Agents"
-        description="Connect Claude, ChatGPT, Cursor, or Gemini to your household data over MCP, use Homestead as a personal backend, and configure local-first in-app AI."
+        title="AI & MCP"
+        description="Connect Claude Code, Cursor, ChatGPT, or Gemini over OAuth 2.1 MCP, build or remix household apps, and configure local-first in-app AI."
       />
 
-      <Tabs defaultValue="assistants" className="space-y-4">
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
         <TabsList>
           <TabsTrigger value="assistants" className="gap-1.5">
             <Bot className="size-3.5" />
@@ -342,7 +382,7 @@ export function AiAgentsView() {
           </TabsTrigger>
           <TabsTrigger value="backend" className="gap-1.5">
             <Code2 className="size-3.5" />
-            Personal Backend Kit
+            Build &amp; Remix
           </TabsTrigger>
           <TabsTrigger value="in-app" className="gap-1.5">
             <Cpu className="size-3.5" />
@@ -427,15 +467,79 @@ export function AiAgentsView() {
           </div>
         </TabsContent>
 
-        {/* Tab 2: Personal Backend DX Kit */}
+        {/* Tab 2: Build & Remix Kit */}
         <TabsContent value="backend" className="space-y-4">
+          {routeApp && (
+            <Card className="border-primary/35 bg-accent/25">
+              <CardHeader className="pb-3">
+                <CardTitle className="text-base">
+                  {routeMode === "remix" ? `Remix "${routeApp}"` : `Customize "${routeApp}"`}
+                </CardTitle>
+                <CardDescription>
+                  Edit files directly in your live Apps folder, pull a copy with the CLI to test in
+                  a sandbox, or paste this tailored prompt into Claude Code, Cursor, or ChatGPT.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {targetApp?.disk_path && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium text-muted-foreground">
+                        Live on-disk folder (edits compile automatically on refresh)
+                      </div>
+                      <code className="block truncate font-mono text-xs text-foreground">
+                        {targetApp.disk_path}
+                      </code>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => copyText(targetApp.disk_path, "App folder path copied")}
+                    >
+                      <Copy className="mr-1.5 size-3.5" />
+                      Copy path
+                    </Button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    onClick={() => copyText(contextualPrompt, `Copied prompt for ${routeApp}`)}
+                  >
+                    <Copy className="mr-1.5 size-4" />
+                    Copy {routeMode === "remix" ? "Remix" : "Customize"} Prompt
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() =>
+                      copyText(
+                        `homestead pull ${routeApp} && cd ${routeApp} && homestead dev`,
+                        "CLI command copied",
+                      )
+                    }
+                  >
+                    <Copy className="mr-1.5 size-3.5" />
+                    Copy CLI pull &amp; dev
+                  </Button>
+                </div>
+
+                <pre className="max-h-56 overflow-auto rounded-lg border border-border bg-card/80 p-3 font-mono text-xs whitespace-pre-wrap text-muted-foreground">
+                  {contextualPrompt}
+                </pre>
+              </CardContent>
+            </Card>
+          )}
+
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Use Homestead as Your Personal Backend</CardTitle>
+              <CardTitle className="text-base">Build on Homestead as Your Personal Backend</CardTitle>
               <CardDescription>
-                Stop spinning up a new database, auth system, and hosting stack every time you build
-                a personal tool. Paste your live Homestead schema prompt into Claude Code, Cursor,
-                Codex, or Lovable — and deploy straight into your isolated family hub.
+                Stop spinning up a separate database, auth system, and hosting stack for every
+                household tool. Paste your live schema prompt into Claude Code, Cursor, or Codex —
+                or scaffold a zero-build React + TypeScript app from your terminal.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -464,12 +568,12 @@ export function AiAgentsView() {
 
               <div className="space-y-1.5">
                 <Label className="text-xs text-muted-foreground">
-                  CLI quickstart (Vite + React + Tailwind or vanilla JS)
+                  Zero-build React + TypeScript CLI loop (compiled in Rust — no Node or Vite needed)
                 </Label>
                 <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs text-foreground">
 {`homestead login --hub ${origin}
 homestead new my-app --template react
-cd my-app && npm install && npm run build
+cd my-app && homestead dev   # live isolated sandbox with sample data
 homestead deploy`}
                 </pre>
               </div>
@@ -492,8 +596,9 @@ homestead deploy`}
             <CardHeader>
               <CardTitle className="text-base">In-App AI (homestead.ai)</CardTitle>
               <CardDescription>
-                Powers automatic Inbox routing, receipt/document OCR, recipe extraction, and aisle
-                sorting — while keeping apps 100% network-isolated with per-app Local-Only locks.
+                Powers in-app document classification, receipt OCR, recipe extraction, and grocery
+                aisle sorting — while keeping apps 100% network-isolated with per-app Local-Only
+                locks and daily budgets.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
