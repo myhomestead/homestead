@@ -944,6 +944,7 @@ dependencies = [
  "base64 0.22.1",
  "homestead-core",
  "homestead-hub",
+ "qrcode",
  "rand 0.8.8",
  "serde",
  "serde_json",

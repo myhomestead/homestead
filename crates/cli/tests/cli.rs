@@ -395,3 +395,89 @@ fn publish_generates_valid_registry_entry_with_exact_sha256() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_ops_cover_status_apps_pull_invite_search_and_query() {
+    let (hub, admin) = start_hub().await;
+    tokio::task::spawn_blocking(move || {
+        let c = Client::new(&hub, &admin);
+        let dir = temp_dir();
+
+        // 1. Install a starter app via registry and verify status/apps/collections.
+        let installed_app =
+            homestead_cli::ops::install_registry_app(&c, "grocery-list").unwrap();
+        assert_eq!(installed_app["id"], "grocery-list");
+
+        let (installed, _reg) = homestead_cli::ops::list_apps(&c).unwrap();
+        assert!(installed.iter().any(|a| a["id"] == "grocery-list"));
+
+        let snap = homestead_cli::ops::status_snapshot(&c).unwrap();
+        assert_eq!(snap["homestead"]["display_name"], "Test Homestead");
+        assert_eq!(snap["stats"]["apps"], 1);
+
+        let colls = homestead_cli::ops::list_collections(&c).unwrap();
+        assert!(colls["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "grocery_items"));
+
+        // 2. Seed sample data via API, then query & search through CLI ops.
+        let seeded = c
+            .call("POST", "v1/homestead:seedSampleData", Some(&json!({})))
+            .unwrap();
+        assert!(seeded["count"].as_u64().unwrap() >= 5);
+
+        let rows = homestead_cli::ops::query_collection(
+            &c,
+            "grocery_items",
+            Some("checked == false"),
+            Some("item"),
+            20,
+        )
+        .unwrap();
+        assert!(rows["results"].as_array().unwrap().len() >= 3);
+
+        let hits = homestead_cli::ops::search_records(&c, "Oat milk", None, 10).unwrap();
+        assert!(hits["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["path"] == "grocery_items/sample-oat-milk"));
+
+        // 3. Pull an installed app from the hub and a non-installed starter app from registry.
+        let pulled_installed = dir.join("pulled-grocery");
+        let (_, src1) =
+            homestead_cli::ops::pull_app(Some(&c), "grocery-list", &pulled_installed, false)
+                .unwrap();
+        assert!(src1.contains("installed app"), "{src1}");
+        assert!(pulled_installed.join("manifest.json").exists());
+        assert!(pulled_installed.join("AGENTS.md").exists());
+        assert!(validate(&read_bundle(&pulled_installed).unwrap()).is_ok());
+
+        let pulled_registry = dir.join("pulled-documents");
+        let (_, src2) =
+            homestead_cli::ops::pull_app(Some(&c), "documents", &pulled_registry, true).unwrap();
+        assert!(src2.contains("built-in starter registry"), "{src2}");
+        assert!(pulled_registry.join("manifest.json").exists());
+        assert!(validate(&read_bundle(&pulled_registry).unwrap()).is_ok());
+
+        // 4. Invite a new family member + render terminal QR code.
+        let inv = homestead_cli::ops::invite_person(&c, "Sam Rivera", "member", 3).unwrap();
+        let link = inv["invite_link"].as_str().unwrap();
+        assert!(link.contains("/i/"), "{link}");
+        let qr = homestead_cli::ops::render_terminal_qr(link).unwrap();
+        assert!(qr.contains('█') && qr.lines().count() > 10);
+
+        // 5. Undo & uninstall app cleanly.
+        let undo = homestead_cli::ops::undo_app_changes(&c, "grocery-list", None).unwrap();
+        assert!(undo.is_object());
+        homestead_cli::ops::uninstall_app(&c, "grocery-list", false).unwrap();
+        let (after, _) = homestead_cli::ops::list_apps(&c).unwrap();
+        assert!(after.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    })
+    .await
+    .unwrap();
+}
+

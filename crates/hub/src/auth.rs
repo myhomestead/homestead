@@ -1674,6 +1674,26 @@ pub async fn get_app(
     match id.split_once(':') {
         None => ok_json(app_json(&hub, &hub.store.app(&id)?, true, &headers)?),
         Some((id, "exportData")) => ok_json(hub.store.export_app_data(id)?),
+        Some((id, "bundle")) => {
+            use base64::Engine;
+            let app = hub.store.app(id)?;
+            let bundle = hub.store.app_bundle(id)?;
+            let mut files = serde_json::Map::new();
+            for (path, bytes) in bundle {
+                files.insert(
+                    path,
+                    base64::engine::general_purpose::STANDARD
+                        .encode(bytes)
+                        .into(),
+                );
+            }
+            ok_json(json!({
+                "id": app.id,
+                "display_name": app.display_name,
+                "version": app.version,
+                "files": files,
+            }))
+        }
         Some((_, other)) => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
         )))),
