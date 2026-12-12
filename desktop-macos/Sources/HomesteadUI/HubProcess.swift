@@ -12,25 +12,37 @@ public final class HubProcess {
         return 8787
     }
 
+    public static func resolveWorkspaceDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let raw = environment["HOMESTEAD_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            let expanded = (raw as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("homestead", isDirectory: true)
+    }
+
     public static func resolveDataDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         if let raw = environment["HOMESTEAD_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
             let expanded = (raw as NSString).expandingTildeInPath
             return URL(fileURLWithPath: expanded, isDirectory: true)
         }
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return base.appendingPathComponent("dev.myhomestead.homestead2", isDirectory: true)
+        return resolveWorkspaceDirectory(environment: environment)
+            .appendingPathComponent("data", isDirectory: true)
     }
 
     public static var port: UInt16 { resolvePort() }
     public static var baseURL: URL { URL(string: "http://127.0.0.1:\(port)")! }
     public static var localOrigin: String { "http://localhost:\(port)" }
 
+    public static var workspaceDirectory: URL { resolveWorkspaceDirectory() }
     public static var dataDirectory: URL { resolveDataDirectory() }
 
     public static var dbURL: URL { dataDirectory.appendingPathComponent("homestead.db") }
     public static var localKeyURL: URL { dataDirectory.appendingPathComponent("homestead.db.local-key") }
 
+    public let workspaceDir: URL
     public let dataDir: URL
     public let listenPort: UInt16
     public var dbFileURL: URL { dataDir.appendingPathComponent("homestead.db") }
@@ -50,8 +62,21 @@ public final class HubProcess {
     public var onLogLine: ((String) -> Void)?
     public var onUnexpectedExit: ((Int32) -> Void)?
 
-    public init(dataDir: URL = HubProcess.dataDirectory, port: UInt16 = HubProcess.port) {
+    public init(
+        dataDir: URL = HubProcess.dataDirectory,
+        workspaceDir: URL? = nil,
+        port: UInt16 = HubProcess.port
+    ) {
         self.dataDir = dataDir
+        if let workspaceDir {
+            self.workspaceDir = workspaceDir
+        } else if dataDir.standardizedFileURL == HubProcess.dataDirectory.standardizedFileURL {
+            self.workspaceDir = HubProcess.workspaceDirectory
+        } else if dataDir.lastPathComponent == "data" {
+            self.workspaceDir = dataDir.deletingLastPathComponent()
+        } else {
+            self.workspaceDir = dataDir
+        }
         self.listenPort = port
     }
 
@@ -159,6 +184,7 @@ public final class HubProcess {
         let proc = Process()
         proc.executableURL = binary
         var args = [
+            "--dir", workspaceDir.path,
             "--db", dbFileURL.path,
             "--listen", listen,
             "--origin", "http://localhost:\(listenPort)",
@@ -168,9 +194,10 @@ public final class HubProcess {
            !customAppsDir.isEmpty {
             args.append(contentsOf: ["--apps-dir", (customAppsDir as NSString).expandingTildeInPath])
         } else if let rawDataDir = env["HOMESTEAD_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawDataDir.isEmpty {
-            // Keep isolated/dev launches separate from the user's real ~/Homestead Apps folder.
-            args.append(contentsOf: ["--apps-dir", dataDir.appendingPathComponent("apps", isDirectory: true).path])
+                  !rawDataDir.isEmpty,
+                  env["HOMESTEAD_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            // Keep isolated/dev launches separate from the user's real ~/homestead folder.
+            args[1] = dataDir.path
         }
         proc.arguments = args
 

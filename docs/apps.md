@@ -155,16 +155,19 @@ Bundles are sent as JSON, with every file base64-encoded:
 - Uninstalling removes the app while preserving household records.
   `"data": "delete"` also removes the app's `ext` fields from every record
   through the normal change log; `"keep"` leaves them.
-- **Live on-disk storage:** Installed apps are materialized directly on disk in
-  your configured Apps folder (by default `~/Homestead Apps` when running
-  `homestead-hub`, configurable via `--apps-dir`, `HOMESTEAD_APPS_DIR`, or
-  `PATCH /v1/homestead/app-storage-settings`). Code edits (`.tsx`, `.ts`,
-  `.jsx`, `.js`, `.css`, `.html`, and `handlers/*.js`) take effect immediately,
-  and `.homestead/homestead.d.ts` + `tsconfig.json` are generated for each app.
-  Changes to `manifest.json` (permissions, collections, handlers, surfaces) wait
-  for admin review via `:previewSyncFromDisk` / `:syncFromDisk`. Agent Skills
-  and `AGENTS.md` / `CLAUDE.md` are automatically provisioned inside the Apps
-  folder under `.agents/skills/` and `.claude/skills/`.
+- **Live on-disk workspace:** Installed apps are materialized directly on disk
+  under `apps/<id>/` inside your Homestead workspace folder (`~/homestead` by
+  default, configurable via `--dir`, `HOMESTEAD_DIR`, `--apps-dir`,
+  `HOMESTEAD_APPS_DIR`, or `PATCH /v1/homestead/app-storage-settings`). Code
+  edits (`.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.html`, and `handlers/*.js`)
+  take effect immediately, while changes to `manifest.json` wait for admin
+  review via `:previewSyncFromDisk` / `:syncFromDisk`. Unregistered folders
+  with a `manifest.json` placed in `~/homestead/apps/<new-id>/` are discovered
+  automatically (`GET /v1/apps/local-discovered`) for 1-click Preview & Install
+  (`:previewLocal` / `:installLocal`). The workspace root also auto-provisions
+  `README.md`, `.gitignore` (ignoring `data/`), `.mcp.json`,
+  `.homestead/{schema.json,homestead.d.ts,modules.d.ts}`, `AGENTS.md`,
+  `CLAUDE.md`, and Agent Skills under `.agents/skills/` and `.claude/skills/`.
 
 ## Handlers and Bridges
 

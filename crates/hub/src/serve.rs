@@ -23,7 +23,9 @@ pub struct Running {
     pub setup_code: Option<String>,
     /// Signs an admin in from this computer (`POST /v1/sessions:localSignIn`).
     pub local_key: String,
-    /// Active folder holding live on-disk installed apps and Agent Skills.
+    /// Active Homestead workspace root folder (default `~/homestead`).
+    pub workspace_dir: std::path::PathBuf,
+    /// Active folder holding live on-disk installed apps (`<workspace>/apps`).
     pub apps_dir: std::path::PathBuf,
 }
 
@@ -50,7 +52,7 @@ pub async fn start(
 }
 
 /// Like [`start`], with an optional default Apps folder (used by `homestead-hub`
-/// to default to a visible folder like `~/Homestead Apps` when no custom
+/// to default to a visible folder like `~/homestead` when no custom
 /// `apps_dir` setting has been saved yet).
 pub async fn start_with_apps_dir(
     db: &str,
@@ -63,6 +65,7 @@ pub async fn start_with_apps_dir(
         None => Store::open(db),
     }
     .map_err(|e| format!("could not open {db}: {e}"))?;
+    let workspace_dir = store.workspace_dir();
     let apps_dir = store.apps_dir();
     let needs_setup = store.needs_setup().unwrap_or(true);
     let local_key = crate::local_key_for(db)
@@ -110,6 +113,7 @@ pub async fn start_with_apps_dir(
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let local = format!("http://localhost:{}", addr.port());
     let hub = std::sync::Arc::new(hub);
+    crate::pages::refresh_all_app_ide_files(&hub);
     if !addr.ip().is_loopback() {
         if let Some(ip) = crate::lan::local_ipv4() {
             hub.set_lan_info(ip, addr.port());
@@ -156,6 +160,7 @@ pub async fn start_with_apps_dir(
         origin,
         setup_code,
         local_key,
+        workspace_dir,
         apps_dir,
     })
 }

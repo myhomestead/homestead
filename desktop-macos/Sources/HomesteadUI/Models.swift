@@ -201,13 +201,16 @@ public struct RecoveryKeyResponse: Decodable, Sendable {
 }
 
 public struct AppStorageSettings: Decodable, Sendable {
+    public let workspaceDir: String?
     public let appsDir: String
 
     enum CodingKeys: String, CodingKey {
+        case workspaceDir = "workspace_dir"
         case appsDir = "apps_dir"
     }
 
-    public init(appsDir: String) {
+    public init(workspaceDir: String? = nil, appsDir: String) {
+        self.workspaceDir = workspaceDir
         self.appsDir = appsDir
     }
 }

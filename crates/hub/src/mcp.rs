@@ -586,6 +586,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .collect();
             Ok(json!({
                 "homestead": hub.store.setting("homestead_name")?,
+                "workspace_dir": hub.store.workspace_dir().to_string_lossy(),
                 "apps_dir": hub.store.apps_dir().to_string_lossy(),
                 "collections": collections,
                 "core_types": collections,

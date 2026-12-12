@@ -146,12 +146,18 @@ public final class AppState: ObservableObject {
         return "\(reachabilityLabel) · \(backupPart)"
     }
 
+    public var workspaceFolderURL: URL {
+        if let raw = appStorageSettings?.workspaceDir, !raw.isEmpty {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        return hubProcess.workspaceDir
+    }
+
     public var appsFolderURL: URL {
         if let raw = appStorageSettings?.appsDir, !raw.isEmpty {
-            return URL(fileURLWithPath: raw)
+            return URL(fileURLWithPath: raw, isDirectory: true)
         }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Homestead Apps", isDirectory: true)
+        return workspaceFolderURL.appendingPathComponent("apps", isDirectory: true)
     }
 
     // MARK: - Lifecycle
@@ -302,10 +308,14 @@ public final class AppState: ObservableObject {
         NSWorkspace.shared.open(hubProcess.consoleURL(route: route))
     }
 
-    public func revealAppsFolder() {
-        let url = appsFolderURL
+    public func revealHomesteadFolder() {
+        let url = workspaceFolderURL
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
+    }
+
+    public func revealAppsFolder() {
+        revealHomesteadFolder()
     }
 
     public func toggleLaunchAtLogin(_ enabled: Bool) {

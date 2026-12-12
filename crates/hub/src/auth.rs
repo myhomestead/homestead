@@ -1854,6 +1854,40 @@ pub async fn app_method(
             hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
             ok_json(app)
         }
+        Some((id, "previewLocal")) => {
+            homestead_core::ids::validate(id)?;
+            let dir = hub.store.app_dir(id);
+            if !dir.is_dir() || !dir.join("manifest.json").is_file() {
+                return Err(ApiError(Error::NotFound(format!(
+                    "no local app folder at {}",
+                    dir.display()
+                ))));
+            }
+            let files = homestead_core::app_disk::read_bundle_from_dir(&dir)?;
+            let preview = hub.store.preview_install(&files)?;
+            let mut val = serde_json::to_value(preview)
+                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+            val["local_app_id"] = id.into();
+            val["disk_path"] = dir.to_string_lossy().as_ref().into();
+            ok_json(val)
+        }
+        Some((id, "installLocal")) => {
+            homestead_core::ids::validate(id)?;
+            let dir = hub.store.app_dir(id);
+            if !dir.is_dir() || !dir.join("manifest.json").is_file() {
+                return Err(ApiError(Error::NotFound(format!(
+                    "no local app folder at {}",
+                    dir.display()
+                ))));
+            }
+            let files = homestead_core::app_disk::read_bundle_from_dir(&dir)?;
+            let app = hub.store.install_app(&files, &who.path())?;
+            crate::pages::refresh_app_ide_files(&hub, &app.id);
+            hub.front_door.names_changed.notify_one();
+            hub.store
+                .log_auth(&who.path(), "app.install_local", &app.path)?;
+            ok_json(app)
+        }
         Some((id, "uninstall")) => {
             let delete_data = match body.get("data").and_then(Value::as_str).unwrap_or("keep") {
                 "keep" => false,
@@ -1865,6 +1899,7 @@ pub async fn app_method(
                 }
             };
             let stripped = hub.store.uninstall_app(id, delete_data, &who.path())?;
+            crate::pages::refresh_workspace_metadata(&hub);
             hub.front_door.names_changed.notify_one();
             hub.store
                 .log_auth(&who.path(), "app.uninstall", &format!("apps/{id}"))?;
@@ -2066,15 +2101,23 @@ pub async fn install_example(
     ok_json(app)
 }
 
-/// `GET /v1/homestead/app-storage-settings`: active Apps folder and provisioned Agent Skills.
+/// `GET /v1/apps/local-discovered`: lists unregistered app folders in `<workspace>/apps/`.
+pub async fn list_local_discovered_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let results = hub.store.discover_local_apps()?;
+    ok_json(json!({ "results": results }))
+}
+
+/// `GET /v1/homestead/app-storage-settings`: active Homestead workspace folder and provisioned Agent Skills.
 pub async fn get_app_storage_settings(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
     app_storage_settings_json(&hub)
 }
 
 fn app_storage_settings_json(hub: &Hub) -> ApiResult {
-    let active = hub.store.apps_dir();
-    let default = hub.store.default_apps_dir();
+    let workspace = hub.store.workspace_dir();
+    let apps = hub.store.apps_dir();
+    let default = hub.store.default_workspace_dir();
     let saved = hub
         .store
         .setting(homestead_core::app_disk::APPS_DIR_SETTING)?
@@ -2082,7 +2125,9 @@ fn app_storage_settings_json(hub: &Hub) -> ApiResult {
     let skills: Vec<&str> = homestead_core::skills::SKILLS.iter().map(|s| s.id).collect();
     ok_json(json!({
         "path": "homestead/app-storage-settings",
-        "folder": active.to_string_lossy(),
+        "folder": workspace.to_string_lossy(),
+        "workspace_dir": workspace.to_string_lossy(),
+        "apps_dir": apps.to_string_lossy(),
         "default_folder": default.to_string_lossy(),
         "is_custom": saved.is_some(),
         "skills": skills,

@@ -72,13 +72,19 @@ port `8787`. Stop the other process — or if running `homestead-hub` from the
 command line, pass `--listen 0.0.0.0:8788` (or another free port).
 
 ### Where does Homestead store my data?
-The macOS desktop app stores your database (`homestead.db`), uploaded files,
-local sign-in key, and preferences in:
+Everything lives in one user-definable Homestead workspace folder — **`~/homestead/`**
+by default (configurable via `--dir`, `HOMESTEAD_DIR`, or **Settings**):
 
-- **macOS:** `~/Library/Application Support/dev.myhomestead.homestead2/`
-
-Installed app source files live in `~/Homestead Apps` by default (configurable
-under **Settings** or `--apps-dir`).
+- **`~/homestead/apps/`** — live source files for installed apps (and any new
+  app folders you create for auto-discovery)
+- **`~/homestead/data/`** — your private SQLite database (`homestead.db`),
+  uploaded files (`homestead.db.files/`), local sign-in key, and local backups
+  (gitignored by default via `~/homestead/.gitignore`)
+- **`~/homestead/.homestead/`** — auto-generated `schema.json` and TypeScript
+  definitions for coding agents
+- **`~/homestead/.mcp.json`**, **`AGENTS.md`**, **`CLAUDE.md`**, and
+  **`.agents/skills/`** — auto-provisioned context for Claude Code, Cursor, and
+  Codex
 
 ### How do I restore a backup onto a new computer?
 1. Install and launch Homestead on the new computer (before completing

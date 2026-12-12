@@ -60,9 +60,10 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_relocate() {
     let root = temp_dir("live-hub");
-    let db = root.join("homestead.db");
-    let initial_apps = root.join("Homestead Apps");
-    let store = Store::open_with_apps_dir(&db, initial_apps.clone()).unwrap();
+    let initial_workspace = root.join("homestead");
+    let db = initial_workspace.join("data/homestead.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let store = Store::open_with_apps_dir(&db, initial_workspace.clone()).unwrap();
     let admin = store
         .complete_setup("Ellis", "alex", "Alex")
         .unwrap()
@@ -95,9 +96,11 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let settings: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(settings["folder"], initial_apps.to_string_lossy().as_ref());
+    assert_eq!(settings["folder"], initial_workspace.to_string_lossy().as_ref());
+    assert_eq!(settings["workspace_dir"], initial_workspace.to_string_lossy().as_ref());
+    assert_eq!(settings["apps_dir"], initial_workspace.join("apps").to_string_lossy().as_ref());
     assert_eq!(settings["is_custom"], false);
-    assert!(settings["skills"].as_array().unwrap().len() >= 4);
+    assert_eq!(settings["skills"].as_array().unwrap().len(), 3);
 
     // 2. Install an app with a TSX page and a QuickJS handler
     let manifest = json!({
@@ -129,14 +132,75 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
 
-    // Verify IDE files + workspace skills exist on disk.
-    let notes_dir = initial_apps.join("notes");
+    // Verify IDE files, live workspace schema.json, .mcp.json & skills exist on disk.
+    let notes_dir = initial_workspace.join("apps/notes");
     assert!(notes_dir.join(".homestead/homestead.d.ts").is_file());
     assert!(notes_dir.join(".homestead/modules.d.ts").is_file());
     assert!(notes_dir.join("tsconfig.json").is_file());
-    assert!(initial_apps
+    assert!(initial_workspace.join("README.md").is_file());
+    assert!(initial_workspace.join(".gitignore").is_file());
+    assert!(initial_workspace.join(".homestead/schema.json").is_file());
+    assert!(initial_workspace.join(".homestead/homestead.d.ts").is_file());
+    assert!(initial_workspace.join(".mcp.json").is_file());
+    assert!(initial_workspace
         .join(".agents/skills/homestead-edit-app/SKILL.md")
         .is_file());
+
+    // 2b. Drop a brand-new app folder into apps/ -> auto-discovered, previewed & installed!
+    let chores_dir = initial_workspace.join("apps/chores");
+    std::fs::create_dir_all(&chores_dir).unwrap();
+    std::fs::write(
+        chores_dir.join("manifest.json"),
+        json!({
+            "manifest_version": 1,
+            "id": "chores",
+            "display_name": "Chores",
+            "version": "1.0.0",
+            "permissions": ["people:read"],
+            "pages": {"entry": "index.html"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(chores_dir.join("index.html"), "<h1>Chores</h1>").unwrap();
+
+    let (status, disc_text) = send(
+        &app,
+        "GET",
+        "/v1/apps/local-discovered",
+        None,
+        Some(&admin),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disc_text}");
+    let disc: Value = serde_json::from_str(&disc_text).unwrap();
+    assert_eq!(disc["results"].as_array().unwrap().len(), 1);
+    assert_eq!(disc["results"][0]["id"], "chores");
+
+    let (status, pl_text) = send(
+        &app,
+        "POST",
+        "/v1/apps/chores:previewLocal",
+        None,
+        Some(&admin),
+        Some(json!({})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pl_text}");
+    let (status, il_text) = send(
+        &app,
+        "POST",
+        "/v1/apps/chores:installLocal",
+        None,
+        Some(&admin),
+        Some(json!({})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{il_text}");
 
     // 3. Fetch compiled TSX page v1
     let (status, js_v1) = send(
@@ -246,8 +310,8 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     assert_eq!(synced_val["version"], "1.0.1");
     assert_eq!(synced_val["display_name"], "Family Notes");
 
-    // 6. Relocate apps folder via PATCH /v1/homestead/app-storage-settings
-    let relocated = root.join("Relocated Apps");
+    // 6. Relocate workspace folder via PATCH /v1/homestead/app-storage-settings
+    let relocated = root.join("relocated-homestead");
     let (status, patch_text) = send(
         &app,
         "PATCH",
@@ -262,7 +326,7 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     let patched: Value = serde_json::from_str(&patch_text).unwrap();
     assert_eq!(patched["folder"], relocated.to_string_lossy().as_ref());
     assert_eq!(patched["is_custom"], true);
-    assert!(relocated.join("notes/App.tsx").is_file());
+    assert!(relocated.join("apps/notes/App.tsx").is_file());
     assert!(relocated
         .join(".agents/skills/homestead-build-app/SKILL.md")
         .is_file());
@@ -275,7 +339,7 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
         .header("authorization", format!("Bearer {admin}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"folder": initial_apps.to_string_lossy()}).to_string(),
+            json!({"folder": initial_workspace.to_string_lossy()}).to_string(),
         ))
         .unwrap();
     fd_req

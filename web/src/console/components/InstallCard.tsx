@@ -117,6 +117,7 @@ export function AiPrivacySection({
 interface InstallCardProps {
   preview: any;
   registryId?: string;
+  localAppId?: string;
   files?: Record<string, string>;
   onCancel?: () => void;
   onInstalled?: (app: any) => void;
@@ -125,6 +126,7 @@ interface InstallCardProps {
 export function InstallCard({
   preview,
   registryId,
+  localAppId,
   files,
   onCancel,
   onInstalled,
@@ -175,6 +177,8 @@ export function InstallCard({
       let app: any;
       if (registryId) {
         app = await api("POST", `registry/${encodeURIComponent(registryId)}:install`, {});
+      } else if (localAppId) {
+        app = await api("POST", `apps/${encodeURIComponent(localAppId)}:installLocal`, {});
       } else {
         app = await api("POST", "apps:install", { files });
       }

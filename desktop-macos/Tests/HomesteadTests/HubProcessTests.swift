@@ -11,8 +11,17 @@ final class HubProcessTests: XCTestCase {
     }
 
     func testResolveDataDirectoryDefaultsAndOverrides() {
+        let defaultWorkspace = HubProcess.resolveWorkspaceDirectory(environment: [:])
+        XCTAssertTrue(defaultWorkspace.path.hasSuffix("/homestead"))
+
+        let customWorkspace = HubProcess.resolveWorkspaceDirectory(environment: ["HOMESTEAD_DIR": "/tmp/my-homestead"])
+        XCTAssertEqual(customWorkspace.path, "/tmp/my-homestead")
+
         let defaultDir = HubProcess.resolveDataDirectory(environment: [:])
-        XCTAssertTrue(defaultDir.path.hasSuffix("dev.myhomestead.homestead2"))
+        XCTAssertTrue(defaultDir.path.hasSuffix("/homestead/data"))
+
+        let derivedDir = HubProcess.resolveDataDirectory(environment: ["HOMESTEAD_DIR": "/tmp/my-homestead"])
+        XCTAssertEqual(derivedDir.path, "/tmp/my-homestead/data")
 
         let customDir = HubProcess.resolveDataDirectory(environment: ["HOMESTEAD_DATA_DIR": "/tmp/homestead-test-dir"])
         XCTAssertEqual(customDir.path, "/tmp/homestead-test-dir")

@@ -361,7 +361,7 @@ public struct QuickStartView: View {
             quickStartCard(
                 step: "2",
                 title: "Connect AI (MCP) or remix apps",
-                detail: "Plug Claude Code or Cursor into /mcp, or edit live files in ~/Homestead Apps."
+                detail: "Plug Claude Code or Cursor into /mcp, or open ~/homestead with your coding agent."
             ) {
                 HStack(spacing: 8) {
                     Button(copiedMCP ? "Copied Command" : "Copy Claude MCP") {
@@ -372,8 +372,8 @@ public struct QuickStartView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("Open Apps Folder") {
-                        appState.revealAppsFolder()
+                    Button("Open Homestead Folder") {
+                        appState.revealHomesteadFolder()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

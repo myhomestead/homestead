@@ -84,7 +84,7 @@ actor FakeHubAPI: HubAPI {
         BackupVerifyResponse(ok: true, detail: "OK")
     }
     func appStorageSettings() async throws -> AppStorageSettings {
-        AppStorageSettings(appsDir: "/tmp/Homestead Apps")
+        AppStorageSettings(workspaceDir: "/tmp/homestead", appsDir: "/tmp/homestead/apps")
     }
 }
 

@@ -12,21 +12,22 @@ keeping all household management in the Web Console and `homestead` CLI.
     sample items, or restore from a `.hsbackup` file / backup folder via a
     native macOS picker.
   - **3-step handoff:** Open your Homestead in Safari/Chrome, copy the Claude
-    Code MCP command or open `~/Homestead Apps` in Finder, and toggle Start at
+    Code MCP command or open `~/homestead` in Finder, and toggle Start at
     Login / Keep Mac Awake / Recovery Key.
 - **Menu Bar Tray (`MenuBarView.swift`):**
   - Status dot + Homestead name + reachability summary + 1-click Copy Address.
   - Quick-launch installed apps (`⌘1`–`⌘9`) directly in your browser.
-  - `Open Homestead`, `Open Apps Folder`, `Back Up Now`, `Web Settings…`,
+  - `Open Homestead`, `Open Homestead Folder`, `Back Up Now`, `Web Settings…`,
     `Keep Mac awake while plugged in`, `Start at login`, `Quick Start…`,
     `Hub Logs…`, Option-key (`⌥`) diagnostics, and `Quit Homestead` (`⌘Q`).
 - **Hub Supervision & Logs (`HubProcess.swift`, `HubLogsView.swift`):**
   - Supervises `homestead-hub`, handles wake/network changes, and streams logs
     with live search and diagnostics copy.
 
-Data is stored in `~/Library/Application Support/dev.myhomestead.homestead2/`
-by default (shared with `homestead up`; override with `HOMESTEAD_DATA_DIR` and
-`HOMESTEAD_PORT` during development).
+Your Homestead workspace lives in `~/homestead/` by default (apps in
+`~/homestead/apps/`, private vault database and files in `~/homestead/data/`,
+shared with `homestead up`; override with `HOMESTEAD_DIR`,
+`HOMESTEAD_DATA_DIR`, and `HOMESTEAD_PORT` during development).
 
 ## Development & Tests
 

@@ -35,17 +35,16 @@ final class HubLiveIntegrationTests: XCTestCase {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("homestead-live-test-\(UUID().uuidString)", isDirectory: true)
         let backupDir = tempDir.appendingPathComponent("backups", isDirectory: true)
-        let appsDir = tempDir.appendingPathComponent("apps", isDirectory: true)
         try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: appsDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let proc = HubProcess(dataDir: tempDir, port: port)
+        let proc = HubProcess(dataDir: tempDir.appendingPathComponent("data", isDirectory: true), workspaceDir: tempDir, port: port)
+        try FileManager.default.createDirectory(at: proc.dataDir, withIntermediateDirectories: true)
         let process = Process()
         process.executableURL = binary
         process.arguments = [
+            "--dir", tempDir.path,
             "--db", proc.dbFileURL.path,
-            "--apps-dir", appsDir.path,
             "--listen", "127.0.0.1:\(port)",
             "--origin", "http://localhost:\(port)",
         ]
