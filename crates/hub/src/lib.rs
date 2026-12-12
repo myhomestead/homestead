@@ -15,7 +15,6 @@
 //! Sign-in, apps, invites and devices are in [`auth`]. Every route except
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
-pub mod access;
 pub mod agent_tasks;
 pub mod ai;
 pub mod auth;
@@ -25,7 +24,6 @@ pub mod bundler;
 pub mod cloudflare;
 pub mod frontdoor;
 pub use homestead_core::examples;
-pub mod appclients;
 pub mod frontdoor_api;
 pub mod frontdoor_policy;
 pub mod hosts;
@@ -179,32 +177,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
         .route(
-            "/v1/types/{collection}",
-            get(access::get_type).patch(access::update_type),
-        )
-        .route(
-            "/v1/groups",
-            get(access::list_groups).post(access::create_group),
-        )
-        .route(
-            "/v1/groups/{id}",
-            get(access::get_group)
-                .patch(access::update_group)
-                .delete(access::delete_group)
-                .post(access::group_method),
-        )
-        .route(
-            "/v1/grants",
-            get(access::list_grants).post(access::create_grant),
-        )
-        .route(
-            "/v1/grants/{id}",
-            get(access::get_grant)
-                .patch(access::update_grant)
-                .delete(access::revoke_grant),
-        )
-        .route("/v1/permissions", get(access::get_permissions))
-        .route(
             "/v1/bindings",
             get(auth::list_bindings).post(auth::upsert_binding),
         )
@@ -239,18 +211,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/i/{invite}", get(surfaces::landing))
         .route(
-            "/apps/{app_id}/i/{invite}",
-            get(surfaces::app_invite_landing),
-        )
-        .route(
-            "/.well-known/apple-app-site-association",
-            get(surfaces::apple_app_site_association),
-        )
-        .route(
-            "/.well-known/assetlinks.json",
-            get(surfaces::android_asset_links),
-        )
-        .route(
             "/.well-known/oauth-protected-resource",
             get(oauth::protected_resource),
         )
@@ -270,9 +230,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/oauth-requests/{id}",
             get(oauth::get_request).post(oauth::decide),
         )
-        .route("/v1/app-approvals", get(appclients::list))
-        .route("/v1/homestead:connectCode", get(appclients::connect_code))
-        .route("/v1/app-approvals/{key}", post(appclients::decide))
+        .route("/v1/homestead:connectCode", get(auth::connect_code))
         .route("/v1/agent-connections", get(oauth::list_connections))
         .route(
             "/v1/agent-connections/{id}",
@@ -339,10 +297,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/apps/{id}/ai-policy",
             get(ai::get_app_policy).patch(ai::patch_app_policy),
-        )
-        .route(
-            "/v1/apps/{id}/native-links",
-            get(auth::get_app_native_links).patch(auth::patch_app_native_links),
         )
         .route(
             "/v1/apps/{id}",

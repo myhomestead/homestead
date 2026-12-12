@@ -72,226 +72,6 @@ impl AiManifestConfig {
     }
 }
 
-/// Universal Links (iOS), App Links (Android), custom-scheme handoff, and
-/// optional store download links for a native app connected to this Homestead.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct NativeLinksConfig {
-    /// Apple App ID (`<TEAMID>.<bundle.id>`, e.g. `"ABCDE12345.com.example.photos"`),
-    /// served in `/.well-known/apple-app-site-association`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ios_app_id: Option<String>,
-    /// Android package name (e.g. `"com.example.photos"`), served in
-    /// `/.well-known/assetlinks.json`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub android_package: Option<String>,
-    /// Colon-separated uppercase SHA-256 signing certificate fingerprints
-    /// (`"AA:BB:...:FF"`) served in `/.well-known/assetlinks.json`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub android_sha256_cert_fingerprints: Vec<String>,
-    /// Reverse-domain custom URL scheme (e.g. `"app.familyphotos"`) used by
-    /// `/i/{invite}` for browser-to-app handoff (`<scheme>:/invite?url=...`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url_scheme: Option<String>,
-    /// Optional HTTPS App Store / TestFlight link shown on `/i/{invite}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ios_store_url: Option<String>,
-    /// Optional HTTPS Google Play / APK link shown on `/i/{invite}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub android_store_url: Option<String>,
-}
-
-impl NativeLinksConfig {
-    pub fn is_empty(&self) -> bool {
-        self.ios_app_id.as_deref().is_none_or(|s| s.trim().is_empty())
-            && self
-                .android_package
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            && self.android_sha256_cert_fingerprints.is_empty()
-            && self
-                .url_scheme
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            && self
-                .ios_store_url
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            && self
-                .android_store_url
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-    }
-
-    /// Validates and returns a normalized copy (trimmed strings, uppercase
-    /// colon-separated SHA-256 fingerprints, lowercase `url_scheme`).
-    pub fn normalized(&self) -> Result<Self> {
-        let trim_opt = |o: &Option<String>| {
-            o.as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        };
-
-        let ios_app_id = trim_opt(&self.ios_app_id);
-        if let Some(ref id) = ios_app_id {
-            if id.len() > 160 {
-                return Err(Error::invalid("native_links.ios_app_id is too long"));
-            }
-            let Some((team, bundle)) = id.split_once('.') else {
-                return Err(Error::invalid(
-                    "native_links.ios_app_id must look like TEAMID.com.example.app",
-                ));
-            };
-            let team_ok = (1..=16).contains(&team.len())
-                && team
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-            let bundle_ok = bundle.contains('.')
-                && bundle.split('.').all(|seg| {
-                    !seg.is_empty()
-                        && seg
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                });
-            if !team_ok || !bundle_ok {
-                return Err(Error::invalid(
-                    "native_links.ios_app_id must look like TEAMID.com.example.app (uppercase team ID + reverse-DNS bundle ID)",
-                ));
-            }
-        }
-
-        let android_package = trim_opt(&self.android_package);
-        if let Some(ref pkg) = android_package {
-            if pkg.len() > 160
-                || !pkg.contains('.')
-                || !pkg.split('.').all(|seg| {
-                    !seg.is_empty()
-                        && seg.starts_with(|c: char| c.is_ascii_alphabetic())
-                        && seg
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                })
-            {
-                return Err(Error::invalid(
-                    "native_links.android_package must be a valid package name like com.example.app",
-                ));
-            }
-        }
-
-        if self.android_sha256_cert_fingerprints.len() > 8 {
-            return Err(Error::invalid(
-                "native_links.android_sha256_cert_fingerprints may contain at most 8 fingerprints",
-            ));
-        }
-        let mut normalized_fps = Vec::with_capacity(self.android_sha256_cert_fingerprints.len());
-        let mut seen_fps = BTreeSet::new();
-        for raw in &self.android_sha256_cert_fingerprints {
-            let clean: String = raw
-                .trim()
-                .chars()
-                .filter(|c| *c != ':')
-                .collect();
-            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(Error::invalid(
-                    "each android_sha256_cert_fingerprints entry must be a 32-byte SHA-256 hex fingerprint (e.g. AA:BB:...)",
-                ));
-            }
-            let upper = clean.to_ascii_uppercase();
-            let mut formatted = String::with_capacity(95);
-            for (i, chunk) in upper.as_bytes().chunks(2).enumerate() {
-                if i > 0 {
-                    formatted.push(':');
-                }
-                formatted.push(chunk[0] as char);
-                formatted.push(chunk[1] as char);
-            }
-            if seen_fps.insert(formatted.clone()) {
-                normalized_fps.push(formatted);
-            }
-        }
-        if !normalized_fps.is_empty() && android_package.is_none() {
-            return Err(Error::invalid(
-                "native_links.android_package is required when android_sha256_cert_fingerprints is set",
-            ));
-        }
-
-        let url_scheme = trim_opt(&self.url_scheme).map(|s| {
-            s.trim_end_matches("://")
-                .trim_end_matches(':')
-                .to_ascii_lowercase()
-        });
-        if let Some(ref scheme) = url_scheme {
-            let valid = scheme.len() <= 120
-                && scheme.contains('.')
-                && scheme.starts_with(|c: char| c.is_ascii_lowercase())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".+-".contains(c));
-            if !valid {
-                return Err(Error::invalid(
-                    "native_links.url_scheme must be a reverse-domain scheme like app.familyphotos or com.example.app",
-                ));
-            }
-        }
-
-        let check_store_url = |field: &str, u: &Option<String>| -> Result<Option<String>> {
-            let Some(s) = trim_opt(u) else {
-                return Ok(None);
-            };
-            if !s.starts_with("https://")
-                || s.len() <= "https://".len()
-                || s.len() > 500
-                || s.chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
-            {
-                return Err(Error::invalid(format!(
-                    "native_links.{field} must be a valid https:// URL"
-                )));
-            }
-            Ok(Some(s))
-        };
-        let ios_store_url = check_store_url("ios_store_url", &self.ios_store_url)?;
-        let android_store_url = check_store_url("android_store_url", &self.android_store_url)?;
-
-        Ok(NativeLinksConfig {
-            ios_app_id,
-            android_package,
-            android_sha256_cert_fingerprints: normalized_fps,
-            url_scheme,
-            ios_store_url,
-            android_store_url,
-        })
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.normalized().map(|_| ())
-    }
-
-    /// Infers a reverse-domain `url_scheme` from an app's OAuth `redirect_uris`
-    /// (e.g. `app.familyphotos:/oauth` -> `"app.familyphotos"`).
-    pub fn infer_scheme_from_redirects(redirect_uris: &[String]) -> Option<String> {
-        for uri in redirect_uris {
-            if uri.starts_with("http://") || uri.starts_with("https://") {
-                continue;
-            }
-            if let Some((scheme, rest)) = uri.split_once(':') {
-                if rest.starts_with('/')
-                    && !rest.starts_with("//")
-                    && scheme.contains('.')
-                    && scheme.starts_with(|c: char| c.is_ascii_lowercase())
-                    && scheme.chars().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || ".+-".contains(c)
-                    })
-                {
-                    return Some(scheme.to_string());
-                }
-            }
-        }
-        None
-    }
-}
-
 /// Provenance metadata when an app was remixed from an installed or registry app.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -340,12 +120,6 @@ pub struct Manifest {
     /// Optional Homestead-brokered AI metadata (`required`, `tiers`, `default_local_only`, `reason`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiManifestConfig>,
-    /// Optional declarative access policy (`member_default`, `inheritance`, `roles`, `capabilities`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<crate::access::AccessPolicy>,
-    /// Optional native deep-link metadata (Universal Links, App Links, custom scheme, store URLs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_links: Option<NativeLinksConfig>,
     /// Optional provenance when this app was remixed from another app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remixed_from: Option<RemixedFrom>,
@@ -502,12 +276,6 @@ impl Manifest {
         }
         if let Some(ai) = &self.ai {
             ai.validate()?;
-        }
-        if let Some(access) = &self.access {
-            access.validate(&self.collections)?;
-        }
-        if let Some(nl) = &self.native_links {
-            nl.validate()?;
         }
         for ns in self.extensions.iter().flatten() {
             let ok = ns.len() <= 40
@@ -1314,16 +1082,6 @@ impl Store {
         {
             let default_local_only = manifest.ai.as_ref().is_some_and(|a| a.default_local_only);
             crate::ai::init_app_ai_policy_if_absent_conn(&tx, &manifest.id, default_local_only)?;
-        }
-        if let Some(access) = &manifest.access {
-            Store::save_app_access_policy_conn(&tx, &manifest.id, manifest.schema_version, access)?;
-            Store::apply_app_member_default_conn(&tx, &manifest.id, access)?;
-        }
-        if let Some(nl) = &manifest.native_links {
-            let norm = nl.normalized()?;
-            if !norm.is_empty() {
-                crate::connect::save_app_native_links_conn(&tx, &manifest.id, Some(&norm))?;
-            }
         }
         tx.commit()?;
         drop(conn);
@@ -2152,12 +1910,7 @@ pub const MAX_STATE_BYTES: usize = 256 * 1024;
 
 impl Store {
     fn app_exists_for_state(&self, app_id: &str) -> Result<bool> {
-        if self.app(app_id).is_ok() {
-            return Ok(true);
-        }
-        Ok(self
-            .app_approval(app_id)?
-            .is_some_and(|a| a.state == "approved"))
+        Ok(self.app(app_id).is_ok())
     }
 
     /// An app's own state, `apps/{id}/state`: a small JSON object for

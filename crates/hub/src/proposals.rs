@@ -855,10 +855,6 @@ fn apply_schema_migration(
         &app_ns,
         &who.path(),
     )?;
-    if let Some(ref policy) = payload.access {
-        hub.store
-            .save_app_access_policy(&payload.app_id, payload.schema_version, policy)?;
-    }
     serde_json::to_value(result).map_err(|e| Error::Internal(e.to_string()))
 }
 

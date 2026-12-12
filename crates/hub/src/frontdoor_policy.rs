@@ -391,8 +391,6 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
             || matches!(
                 path,
                 "/" | "/index.html"
-                    | "/.well-known/apple-app-site-association"
-                    | "/.well-known/assetlinks.json"
                     | "/console/app.js"
                     | "/console/style.css"
                     | "/console/art/home-hearth.jpg"
@@ -407,17 +405,6 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
             )
         {
             return true;
-        }
-        // Per-app Universal Link / App Link invite landing pages (`/apps/{app_id}/i/{invite}`).
-        if let Some(rest) = path.strip_prefix("/apps/") {
-            let mut parts = rest.split('/');
-            if let (Some(app_id), Some("i"), Some(invite), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            {
-                if !app_id.is_empty() && !invite.is_empty() {
-                    return true;
-                }
-            }
         }
         if path.starts_with("/v1/shares/")
             && (path.ends_with(":open") || path.ends_with(":content"))
@@ -434,9 +421,7 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
         }
     }
     if *method == Method::POST {
-        if path.starts_with("/v1/invites/")
-            && (path.ends_with(":claim") || path.ends_with(":claimForApp"))
-        {
+        if path.starts_with("/v1/invites/") && path.ends_with(":claim") {
             return true;
         }
         if path.starts_with("/v1/shares/") && path.ends_with(":respond") {
@@ -558,29 +543,9 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 | "/v1/agent-tasks"
                 | "/v1/agent-connections"
                 | "/v1/homestead:connectCode"
-                | "/v1/permissions"
-                | "/v1/grants"
-                | "/v1/groups"
         )
     {
         return true;
-    }
-    if *method == Method::GET {
-        if let Some(rest) = path.strip_prefix("/v1/grants/") {
-            if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
-                return true;
-            }
-        }
-        if let Some(rest) = path.strip_prefix("/v1/groups/") {
-            if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
-                return true;
-            }
-        }
-        if let Some(rest) = path.strip_prefix("/v1/types/") {
-            if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
-                return true;
-            }
-        }
     }
     if *method == Method::POST
         && matches!(
@@ -597,9 +562,6 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                     return true;
                 }
                 if sub == "runs" && *method == Method::GET {
-                    return true;
-                }
-                if sub == "native-links" && *method == Method::GET {
                     return true;
                 }
             }
@@ -702,25 +664,13 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
                 || (*method == Method::POST
                     && (rest.ends_with(":issueToken")
                         || rest.ends_with(":rollback")
-                        || rest.ends_with(":inviteGuest")
                         || rest.ends_with(":syncFromDisk"))))
         {
             return true;
         }
-        if *method == Method::PATCH && (rest.ends_with("/ai-policy") || rest.ends_with("/native-links")) {
+        if *method == Method::PATCH && rest.ends_with("/ai-policy") {
             return true;
         }
-    }
-    if matches!(*method, Method::POST | Method::PATCH | Method::DELETE)
-        && (path == "/v1/grants"
-            || path.starts_with("/v1/grants/")
-            || path == "/v1/groups"
-            || path.starts_with("/v1/groups/"))
-    {
-        return true;
-    }
-    if *method == Method::PATCH && path.starts_with("/v1/types/") {
-        return true;
     }
     if *method == Method::POST
         && path.starts_with("/v1/proposals/")
@@ -730,12 +680,6 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
     }
     if *method == Method::POST
         && path.starts_with("/v1/oauth-requests/")
-        && path.ends_with(":approve")
-    {
-        return true;
-    }
-    if *method == Method::POST
-        && path.starts_with("/v1/app-approvals/")
         && path.ends_with(":approve")
     {
         return true;

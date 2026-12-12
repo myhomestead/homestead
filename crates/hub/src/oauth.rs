@@ -23,9 +23,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use homestead_core::bindings::CollectionResolution;
 use homestead_core::oauth::OAuthError;
-use homestead_core::schema::Collection;
 use homestead_core::{Error, Principal};
 use serde_json::{json, Value};
 
@@ -137,142 +135,20 @@ pub async fn register(
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    let schema_version: u32 = match body.get("schema_version") {
-        None | Some(Value::Null) => 1,
-        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-            Some(ver) => ver,
-            None => {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    OAuthError {
-                        error: "invalid_client_metadata",
-                        description: "schema_version must be a positive integer".into(),
-                    },
-                )
-            }
-        },
-    };
-    let collections: Vec<Collection> = match body.get("collections") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => match serde_json::from_value(v.clone()) {
-            Ok(colls) => colls,
-            Err(e) => {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    OAuthError {
-                        error: "invalid_client_metadata",
-                        description: format!("invalid collections: {e}"),
-                    },
-                )
-            }
-        },
-    };
-    let scopes: Vec<String> = match (body.get("scopes"), body.get("scope")) {
-        (Some(v), _) if !v.is_null() => match serde_json::from_value::<Vec<String>>(v.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    OAuthError {
-                        error: "invalid_scope",
-                        description: format!("scopes must be an array of strings: {e}"),
-                    },
-                )
-            }
-        },
-        (_, Some(v)) if !v.is_null() => match v.as_str() {
-            Some(s) => s.split_whitespace().map(str::to_string).collect(),
-            None => {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    OAuthError {
-                        error: "invalid_scope",
-                        description: "scope must be a string".into(),
-                    },
-                )
-            }
-        },
-        _ => Vec::new(),
-    };
-    let ai: Option<homestead_core::app::AiManifestConfig> = match body.get("ai") {
-        None | Some(Value::Null) => None,
-        Some(v) => match serde_json::from_value(v.clone()) {
-            Ok(cfg) => Some(cfg),
-            Err(e) => {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    OAuthError {
-                        error: "invalid_client_metadata",
-                        description: format!("invalid ai config: {e}"),
-                    },
-                )
-            }
-        },
-    };
-    let access: Option<homestead_core::access::AccessPolicy> = match body.get("access") {
-        None | Some(Value::Null) => None,
-        Some(v) => match serde_json::from_value(v.clone()) {
-            Ok(pol) => Some(pol),
-            Err(e) => {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    OAuthError {
-                        error: "invalid_client_metadata",
-                        description: format!("invalid access policy: {e}"),
-                    },
-                )
-            }
-        },
-    };
-    let native_links: Option<homestead_core::app::NativeLinksConfig> =
-        match body.get("native_links") {
-            None | Some(Value::Null) => None,
-            Some(v) => match serde_json::from_value(v.clone()) {
-                Ok(nl) => Some(nl),
-                Err(e) => {
-                    return oauth_error(
-                        StatusCode::BAD_REQUEST,
-                        OAuthError {
-                            error: "invalid_client_metadata",
-                            description: format!("invalid native_links: {e}"),
-                        },
-                    )
-                }
-            },
-        };
-    match hub.store.register_client_with_options(
-        name,
-        &uris,
-        schema_version,
-        &collections,
-        &scopes,
-        ai.as_ref(),
-        access.as_ref(),
-        native_links.as_ref(),
-    ) {
-        Ok(c) => {
-            let mut resp = json!({
+    match hub.store.register_client(name, &uris) {
+        Ok(c) => (
+            StatusCode::CREATED,
+            Json(json!({
                 "client_id": c.client_id,
                 "client_name": c.client_name,
                 "redirect_uris": c.redirect_uris,
-                "schema_version": c.schema_version,
-                "collections": c.collections,
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
                 "token_endpoint_auth_method": "none",
                 "client_id_issued_at": chrono::Utc::now().timestamp(),
-            });
-            if let Some(ai_cfg) = &c.ai {
-                resp["ai"] = serde_json::to_value(ai_cfg).unwrap_or(Value::Null);
-            }
-            if let Some(acc) = &c.access {
-                resp["access"] = serde_json::to_value(acc).unwrap_or(Value::Null);
-            }
-            if let Some(nl) = &c.native_links {
-                resp["native_links"] = serde_json::to_value(nl).unwrap_or(Value::Null);
-            }
-            (StatusCode::CREATED, Json(resp)).into_response()
-        }
+            })),
+        )
+            .into_response(),
         Err(e) => oauth_error(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -327,37 +203,18 @@ pub async fn authorize(
         );
     };
     let via_front_door = headers.get("x-homestead-via-front-door").is_some();
-    // A published app: read its description first (off the async threads).
-    // Over the public front door, never let an unauthenticated internet visitor
-    // trigger outbound HTTPS fetches or SQLite writes: require sign-in first.
-    if client_id.starts_with("https://") || client_id.starts_with("http://") {
-        if via_front_door {
-            let signed_in = matches!(
-                crate::auth::require_read(&hub, &headers),
-                Ok(Principal::Person { .. })
-            );
-            if !signed_in {
-                let next = match raw_query {
-                    Some(q) if !q.is_empty() => format!("/oauth/authorize?{q}"),
-                    _ => "/oauth/authorize".to_string(),
-                };
-                return crate::auth::sign_in_redirect(&hub, &next)
-                    .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
-            }
-        }
-        let (h, id) = (hub.clone(), client_id.to_string());
-        let fetched =
-            tokio::task::spawn_blocking(move || crate::appclients::refresh_document(&h, &id)).await;
-        match fetched {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return page(StatusCode::BAD_REQUEST, "Can't connect", &e.to_string()),
-            Err(e) => {
-                return page(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Can't connect",
-                    &e.to_string(),
-                )
-            }
+    if via_front_door {
+        let signed_in = matches!(
+            crate::auth::require_read(&hub, &headers),
+            Ok(Principal::Person { .. })
+        );
+        if !signed_in {
+            let next = match raw_query {
+                Some(q) if !q.is_empty() => format!("/oauth/authorize?{q}"),
+                _ => "/oauth/authorize".to_string(),
+            };
+            return crate::auth::sign_in_redirect(&hub, &next)
+                .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
         }
     }
     let client = match hub.store.check_redirect(client_id, redirect_uri) {
@@ -545,13 +402,6 @@ pub async fn decide(
                 Some(Value::Null) | None => None,
                 _ => None,
             };
-            let resolutions: HashMap<String, CollectionResolution> =
-                match body.get("collection_resolutions") {
-                    None | Some(Value::Null) => HashMap::new(),
-                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                        ApiError(Error::invalid(format!("invalid collection_resolutions: {e}")))
-                    })?,
-                };
             let grants = homestead_core::oauth::AgentGrantSpec {
                 read,
                 write,
@@ -560,14 +410,8 @@ pub async fn decide(
                 include_builder,
                 read_seconds,
             };
-            hub.store.approve_authorization_with_grants(
-                id,
-                &person,
-                role,
-                &grants,
-                &issuer,
-                &resolutions,
-            )?
+            hub.store
+                .approve_authorization_with_grants(id, &person, role, &grants, &issuer)?
         }
         Some((id, "deny")) => hub.store.deny_authorization(id, &issuer)?,
         _ => return Err(ApiError(Error::NotFound("use :approve or :deny".into()))),
