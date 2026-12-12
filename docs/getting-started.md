@@ -6,34 +6,43 @@ and turning on automatic encrypted backups.
 
 ## 1. Install and launch
 
-### macOS menu-bar app (recommended)
+### Full-featured CLI (macOS & Linux — recommended)
 
-Download **Homestead** (`.dmg`) from **GitHub Releases** (or build locally from
-[`desktop-macos/`](../desktop-macos/README.md)).
-
-Open **Homestead**. It runs quietly in your menu bar and opens the Setup
-Assistant already signed in on your Mac.
-
-> **Tip:** Closing the window keeps your Homestead running in the background so
-> your family's phones and apps keep working. Choose **Quit Homestead** from
-> the menu bar when you actually want to stop it.
->
-> If this Mac stays plugged in at home, turn on **Keep awake while plugged in**
-> and **Start when I log in** from the menu bar so your Homestead stays
-> reachable.
-
-### Running from source (headless / home server)
-
-To run `homestead-hub` on a home server, Mac mini, or Linux box:
+Build or install `homestead-hub` and `homestead`, then start your Homestead:
 
 ```sh
-cargo run -p homestead-hub -- --db homestead.db --listen 0.0.0.0:8787
+cargo install --path crates/hub --path crates/cli
+homestead up --open
 ```
 
-On first run, it prints a one-time setup link in the terminal. Open that link
-in your browser to complete initial setup and save your recovery key. (Use
-`--listen 127.0.0.1:8787` only if you don't want phones on your home Wi-Fi to
-reach it.)
+`homestead up` stores your vault in the default data folder, listens on your
+home Wi-Fi (`0.0.0.0:8787`), and opens first-run setup in your browser with
+starter apps (**Documents**, **Grocery List**, **Recipes**) and optional sample
+items ready to explore.
+
+Once running, manage everything from either the Web Console or the CLI:
+
+```sh
+homestead login --hub http://localhost:8787
+homestead status
+homestead invite Sam          # link + scannable terminal QR code
+homestead mcp                 # Claude Code / Cursor MCP snippet
+homestead pull documents && cd documents && homestead dev
+homestead backup
+```
+
+### macOS menu-bar tray utility (optional Mac companion)
+
+Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
+[`desktop-macos/`](../desktop-macos/README.md)). It opens a native **Quick
+Start** window on first launch, then stays quietly in your menu bar with
+**Keep Mac awake while plugged in**, **Start at login**, quick-open apps
+(`⌘1`–`⌘9`), and **Hub Logs**.
+
+> **Tip:** Starting on your MacBook is the fastest way to try Homestead and
+> build apps. Once your household relies on it daily, leave it on an always-on
+> Mac mini or move your encrypted backup to a Linux box (`homestead restore
+> <backup>`) in two minutes.
 
 ## 2. First-run setup
 

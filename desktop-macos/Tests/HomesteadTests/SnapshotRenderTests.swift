@@ -5,17 +5,9 @@ import XCTest
 
 @MainActor
 final class SnapshotRenderTests: XCTestCase {
-    private var snapshotOutputDir: URL? {
-        guard let raw = ProcessInfo.processInfo.environment["HOMESTEAD_WRITE_SNAPSHOTS"], !raw.isEmpty else {
-            return nil
-        }
-        return URL(fileURLWithPath: raw, isDirectory: true)
-    }
-
-    private func renderToPNG<V: View>(_ view: V, size: NSSize?, name: String) throws -> Data {
+    private func renderToPNG<V: View>(_ view: V, size: NSSize, name: String) throws -> Data {
         let hosting = NSHostingView(rootView: view)
-        let targetSize = size ?? hosting.fittingSize
-        hosting.frame = NSRect(origin: .zero, size: targetSize)
+        hosting.frame = NSRect(origin: .zero, size: size)
         hosting.layoutSubtreeIfNeeded()
 
         guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
@@ -27,42 +19,33 @@ final class SnapshotRenderTests: XCTestCase {
             XCTFail("Failed to encode PNG for \(name)")
             return Data()
         }
-
-        if let outDir = snapshotOutputDir {
-            try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-            try png.write(to: outDir.appendingPathComponent("\(name).png"), options: .atomic)
-        }
         return png
     }
 
-    func testQRCodeAndRecoveryKitPDFRender() throws {
-        let qr = QRCodeView.generateImage(from: "http://192.168.1.42:8787/i/inv_test#secret", size: 152)
-        XCTAssertNotNil(qr)
-        XCTAssertEqual(qr?.size.width, 152)
+    func testTrayAndQuickStartViewsRenderCleanly() throws {
+        let runningState = AppState(hubProcess: HubProcess(), client: FakeHubAPI(), startObservers: false)
+        runningState.isStarting = false
+        runningState.needsSetup = false
+        runningState.homestead = HomesteadInfo(
+            displayName: "Ellis Homestead",
+            origin: "http://localhost:8787",
+            lanOrigin: "http://ellis.local:8787",
+            setupComplete: true
+        )
+        runningState.installedApps = [
+            InstalledApp(id: "documents", displayName: "Documents", version: "2.0.0", url: "http://documents.apps.localhost:8787/"),
+        ]
 
-        let pdf = RecoveryKeyPrinter.makePDFData(for: "HOME-7K4P-9X2M-Q8VN-3T6R")
-        XCTAssertGreaterThan(pdf.count, 1024)
-        XCTAssertEqual(String(data: pdf.prefix(5), encoding: .ascii), "%PDF-")
+        let setupState = AppState(hubProcess: HubProcess(), client: FakeHubAPI(), startObservers: false)
+        setupState.isStarting = false
+        setupState.needsSetup = true
 
-        if let outDir = snapshotOutputDir {
-            try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-            try pdf.write(to: outDir.appendingPathComponent("recovery-kit.pdf"), options: .atomic)
-        }
-    }
-
-    func testPrimaryViewsRenderWithoutCrashing() throws {
-        let cases: [(String, AnyView, NSSize?)] = [
-            ("menubar-running", AnyView(MenuBarView().environmentObject(AppState.preview(.running))), nil),
-            ("menubar-needs-setup", AnyView(MenuBarView().environmentObject(AppState.preview(.needsSetup(step: .welcome)))), nil),
-            ("menubar-error", AnyView(MenuBarView().environmentObject(AppState.preview(.error("Hub failed to bind.")))), nil),
-            ("setup-welcome", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .welcome)))), NSSize(width: 680, height: 620)),
-            ("setup-apps", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .apps)))), NSSize(width: 680, height: 620)),
-            ("setup-assistant", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .assistant)))), NSSize(width: 680, height: 620)),
-            ("setup-phone", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .phone)))), NSSize(width: 680, height: 620)),
-            ("setup-phone-connected", AnyView(SetupAssistantView().environmentObject(AppState.preview(.phoneConnected))), NSSize(width: 680, height: 620)),
-            ("setup-backups", AnyView(SetupAssistantView().environmentObject(AppState.preview(.needsSetup(step: .backups)))), NSSize(width: 680, height: 620)),
-            ("settings", AnyView(SettingsView().environmentObject(AppState.preview(.running))), NSSize(width: 500, height: 390)),
-            ("hub-logs", AnyView(HubLogsView().environmentObject(AppState.preview(.running))), NSSize(width: 620, height: 400)),
+        let cases: [(String, AnyView, NSSize)] = [
+            ("menubar-running", AnyView(MenuBarView().environmentObject(runningState)), NSSize(width: 280, height: 360)),
+            ("menubar-setup", AnyView(MenuBarView().environmentObject(setupState)), NSSize(width: 280, height: 260)),
+            ("quickstart-setup", AnyView(QuickStartView().environmentObject(setupState)), NSSize(width: 480, height: 560)),
+            ("quickstart-handoff", AnyView(QuickStartView().environmentObject(runningState)), NSSize(width: 480, height: 520)),
+            ("hub-logs", AnyView(HubLogsView().environmentObject(runningState)), NSSize(width: 600, height: 380)),
         ]
 
         for (name, view, size) in cases {

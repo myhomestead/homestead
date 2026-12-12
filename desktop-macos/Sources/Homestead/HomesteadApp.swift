@@ -12,7 +12,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let center = NotificationCenter.default
         let updatePolicy: (Notification) -> Void = { [weak self] _ in
-            // Defer one tick so the closing window has finished hiding.
             DispatchQueue.main.async {
                 self?.syncActivationPolicy()
             }
@@ -41,12 +40,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         onTerminate?()
     }
 
-    /// Shows Homestead in the Dock & ⌘Tab while a standard window (Setup, Settings, Logs)
-    /// is open, and returns quietly to a menu-bar-only accessory once closed.
+    /// Shows Homestead in the Dock & ⌘Tab while Quick Start or Hub Logs is open,
+    /// returning quietly to a menu-bar-only tray accessory when closed.
     private func syncActivationPolicy() {
         let hasVisibleStandardWindow = NSApp.windows.contains { window in
             guard window.isVisible, !window.isMiniaturized else { return false }
-            // Exclude MenuBarExtra's status bar window and transient popovers/panels.
             let className = NSStringFromClass(type(of: window))
             if className.contains("StatusBar") || className.contains("Popover") {
                 return false
@@ -67,40 +65,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct HomesteadApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var appState: AppState
+    @StateObject private var appState = AppState()
     @Environment(\.openWindow) private var openWindow
-    private let launchOptions: DevLaunchOptions
-
-    init() {
-        let options = DevLaunchOptions.current()
-        self.launchOptions = options
-        _appState = StateObject(wrappedValue: AppState.configuredForLaunch(options))
-    }
+    private let launchOptions = DevLaunchOptions.current()
 
     var body: some Scene {
         MenuBarExtra("Homestead", systemImage: appState.menuBarSymbolName) {
             MenuBarView()
                 .environmentObject(appState)
                 .task {
-                    wireDelegate()
-                    if !launchOptions.mockMode, appState.isStarting {
-                        await appState.boot()
-                    }
+                    await bootIfNeeded()
                 }
         }
         .menuBarExtraStyle(.window)
 
-        Window("Homestead Setup", id: "setup") {
-            SetupAssistantView()
+        Window("Homestead Quick Start", id: "quickstart") {
+            QuickStartView()
                 .environmentObject(appState)
                 .task {
-                    wireDelegate()
-                    if !launchOptions.mockMode, appState.isStarting {
-                        await appState.boot()
-                    }
+                    await bootIfNeeded()
                 }
         }
-        .defaultSize(width: 680, height: 700)
+        .windowResizability(.contentSize)
         .defaultPosition(.center)
 
         Window("Hub Logs", id: "logs") {
@@ -108,18 +94,16 @@ struct HomesteadApp: App {
                 .environmentObject(appState)
         }
         .defaultSize(width: 620, height: 400)
+    }
 
-        Settings {
-            SettingsView()
-                .environmentObject(appState)
-        }
-        .commands {
-            CommandGroup(after: .appSettings) {
-                Button("Refresh Status") {
-                    Task { await appState.refreshCoreState() }
-                }
-                .keyboardShortcut("r", modifiers: .command)
-            }
+    @MainActor
+    private func bootIfNeeded() async {
+        wireDelegate()
+        guard appState.isStarting else { return }
+        await appState.boot()
+        if appState.needsSetup || launchOptions.openQuickStartOnLaunch {
+            openWindow(id: "quickstart")
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
@@ -133,22 +117,27 @@ struct HomesteadApp: App {
         }
         appDelegate.onOpenBackupFile = { [weak appState] url in
             Task { @MainActor in
-                appState?.pendingRestoreFileURL = url
-                appState?.setupOpenedExplicitly = true
-                appState?.setupStep = .welcome
-                open(id: "setup")
+                appState?.pendingRestoreURL = url
+                open(id: "quickstart")
                 NSApp.activate(ignoringOtherApps: true)
             }
         }
-        appDelegate.onDidFinishLaunching = {
+        appDelegate.onDidFinishLaunching = { [weak appState] in
             Task { @MainActor in
-                if options.openSetupOnLaunch {
-                    open(id: "setup")
+                if options.openQuickStartOnLaunch {
+                    open(id: "quickstart")
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 if options.openLogsOnLaunch {
                     open(id: "logs")
                     NSApp.activate(ignoringOtherApps: true)
+                }
+                if let appState, appState.isStarting {
+                    await appState.boot()
+                    if appState.needsSetup {
+                        open(id: "quickstart")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
                 }
             }
         }

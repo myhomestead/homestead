@@ -2,148 +2,148 @@ import Foundation
 import XCTest
 @testable import HomesteadUI
 
+actor FakeHubAPI: HubAPI {
+    var homestead: HomesteadInfo
+    var installedApps: [InstalledApp]
+    var installedIDs: [String] = []
+    var sampleDataSeeded = false
+    var backupRuns = 0
+    var recoveryKeyValue = "HOME-7K4P-9X2M-Q8VN-3T6R"
+    var backupSettingsValue: BackupSettings
+
+    init(
+        homestead: HomesteadInfo = HomesteadInfo(
+            displayName: "Ellis Homestead",
+            origin: "http://localhost:8787",
+            lanOrigin: "http://ellis.local:8787",
+            setupComplete: true
+        ),
+        installedApps: [InstalledApp] = [
+            InstalledApp(id: "documents", displayName: "Documents", version: "2.0.0", url: "http://documents.apps.localhost:8787/"),
+            InstalledApp(id: "grocery-list", displayName: "Grocery List", version: "1.0.0", url: "http://grocery-list.apps.localhost:8787/"),
+        ],
+        backupSettings: BackupSettings = BackupSettings(enabled: false, folder: "/tmp/backups", recoveryKeySet: false)
+    ) {
+        self.homestead = homestead
+        self.installedApps = installedApps
+        self.backupSettingsValue = backupSettings
+    }
+
+    func setToken(_ token: String?) async {}
+    func getHomestead() async throws -> HomesteadInfo { homestead }
+    func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken {
+        homestead = HomesteadInfo(
+            displayName: homesteadName,
+            origin: "http://localhost:8787",
+            lanOrigin: "http://ellis.local:8787",
+            setupComplete: true
+        )
+        return IssuedToken(token: "tok_test", principal: "people/\(HubClient.idFromName(displayName))")
+    }
+    func localSignIn(localKey: String) async throws -> IssuedToken {
+        IssuedToken(token: "tok_local", principal: "people/alex")
+    }
+    func currentSession() async throws -> CurrentSession {
+        CurrentSession(principal: "people/alex", role: "admin", displayName: "Alex")
+    }
+    func restoreBackup(fileURL: URL, setupCode: String, recoveryKey: String) async throws {
+        homestead = HomesteadInfo(displayName: "Restored Home", setupComplete: true)
+    }
+    func restoreBackupFromFolder(folderURL: URL, setupCode: String, recoveryKey: String) async throws {
+        homestead = HomesteadInfo(displayName: "Restored Home", setupComplete: true)
+    }
+    func listApps() async throws -> [InstalledApp] { installedApps }
+    func installRegistryApp(id: String) async throws {
+        installedIDs.append(id)
+        installedApps.append(InstalledApp(id: id, displayName: id.capitalized, version: "1.0.0", url: "http://\(id).apps.localhost:8787/"))
+    }
+    func seedSampleData() async throws {
+        sampleDataSeeded = true
+    }
+    func stats() async throws -> HomesteadStats {
+        HomesteadStats(collections: ["people": 1], apps: installedApps.count, files: 3, sampleDataCount: sampleDataSeeded ? 8 : 0)
+    }
+    func backupSettings() async throws -> BackupSettings { backupSettingsValue }
+    func updateBackupSettings(folder: String?, enabled: Bool?) async throws -> BackupSettings {
+        backupSettingsValue = BackupSettings(
+            enabled: enabled ?? backupSettingsValue.enabled,
+            folder: folder ?? backupSettingsValue.folder,
+            recoveryKeySet: backupSettingsValue.recoveryKeySet
+        )
+        return backupSettingsValue
+    }
+    func createRecoveryKey() async throws -> String {
+        backupSettingsValue = BackupSettings(enabled: backupSettingsValue.enabled, folder: backupSettingsValue.folder, recoveryKeySet: true)
+        return recoveryKeyValue
+    }
+    func runBackupNow() async throws { backupRuns += 1 }
+    func listBackups() async throws -> BackupListResponse {
+        BackupListResponse(results: backupRuns > 0 ? [BackupEntry(name: "snap.hsbackup", createTime: "2026-12-11T10:00:00Z", sizeBytes: 1024)] : [])
+    }
+    func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse {
+        BackupVerifyResponse(ok: true, detail: "OK")
+    }
+    func appStorageSettings() async throws -> AppStorageSettings {
+        AppStorageSettings(appsDir: "/tmp/Homestead Apps")
+    }
+}
+
 @MainActor
 final class AppStateTests: XCTestCase {
-    func testRefreshCoreStatePopulatesDashboard() async {
-        let mock = MockHubClient()
-        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
+    func testRefreshDashboardPopulatesAppsAndReachability() async {
+        let fake = FakeHubAPI()
+        let state = AppState(hubProcess: HubProcess(), client: fake, startObservers: false)
         state.isStarting = false
 
-        await state.refreshCoreState()
+        await state.refreshDashboardData()
 
         XCTAssertFalse(state.needsSetup)
-        XCTAssertNil(state.startupError)
         XCTAssertEqual(state.homestead?.displayName, "Ellis Homestead")
-        XCTAssertEqual(state.session?.principal, "people/alex")
-        XCTAssertEqual(state.installedApps.count, 3)
-        XCTAssertEqual(state.stats?.files, 18)
+        XCTAssertEqual(state.installedApps.count, 2)
         XCTAssertEqual(state.reachabilityLabel, "Home Wi-Fi")
-        XCTAssertEqual(state.menuBarSymbolName, "house.fill")
+        XCTAssertEqual(state.bestReachableURLString, "http://ellis.local:8787")
+        XCTAssertEqual(state.mcpURLString, "http://ellis.local:8787/mcp")
     }
 
-    func testSubmitWelcomeValidatesAndAdvancesToApps() async throws {
-        let mock = MockHubClient(
-            homestead: MockFixtures.homesteadNeedsSetup,
-            session: nil,
+    func testCompleteQuickSetupInstallsStarterAppsAndSeedsSampleData() async throws {
+        let fake = FakeHubAPI(
+            homestead: HomesteadInfo(displayName: nil, setupComplete: false),
             installedApps: []
         )
-        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
+        let proc = HubProcess()
+        proc.setupCode = "SETUP-123"
+        let state = AppState(hubProcess: proc, client: fake, startObservers: false)
         state.isStarting = false
         state.needsSetup = true
-        state.adminName = "   "
-        state.manualSetupCode = "CODE-123"
 
-        do {
-            try await state.submitWelcome()
-            XCTFail("Expected empty adminName validation error")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("Enter your name"))
-        }
-
-        state.adminName = "Alex"
-        state.manualSetupCode = ""
-        do {
-            try await state.submitWelcome()
-            XCTFail("Expected empty setupCode validation error")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("setup code"))
-        }
-
-        state.manualSetupCode = "CODE-123"
-        state.selectedEmblem = "🌲"
-        state.selectedAccentHex = "#25638f"
-        try await state.submitWelcome()
+        try await state.completeQuickSetup(
+            displayName: "Alex",
+            homesteadName: "Alex's Homestead",
+            starterAppIDs: ["documents", "grocery-list"],
+            includeSampleData: true
+        )
 
         XCTAssertFalse(state.needsSetup)
-        XCTAssertEqual(state.setupStep, .apps)
-        XCTAssertEqual(state.session?.displayName, "Alex")
+        XCTAssertTrue(state.justCompletedSetup)
         XCTAssertEqual(state.homestead?.displayName, "Alex's Homestead")
-        XCTAssertEqual(state.homestead?.emblem, "🌲")
-        XCTAssertEqual(state.homestead?.accentColor, "#25638f")
-        XCTAssertFalse(state.catalog.isEmpty)
-        let recordedName = await mock.completedSetupDisplayName
-        XCTAssertEqual(recordedName, "Alex")
-
-        try await state.saveAppWish("Track our dog's meds")
-        XCTAssertEqual(state.appWishes, ["Track our dog's meds"])
-        let wishes = await mock.savedAppWishes
-        XCTAssertEqual(wishes, ["Track our dog's meds"])
+        let installed = await fake.installedIDs
+        XCTAssertEqual(installed, ["documents", "grocery-list"])
+        let seeded = await fake.sampleDataSeeded
+        XCTAssertTrue(seeded)
     }
 
-    func testInstallAppUpdatesInstalledListAndClearsSpinner() async throws {
-        let mock = MockHubClient(installedApps: [])
-        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
-        let item = MockFixtures.catalog[0]
+    func testRecoveryKeyAndBackupNow() async throws {
+        let fake = FakeHubAPI()
+        let state = AppState(hubProcess: HubProcess(), client: fake, startObservers: false)
+        state.isStarting = false
 
-        try await state.installApp(item)
+        let key = try await state.createRecoveryKeyIfNeeded()
+        XCTAssertEqual(key, "HOME-7K4P-9X2M-Q8VN-3T6R")
+        XCTAssertEqual(state.backupSettings?.recoveryKeySet, true)
 
-        XCTAssertFalse(state.installingAppIDs.contains(item.id))
-        XCTAssertTrue(state.installedApps.contains(where: { $0.id == item.id }))
-    }
-
-    func testPrepareBackupsCreatesRecoveryKeyWhenUnset() async {
-        let mock = MockHubClient(
-            backupSettings: BackupSettings(
-                enabled: false,
-                folder: "",
-                recoveryKeySet: false,
-                suggestedFolders: []
-            )
-        )
-        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
-
-        await state.prepareBackupsStep()
-
-        XCTAssertEqual(state.recoveryKey, "HOME-7K4P-9X2M-Q8VN-3T6R")
-    }
-
-    func testChooseBackupFolderAndVerifyLatest() async throws {
-        let mock = MockHubClient()
-        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
-
-        try await state.chooseBackupFolder(path: "/tmp/backups", label: "Backups")
-
-        let count = await mock.backupNowCount
-        XCTAssertEqual(count, 1)
-        XCTAssertEqual(state.backupSettings?.folder, "/tmp/backups")
-        XCTAssertFalse(state.isBackingUp)
-
-        try await state.verifyLatestBackup()
-        XCTAssertEqual(state.lastVerifyResult?.ok, true)
-        XCTAssertFalse(state.isVerifyingBackup)
-    }
-
-    func testStatusHelpersAcrossStates() {
-        let starting = AppState.preview(.starting)
-        XCTAssertEqual(starting.healthSummaryLine, "Starting…")
-
-        let errored = AppState.preview(.error("Boom"))
-        XCTAssertEqual(errored.healthSummaryLine, "Not running")
-        XCTAssertEqual(errored.menuBarSymbolName, "house.badge.exclamationmark")
-
-        let backingUp = AppState.preview(.backingUp)
-        XCTAssertEqual(backingUp.healthSummaryLine, "Backing up…")
-        XCTAssertEqual(backingUp.menuBarSymbolName, "icloud.and.arrow.up")
-
-        let localOnly = AppState.preview(.localOnly)
-        XCTAssertEqual(localOnly.reachabilityLabel, "This Mac only")
-        XCTAssertEqual(localOnly.bestReachableURLString, "http://localhost:8787")
-
-        let running = AppState.preview(.running)
-        running.tailscale = TailscaleStatus(active: true, running: true, origin: "https://ellis.ts.net")
-        XCTAssertEqual(running.reachabilityLabel, "Tailscale")
-        XCTAssertEqual(running.bestReachableURLString, "https://ellis.ts.net")
-    }
-
-    func testPrepareAssistantStepAndSelectDefaultAgent() async throws {
-        let mock = MockHubClient()
-        let state = AppState(client: mock, hubProcess: HubProcess(), startObservers: false)
-
-        await state.prepareAssistantStep()
-        XCTAssertNil(state.agentHarnesses?.defaultAgent)
-        XCTAssertEqual(state.agentHarnesses?.mcpURL, "http://localhost:8787/mcp")
-
-        try await state.selectDefaultAgent("codex")
-        XCTAssertEqual(state.agentHarnesses?.defaultAgent, "codex")
+        await state.runBackupNow()
+        let runs = await fake.backupRuns
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(state.backups?.results.count, 1)
     }
 }

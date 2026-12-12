@@ -2,36 +2,6 @@ import AppKit
 import Foundation
 import Network
 import SwiftUI
-import UserNotifications
-
-public enum SetupStep: Int, CaseIterable, Sendable {
-    case welcome = 0
-    case apps = 1
-    case assistant = 2
-    case phone = 3
-    case backups = 4
-
-    public init?(cliName: String) {
-        switch cliName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "welcome", "0": self = .welcome
-        case "apps", "starter-apps", "1": self = .apps
-        case "assistant", "agent", "ai", "2": self = .assistant
-        case "phone", "connect", "3": self = .phone
-        case "backups", "recovery", "4": self = .backups
-        default: return nil
-        }
-    }
-
-    public var webQueryName: String {
-        switch self {
-        case .welcome: return "welcome"
-        case .apps: return "apps"
-        case .assistant: return "assistant"
-        case .phone: return "phone"
-        case .backups: return "backups"
-        }
-    }
-}
 
 @MainActor
 public final class AppState: ObservableObject {
@@ -43,74 +13,20 @@ public final class AppState: ObservableObject {
     @Published public var homestead: HomesteadInfo?
     @Published public var session: CurrentSession?
     @Published public var needsSetup = false
-    @Published public var setupOpenedExplicitly = false
+    @Published public var justCompletedSetup = false
 
-    // Setup flow
-    @Published public var setupStep: SetupStep = .welcome
-    @Published public var adminName: String = NSFullUserName().isEmpty ? "" : NSFullUserName()
-    @Published public var homesteadName: String = ""
-    @Published public var homesteadNameEdited: Bool = false
-    @Published public var selectedEmblem: String = HomesteadAppearance.defaultEmblem
-    @Published public var selectedAccentHex: String = HomesteadAppearance.defaultAccentHex
-    @Published public var manualSetupCode: String = ""
-    @Published public var pendingRestoreFileURL: URL?
-    @Published public var appWishes: [String] = []
-    @Published public var invitedMemberNames: [String] = []
-
-    public var effectiveHomesteadName: String {
-        let manual = homesteadName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if homesteadNameEdited && !manual.isEmpty {
-            return manual
-        }
-        if !needsSetup, let existing = homestead?.displayName, !existing.isEmpty {
-            return existing
-        }
-        let first = adminName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: \.isWhitespace)
-            .first
-            .map(String.init) ?? ""
-        if first.isEmpty {
-            return "Our Homestead"
-        }
-        return first.lowercased().hasSuffix("s") ? "\(first)' Homestead" : "\(first)'s Homestead"
-    }
-
-    public var activeAccentPreset: HomesteadAccentPreset {
-        HomesteadAppearance.preset(forHex: selectedAccentHex)
-    }
-
-    // Apps & stats
     @Published public var installedApps: [InstalledApp] = []
-    @Published public var catalog: [CatalogItem] = []
-    @Published public var installingAppIDs: Set<String> = []
     @Published public var stats: HomesteadStats?
-
-    // AI Assistant
-    @Published public var agentHarnesses: AgentHarnessesStatus?
-    @Published public var isConnectingChatGPT = false
-    @Published public var chatGPTAuthURL: URL?
-
-    // Phone & network
-    @Published public var adminInvite: InviteResponse?
-    @Published public var phoneConnectedDevice: String?
-    @Published public var tailscale: TailscaleStatus?
-
-    // Backups & recovery
-    @Published public var appStorageSettings: AppStorageSettings?
     @Published public var backupSettings: BackupSettings?
     @Published public var backups: BackupListResponse?
     @Published public var recoveryKey: String?
-    @Published public var recoveryConfirmed = false
-    @Published public var backupStatusMessage: String?
-    @Published public var isBackingUp = false
-    @Published public var isVerifyingBackup = false
-    @Published public var lastVerifyResult: BackupVerifyResponse?
+    @Published public var appStorageSettings: AppStorageSettings?
+    @Published public var pendingRestoreURL: URL?
 
-    // Diagnostics
+    @Published public var isBackingUp = false
+    @Published public var backupMessage: String?
     @Published public var hubLogs: [String] = []
 
-    // Mac preferences
     @Published public var keepAwake = false {
         didSet {
             guard observersEnabled else { return }
@@ -119,179 +35,132 @@ public final class AppState: ObservableObject {
         }
     }
     @Published public var launchAtLogin = false
-    @Published public var notificationsEnabled = false {
-        didSet {
-            guard observersEnabled else { return }
-            UserDefaults.standard.set(notificationsEnabled, forKey: "homestead.notifications")
-            if notificationsEnabled {
-                requestNotificationPermissionIfBundled()
-            }
-        }
-    }
 
     private let observersEnabled: Bool
-    private var pollTask: Task<Void, Never>?
-    private var agentAuthPollTask: Task<Void, Never>?
-    private var networkRefreshTask: Task<Void, Never>?
-    private var baselineSessionIDs: Set<String> = []
     private var wakeObserver: NSObjectProtocol?
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "dev.myhomestead.network-monitor")
 
-    var hasSetupCodeFromProcess: Bool {
-        hubProcess.setupCode != nil
-    }
-
-    var isBundledApp: Bool {
-        Bundle.main.bundleURL.pathExtension == "app"
-    }
-
-    var isPreviewMode: Bool {
-        !observersEnabled
-    }
-
-    public var pendingProposalsCount: Int {
-        stats?.openProposals ?? 0
-    }
-
-    public var pendingApprovalsCount: Int {
-        stats?.pendingAppApprovals ?? 0
-    }
-
-    public var totalPendingAttentionCount: Int {
-        pendingProposalsCount + pendingApprovalsCount
-    }
-
-    // MARK: - Glanceable Status Helpers
-
-    public var menuBarSymbolName: String {
-        if startupError != nil { return "house.badge.exclamationmark" }
-        if isBackingUp { return "icloud.and.arrow.up" }
-        if needsSetup { return "house.badge.exclamationmark" }
-        if totalPendingAttentionCount > 0 { return "house.badge.exclamationmark" }
-        return "house.fill"
-    }
-
-    public var reachabilityLabel: String {
-        if let ts = tailscale, ts.active == true {
-            return "Tailscale"
-        }
-        if let remote = homestead?.remoteAccess, !remote.isEmpty, remote != "local" {
-            return "Remote"
-        }
-        if homestead?.lanIPOrigin != nil || homestead?.lanOrigin != nil {
-            return "Home Wi-Fi"
-        }
-        return "This Mac only"
-    }
-
-    public var bestReachableURLString: String? {
-        if let ts = tailscale, ts.active == true, let origin = homestead?.tailscaleOrigin ?? ts.origin {
-            return origin
-        }
-        if let lanIP = homestead?.lanIPOrigin {
-            return lanIP
-        }
-        if let lanMDNS = homestead?.lanOrigin {
-            return lanMDNS
-        }
-        return "http://localhost:\(hubProcess.listenPort)"
-    }
-
-    public var lastBackupRelativeTime: String? {
-        let iso = backups?.lastBackupTime ?? backups?.results.first?.createTime
-        return HomesteadFormatters.relativeTime(fromISO8601: iso)
-    }
-
-    public var healthSummaryLine: String {
-        if startupError != nil { return "Not running" }
-        if isStarting { return "Starting…" }
-        if needsSetup { return "Needs setup" }
-        if isBackingUp { return "Backing up…" }
-
-        var parts = [reachabilityLabel]
-        if let rel = lastBackupRelativeTime {
-            parts.append("Backed up \(rel)")
-        }
-        return parts.joined(separator: " · ")
-    }
-
     public init(
-        client: any HubAPI = HubClient(),
         hubProcess: HubProcess = HubProcess(),
+        client: (any HubAPI)? = nil,
         startObservers: Bool = true
     ) {
-        self.client = client
         self.hubProcess = hubProcess
+        let hubURL = URL(string: "http://localhost:\(hubProcess.listenPort)") ?? HubProcess.baseURL
+        self.client = client ?? HubClient(baseURL: hubURL)
         self.observersEnabled = startObservers
 
         if startObservers {
-            self.keepAwake = UserDefaults.standard.bool(forKey: "homestead.keepAwake")
-            self.notificationsEnabled = UserDefaults.standard.bool(forKey: "homestead.notifications")
+            let savedKeepAwake = UserDefaults.standard.bool(forKey: "homestead.keepAwake")
+            self.keepAwake = savedKeepAwake
             self.launchAtLogin = HubProcess.launchAtLoginEnabled
+            hubProcess.setKeepAwake(savedKeepAwake)
 
             hubProcess.onLogLine = { [weak self] line in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.hubLogs.append(line)
-                    if self.hubLogs.count > 500 {
-                        self.hubLogs.removeFirst(self.hubLogs.count - 500)
+                    if self.hubLogs.count > 1000 {
+                        self.hubLogs.removeFirst(self.hubLogs.count - 1000)
                     }
                 }
             }
-
             hubProcess.onUnexpectedExit = { [weak self] status in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.startupError = "Homestead stopped unexpectedly (exit code \(status))."
-                    self.sendNotification(
-                        title: "Homestead Stopped",
-                        body: "The background hub exited unexpectedly. Open the menu bar icon to restart it."
-                    )
+                    self.isStarting = false
                 }
             }
 
-            setupSystemObservers()
-        }
-    }
-
-    private func setupSystemObservers() {
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.scheduleEnvironmentRefresh()
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.refreshDashboardData()
+                }
             }
-        }
 
-        pathMonitor.pathUpdateHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.scheduleEnvironmentRefresh()
+            pathMonitor.pathUpdateHandler = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isStarting, !self.needsSetup else { return }
+                    await self.refreshCoreState()
+                }
             }
-        }
-        pathMonitor.start(queue: pathQueue)
-    }
-
-    private func scheduleEnvironmentRefresh() {
-        guard !isStarting else { return }
-        networkRefreshTask?.cancel()
-        networkRefreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            guard let self, !Task.isCancelled else { return }
-            await self.refreshCoreState()
+            pathMonitor.start(queue: pathQueue)
         }
     }
 
-    // MARK: - Boot & Lifecycle
+    // MARK: - Computed Status
+
+    public var menuBarSymbolName: String {
+        if startupError != nil {
+            return "exclamationmark.triangle"
+        }
+        if isStarting || isBackingUp {
+            return "house.circle"
+        }
+        return "house.fill"
+    }
+
+    public var bestReachableURLString: String? {
+        if let fd = homestead?.frontDoor?.origin, !fd.isEmpty { return fd }
+        if let ts = homestead?.tailscaleOrigin, !ts.isEmpty { return ts }
+        if let lan = homestead?.lanOrigin, !lan.isEmpty { return lan }
+        return homestead?.origin ?? "http://localhost:\(hubProcess.listenPort)"
+    }
+
+    public var mcpURLString: String {
+        let base = (bestReachableURLString ?? "http://localhost:\(hubProcess.listenPort)")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "\(base)/mcp"
+    }
+
+    public var reachabilityLabel: String {
+        if homestead?.frontDoor?.origin != nil {
+            return "Front door"
+        }
+        if homestead?.tailscaleOrigin != nil {
+            return "Tailscale"
+        }
+        if homestead?.lanOrigin != nil {
+            return "Home Wi-Fi"
+        }
+        return "This Mac"
+    }
+
+    public var healthSummaryLine: String {
+        if let _ = startupError { return "Needs attention" }
+        if isStarting { return "Starting…" }
+        if needsSetup { return "Ready for setup" }
+        if isBackingUp { return "Backing up…" }
+        let backupPart: String
+        if let latest = backups?.results.first?.createTime {
+            backupPart = "Backup \(Formatters.relativeDate(from: latest))"
+        } else {
+            backupPart = "\(installedApps.count) \(installedApps.count == 1 ? "app" : "apps")"
+        }
+        return "\(reachabilityLabel) · \(backupPart)"
+    }
+
+    public var appsFolderURL: URL {
+        if let raw = appStorageSettings?.appsDir, !raw.isEmpty {
+            return URL(fileURLWithPath: raw)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Homestead Apps", isDirectory: true)
+    }
+
+    // MARK: - Lifecycle
 
     public func boot() async {
         isStarting = true
         startupError = nil
 
-        // Check if a Homestead is already serving on the configured port; otherwise start ours.
-        if (try? await client.getHomestead()) == nil {
+        if !hubProcess.isRunning {
             do {
                 try hubProcess.start()
             } catch {
@@ -299,350 +168,165 @@ public final class AppState: ObservableObject {
                 isStarting = false
                 return
             }
+        }
 
-            // Wait up to 6 seconds for the HTTP server to accept connections.
-            var ready = false
-            for _ in 0..<30 {
-                if (try? await client.getHomestead()) != nil {
-                    ready = true
-                    break
+        for _ in 0..<40 {
+            if let info = try? await client.getHomestead() {
+                self.homestead = info
+                self.needsSetup = !info.setupComplete
+                self.isStarting = false
+                if info.setupComplete {
+                    await signInLocallyIfPossible()
+                    await refreshDashboardData()
                 }
-                try? await Task.sleep(for: .milliseconds(200))
-            }
-            if !ready {
-                startupError = "Your Homestead took too long to start."
-                isStarting = false
                 return
             }
+            try? await Task.sleep(for: .milliseconds(250))
         }
 
-        if keepAwake {
-            hubProcess.setKeepAwake(true)
-        }
-
-        await refreshCoreState()
+        startupError = "Homestead took too long to start. Open Hub Logs for details."
         isStarting = false
     }
 
-    public func restartHub() async {
-        stopPhonePolling()
-        hubProcess.stop()
-        adminInvite = nil
-        await boot()
+    public func signInLocallyIfPossible() async {
+        guard let key = hubProcess.localKey, !key.isEmpty else { return }
+        if let _ = try? await client.localSignIn(localKey: key) {
+            self.session = try? await client.currentSession()
+        }
     }
 
     public func refreshCoreState() async {
-        do {
-            let info = try await client.getHomestead()
-            self.homestead = info
-            if let emblem = info.emblem, !emblem.isEmpty {
-                self.selectedEmblem = emblem
-            }
-            if let accent = info.accentColor, !accent.isEmpty {
-                self.selectedAccentHex = accent
-            }
-            self.needsSetup = !info.setupComplete
-            self.startupError = nil
-
-            if info.setupComplete {
-                if session == nil, let key = hubProcess.localKey {
-                    _ = try? await client.localSignIn(localKey: key)
-                }
-                self.session = try? await client.currentSession()
-                await refreshDashboardData()
-            }
-        } catch {
-            self.startupError = error.localizedDescription
+        guard let info = try? await client.getHomestead() else { return }
+        self.homestead = info
+        self.needsSetup = !info.setupComplete
+        if info.setupComplete && session == nil {
+            await signInLocallyIfPossible()
         }
     }
 
-    func refreshDashboardData() async {
-        async let apps = try? client.listApps()
-        async let ts = try? client.tailscaleStatus()
-        async let appStorage = try? client.appStorageSettings()
-        async let settings = try? client.backupSettings()
-        async let backupList = try? client.listBackups()
-        async let hubStats = try? client.stats()
-
-        if let apps = await apps { self.installedApps = apps }
-        self.tailscale = await ts
-        self.appStorageSettings = await appStorage
-        self.backupSettings = await settings
-        self.backups = await backupList
-        self.stats = await hubStats
-    }
-
-    // MARK: - Setup actions
-
-    func submitWelcome() async throws {
-        let trimmedName = adminName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty else {
-            throw HubAPIError.server(status: 400, message: "Enter your name to continue.")
-        }
-        let code = hubProcess.setupCode ?? manualSetupCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else {
-            throw HubAPIError.server(status: 400, message: "Enter the setup code to continue.")
-        }
-
-        let homeName = effectiveHomesteadName
-        _ = try await client.completeSetup(setupCode: code, displayName: trimmedName, homesteadName: homeName)
-        _ = try? await client.updateHomestead(
-            displayName: homeName,
-            emblem: selectedEmblem,
-            accentColor: selectedAccentHex
-        )
-        self.homestead = try await client.getHomestead()
-        self.session = try await client.currentSession()
-        self.needsSetup = false
-        self.setupStep = .apps
-        await loadStarterApps()
-    }
-
-    func saveAppWish(_ title: String) async throws {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        try await client.createAppWish(title: trimmed)
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.8)) {
-            if !appWishes.contains(trimmed) {
-                appWishes.insert(trimmed, at: 0)
-            }
-        }
-        Haptics.tap(.levelChange)
-    }
-
-    func restoreFromBackup(fileURL: URL, recoveryKey: String) async throws {
-        let code = hubProcess.setupCode ?? manualSetupCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await client.restoreBackup(fileURL: fileURL, setupCode: code, recoveryKey: recoveryKey)
-        self.pendingRestoreFileURL = nil
-        if let key = hubProcess.localKey {
-            _ = try? await client.localSignIn(localKey: key)
-        }
+    public func refreshDashboardData() async {
         await refreshCoreState()
+        guard !needsSetup else { return }
+        async let appsTask = client.listApps()
+        async let statsTask = client.stats()
+        async let backupSettingsTask = client.backupSettings()
+        async let backupsTask = client.listBackups()
+        async let storageTask = client.appStorageSettings()
+
+        if let apps = try? await appsTask { self.installedApps = apps }
+        if let s = try? await statsTask { self.stats = s }
+        if let bs = try? await backupSettingsTask { self.backupSettings = bs }
+        if let bl = try? await backupsTask { self.backups = bl }
+        if let st = try? await storageTask { self.appStorageSettings = st }
     }
 
-    func loadStarterApps() async {
-        async let apps = try? client.listApps()
-        async let cat = client.listCatalog()
-        if let apps = await apps { self.installedApps = apps }
-        self.catalog = await cat
-    }
+    // MARK: - Quick Start Actions
 
-    func installApp(_ item: CatalogItem) async throws {
-        installingAppIDs.insert(item.id)
-        defer { installingAppIDs.remove(item.id) }
-        try await client.installCatalogItem(item)
-        if let apps = try? await client.listApps() {
-            self.installedApps = apps
+    public func completeQuickSetup(
+        displayName: String,
+        homesteadName: String,
+        starterAppIDs: [String],
+        includeSampleData: Bool
+    ) async throws {
+        guard let code = hubProcess.setupCode, !code.isEmpty else {
+            throw HubAPIError.server(status: 0, message: "Setup code is not ready yet. Try again in a moment.")
         }
+        let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            throw HubAPIError.server(status: 400, message: "Enter your name to get started.")
+        }
+        _ = try await client.completeSetup(
+            setupCode: code,
+            displayName: cleanName,
+            homesteadName: homesteadName
+        )
+        for appID in starterAppIDs {
+            try? await client.installRegistryApp(id: appID)
+        }
+        if includeSampleData && !starterAppIDs.isEmpty {
+            try? await client.seedSampleData()
+        }
+        self.justCompletedSetup = true
+        self.needsSetup = false
+        await refreshDashboardData()
         Haptics.tap(.levelChange)
     }
 
-    func ensureAdminInvite() async -> InviteResponse? {
-        if let existing = adminInvite { return existing }
-        if let principal = session?.principal {
-            adminInvite = try? await client.createInvite(person: principal)
+    public func restoreFromBackup(url: URL, recoveryKey: String) async throws {
+        guard let code = hubProcess.setupCode, !code.isEmpty else {
+            throw HubAPIError.server(status: 0, message: "Setup code is not available for restore.")
         }
-        return adminInvite
-    }
-
-    func prepareAssistantStep() async {
-        stopPhonePolling()
-        self.agentHarnesses = try? await client.agentHarnesses()
-    }
-
-    func startChatGptSignIn(forceConsent: Bool = false) async throws {
-        stopAgentAuthPolling()
-        isConnectingChatGPT = true
-        do {
-            let started = try await client.startChatGptSignIn(forceConsent: forceConsent)
-            let authURL = URL(string: started.authorizeURL)
-            self.chatGPTAuthURL = authURL
-            if let authURL {
-                NSWorkspace.shared.open(authURL)
-            }
-            let attemptID = started.attemptID
-            agentAuthPollTask = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(1500))
-                    guard let self, !Task.isCancelled else { break }
-                    guard let st = try? await self.client.chatGptSignInStatus() else { continue }
-                    if st.attempt?.attemptID == attemptID {
-                        if st.attempt?.state == "completed" {
-                            self.isConnectingChatGPT = false
-                            self.chatGPTAuthURL = nil
-                            self.agentHarnesses = try? await self.client.agentHarnesses()
-                            Haptics.tap(.levelChange)
-                            break
-                        } else if st.attempt?.state == "failed" {
-                            self.isConnectingChatGPT = false
-                            self.chatGPTAuthURL = nil
-                            break
-                        }
-                    }
-                }
-            }
-        } catch {
-            isConnectingChatGPT = false
-            chatGPTAuthURL = nil
-            throw error
-        }
-    }
-
-    func selectDefaultAgent(_ agentID: String) async throws {
-        self.agentHarnesses = try await client.setDefaultAgent(agentID)
-        Haptics.tap(.levelChange)
-    }
-
-    func stopAgentAuthPolling() {
-        agentAuthPollTask?.cancel()
-        agentAuthPollTask = nil
-        isConnectingChatGPT = false
-    }
-
-    func preparePhoneStep() async {
-        stopAgentAuthPolling()
-        self.homestead = (try? await client.getHomestead()) ?? self.homestead
-        self.tailscale = try? await client.tailscaleStatus()
-
-        if let baseline = try? await client.onboardingEvents() {
-            self.baselineSessionIDs = Set((baseline.recentSessions ?? []).map(\.id))
-        }
-
-        _ = await ensureAdminInvite()
-        startPhonePolling()
-    }
-
-    func startPhonePolling() {
-        stopPhonePolling()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard let self, !Task.isCancelled else { break }
-                if let ev = try? await self.client.onboardingEvents(),
-                   let newSession = (ev.recentSessions ?? []).first(where: { !self.baselineSessionIDs.contains($0.id) }) {
-                    let deviceName = newSession.displayName ?? "Your device"
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        self.phoneConnectedDevice = deviceName
-                    }
-                    Haptics.tap(.levelChange)
-                    self.sendNotification(
-                        title: "Device Connected",
-                        body: "\(deviceName) is now connected to your Homestead."
-                    )
-                    break
-                }
-            }
-        }
-    }
-
-    func stopPhonePolling() {
-        pollTask?.cancel()
-        pollTask = nil
-    }
-
-    func enableTailscale() async throws {
-        try await client.enableTailscale()
-        self.homestead = try await client.getHomestead()
-        self.tailscale = try? await client.tailscaleStatus()
-        self.adminInvite = nil
-        _ = await ensureAdminInvite()
-    }
-
-    func prepareBackupsStep() async {
-        stopPhonePolling()
-        let settings = try? await client.backupSettings()
-        self.backupSettings = settings
-        self.backups = try? await client.listBackups()
-        if recoveryKey == nil, settings?.recoveryKeySet == false {
-            self.recoveryKey = try? await client.createRecoveryKey()
-        }
-    }
-
-    func chooseAppsFolder(path: String) async throws {
-        let updated = try await client.updateAppStorageSettings(folder: path)
-        self.appStorageSettings = updated
-    }
-
-    func chooseBackupFolder(path: String, label: String) async throws {
-        backupStatusMessage = "Saving \(label)…"
-        let updated = try await client.updateBackupSettings(folder: path, enabled: true)
-        self.backupSettings = updated
-        if updated.recoveryKeySet {
-            try await runBackupNow()
-            if let res = try? await client.verifyBackup(recoveryKey: recoveryKey), res.ok {
-                self.lastVerifyResult = res
-                backupStatusMessage = "First encrypted backup verified in \(label)."
-            } else {
-                backupStatusMessage = "Backing up to \(label). First encrypted backup complete."
-            }
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        if isDir.boolValue {
+            try await client.restoreBackupFromFolder(folderURL: url, setupCode: code, recoveryKey: recoveryKey)
         } else {
-            backupStatusMessage = "Backup folder set to \(label)."
+            try await client.restoreBackup(fileURL: url, setupCode: code, recoveryKey: recoveryKey)
         }
+        self.pendingRestoreURL = nil
+        self.justCompletedSetup = true
+        self.needsSetup = false
+        await signInLocallyIfPossible()
+        await refreshDashboardData()
+        Haptics.tap(.levelChange)
     }
 
-    func runBackupNow() async throws {
+    public func createRecoveryKeyIfNeeded() async throws -> String {
+        if let existing = recoveryKey, !existing.isEmpty {
+            return existing
+        }
+        let key = try await client.createRecoveryKey()
+        self.recoveryKey = key
+        self.backupSettings = try? await client.backupSettings()
+        return key
+    }
+
+    public func runBackupNow() async {
+        guard !isBackingUp else { return }
         isBackingUp = true
-        backupStatusMessage = "Backing up…"
+        backupMessage = nil
         defer { isBackingUp = false }
         do {
             try await client.runBackupNow()
             self.backups = try? await client.listBackups()
-            backupStatusMessage = "Encrypted backup complete."
-            Haptics.tap(.levelChange)
+            self.backupMessage = "Backup complete."
+            Haptics.tap(.generic)
         } catch {
-            backupStatusMessage = nil
-            sendNotification(title: "Backup Failed", body: error.localizedDescription)
-            throw error
+            self.backupMessage = error.localizedDescription
         }
     }
 
-    func verifyLatestBackup(recoveryKey: String? = nil) async throws {
-        isVerifyingBackup = true
-        defer { isVerifyingBackup = false }
-        let res = try await client.verifyBackup(recoveryKey: recoveryKey)
-        self.lastVerifyResult = res
-        Haptics.tap(res.ok ? .levelChange : .generic)
-    }
+    // MARK: - Mac Actions
 
-    func toggleLaunchAtLogin(_ enabled: Bool) {
-        do {
-            try HubProcess.setLaunchAtLogin(enabled)
-            launchAtLogin = enabled
-        } catch {
-            launchAtLogin = HubProcess.launchAtLoginEnabled
-        }
-    }
-
-    func openWebConsole(route: String? = nil) {
+    public func openWebConsole(route: String? = nil) {
         NSWorkspace.shared.open(hubProcess.consoleURL(route: route))
     }
 
-    // MARK: - Notifications
-
-    private func requestNotificationPermissionIfBundled() {
-        guard isBundledApp else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    public func revealAppsFolder() {
+        let url = appsFolderURL
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
     }
 
-    func sendNotification(title: String, body: String) {
-        guard notificationsEnabled, isBundledApp else { return }
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+    public func toggleLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try HubProcess.setLaunchAtLogin(enabled)
+            self.launchAtLogin = HubProcess.launchAtLoginEnabled
+        } catch {
+            self.launchAtLogin = HubProcess.launchAtLoginEnabled
+        }
+    }
+
+    public func restartHub() async {
+        hubProcess.stop()
+        await boot()
     }
 
     public func shutdown() {
-        stopPhonePolling()
-        stopAgentAuthPolling()
-        networkRefreshTask?.cancel()
-        if observersEnabled {
-            pathMonitor.cancel()
-        }
+        pathMonitor.cancel()
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
         }
         hubProcess.stop()
     }
