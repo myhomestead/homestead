@@ -49,6 +49,13 @@ export function AppsView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [apps, setApps] = useState<any[]>([]);
+  const [discoveredLocal, setDiscoveredLocal] = useState<any[]>([]);
+  const [localPreview, setLocalPreview] = useState<{
+    appId: string;
+    loading: boolean;
+    preview?: any;
+    error?: string;
+  } | null>(null);
   const [registryRes, setRegistryRes] = useState<any>({
     apps: [],
     advisories: [],
@@ -80,7 +87,7 @@ export function AppsView() {
   const loadData = useCallback(async () => {
     setError("");
     try {
-      const [appsRes, regRes] = await Promise.all([
+      const [appsRes, regRes, localRes] = await Promise.all([
         api("GET", "apps"),
         api("GET", "registry").catch(() => ({
           apps: [],
@@ -88,9 +95,11 @@ export function AppsView() {
           sources: [],
           offline: true,
         })),
+        api<{ results?: any[] }>("GET", "apps/local-discovered").catch(() => ({ results: [] })),
       ]);
       setApps(appsRes.results || []);
       setRegistryRes(regRes || { apps: [], advisories: [], sources: [], offline: true });
+      setDiscoveredLocal(localRes?.results || []);
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {
@@ -165,6 +174,16 @@ export function AppsView() {
       return haystack.includes(q);
     });
   }, [registryApps, selectedCategory, queryText]);
+
+  const openLocalPreview = async (appId: string) => {
+    setLocalPreview({ appId, loading: true });
+    try {
+      const preview = await api("POST", `apps/${encodeURIComponent(appId)}:previewLocal`, {});
+      setLocalPreview({ appId, loading: false, preview });
+    } catch (err: any) {
+      setLocalPreview({ appId, loading: false, error: err?.message || String(err) });
+    }
+  };
 
   const openRegistryPreview = async (entryId: string) => {
     setRegistryPreview({ entryId, loading: true });
@@ -259,6 +278,83 @@ export function AppsView() {
             </Alert>
           ))}
         </div>
+      )}
+
+      {/* Auto-discovered local apps in ~/homestead/apps/ */}
+      {discoveredLocal.length > 0 && (
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-lg font-semibold tracking-tight">Found in your Homestead folder</h2>
+            <p className="text-xs text-muted-foreground">
+              Uninstalled app folders detected on disk — preview permissions and install in one click.
+            </p>
+          </div>
+          <div className="divide-y divide-border rounded-2xl border border-primary/30 bg-accent/20">
+            {discoveredLocal.map((item) => (
+              <div
+                key={item.id}
+                className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[15px] font-semibold text-foreground">
+                      {item.display_name || item.id}
+                    </span>
+                    {item.version && (
+                      <span className="text-xs text-muted-foreground tabular-nums">
+                        v{item.version}
+                      </span>
+                    )}
+                    {!item.valid && <Badge variant="destructive">Invalid manifest</Badge>}
+                  </div>
+                  {item.description && (
+                    <p className="text-sm text-muted-foreground">{item.description}</p>
+                  )}
+                  <p className="truncate font-mono text-[11px] text-muted-foreground">
+                    {item.disk_path}
+                  </p>
+                  {item.error && <p className="text-xs text-destructive">{item.error}</p>}
+                </div>
+                <div className="shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!item.valid}
+                    onClick={() => openLocalPreview(item.id)}
+                  >
+                    Preview &amp; Install
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {localPreview && (
+            <div>
+              {localPreview.loading ? (
+                <Card>
+                  <CardContent className="py-6 text-sm text-muted-foreground">
+                    Reading local app folder…
+                  </CardContent>
+                </Card>
+              ) : localPreview.error ? (
+                <Alert variant="destructive">
+                  <AlertDescription>{localPreview.error}</AlertDescription>
+                </Alert>
+              ) : localPreview.preview ? (
+                <InstallCard
+                  preview={localPreview.preview}
+                  localAppId={localPreview.appId}
+                  onCancel={() => setLocalPreview(null)}
+                  onInstalled={() => {
+                    setLocalPreview(null);
+                    loadData();
+                  }}
+                />
+              ) : null}
+            </div>
+          )}
+        </section>
       )}
 
       {/* Installed apps */}

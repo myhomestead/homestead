@@ -1,10 +1,10 @@
-//! Canonical Agent Skills and workspace instructions provisioned into the
-//! user's Homestead Apps directory.
+//! Canonical Agent Skills and workspace files provisioned into the user's
+//! Homestead directory (default `~/homestead`).
 //!
 //! Skills are authored once under `integrations/claude-code/skills/` and
 //! embedded here so every Homestead installation automatically provides
-//! up-to-date `.agents/skills/`, `.claude/skills/`, `AGENTS.md`, and
-//! `CLAUDE.md` right inside the Apps folder.
+//! up-to-date `README.md`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`,
+//! `.agents/skills/`, and `.claude/skills/` right inside the workspace folder.
 
 pub struct SkillFile {
     pub id: &'static str,
@@ -31,48 +31,72 @@ pub const SKILLS: &[SkillFile] = &[
             "../../../integrations/claude-code/skills/homestead-handlers-and-ai/SKILL.md"
         ),
     },
-    SkillFile {
-        id: "homestead-mesh-schemas",
-        content: include_str!(
-            "../../../integrations/claude-code/skills/homestead-mesh-schemas/SKILL.md"
-        ),
-    },
 ];
 
-/// Root `AGENTS.md` written into the Homestead Apps directory so any coding
-/// agent pointed at the folder immediately knows how live editing, skills, and
-/// manifest approvals work.
-pub const WORKSPACE_AGENTS_MD: &str = r#"# Your Homestead Apps
+/// Human-friendly `README.md` written into the root of `~/homestead` (created if missing).
+pub const WORKSPACE_README_MD: &str = r#"# Your Homestead
 
-Each subfolder here is a live Homestead app installed on this computer.
+This folder is your personal Homestead workspace.
+
+## Layout
+
+- `apps/` — Live source code for every installed app. Edit `.tsx`, `.ts`, `.js`, `.css`, `.html`, or `handlers/*.js` and refresh your browser — Homestead compiles TypeScript in Rust automatically with zero build step.
+- `data/` — Your private SQLite database (`homestead.db`), uploaded files, local sign-in key, and default encrypted backups. **Gitignored by default** so you can `git init` this folder to version-control your apps without committing personal data.
+- `.homestead/` — Live generated `schema.json` and TypeScript definitions (`homestead.d.ts`, `modules.d.ts`) for all registered household collections.
+- `.mcp.json` — Auto-generated MCP server config so Claude Code and Cursor connect to this Homestead automatically when you open this folder.
+- `AGENTS.md` / `CLAUDE.md` & `.agents/skills/` — Instructions and skills for AI coding assistants working in this folder.
+
+## Common commands
+
+```sh
+homestead up --open            # start your Homestead and open the console
+homestead status               # inspect apps, collections, remote access & backups
+homestead invite Sam           # mint an invite link + terminal QR code
+homestead apps install recipes # install a starter app from the registry
+homestead dev apps/my-app      # iterate safely in a throwaway sandbox
+homestead deploy apps/my-app   # install or upgrade an app
+homestead backup               # create an encrypted deduplicated backup
+```
+"#;
+
+/// `.gitignore` written into the root of `~/homestead` (created if missing).
+pub const WORKSPACE_GITIGNORE: &str = r#"# Private household vault (SQLite DB, blobs, local sign-in key, default backups)
+data/
+
+# Generated workspace & IDE metadata
+.homestead/
+apps/*/.homestead/
+.homestead-dev.json
+.mcp.json
+
+# OS & editor noise
+.DS_Store
+node_modules/
+*.log
+"#;
+
+/// Root `AGENTS.md` written into the Homestead workspace directory so any coding
+/// agent pointed at `~/homestead` immediately knows how live editing, schemas,
+/// skills, and manifest approvals work.
+pub const WORKSPACE_AGENTS_MD: &str = r#"# Your Homestead Workspace
+
+This folder holds your Homestead's live apps (`apps/`), private SQLite vault (`data/`, gitignored), live schemas (`.homestead/schema.json` and `.homestead/homestead.d.ts`), and MCP config (`.mcp.json`).
 
 ## How this folder works
 
-- **Code edits are live immediately:** Changes to `.tsx`, `.ts`, `.jsx`, `.js`,
-  `.css`, `.html`, and `handlers/*.js` take effect right away — just refresh
-  the app in your browser or trigger the handler again. Homestead compiles
-  `.tsx`/`.ts`/`.jsx` in Rust automatically (no `npm install` or build step).
-- **Manifest changes need approval:** Edits to `manifest.json` (new
-  permissions, collections, handlers, surfaces, or AI settings) are never
-  activated silently. After changing `manifest.json`, ask an admin to click
-  **Sync from disk** on the app's page in the Homestead console (or run
-  `homestead validate` and `homestead deploy`).
-- **Live TypeScript definitions:** Each app folder contains
-  `.homestead/homestead.d.ts` (generated from that app's live collections and
-  SDK) and `tsconfig.json`. Hidden files, `node_modules`, `AGENTS.md`,
-  `CLAUDE.md`, and `tsconfig.json` are excluded from app bundles.
+- **Read `.homestead/schema.json` first:** It lists every live SQLite collection, its fields, and which apps touch it.
+- **Code edits in `apps/<id>/` are live immediately:** Changes to `.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.html`, and `handlers/*.js` take effect right away — just refresh the browser or trigger the handler again. Homestead compiles `.tsx`/`.ts`/`.jsx` in Rust automatically (no `npm install` or build step).
+- **Manifest changes need explicit sync:** Edits to `apps/<id>/manifest.json` (permissions, collections, handlers, surfaces, AI settings) are never activated silently. Ask the user to click **Sync from disk** on `#/apps/<id>` or run `homestead validate apps/<id>` and `homestead deploy apps/<id>`.
+- **Creating a brand-new app:** Put a new folder under `apps/<new-id>/` with `manifest.json` and `index.html`. Homestead auto-detects it in **Apps & Registry** for 1-click **Preview & Install** (or test it safely in a throwaway sandbox first with `homestead dev apps/<new-id>`).
+- **Never commit or edit `data/` directly:** All record writes must go through the Homestead API / SDK so they land in the `changes` log and FTS5 index.
 
 ## Agent Skills
 
-Detailed Homestead workflows live in `.agents/skills/` (mirrored in
-`.claude/skills/`):
+Detailed Homestead workflows live in `.agents/skills/` (mirrored in `.claude/skills/`):
 
-- `homestead-build-app` — creating or remixing an app (zero-build React/TSX +
-  `@homestead/ui`, strict CSP, minimal scopes, sandbox loop)
-- `homestead-edit-app` — editing and debugging an installed app on disk,
-  schema evolution, and syncing manifest updates
-- `homestead-handlers-and-ai` — QuickJS handlers, schedules, triggers,
-  bridges, guest surfaces, and Homestead AI
+- `homestead-build-app` — creating or remixing an app (zero-build React/TSX + `@homestead/ui`, offline-first Web SDK, strict CSP, minimal scopes)
+- `homestead-edit-app` — editing and debugging an installed app in `apps/<id>/` and syncing manifest updates
+- `homestead-handlers-and-ai` — QuickJS handlers, schedules, triggers, typed links, guest surfaces, and local-first `homestead.ai`
 "#;
 
 pub const WORKSPACE_CLAUDE_MD: &str = "@AGENTS.md\n";
@@ -90,7 +114,7 @@ pub const APP_TSCONFIG_JSON: &str = r#"{
     "allowImportingTsExtensions": true,
     "types": []
   },
-  "include": ["./**/*.ts", "./**/*.tsx", ".homestead/**/*.d.ts"],
+  "include": ["./**/*.ts", "./**/*.tsx", ".homestead/**/*.d.ts", "../../.homestead/**/*.d.ts"],
   "exclude": ["handlers/**", "node_modules"]
 }
 "#;

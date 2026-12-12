@@ -332,12 +332,56 @@ pub fn app_typescript_collections(
     Ok(out)
 }
 
+/// Writes workspace-level `.homestead/schema.json`, `.homestead/homestead.d.ts`,
+/// `.homestead/modules.d.ts`, and `.mcp.json` at the Homestead workspace root.
+pub fn refresh_workspace_metadata(hub: &crate::Hub) {
+    if hub.store.is_ephemeral_apps() {
+        return;
+    }
+    let workspace = hub.store.workspace_dir();
+    if let Ok(collections) = hub.store.collections() {
+        let dts = sdk_typescript(&collections);
+        let apps = hub.store.installed_manifests().unwrap_or_default();
+        let schema_doc = serde_json::json!({
+            "origin": hub.origin(),
+            "mcp_url": format!("{}/mcp", hub.origin().trim_end_matches('/')),
+            "collections": collections.iter().map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "type_name": c.type_name,
+                    "id_prefix": c.id_prefix,
+                    "description": c.description,
+                    "fields": c.fields,
+                })
+            }).collect::<Vec<_>>(),
+            "apps": apps.iter().map(|m| {
+                serde_json::json!({
+                    "id": m.id,
+                    "display_name": m.display_name,
+                    "version": m.version,
+                    "permissions": m.permissions,
+                    "collections": m.collections.iter().map(|c| &c.name).collect::<Vec<_>>(),
+                })
+            }).collect::<Vec<_>>(),
+        });
+        let schema_json = serde_json::to_string_pretty(&schema_doc).unwrap_or_else(|_| "{}".into());
+        let _ = homestead_core::app_disk::provision_workspace_metadata(
+            &workspace,
+            &format!("{schema_json}\n"),
+            &dts,
+            Some(&hub.origin()),
+        );
+    }
+}
+
 /// Writes `.homestead/homestead.d.ts`, `.homestead/modules.d.ts`, and
-/// `tsconfig.json` into a non-ephemeral installed app's live directory on disk.
+/// `tsconfig.json` into a non-ephemeral installed app's live directory on disk,
+/// and refreshes workspace-level metadata.
 pub fn refresh_app_ide_files(hub: &crate::Hub, app_id: &str) {
     if hub.store.is_ephemeral_apps() {
         return;
     }
+    refresh_workspace_metadata(hub);
     let app_dir = hub.store.app_dir(app_id);
     if !app_dir.is_dir() {
         return;
@@ -348,14 +392,21 @@ pub fn refresh_app_ide_files(hub: &crate::Hub, app_id: &str) {
     }
 }
 
-/// Refreshes IDE type definitions for every installed app on disk.
+/// Refreshes workspace-level metadata and per-app IDE files on disk.
 pub fn refresh_all_app_ide_files(hub: &crate::Hub) {
     if hub.store.is_ephemeral_apps() {
         return;
     }
+    refresh_workspace_metadata(hub);
     if let Ok(apps) = hub.store.apps() {
         for app in apps.into_iter().filter(|a| a.version.is_some()) {
-            refresh_app_ide_files(hub, &app.id);
+            let app_dir = hub.store.app_dir(&app.id);
+            if app_dir.is_dir() {
+                if let Ok(collections) = app_typescript_collections(hub, &app.id) {
+                    let dts = sdk_typescript(&collections);
+                    let _ = homestead_core::app_disk::provision_app_ide_files(&app_dir, &dts);
+                }
+            }
         }
     }
 }

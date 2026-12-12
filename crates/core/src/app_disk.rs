@@ -1,33 +1,42 @@
-//! On-disk storage for installed Homestead apps and Agent Skills.
+//! On-disk workspace for a user's Homestead (default `~/homestead`).
 //!
-//! Installed apps live directly in a user-configurable directory (by default
-//! `~/Homestead Apps` when running `homestead-hub`, or `<db>.apps` when using
-//! `Store::open` directly). Edits to code files (`.tsx`, `.ts`, `.js`, `.css`,
-//! `.html`, `handlers/*.js`) are served live immediately, while changes to
-//! `manifest.json` (permissions, collections, handlers, surfaces) require
-//! explicit admin sync/approval so disk edits cannot silently escalate scopes.
+//! Layout:
+//! - `~/homestead/apps/<id>/` — live installed apps (code edits are served
+//!   immediately; `manifest.json` changes wait for explicit admin sync)
+//! - `~/homestead/data/` — private SQLite DB, blobs, local sign-in key, and
+//!   default encrypted backups (gitignored)
+//! - `~/homestead/.homestead/` — live generated `schema.json`, `homestead.d.ts`,
+//!   and `modules.d.ts`
+//! - `~/homestead/.mcp.json` — auto-generated MCP config for Claude Code / Cursor
+//! - `~/homestead/README.md`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`,
+//!   `.agents/skills/`, `.claude/skills/`
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::app::{check_file_path, Files, MAX_BUNDLE_BYTES};
+use crate::app::{check_file_path, Files, Manifest, MAX_BUNDLE_BYTES};
 use crate::{Error, Result};
 
-/// SQLite `settings` key storing a custom user-configured Apps directory.
+/// SQLite `settings` key storing a custom user-configured Homestead workspace directory.
 pub const APPS_DIR_SETTING: &str = "apps_dir";
 
-/// Visible default folder name created in the user's home directory.
-pub const DEFAULT_VISIBLE_APPS_FOLDER_NAME: &str = "Homestead Apps";
+/// Visible default folder name created in the user's home directory (`~/homestead`).
+pub const DEFAULT_WORKSPACE_DIR_NAME: &str = "homestead";
 
-/// Returns the user's visible default Homestead Apps folder (`~/Homestead Apps`).
-pub fn default_visible_apps_dir() -> Option<PathBuf> {
+/// Returns the user's default Homestead workspace folder (`~/homestead`).
+pub fn default_workspace_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     if home.is_empty() {
         return None;
     }
-    Some(PathBuf::from(home).join(DEFAULT_VISIBLE_APPS_FOLDER_NAME))
+    Some(PathBuf::from(home).join(DEFAULT_WORKSPACE_DIR_NAME))
+}
+
+/// Alias kept for callers resolving the default workspace directory.
+pub fn default_visible_apps_dir() -> Option<PathBuf> {
+    default_workspace_dir()
 }
 
 /// Directory or file names inside an app folder that are never part of the app
@@ -317,26 +326,182 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|e| Error::Internal(format!("can't write {}: {e}", path.display())))
 }
 
-/// Ensures the Homestead Apps root directory exists and contains up-to-date
-/// `AGENTS.md`, `CLAUDE.md`, `.agents/skills/`, and `.claude/skills/`.
-pub fn provision_workspace(apps_dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(apps_dir)
-        .map_err(|e| Error::Internal(format!("can't create {}: {e}", apps_dir.display())))?;
+/// Ensures the Homestead workspace root directory (`~/homestead`) exists and
+/// contains `apps/`, `data/`, `README.md`, `.gitignore`, `AGENTS.md`,
+/// `CLAUDE.md`, `.homestead/modules.d.ts`, and up-to-date `.agents/skills/` &
+/// `.claude/skills/`.
+pub fn provision_workspace(workspace_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(workspace_dir).map_err(|e| {
+        Error::Internal(format!("can't create {}: {e}", workspace_dir.display()))
+    })?;
+    std::fs::create_dir_all(workspace_dir.join("apps")).map_err(|e| {
+        Error::Internal(format!(
+            "can't create {}: {e}",
+            workspace_dir.join("apps").display()
+        ))
+    })?;
+    std::fs::create_dir_all(workspace_dir.join("data")).map_err(|e| {
+        Error::Internal(format!(
+            "can't create {}: {e}",
+            workspace_dir.join("data").display()
+        ))
+    })?;
+
+    let readme = workspace_dir.join("README.md");
+    if !readme.exists() {
+        write_if_changed(&readme, crate::skills::WORKSPACE_README_MD.as_bytes())?;
+    }
+    let gitignore = workspace_dir.join(".gitignore");
+    if !gitignore.exists() {
+        write_if_changed(&gitignore, crate::skills::WORKSPACE_GITIGNORE.as_bytes())?;
+    }
+
     write_if_changed(
-        &apps_dir.join("AGENTS.md"),
+        &workspace_dir.join("AGENTS.md"),
         crate::skills::WORKSPACE_AGENTS_MD.as_bytes(),
     )?;
     write_if_changed(
-        &apps_dir.join("CLAUDE.md"),
+        &workspace_dir.join("CLAUDE.md"),
         crate::skills::WORKSPACE_CLAUDE_MD.as_bytes(),
     )?;
-    for skill in crate::skills::SKILLS {
-        for base in [".agents/skills", ".claude/skills"] {
-            let path = apps_dir.join(base).join(skill.id).join("SKILL.md");
+    write_if_changed(
+        &workspace_dir.join(".homestead").join("modules.d.ts"),
+        crate::skills::APP_MODULES_DTS.as_bytes(),
+    )?;
+
+    for base in [".agents/skills", ".claude/skills"] {
+        // Clean up removed legacy skill if present from older installs.
+        let _ = std::fs::remove_dir_all(workspace_dir.join(base).join("homestead-mesh-schemas"));
+        for skill in crate::skills::SKILLS {
+            let path = workspace_dir.join(base).join(skill.id).join("SKILL.md");
             write_if_changed(&path, skill.content.as_bytes())?;
         }
     }
     Ok(())
+}
+
+/// Writes live workspace-level schema files (`.homestead/schema.json`,
+/// `.homestead/homestead.d.ts`, `.homestead/modules.d.ts`) and optional
+/// `.mcp.json` at the workspace root so editors and AI agents always see
+/// up-to-date collections and MCP configuration.
+pub fn provision_workspace_metadata(
+    workspace_dir: &Path,
+    schema_json: &str,
+    homestead_dts: &str,
+    mcp_origin: Option<&str>,
+) -> Result<()> {
+    if !workspace_dir.is_dir() {
+        return Ok(());
+    }
+    let meta_dir = workspace_dir.join(".homestead");
+    write_if_changed(&meta_dir.join("schema.json"), schema_json.as_bytes())?;
+    write_if_changed(&meta_dir.join("homestead.d.ts"), homestead_dts.as_bytes())?;
+    write_if_changed(
+        &meta_dir.join("modules.d.ts"),
+        crate::skills::APP_MODULES_DTS.as_bytes(),
+    )?;
+    if let Some(origin) = mcp_origin {
+        let mcp_url = format!("{}/mcp", origin.trim_end_matches('/'));
+        let mcp_json = serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "homestead": {
+                    "type": "http",
+                    "url": mcp_url
+                }
+            }
+        }))
+        .unwrap_or_default();
+        write_if_changed(
+            &workspace_dir.join(".mcp.json"),
+            format!("{mcp_json}\n").as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// An unregistered app folder found inside `<workspace>/apps/` that contains a
+/// `manifest.json` and is ready for preview & install.
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredLocalApp {
+    pub id: String,
+    pub display_name: String,
+    pub version: String,
+    pub description: String,
+    pub disk_path: String,
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Scans `apps_dir` (`~/homestead/apps/`) for subfolders containing a
+/// `manifest.json` whose ID is not yet installed.
+pub fn discover_local_apps(
+    apps_dir: &Path,
+    installed_ids: &HashSet<String>,
+) -> Result<Vec<DiscoveredLocalApp>> {
+    if !apps_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(apps_dir)
+        .map_err(|e| Error::Internal(format!("can't read {}: {e}", apps_dir.display())))?
+        .filter_map(|e| e.ok())
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut out = Vec::new();
+    for entry in entries {
+        let folder_name = entry.file_name().to_string_lossy().to_string();
+        if is_ignored_entry(&folder_name) || installed_ids.contains(&folder_name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() || !path.join("manifest.json").is_file() {
+            continue;
+        }
+        let disk_path = path.to_string_lossy().into_owned();
+        match read_bundle_from_dir(&path) {
+            Ok(files) => match files.get("manifest.json").ok_or_else(|| Error::invalid("missing manifest.json")).and_then(|raw| Manifest::parse(raw)) {
+                Ok(m) => {
+                    if installed_ids.contains(&m.id) {
+                        continue;
+                    }
+                    let validation = m.validate(&files);
+                    out.push(DiscoveredLocalApp {
+                        id: m.id,
+                        display_name: m.display_name,
+                        version: m.version,
+                        description: m.description,
+                        disk_path,
+                        valid: validation.is_ok(),
+                        error: validation.err().map(|e| e.to_string()),
+                    });
+                }
+                Err(e) => {
+                    out.push(DiscoveredLocalApp {
+                        id: folder_name.clone(),
+                        display_name: folder_name,
+                        version: String::new(),
+                        description: String::new(),
+                        disk_path,
+                        valid: false,
+                        error: Some(e.to_string()),
+                    });
+                }
+            },
+            Err(e) => {
+                out.push(DiscoveredLocalApp {
+                    id: folder_name.clone(),
+                    display_name: folder_name,
+                    version: String::new(),
+                    description: String::new(),
+                    disk_path,
+                    valid: false,
+                    error: Some(e.to_string()),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Writes generated TypeScript definitions and IDE scaffolding inside an app
@@ -424,20 +589,25 @@ mod tests {
     #[test]
     fn install_writes_to_disk_and_serves_live_edits_immediately() {
         let root = temp_dir("live");
-        let db = root.join("homestead.db");
-        let apps = root.join("Homestead Apps");
-        let store = Store::open_with_apps_dir(&db, apps.clone()).unwrap();
+        let db = root.join("data/homestead.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let workspace = root.join("homestead");
+        let store = Store::open_with_apps_dir(&db, workspace.clone()).unwrap();
 
-        // Workspace skills & root docs provisioned automatically.
-        assert!(apps.join("AGENTS.md").is_file());
-        assert!(apps.join("CLAUDE.md").is_file());
+        // Workspace root files, subdirs, and Agent Skills provisioned automatically.
+        assert!(workspace.join("README.md").is_file());
+        assert!(workspace.join(".gitignore").is_file());
+        assert!(workspace.join("AGENTS.md").is_file());
+        assert!(workspace.join("CLAUDE.md").is_file());
+        assert!(workspace.join("apps").is_dir());
+        assert!(workspace.join("data").is_dir());
         for skill in crate::skills::SKILLS {
-            assert!(apps
+            assert!(workspace
                 .join(".agents/skills")
                 .join(skill.id)
                 .join("SKILL.md")
                 .is_file());
-            assert!(apps
+            assert!(workspace
                 .join(".claude/skills")
                 .join(skill.id)
                 .join("SKILL.md")
@@ -448,11 +618,20 @@ mod tests {
             .install_app(&sample_bundle("notes", "1.0.0", "<h1>v1</h1>"), "people/alex")
             .unwrap();
         let app_dir = store.app_dir("notes");
-        assert_eq!(app_dir, apps.join("notes"));
+        assert_eq!(app_dir, workspace.join("apps/notes"));
         assert_eq!(
             std::fs::read_to_string(app_dir.join("index.html")).unwrap(),
             "<h1>v1</h1>"
         );
+
+        // Drop a brand-new unregistered app folder into apps/ -> discover_local_apps finds it.
+        let unregistered = workspace.join("apps/chores");
+        write_bundle_to_dir(&unregistered, &sample_bundle("chores", "1.0.0", "<h1>Chores</h1>"))
+            .unwrap();
+        let discovered = store.discover_local_apps().unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "chores");
+        assert!(discovered[0].valid);
 
         // Edit directly on disk -> immediately live!
         std::fs::write(app_dir.join("index.html"), "<h1>live edit</h1>").unwrap();
@@ -564,16 +743,19 @@ mod tests {
             let moved = store.set_apps_dir(Some(custom.to_str().unwrap())).unwrap();
             assert_eq!(moved, custom);
             assert!(custom.join("AGENTS.md").is_file());
+            assert!(custom.join("README.md").is_file());
+            assert!(custom.join(".gitignore").is_file());
             assert_eq!(
-                std::fs::read_to_string(custom.join("notes/index.html")).unwrap(),
+                std::fs::read_to_string(custom.join("apps/notes/index.html")).unwrap(),
                 "<h1>edited</h1>"
             );
             assert_eq!(store.app_file("notes", "index.html").unwrap(), b"<h1>edited</h1>");
         }
 
-        // Reopen DB: remembers custom apps_dir.
+        // Reopen DB: remembers custom workspace dir.
         let reopened = Store::open(&db).unwrap();
-        assert_eq!(reopened.apps_dir(), custom);
+        assert_eq!(reopened.workspace_dir(), custom);
+        assert_eq!(reopened.apps_dir(), custom.join("apps"));
         assert_eq!(
             reopened.app_file("notes", "index.html").unwrap(),
             b"<h1>edited</h1>"

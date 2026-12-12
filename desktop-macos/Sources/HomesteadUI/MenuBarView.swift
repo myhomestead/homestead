@@ -216,8 +216,8 @@ public struct MenuBarView: View {
                 appState.openWebConsole()
             }
 
-            MenuRowButton(title: "Open Apps Folder", systemImage: "folder") {
-                appState.revealAppsFolder()
+            MenuRowButton(title: "Open Homestead Folder", systemImage: "folder") {
+                appState.revealHomesteadFolder()
             }
 
             MenuRowButton(
@@ -243,7 +243,7 @@ public struct MenuBarView: View {
                 Haptics.tap(.generic)
             }
             MenuRowButton(title: "Reveal Data Folder", systemImage: "internaldrive") {
-                NSWorkspace.shared.activateFileViewerSelecting([HubProcess.dataDirectory])
+                NSWorkspace.shared.activateFileViewerSelecting([appState.hubProcess.dataDir])
             }
             MenuRowButton(title: "Restart Hub", systemImage: "arrow.triangle.2.circlepath") {
                 Task { await appState.restartHub() }

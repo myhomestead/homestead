@@ -9,14 +9,14 @@ use serde_json::Value;
 const HELP: &str = "homestead: your personal backend & sandboxed household app CLI
 
 Server & household:
-  homestead up [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
+  homestead up [--dir <path>] [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
   homestead status [--json]
   homestead open [app-id]
   homestead apps [list | install <id> | uninstall <id> [--delete-data] | undo <id> [--since <iso>]]
   homestead invite <name> [--role member|guest|admin] [--devices <n>]
   homestead mcp
   homestead backup [now | list | verify [--recovery-key <key>]]
-  homestead restore <backup-path> [--db <path>] [--apps-dir <dir>]
+  homestead restore <backup-path> [--dir <path>] [--db <path>] [--apps-dir <dir>]
 
 Data:
   homestead collections [--json]
@@ -93,6 +93,7 @@ fn main() {
                     | "--summary"
                     | "--path"
                     | "--out"
+                    | "--dir"
                     | "--db"
                     | "--apps-dir"
                     | "--listen"
@@ -136,10 +137,13 @@ fn main() {
                 .unwrap_or(8787);
             let listen = flag("--listen").unwrap_or_else(|| format!("0.0.0.0:{port}"));
             let origin = flag("--origin").unwrap_or_else(|| format!("http://localhost:{port}"));
+            let workspace_dir = flag("--dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(ops::default_workspace_dir);
             let db_path = match flag("--db") {
                 Some(p) => PathBuf::from(p),
                 None => {
-                    let data_dir = ops::default_data_dir();
+                    let data_dir = workspace_dir.join("data");
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {
                         fail(format!("could not create {}: {e}", data_dir.display()));
                     }
@@ -147,7 +151,9 @@ fn main() {
                 }
             };
             let mut cmd = std::process::Command::new(&hub_bin);
-            cmd.arg("--db")
+            cmd.arg("--dir")
+                .arg(&workspace_dir)
+                .arg("--db")
                 .arg(&db_path)
                 .arg("--listen")
                 .arg(&listen)
@@ -184,10 +190,13 @@ fn main() {
                 .get(1)
                 .unwrap_or_else(|| fail("restore needs <backup-path> (folder or .hsbackup file)"));
             let hub_bin = ops::locate_hub_binary().unwrap_or_else(|e| fail(e));
+            let workspace_dir = flag("--dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(ops::default_workspace_dir);
             let db_path = match flag("--db") {
                 Some(p) => PathBuf::from(p),
                 None => {
-                    let data_dir = ops::default_data_dir();
+                    let data_dir = workspace_dir.join("data");
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {
                         fail(format!("could not create {}: {e}", data_dir.display()));
                     }
@@ -195,7 +204,9 @@ fn main() {
                 }
             };
             let mut cmd = std::process::Command::new(&hub_bin);
-            cmd.arg("--db")
+            cmd.arg("--dir")
+                .arg(&workspace_dir)
+                .arg("--db")
                 .arg(&db_path)
                 .arg("--restore")
                 .arg(backup_path);

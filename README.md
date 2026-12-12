@@ -52,7 +52,10 @@ homestead up --open
 ```
 
 Your browser opens a single-screen setup with starter apps (**Documents**,
-**Grocery List**, **Recipes**) and optional sample items pre-selected.
+**Grocery List**, **Recipes**) and optional sample items pre-selected. Your
+apps, agent context (`.mcp.json`, `.homestead/schema.json`, `AGENTS.md`,
+skills), and gitignored vault (`data/`) all live cleanly inside `~/homestead/`
+(override with `--dir` or `HOMESTEAD_DIR`).
 
 ### 2. Or use the macOS menu-bar tray companion
 

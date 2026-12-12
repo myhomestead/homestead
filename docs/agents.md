@@ -32,15 +32,27 @@ plus **Allow reading attached files (`blobs:read`)** and **App builder tools**.
 Grants stay persistent until disconnected (or can be time-limited) and can be
 updated inline anytime under **AI & MCP** (`PATCH /v1/agent-connections/{id}`).
 
-### Live Apps Folder & Agent Skills
+### Homestead Workspace Folder (`~/homestead`) & Agent Skills
 
-In your live Homestead Apps folder (`~/Homestead Apps` by default, configurable
-in Settings or `--apps-dir`), the hub automatically writes `AGENTS.md`,
-`CLAUDE.md`, and Agent Skills under `.agents/skills/` and `.claude/skills/`,
-plus `.homestead/homestead.d.ts` and `tsconfig.json` inside each installed app
-folder. Point any coding agent directly at the folder — code edits take effect
-immediately, while `manifest.json` changes wait for admin review via
-`:syncFromDisk`.
+Your Homestead workspace (`~/homestead` by default, configurable via `--dir`,
+`HOMESTEAD_DIR`, or **Settings**) is provisioned automatically as an
+agent-ready project:
+
+- `apps/<id>/` — live source files for every installed app (plus any new app
+  folders you create, which appear in **Apps & Registry → Found in your
+  Homestead folder** for 1-click Preview & Install)
+- `data/` — private SQLite database, uploaded files, and local keys (gitignored
+  by default)
+- `.mcp.json` — pre-configured MCP server entry pointing at your live `/mcp`
+  endpoint
+- `.homestead/schema.json` & `.homestead/homestead.d.ts` — live schema and
+  typed SDK definitions kept in sync automatically
+- `README.md`, `AGENTS.md`, `CLAUDE.md`, `.gitignore`, and Agent Skills under
+  `.agents/skills/` and `.claude/skills/`
+
+Point Claude Code, Cursor, or Codex directly at `~/homestead` — code edits
+inside `apps/<id>/` take effect immediately, while `manifest.json` changes wait
+for admin review via `:syncFromDisk`.
 
 ## MCP Tools (22 Focused Tools)
 

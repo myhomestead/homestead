@@ -11,9 +11,10 @@ use serde_json::{json, Value};
 
 use crate::{agents_md, Client, Result};
 
-/// Default data directory matching the macOS app on macOS and XDG on Linux.
-pub fn default_data_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("HOMESTEAD_DATA_DIR") {
+/// Default Homestead workspace directory (`~/homestead`), overrideable with
+/// `HOMESTEAD_DIR`. Data lives in `<workspace>/data` and live apps in `<workspace>/apps`.
+pub fn default_workspace_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("HOMESTEAD_DIR") {
         let trimmed = override_dir.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
@@ -22,19 +23,18 @@ pub fn default_data_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(target_os = "macos")]
-    {
-        home.join("Library")
-            .join("Application Support")
-            .join("dev.myhomestead.homestead2")
+    home.join("homestead")
+}
+
+/// Default data directory (`~/homestead/data`), overrideable with `HOMESTEAD_DATA_DIR`.
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("HOMESTEAD_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local").join("share"))
-            .join("homestead")
-    }
+    default_workspace_dir().join("data")
 }
 
 /// Locates the `homestead-hub` executable:

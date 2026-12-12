@@ -1,25 +1,24 @@
-//! `homestead-hub`: runs a family's Homestead on this computer.
+//! `homestead-hub`: runs a household's Homestead on this computer.
 //!
-//! Usage: `homestead-hub [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>]`
-//! Defaults: `homestead.db` in the current folder, `~/Homestead Apps` for live
-//! apps on disk, 127.0.0.1:8787, and `http://localhost:8787` as the origin
-//! passkeys are bound to.
+//! Usage: `homestead-hub [--dir <path>] [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>]`
+//! Defaults: `~/homestead` workspace (`~/homestead/data/homestead.db` and
+//! `~/homestead/apps/`), `127.0.0.1:8787`, and `http://localhost:8787`.
 //!
-//! On first run it prints a one-time setup code. The desktop app passes it
-//! to `POST /v1/homestead:setup`.
-//!
-//! `homestead-hub [--db <path>] --restore <backup file>` brings a Homestead
-//! back from a backup into a new database, then exits. It reads the
+//! `homestead-hub [--dir <path>] [--db <path>] --restore <backup>` brings a
+//! Homestead back from a backup into a new database, then exits. It reads the
 //! recovery key from `HOMESTEAD_RECOVERY_KEY` or asks for it.
 
 #[tokio::main]
 async fn main() {
-    let mut db = String::from("homestead.db");
-    let mut listen = String::from("127.0.0.1:8787");
-    let mut origin = String::from("http://localhost:8787");
-    let mut apps_dir: Option<std::path::PathBuf> = std::env::var_os("HOMESTEAD_APPS_DIR")
+    let mut workspace_dir: Option<std::path::PathBuf> = std::env::var_os("HOMESTEAD_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
+    let mut db_override: Option<String> = None;
+    let mut apps_dir_override: Option<std::path::PathBuf> = std::env::var_os("HOMESTEAD_APPS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let mut listen = String::from("127.0.0.1:8787");
+    let mut origin = String::from("http://localhost:8787");
     let mut restore_from: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -30,16 +29,17 @@ async fn main() {
             })
         };
         match arg.as_str() {
-            "--db" => db = value("--db"),
-            "--apps-dir" => apps_dir = Some(std::path::PathBuf::from(value("--apps-dir"))),
+            "--dir" => workspace_dir = Some(std::path::PathBuf::from(value("--dir"))),
+            "--db" => db_override = Some(value("--db")),
+            "--apps-dir" => apps_dir_override = Some(std::path::PathBuf::from(value("--apps-dir"))),
             "--listen" => listen = value("--listen"),
             "--origin" => origin = value("--origin"),
             "--restore" => restore_from = Some(value("--restore")),
             "-h" | "--help" => {
                 println!(
-                    "homestead-hub [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>]"
+                    "homestead-hub [--dir <path>] [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>]"
                 );
-                println!("homestead-hub [--db <path>] --restore <backup file>");
+                println!("homestead-hub [--dir <path>] [--db <path>] --restore <backup>");
                 return;
             }
             other => {
@@ -49,10 +49,27 @@ async fn main() {
         }
     }
 
-    let default_apps_dir = apps_dir.or_else(homestead_core::app_disk::default_visible_apps_dir);
+    let resolved_workspace = workspace_dir
+        .or(apps_dir_override)
+        .or_else(homestead_core::app_disk::default_workspace_dir);
+
+    let db = match db_override {
+        Some(p) => p,
+        None => match &resolved_workspace {
+            Some(ws) => {
+                let data_dir = ws.join("data");
+                if let Err(e) = std::fs::create_dir_all(&data_dir) {
+                    eprintln!("could not create {}: {e}", data_dir.display());
+                    std::process::exit(1);
+                }
+                data_dir.join("homestead.db").to_string_lossy().into_owned()
+            }
+            None => String::from("homestead.db"),
+        },
+    };
 
     if let Some(from) = restore_from {
-        std::process::exit(restore(&db, &from, default_apps_dir));
+        std::process::exit(restore(&db, &from, resolved_workspace));
     }
 
     let listener = tokio::net::TcpListener::bind(&listen)
@@ -62,7 +79,7 @@ async fn main() {
             std::process::exit(1);
         });
     let running =
-        homestead_hub::serve::start_with_apps_dir(&db, listener, &origin, default_apps_dir)
+        homestead_hub::serve::start_with_apps_dir(&db, listener, &origin, resolved_workspace)
             .await
             .unwrap_or_else(|e| {
                 eprintln!("{e}");
@@ -72,7 +89,8 @@ async fn main() {
         "Homestead hub serving {db} at http://{}/v1 (origin {origin})",
         running.addr
     );
-    println!("Apps folder: {}", running.apps_dir.display());
+    println!("Workspace: {}", running.workspace_dir.display());
+    println!("Apps:      {}", running.apps_dir.display());
     if let Some(lan) = &running.lan_origin {
         println!("Home Wi-Fi: {lan}/");
     }
@@ -86,7 +104,7 @@ async fn main() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn restore(db: &str, from: &str, default_apps_dir: Option<std::path::PathBuf>) -> i32 {
+fn restore(db: &str, from: &str, default_workspace: Option<std::path::PathBuf>) -> i32 {
     if std::path::Path::new(db).exists() {
         eprintln!("{db} already exists; restore into a new database");
         return 1;
@@ -107,7 +125,7 @@ fn restore(db: &str, from: &str, default_apps_dir: Option<std::path::PathBuf>) -
         eprintln!("can't open {from}: path not found");
         return 1;
     }
-    let open = match default_apps_dir {
+    let open = match default_workspace {
         Some(dir) => homestead_core::Store::open_with_apps_dir(db, dir),
         None => homestead_core::Store::open(db),
     };
@@ -115,7 +133,7 @@ fn restore(db: &str, from: &str, default_apps_dir: Option<std::path::PathBuf>) -
     match result {
         Ok(info) => {
             println!(
-                "Restored {} from {} ({} files). Start the hub with --db {db}.",
+                "Restored {} from {} ({} files). Start the hub with `homestead up`.",
                 info.homestead.as_deref().unwrap_or("your Homestead"),
                 info.create_time,
                 info.files
@@ -123,7 +141,6 @@ fn restore(db: &str, from: &str, default_apps_dir: Option<std::path::PathBuf>) -
             0
         }
         Err(e) => {
-            // It didn't exist before, so clean up everything it started.
             for suffix in ["", "-wal", "-shm"] {
                 let _ = std::fs::remove_file(format!("{db}{suffix}"));
             }

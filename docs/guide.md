@@ -78,6 +78,6 @@ Choose how your household and extended family connect:
   family without a VPN)
 
 ### 7. Settings (`#/settings`)
-Configure household branding, on-disk Apps folder (`~/Homestead Apps`),
+Configure household branding, your Homestead workspace folder (`~/homestead`),
 automatic daily encrypted deduplicated backups, your emergency recovery key,
 and review the security & access logs.

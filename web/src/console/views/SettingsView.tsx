@@ -161,17 +161,18 @@ export function SettingsView({ query: _query }: { query?: string }) {
         description="Configure your apps folder, encrypted backups, Homestead identity, and security audit log. AI & MCP live under AI & Agents; remote access lives under Remote Access."
       />
 
-      {/* 1. Live Apps Folder */}
+      {/* 1. Homestead Workspace Folder */}
       {appStorageSettings && (
         <Card>
           <CardHeader>
             <div className="flex items-center gap-2">
               <FolderOpen className="size-4 text-primary" />
-              <CardTitle className="text-base">Apps folder</CardTitle>
+              <CardTitle className="text-base">Homestead folder</CardTitle>
             </div>
             <CardDescription>
-              Installed apps live directly in this folder on this computer so you can point coding
-              agents or editors straight at the code.
+              Your workspace root (default <code>~/homestead</code>): live apps live in{" "}
+              <code>apps/</code>, private vault data in <code>data/</code> (gitignored), and live
+              schemas &amp; MCP config in <code>.homestead/</code> and <code>.mcp.json</code>.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -179,7 +180,7 @@ export function SettingsView({ query: _query }: { query?: string }) {
               <Input
                 value={appStorageFolder}
                 onChange={(e) => setAppStorageFolder(e.target.value)}
-                placeholder={appStorageSettings.default_folder || "~/Homestead Apps"}
+                placeholder={appStorageSettings.default_folder || "~/homestead"}
                 className="flex-1 min-w-[240px] font-mono text-xs"
               />
               <Button

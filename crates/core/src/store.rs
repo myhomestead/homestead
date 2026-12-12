@@ -245,7 +245,7 @@ impl Store {
     }
 
     /// Opens the database at `path` with a custom default Apps folder (used by
-    /// `homestead-hub` to default to a visible folder like `~/Homestead Apps`
+    /// `homestead-hub` to default to a visible folder like `~/homestead`
     /// unless the user has configured a different `apps_dir` setting).
     pub fn open_with_apps_dir(
         path: impl AsRef<Path>,
@@ -314,17 +314,29 @@ impl Store {
         Ok(store)
     }
 
-    /// Active folder holding live on-disk installed apps and Agent Skills.
-    pub fn apps_dir(&self) -> std::path::PathBuf {
+    /// Active Homestead workspace root folder (default `~/homestead`), holding
+    /// `apps/`, `data/`, `README.md`, `AGENTS.md`, `.gitignore`, `.mcp.json`,
+    /// `.homestead/`, and Agent Skills.
+    pub fn workspace_dir(&self) -> std::path::PathBuf {
         self.apps_dir.lock().expect("apps_dir lock").clone()
     }
 
-    /// Default Apps folder used when no custom `apps_dir` setting is saved.
-    pub fn default_apps_dir(&self) -> std::path::PathBuf {
+    /// Default Homestead workspace folder used when no custom setting is saved.
+    pub fn default_workspace_dir(&self) -> std::path::PathBuf {
         self.default_apps_dir.clone()
     }
 
-    /// Live on-disk directory for a single installed app.
+    /// Active folder holding live on-disk installed apps (`<workspace>/apps`).
+    pub fn apps_dir(&self) -> std::path::PathBuf {
+        self.workspace_dir().join("apps")
+    }
+
+    /// Default Apps folder used when no custom setting is saved (`<default>/apps`).
+    pub fn default_apps_dir(&self) -> std::path::PathBuf {
+        self.default_apps_dir.join("apps")
+    }
+
+    /// Live on-disk directory for a single installed app (`<workspace>/apps/<id>`).
     pub fn app_dir(&self, app_id: &str) -> std::path::PathBuf {
         self.apps_dir().join(app_id)
     }
@@ -334,18 +346,20 @@ impl Store {
         self.ephemeral_apps
     }
 
-    /// Ensures the Apps directory has root Agent Skills + `AGENTS.md`/`CLAUDE.md`
-    /// and that every installed app is materialized on disk.
+    /// Ensures the Homestead workspace root has `apps/`, `data/`, `README.md`,
+    /// `.gitignore`, `AGENTS.md`, `CLAUDE.md`, and Agent Skills, and that every
+    /// installed app is materialized under `<workspace>/apps/<id>`.
     pub fn ensure_apps_on_disk(&self) -> Result<()> {
-        let dir = self.apps_dir();
+        let workspace = self.workspace_dir();
+        let apps_dir = workspace.join("apps");
         if !self.ephemeral_apps {
-            crate::app_disk::provision_workspace(&dir)?;
+            crate::app_disk::provision_workspace(&workspace)?;
         } else {
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| Error::Internal(format!("can't create {}: {e}", dir.display())))?;
+            std::fs::create_dir_all(&apps_dir)
+                .map_err(|e| Error::Internal(format!("can't create {}: {e}", apps_dir.display())))?;
         }
         for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
-            let app_path = dir.join(&app.id);
+            let app_path = apps_dir.join(&app.id);
             if !app_path.is_dir() {
                 if let Ok(files) = self.app_installed_bundle(&app.id) {
                     if !files.is_empty() {
@@ -357,10 +371,25 @@ impl Store {
         Ok(())
     }
 
-    /// Updates the configured Apps directory, migrating existing installed app
-    /// folders (including any live disk edits) into the new folder and
-    /// provisioning Agent Skills there. Passing `None` or an empty string
-    /// resets to `default_apps_dir()`.
+    /// Discovers unregistered app folders sitting in `<workspace>/apps/` that
+    /// contain a `manifest.json`.
+    pub fn discover_local_apps(&self) -> Result<Vec<crate::app_disk::DiscoveredLocalApp>> {
+        if self.ephemeral_apps {
+            return Ok(Vec::new());
+        }
+        let installed: HashSet<String> = self
+            .apps()?
+            .into_iter()
+            .filter(|a| a.version.is_some())
+            .map(|a| a.id)
+            .collect();
+        crate::app_disk::discover_local_apps(&self.apps_dir(), &installed)
+    }
+
+    /// Updates the configured Homestead workspace directory, migrating existing
+    /// installed app folders (including any live disk edits) into `<new>/apps/`
+    /// and provisioning workspace files & Agent Skills there. Passing `None` or
+    /// an empty string resets to `default_workspace_dir()`.
     pub fn set_apps_dir(&self, new_dir: Option<&str>) -> Result<std::path::PathBuf> {
         let raw = new_dir.map(str::trim).unwrap_or("");
         let (target, setting_value) = if raw.is_empty() {
@@ -374,25 +403,29 @@ impl Store {
             (validated, s)
         };
 
-        let old_dir = self.apps_dir();
-        let old_canon = std::fs::canonicalize(&old_dir).unwrap_or_else(|_| old_dir.clone());
-        let new_canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let old_apps_dir = self.apps_dir();
+        let new_apps_dir = target.join("apps");
+        let old_canon =
+            std::fs::canonicalize(&old_apps_dir).unwrap_or_else(|_| old_apps_dir.clone());
+        let new_canon =
+            std::fs::canonicalize(&new_apps_dir).unwrap_or_else(|_| new_apps_dir.clone());
 
         if !self.ephemeral_apps {
             crate::app_disk::provision_workspace(&target)?;
         } else {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| Error::Internal(format!("can't create {}: {e}", target.display())))?;
+            std::fs::create_dir_all(&new_apps_dir).map_err(|e| {
+                Error::Internal(format!("can't create {}: {e}", new_apps_dir.display()))
+            })?;
         }
 
         if old_canon != new_canon {
             for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
-                let dst = target.join(&app.id);
+                let dst = new_apps_dir.join(&app.id);
                 if dst.is_dir() {
                     // Destination already contains this app's folder; preserve user's files there.
                     continue;
                 }
-                let src = old_dir.join(&app.id);
+                let src = old_apps_dir.join(&app.id);
                 if src.is_dir() {
                     crate::app_disk::copy_dir_recursive(&src, &dst)?;
                 } else if let Ok(files) = self.app_installed_bundle(&app.id) {

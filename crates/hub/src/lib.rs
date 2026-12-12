@@ -245,6 +245,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
         .route(
+            "/v1/apps/local-discovered",
+            get(auth::list_local_discovered_apps),
+        )
+        .route(
             "/v1/apps:install",
             post(auth::install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
         )
