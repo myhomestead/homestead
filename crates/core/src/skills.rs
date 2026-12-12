@@ -264,7 +264,12 @@ declare module "sonner" {
 declare module "lucide-react" {
   import type * as React from "react";
   const icon: React.ComponentType<any>;
+  export const ArrowDown: typeof icon;
+  export const ArrowUp: typeof icon;
+  export const ArrowLeft: typeof icon;
+  export const ArrowRight: typeof icon;
   export const Plus: typeof icon;
+  export const Minus: typeof icon;
   export const Trash2: typeof icon;
   export const Check: typeof icon;
   export const X: typeof icon;
@@ -278,8 +283,11 @@ declare module "lucide-react" {
   export const Download: typeof icon;
   export const ExternalLink: typeof icon;
   export const ChevronDown: typeof icon;
+  export const ChevronUp: typeof icon;
   export const ChevronRight: typeof icon;
   export const ChevronLeft: typeof icon;
+  export const MoreHorizontal: typeof icon;
+  export const MoreVertical: typeof icon;
   export const Calendar: typeof icon;
   export const Clock: typeof icon;
   export const Users: typeof icon;
@@ -294,6 +302,7 @@ declare module "lucide-react" {
   export const Copy: typeof icon;
   export const Heart: typeof icon;
   export const Star: typeof icon;
+  export const Store: typeof icon;
   export const AlertCircle: typeof icon;
   export const Info: typeof icon;
   export const CheckCircle2: typeof icon;
@@ -313,11 +322,18 @@ declare module "react" {
   export type MouseEvent<T = any> = any;
   export type KeyboardEvent<T = any> = any;
   export function useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void];
+  export function useReducer<S, A>(reducer: (state: S, action: A) => S, initial: S): [S, (action: A) => void];
   export function useEffect(effect: () => void | (() => void), deps?: readonly any[]): void;
   export function useMemo<T>(factory: () => T, deps?: readonly any[]): T;
   export function useCallback<T extends (...args: any[]) => any>(cb: T, deps?: readonly any[]): T;
   export function useRef<T>(initial: T): { current: T };
+  export function useId(): string;
+  export function useTransition(): [boolean, (fn: () => void) => void];
+  export function createContext<T>(defaultValue: T): any;
+  export function useContext<T>(context: any): T;
   export const Fragment: ComponentType<any>;
+  export const StrictMode: ComponentType<any>;
+  export const Suspense: ComponentType<any>;
   const React: any;
   export default React;
 }
