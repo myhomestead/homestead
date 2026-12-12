@@ -5,7 +5,6 @@ import {
   Database,
   DoorOpen,
   Home,
-  Inbox,
   LayoutDashboard,
   LayoutGrid,
   LogOut,
@@ -56,10 +55,9 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   };
 
   const navItems = [
-    { href: "#/apps", label: "Apps", icon: LayoutGrid, badge: badges.approvals },
+    { href: "#/apps", label: "Apps", icon: LayoutGrid, badge: 0 },
     { href: "#/ai", label: "AI & Agents", icon: Bot },
     { href: "#/people", label: "People and sharing", icon: Users },
-    { href: "#/proposals", label: "Proposals", icon: Inbox, badge: badges.proposals },
     { href: "#/front-door", label: "Remote access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];

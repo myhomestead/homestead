@@ -23,12 +23,12 @@
 //!   `schedule`, on `triggers` (record changes), or when called.
 //! - `surfaces` are pages the app can share with people by invite.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::auth::validate_scopes;
-use crate::{bindings, ids, schema, Error, Result};
+use crate::{ids, schema, Error, Result};
 
 fn default_schema_version() -> u32 {
     1
@@ -400,8 +400,6 @@ impl Manifest {
                 ("sandboxes", _) => {
                     "Make practice copies of your Homestead with made-up data".to_string()
                 }
-                ("proposals", "write") => "Suggest changes for an admin to approve".to_string(),
-                ("proposals", _) => "See suggested changes".to_string(),
                 ("schema", _) => "See what kinds of records your Homestead keeps".to_string(),
                 ("ai", "use") => "Use your Homestead's AI model".to_string(),
                 ("ai", "vision") => {
@@ -683,9 +681,6 @@ pub struct InstallPreview {
     /// Collections newly declared or accessed in this version compared to the installed version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added_collections: Vec<String>,
-    /// Classified schema diff when upgrading an already-installed app.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub schema_diff: Option<bindings::SchemaDiff>,
     /// Bundle file changes compared to the currently installed version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_diff: Option<BundleFileDiff>,
@@ -696,7 +691,7 @@ pub struct InstallPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remixed_from: Option<RemixedFrom>,
     pub digest: String,
-    /// The steward's notes on what the app asks for.
+    /// Static review notes on what the app asks for.
     pub review: Vec<crate::steward::Note>,
 }
 
@@ -819,42 +814,35 @@ impl Store {
             .collect();
         manifest.validate_references(&existing_names)?;
 
-        let mut simulated_taken = existing_names.clone();
+        let old_manifest = if current_version.is_some() {
+            self.manifest(&manifest.id)?
+        } else {
+            None
+        };
+        let old_declared: HashSet<String> = old_manifest
+            .as_ref()
+            .map(|m| m.collections.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+
         let mut collections = Vec::with_capacity(manifest.collections.len());
         let mut new_collections = Vec::new();
         let mut overlapping_collections = Vec::new();
         for coll in &manifest.collections {
             let norm = schema::normalize_collection_spec(coll)?;
-            if let Some(prev) = self.resolve_binding(&manifest.id, &norm.name, None)? {
-                if existing_names.contains(&prev.target_collection) {
-                    collections.push(CollectionPreview {
-                        name: norm.name,
-                        type_name: norm.type_name,
-                        description: norm.description,
-                        fields: norm.fields,
-                        status: "existing".into(),
-                        existing_collection: Some(prev.target_collection.clone()),
-                        default_target: prev.target_collection,
-                    });
-                    continue;
-                }
-            }
             if existing_names.contains(&norm.name) {
-                let default_target =
-                    bindings::sanitized_prefixed_name(&manifest.id, &norm.name, &simulated_taken);
-                simulated_taken.insert(default_target.clone());
-                overlapping_collections.push(norm.name.clone());
+                if !old_declared.contains(&norm.name) {
+                    overlapping_collections.push(norm.name.clone());
+                }
                 collections.push(CollectionPreview {
                     existing_collection: Some(norm.name.clone()),
+                    default_target: norm.name.clone(),
                     name: norm.name,
                     type_name: norm.type_name,
                     description: norm.description,
                     fields: norm.fields,
-                    status: "conflict".into(),
-                    default_target,
+                    status: "existing".into(),
                 });
             } else {
-                simulated_taken.insert(norm.name.clone());
                 new_collections.push(norm.name.clone());
                 collections.push(CollectionPreview {
                     default_target: norm.name.clone(),
@@ -868,14 +856,11 @@ impl Store {
             }
         }
 
-        let (schema_diff, added_collections) = if current_version.is_some() {
-            let old_schema = self.app_schema(&manifest.id, None)?;
-            let old_colls = old_schema
+        let added_collections = if current_version.is_some() {
+            let old_colls = old_manifest
                 .as_ref()
-                .map(|s| s.collections.as_slice())
+                .map(|m| m.collections.as_slice())
                 .unwrap_or(&[]);
-            let diff =
-                bindings::classify_schema_diff(old_colls, &manifest.collections, &existing_household);
             let mut old_accessed: BTreeSet<String> = old_colls
                 .iter()
                 .map(|c| c.name.clone())
@@ -899,13 +884,9 @@ impl Store {
                     }
                 }
             }
-            let added: Vec<String> = new_accessed
-                .difference(&old_accessed)
-                .cloned()
-                .collect();
-            (Some(diff), added)
+            new_accessed.difference(&old_accessed).cloned().collect()
         } else {
-            (None, Vec::new())
+            Vec::new()
         };
 
         let new_scopes: Vec<String> = manifest
@@ -914,7 +895,7 @@ impl Store {
             .filter(|p| !old_scopes.contains(p))
             .cloned()
             .collect();
-        let mut review = crate::steward::review_with_store(self, &manifest, files)?;
+        let mut review = crate::steward::review(&manifest, files);
         if current_version.is_some() {
             if !new_scopes.is_empty() {
                 review.push(crate::steward::Note {
@@ -969,7 +950,6 @@ impl Store {
             new_collections,
             overlapping_collections,
             added_collections,
-            schema_diff,
             file_diff,
             ai: manifest.ai.clone(),
             remixed_from: manifest.remixed_from.clone(),
@@ -978,32 +958,14 @@ impl Store {
         })
     }
 
-    /// Installs or upgrades an app from its bundle using default collection
-    /// resolutions. The caller must be an admin who has seen the preview.
+    /// Installs or upgrades an app from its bundle, provisioning any declared
+    /// collections atomically. The caller must be an admin who has seen the preview.
     pub fn install_app(&self, files: &Files, installer: &str) -> Result<crate::App> {
-        self.install_app_with_resolutions(files, installer, &HashMap::new())
-    }
-
-    /// Installs or upgrades an app from its bundle, persisting `app_schemas`
-    /// and provisioning declared collections and bindings atomically.
-    pub fn install_app_with_resolutions(
-        &self,
-        files: &Files,
-        installer: &str,
-        resolutions: &HashMap<String, bindings::CollectionResolution>,
-    ) -> Result<crate::App> {
-        let preview = self.preview_install(files)?;
+        let _preview = self.preview_install(files)?;
         let manifest = manifest_of(files)?;
-        let old_schema = self.app_schema(&manifest.id, None)?;
         let digest = bundle_digest(files);
         let signature = b64(&self.signing_key()?.sign(digest.as_bytes()).to_bytes());
         let now = timefmt::now();
-        let app_ns = manifest
-            .namespaces()
-            .into_iter()
-            .next()
-            .map(|ns| bindings::sanitize_namespace(&ns))
-            .unwrap_or_else(|| bindings::sanitize_namespace(&manifest.id));
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
@@ -1040,39 +1002,51 @@ impl Store {
                 now
             ],
         )?;
-        let use_additive_evolution = resolutions.is_empty()
-            && preview
-                .schema_diff
-                .as_ref()
-                .is_some_and(|d| d.tier == bindings::EvolutionTier::Additive)
-            && old_schema
-                .as_ref()
-                .is_some_and(|s| manifest.schema_version > s.schema_version);
-        if use_additive_evolution {
-            bindings::apply_additive_schema_evolution_conn(
-                &tx,
-                &manifest.id,
-                old_schema.as_ref(),
-                manifest.schema_version,
-                &manifest.collections,
-                &app_ns,
-                installer,
-            )?;
-        } else {
-            bindings::save_app_schema_conn(
-                &tx,
-                &manifest.id,
-                manifest.schema_version,
-                &manifest.collections,
-            )?;
-            bindings::provision_app_collections_conn(
-                &tx,
-                &manifest.id,
-                manifest.schema_version,
-                &manifest.collections,
-                resolutions,
-                installer,
-            )?;
+        for spec in &manifest.collections {
+            let coll = schema::normalize_collection_spec(spec)?;
+            let existing_fields: Option<String> = tx
+                .query_row(
+                    "SELECT fields FROM collections WHERE name = ?1",
+                    params![coll.name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(fields_raw) = existing_fields {
+                let mut merged: Vec<schema::Field> =
+                    serde_json::from_str(&fields_raw).unwrap_or_default();
+                let mut changed = false;
+                for f in &coll.fields {
+                    if !merged.iter().any(|e| e.name == f.name) {
+                        merged.push(f.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let fields_json = serde_json::to_string(&merged)
+                        .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+                    tx.execute(
+                        "UPDATE collections SET fields = ?2, update_time = ?3 WHERE name = ?1",
+                        params![coll.name, fields_json, now],
+                    )?;
+                }
+            } else {
+                let fields_json = serde_json::to_string(&coll.fields)
+                    .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+                tx.execute(
+                    "INSERT INTO collections (name, type_name, id_prefix, description, fields, created_by, create_time, update_time)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        coll.name,
+                        coll.type_name,
+                        coll.id_prefix,
+                        coll.description,
+                        fields_json,
+                        installer,
+                        now,
+                        now
+                    ],
+                )?;
+            }
         }
         if manifest.ai.is_some()
             || manifest
@@ -1553,30 +1527,13 @@ mod install_tests {
         let p2 = store.preview_install(&app2).unwrap();
         assert_eq!(p2.new_collections, ["meal_plans"]);
         assert_eq!(p2.overlapping_collections, ["recipes"]);
-        assert_eq!(p2.collections[0].status, "conflict");
+        assert_eq!(p2.collections[0].status, "existing");
         assert_eq!(
             p2.collections[0].existing_collection.as_deref(),
             Some("recipes")
         );
-        assert_eq!(p2.collections[0].default_target, "meal_planner_recipes");
+        assert_eq!(p2.collections[0].default_target, "recipes");
         assert_eq!(p2.collections[1].status, "create");
-
-        // Invalid resolution rolls back the entire install atomically.
-        let bad_res = HashMap::from([(
-            "recipes".into(),
-            bindings::CollectionResolution::BindExisting {
-                target_collection: "recipes".into(),
-                filter: Some("bad ==".into()),
-                defaults: Default::default(),
-                field_map: Default::default(),
-            },
-        )]);
-        assert!(store
-            .install_app_with_resolutions(&app2, "people/alex", &bad_res)
-            .is_err());
-        assert!(store.app("meal-planner").is_err());
-        assert!(store.collection("meal_plans").is_err());
-        assert!(store.app_schema("meal-planner", None).unwrap().is_none());
     }
 }
 
@@ -1894,14 +1851,9 @@ impl Store {
 
     /// Snapshots and installs an app's live folder on disk as a new signed
     /// version, applying any approved `manifest.json` permission/schema updates.
-    pub fn sync_from_disk(
-        &self,
-        app_id: &str,
-        installer: &str,
-        resolutions: &HashMap<String, bindings::CollectionResolution>,
-    ) -> Result<crate::App> {
+    pub fn sync_from_disk(&self, app_id: &str, installer: &str) -> Result<crate::App> {
         let files = self.bundle_from_disk_for_sync(app_id)?;
-        self.install_app_with_resolutions(&files, installer, resolutions)
+        self.install_app(&files, installer)
     }
 }
 

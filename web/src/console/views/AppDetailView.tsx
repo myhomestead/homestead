@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   Copy,
@@ -7,22 +7,18 @@ import {
   FolderOpen,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
   Sparkles,
   Trash2,
-  Unlink,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { downloadText, formatKind, when, words } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
-import { BindingSummary } from "../components/InstallCard";
 import { PageHeader } from "@/components/shared/page-header";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -48,19 +44,9 @@ export function AppDetailView({ id }: { id: string }) {
   const [app, setApp] = useState<any>(null);
   const [versions, setVersions] = useState<any[]>([]);
   const [runs, setRuns] = useState<any[]>([]);
-  const [bindings, setBindings] = useState<any[]>([]);
   const [aiPolicy, setAiPolicy] = useState<any>(null);
   const [aiSettings, setAiSettings] = useState<any>(null);
   const [aiPolicyStatus, setAiPolicyStatus] = useState("");
-  const [grants, setGrants] = useState<any[]>([]);
-  const [people, setPeople] = useState<any[]>([]);
-  const [groups, setGroups] = useState<any[]>([]);
-  const [collectionDefaults, setCollectionDefaults] = useState<Record<string, string>>({});
-  const [grantGrantee, setGrantGrantee] = useState("");
-  const [grantTarget, setGrantTarget] = useState("");
-  const [grantRole, setGrantRole] = useState("app_access");
-  const [grantCaps, setGrantCaps] = useState<Record<string, "inherit" | "allow" | "deny">>({});
-  const [grantBusy, setGrantBusy] = useState(false);
 
   const [undoState, setUndoState] = useState<
     | { phase: "idle" }
@@ -81,33 +67,14 @@ export function AppDetailView({ id }: { id: string }) {
   const loadData = useCallback(async () => {
     setError("");
     try {
-      const [appData, versionsRes, runsRes, bindingsRes] = await Promise.all([
+      const [appData, versionsRes, runsRes] = await Promise.all([
         api("GET", `apps/${id}`),
         api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
         api("GET", `apps/${id}/runs`).catch(() => ({ results: [] })),
-        api("GET", `bindings?app=${encodeURIComponent(id)}`).catch(() => ({ results: [] })),
       ]);
       setApp(appData);
       setVersions(versionsRes.results || []);
       setRuns(runsRes.results || []);
-      setBindings(Array.isArray(bindingsRes.results) ? bindingsRes.results : []);
-
-      if (isAdmin) {
-        const [grantsRes, peopleRes, groupsRes, permsRes] = await Promise.all([
-          api("GET", `grants?app=${encodeURIComponent(id)}`).catch(() => ({ results: [] })),
-          api("GET", "people?max_page_size=200").catch(() => ({ results: [] })),
-          api("GET", "groups").catch(() => ({ results: [] })),
-          api("GET", "permissions").catch(() => ({ collections: {} })),
-        ]);
-        setGrants(grantsRes.results || []);
-        setPeople(peopleRes.results || []);
-        setGroups(groupsRes.results || []);
-        const defaults: Record<string, string> = {};
-        for (const [k, v] of Object.entries<any>(permsRes?.collections || {})) {
-          if (v?.member_default) defaults[k] = v.member_default;
-        }
-        setCollectionDefaults(defaults);
-      }
 
       const usesAi =
         Array.isArray(appData.scopes) &&
@@ -155,24 +122,6 @@ export function AppDetailView({ id }: { id: string }) {
     } catch (err: any) {
       setAiPolicyStatus("");
       toast.error(err?.message || "Could not update AI policy");
-    }
-  };
-
-  const handleUnlink = async (b: any) => {
-    if (
-      !window.confirm(
-        `Unlink ${app.display_name}'s "${b.app_collection}" from "${b.target_collection}"? Your household records stay safe, and the app will stop reading or writing through this link.`,
-      )
-    ) {
-      return;
-    }
-    try {
-      await api("DELETE", `bindings/${encodeURIComponent(b.id)}`);
-      await refreshTypes();
-      toast.success("Collection unlinked");
-      await loadData();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not unlink collection");
     }
   };
 
@@ -229,54 +178,6 @@ export function AppDetailView({ id }: { id: string }) {
       setUndoState({ phase: "idle" });
       toast.error(err?.message || "Could not undo changes");
     }
-  };
-
-  const handleMemberDefaultChange = async (collection: string, value: string) => {
-    try {
-      await api("PATCH", `types/${encodeURIComponent(collection)}`, { member_default: value });
-      setCollectionDefaults((prev) => ({ ...prev, [collection]: value }));
-      toast.success(`Updated member access for ${collection}`);
-    } catch (err: any) {
-      toast.error(err?.message || "Could not update collection access");
-    }
-  };
-
-  const handleSaveAppGrant = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!grantGrantee) return;
-    const target = grantTarget.trim() || `apps/${id}`;
-    const capabilities: Record<string, boolean> = {};
-    for (const [k, v] of Object.entries(grantCaps)) {
-      if (v === "allow") capabilities[k] = true;
-      if (v === "deny") capabilities[k] = false;
-    }
-    setGrantBusy(true);
-    try {
-      await api("POST", "grants?upsert=true", {
-        grantee: grantGrantee,
-        target,
-        app: `apps/${id}`,
-        role: grantRole,
-        capabilities,
-      });
-      toast.success("Access saved");
-      setGrantTarget("");
-      setGrantCaps({});
-      await loadData();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not save grant");
-    } finally {
-      setGrantBusy(false);
-    }
-  };
-
-  const granteeLabel = (grantee: string) => {
-    if (grantee.startsWith("groups/")) {
-      const g = groups.find((x) => x.path === grantee || `groups/${x.id}` === grantee);
-      return g ? `${g.display_name} (Group)` : grantee;
-    }
-    const p = people.find((x) => x.path === grantee || `people/${x.id}` === grantee);
-    return p ? p.display_name : grantee;
   };
 
   const handlePreviewSyncFromDisk = async () => {
@@ -637,239 +538,9 @@ export function AppDetailView({ id }: { id: string }) {
                 </p>
               )}
             </div>
-
-            <div className="space-y-2 border-t border-border pt-4">
-              <p className="text-sm font-semibold text-foreground">Connected collections</p>
-              {bindings.length > 0 ? (
-                <div className="space-y-2.5">
-                  {bindings.map((b: any) => (
-                    <div
-                      key={b.id}
-                      className="flex flex-col gap-3 rounded-lg border border-border bg-muted/25 p-3 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <BindingSummary appLabel={app.display_name} binding={b} />
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="destructive"
-                        className="shrink-0"
-                        onClick={() => handleUnlink(b)}
-                      >
-                        <Unlink className="mr-1.5 size-3.5" />
-                        Unlink
-                      </Button>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-sm text-muted-foreground">No collection connections right now.</p>
-              )}
-            </div>
           </CardContent>
         </Card>
       </section>
-
-      {/* Access & sharing */}
-      {isAdmin && (
-        <section className="space-y-2.5">
-          <h2 className="flex items-center gap-2 text-lg font-semibold tracking-tight">
-            <ShieldCheck className="size-4 text-primary" />
-            Access &amp; sharing
-          </h2>
-          <Card>
-            <CardContent className="space-y-5 pt-5">
-              {/* Member default per collection */}
-              {(() => {
-                const targetNames = Array.from(
-                  new Set([
-                    ...bindings.map((b: any) => b.target_collection),
-                    ...declared.map((c: any) => c.name),
-                  ]),
-                ).filter((n) => n && n !== "people" && collectionDefaults[n]);
-                if (targetNames.length === 0) return null;
-                return (
-                  <div className="space-y-2">
-                    <div className="text-sm font-semibold text-foreground">
-                      Household member default
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Admins always have full access. Control what other household members can do without an explicit grant.
-                    </p>
-                    <div className="space-y-2">
-                      {targetNames.map((cname) => (
-                        <div
-                          key={cname}
-                          className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3 py-2"
-                        >
-                          <span className="font-mono text-xs font-medium">{cname}</span>
-                          <select
-                            aria-label={`Member default for ${cname}`}
-                            value={collectionDefaults[cname] || "write"}
-                            onChange={(e) => handleMemberDefaultChange(cname, e.target.value)}
-                            className="h-8 rounded-md border border-input bg-card px-2.5 text-xs text-foreground"
-                          >
-                            <option value="write">Full access (default)</option>
-                            <option value="read">View only</option>
-                            <option value="none">Explicit grants only</option>
-                          </select>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* Declared policy summary */}
-              {app.access && (
-                <div className="space-y-2 border-t border-border pt-4">
-                  <div className="text-sm font-semibold text-foreground">Declared roles &amp; capabilities</div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {Object.entries<any>(app.access.roles || {}).map(([rid, r]) => (
-                      <Badge key={rid} variant="secondary">
-                        {r.display_name || rid} ({rid})
-                      </Badge>
-                    ))}
-                    {(app.access.capabilities || []).map((c: any) => (
-                      <Badge key={c.id} variant="outline">
-                        {c.display_name || c.id} (default: {c.default ? "allow" : "block"})
-                      </Badge>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Active grants */}
-              <div className="space-y-2 border-t border-border pt-4">
-                <div className="text-sm font-semibold text-foreground">Shared access grants</div>
-                {grants.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">No grants for this app yet.</p>
-                ) : (
-                  <Table>
-                    <TableBody>
-                      {grants.map((g: any) => (
-                        <TableRow key={g.id}>
-                          <TableCell>
-                            <div className="text-sm font-medium">{granteeLabel(g.grantee)}</div>
-                            <div className="font-mono text-xs text-muted-foreground">{g.target}</div>
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex flex-wrap gap-1">
-                              <Badge variant="secondary">{g.role}</Badge>
-                              {Object.entries<boolean>(g.capabilities || {}).map(([k, v]) => (
-                                <Badge key={k} variant={v ? "default" : "destructive"} className="text-[11px]">
-                                  {k}: {v ? "allow" : "block"}
-                                </Badge>
-                              ))}
-                            </div>
-                          </TableCell>
-                          <TableCell className="text-right">
-                            <Button
-                              size="sm"
-                              variant="destructive"
-                              onClick={async () => {
-                                try {
-                                  await api("DELETE", `grants/${encodeURIComponent(g.id)}`);
-                                  toast.success("Grant revoked");
-                                  await loadData();
-                                } catch (err: any) {
-                                  toast.error(err?.message || "Could not revoke grant");
-                                }
-                              }}
-                            >
-                              Revoke
-                            </Button>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                )}
-
-                <form onSubmit={handleSaveAppGrant} className="space-y-3 pt-2 max-w-md">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <Label htmlFor="app-grant-grantee">Person or group</Label>
-                      <select
-                        id="app-grant-grantee"
-                        value={grantGrantee}
-                        onChange={(e) => setGrantGrantee(e.target.value)}
-                        className="flex h-9 w-full rounded-md border border-input bg-card px-3 py-1 text-sm text-foreground"
-                      >
-                        <option value="">Choose…</option>
-                        {groups.map((g: any) => (
-                          <option key={g.id} value={`groups/${g.id}`}>
-                            Group: {g.display_name}
-                          </option>
-                        ))}
-                        {people.map((p: any) => (
-                          <option key={p.id} value={`people/${p.id}`}>
-                            {p.display_name} ({p.role})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="app-grant-role">Role</Label>
-                      <select
-                        id="app-grant-role"
-                        value={grantRole}
-                        onChange={(e) => setGrantRole(e.target.value)}
-                        className="flex h-9 w-full rounded-md border border-input bg-card px-3 py-1 text-sm text-foreground"
-                      >
-                        {(app.access?.roles
-                          ? ["app_access", ...Object.keys(app.access.roles)]
-                          : ["app_access", "read", "write"]
-                        ).map((r) => (
-                          <option key={r} value={r}>
-                            {r}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                  <div className="space-y-1">
-                    <Label htmlFor="app-grant-target">Target (leave blank for app-level defaults)</Label>
-                    <Input
-                      id="app-grant-target"
-                      value={grantTarget}
-                      onChange={(e) => setGrantTarget(e.target.value)}
-                      placeholder={`apps/${id} or albums/al-123`}
-                    />
-                  </div>
-                  {Array.isArray(app.access?.capabilities) && app.access.capabilities.length > 0 && (
-                    <div className="space-y-1.5">
-                      <Label>Capability overrides</Label>
-                      {app.access.capabilities.map((c: any) => (
-                        <div key={c.id} className="flex items-center justify-between gap-2 text-sm">
-                          <span>{c.display_name || c.id}</span>
-                          <select
-                            aria-label={c.display_name || c.id}
-                            value={grantCaps[c.id] || "inherit"}
-                            onChange={(e) =>
-                              setGrantCaps((prev) => ({
-                                ...prev,
-                                [c.id]: e.target.value as "inherit" | "allow" | "deny",
-                              }))
-                            }
-                            className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground"
-                          >
-                            <option value="inherit">Inherit</option>
-                            <option value="allow">Allow</option>
-                            <option value="deny">Block</option>
-                          </select>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  <Button type="submit" size="sm" disabled={grantBusy || !grantGrantee}>
-                    {grantBusy ? "Saving…" : "Save grant"}
-                  </Button>
-                </form>
-              </div>
-            </CardContent>
-          </Card>
-        </section>
-      )}
 
       {/* Versions */}
       {versions.length > 1 && (

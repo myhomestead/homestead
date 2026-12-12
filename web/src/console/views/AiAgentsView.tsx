@@ -8,14 +8,12 @@ import {
   ExternalLink,
   RefreshCw,
   Save,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { title, when } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
-import { promptForAgentTask } from "../components/WishForAppCard";
 import { PageHeader } from "@/components/shared/page-header";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -33,9 +31,8 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 
-type GrantLevel = "none" | "read" | "propose" | "write";
+type GrantLevel = "none" | "read" | "write";
 
 async function copyText(text: string, msg = "Copied to clipboard") {
   try {
@@ -50,10 +47,8 @@ function connectionLevels(conn: any, collections: string[]): Record<string, Gran
   const out: Record<string, GrantLevel> = {};
   const reads = new Set<string>(conn.read_scopes || []);
   const writes = new Set<string>(conn.write_scopes || []);
-  const proposes = new Set<string>(conn.propose_scopes || []);
   for (const c of collections) {
     if (writes.has(`${c}:write`)) out[c] = "write";
-    else if (proposes.has(c)) out[c] = "propose";
     else if (reads.has(`${c}:read`)) out[c] = "read";
     else out[c] = "none";
   }
@@ -81,17 +76,14 @@ function ConnectionCard({
     setSaving(true);
     try {
       const read: string[] = [];
-      const propose: string[] = [];
       const write: string[] = [];
       for (const c of collections) {
         const l = levels[c] || "none";
         if (l === "read") read.push(c);
-        else if (l === "propose") propose.push(c);
         else if (l === "write") write.push(c);
       }
       await api("PATCH", `agent-connections/${encodeURIComponent(conn.id)}`, {
         read,
-        propose,
         write,
         blobs_read: blobsRead,
         include_builder: includeBuilder,
@@ -218,7 +210,6 @@ function ConnectionCard({
                   <SelectContent>
                     <SelectItem value="none">No access</SelectItem>
                     <SelectItem value="read">Read only</SelectItem>
-                    <SelectItem value="propose">Read &amp; propose</SelectItem>
                     <SelectItem value="write">Direct write</SelectItem>
                   </SelectContent>
                 </Select>
@@ -241,7 +232,6 @@ export function AiAgentsView() {
   const { homestead, types } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [connections, setConnections] = useState<any[]>([]);
-  const [tasks, setTasks] = useState<any[]>([]);
   const [aiSettings, setAiSettings] = useState<any>(null);
   const [detected, setDetected] = useState<any[]>([]);
   const [backendKit, setBackendKit] = useState<any>(null);
@@ -255,24 +245,14 @@ export function AiAgentsView() {
   const [visionModel, setVisionModel] = useState("");
   const [savingAi, setSavingAi] = useState(false);
 
-  // Agent task form state
-  const [taskKind, setTaskKind] = useState("build_app");
-  const [taskTitle, setTaskTitle] = useState("");
-  const [taskDetail, setTaskDetail] = useState("");
-
   const load = useCallback(async () => {
-    const [conns, tasksRes, aiRes, modelsRes, kitRes] = await Promise.all([
+    const [conns, aiRes, modelsRes, kitRes] = await Promise.all([
       api<{ results?: any[] }>("GET", "agent-connections").catch(() => ({ results: [] })),
-      api<any>("GET", "agent-tasks").catch(() => ({ agent_tasks: [] })),
       api<any>("GET", "homestead/ai-settings").catch(() => null),
       api<any>("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
       api<any>("GET", "homestead/backend-prompt").catch(() => null),
     ]);
     setConnections(conns.results || []);
-    const allTasks = Array.isArray(tasksRes?.agent_tasks)
-      ? tasksRes.agent_tasks
-      : tasksRes?.results || [];
-    setTasks(allTasks.filter((t: any) => t.state === "open" || t.state === "claimed"));
     if (aiRes) {
       setAiSettings(aiRes);
       setAiMode(aiRes.mode || "off");
@@ -338,25 +318,6 @@ export function AiAgentsView() {
     toast.success(`Selected ${provider.name} — click Save to activate`);
   };
 
-  const createTask = async () => {
-    if (!taskTitle.trim()) return;
-    try {
-      const t = await api("POST", "agent-tasks", {
-        kind: taskKind,
-        title: taskTitle.trim(),
-        detail: taskDetail.trim(),
-        context: {},
-      });
-      setTaskTitle("");
-      setTaskDetail("");
-      toast.success("Added request to your assistant queue");
-      await copyText(promptForAgentTask(t), "Request added & prompt copied");
-      await load();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not create request");
-    }
-  };
-
   if (loading) {
     return (
       <div className="space-y-4">
@@ -387,10 +348,6 @@ export function AiAgentsView() {
             <Cpu className="size-3.5" />
             In-App AI
           </TabsTrigger>
-          <TabsTrigger value="requests" className="gap-1.5">
-            <Sparkles className="size-3.5" />
-            Requests ({tasks.length})
-          </TabsTrigger>
         </TabsList>
 
         {/* Tab 1: Connected AI Assistants */}
@@ -400,8 +357,8 @@ export function AiAgentsView() {
               <CardTitle className="text-base">Connect an AI Assistant</CardTitle>
               <CardDescription>
                 Plug Claude Desktop, Claude Code, ChatGPT, Gemini, or Cursor into your Homestead.
-                Grant persistent per-collection Read, Direct Write, or Propose-Only permissions —
-                plus sandboxed App Builder tools.
+                Grant persistent per-collection Read or Direct Write permissions — plus sandboxed
+                App Builder tools.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -655,95 +612,6 @@ homestead deploy`}
               </div>
             </CardContent>
           </Card>
-        </TabsContent>
-
-        {/* Tab 4: Agent Requests Queue (replaces embedded App Studio) */}
-        <TabsContent value="requests" className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">Build or Remix with Your Assistant</CardTitle>
-              <CardDescription>
-                Queue a request for a new app, tweak, or schema mesh — then hand it to Claude,
-                ChatGPT, Cursor, or Gemini over MCP. Everything arrives safely in Proposals with
-                1-click Undo.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label>Request type</Label>
-                  <Select value={taskKind} onValueChange={setTaskKind}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="build_app">Build a new app</SelectItem>
-                      <SelectItem value="change_app">Tweak an existing app</SelectItem>
-                      <SelectItem value="remix_app">Remix a starter app</SelectItem>
-                      <SelectItem value="mesh_schemas">Mesh two apps together</SelectItem>
-                      <SelectItem value="custom">Custom request</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-1.5">
-                  <Label>What do you want?</Label>
-                  <Input
-                    value={taskTitle}
-                    onChange={(e) => setTaskTitle(e.target.value)}
-                    placeholder="e.g. Track car maintenance & oil changes"
-                  />
-                </div>
-              </div>
-              <Textarea
-                value={taskDetail}
-                onChange={(e) => setTaskDetail(e.target.value)}
-                rows={2}
-                placeholder="Optional notes on fields, views, or existing collections to connect…"
-              />
-              <Button type="button" onClick={createTask} disabled={!taskTitle.trim()}>
-                <Sparkles className="mr-1.5 size-4" />
-                Add request &amp; copy prompt
-              </Button>
-            </CardContent>
-          </Card>
-
-          {tasks.length > 0 && (
-            <div className="space-y-2">
-              {tasks.map((t) => (
-                <div
-                  key={t.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card p-3.5 text-sm"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium text-foreground">{t.title}</div>
-                    {t.detail && <p className="text-xs text-muted-foreground">{t.detail}</p>}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => copyText(promptForAgentTask(t), "Prompt copied")}
-                    >
-                      <Copy className="mr-1.5 size-3.5" />
-                      Copy prompt
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={async () => {
-                        await api("POST", `agent-tasks/${encodeURIComponent(t.id)}:dismiss`, {});
-                        await load();
-                      }}
-                    >
-                      Dismiss
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
         </TabsContent>
       </Tabs>
     </div>

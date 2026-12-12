@@ -5,7 +5,6 @@ import {
   DoorOpen,
   FileText,
   Home,
-  Inbox,
   LayoutDashboard,
   LayoutGrid,
   Moon,
@@ -202,15 +201,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
               >
                 <Users className="mr-2 size-4" />
                 People and sharing
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/proposals");
-                }}
-              >
-                <Inbox className="mr-2 size-4" />
-                Proposals
               </CommandItem>
               <CommandItem
                 onSelect={() => {

@@ -108,22 +108,6 @@ async fn new_dev_run_and_deploy() {
         let out = deploy(&client, &app).unwrap();
         assert_eq!(out["installed"]["version"], "0.1.0");
 
-        // A builder agent's token proposes instead.
-        let created = client
-            .call("POST", "v1/apps?id=builder", Some(&json!({"display_name": "Builder", "scopes": ["proposals:write", "sandboxes:write"]})))
-            .unwrap();
-        assert_eq!(created["id"], "builder");
-        let token = client.call("POST", "v1/apps/builder:issueToken", None).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let manifest_path = app.join("manifest.json");
-        let text = std::fs::read_to_string(&manifest_path).unwrap().replace("0.1.0", "0.2.0");
-        std::fs::write(&manifest_path, text).unwrap();
-        let builder = Client::new(&hub, &token);
-        let out = deploy(&builder, &app).unwrap();
-        assert_eq!(out["proposed"]["state"], "open");
-
         std::fs::write(app.join("manifest.json"), "{}").unwrap();
         assert!(dev_install(&client, &app).is_err());
         let _ = std::fs::remove_dir_all(dir);

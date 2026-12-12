@@ -2,19 +2,18 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Info, ShieldCheck, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { prettyValue } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
-import {
-  OverlapApprovalSection,
-  buildCollectionResolutions,
-  type CollectionDef,
-  type OverlapChoiceMode,
-  type OverlapSuggestion,
-} from "./OverlapApprovalSection";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+
+interface CollectionDef {
+  name: string;
+  description?: string;
+  status?: string;
+  overlaps?: boolean;
+}
 
 export async function readBundle(fileList: FileList | File[] | null): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
@@ -35,55 +34,6 @@ export async function readBundle(fileList: FileList | File[] | null): Promise<Re
   }
   if (!files["manifest.json"]) throw new Error("That folder has no manifest.json.");
   return files;
-}
-
-export function formatFieldMap(fieldMap?: Record<string, string> | null): string | null {
-  const entries = Object.entries(fieldMap || {});
-  if (!entries.length) return null;
-  return entries.map(([from, to]) => `${from} → ${to}`).join(", ");
-}
-
-export function BindingSummary({ appLabel, binding }: { appLabel: string; binding: any }) {
-  const fieldMapText = formatFieldMap(binding.field_map);
-  const defaultsEntries = Object.entries(binding.defaults || {});
-
-  return (
-    <div className="space-y-1 text-sm">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="font-semibold text-foreground">{appLabel}&apos;s</span>
-        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
-          {binding.app_collection}
-        </code>
-        <span className="text-muted-foreground">→ shared with</span>
-        <a
-          href={`#/c/${encodeURIComponent(binding.target_collection || "")}`}
-          className="font-semibold text-primary underline underline-offset-4 hover:opacity-80"
-        >
-          {binding.target_collection}
-        </a>
-        {binding.schema_version && binding.schema_version > 1 && (
-          <Badge variant="secondary">v{binding.schema_version}</Badge>
-        )}
-      </div>
-      {fieldMapText && (
-        <div className="text-xs text-muted-foreground">Fields mapped: {fieldMapText}</div>
-      )}
-      {binding.filter && (
-        <div className="text-xs text-muted-foreground">
-          Only items matching:{" "}
-          <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">
-            {binding.filter}
-          </code>
-        </div>
-      )}
-      {defaultsEntries.length > 0 && (
-        <div className="text-xs text-muted-foreground">
-          Defaults on new items:{" "}
-          {defaultsEntries.map(([k, v]) => `${k} = ${prettyValue(v)}`).join(", ")}
-        </div>
-      )}
-    </div>
-  );
 }
 
 export function aiDestinationText(aiSettings: any): string | null {
@@ -180,15 +130,11 @@ export function InstallCard({
   onInstalled,
 }: InstallCardProps) {
   const { refreshTypes, navigate } = useHomestead();
-  const [choices, setChoices] = useState<Record<string, OverlapChoiceMode>>({});
   const [aiSettings, setAiSettings] = useState<any>({ mode: "off" });
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState("");
 
   const colls: CollectionDef[] = Array.isArray(preview.collections) ? preview.collections : [];
-  const overlaps: OverlapSuggestion[] = Array.isArray(preview.overlap_suggestions)
-    ? preview.overlap_suggestions
-    : [];
   const isUpgrade = Boolean(preview.current_version);
   const newScopes: string[] = Array.isArray(preview.new_scopes) ? preview.new_scopes : [];
   const addedCollections: string[] = Array.isArray(preview.added_collections)
@@ -202,7 +148,6 @@ export function InstallCard({
   const hasUpgradeExpansion = isUpgrade && (newScopes.length > 0 || addedCollections.length > 0);
   const regEntry = preview.registry_entry || null;
   const regSrc = regEntry?.source || null;
-  const appId = String(regEntry?.id || preview.app || "app").replace(/^apps\//, "");
   const aiMeta = preview.ai || null;
   const hasAiScope =
     Boolean(aiMeta) ||
@@ -227,21 +172,11 @@ export function InstallCard({
     setInstalling(true);
     setError("");
     try {
-      const collection_resolutions =
-        overlaps.length > 0
-          ? buildCollectionResolutions(appId, colls, overlaps, choices)
-          : {};
-      const hasRes = Object.keys(collection_resolutions).length > 0;
       let app: any;
       if (registryId) {
-        app = await api(
-          "POST",
-          `registry/${encodeURIComponent(registryId)}:install`,
-          hasRes ? { collection_resolutions } : {},
-        );
+        app = await api("POST", `registry/${encodeURIComponent(registryId)}:install`, {});
       } else {
-        const payload = hasRes ? { files, collection_resolutions } : { files };
-        app = await api("POST", "apps:install", payload);
+        app = await api("POST", "apps:install", { files });
       }
       await refreshTypes();
       toast.success(
@@ -351,18 +286,7 @@ export function InstallCard({
           </div>
         )}
 
-        {overlaps.length > 0 ? (
-          <OverlapApprovalSection
-            appKey={appId}
-            collections={colls}
-            overlapSuggestions={overlaps}
-            allowChoice={true}
-            choices={choices}
-            onChoiceChange={(collName, mode) =>
-              setChoices((prev) => ({ ...prev, [collName]: mode }))
-            }
-          />
-        ) : colls.length > 0 ? (
+        {colls.length > 0 && (
           <div className="space-y-1.5">
             <p className="text-sm font-medium text-foreground">Collections it defines:</p>
             <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
@@ -372,19 +296,19 @@ export function InstallCard({
                     {c.name}
                   </code>
                   {c.description && <span>— {c.description}</span>}
-                  {(c.status === "conflict" || c.overlaps) && (
-                    <Badge variant="destructive">Overlaps existing</Badge>
+                  {c.status === "existing" && (
+                    <Badge variant="secondary">Shares existing</Badge>
                   )}
                 </li>
               ))}
             </ul>
           </div>
-        ) : null}
+        )}
 
         {reviewWarnings.length > 0 && (
           <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-950 dark:text-amber-200">
             <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
-            <AlertTitle>The steward&apos;s warnings</AlertTitle>
+            <AlertTitle>Review warnings</AlertTitle>
             <AlertDescription className="text-amber-900/90 dark:text-amber-200/90">
               <ul className="list-disc space-y-1 pl-4">
                 {reviewWarnings.map((n, i) => (

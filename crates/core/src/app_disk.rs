@@ -529,7 +529,7 @@ mod tests {
         assert!(diff.modified.contains(&"manifest.json".to_string()));
 
         let synced = store
-            .sync_from_disk("notes", "people/alex", &std::collections::HashMap::new())
+            .sync_from_disk("notes", "people/alex")
             .unwrap();
         assert_eq!(synced.version.as_deref(), Some("1.0.1"));
         assert_eq!(synced.display_name, "Family Notes");

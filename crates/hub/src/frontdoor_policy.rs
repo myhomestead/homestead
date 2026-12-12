@@ -448,13 +448,7 @@ fn is_record_collection_route(hub: Option<&Hub>, method: &Method, path: &str) ->
     }
     if coll != "people" {
         if let Some(h) = hub {
-            let known_collection = h.store.collection(coll).is_ok();
-            let known_binding_alias = !known_collection
-                && h.store
-                    .bindings(None, None)
-                    .ok()
-                    .is_some_and(|bs| bs.iter().any(|b| b.app_collection == coll));
-            if !known_collection && !known_binding_alias {
+            if h.store.collection(coll).is_err() {
                 return false;
             }
         } else if !homestead_core::schema::is_valid_collection_ref(coll) {
@@ -533,26 +527,18 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
         && matches!(
             path,
             "/v1/types"
-                | "/v1/bindings"
                 | "/v1/apps"
                 | "/v1/shares"
                 | "/v1/changes"
                 | "/v1/blobs"
                 | "/v1/ai/capabilities"
-                | "/v1/proposals"
-                | "/v1/agent-tasks"
                 | "/v1/agent-connections"
                 | "/v1/homestead:connectCode"
         )
     {
         return true;
     }
-    if *method == Method::POST
-        && matches!(
-            path,
-            "/v1/blobs" | "/v1/ai:generate" | "/v1/proposals" | "/v1/agent-tasks"
-        )
-    {
+    if *method == Method::POST && matches!(path, "/v1/blobs" | "/v1/ai:generate") {
         return true;
     }
     if let Some(rest) = path.strip_prefix("/v1/apps/") {
@@ -585,12 +571,6 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
     }
     if let Some(rest) = path.strip_prefix("/v1/blobs/") {
         if !rest.is_empty() && !rest.contains('/') && *method == Method::DELETE {
-            return true;
-        }
-    }
-    if let Some(rest) = path.strip_prefix("/v1/proposals/") {
-        if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') && *method == Method::GET
-        {
             return true;
         }
     }
@@ -671,12 +651,6 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
         if *method == Method::PATCH && rest.ends_with("/ai-policy") {
             return true;
         }
-    }
-    if *method == Method::POST
-        && path.starts_with("/v1/proposals/")
-        && (path.ends_with(":approve") || path.ends_with(":revert"))
-    {
-        return true;
     }
     if *method == Method::POST
         && path.starts_with("/v1/oauth-requests/")

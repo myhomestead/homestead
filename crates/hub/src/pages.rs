@@ -274,8 +274,8 @@ pub fn sdk_typescript(collections: &[homestead_core::Collection]) -> String {
     )
 }
 
-/// Collects the schemas visible to an app (its declared `app_schemas` / manifest
-/// collections, active bindings, scope-referenced collections, plus `people`).
+/// Collects the schemas visible to an app (its manifest collections,
+/// scope-referenced collections, plus `people`).
 pub fn app_typescript_collections(
     hub: &crate::Hub,
     app_id: &str,
@@ -284,14 +284,6 @@ pub fn app_typescript_collections(
 
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-
-    if let Some(schema_rec) = hub.store.app_schema(app_id, None)? {
-        for c in schema_rec.collections {
-            if seen.insert(c.name.clone()) {
-                out.push(c);
-            }
-        }
-    }
 
     let manifest = hub.store.manifest(app_id)?;
     if let Some(ref m) = manifest {
@@ -307,22 +299,6 @@ pub fn app_typescript_collections(
                         if seen.insert(c.name.clone()) {
                             out.push(c);
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Ok(bindings) = hub.store.active_bindings_for_app(app_id, None) {
-        for b in bindings {
-            if !seen.contains(&b.app_collection) {
-                if let Ok(mut target) = hub.store.collection(&b.target_collection) {
-                    if b.app_collection != b.target_collection {
-                        target.type_name = b.app_collection.clone();
-                    }
-                    target.name = b.app_collection.clone();
-                    if seen.insert(target.name.clone()) {
-                        out.push(target);
                     }
                 }
             }

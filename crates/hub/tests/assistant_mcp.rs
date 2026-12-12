@@ -195,8 +195,8 @@ async fn global_search_and_tiered_assistant_mcp() {
         &format!("/v1/oauth-requests/{req_id}:approve"),
         Some(&admin),
         Some(json!({
+            "read": ["receipts"],
             "write": ["grocery_items"],
-            "propose": ["receipts"],
             "blobs_read": true,
             "include_builder": false,
             "read_seconds": null
@@ -269,7 +269,7 @@ async fn global_search_and_tiered_assistant_mcp() {
     assert!(!err, "{updated}");
     assert_eq!(updated["checked"], true);
 
-    // Direct write is denied on propose-only `receipts` with an actionable hint
+    // Direct write is denied on read-only `receipts`
     let (err, denied) = mcp_call(
         &app,
         &agent_token,
@@ -278,7 +278,7 @@ async fn global_search_and_tiered_assistant_mcp() {
     )
     .await;
     assert!(err);
-    assert!(denied.as_str().unwrap().contains("propose_changes"));
+    assert!(denied.as_str().unwrap().contains("direct write is not enabled"));
 
     // 4. PATCH /v1/agent-connections/{id} updates permissions live without reconnecting
     let (st, conns) = call(&app, Method::GET, "/v1/agent-connections", Some(&admin), None).await;

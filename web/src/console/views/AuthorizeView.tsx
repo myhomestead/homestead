@@ -17,7 +17,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-type CollectionGrantLevel = "none" | "read" | "propose" | "write";
+type CollectionGrantLevel = "none" | "read" | "write";
 
 function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
   const { homestead, me, types: ctxTypes } = useHomestead();
@@ -49,16 +49,13 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
       const body: Record<string, unknown> = {};
       if (what === "approve") {
         const read: string[] = [];
-        const propose: string[] = [];
         const write: string[] = [];
         for (const t of selectableTypes) {
           const lvl = levels[t.name] || "none";
           if (lvl === "read") read.push(t.name);
-          else if (lvl === "propose") propose.push(t.name);
           else if (lvl === "write") write.push(t.name);
         }
         body.read = read;
-        body.propose = propose;
         body.write = write;
         body.blobs_read = blobsRead;
         body.include_builder = includeBuilder;
@@ -107,8 +104,7 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
                   App builder &amp; schema tools
                 </Label>
                 <p className="text-xs text-muted-foreground">
-                  Inspect schemas, build and test apps in isolated sandboxes with sample data, and
-                  propose installs or schema meshes for admin approval.
+                  Inspect schemas and build or test apps in isolated sandboxes with sample data.
                 </p>
               </div>
             </div>
@@ -119,7 +115,7 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
               <div>
                 <p className="text-sm font-medium text-foreground">Household data access</p>
                 <p className="text-xs text-muted-foreground">
-                  Direct writes are audited with 1-click Undo; Propose requires admin approval.
+                  All writes are audited and can be undone from the Data explorer.
                 </p>
               </div>
               <Select value={duration} onValueChange={setDuration}>
@@ -164,7 +160,6 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
                         <SelectContent>
                           <SelectItem value="none">No access</SelectItem>
                           <SelectItem value="read">Read only</SelectItem>
-                          <SelectItem value="propose">Read &amp; propose</SelectItem>
                           <SelectItem value="write">Direct write</SelectItem>
                         </SelectContent>
                       </Select>

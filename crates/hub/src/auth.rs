@@ -927,7 +927,7 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     ok_json(json!({
         "collections": collections,
         "apps": hub.store.apps()?.len(),
-        "open_proposals": hub.store.proposals(Some("open"), None)?.len(),
+        "open_proposals": 0,
         "pending_app_approvals": 0,
         "files": hub.store.blobs(None, 1000)?.len(),
     }))
@@ -1524,11 +1524,7 @@ fn app_json(
         if let Some(u) = url {
             out["url"] = u.into();
         }
-        if let Some(schema) = hub.store.app_schema(&app.id, None)? {
-            out["schema_version"] = schema.schema_version.into();
-            out["collections"] = serde_json::to_value(&schema.collections)
-                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-        } else if let Some(ref m) = manifest {
+        if let Some(ref m) = manifest {
             if !m.collections.is_empty() {
                 out["schema_version"] = m.schema_version.into();
                 out["collections"] = serde_json::to_value(&m.collections)
@@ -1684,8 +1680,7 @@ pub async fn preview_install(
     ok_json(hub.store.preview_install(&files)?)
 }
 
-/// `apps:install`: installs or upgrades an app from a bundle. Admins only;
-/// agents propose installs instead.
+/// `apps:install`: installs or upgrades an app from a bundle (admins only).
 pub async fn install(
     State(hub): State<AppState>,
     Auth(who): Auth,
@@ -1694,20 +1689,7 @@ pub async fn install(
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
     let files = homestead_core::app::decode_files(&body)?;
-    let resolutions: std::collections::HashMap<
-        String,
-        homestead_core::bindings::CollectionResolution,
-    > = match body.get("collection_resolutions") {
-        None | Some(Value::Null) => Default::default(),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-            ApiError(Error::invalid(format!(
-                "collection_resolutions isn't valid: {e}"
-            )))
-        })?,
-    };
-    let app = hub
-        .store
-        .install_app_with_resolutions(&files, &who.path(), &resolutions)?;
+    let app = hub.store.install_app(&files, &who.path())?;
     crate::pages::refresh_app_ide_files(&hub, &app.id);
     hub.front_door.names_changed.notify_one();
     hub.store.log_auth(
@@ -1716,57 +1698,6 @@ pub async fn install(
         &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
     )?;
     ok_json(app)
-}
-
-#[derive(Deserialize)]
-pub struct BindingsQuery {
-    app: Option<String>,
-    collection: Option<String>,
-}
-
-/// `GET /v1/bindings`: lists active app collection bindings (admins only).
-pub async fn list_bindings(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Query(q): Query<BindingsQuery>,
-) -> ApiResult {
-    who.require_admin()?;
-    let app = q
-        .app
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.strip_prefix("apps/").unwrap_or(s));
-    let collection = q.collection.as_deref().filter(|s| !s.is_empty());
-    ok_json(json!({"results": hub.store.bindings(app, collection)?}))
-}
-
-/// `POST /v1/bindings`: creates or updates an app collection binding (admins only).
-pub async fn upsert_binding(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let body = crate::parse_json(&body)?;
-    let input: homestead_core::bindings::NewBinding = serde_json::from_value(body)
-        .map_err(|e| ApiError(Error::invalid(format!("binding isn't valid: {e}"))))?;
-    let binding = hub.store.upsert_binding(input)?;
-    hub.store
-        .log_auth(&who.path(), "binding.upsert", &binding.path)?;
-    ok_json(binding)
-}
-
-/// `DELETE /v1/bindings/{id}`: deletes an app collection binding (admins only).
-pub async fn delete_binding(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path(id): Path<String>,
-) -> ApiResult {
-    who.require_admin()?;
-    hub.store.delete_binding(&id)?;
-    hub.store
-        .log_auth(&who.path(), "binding.delete", &format!("bindings/{id}"))?;
-    ok_json(json!({}))
 }
 
 pub async fn delete_app(
@@ -1867,18 +1798,7 @@ pub async fn app_method(
         }
         Some((id, "previewSyncFromDisk")) => ok_json(hub.store.preview_sync_from_disk(id)?),
         Some((id, "syncFromDisk")) => {
-            let resolutions: std::collections::HashMap<
-                String,
-                homestead_core::bindings::CollectionResolution,
-            > = match body.get("collection_resolutions") {
-                None | Some(Value::Null) => Default::default(),
-                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                    ApiError(Error::invalid(format!(
-                        "collection_resolutions isn't valid: {e}"
-                    )))
-                })?,
-            };
-            let app = hub.store.sync_from_disk(id, &who.path(), &resolutions)?;
+            let app = hub.store.sync_from_disk(id, &who.path())?;
             crate::pages::refresh_app_ide_files(&hub, &app.id);
             hub.front_door.names_changed.notify_one();
             hub.store.log_auth(
