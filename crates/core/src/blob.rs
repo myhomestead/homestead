@@ -96,11 +96,6 @@ impl Store {
         self.blob_dir.join(&sha256[..2]).join(sha256)
     }
 
-    /// Path to the raw content-addressed blob file on disk.
-    pub(crate) fn blob_file_by_sha(&self, sha256: &str) -> PathBuf {
-        self.blob_file(sha256)
-    }
-
     /// Allocates a unique temporary file path inside `<blob_dir>/.tmp` on the
     /// same filesystem as the blob store, so committing via rename is atomic.
     pub fn blob_temp_path(&self) -> Result<PathBuf> {
@@ -403,7 +398,6 @@ impl Store {
         )?;
         if others == 0 {
             let _ = std::fs::remove_file(self.blob_file(&blob.sha256));
-            crate::media::remove_cached_variants(&self.blob_dir, &blob.sha256);
         }
         Ok(())
     }

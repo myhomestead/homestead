@@ -20,10 +20,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
-use homestead_core::access::app_blob_ceiling;
+use homestead_core::access::app_allows_blob;
 use homestead_core::blob::MAX_BLOB_BYTES;
-use homestead_core::media::{self, OutputFormat, Variant};
-use homestead_core::{Access, BlobDownloadAccess, Error, Principal, Role};
+use homestead_core::{Access, Error, Principal, Role};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -156,7 +155,7 @@ pub async fn list(
             )));
         }
         Principal::App { scopes, .. } => {
-            if !app_blob_ceiling(scopes).allows_read_referenced() {
+            if !app_allows_blob(scopes, Access::Read) {
                 return Err(ApiError(Error::PermissionDenied(format!(
                     "{} can't list files",
                     who.path()
@@ -166,13 +165,9 @@ pub async fn list(
         Principal::Person {
             role: Role::Guest, ..
         } => {
-            let blobs = hub.store.visible_blobs(&who, q.max_page_size.unwrap_or(100))?;
-            if blobs.is_empty() {
-                return Err(ApiError(Error::PermissionDenied(
-                    "guests only see files shared with them".into(),
-                )));
-            }
-            return ok_json(json!({"results": blobs}));
+            return Err(ApiError(Error::PermissionDenied(
+                "guests only see files shared with them".into(),
+            )));
         }
         Principal::Person { .. } => {}
     }
@@ -186,10 +181,9 @@ fn authorize_read_download(
     hub: &Hub,
     who: &Principal,
     id: &str,
-) -> Result<(homestead_core::Blob, BlobDownloadAccess), ApiError> {
+) -> Result<(homestead_core::Blob, std::path::PathBuf), ApiError> {
     if crate::surfaces::share_allows_file(hub, who, &format!("blobs/{id}")) {
-        let blob = hub.store.blob(id)?;
-        return Ok((blob, BlobDownloadAccess::Original));
+        return Ok(hub.store.blob_file_path(id)?);
     }
     match who {
         Principal::Share { .. } => {
@@ -198,7 +192,7 @@ fn authorize_read_download(
             )));
         }
         Principal::App { scopes, .. } => {
-            if !app_blob_ceiling(scopes).allows_read_referenced() {
+            if !app_allows_blob(scopes, Access::Read) {
                 return Err(ApiError(Error::PermissionDenied(format!(
                     "{} can't access files for that action",
                     who.path()
@@ -207,12 +201,11 @@ fn authorize_read_download(
         }
         Principal::Person { .. } => {}
     }
-    let blob = hub.store.blob(id)?;
-    let level = hub.store.authorize_blob_download(who, &blob)?;
-    if level == BlobDownloadAccess::Denied {
+    let (blob, path) = hub.store.blob_file_path(id)?;
+    if !hub.store.authorize_blob(who, &blob, Access::Read)? {
         return Err(ApiError(Error::NotFound(format!("blobs/{id} not found"))));
     }
-    Ok((blob, level))
+    Ok((blob, path))
 }
 
 fn authorize_delete(hub: &Hub, who: &Principal, id: &str) -> Result<(), ApiError> {
@@ -223,7 +216,7 @@ fn authorize_delete(hub: &Hub, who: &Principal, id: &str) -> Result<(), ApiError
             )));
         }
         Principal::App { scopes, .. } => {
-            if !app_blob_ceiling(scopes).allows_write_referenced() {
+            if !app_allows_blob(scopes, Access::Write) {
                 return Err(ApiError(Error::PermissionDenied(format!(
                     "{} can't access files for that action",
                     who.path()
@@ -250,10 +243,6 @@ pub struct DownloadQuery {
     /// For `<img src>` on app pages, which can't send headers. Only share
     /// and page tokens work here, and only for downloads.
     access_token: Option<String>,
-    /// Optional derived media variant: `thumb`, `view`, `poster`, or `original`.
-    variant: Option<String>,
-    /// Optional derived output format: `jpeg`, `webp`, or `png`.
-    format: Option<String>,
 }
 
 enum ByteRange {
@@ -338,117 +327,30 @@ async fn serve_download(
     hub: AppState,
     who: Principal,
     id: &str,
-    q: DownloadQuery,
+    _q: DownloadQuery,
     headers: HeaderMap,
     is_head: bool,
 ) -> ApiResult {
-    let (blob, level) = authorize_read_download(&hub, &who, id)?;
-    let requested_variant = q
-        .variant
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(Variant::parse)
-        .transpose()?;
-    let requested_format = q
-        .format
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(OutputFormat::parse)
-        .transpose()?;
-
-    let is_image = media::is_image_content_type(&blob.content_type);
-    let is_video = media::is_video_content_type(&blob.content_type);
-
-    let mut downgraded_bare = false;
-    let effective_variant = match level {
-        BlobDownloadAccess::Denied => {
-            return Err(ApiError(Error::NotFound(format!("blobs/{id} not found"))));
-        }
-        BlobDownloadAccess::ViewOnly => match requested_variant {
-            Some(Variant::Original) => {
-                return Err(ApiError(Error::PermissionDenied(
-                    "you don't have permission to download the original file".into(),
-                )));
-            }
-            None if is_image => {
-                downgraded_bare = true;
-                Variant::View
-            }
-            None => {
-                downgraded_bare = true;
-                Variant::Original
-            }
-            Some(v) => v,
-        },
-        BlobDownloadAccess::Original => requested_variant.unwrap_or(Variant::Original),
-    };
-
-    if effective_variant == Variant::Original && requested_format.is_some() {
-        return Err(ApiError(Error::invalid(
-            "format can only be used with a derived variant such as variant=thumb or variant=view",
-        )));
-    }
-
-    let resolved = if effective_variant == Variant::Original {
-        hub.store
-            .resolve_blob_variant(&blob, Variant::Original, None)?
-    } else {
-        let _permit = hub
-            .media_semaphore
-            .acquire()
-            .await
-            .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-        let h = hub.clone();
-        let b = blob.clone();
-        tokio::task::spawn_blocking(move || {
-            h.store
-                .resolve_blob_variant(&b, effective_variant, requested_format)
-        })
-        .await
-        .map_err(|e| ApiError(Error::Internal(e.to_string())))??
-    };
-
-    let variant_header_value = if level == BlobDownloadAccess::ViewOnly
-        && effective_variant == Variant::Original
-        && is_video
-    {
-        "stream"
-    } else {
-        resolved.variant.as_str()
-    };
-
-    let cache_control = if downgraded_bare {
-        // Bare `:download` can change between `view` and `original` when
-        // capabilities change, so require ETag revalidation rather than immutable caching.
-        "private, no-cache"
-    } else {
-        "private, max-age=31536000, immutable"
-    };
-
-    let inline = INLINE.contains(&resolved.content_type.as_str());
+    let (blob, file_path) = authorize_read_download(&hub, &who, id)?;
+    let etag = format!("\"{}\"", blob.sha256);
+    let cache_control = "private, max-age=31536000, immutable";
+    let inline = INLINE.contains(&blob.content_type.as_str());
     let content_type = if inline {
-        resolved.content_type.as_str()
+        blob.content_type.as_str()
     } else {
         "application/octet-stream"
     };
 
-    if if_none_match_matches(&headers, &resolved.etag) {
+    if if_none_match_matches(&headers, &etag) {
         let mut res = StatusCode::NOT_MODIFIED.into_response();
         let h = res.headers_mut();
-        set_header(h, header::ETAG, &resolved.etag);
+        set_header(h, header::ETAG, &etag);
         set_header(h, header::CACHE_CONTROL, cache_control);
         set_header(h, header::ACCEPT_RANGES, "bytes");
-        set_header(
-            h,
-            header::HeaderName::from_static("x-homestead-variant"),
-            variant_header_value,
-        );
         return Ok(res);
     }
 
-    let total = resolved.size_bytes;
+    let total = blob.size_bytes.max(0) as u64;
     let range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -477,7 +379,7 @@ async fn serve_download(
     let body = if is_head {
         Body::empty()
     } else {
-        let mut file = tokio::fs::File::open(&resolved.path)
+        let mut file = tokio::fs::File::open(&file_path)
             .await
             .map_err(|e| ApiError(Error::Internal(format!("open blob: {e}"))))?;
         if start > 0 {
@@ -510,12 +412,7 @@ async fn serve_download(
         "sandbox; default-src 'none'",
     );
     set_header(h, header::CACHE_CONTROL, cache_control);
-    set_header(h, header::ETAG, &resolved.etag);
-    set_header(
-        h,
-        header::HeaderName::from_static("x-homestead-variant"),
-        variant_header_value,
-    );
+    set_header(h, header::ETAG, &etag);
     set_header(
         h,
         header::CONTENT_DISPOSITION,

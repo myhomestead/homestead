@@ -221,36 +221,12 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::ai::SCHEMA)?;
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
-    conn.execute_batch(crate::connect::SCHEMA)?;
-    conn.execute_batch(crate::access::SCHEMA)?;
     conn.execute_batch(crate::search::SCHEMA)?;
     for (table, column, decl) in [
         ("collections", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
-        ("collections", "member_default", "TEXT NOT NULL DEFAULT 'write'"),
         ("records", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
         ("records", "created_by", "TEXT"),
         ("changes", "person", "TEXT"),
-        ("invites", "app_id", "TEXT"),
-        ("invites", "initial_grants", "TEXT"),
-        ("invites", "initial_groups", "TEXT"),
-        ("oauth_clients", "verified", "INTEGER NOT NULL DEFAULT 0"),
-        ("oauth_clients", "logo_uri", "TEXT"),
-        ("oauth_clients", "client_uri", "TEXT"),
-        ("oauth_clients", "permissions", "TEXT"),
-        ("oauth_clients", "extensions", "TEXT"),
-        ("oauth_clients", "fetch_time", "TEXT"),
-        ("oauth_clients", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
-        ("oauth_clients", "collections", "TEXT NOT NULL DEFAULT '[]'"),
-        ("oauth_clients", "ai", "TEXT"),
-        ("oauth_clients", "access_policy", "TEXT"),
-        ("oauth_clients", "native_links", "TEXT"),
-        ("app_approvals", "schema_version", "INTEGER NOT NULL DEFAULT 1"),
-        ("app_approvals", "collections", "TEXT NOT NULL DEFAULT '[]'"),
-        ("app_approvals", "ai", "TEXT"),
-        ("app_approvals", "access_policy", "TEXT"),
-        ("app_approvals", "native_links", "TEXT"),
-        ("agent_connections", "kind", "TEXT NOT NULL DEFAULT 'agent'"),
-        ("agent_connections", "app_key", "TEXT"),
         ("agent_connections", "write_scopes", "TEXT NOT NULL DEFAULT '[]'"),
         ("agent_connections", "propose_scopes", "TEXT NOT NULL DEFAULT '[]'"),
         ("agent_connections", "blobs_read", "INTEGER NOT NULL DEFAULT 0"),
@@ -259,7 +235,6 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     ] {
         add_column(conn, table, column, decl)?;
     }
-    crate::access::backfill_record_refs_conn(conn)?;
     crate::search::backfill_if_empty_conn(conn)?;
     Ok(())
 }
@@ -686,7 +661,6 @@ impl Store {
                 OR substr(to_path, 1, length(?1) + 1) = ?1 || '/'",
             params![name],
         )?;
-        crate::access::delete_collection_refs_conn(&tx, name)?;
         tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
         crate::search::remove_collection_conn(&tx, name)?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
@@ -770,7 +744,6 @@ impl Store {
                 res.created_by
             ],
         )?;
-        crate::access::sync_record_refs_conn(&tx, &coll, &res.id, &res.data)?;
         log_change(&tx, &res, "create", actor, person, None)?;
         tx.commit()?;
         Ok(res)
@@ -866,50 +839,6 @@ impl Store {
                     results: Vec::new(),
                     next_page_token: None,
                 });
-            }
-            crate::access::VisibilityFilter::Reachable { direct_ids, chains } => {
-                let mut clauses: Vec<String> = Vec::new();
-                if !direct_ids.is_empty() {
-                    let marks = vec!["?"; direct_ids.len()].join(", ");
-                    clauses.push(format!("id IN ({marks})"));
-                    values.extend(direct_ids.iter().cloned().map(SqlValue::Text));
-                }
-                for chain in chains {
-                    if chain.edges.is_empty() || chain.target_ids.is_empty() {
-                        continue;
-                    }
-                    let mut sub = String::from("id IN (SELECT r0.from_id FROM record_refs r0");
-                    for idx in 1..chain.edges.len() {
-                        sub.push_str(&format!(
-                            " JOIN record_refs r{idx} ON r{idx}.from_collection = r{prev}.to_collection AND r{idx}.from_id = r{prev}.to_id",
-                            prev = idx - 1
-                        ));
-                    }
-                    sub.push_str(" WHERE ");
-                    let mut wheres = Vec::new();
-                    for (idx, edge) in chain.edges.iter().enumerate() {
-                        wheres.push(format!(
-                            "r{idx}.from_collection = ? AND r{idx}.field_name = ? AND r{idx}.to_collection = ?"
-                        ));
-                        values.push(SqlValue::Text(edge.collection.clone()));
-                        values.push(SqlValue::Text(edge.via_field.clone()));
-                        values.push(SqlValue::Text(edge.target.clone()));
-                    }
-                    let last = chain.edges.len() - 1;
-                    let marks = vec!["?"; chain.target_ids.len()].join(", ");
-                    wheres.push(format!("r{last}.to_id IN ({marks})"));
-                    values.extend(chain.target_ids.iter().cloned().map(SqlValue::Text));
-                    sub.push_str(&wheres.join(" AND "));
-                    sub.push(')');
-                    clauses.push(sub);
-                }
-                if clauses.is_empty() {
-                    return Ok(ListResult {
-                        results: Vec::new(),
-                        next_page_token: None,
-                    });
-                }
-                sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
             }
         }
         if let Some(f) = params.filter.as_deref().filter(|f| !f.trim().is_empty()) {
@@ -1066,7 +995,6 @@ impl Store {
                 current_ver as i64
             ],
         )?;
-        crate::access::sync_record_refs_conn(&tx, &coll, &updated.id, &updated.data)?;
         log_change(&tx, &updated, "update", actor, person, Some(&patch))?;
         tx.commit()?;
         Ok(updated)
@@ -1171,11 +1099,6 @@ impl Store {
                 current_ver as i64
             ],
         )?;
-        if deleted {
-            crate::access::delete_record_refs_conn(&tx, &updated.collection, &updated.id)?;
-        } else {
-            crate::access::sync_record_refs_conn(&tx, &coll, &updated.id, &updated.data)?;
-        }
         log_change(
             &tx,
             &updated,

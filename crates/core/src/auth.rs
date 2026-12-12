@@ -474,35 +474,17 @@ pub struct App {
     pub create_time: String,
 }
 
-/// Maximum lifetime of an app-scoped invite claim window (30 days).
-pub const MAX_APP_INVITE_CLAIM_SECONDS: i64 = 30 * 24 * 3600;
-/// Default claim window for app-scoped invites (7 days).
-pub const DEFAULT_APP_INVITE_CLAIM_SECONDS: i64 = 7 * 24 * 3600;
-
 #[derive(Debug, Clone, Serialize)]
 pub struct Invite {
     pub path: String,
     pub id: String,
     pub person: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app: Option<String>,
     pub max_devices: i64,
     pub claimed_devices: i64,
     pub claim_end_time: String,
     pub create_time: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoke_time: Option<String>,
-}
-
-/// Non-sensitive metadata used by the `/i/{invite}` landing page to render a
-/// native app handoff for live app-scoped invites without leaking secrets or
-/// person details.
-#[derive(Debug, Clone)]
-pub struct InviteLandingInfo {
-    pub app_id: Option<String>,
-    pub app_display_name: Option<String>,
-    pub has_web_pages: bool,
-    pub native_links: Option<crate::app::NativeLinksConfig>,
 }
 
 /// A signed-in browser or phone: a session or a claimed guest device.
@@ -1024,9 +1006,6 @@ impl Store {
             "UPDATE apps SET delete_time = ?2 WHERE id = ?1",
             params![id, now],
         )?;
-        // A connected app's standing goes with it: the next connection asks
-        // an admin again.
-        conn.execute("DELETE FROM app_approvals WHERE app_key = ?1", params![id])?;
         conn.execute(
             "UPDATE tokens SET revoke_time = ?2 WHERE principal = ?1 AND revoke_time IS NULL",
             params![format!("apps/{id}"), now],
@@ -1041,12 +1020,6 @@ impl Store {
             params![id],
         )?;
         conn.execute("DELETE FROM app_schemas WHERE app_id = ?1", params![id])?;
-        conn.execute("DELETE FROM app_access_policies WHERE app_id = ?1", params![id])?;
-        conn.execute(
-            "UPDATE grants SET revoke_time = ?2, update_time = ?2
-             WHERE (app_id = ?1 OR target = ?3) AND revoke_time IS NULL",
-            params![id, now, format!("apps/{id}")],
-        )?;
         Ok(())
     }
 
@@ -1078,87 +1051,6 @@ impl Store {
             path: format!("invites/{id}"),
             id,
             person: person.to_string(),
-            app: None,
-            max_devices,
-            claimed_devices: 0,
-            claim_end_time,
-            create_time: now,
-            revoke_time: None,
-        };
-        Ok((invite, secret))
-    }
-
-    /// Makes an app-scoped invite link secret for a person (e.g. a remote guest
-    /// installing a native family app). Supports a configurable claim window
-    /// up to 30 days and optional initial group memberships / grants applied on claim.
-    pub fn create_app_invite(
-        &self,
-        person: &str,
-        app_id: &str,
-        max_devices: Option<i64>,
-        claim_ttl_seconds: Option<i64>,
-        initial_groups: &[String],
-        initial_grants: &[crate::access::NewGrant],
-    ) -> Result<(Invite, String)> {
-        let pid = person_id(person)?;
-        let app_id = app_id.strip_prefix("apps/").unwrap_or(app_id);
-        ids::validate(app_id)?;
-        let max_devices = max_devices.unwrap_or(DEFAULT_INVITE_DEVICES);
-        if !(1..=10).contains(&max_devices) {
-            return Err(Error::invalid("max_devices must be between 1 and 10"));
-        }
-        let ttl = claim_ttl_seconds.unwrap_or(DEFAULT_APP_INVITE_CLAIM_SECONDS);
-        if !(60..=MAX_APP_INVITE_CLAIM_SECONDS).contains(&ttl) {
-            return Err(Error::invalid(format!(
-                "claim_ttl_seconds must be between 60 and {MAX_APP_INVITE_CLAIM_SECONDS}"
-            )));
-        }
-        let conn = self.conn();
-        person_role(&conn, pid)?.ok_or_else(|| Error::NotFound(format!("{person} not found")))?;
-        let app_exists: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM apps WHERE id = ?1 AND delete_time IS NULL",
-                params![app_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if app_exists.is_none() {
-            return Err(Error::NotFound(format!("apps/{app_id} not found")));
-        }
-        let id = ids::generate("iv");
-        let secret = ids::random(32);
-        let now = timefmt::now();
-        let claim_end_time = timefmt::after(ttl);
-        let groups_json = if initial_groups.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(initial_groups).expect("json"))
-        };
-        let grants_json = if initial_grants.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(initial_grants).expect("json"))
-        };
-        conn.execute(
-            "INSERT INTO invites (id, person, secret_hash, max_devices, claim_end_time, create_time, app_id, initial_grants, initial_groups)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                person,
-                hash_secret(&secret),
-                max_devices,
-                claim_end_time,
-                now,
-                app_id,
-                grants_json,
-                groups_json
-            ],
-        )?;
-        let invite = Invite {
-            path: format!("invites/{id}"),
-            id,
-            person: person.to_string(),
-            app: Some(format!("apps/{app_id}")),
             max_devices,
             claimed_devices: 0,
             claim_end_time,
@@ -1171,22 +1063,20 @@ impl Store {
     pub fn invites(&self) -> Result<Vec<Invite>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, person, app_id, max_devices, claimed, claim_end_time, create_time, revoke_time
+            "SELECT id, person, max_devices, claimed, claim_end_time, create_time, revoke_time
              FROM invites ORDER BY create_time DESC, id",
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
-            let app_id: Option<String> = r.get(2)?;
             Ok(Invite {
                 path: format!("invites/{id}"),
                 id,
                 person: r.get(1)?,
-                app: app_id.map(|a| format!("apps/{a}")),
-                max_devices: r.get(3)?,
-                claimed_devices: r.get(4)?,
-                claim_end_time: r.get(5)?,
-                create_time: r.get(6)?,
-                revoke_time: r.get(7)?,
+                max_devices: r.get(2)?,
+                claimed_devices: r.get(3)?,
+                claim_end_time: r.get(4)?,
+                create_time: r.get(5)?,
+                revoke_time: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1212,53 +1102,6 @@ impl Store {
             )
             .optional()?
             .flatten())
-    }
-
-    /// Returns non-sensitive app handoff metadata for a live (non-revoked,
-    /// non-expired, non-exhausted) invite so `/i/{id}` can hand off cleanly to
-    /// native apps. Returns `Ok(None)` for unknown or inactive invites.
-    pub fn invite_landing_info(&self, id: &str) -> Result<Option<InviteLandingInfo>> {
-        type InviteLandingRow = (Option<String>, i64, i64, String, Option<String>);
-        let row: Option<InviteLandingRow> = self
-            .conn()
-            .query_row(
-                "SELECT app_id, max_devices, claimed, claim_end_time, revoke_time
-                 FROM invites WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-        let Some((app_id, max_devices, claimed, claim_end, revoke_time)) = row else {
-            return Ok(None);
-        };
-        if revoke_time.is_some() || claim_end <= timefmt::now() || claimed >= max_devices {
-            return Ok(None);
-        }
-        let Some(aid) = app_id.filter(|s| !s.is_empty()) else {
-            return Ok(Some(InviteLandingInfo {
-                app_id: None,
-                app_display_name: None,
-                has_web_pages: false,
-                native_links: None,
-            }));
-        };
-        let app = match self.app(&aid) {
-            Ok(a) => a,
-            Err(_) => return Ok(None),
-        };
-        let has_web_pages = self
-            .manifest(&aid)
-            .ok()
-            .flatten()
-            .and_then(|m| m.pages)
-            .is_some();
-        let native_links = self.app_native_links(&aid)?;
-        Ok(Some(InviteLandingInfo {
-            app_id: Some(aid),
-            app_display_name: Some(app.display_name),
-            has_web_pages,
-            native_links,
-        }))
     }
 
     pub fn revoke_invite(&self, id: &str) -> Result<()> {
@@ -1472,7 +1315,7 @@ impl Store {
         )?;
         conn.execute(
             "UPDATE agent_connections SET revoke_time = ?2, refresh_hash = NULL, previous_hash = NULL
-             WHERE person = ?1 AND revoke_time IS NULL AND kind = 'app'",
+             WHERE person = ?1 AND revoke_time IS NULL",
             params![person, now],
         )?;
         conn.execute(

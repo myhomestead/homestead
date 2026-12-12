@@ -132,8 +132,6 @@ pub struct Hub {
     runtime_handle: std::sync::OnceLock<(axum::Router, std::path::PathBuf)>,
     pub store: Store,
     pub runtime: crate::runtime::Runtime,
-    /// Bounds concurrent CPU-intensive media variant derivations (image/HEIC/video).
-    pub media_semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     /// Serializes backup writes + pruning/GC on this hub.
     pub(crate) backup_lock: Mutex<()>,
     limiter: Limiter,
@@ -147,9 +145,6 @@ pub struct Hub {
     pub pairings: crate::pairing::DevicePairings,
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
-    /// Tests only: let app descriptions come from plain HTTP on this
-    /// computer. Never set in a real Homestead.
-    local_documents: std::sync::atomic::AtomicBool,
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
 }
 
@@ -178,7 +173,6 @@ impl Hub {
             me: std::sync::OnceLock::new(),
             runtime_handle: std::sync::OnceLock::new(),
             runtime: crate::runtime::Runtime::default(),
-            media_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             backup_lock: Mutex::new(()),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
@@ -186,7 +180,6 @@ impl Hub {
             pairings: Default::default(),
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
-            local_documents: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
         };
         crate::pages::refresh_all_app_ide_files(&hub);
@@ -563,17 +556,6 @@ impl Hub {
             .store(flat, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// For tests: fetch app descriptions from `http://127.0.0.1`.
-    pub fn allow_local_app_documents(&self) {
-        self.local_documents
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    pub(crate) fn local_app_documents(&self) -> bool {
-        self.local_documents
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// `Set-Cookie` for a session token, or to clear it.
     pub fn session_cookie(&self, token: Option<&str>, max_age: i64) -> String {
         let is_https = self.origin().starts_with("https://");
@@ -942,18 +924,55 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     for c in hub.store.collections()? {
         collections.insert(c.name.clone(), hub.store.count(&c.name)?.into());
     }
-    let pending_approvals = hub
-        .store
-        .app_approvals(Some("pending"))
-        .map(|v| v.len())
-        .unwrap_or(0);
     ok_json(json!({
         "collections": collections,
         "apps": hub.store.apps()?.len(),
         "open_proposals": hub.store.proposals(Some("open"), None)?.len(),
-        "pending_app_approvals": pending_approvals,
+        "pending_app_approvals": 0,
         "files": hub.store.blobs(None, 1000)?.len(),
     }))
+}
+
+/// `GET /v1/homestead:connectCode`: QR code for opening this Homestead on a phone.
+pub async fn connect_code(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    if !matches!(who, Principal::Person { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "sign in to your Homestead first".into(),
+        )));
+    }
+    let url = hub.origin().to_string();
+    let reachable = url.starts_with("https://");
+    let code = qrcode::QrCode::new(url.as_bytes())
+        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+    let svg = code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .build();
+    let mut out = json!({"url": url, "phones_can_reach": reachable, "svg": svg});
+    if let Some(lan_url) = hub.lan_origin() {
+        out["lan_url"] = lan_url.clone().into();
+        if let Ok(lan_code) = qrcode::QrCode::new(lan_url.as_bytes()) {
+            let lan_svg = lan_code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .quiet_zone(true)
+                .build();
+            out["lan_svg"] = lan_svg.into();
+        }
+    }
+    if let Some(lan_ip_url) = hub.lan_ip_origin() {
+        out["lan_ip_url"] = lan_ip_url.clone().into();
+        if let Ok(lan_code) = qrcode::QrCode::new(lan_ip_url.as_bytes()) {
+            let lan_svg = lan_code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(220, 220)
+                .quiet_zone(true)
+                .build();
+            out["lan_ip_svg"] = lan_svg.into();
+        }
+    }
+    ok_json(out)
 }
 
 /// `POST /v1/sessions:localSignIn {key, person}`: the desktop app, on the
@@ -1074,9 +1093,6 @@ pub async fn get_session(
                         v["acting_for_display_name"] = name.into();
                     }
                 }
-            }
-            if let Some(standing) = crate::appclients::standing(&hub, &who) {
-                v["household_approval"] = standing;
             }
             v
         }
@@ -1525,10 +1541,6 @@ fn app_json(
                     .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
             }
         }
-        if let Some(policy) = hub.store.app_access_policy(&app.id, None)? {
-            out["access"] = serde_json::to_value(policy)
-                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-        }
         if app.version.is_some() {
             if let Ok(status) = hub.store.app_disk_status(&app.id) {
                 out["disk_path"] = status.disk_path.clone().into();
@@ -1827,14 +1839,6 @@ pub async fn app_method(
             authorize_page_action(&hub, &who, id, "publishSurface")?;
             None
         }
-        (_, Some((id, "syncSchema"))) => {
-            authorize_sync_schema(&hub, &who, id)?;
-            None
-        }
-        (_, Some((id, "inviteGuest"))) => {
-            authorize_invite_guest(&hub, &who, id)?;
-            None
-        }
         _ => {
             who.require_admin()?;
             None
@@ -1861,12 +1865,6 @@ pub async fn app_method(
             let surface = field(&body, "surface")?;
             ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)
         }
-        Some((id, "syncSchema")) => {
-            let res = sync_schema(&hub, &who, id, &body)?;
-            crate::pages::refresh_app_ide_files(&hub, id);
-            Ok(res)
-        }
-        Some((id, "inviteGuest")) => invite_guest(&hub, &who, id, &body),
         Some((id, "previewSyncFromDisk")) => ok_json(hub.store.preview_sync_from_disk(id)?),
         Some((id, "syncFromDisk")) => {
             let resolutions: std::collections::HashMap<
@@ -1956,351 +1954,6 @@ pub async fn app_method(
     }
 }
 
-#[derive(Deserialize)]
-struct SyncSchemaRequest {
-    schema_version: u32,
-    #[serde(default)]
-    collections: Vec<homestead_core::Collection>,
-    #[serde(default)]
-    access: Option<homestead_core::access::AccessPolicy>,
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize, suffix: &str) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let budget = max_bytes.saturating_sub(suffix.len());
-    let mut end = 0;
-    for (idx, ch) in s.char_indices() {
-        if idx + ch.len_utf8() > budget {
-            break;
-        }
-        end = idx + ch.len_utf8();
-    }
-    let mut out = s[..end].to_string();
-    out.push_str(suffix);
-    out
-}
-
-fn authorize_sync_schema(
-    hub: &Hub,
-    who: &Principal,
-    id: &str,
-) -> std::result::Result<(), ApiError> {
-    if who.is_admin() {
-        return Ok(());
-    }
-    let Principal::App {
-        id: app,
-        scopes,
-        person,
-        ..
-    } = who
-    else {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "{} can't sync schema for apps/{id}",
-            who.path()
-        ))));
-    };
-    if app != id {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "{} can't sync schema for apps/{id}",
-            who.path()
-        ))));
-    }
-    if matches!(person, Some((_, homestead_core::Role::Guest))) {
-        return Err(ApiError(Error::PermissionDenied(
-            "guests can't sync app schemas".into(),
-        )));
-    }
-    if hub.store.is_agent_connection(app)? {
-        return Err(ApiError(Error::PermissionDenied(
-            "builder agents can't sync app schemas".into(),
-        )));
-    }
-    if let Some(approval) = hub.store.app_approval(app)? {
-        if approval.state != "approved"
-            || approval.approved_scopes.is_empty()
-            || scopes.is_empty()
-        {
-            return Err(ApiError(Error::PermissionDenied(format!(
-                "apps/{app} must be approved by an admin before syncing schemas"
-            ))));
-        }
-    } else if hub.store.manifest(app)?.is_none()
-        && scopes
-            .iter()
-            .all(|s| homestead_core::oauth::BUILD_SCOPES.contains(&s.as_str()))
-    {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "apps/{app} does not have approved app scopes to sync schemas"
-        ))));
-    }
-    Ok(())
-}
-
-fn sync_schema(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult {
-    let req: SyncSchemaRequest = serde_json::from_value(body.clone())
-        .map_err(|e| ApiError(Error::invalid(format!("syncSchema body isn't valid: {e}"))))?;
-    if req.schema_version < 1 {
-        return Err(ApiError(Error::invalid(
-            "schema_version must be at least 1",
-        )));
-    }
-    let app = hub.store.app(id)?;
-    let existing_household = hub.store.collections()?;
-    let existing_names: std::collections::HashSet<&str> =
-        existing_household.iter().map(|c| c.name.as_str()).collect();
-
-    let mut normalized = Vec::with_capacity(req.collections.len());
-    let mut declared_names = std::collections::HashSet::with_capacity(req.collections.len());
-    for coll in &req.collections {
-        let spec = homestead_core::schema::normalize_collection_spec(coll)?;
-        if !declared_names.insert(spec.name.clone()) {
-            return Err(ApiError(Error::invalid(format!(
-                "collection \"{}\" is declared more than once",
-                spec.name
-            ))));
-        }
-        normalized.push(spec);
-    }
-    for coll in &normalized {
-        for target in homestead_core::schema::reference_targets(coll) {
-            let ok = target == "people"
-                || target == "blobs"
-                || declared_names.contains(target)
-                || existing_names.contains(target);
-            if !ok {
-                return Err(ApiError(Error::invalid(format!(
-                    "collection \"{}\" references unknown collection \"{target}\"",
-                    coll.name
-                ))));
-            }
-        }
-    }
-
-    if let Some(ref pol) = req.access {
-        pol.validate(&normalized)?;
-    }
-
-    let old_schema = hub.store.app_schema(id, None)?;
-    let old_policy = hub.store.app_access_policy(id, None)?;
-    let current_version = old_schema.as_ref().map(|s| s.schema_version).unwrap_or(0);
-    let old_collections = old_schema
-        .as_ref()
-        .map(|s| s.collections.as_slice())
-        .unwrap_or(&[]);
-
-    if current_version > 0 && req.schema_version < current_version {
-        return Err(ApiError(Error::invalid(format!(
-            "cannot downgrade schema_version from {current_version} to {}",
-            req.schema_version
-        ))));
-    }
-
-    let mut diff = homestead_core::bindings::classify_schema_diff(
-        old_collections,
-        &normalized,
-        &existing_household,
-    );
-    if req.access.is_some() {
-        let (pol_tier, pol_changes) = homestead_core::access::AccessPolicy::classify_diff(
-            old_policy.as_ref(),
-            req.access.as_ref(),
-        );
-        diff.changes.extend(pol_changes);
-        diff.tier = match (diff.tier, pol_tier) {
-            (homestead_core::EvolutionTier::Breaking, _)
-            | (_, homestead_core::EvolutionTier::Breaking) => {
-                homestead_core::EvolutionTier::Breaking
-            }
-            (homestead_core::EvolutionTier::Additive, _)
-            | (_, homestead_core::EvolutionTier::Additive) => {
-                homestead_core::EvolutionTier::Additive
-            }
-            _ => homestead_core::EvolutionTier::Unchanged,
-        };
-    }
-
-    match diff.tier {
-        homestead_core::EvolutionTier::Unchanged => {
-            let reported = if current_version > 0 {
-                current_version
-            } else {
-                req.schema_version
-            };
-            ok_json(json!({
-                "status": "unchanged",
-                "schema_version": reported,
-            }))
-        }
-        homestead_core::EvolutionTier::Additive => {
-            if current_version > 0 && req.schema_version <= current_version {
-                return Err(ApiError(Error::invalid(format!(
-                    "schema changed; increment schema_version above {current_version}"
-                ))));
-            }
-            let app_ns = crate::ops::app_namespace_for(&app.id, &app.extensions);
-            hub.store.apply_additive_schema_evolution(
-                id,
-                old_schema.as_ref(),
-                req.schema_version,
-                &normalized,
-                &app_ns,
-                &who.path(),
-            )?;
-            if let Some(ref pol) = req.access {
-                hub.store
-                    .save_app_access_policy(id, req.schema_version, pol)?;
-            }
-            let summary: String = diff
-                .changes
-                .iter()
-                .map(|c| c.summary.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let detail = truncate_utf8(
-                &format!(
-                    "apps/{id} v{current_version}->v{}: {summary}",
-                    req.schema_version
-                ),
-                300,
-                "...",
-            );
-            hub.store
-                .log_auth(&who.path(), "schema.auto_evolve", &detail)?;
-            ok_json(json!({
-                "status": "applied",
-                "schema_version": req.schema_version,
-                "changes": diff.changes,
-            }))
-        }
-        homestead_core::EvolutionTier::Breaking => {
-            if current_version > 0 && req.schema_version <= current_version {
-                return Err(ApiError(Error::invalid(format!(
-                    "schema changed; increment schema_version above {current_version}"
-                ))));
-            }
-            let proposal = match hub
-                .store
-                .open_schema_migration_proposal(id, req.schema_version)?
-            {
-                Some(existing) => existing,
-                None => {
-                    let payload = homestead_core::proposal::SchemaMigrationPayload {
-                        app_id: id.to_string(),
-                        from_version: current_version,
-                        schema_version: req.schema_version,
-                        collections: normalized,
-                        changes: diff.changes.clone(),
-                        bindings: Vec::new(),
-                        collection_resolutions: std::collections::HashMap::new(),
-                        access: req.access.clone(),
-                    };
-                    let preview = hub.store.preview_schema_migration(&payload)?;
-                    let payload_val = serde_json::to_value(&payload)
-                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-                    let title = truncate_utf8(
-                        &format!(
-                            "Update {} schema to v{}",
-                            app.display_name, req.schema_version
-                        ),
-                        200,
-                        "",
-                    );
-                    let bullet_lines: Vec<String> = diff
-                        .changes
-                        .iter()
-                        .map(|c| format!("- {}", c.summary))
-                        .collect();
-                    let summary = truncate_utf8(
-                        &format!(
-                            "{} wants to update its schema from v{current_version} to v{}:\n{}",
-                            app.display_name,
-                            req.schema_version,
-                            bullet_lines.join("\n")
-                        ),
-                        3900,
-                        "...",
-                    );
-                    let created = hub.store.create_proposal(
-                        "schema_migration",
-                        &title,
-                        &summary,
-                        &who.path(),
-                        &payload_val,
-                        &preview,
-                    )?;
-                    let task_title = truncate_utf8(
-                        &format!(
-                            "Help migrate {} schema to v{}",
-                            app.display_name, req.schema_version
-                        ),
-                        200,
-                        "",
-                    );
-                    let task_context = json!({
-                        "app_id": id,
-                        "app_display_name": app.display_name,
-                        "from_version": current_version,
-                        "schema_version": req.schema_version,
-                        "proposal": created.path,
-                        "changes": diff.changes,
-                    });
-                    hub.store.create_agent_task(
-                        "schema_migration",
-                        &task_title,
-                        &summary,
-                        task_context,
-                        &who.path(),
-                    )?;
-                    created
-                }
-            };
-            ok_json(json!({
-                "status": "pending_approval",
-                "proposal": proposal.path,
-                "changes": diff.changes,
-            }))
-        }
-    }
-}
-
-fn authorize_invite_guest(
-    hub: &Hub,
-    who: &Principal,
-    id: &str,
-) -> std::result::Result<(), ApiError> {
-    if who.is_admin() {
-        hub.store.app(id)?;
-        return Ok(());
-    }
-    let Principal::App {
-        id: app,
-        scopes,
-        person: Some((_, Role::Admin)),
-        ..
-    } = who
-    else {
-        return Err(ApiError(Error::PermissionDenied(
-            "only admins or apps with invites:create_guest acting for an admin can invite guests"
-                .into(),
-        )));
-    };
-    if app != id {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "apps/{app} cannot invite guests for apps/{id}"
-        ))));
-    }
-    if !scopes.iter().any(|s| s == "invites:create_guest") {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "apps/{id} does not have the invites:create_guest permission"
-        ))));
-    }
-    hub.store.app(id)?;
-    Ok(())
-}
-
 fn invite_response_json(
     hub: &Hub,
     invite: &homestead_core::auth::Invite,
@@ -2320,10 +1973,6 @@ fn invite_response_json(
     }
     out["phones_can_reach"] = origin.starts_with("https://").into();
     out["invite_link"] = link.into();
-    if let Some(app_id) = invite.app.as_deref().and_then(|a| a.strip_prefix("apps/")) {
-        let app_link = format!("{origin}/apps/{app_id}/i/{}#{}", invite.id, secret);
-        out["app_invite_link"] = app_link.into();
-    }
     if let Some(lan_origin) = hub.lan_origin() {
         let lan_link = format!("{lan_origin}/i/{}#{}", invite.id, secret);
         out["lan_origin"] = lan_origin.into();
@@ -2354,266 +2003,6 @@ fn invite_response_json(
     Ok(out)
 }
 
-/// `GET /v1/apps/{id}/native-links`
-pub async fn get_app_native_links(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path(id): Path<String>,
-) -> ApiResult {
-    match &who {
-        Principal::Person { .. } => {}
-        Principal::App { id: caller, .. } if caller == &id => {}
-        _ => {
-            return Err(ApiError(Error::PermissionDenied(format!(
-                "you can't view native links for apps/{id}"
-            ))));
-        }
-    }
-    let _app = hub.store.app(&id)?;
-    let cfg = hub.store.app_native_links(&id)?;
-    ok_json(json!({
-        "app": format!("apps/{id}"),
-        "native_links": cfg,
-    }))
-}
-
-/// `PATCH /v1/apps/{id}/native-links`
-pub async fn patch_app_native_links(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path(id): Path<String>,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let raw = crate::parse_json(&body)?;
-    let cfg: Option<homestead_core::app::NativeLinksConfig> = if raw.is_null() {
-        None
-    } else if let Some(inner) = raw.get("native_links") {
-        if inner.is_null() {
-            None
-        } else {
-            Some(serde_json::from_value(inner.clone()).map_err(|e| {
-                ApiError(Error::invalid(format!("invalid native_links: {e}")))
-            })?)
-        }
-    } else {
-        Some(
-            serde_json::from_value(raw)
-                .map_err(|e| ApiError(Error::invalid(format!("invalid native_links: {e}"))))?,
-        )
-    };
-    let saved = hub.store.set_app_native_links(&id, cfg.as_ref())?;
-    hub.store
-        .log_auth(&who.path(), "app.update_native_links", &format!("apps/{id}"))?;
-    ok_json(json!({
-        "app": format!("apps/{id}"),
-        "native_links": saved,
-    }))
-}
-
-fn invite_guest(hub: &Hub, who: &Principal, id: &str, body: &Value) -> ApiResult {
-    if let Some(role) = body.get("role").and_then(Value::as_str) {
-        if role != "guest" {
-            return Err(ApiError(Error::invalid(
-                "inviteGuest can only create or invite people with role \"guest\"",
-            )));
-        }
-    }
-    let app = hub.store.app(id)?;
-    let bindings = hub.store.active_bindings_for_app(id, None)?;
-    let bound_targets: std::collections::HashSet<String> = bindings
-        .iter()
-        .map(|b| b.target_collection.clone())
-        .collect();
-
-    // 1. Resolve existing person OR create a new `role: "guest"` person.
-    let person_rec = if let Some(existing) = body
-        .get("person")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let pid = existing
-            .strip_prefix("people/")
-            .ok_or_else(|| ApiError(Error::invalid("person must look like people/<id>")))?;
-        let rec = hub.store.get("people", pid)?;
-        if rec.delete_time.is_some() {
-            return Err(ApiError(Error::NotFound(format!("{existing} not found"))));
-        }
-        rec
-    } else {
-        let display_name = field(body, "display_name")?;
-        let req_id = body
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        hub.store.create_as(
-            "people",
-            req_id,
-            json!({ "display_name": display_name, "role": "guest" }),
-            &who.path(),
-            who.acting_person().as_deref(),
-        )?
-    };
-    let person_path = person_rec.path();
-
-    // 2. Optional group memberships.
-    let groups: Vec<String> = match body.get("groups") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
-            ApiError(Error::invalid(
-                "groups must be a list of groups/<id> strings",
-            ))
-        })?,
-    };
-    for g in &groups {
-        let gid = g
-            .strip_prefix("groups/")
-            .ok_or_else(|| ApiError(Error::invalid("group path must look like groups/<id>")))?;
-        hub.store.add_group_member(
-            gid,
-            &person_path,
-            &who.path(),
-            who.acting_person().as_deref(),
-        )?;
-    }
-
-    // 3. Upsert app-level access grant & per-person capability defaults.
-    let app_capabilities: std::collections::BTreeMap<String, bool> =
-        match body.get("app_capabilities") {
-            None | Some(Value::Null) => std::collections::BTreeMap::new(),
-            Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                ApiError(Error::invalid(format!(
-                    "app_capabilities must be a map of booleans: {e}"
-                )))
-            })?,
-        };
-    let granted_by = who.acting_person().unwrap_or_else(|| who.path());
-    let mut created_grants = Vec::new();
-    let app_grant = hub.store.upsert_grant(
-        homestead_core::access::NewGrant {
-            grantee: person_path.clone(),
-            target: format!("apps/{id}"),
-            app: Some(format!("apps/{id}")),
-            role: homestead_core::access::ROLE_APP_ACCESS.to_string(),
-            capabilities: app_capabilities,
-            expire_time: None,
-        },
-        &granted_by,
-        &who.path(),
-    )?;
-    created_grants.push(app_grant);
-
-    // 4. Optional initial container/collection grants (bounded strictly to this app's collections).
-    let grant_items: Vec<Value> = match body.get("grants") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items.clone(),
-        Some(_) => {
-            return Err(ApiError(Error::invalid(
-                "grants must be a list of grant objects",
-            )))
-        }
-    };
-    for item in grant_items {
-        let raw_target = field(&item, "target")?;
-        let role = field(&item, "role")?;
-        let caps: std::collections::BTreeMap<String, bool> = match item.get("capabilities") {
-            None | Some(Value::Null) => std::collections::BTreeMap::new(),
-            Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                ApiError(Error::invalid(format!("invalid grant capabilities: {e}")))
-            })?,
-        };
-        let expire_time = item
-            .get("expire_time")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        // Canonicalize app-local collection name through active bindings & verify ownership.
-        let (canonical_target, canonical_coll, app_coll) = match raw_target.split_once('/') {
-            Some(("collections", c)) => {
-                if let Some(b) = bindings.iter().find(|b| b.app_collection == c) {
-                    (
-                        format!("collections/{}", b.target_collection),
-                        b.target_collection.clone(),
-                        b.app_collection.clone(),
-                    )
-                } else {
-                    (raw_target.to_string(), c.to_string(), c.to_string())
-                }
-            }
-            Some((prefix, rec_id)) if prefix != "apps" => {
-                if let Some(b) = bindings.iter().find(|b| b.app_collection == prefix) {
-                    (
-                        format!("{}/{rec_id}", b.target_collection),
-                        b.target_collection.clone(),
-                        b.app_collection.clone(),
-                    )
-                } else {
-                    (raw_target.to_string(), prefix.to_string(), prefix.to_string())
-                }
-            }
-            _ => {
-                return Err(ApiError(Error::invalid(format!(
-                    "grant target \"{raw_target}\" must be a collection or record path"
-                ))));
-            }
-        };
-        let owned_by_app = bound_targets.contains(&canonical_coll)
-            || app
-                .scopes
-                .iter()
-                .any(|s| s.split_once(':').is_some_and(|(c, _)| c == app_coll));
-        if !owned_by_app {
-            return Err(ApiError(Error::PermissionDenied(format!(
-                "apps/{id} cannot grant access outside its own collections ({raw_target})"
-            ))));
-        }
-
-        let g = hub.store.upsert_grant(
-            homestead_core::access::NewGrant {
-                grantee: person_path.clone(),
-                target: canonical_target,
-                app: Some(format!("apps/{id}")),
-                role: role.to_string(),
-                capabilities: caps,
-                expire_time,
-            },
-            &granted_by,
-            &who.path(),
-        )?;
-        created_grants.push(g);
-    }
-
-    // 5. Mint app-scoped invite link.
-    let max_devices = body.get("max_devices").and_then(Value::as_i64);
-    let claim_ttl_seconds = body.get("claim_ttl_seconds").and_then(Value::as_i64);
-    let (invite, secret) = hub.store.create_app_invite(
-        &person_path,
-        id,
-        max_devices,
-        claim_ttl_seconds,
-        &[],
-        &[],
-    )?;
-    hub.store.log_auth(
-        &who.path(),
-        "invite.create_guest",
-        &format!("{person_path} for apps/{id}"),
-    )?;
-    let invite_val = invite_response_json(hub, &invite, &secret)?;
-    let invite_link = invite_val["invite_link"].clone();
-    let app_invite_link = invite_val["app_invite_link"].clone();
-    ok_json(json!({
-        "person": person_rec.to_json(),
-        "invite": invite_val,
-        "grants": created_grants,
-        "invite_link": invite_link,
-        "app_invite_link": app_invite_link,
-        "secret": secret,
-    }))
-}
-
 // Invites
 
 pub async fn list_invites(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
@@ -2632,34 +2021,7 @@ pub async fn create_invite(
     let body = crate::parse_json(&body)?;
     let person = field(&body, "person")?;
     let max_devices = body.get("max_devices").and_then(Value::as_i64);
-    let (invite, secret) = if let Some(app_path) = body
-        .get("app")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let claim_ttl = body.get("claim_ttl_seconds").and_then(Value::as_i64);
-        let initial_groups: Vec<String> = match body.get("groups") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|_| ApiError(Error::invalid("groups must be a list of strings")))?,
-        };
-        let initial_grants: Vec<homestead_core::access::NewGrant> = match body.get("grants") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|e| ApiError(Error::invalid(format!("invalid grants: {e}"))))?,
-        };
-        hub.store.create_app_invite(
-            person,
-            app_path,
-            max_devices,
-            claim_ttl,
-            &initial_groups,
-            &initial_grants,
-        )?
-    } else {
-        hub.store.create_invite(person, max_devices)?
-    };
+    let (invite, secret) = hub.store.create_invite(person, max_devices)?;
     if let Some(share) = body.get("share").and_then(Value::as_str) {
         let sid = share
             .strip_prefix("shares/")
@@ -2836,29 +2198,6 @@ pub async fn invite_method(
                 let t = token.token.clone();
                 return with_cookie(&hub, &out, Some(&t), homestead_core::auth::DEVICE_SECONDS);
             }
-            ok_json(out)
-        }
-        Some((id, "claimForApp")) => {
-            let ip = client_ip(&headers);
-            hub.limiter
-                .check(&format!("claim:{ip}:{id}"), 10, TEN_MINUTES)?;
-            hub.limiter
-                .check(&format!("claim-global:{id}"), 100, TEN_MINUTES)?;
-            let device_name = body.get("device_name").and_then(Value::as_str);
-            let claimed = hub.store.claim_invite_for_app(
-                id,
-                field(&body, "secret")?,
-                device_name,
-                body.get("client_id").and_then(Value::as_str),
-            )?;
-            hub.store.log_auth(
-                &claimed.person,
-                "invite.claim_app",
-                &format!("invites/{id} -> {}", claimed.app),
-            )?;
-            let out = serde_json::to_value(&claimed)
-                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            // Optional device mTLS certificate enrollment using the invite's
             ok_json(out)
         }
         _ => Err(ApiError(Error::NotFound(format!(
@@ -3089,9 +2428,8 @@ fn authorize_page(
     ))
 }
 
-/// The app itself (its token, an approved native OAuth app, or a page acting
-/// for a non-guest person) or an admin.
-fn require_app_or_admin(hub: &Hub, who: &Principal, app_id: &str) -> Result<(), ApiError> {
+/// The app itself (its token or a page acting for a non-guest person) or an admin.
+fn require_app_or_admin(_hub: &Hub, who: &Principal, app_id: &str) -> Result<(), ApiError> {
     if who.is_admin() {
         return Ok(());
     }
@@ -3101,13 +2439,6 @@ fn require_app_or_admin(hub: &Hub, who: &Principal, app_id: &str) -> Result<(), 
                 return Err(ApiError(Error::PermissionDenied(
                     "guests can't access app state".into(),
                 )));
-            }
-            if let Some(approval) = hub.store.app_approval(id)? {
-                if approval.state != "approved" {
-                    return Err(ApiError(Error::PermissionDenied(format!(
-                        "apps/{id} must be approved by an admin before accessing app state"
-                    ))));
-                }
             }
             Ok(())
         }

@@ -18,14 +18,12 @@ pub mod auth;
 pub mod backup;
 pub mod bindings;
 pub mod blob;
-pub mod connect;
 pub mod error;
 pub mod examples;
 pub mod feed;
 pub mod filter;
 pub mod ids;
 pub mod lenses;
-pub mod media;
 pub mod merge;
 pub mod oauth;
 pub mod proposal;
@@ -39,11 +37,7 @@ pub mod steward;
 pub mod store;
 pub mod timefmt;
 
-pub use access::{
-    AccessPolicy, BlobDownloadAccess, BlobMode, BlobPolicy, CapabilitySpec, EffectivePermissions,
-    Grant, GrantFilter, GrantPatch, Group, InheritanceEdge, MemberDefault, NewGrant, RecordVerb,
-    RolePolicy, VisibilityFilter,
-};
+pub use access::{RecordVerb, VisibilityFilter};
 pub use agent_tasks::AgentTask;
 pub use ai::{
     AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,

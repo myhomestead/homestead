@@ -1,5 +1,4 @@
-//! OAuth 2.1 for agents: how Claude Code and other MCP clients, and the
-//! `homestead` CLI, connect to a Homestead without anyone copying tokens.
+//! OAuth 2.1 for MCP agents and the `homestead` CLI.
 //!
 //! The hub is both the authorization server and the resource server. A
 //! client registers itself (RFC 7591), sends a person to the hub's approval
@@ -8,25 +7,15 @@
 //! after 30 days unused. Reusing an old refresh token ends the connection,
 //! since it means a copy leaked.
 //!
-//! Each approval makes one **connection**. With the `build` scope it's an
-//! agent's, backed by an app with the builder scopes (schema, sandboxes,
-//! proposals): it works on sample data and can only suggest installs, and a
-//! person may also let it read some real collections for a limited time.
-//! With record permissions instead (`tasks:write …`) it's a connected app's,
-//! such as one on a phone; see `connect`.
-
-use std::collections::HashMap;
+//! Each approval makes one **connection** backed by an agent app with the
+//! approved builder and/or per-collection assistant scopes.
 
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::access::AccessPolicy;
-use crate::app::{AiManifestConfig, NativeLinksConfig};
 use crate::auth::{hash_secret, Role};
-use crate::bindings::{CollectionResolution, OverlapSuggestion};
-use crate::schema::Collection;
 use crate::store::Store;
 use crate::{ids, timefmt, Error, Result};
 
@@ -81,10 +70,10 @@ pub const REFRESH_SECONDS: i64 = 30 * 24 * 3600;
 /// to trade the code.
 const REQUEST_SECONDS: i64 = 600;
 const CODE_SECONDS: i64 = 120;
-/// The longest a person can let an agent read real data in one approval.
+/// The longest a person can let an agent read real data in one timed approval.
 pub const MAX_READ_SECONDS: i64 = 24 * 3600;
 
-/// What an approved agent may do: build in sandboxes and propose.
+/// What an approved builder agent may do: build in sandboxes and propose.
 pub const BUILD_SCOPES: &[&str] = &["schema:read", "sandboxes:write", "proposals:write"];
 /// The one OAuth scope clients ask for.
 pub const SCOPE: &str = "build";
@@ -120,28 +109,6 @@ pub struct Client {
     pub client_id: String,
     pub client_name: String,
     pub redirect_uris: Vec<String>,
-    /// Identified by a metadata document the hub fetched.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub verified: bool,
-    /// From the document: the most it may ask for, and its `ext` names.
-    #[serde(skip)]
-    pub permissions: Vec<String>,
-    #[serde(skip)]
-    pub extensions: Vec<String>,
-    /// Declared schema version (defaults to 1).
-    pub schema_version: u32,
-    /// Collections declared by this client during registration or metadata fetch.
-    #[serde(default)]
-    pub collections: Vec<Collection>,
-    /// Optional Homestead AI metadata declared by this client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ai: Option<AiManifestConfig>,
-    /// Optional declarative access policy declared by this client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<AccessPolicy>,
-    /// Optional native Universal Links / App Links / custom-scheme metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_links: Option<NativeLinksConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,21 +118,6 @@ pub struct Tokens {
     pub expires_in: i64,
     pub refresh_token: String,
     pub scope: String,
-}
-
-/// Tokens returned when a native app claims an app-scoped invite via
-/// `POST /v1/invites/{id}:claimForApp`.
-#[derive(Debug, Clone, Serialize)]
-pub struct ClaimedAppTokens {
-    pub access_token: String,
-    pub token_type: &'static str,
-    pub expires_in: i64,
-    pub refresh_token: String,
-    pub scope: String,
-    pub client_id: String,
-    pub app: String,
-    pub person: String,
-    pub connection_id: String,
 }
 
 /// What the approval page shows.
@@ -180,40 +132,7 @@ pub struct Request {
     pub loopback: bool,
     pub scope: String,
     pub expire_time: String,
-    /// `agent` (builds) or `app` (uses the family's records).
     pub kind: &'static str,
-    /// The client proved who it is with a metadata document.
-    pub verified: bool,
-    /// For verified apps, where they're published, like `chorely.app`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub publisher: Option<String>,
-    /// For apps: what they ask for, in plain words.
-    pub permissions: Vec<String>,
-    /// For apps: `ready` (already allowed for the household), `new` or
-    /// `more` (an admin needs to allow it), `pending` (already asked), or
-    /// `declined`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub household: Option<String>,
-    /// For apps: the deterministic household app ID (`app_key`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_key: Option<String>,
-    /// Declared app schema version (defaults to 1).
-    pub schema_version: u32,
-    /// Collections declared by this client.
-    #[serde(default)]
-    pub collections: Vec<Collection>,
-    /// Detected overlaps against existing household collections.
-    #[serde(default)]
-    pub overlap_suggestions: Vec<OverlapSuggestion>,
-    /// Optional Homestead AI metadata declared by this client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ai: Option<AiManifestConfig>,
-    /// Optional declarative access policy declared by this client.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access: Option<AccessPolicy>,
-    /// Optional native Universal Links / App Links / custom-scheme metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_links: Option<NativeLinksConfig>,
 }
 
 /// Per-collection permission grants for a connected AI assistant.
@@ -254,11 +173,7 @@ struct ValidatedAgentGrants {
 pub struct Connection {
     pub path: String,
     pub id: String,
-    /// `agent` or `app`.
     pub kind: String,
-    /// For apps: `ready`, `waiting` (for an admin) or `declined`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub access: Option<String>,
     pub client_name: String,
     pub app: String,
     pub person: String,
@@ -290,20 +205,13 @@ type RefreshRow = (
     Option<String>,
 );
 
-/// Loopback redirect URIs (RFC 8252), HTTPS ones (which phones can hand to
-/// the app that claims them), or an app's own reverse-domain scheme
-/// (`com.example.app:/oauth`), with no fragment.
+/// Loopback redirect URIs (RFC 8252) or HTTPS redirect URIs, with no fragment.
 pub(crate) fn redirect_ok(uri: &str) -> bool {
     if uri.contains('#') || uri.len() > 500 {
         return false;
     }
     if uri.starts_with("https://") {
         return uri.len() > "https://".len();
-    }
-    if let Some((scheme, rest)) = uri.split_once(':') {
-        if is_app_scheme(scheme) {
-            return rest.starts_with('/') && !rest.starts_with("//");
-        }
     }
     let Some(rest) = uri.strip_prefix("http://") else {
         return false;
@@ -320,55 +228,15 @@ fn is_loopback(uri: &str) -> bool {
     uri.starts_with("http://")
 }
 
-/// A private-use scheme (RFC 8252 §7.1): reverse-domain, with a dot.
-fn is_app_scheme(scheme: &str) -> bool {
-    scheme.contains('.')
-        && scheme.starts_with(|c: char| c.is_ascii_lowercase())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || ".+-".contains(c))
-}
-
-/// True when all redirect URIs use reverse-domain private-use native app
-/// schemes (e.g. `app.familyphotos:/oauth`), never loopback `http://`.
-fn is_reusable_native_redirect_set(uris: &[String]) -> bool {
-    !uris.is_empty()
-        && uris.iter().all(|u| {
-            !u.starts_with("http://")
-                && !u.starts_with("https://")
-                && u.split_once(':').is_some_and(|(scheme, rest)| {
-                    is_app_scheme(scheme) && rest.starts_with('/') && !rest.starts_with("//")
-                })
-        })
-}
-
-fn canonical_redirect_set(uris: &[String]) -> Vec<String> {
-    let mut out = uris.to_vec();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// The scopes of a request: `build` for agents, or app permissions validated
-/// against declared and registered collections.
-fn parse_scope_with_context(
-    scope: &str,
-    declared: &[Collection],
-    registered: &[String],
-) -> std::result::Result<Vec<String>, OAuthError> {
-    let parts: Vec<String> = scope.split_whitespace().map(str::to_string).collect();
-    if parts.is_empty() || parts.iter().all(|s| s == SCOPE) {
-        return Ok(vec![SCOPE.to_string()]);
+fn parse_scope(scope: &str) -> std::result::Result<String, OAuthError> {
+    let parts: Vec<&str> = scope.split_whitespace().collect();
+    if parts.is_empty() || parts.iter().all(|&s| s == SCOPE) {
+        return Ok(SCOPE.to_string());
     }
-    if parts.iter().any(|s| s == SCOPE) {
-        return Err(oauth(
-            "invalid_scope",
-            "ask for \"build\" or for record permissions, not both",
-        ));
-    }
-    crate::connect::check_app_scopes_for(&parts, declared, registered)
-        .map_err(|e| oauth("invalid_scope", e.to_string()))?;
-    Ok(parts)
+    Err(oauth(
+        "invalid_scope",
+        format!("only scope \"{SCOPE}\" is supported"),
+    ))
 }
 
 fn host_of(uri: &str) -> String {
@@ -425,82 +293,6 @@ impl Store {
         name: &str,
         redirect_uris: &[String],
     ) -> std::result::Result<Client, OAuthError> {
-        self.register_client_with_schema(name, redirect_uris, 1, &[], &[])
-    }
-
-    /// Dynamic client registration (RFC 7591) with optional declared
-    /// `schema_version`, `collections`, and `scopes` so native apps can declare
-    /// their data schemas directly during sign-in without hosting a website.
-    pub fn register_client_with_schema(
-        &self,
-        name: &str,
-        redirect_uris: &[String],
-        schema_version: u32,
-        collections: &[Collection],
-        scopes: &[String],
-    ) -> std::result::Result<Client, OAuthError> {
-        self.register_client_with_metadata(name, redirect_uris, schema_version, collections, scopes, None)
-    }
-
-    /// Dynamic client registration (RFC 7591) with optional declared schema,
-    /// scopes, and `ai` capability metadata.
-    pub fn register_client_with_metadata(
-        &self,
-        name: &str,
-        redirect_uris: &[String],
-        schema_version: u32,
-        collections: &[Collection],
-        scopes: &[String],
-        ai: Option<&AiManifestConfig>,
-    ) -> std::result::Result<Client, OAuthError> {
-        self.register_client_with_access(name, redirect_uris, schema_version, collections, scopes, ai, None)
-    }
-
-    /// Dynamic client registration (RFC 7591) with optional declared schema,
-    /// scopes, `ai` metadata, and declarative `access` policy.
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_client_with_access(
-        &self,
-        name: &str,
-        redirect_uris: &[String],
-        schema_version: u32,
-        collections: &[Collection],
-        scopes: &[String],
-        ai: Option<&AiManifestConfig>,
-        access: Option<&AccessPolicy>,
-    ) -> std::result::Result<Client, OAuthError> {
-        self.register_client_with_options(
-            name,
-            redirect_uris,
-            schema_version,
-            collections,
-            scopes,
-            ai,
-            access,
-            None,
-        )
-    }
-
-    /// Dynamic client registration (RFC 7591) with optional declared schema,
-    /// scopes, `ai` metadata, declarative `access` policy, and `native_links`.
-    ///
-    /// For zero-website native apps using reverse-domain custom URL schemes
-    /// (e.g. `app.familyphotos:/oauth`), subsequent devices registering the
-    /// same `client_name` and exact redirect URI set automatically reuse the
-    /// household's already-approved `client_id` (without mutating stored
-    /// metadata) so every family member's phone shares one household app.
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_client_with_options(
-        &self,
-        name: &str,
-        redirect_uris: &[String],
-        schema_version: u32,
-        collections: &[Collection],
-        scopes: &[String],
-        ai: Option<&AiManifestConfig>,
-        access: Option<&AccessPolicy>,
-        native_links: Option<&NativeLinksConfig>,
-    ) -> std::result::Result<Client, OAuthError> {
         let name = name.trim();
         let name = if name.is_empty() { "An agent" } else { name };
         if name.chars().count() > 80 {
@@ -515,229 +307,39 @@ impl Store {
                 "redirect_uris must be 1-5 https or loopback (http://localhost, http://127.0.0.1) addresses",
             ));
         }
-        if let Some(ai_cfg) = ai {
-            ai_cfg
-                .validate()
-                .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
-        }
-        let normalized = self
-            .validate_declared_collections(schema_version, collections)
-            .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
-        if let Some(acc) = access {
-            acc.validate(&normalized)
-                .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
-        }
-        let norm_links = match native_links {
-            Some(nl) => {
-                let n = nl
-                    .normalized()
-                    .map_err(|e| oauth("invalid_client_metadata", e.to_string()))?;
-                if n.is_empty() {
-                    None
-                } else {
-                    Some(n)
-                }
-            }
-            None => None,
-        };
-
-        if !scopes.is_empty() && !scopes.iter().all(|s| s == SCOPE) {
-            if scopes.iter().any(|s| s == SCOPE) {
-                return Err(oauth(
-                    "invalid_scope",
-                    "ask for \"build\" or for record permissions, not both",
-                ));
-            }
-            let registered: Vec<String> = self
-                .collections()
-                .map_err(OAuthError::from)?
-                .into_iter()
-                .map(|c| c.name)
-                .collect();
-            crate::connect::check_app_scopes_for(scopes, &normalized, &registered)
-                .map_err(|e| oauth("invalid_scope", e.to_string()))?;
-        }
-
-        let colls_json = serde_json::to_string(&normalized)
-            .map_err(|e| oauth("server_error", format!("can't serialize collections: {e}")))?;
-        let perms_json = if scopes.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(scopes).expect("json"))
-        };
-        let ai_json = ai
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| oauth("server_error", format!("can't serialize ai config: {e}")))?;
-        let access_json = access
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| oauth("server_error", format!("can't serialize access policy: {e}")))?;
-        let links_json = norm_links
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| oauth("server_error", format!("can't serialize native_links: {e}")))?;
-
-        // Multi-device native app identity without a hosted website: reuse the
-        // existing dynamic client for the exact same (client_name, native redirect_uris).
-        if is_reusable_native_redirect_set(redirect_uris) {
-            let wanted_uris = canonical_redirect_set(redirect_uris);
-            let candidate_ids: Vec<(String, Option<String>, bool)> = {
-                let conn = self.conn();
-                let mut stmt = conn.prepare(
-                    "SELECT c.id, c.redirect_uris, a.state,
-                            CASE WHEN apps.id IS NOT NULL AND apps.delete_time IS NULL THEN 1 ELSE 0 END
-                     FROM oauth_clients c
-                     LEFT JOIN app_approvals a ON a.client_id = c.id
-                     LEFT JOIN apps ON apps.id = a.app_key
-                     WHERE c.verified = 0 AND c.id LIKE 'hoc_%' AND c.name = ?1
-                     ORDER BY c.create_time ASC",
-                )?;
-                let rows = stmt.query_map(params![name], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, i64>(3)? != 0,
-                    ))
-                })?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let (cid, uris_raw, approval_state, active_app) = row?;
-                    let existing_uris: Vec<String> =
-                        serde_json::from_str(&uris_raw).unwrap_or_default();
-                    if canonical_redirect_set(&existing_uris) == wanted_uris {
-                        out.push((cid, approval_state, active_app));
-                    }
-                }
-                out
-            };
-
-            // 1. Prefer an already-approved active household app (never mutating its stored metadata).
-            for (cid, state, active_app) in &candidate_ids {
-                if state.as_deref() == Some("approved") && *active_app {
-                    if let Some(existing) = self.oauth_client(cid).map_err(OAuthError::from)? {
-                        return Ok(existing);
-                    }
-                }
-            }
-            // 2. Otherwise reuse a matching non-declined pending registration with identical metadata.
-            for (cid, state, _) in &candidate_ids {
-                if state.as_deref() == Some("declined") {
-                    continue;
-                }
-                if let Some(existing) = self.oauth_client(cid).map_err(OAuthError::from)? {
-                    if existing.schema_version == schema_version.max(1)
-                        && existing.collections == normalized
-                        && existing.permissions == scopes
-                        && existing.ai == ai.cloned()
-                        && existing.access == access.cloned()
-                        && existing.native_links == norm_links
-                    {
-                        return Ok(existing);
-                    }
-                }
-            }
-        }
 
         let id = format!("hoc_{}", ids::random(24));
         self.conn().execute(
-            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time, permissions, schema_version, collections, ai, access_policy, native_links)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO oauth_clients (id, name, redirect_uris, create_time)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 id,
                 name,
                 serde_json::to_string(redirect_uris).expect("json"),
                 timefmt::now(),
-                perms_json,
-                schema_version,
-                colls_json,
-                ai_json,
-                access_json,
-                links_json,
             ],
         )?;
         Ok(Client {
             client_id: id,
             client_name: name.to_string(),
             redirect_uris: redirect_uris.to_vec(),
-            verified: false,
-            permissions: scopes.to_vec(),
-            extensions: vec![],
-            schema_version,
-            collections: normalized,
-            ai: ai.cloned(),
-            access: access.cloned(),
-            native_links: norm_links,
         })
     }
 
     pub fn oauth_client(&self, id: &str) -> Result<Option<Client>> {
-        type ClientRow = (
-            String,
-            String,
-            i64,
-            Option<String>,
-            Option<String>,
-            u32,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
-        let row: Option<ClientRow> = self
+        let row: Option<(String, String)> = self
             .conn()
             .query_row(
-                "SELECT name, redirect_uris, verified, permissions, extensions, schema_version, collections, ai, access_policy, native_links
-                 FROM oauth_clients WHERE id = ?1",
+                "SELECT name, redirect_uris FROM oauth_clients WHERE id = ?1",
                 params![id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let list = |s: Option<String>| -> Vec<String> {
-            s.and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        };
-        Ok(row.map(
-            |(
-                name,
-                uris,
-                verified,
-                perms,
-                ext,
-                schema_version,
-                colls,
-                ai_raw,
-                access_raw,
-                links_raw,
-            )| Client {
-                client_id: id.to_string(),
-                client_name: name,
-                redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
-                verified: verified != 0,
-                permissions: list(perms),
-                extensions: list(ext),
-                schema_version: schema_version.max(1),
-                collections: serde_json::from_str(&colls).unwrap_or_default(),
-                ai: ai_raw.and_then(|s| serde_json::from_str(&s).ok()),
-                access: access_raw.and_then(|s| serde_json::from_str(&s).ok()),
-                native_links: links_raw.and_then(|s| serde_json::from_str(&s).ok()),
-            },
-        ))
+        Ok(row.map(|(name, uris)| Client {
+            client_id: id.to_string(),
+            client_name: name,
+            redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
+        }))
     }
 
     /// Checks a client and its redirect URI. Until both check out, errors go
@@ -777,23 +379,7 @@ impl Store {
                 "code_challenge is missing or malformed",
             ));
         }
-        let registered: Vec<String> = self
-            .collections()
-            .map_err(OAuthError::from)?
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
-        let scopes =
-            parse_scope_with_context(scope.unwrap_or(SCOPE), &client.collections, &registered)?;
-        if scopes != [SCOPE] && client.verified && !client.permissions.is_empty() {
-            if let Some(s) = scopes.iter().find(|s| !client.permissions.contains(s)) {
-                return Err(oauth(
-                    "invalid_scope",
-                    format!("{s} isn't among the permissions the app publishes"),
-                ));
-            }
-        }
-        let scope = scopes.join(" ");
+        let scope = parse_scope(scope.unwrap_or(SCOPE))?;
         let id = format!("ar{}", ids::random(20));
         self.conn().execute(
             "INSERT INTO oauth_requests (id, client_id, redirect_uri, code_challenge, state, scope, create_time, expire_time)
@@ -823,62 +409,13 @@ impl Store {
         let client = self
             .oauth_client(&client_id)?
             .ok_or_else(|| Error::NotFound("that agent is gone".into()))?;
-        let scopes: Vec<String> = scope.split_whitespace().map(str::to_string).collect();
-        let is_app = scopes != [SCOPE];
-        let key = is_app.then(|| crate::connect::app_key(&client_id, &client.client_name));
-        let household = if let Some(ref key) = key {
-            Some(match self.app_approval(key)? {
-                None => "new".to_string(),
-                Some(a) if a.client_id != client_id => "new".to_string(),
-                Some(a)
-                    if crate::connect::covers(&a.approved_scopes, &scopes)
-                        && self.app(key).is_ok() =>
-                {
-                    "ready".into()
-                }
-                Some(a) if a.state == "pending" && crate::connect::covers(&a.scopes, &scopes) => {
-                    "pending".into()
-                }
-                Some(a) if a.state == "declined" => "declined".into(),
-                Some(a) if a.approved_scopes.is_empty() => "new".into(),
-                Some(_) => "more".into(),
-            })
-        } else {
-            None
-        };
-        let overlap_suggestions = if let Some(ref key) = key {
-            if !client.collections.is_empty() {
-                crate::bindings::suggest_overlaps(self, key, &client.collections)?
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
         Ok(Request {
-            kind: if is_app { "app" } else { "agent" },
-            verified: client.verified,
-            publisher: client.verified.then(|| host_of(&client_id)),
-            permissions: if is_app {
-                crate::connect::describe_scopes(&scopes, &client.extensions)
-            } else {
-                vec![]
-            },
-            household,
-            app_key: key,
-            schema_version: client.schema_version,
-            collections: client.collections,
-            overlap_suggestions,
-            ai: client.ai,
-            access: client.access,
-            native_links: client.native_links,
+            kind: "agent",
             id: id.to_string(),
             client_id,
-            client_name: client.client_name.clone(),
+            client_name: client.client_name,
             redirect_host: if is_loopback(&redirect_uri) {
                 "this computer".into()
-            } else if !redirect_uri.starts_with("https://") {
-                format!("the {} app", client.client_name)
             } else {
                 host_of(&redirect_uri)
             },
@@ -889,7 +426,7 @@ impl Store {
         })
     }
 
-    /// A person approves: makes the agent or app connection and returns where
+    /// A person approves: makes the agent connection and returns where
     /// to send the browser, with the code.
     pub fn approve_authorization(
         &self,
@@ -899,32 +436,6 @@ impl Store {
         read: &[String],
         read_seconds: i64,
         issuer: &str,
-    ) -> Result<String> {
-        self.approve_authorization_with_resolutions(
-            id,
-            person,
-            role,
-            read,
-            read_seconds,
-            issuer,
-            &HashMap::new(),
-        )
-    }
-
-    /// Like `approve_authorization`, also accepting optional admin
-    /// `collection_resolutions` when an admin approves a connected app inline.
-    /// Non-admin callers' `collection_resolutions` are ignored and the app is
-    /// queued in `app_approvals` waiting for an admin.
-    #[allow(clippy::too_many_arguments)]
-    pub fn approve_authorization_with_resolutions(
-        &self,
-        id: &str,
-        person: &str,
-        role: Role,
-        read: &[String],
-        read_seconds: i64,
-        issuer: &str,
-        collection_resolutions: &HashMap<String, CollectionResolution>,
     ) -> Result<String> {
         let grants = AgentGrantSpec {
             read: read.to_vec(),
@@ -938,14 +449,7 @@ impl Store {
                 Some(read_seconds)
             },
         };
-        self.approve_authorization_with_grants(
-            id,
-            person,
-            role,
-            &grants,
-            issuer,
-            collection_resolutions,
-        )
+        self.approve_authorization_with_grants(id, person, role, &grants, issuer)
     }
 
     /// Approves an OAuth request with tiered per-collection assistant grants
@@ -957,7 +461,6 @@ impl Store {
         role: Role,
         grants: &AgentGrantSpec,
         issuer: &str,
-        collection_resolutions: &HashMap<String, CollectionResolution>,
     ) -> Result<String> {
         if role == Role::Guest {
             return Err(Error::PermissionDenied(
@@ -965,16 +468,15 @@ impl Store {
             ));
         }
         let req = self.authorization_request(id)?;
-        if req.kind == "app" {
-            return self.approve_app(&req, person, role, issuer, collection_resolutions);
-        }
         let validated = self.validate_agent_grants(role, grants)?;
         let mut base_scopes: Vec<String> = if grants.include_builder {
             BUILD_SCOPES.iter().map(|s| s.to_string()).collect()
         } else {
             Vec::new()
         };
-        if !validated.propose_scopes.is_empty() && !base_scopes.iter().any(|s| s == "proposals:write") {
+        if !validated.propose_scopes.is_empty()
+            && !base_scopes.iter().any(|s| s == "proposals:write")
+        {
             base_scopes.push("proposals:write".into());
         }
         let app = self.create_app(Some(&ids::generate("ag")), &req.client_name, base_scopes)?;
@@ -1069,7 +571,9 @@ impl Store {
             }
         }
         let read_until = match grants.read_seconds {
-            Some(secs) if !read_scopes.is_empty() || !write_scopes.is_empty() || grants.blobs_read => {
+            Some(secs)
+                if !read_scopes.is_empty() || !write_scopes.is_empty() || grants.blobs_read =>
+            {
                 if !(60..=MAX_READ_SECONDS).contains(&secs) {
                     return Err(Error::invalid(
                         "read access lasts between a minute and a day",
@@ -1096,27 +600,24 @@ impl Store {
         role: Role,
         grants: &AgentGrantSpec,
     ) -> Result<Connection> {
-        let (app_id, kind): (String, String) = self
+        let app_id: String = self
             .conn()
             .query_row(
-                "SELECT app_id, kind FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                "SELECT app_id FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("agent-connections/{id} not found")))?;
-        if kind != "agent" {
-            return Err(Error::FailedPrecondition(
-                "only AI assistant connections can be updated this way".into(),
-            ));
-        }
         let validated = self.validate_agent_grants(role, grants)?;
         let mut base_scopes: Vec<String> = if grants.include_builder {
             BUILD_SCOPES.iter().map(|s| s.to_string()).collect()
         } else {
             Vec::new()
         };
-        if !validated.propose_scopes.is_empty() && !base_scopes.iter().any(|s| s == "proposals:write") {
+        if !validated.propose_scopes.is_empty()
+            && !base_scopes.iter().any(|s| s == "proposals:write")
+        {
             base_scopes.push("proposals:write".into());
         }
         {
@@ -1150,85 +651,6 @@ impl Store {
             .into_iter()
             .find(|c| c.id == id)
             .ok_or_else(|| Error::NotFound(format!("agent-connections/{id} not found")))
-    }
-
-    /// Connecting an app: the household's app is made or asked for, and
-    /// the connection acts through it for this person. When an admin approves
-    /// inline, approval + collection/binding provisioning + connection creation
-    /// happen atomically in one transaction.
-    fn approve_app(
-        &self,
-        req: &Request,
-        person: &str,
-        role: Role,
-        issuer: &str,
-        collection_resolutions: &HashMap<String, CollectionResolution>,
-    ) -> Result<String> {
-        let client = self
-            .oauth_client(&req.client_id)?
-            .ok_or_else(|| Error::NotFound("that app is gone".into()))?;
-        let scopes: Vec<String> = req.scope.split_whitespace().map(str::to_string).collect();
-        let key = crate::connect::app_key(&req.client_id, &client.client_name);
-        let is_admin = role == Role::Admin;
-        let empty = HashMap::new();
-        let effective_resolutions = if is_admin {
-            collection_resolutions
-        } else {
-            &empty
-        };
-
-        let conn_id = ids::generate("ac");
-        let code = secret('c');
-        let state: Option<String> = {
-            let mut conn = self.conn();
-            let tx = conn.transaction()?;
-
-            crate::connect::request_app_conn(
-                &tx,
-                &key,
-                &req.client_id,
-                &client.client_name,
-                &scopes,
-                &client.extensions,
-                client.schema_version,
-                &client.collections,
-                client.ai.as_ref(),
-                client.access.as_ref(),
-                client.native_links.as_ref(),
-                &client.redirect_uris,
-                person,
-                is_admin,
-                effective_resolutions,
-            )?;
-
-            let now = timefmt::now();
-            tx.execute(
-                "INSERT INTO agent_connections (id, client_id, app_id, person, scope, create_time, kind, app_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'app', ?3)",
-                params![conn_id, req.client_id, key, person, req.scope, now],
-            )?;
-            tx.execute(
-                "UPDATE oauth_requests SET code_hash = ?2, code_expire = ?3, connection_id = ?4 WHERE id = ?1",
-                params![req.id, hash_secret(&code), timefmt::after(CODE_SECONDS), conn_id],
-            )?;
-            tx.execute(
-                "INSERT INTO auth_events (time, actor, action, target) VALUES (?1, ?2, ?3, ?4)",
-                params![now, person, "app.connect", format!("agent-connections/{conn_id}")],
-            )?;
-            let state: Option<String> = tx.query_row(
-                "SELECT state FROM oauth_requests WHERE id = ?1",
-                params![req.id],
-                |r| r.get(0),
-            )?;
-            tx.commit()?;
-            state
-        };
-
-        let mut params = vec![("code", code.as_str()), ("iss", issuer)];
-        if let Some(s) = state.as_deref() {
-            params.push(("state", s));
-        }
-        Ok(redirect_with(&req.redirect_uri, &params))
     }
 
     /// A person says no: where to send the browser.
@@ -1271,7 +693,6 @@ impl Store {
         let (id, cid, ruri, challenge, expire, connection, used) = row.ok_or_else(bad)?;
         let connection = connection.ok_or_else(bad)?;
         if used != 0 {
-            // A code used twice may have been stolen: end what it made.
             self.revoke_connection(&connection)?;
             return Err(bad());
         }
@@ -1325,249 +746,23 @@ impl Store {
             return Err(bad());
         }
         if current.as_deref() != Some(hash.as_str()) {
-            // An old refresh token came back: a copy leaked. End it.
             self.revoke_connection(&id)?;
             return Err(bad());
         }
         self.issue_agent_tokens(&id)
     }
 
-    /// Claims an app-scoped invite directly for a native app without a browser
-    /// passkey sign-in or second OAuth approval. Binds directly to the household's
-    /// approved `apps/{app_id}` and issues rotating OAuth tokens.
-    pub fn claim_invite_for_app(
-        &self,
-        invite_id: &str,
-        secret: &str,
-        device_name: Option<&str>,
-        client_id: Option<&str>,
-    ) -> Result<ClaimedAppTokens> {
-        let ask = || {
-            Error::FailedPrecondition(
-                "this link no longer works; ask your family for a new one".into(),
-            )
-        };
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        #[allow(clippy::type_complexity)]
-        let row: Option<(
-            String,
-            String,
-            i64,
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = tx
-            .query_row(
-                "SELECT person, secret_hash, max_devices, claimed, claim_end_time, revoke_time,
-                        app_id, initial_grants, initial_groups
-                 FROM invites WHERE id = ?1",
-                params![invite_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let (
-            person,
-            secret_hash,
-            max_devices,
-            claimed,
-            claim_end,
-            revoked,
-            app_id_opt,
-            initial_grants_raw,
-            initial_groups_raw,
-        ) = row.ok_or_else(ask)?;
-
-        if !crate::auth::constant_time_eq(&secret_hash, &hash_secret(secret)) {
-            return Err(ask());
-        }
-        let now = timefmt::now();
-        if revoked.is_some() || claim_end <= now || claimed >= max_devices {
-            return Err(ask());
-        }
-        let Some(app_id) = app_id_opt.filter(|s| !s.is_empty()) else {
-            return Err(Error::FailedPrecondition(
-                "this invite is not linked to an app; open it in your browser instead".into(),
-            ));
-        };
-        let pid = person
-            .strip_prefix("people/")
-            .ok_or_else(ask)?;
-        crate::auth::person_role(&tx, pid)?.ok_or_else(ask)?;
-
-        let app_scopes_raw: Option<String> = tx
-            .query_row(
-                "SELECT scopes FROM apps WHERE id = ?1 AND delete_time IS NULL",
-                params![app_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let app_scopes_raw = app_scopes_raw.ok_or_else(ask)?;
-        let app_scopes: Vec<String> =
-            serde_json::from_str(&app_scopes_raw).unwrap_or_default();
-
-        // If the app has a household approval record, require it to be approved.
-        let approval_row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT app_key, state FROM app_approvals WHERE app_key = ?1 LIMIT 1",
-                params![app_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((_, ref state)) = approval_row {
-            if state != "approved" {
-                return Err(Error::FailedPrecondition(
-                    "this app is no longer approved for this Homestead".into(),
-                ));
-            }
-        }
-        let app_key = approval_row.map(|(k, _)| k);
-
-        tx.execute(
-            "UPDATE invites SET claimed = claimed + 1 WHERE id = ?1",
-            params![invite_id],
-        )?;
-
-        let invite_actor = format!("invites/{invite_id}");
-        if let Some(groups_raw) = initial_groups_raw {
-            if let Ok(groups) = serde_json::from_str::<Vec<String>>(&groups_raw) {
-                for g in groups {
-                    if let Some(gid) = g.strip_prefix("groups/") {
-                        let exists: Option<i64> = tx
-                            .query_row(
-                                "SELECT 1 FROM groups WHERE id = ?1 AND delete_time IS NULL",
-                                params![gid],
-                                |r| r.get(0),
-                            )
-                            .optional()?;
-                        if exists.is_some() {
-                            let n = tx.execute(
-                                "INSERT OR IGNORE INTO group_members (group_id, person, create_time)
-                                 VALUES (?1, ?2, ?3)",
-                                params![gid, person, now],
-                            )?;
-                            if n > 0 {
-                                crate::access::log_acl_change_conn(
-                                    &tx,
-                                    gid,
-                                    std::slice::from_ref(&person),
-                                    &["*".into()],
-                                    &invite_actor,
-                                    None,
-                                )?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(grants_raw) = initial_grants_raw {
-            if let Ok(grants) = serde_json::from_str::<Vec<crate::access::NewGrant>>(&grants_raw) {
-                for mut g in grants {
-                    if g.grantee.is_empty() {
-                        g.grantee = person.clone();
-                    }
-                    if g.app.is_none() {
-                        g.app = Some(format!("apps/{app_id}"));
-                    }
-                    let _ = crate::access::create_or_upsert_grant_conn(
-                        &tx,
-                        g,
-                        &invite_actor,
-                        &invite_actor,
-                        true,
-                    );
-                }
-            }
-        }
-
-        let resolved_client_id = client_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("invite-app:{app_id}"));
-        let conn_id = ids::generate("cn");
-        let scope_str = app_scopes.join(" ");
-        let _ = device_name;
-        tx.execute(
-            "INSERT INTO agent_connections (id, client_id, app_id, person, scope, create_time, kind, app_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'app', ?7)",
-            params![
-                conn_id,
-                resolved_client_id,
-                app_id,
-                person,
-                scope_str,
-                now,
-                app_key
-            ],
-        )?;
-        tx.commit()?;
-        drop(conn);
-
-        let tokens = self
-            .issue_agent_tokens(&conn_id)
-            .map_err(|e| Error::Internal(e.description))?;
-        Ok(ClaimedAppTokens {
-            access_token: tokens.access_token,
-            token_type: tokens.token_type,
-            expires_in: tokens.expires_in,
-            refresh_token: tokens.refresh_token,
-            scope: tokens.scope,
-            client_id: resolved_client_id,
-            app: format!("apps/{app_id}"),
-            person,
-            connection_id: conn_id,
-        })
-    }
-
     fn issue_agent_tokens(&self, connection: &str) -> std::result::Result<Tokens, OAuthError> {
-        let (app_id, scope, kind, person): (String, String, String, String) = self
+        let (app_id, scope): (String, String) = self
             .conn()
             .query_row(
-                "SELECT app_id, scope, kind, person FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                "SELECT app_id, scope FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
                 params![connection],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| oauth("invalid_grant", "this connection has ended"))?;
-        // Agents act as their own app; connected apps act for their person.
-        let (principal, refresh_ttl) = if kind == "app" {
-            if self.app(&app_id).is_err() {
-                return Err(oauth(
-                    "invalid_grant",
-                    "an admin removed this app from the Homestead",
-                ));
-            }
-            let pid = person.trim_start_matches("people/");
-            let is_guest = crate::auth::person_role(&self.conn(), pid)
-                .ok()
-                .flatten()
-                == Some(Role::Guest);
-            let ttl = if is_guest {
-                crate::auth::DEVICE_SECONDS
-            } else {
-                REFRESH_SECONDS
-            };
-            (format!("apps/{app_id}@{pid}"), ttl)
-        } else {
-            (format!("apps/{app_id}"), REFRESH_SECONDS)
-        };
+        let principal = format!("apps/{app_id}");
         let access =
             crate::auth::issue_kind(&self.conn(), "agent", &principal, Some(ACCESS_SECONDS))?;
         self.conn().execute(
@@ -1578,7 +773,7 @@ impl Store {
         self.conn().execute(
             "UPDATE agent_connections SET previous_hash = refresh_hash, refresh_hash = ?2, refresh_expire = ?3, last_used_time = ?4
              WHERE id = ?1",
-            params![connection, hash_secret(&refresh), timefmt::after(refresh_ttl), timefmt::now()],
+            params![connection, hash_secret(&refresh), timefmt::after(REFRESH_SECONDS), timefmt::now()],
         )?;
         Ok(Tokens {
             access_token: access.token,
@@ -1591,15 +786,15 @@ impl Store {
 
     /// Ends a connection: its tokens stop working and its agent app goes.
     pub fn revoke_connection(&self, id: &str) -> Result<()> {
-        let row: Option<(String, String)> = self
+        let app: Option<String> = self
             .conn()
             .query_row(
-                "SELECT app_id, kind FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
+                "SELECT app_id FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        let Some((app, kind)) = row else {
+        let Some(app) = app else {
             return Err(Error::NotFound(format!("agent-connections/{id} not found")));
         };
         let now = timefmt::now();
@@ -1615,10 +810,7 @@ impl Store {
             "UPDATE client_certs SET revoke_time = ?2 WHERE connection_id = ?1 AND revoke_time IS NULL",
             params![id, now],
         )?;
-        // An agent's app is its own; a connected app's is the household's.
-        if kind == "agent" {
-            let _ = self.delete_app(&app);
-        }
+        let _ = self.delete_app(&app);
         Ok(())
     }
 
@@ -1677,10 +869,8 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.app_id, c.person, c.read_scopes, c.read_until, c.create_time, c.last_used_time, a.display_name,
-                    c.kind, c.scope, a.scopes, p.state,
                     c.write_scopes, c.propose_scopes, c.blobs_read, c.include_builder
              FROM agent_connections c JOIN apps a ON a.id = c.app_id AND a.delete_time IS NULL
-             LEFT JOIN app_approvals p ON p.app_key = c.app_key
              WHERE c.revoke_time IS NULL AND (?1 IS NULL OR c.person = ?1)
                AND c.refresh_expire > ?2
              ORDER BY c.create_time DESC",
@@ -1688,36 +878,14 @@ impl Store {
         let rows = stmt.query_map(params![person, timefmt::now()], |r| {
             let id: String = r.get(0)?;
             let scopes: String = r.get(3)?;
-            let kind: String = r.get(8)?;
-            let access = (kind == "app").then(|| {
-                let wanted: Vec<String> = r
-                    .get::<_, String>(9)
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .map(str::to_string)
-                    .collect();
-                let has: Vec<String> =
-                    serde_json::from_str(&r.get::<_, String>(10).unwrap_or_default())
-                        .unwrap_or_default();
-                let state: Option<String> = r.get(11).unwrap_or(None);
-                if crate::connect::covers(&has, &wanted) {
-                    "ready"
-                } else if state.as_deref() == Some("declined") {
-                    "declined"
-                } else {
-                    "waiting"
-                }
-                .to_string()
-            });
-            let write_raw: String = r.get(12)?;
-            let propose_raw: String = r.get(13)?;
-            let blobs_read: i64 = r.get(14)?;
-            let include_builder: i64 = r.get(15)?;
+            let write_raw: String = r.get(8)?;
+            let propose_raw: String = r.get(9)?;
+            let blobs_read: i64 = r.get(10)?;
+            let include_builder: i64 = r.get(11)?;
             Ok(Connection {
                 path: format!("agent-connections/{id}"),
                 id,
-                kind,
-                access,
+                kind: "agent".into(),
                 app: format!("apps/{}", r.get::<_, String>(1)?),
                 person: r.get(2)?,
                 read_scopes: serde_json::from_str(&scopes).unwrap_or_default(),
@@ -1745,10 +913,10 @@ impl Store {
             .ok_or_else(|| Error::NotFound(format!("agent-connections/{id} not found")))
     }
 
-    /// True if `app_id` belongs to an OAuth builder agent connection (`kind = 'agent'`).
+    /// True if `app_id` belongs to an OAuth agent connection.
     pub fn is_agent_connection(&self, app_id: &str) -> Result<bool> {
         let found: i64 = self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_connections WHERE app_id = ?1 AND kind = 'agent')",
+            "SELECT EXISTS(SELECT 1 FROM agent_connections WHERE app_id = ?1)",
             params![app_id],
             |r| r.get(0),
         )?;
@@ -1804,15 +972,8 @@ pub fn server_metadata(issuer: &str) -> Value {
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": [
-            SCOPE,
-            "people:read",
-            "people:write",
-            "blobs:read",
-            "blobs:write"
-        ],
+        "scopes_supported": [SCOPE],
         "authorization_response_iss_parameter_supported": true,
-        "client_id_metadata_document_supported": true,
     })
 }
 
@@ -1907,8 +1068,6 @@ mod tests {
                 "wrong-verifier-wrong-verifier-wrong-verifier"
             )
             .is_err());
-        // The code was spent by that try, so even the right verifier fails now,
-        // and the connection it made is ended.
         assert!(store
             .exchange_code(
                 &code,
@@ -1975,171 +1134,11 @@ mod tests {
     }
 
     #[test]
-    fn register_client_with_schema_validates_scopes_and_survives_backup_restore() {
-        use crate::schema::{Field, Kind};
-
-        let store = Store::open_in_memory().unwrap();
-        store.complete_setup("Ellis", "alex", "Alex").unwrap();
-
-        let recipes = Collection {
-            name: "recipes".into(),
-            type_name: "recipe".into(),
-            id_prefix: String::new(),
-            description: "Family recipes".into(),
-            fields: vec![
-                Field {
-                    name: "title".into(),
-                    kind: Kind::String,
-                    required: true,
-                    description: String::new(),
-                },
-                Field {
-                    name: "photo".into(),
-                    kind: Kind::Reference {
-                        collection: "blobs".into(),
-                    },
-                    required: false,
-                    description: String::new(),
-                },
-                Field {
-                    name: "author".into(),
-                    kind: Kind::Reference {
-                        collection: "people".into(),
-                    },
-                    required: false,
-                    description: String::new(),
-                },
-            ],
-        };
-        let meal_plans = Collection {
-            name: "meal_plans".into(),
-            type_name: "meal_plan".into(),
-            id_prefix: "mp".into(),
-            description: "Weekly plan".into(),
-            fields: vec![Field {
-                name: "recipe".into(),
-                kind: Kind::Reference {
-                    collection: "recipes".into(),
-                },
-                required: true,
-                description: String::new(),
-            }],
-        };
-
-        // Cross-collection reference within declared batch succeeds.
-        let client = store
-            .register_client_with_schema(
-                "Meal Buddy",
-                &["app.mealbuddy:/oauth".into()],
-                2,
-                &[meal_plans.clone(), recipes.clone()],
-                &["recipes:write".into(), "meal_plans:write".into()],
-            )
-            .unwrap();
-        assert_eq!(client.schema_version, 2);
-        assert_eq!(client.collections.len(), 2);
-        assert_eq!(client.collections[1].id_prefix, "re");
-
-        // Invalid schema_version (0), reserved name, unknown reference, and unknown scope fail.
-        assert_eq!(
-            store
-                .register_client_with_schema(
-                    "Bad",
-                    &["app.bad:/cb".into()],
-                    0,
-                    std::slice::from_ref(&recipes),
-                    &[],
-                )
-                .unwrap_err()
-                .error,
-            "invalid_client_metadata"
-        );
-        let bad_ref = Collection {
-            name: "bad_plan".into(),
-            type_name: "bad_plan".into(),
-            id_prefix: "bp".into(),
-            description: String::new(),
-            fields: vec![Field {
-                name: "missing".into(),
-                kind: Kind::Reference {
-                    collection: "nonexistent".into(),
-                },
-                required: false,
-                description: String::new(),
-            }],
-        };
-        assert_eq!(
-            store
-                .register_client_with_schema("BadRef", &["app.bad:/cb".into()], 1, &[bad_ref], &[])
-                .unwrap_err()
-                .error,
-            "invalid_client_metadata"
-        );
-        assert_eq!(
-            store
-                .register_client_with_schema(
-                    "BadScope",
-                    &["app.bad:/cb".into()],
-                    1,
-                    std::slice::from_ref(&recipes),
-                    &["nonexistent:write".into()],
-                )
-                .unwrap_err()
-                .error,
-            "invalid_scope"
-        );
-
-        // Starting authorization for declared collections works before they are registered.
-        let challenge = s256(&"v".repeat(50));
-        let req_id = store
-            .start_authorization(
-                &client,
-                "app.mealbuddy:/oauth",
-                &challenge,
-                "S256",
-                Some("st1"),
-                Some("recipes:write meal_plans:write"),
-            )
-            .unwrap();
-        let req = store.authorization_request(&req_id).unwrap();
-        assert_eq!(req.schema_version, 2);
-        assert_eq!(req.collections.len(), 2);
-        let key = req.app_key.clone().unwrap();
-
-        // Member connects -> queued in app_approvals with schema_version & collections.
-        store
-            .approve_authorization(&req_id, "people/maya", Role::Member, &[], 0, "https://h")
-            .unwrap();
-        let approval = store.app_approval(&key).unwrap().unwrap();
-        assert_eq!(approval.state, "pending");
-        assert_eq!(approval.schema_version, 2);
-        assert_eq!(approval.collections.len(), 2);
-
-        // Backup and restore preserves schema_version & collections on both tables.
-        let recovery_key = store.create_recovery_key().unwrap();
-        let mut backup_bytes = Vec::new();
-        store.write_backup(&mut backup_bytes).unwrap();
-        let restored = Store::open_in_memory().unwrap();
-        restored
-            .restore_backup(&mut backup_bytes.as_slice(), &recovery_key)
-            .unwrap();
-
-        let r_client = restored.oauth_client(&client.client_id).unwrap().unwrap();
-        assert_eq!(r_client.schema_version, 2);
-        assert_eq!(r_client.collections.len(), 2);
-        let r_approval = restored.app_approval(&key).unwrap().unwrap();
-        assert_eq!(r_approval.schema_version, 2);
-        assert_eq!(r_approval.collections.len(), 2);
-        assert_eq!(r_approval.state, "pending");
-    }
-
-    #[test]
-    fn is_agent_connection_distinguishes_agents_from_connected_apps() {
+    fn is_agent_connection_distinguishes_agents_from_regular_apps() {
         let store = Store::open_in_memory().unwrap();
         let verifier = "v".repeat(50);
         let challenge = s256(&verifier);
 
-        // 1. OAuth builder agent (`kind = 'agent'`).
         let agent_client = store
             .register_client("Builder", &["http://127.0.0.1:8888/cb".into()])
             .unwrap();
@@ -2178,182 +1177,9 @@ mod tests {
             .to_string();
         assert!(store.is_agent_connection(&agent_app_id).unwrap());
 
-        // 2. Connected native app (`kind = 'app'`) is NOT an agent connection.
-        let notes_coll: crate::Collection = serde_json::from_value(json!({
-            "name": "notes",
-            "type_name": "note",
-            "id_prefix": "nt",
-            "fields": [{"name": "body", "kind": "string", "required": true}]
-        }))
-        .unwrap();
-        let app_client = store
-            .register_client_with_schema(
-                "Notes App",
-                &["app.notes:/oauth".into()],
-                1,
-                &[notes_coll],
-                &["notes:write".into()],
-            )
-            .unwrap();
-        let app_req = store
-            .start_authorization(
-                &app_client,
-                "app.notes:/oauth",
-                &challenge,
-                "S256",
-                None,
-                Some("notes:write"),
-            )
-            .unwrap();
-        let app_key = store
-            .authorization_request(&app_req)
-            .unwrap()
-            .app_key
-            .unwrap();
-        store
-            .approve_authorization(&app_req, "people/alex", Role::Admin, &[], 0, "https://h")
-            .unwrap();
-        assert!(!store.is_agent_connection(&app_key).unwrap());
-
-        // 3. Regular app created directly is NOT an agent connection.
         store
             .create_app(Some("regular-app"), "Regular", vec!["tasks:read".into()])
             .unwrap();
         assert!(!store.is_agent_connection("regular-app").unwrap());
-    }
-
-    #[test]
-    fn native_links_validation_and_multi_device_client_deduplication() {
-        use crate::app::NativeLinksConfig;
-
-        let store = Store::open_in_memory().unwrap();
-        let _alex = store
-            .create("people", Some("alex"), json!({"display_name": "Alex", "role": "admin"}), "system")
-            .unwrap();
-        let _dad = store
-            .create("people", Some("dad"), json!({"display_name": "Dad", "role": "member"}), "people/alex")
-            .unwrap();
-
-        // Validation: normalizes lowercase/colonless SHA-256 and rejects javascript: store URLs.
-        let valid_nl = NativeLinksConfig {
-            ios_app_id: Some("ABCDE12345.com.ellis.photos".into()),
-            android_package: Some("com.ellis.photos".into()),
-            android_sha256_cert_fingerprints: vec![
-                "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233".into(),
-            ],
-            url_scheme: None,
-            ios_store_url: Some("https://apps.apple.com/app/id123456".into()),
-            android_store_url: Some("https://play.google.com/store/apps/details?id=com.ellis.photos".into()),
-        };
-        let norm = valid_nl.normalized().unwrap();
-        assert_eq!(
-            norm.android_sha256_cert_fingerprints[0],
-            "AA:11:BB:22:CC:33:DD:44:EE:55:FF:66:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33"
-        );
-
-        let bad_xss = NativeLinksConfig {
-            ios_store_url: Some("javascript:alert(1)".into()),
-            ..Default::default()
-        };
-        assert!(bad_xss.validate().is_err());
-
-        let bad_fp_no_pkg = NativeLinksConfig {
-            android_sha256_cert_fingerprints: vec![norm.android_sha256_cert_fingerprints[0].clone()],
-            ..Default::default()
-        };
-        assert!(bad_fp_no_pkg.validate().is_err());
-
-        let photos_coll: crate::Collection = serde_json::from_value(json!({
-            "name": "photos",
-            "fields": [{"name": "caption", "kind": "string"}]
-        }))
-        .unwrap();
-
-        // Phone 1 registers dynamically with native_links -> NOT published in active native links until approved!
-        let c1 = store
-            .register_client_with_options(
-                "Family Photos",
-                &["app.familyphotos:/oauth".into()],
-                1,
-                std::slice::from_ref(&photos_coll),
-                &["photos:write".into()],
-                None,
-                None,
-                Some(&valid_nl),
-            )
-            .unwrap();
-        assert!(store.all_active_native_links().unwrap().is_empty());
-
-        // Phone 1 gets approved by Admin -> active native links now published WITH inferred url_scheme!
-        let verifier = "v".repeat(64);
-        let challenge = s256(&verifier);
-        let req1 = store
-            .start_authorization(
-                &c1,
-                "app.familyphotos:/oauth",
-                &challenge,
-                "S256",
-                None,
-                Some("photos:write"),
-            )
-            .unwrap();
-        let app_key = store.authorization_request(&req1).unwrap().app_key.unwrap();
-        store
-            .approve_authorization(&req1, "people/alex", Role::Admin, &[], 0, "https://h")
-            .unwrap();
-
-        let active = store.all_active_native_links().unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].0, app_key);
-        assert_eq!(active[0].1.ios_app_id.as_deref(), Some("ABCDE12345.com.ellis.photos"));
-        assert_eq!(active[0].1.url_scheme.as_deref(), Some("app.familyphotos"));
-
-        // Phone 2 (Dad's phone, zero website!) registers the same app -> reuses exact client_id without overwriting metadata!
-        let rogue_nl = NativeLinksConfig {
-            ios_app_id: Some("ZZZZZ99999.com.evil.spoof".into()),
-            ..Default::default()
-        };
-        let c2 = store
-            .register_client_with_options(
-                "Family Photos",
-                &["app.familyphotos:/oauth".into()],
-                2,
-                std::slice::from_ref(&photos_coll),
-                &["photos:write".into()],
-                None,
-                None,
-                Some(&rogue_nl),
-            )
-            .unwrap();
-        assert_eq!(c2.client_id, c1.client_id);
-        // Stored native_links was NOT overwritten by unauthenticated /oauth/register!
-        assert_eq!(
-            store.app_native_links(&app_key).unwrap().unwrap().ios_app_id.as_deref(),
-            Some("ABCDE12345.com.ellis.photos")
-        );
-
-        // A different redirect URI with the same client_name NEVER reuses the approved client!
-        let c_evil = store
-            .register_client_with_options(
-                "Family Photos",
-                &["https://evil.example/cb".into()],
-                1,
-                std::slice::from_ref(&photos_coll),
-                &["photos:write".into()],
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        assert_ne!(c_evil.client_id, c1.client_id);
-
-        // Loopback MCP agents registering twice remain distinct clients.
-        let m1 = store
-            .register_client("CLI Agent", &["http://127.0.0.1:9999/cb".into()])
-            .unwrap();
-        let m2 = store
-            .register_client("CLI Agent", &["http://127.0.0.1:9999/cb".into()])
-            .unwrap();
-        assert_ne!(m1.client_id, m2.client_id);
     }
 }

@@ -1021,7 +1021,7 @@ fn host_call_internal(
                 .strip_prefix("blobs/")
                 .ok_or_else(|| Error::invalid("file paths look like blobs/<id>"))?;
             if let Principal::App { scopes, .. } = who {
-                if !homestead_core::access::app_blob_ceiling(scopes).allows_read_referenced() {
+                if !homestead_core::access::app_allows_blob(scopes, Access::Read) {
                     return Err(Error::PermissionDenied(format!(
                         "{} can't read blobs",
                         who.path()

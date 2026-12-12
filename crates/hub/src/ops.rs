@@ -101,7 +101,6 @@ fn check_app_scope(who: &Principal, scope_collection: &str, verb: RecordVerb) ->
                 let word = match verb {
                     RecordVerb::Read => "read",
                     RecordVerb::Extend => "extend",
-                    RecordVerb::Share => "share",
                     _ => "write",
                 };
                 return Err(Error::PermissionDenied(format!(
@@ -176,7 +175,7 @@ fn visible_raw(
     collection: &str,
     id: &str,
     verb: RecordVerb,
-    schema_version: Option<u32>,
+    _schema_version: Option<u32>,
 ) -> Result<Resource> {
     check_app_scope(who, &resolved.scope_collection, verb)?;
     check_people_write_guard(who, &resolved.target_collection, verb)?;
@@ -199,7 +198,6 @@ fn visible_raw(
         &resolved.scope_collection,
         &res,
         RecordVerb::Read,
-        schema_version,
     )?;
     if !can_read {
         return Err(Error::NotFound(format!("{collection}/{id} not found")));
@@ -211,7 +209,6 @@ fn visible_raw(
             &resolved.scope_collection,
             &res,
             verb,
-            schema_version,
         )?;
         if !can_verb {
             return Err(Error::PermissionDenied(format!(
@@ -311,19 +308,15 @@ pub fn list_with_version(
         who,
         &resolved.target_collection,
         &resolved.scope_collection,
-        schema_version,
     )?;
     if vis == VisibilityFilter::None {
-        if matches!(who, Principal::Person { role: Role::Guest, .. }) {
+        if matches!(
+            who,
+            Principal::Person { role: Role::Guest, .. }
+                | Principal::App { person: Some((_, Role::Guest)), .. }
+        ) {
             return Err(Error::PermissionDenied(
                 "guests only see resources shared with them".into(),
-            ));
-        }
-        if matches!(who, Principal::App { person: Some((_, Role::Guest)), .. })
-            && !hub.store.has_any_app_grant(who)?
-        {
-            return Err(Error::PermissionDenied(
-                "you do not have access to this app's records".into(),
             ));
         }
         if resolved.target_collection != "people" {
@@ -413,7 +406,6 @@ pub fn list_with_version(
                                                 &resolved.scope_collection,
                                                 &rec,
                                                 RecordVerb::Read,
-                                                schema_version,
                                             )
                                             .unwrap_or(false);
                                     if allowed {
@@ -605,9 +597,7 @@ pub fn create_with_version_and_depth(
         who,
         &resolved.target_collection,
         &resolved.scope_collection,
-        &candidate.data,
         &owner,
-        schema_version,
     )? {
         return Err(Error::PermissionDenied(format!(
             "{} doesn't have permission to create in \"{collection}\"",
@@ -757,21 +747,6 @@ pub fn update_with_version_and_depth(
     }
     let candidate =
         candidate_for_update(&current, &translated, resolved.target_schema.as_ref())?;
-    if !only_ext
-        && !hub.store.authorize_reparent(
-            who,
-            &resolved.target_collection,
-            &resolved.scope_collection,
-            &current,
-            &candidate.data,
-            schema_version,
-        )?
-    {
-        return Err(Error::PermissionDenied(format!(
-            "{} cannot move {collection}/{id} into a destination without create permission",
-            who.path()
-        )));
-    }
     if let Some(ref binding) = resolved.binding {
         if has_binding_filter(binding) && !bindings::record_matches_binding(binding, &candidate)? {
             return Err(Error::PermissionDenied(format!(
@@ -957,7 +932,7 @@ fn can_mutate_link_record(
     who: &Principal,
     resolved: &ResolvedTarget,
     record: Option<&Resource>,
-    schema_version: Option<u32>,
+    _schema_version: Option<u32>,
 ) -> Result<bool> {
     if check_people_write_guard(who, &resolved.target_collection, RecordVerb::Update).is_err() {
         return Ok(false);
@@ -969,14 +944,12 @@ fn can_mutate_link_record(
             &resolved.scope_collection,
             rec,
             RecordVerb::Update,
-            schema_version,
         )? || hub.store.authorize_record(
             who,
             &resolved.target_collection,
             &resolved.scope_collection,
             rec,
             RecordVerb::Extend,
-            schema_version,
         )?),
         None => Ok(who.is_admin()
             || matches!(
@@ -1091,7 +1064,6 @@ pub fn link_delete_with_version(
                 &res.scope_collection,
                 &rec,
                 RecordVerb::Read,
-                schema_version,
             )? {
                 return Err(Error::NotFound(format!("{coll}/{id} not found")));
             }
@@ -1152,7 +1124,6 @@ fn project_link_endpoint(
                             &b.app_collection,
                             &rec,
                             RecordVerb::Read,
-                            None,
                         )
                         .unwrap_or(false)
                     {
@@ -1169,7 +1140,7 @@ fn project_link_endpoint(
             }
             if !hub
                 .store
-                .authorize_record(who, target_coll, target_coll, &rec, RecordVerb::Read, None)
+                .authorize_record(who, target_coll, target_coll, &rec, RecordVerb::Read)
                 .unwrap_or(false)
             {
                 return None;
@@ -1179,7 +1150,7 @@ fn project_link_endpoint(
         _ => {
             if !hub
                 .store
-                .authorize_record(who, target_coll, target_coll, &rec, RecordVerb::Read, None)
+                .authorize_record(who, target_coll, target_coll, &rec, RecordVerb::Read)
                 .unwrap_or(false)
             {
                 return None;

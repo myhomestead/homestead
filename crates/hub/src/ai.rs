@@ -3194,7 +3194,7 @@ pub async fn test_settings(
 }
 
 fn ensure_app_exists(store: &Store, app_id: &str) -> std::result::Result<(), ApiError> {
-    if store.app(app_id).is_ok() || store.app_approval(app_id)?.is_some() {
+    if store.app(app_id).is_ok() {
         Ok(())
     } else {
         Err(ApiError(Error::NotFound(format!(

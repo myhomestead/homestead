@@ -8,7 +8,6 @@ import {
   Play,
   Search,
   Sparkles,
-  Trash2,
   WifiOff,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -17,11 +16,6 @@ import { title, when, words } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
 import { AppIcon } from "../components/AppIcon";
-import {
-  OverlapApprovalSection,
-  buildCollectionResolutions,
-  type OverlapChoiceMode,
-} from "../components/OverlapApprovalSection";
 import { InstallCard, readBundle } from "../components/InstallCard";
 import { WishForAppCard, promptForAgentTask } from "../components/WishForAppCard";
 import { EmptyState } from "@/components/shared/empty-state";
@@ -36,28 +30,12 @@ import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 
 export function installedAppAdvisory(
   app: any,
@@ -99,119 +77,6 @@ async function copyToClipboard(text: string, label = "Copied to clipboard") {
   } catch {
     window.prompt("Copy this:", text);
   }
-}
-
-function PendingApprovalCard({
-  approval,
-  onResolved,
-}: {
-  approval: any;
-  onResolved: () => Promise<void>;
-}) {
-  const { refreshTypes } = useHomestead();
-  const [choices, setChoices] = useState<Record<string, OverlapChoiceMode>>({});
-  const [busy, setBusy] = useState(false);
-
-  const originText = approval.client_id?.startsWith("http")
-    ? `from ${approval.client_id.split("/")[2]}`
-    : "connected app";
-
-  const handleApprove = async () => {
-    setBusy(true);
-    try {
-      const collection_resolutions = buildCollectionResolutions(
-        approval.app_key,
-        approval.collections,
-        approval.overlap_suggestions,
-        choices,
-      );
-      const payload = Object.keys(collection_resolutions).length ? { collection_resolutions } : {};
-      await api("POST", `app-approvals/${approval.app_key}:approve`, payload);
-      await refreshTypes();
-      toast.success(`Allowed ${approval.display_name} for the family`);
-      await onResolved();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not approve app");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDecline = async () => {
-    setBusy(true);
-    try {
-      await api("POST", `app-approvals/${approval.app_key}:decline`, {});
-      toast.success(`Declined ${approval.display_name}`);
-      await onResolved();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not decline app");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Card>
-      <CardHeader className="pb-3">
-        <CardTitle className="text-base">
-          {approval.display_name}
-          <span className="ml-2 text-xs font-normal text-muted-foreground">
-            {originText} · asked by {String(approval.requested_by || "").replace("people/", "")}
-          </span>
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <Alert className="border-primary/25 bg-accent/50">
-          <AlertDescription className="text-foreground">
-            This phone app runs outside your Homestead. Only share collections you&apos;re comfortable
-            sending to it.
-          </AlertDescription>
-        </Alert>
-
-        {Array.isArray(approval.permissions) && approval.permissions.length > 0 && (
-          <div className="space-y-1">
-            <p className="text-sm font-medium text-foreground">It wants to:</p>
-            <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
-              {approval.permissions.map((p: string, idx: number) => (
-                <li key={idx}>{p}</li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        <OverlapApprovalSection
-          appKey={approval.app_key}
-          collections={approval.collections}
-          overlapSuggestions={approval.overlap_suggestions}
-          allowChoice={true}
-          choices={choices}
-          onChoiceChange={(collName, mode) =>
-            setChoices((prev) => ({ ...prev, [collName]: mode }))
-          }
-        />
-
-        {Array.isArray(approval.approved_scopes) && approval.approved_scopes.length > 0 && (
-          <p className="text-xs text-muted-foreground">
-            Already allowed: {approval.approved_scopes.join(", ")}
-          </p>
-        )}
-
-        <p className="text-xs text-muted-foreground">
-          Allowing it lets everyone in the family connect it. It acts for whoever connects it, never
-          more than they could do.
-        </p>
-
-        <div className="flex flex-wrap gap-2 pt-1">
-          <Button type="button" disabled={busy} onClick={handleApprove}>
-            Allow for the family
-          </Button>
-          <Button type="button" variant="outline" disabled={busy} onClick={handleDecline}>
-            Don&apos;t allow
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
-  );
 }
 
 function InlineAgentTasksCard() {
@@ -402,11 +267,9 @@ function InlineAgentTasksCard() {
 }
 
 export function AppsView() {
-  const { refreshTypes } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [apps, setApps] = useState<any[]>([]);
-  const [approvals, setApprovals] = useState<any[]>([]);
   const [registryRes, setRegistryRes] = useState<any>({
     apps: [],
     advisories: [],
@@ -438,9 +301,8 @@ export function AppsView() {
   const loadData = useCallback(async () => {
     setError("");
     try {
-      const [appsRes, approvalsRes, regRes] = await Promise.all([
+      const [appsRes, regRes] = await Promise.all([
         api("GET", "apps"),
-        api("GET", "app-approvals").catch(() => ({ results: [] })),
         api("GET", "registry").catch(() => ({
           apps: [],
           advisories: [],
@@ -449,7 +311,6 @@ export function AppsView() {
         })),
       ]);
       setApps(appsRes.results || []);
-      setApprovals(approvalsRes.results || []);
       setRegistryRes(regRes || { apps: [], advisories: [], sources: [], offline: true });
     } catch (err: any) {
       setError(err?.message || String(err));
@@ -475,16 +336,7 @@ export function AppsView() {
     [registryApps],
   );
 
-  const waiting = useMemo(() => approvals.filter((a) => a.state === "pending"), [approvals]);
-  const connected = useMemo(() => approvals.filter((a) => a.state === "approved"), [approvals]);
-  const connectedIds = useMemo(
-    () => new Set([...connected.map((a) => a.app_key), ...waiting.map((a) => a.app_key)]),
-    [connected, waiting],
-  );
-  const installedApps = useMemo(
-    () => apps.filter((a) => !connectedIds.has(a.id)),
-    [apps, connectedIds],
-  );
+  const installedApps = apps;
 
   const activeAdvisories = useMemo(
     () =>
@@ -560,29 +412,7 @@ export function AppsView() {
     }
   };
 
-  const [confirmRemoveApp, setConfirmRemoveApp] = useState<any | null>(null);
-  const [removingConnected, setRemovingConnected] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-
-  const handleRemoveConnected = (a: any) => {
-    setConfirmRemoveApp(a);
-  };
-
-  const confirmRemoveConnected = async () => {
-    if (!confirmRemoveApp) return;
-    setRemovingConnected(true);
-    try {
-      await api("DELETE", `apps/${confirmRemoveApp.app_key}`);
-      await refreshTypes();
-      toast.success(`Removed ${confirmRemoveApp.display_name}`);
-      setConfirmRemoveApp(null);
-      await loadData();
-    } catch (err: any) {
-      toast.error(err?.message || "Could not remove app");
-    } finally {
-      setRemovingConnected(false);
-    }
-  };
 
   if (loading) {
     return (
@@ -650,62 +480,6 @@ export function AppsView() {
             </Alert>
           ))}
         </div>
-      )}
-
-      {/* Pending OAuth / app approvals */}
-      {waiting.length > 0 && (
-        <section className="space-y-3">
-          <h2 className="text-lg font-semibold tracking-tight">Waiting for you</h2>
-          <div className="space-y-3">
-            {waiting.map((a) => (
-              <PendingApprovalCard key={a.app_key} approval={a} onResolved={loadData} />
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* Connected phone and web apps */}
-      {connected.length > 0 && (
-        <section className="space-y-3">
-          <h2 className="text-lg font-semibold tracking-tight">Phone and web apps</h2>
-          <Card>
-            <Table>
-              <TableBody>
-                {connected.map((a) => (
-                  <TableRow key={a.app_key}>
-                    <TableCell className="font-medium">
-                      <a
-                        href={`#/apps/${encodeURIComponent(a.app_key)}`}
-                        className="text-primary underline-offset-4 hover:underline"
-                      >
-                        {a.display_name}
-                      </a>
-                    </TableCell>
-                    <TableCell className="text-muted-foreground">
-                      {a.client_id?.startsWith("http")
-                        ? `from ${a.client_id.split("/")[2]}`
-                        : "Connected app"}
-                    </TableCell>
-                    <TableCell className="text-muted-foreground text-xs">
-                      {(a.permissions || []).join("; ")}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="destructive"
-                        onClick={() => handleRemoveConnected(a)}
-                      >
-                        <Trash2 className="mr-1.5 size-3.5" />
-                        Remove
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </Card>
-        </section>
       )}
 
       {/* Installed apps */}
@@ -1082,41 +856,6 @@ export function AppsView() {
           </section>
         </CollapsibleContent>
       </Collapsible>
-
-      <Dialog
-        open={Boolean(confirmRemoveApp)}
-        onOpenChange={(open) => {
-          if (!open) setConfirmRemoveApp(null);
-        }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>Remove {confirmRemoveApp?.display_name}?</DialogTitle>
-            <DialogDescription>
-              Everyone&apos;s connections to this external app will stop immediately. Your household
-              records stay safe.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={removingConnected}
-              onClick={() => setConfirmRemoveApp(null)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={removingConnected}
-              onClick={confirmRemoveConnected}
-            >
-              {removingConnected ? "Removing…" : "Remove app"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
