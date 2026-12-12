@@ -284,10 +284,10 @@ do; the other files are its pages and handlers.
 2. `homestead run <handler>` runs a handler there and prints its logs and
    result. Run every handler after a change.
 3. `homestead validate` prints the permission list an admin will read and
-   the steward's notes. Fix every warning.
+   any static security review notes. Fix every warning.
 4. Show the person the preview and the permission list in plain words.
-5. `homestead deploy` proposes the install; an admin approves it in their
-   console. Raise `version` in `manifest.json` for each new version.
+5. `homestead deploy` installs the app onto your Homestead. Raise `version`
+   in `manifest.json` for each new release.
 
 If the Homestead's MCP server is connected (`homestead`), its `read_docs`
 tool has the full guide and reference, and `get_example` has working
@@ -297,7 +297,7 @@ example apps.
 
 {patterns}
 "#,
-        rules = guide_section("## Rules that save you a rejected proposal"),
+        rules = guide_section("## Rules for clean, safe apps"),
         patterns = guide_section("## Patterns"),
     )
 }

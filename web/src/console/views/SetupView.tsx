@@ -89,14 +89,8 @@ export function SetupView({
         display_name: trimmedName,
         set_cookie: true,
       });
-      try {
-        localStorage.setItem("homestead.wizard.done", "0");
-        localStorage.setItem("homestead.wizard.step", "2");
-      } catch {
-        // ignore
-      }
       await desktopBridge.notifyStateChanged();
-      window.location.hash = "#/welcome?step=apps";
+      window.location.hash = "#/admin";
       await onComplete();
     } catch (err: any) {
       setError(err?.message || String(err));

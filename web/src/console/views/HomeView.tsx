@@ -196,9 +196,6 @@ export function HomeView() {
               <CardDescription>Finish setting up your family's Homestead</CardDescription>
             </div>
             <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" asChild>
-                <a href="#/welcome">Open setup wizard</a>
-              </Button>
               <Button
                 size="sm"
                 variant="ghost"

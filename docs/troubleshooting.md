@@ -12,39 +12,38 @@ Homestead.
    network or cellular data).
 2. **If you're running `homestead-hub` from the terminal**, make sure you
    started it with `--listen 0.0.0.0:8787` instead of `127.0.0.1:8787`. (The
-   desktop app listens on your local network automatically.)
+   macOS menu-bar app listens on your local network automatically.)
 3. **Check your computer's firewall:** Allow incoming connections on port
    `8787` (and mDNS UDP port `5353` for automatic Wi-Fi discovery) on your
    home network.
-4. **Check that your computer is awake:** If your laptop went to sleep, phones
-   won't be able to connect. In the desktop app's tray menu, turn on **Keep
-   awake while plugged in**.
+4. **Check that your computer is awake:** If your Mac went to sleep, phones
+   won't be able to connect. In the menu bar popover, turn on **Keep awake
+   while plugged in**.
 
 ### Passkeys say "Passkeys need HTTPS" or fail to register
-Browsers only allow passkeys on `http://localhost` or an **HTTPS** address—not
-on plain `http://192.168.x.x:8787` or `http://<name>.local:8787`.
+Browsers only allow passkeys on `http://localhost` or an **HTTPS** address —
+not on plain `http://192.168.x.x:8787` or `http://<name>.local:8787`.
 
 - **On home Wi-Fi right now:** You can still sign in with a one-tap invite QR
   code or a 6-digit Home Wi-Fi pairing code without a passkey.
-- **To enable passkeys on phones:** Turn on **Home Wi-Fi HTTPS**,
-  **Tailscale**, or a **Front door** under **Front door**.
-- **Just turned on Tailscale or a front door?** Open your new `https://…`
-  address in your browser before adding a passkey—passkeys are bound to that
-  exact address.
+- **To enable passkeys on phones:** Turn on **Tailscale**, **Cloudflare
+  Tunnel**, or **E2E Encrypted Relay** under **Remote Access** (`#/front-door`).
+- **Just turned on remote access?** Open your new `https://…` address in your
+  browser before adding a passkey — passkeys are bound to that exact address.
 
 ### My Homestead stopped working when I closed the desktop window
-Closing the window hides it to your menu bar / system tray while keeping your
-Homestead running. Click the Homestead tray icon to reopen the window. Only
-choosing **Quit Homestead** from the tray menu stops the server.
+Closing the window keeps your Homestead running quietly in the menu bar. Click
+the Homestead menu-bar icon to reopen it. Only choosing **Quit Homestead**
+from the menu bar stops the server.
 
 ---
 
 ## Sign-in, invites & lockouts
 
 ### A family member lost their phone or got signed out
-Have an admin open **People and sharing**, select their profile, revoke the
-lost device if needed, and create a fresh **invite** link or QR code. They tap
-**Open** to sign back in immediately.
+Have an admin open **People & Invites** (`#/people`), select their profile,
+revoke the lost device (or click **Revoke all access**), and create a fresh
+**invite** link or QR code. They tap **Open** to sign back in immediately.
 
 ### I'm the admin and I lost every device
 Use your **emergency recovery key** (`XXXX-XXXX-…`) on the sign-in screen
@@ -59,8 +58,9 @@ your latest backup uses the new key. (Older backups encrypted with the previous
 key can only be opened with that previous key.)
 
 ### An invite link says "This link no longer works"
-Invites can expire or hit their device limit, or the admin may have revoked
-them. Ask an admin to generate a fresh invite in **People and sharing**.
+Invites can expire (24 hours by default) or hit their device limit, or an admin
+may have revoked them. Ask an admin to generate a fresh invite in **People &
+Invites**.
 
 ---
 
@@ -68,40 +68,43 @@ them. Ask an admin to generate a fresh invite in **People and sharing**.
 
 ### "Something else is using port 8787"
 Another program (or another copy of `homestead-hub`) is already listening on
-port `8787`. Stop the other process—or if running `homestead-hub` from the
+port `8787`. Stop the other process — or if running `homestead-hub` from the
 command line, pass `--listen 0.0.0.0:8788` (or another free port).
 
 ### Where does Homestead store my data?
-The desktop app stores your database (`homestead.db`), uploaded files, local
-sign-in key, and preferences in:
+The macOS desktop app stores your database (`homestead.db`), uploaded files,
+local sign-in key, and preferences in:
 
 - **macOS:** `~/Library/Application Support/dev.myhomestead.homestead2/`
-- **Windows:** `%APPDATA%\dev.myhomestead.homestead2\`
-- **Linux:** `~/.local/share/dev.myhomestead.homestead2/`
+
+Installed app source files live in `~/Homestead Apps` by default (configurable
+under **Settings** or `--apps-dir`).
 
 ### How do I restore a backup onto a new computer?
 1. Install and launch Homestead on the new computer (before completing
    first-run setup).
 2. On the setup screen, choose **Restore from a backup**.
-3. Select your encrypted backup file and enter your **emergency recovery key**.
+3. Select your encrypted backup folder or `.hsbackup` file and enter your
+   **emergency recovery key**.
 
 For command-line restore options, see [Backups, recovery and moving](backups.md).
 
 ---
 
-## AI & App Studio
+## AI & MCP
 
 ### Cloud AI assistants (`claude.ai`, `chatgpt.com`) can't connect to my MCP URL
-Cloud web assistants run on external servers and cannot connect to
-`http://localhost:8787/mcp`. To connect a cloud web assistant over MCP, set up
-a **Front door** first so your Homestead has a public `https://…/mcp` address.
-Local desktop tools (like Claude Desktop, Claude Code, Codex, or Cursor on the
-same computer) can connect directly to `http://localhost:8787/mcp`.
+Cloud web assistants run on external servers and cannot reach
+`http://localhost:8787/mcp`. To connect a cloud web assistant over MCP, turn on
+a **Cloudflare Tunnel** or **E2E Encrypted Relay** under **Remote Access** so
+your Homestead has a public `https://…/mcp` address. Local desktop tools
+(Claude Code, Claude Desktop, Codex, Cursor on the same computer) can connect
+directly to `http://localhost:8787/mcp`.
 
 ### In-app AI features aren't responding
-Check **Settings → AI & Assistants**:
-- Make sure at least one provider is connected (ChatGPT sign-in, a running
-  local Ollama / LM Studio server, or an API key).
+Check **AI & MCP** (`#/ai`):
+- Make sure at least one provider is connected (a running local **Ollama** or
+  **LM Studio** server, or an optional cloud API key).
 - Click **Test** next to your configured model tier to confirm it's reachable.
-- If you enabled **Local only**, cloud models are intentionally blocked until
-  you start Ollama / LM Studio or turn off the local-only lock.
+- If you enabled **Local AI only** on that app, cloud models are intentionally
+  blocked until you start Ollama / LM Studio or turn off the local-only lock.

@@ -55,10 +55,12 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   };
 
   const navItems = [
-    { href: "#/apps", label: "Apps", icon: LayoutGrid, badge: 0 },
-    { href: "#/ai", label: "AI & Agents", icon: Bot },
-    { href: "#/people", label: "People and sharing", icon: Users },
-    { href: "#/front-door", label: "Remote access", icon: DoorOpen },
+    { href: "#/admin", label: "Home", icon: LayoutDashboard },
+    { href: "#/apps", label: "Apps & Registry", icon: LayoutGrid },
+    { href: "#/data", label: "Data", icon: Database },
+    { href: "#/people", label: "People & Invites", icon: Users },
+    { href: "#/ai", label: "AI & MCP", icon: Bot },
+    { href: "#/front-door", label: "Remote Access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];
 
@@ -118,68 +120,26 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
       </div>
 
       <ScrollArea className="flex-1 px-3">
-        <nav aria-label="Admin navigation" className="space-y-1 pb-4">
-          <a
-            href="#/admin"
-            onClick={() => setMobileOpen(false)}
-            className={cn(
-              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
-              isActive("#/admin")
-                ? "bg-primary/12 text-primary"
-                : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-            )}
-          >
-            <LayoutDashboard className="size-4 shrink-0" />
-            <span>Overview</span>
-          </a>
-
-          <a
-            href="#/data"
-            onClick={() => setMobileOpen(false)}
-            className={cn(
-              "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
-              isActive("#/data")
-                ? "bg-primary/12 text-primary"
-                : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-            )}
-          >
-            <Database className="size-4 shrink-0" />
-            <span>Data &amp; Mesh</span>
-          </a>
-
-          <div className="pt-4">
-            <div className="px-2.5 pb-1.5 text-[13px] font-medium text-muted-foreground">
-              Manage
-            </div>
-            <div className="space-y-0.5">
-              {navItems.map(({ href, label, icon: Icon, badge: count }) => {
-                const active = isActive(href);
-                return (
-                  <a
-                    key={href}
-                    href={href}
-                    onClick={() => setMobileOpen(false)}
-                    className={cn(
-                      "flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
-                      active
-                        ? "bg-primary/12 text-primary"
-                        : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-                    )}
-                  >
-                    <span className="flex items-center gap-2.5 truncate">
-                      <Icon className="size-4 shrink-0" />
-                      <span className="truncate">{label}</span>
-                    </span>
-                    {count ? (
-                      <Badge variant="default" className="h-5 min-w-5 px-1.5 text-[11px] tabular-nums">
-                        {count}
-                      </Badge>
-                    ) : null}
-                  </a>
-                );
-              })}
-            </div>
-          </div>
+        <nav aria-label="Admin navigation" className="space-y-0.5 pb-4">
+          {navItems.map(({ href, label, icon: Icon }) => {
+            const active = isActive(href);
+            return (
+              <a
+                key={href}
+                href={href}
+                onClick={() => setMobileOpen(false)}
+                className={cn(
+                  "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
+                  active
+                    ? "bg-primary/12 text-primary"
+                    : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                )}
+              >
+                <Icon className="size-4 shrink-0" />
+                <span className="truncate">{label}</span>
+              </a>
+            );
+          })}
         </nav>
       </ScrollArea>
 

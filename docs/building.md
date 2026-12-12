@@ -1,13 +1,12 @@
 # Building a Homestead app: the agent's guide
 
 You're building an app for a family's Homestead: their data, kept at home,
-with small apps they asked for. Work in a sandbox with sample data, show the
-person a preview, and propose the install. An admin approves it. You never
-install anything for real yourself.
+with small apps they asked for. Work in a sandbox with sample data, verify
+every handler and page, and show the person a preview before deploying.
 
 The full reference is `docs/apps.md` (MCP: `read_docs` with
 `topic: "reference"`). This guide is the short version: how to work, the
-patterns that fit most requests, and the mistakes agents make most.
+patterns that fit most requests, and the rules that keep apps clean and safe.
 
 ## How to work
 
@@ -17,19 +16,24 @@ patterns that fit most requests, and the mistakes agents make most.
    the design; otherwise pick the simplest reading and say so.
 2. **Inspect what's already on the Homestead.** Call `describe_homestead` and
    `list_schemas` to see the collections already registered (`people` is the
-   only built-in record collection; all domain collections are defined by apps),
-   active bindings, and installed apps.
+   only built-in record collection; all domain collections are defined by apps)
+   and installed apps.
    - **Reuse an existing collection** whenever it fits, so the family and other
      apps share one source of truth.
    - **Declare your own `collections`** in `manifest.json` (`schema_version: 1`)
      whenever the app needs a new domain concept (like `grocery_items`,
-     `recipes`, or `workouts`). Put app-specific annotations on another app's
+     `recipes`, or `documents`). Put app-specific annotations on another app's
      collection under `ext.<your app>`.
 3. **Start from the closest example** (`get_example`):
-   - `grocery-list` — declares its own `grocery_items` collection and uses
-     `/_homestead/ui.css`, `listAll()`, and live `watch()` across devices.
-   - `receipt-tagger` — declares `receipts`, tags new records via a trigger
-     handler using `receipts:extend`, and runs a handler from its page.
+   - `documents` — private household document vault (`documents` +
+     `document_collections`), AI `classify` handler, `blobs:inspect`, and a
+     guest `packet` share surface.
+   - `grocery-list` — offline-capable shared list (`grocery_items`) using
+     `/_homestead/ui.css`, `listAll()`, and live `watch()` across phones.
+   - `recipes` — household recipe book that shares `grocery_items` with
+     `grocery-list`.
+   - `receipts` — household & HSA receipt tracker with attached blobs.
+   - `people` — household member profiles.
 4. **Build in a sandbox.** `create_sandbox`, then `sandbox_install` (which returns
    a signed `preview_url`). For follow-up edits in the same sandbox, use
    `sandbox_patch_files` (it automatically bumps the patch version and returns an
@@ -43,26 +47,19 @@ patterns that fit most requests, and the mistakes agents make most.
      signed in and talks to the sandbox.
    - For shared pages, `sandbox_open_share` as the guest.
 6. **Check what it asks for.** `validate_app` returns the permission list the
-   admin will read and the steward's notes (including any schema overlaps). Fix
-   every warning.
+   admin will read and the static security review notes. Fix every warning.
 7. **Show the person the preview link**, say in plain words what the app
    will be able to do, and change things they don't like.
-8. **`propose_app`**, then tell them an admin needs to approve it in the
-   console. `get_proposal` tells you if it was approved or turned down, and
-   why.
+8. **Deploy.** Run `homestead deploy` (or install via the Apps & Registry
+   console). Raise `version` in `manifest.json` for each new release.
 
-To change an installed app, start from its current version (it's in
-`describe_homestead`), raise the version, and go through the same loop. If you
-add optional fields or enum values, bump `schema_version`—additive updates apply
-automatically. Breaking schema changes open a `schema_migration` proposal.
+To change or remix an installed or registry app, inspect its files with
+`get_app_files` or `get_registry_app_files`, raise the version, and go through
+the same sandbox loop. When adding optional fields or new enum values to an
+existing collection, bump `schema_version` — additive updates merge
+automatically on install.
 
-To mesh two apps that already exist on the Homestead:
-- Use `suggest_bindings` and `propose_binding` for 1-to-1 overlapping schemas
-  (even for compiled native mobile apps).
-- Build a small **Bridge** app with `triggers` + `homestead.links` for
-  cross-domain workflows (like adding recipe ingredients to `grocery_items`).
-
-## Rules that save you a rejected proposal
+## Rules for clean, safe apps
 
 - **Ask for the least.** `tasks:read` to show tasks; `receipts:extend` to add
   your own notes to receipts (you can't change their own fields); `:write`
@@ -78,14 +75,15 @@ To mesh two apps that already exist on the Homestead:
   person grants your app access. A page acting for someone sees their
   records too.
 - **Handlers have no network and no files.** They run JavaScript (QuickJS)
-  with the `homestead` object, for up to 10 seconds and 5,000 calls. `fetch`
-  doesn't exist. Do the work with records, links, state, and surfaces.
+  with the `homestead` object, for up to 10 seconds of JS CPU and 5,000 calls.
+  `fetch` doesn't exist. Do the work with records, links, blobs, state,
+  `homestead.ai`, and surfaces.
 - **Pages run under a strict CSP, with built-in Rust TSX/TS compilation.**
   Scripts and styles come from files in the bundle plus the hub's shared
   platform modules (`/_homestead/sdk.js`, `/_homestead/ui.css`,
   `/_homestead/ui-runtime.css`, `/_homestead/react.js`, `/_homestead/ui.js`,
   `/_homestead/icons.js`): no inline `<script>`, no external CDNs, no
-  `eval`/`Function`.
+  `eval`/`Function`, and no external navigation URLs.
 - **Write modern React + TypeScript + shadcn/ui directly in `.tsx` files.**
   The hub compiles `.tsx`, `.ts`, and `.jsx` files automatically in Rust (zero
   Node or Vite needed) and maps bare imports:
@@ -94,7 +92,7 @@ To mesh two apps that already exist on the Homestead:
     `Table`, `Select`, `Checkbox`, `Switch`, `Toaster`, `toast`, `cn`,
     `EmptyState`, `PageHeader`, etc.) → `/_homestead/ui.js`
   - `lucide-react` → `/_homestead/icons.js`
-  - `@homestead/sdk` (`connect`) → `/_homestead/sdk.js`
+  - `@homestead/sdk` (`connect`, `registerServiceWorker`) → `/_homestead/sdk.js`
   Load `/_homestead/ui.css` and `/_homestead/ui-runtime.css` in `index.html`
   and reference `<script type="module" src="./main.tsx"></script>`.
 - **Guests never read records.** Share a snapshot with
@@ -105,40 +103,29 @@ To mesh two apps that already exist on the Homestead:
   `!`, `timestamp("…")`. There's no `in`; a missing field matches nothing,
   so set booleans like `checked: false` explicitly when you create records.
 - **Write for phones and non-technical people:** use `@homestead/ui` shadcn/ui
-  components (or `/_homestead/ui.css` for plain HTML/JS apps), use plain words,
-  avoid jargon, and show something sensible when the list is empty.
+  components (or `/_homestead/ui.css` for plain HTML/JS apps), support offline
+  mode for everyday lists, use plain words, avoid jargon, and show something
+  sensible when the list is empty.
 
 ## Patterns
 
 | The family wants | Build |
 | --- | --- |
-| A dedicated shared list (groceries, packing, inventory) | Declare your own collection in `manifest.json` + `<collection>:write` + `/_homestead/ui.css` + `hs.records.watch()` |
-| Live multi-device updates | `hs.records.listAll()` on load + `hs.records.watch(collection, onChange)` |
+| A dedicated shared list (groceries, packing, inventory) | Declare your own collection in `manifest.json` + `<collection>:write` + offline Web SDK + `hs.records.watch()` |
+| Live multi-device updates & offline support | `registerServiceWorker()` + `connect({ offline: true })` + `hs.records.listAll()` + `hs.records.watch(collection, onChange)` |
 | Something to happen every week | A `schedule` handler (five-field cron, the hub's local time) |
 | To react when something is added | A `triggers` handler; check `event.actor` if needed; an app never sees its own writes (chained trigger depth max 4) |
-| Two apps sharing one collection with different names | `suggest_bindings` → `propose_binding` (declarative `app_collection_bindings`) |
-| Cross-domain workflow between two collections | A Bridge app with `triggers` and `homestead.links.{create,list,delete}` |
-| Grandparents to see something | A surface page, published with `people` + `files` |
+| Cross-domain workflow between two collections | A handler with `triggers` and `homestead.links.{create,list,delete}` |
+| Smart classification or extraction | `homestead.ai.{available,classify,extract,generate}` (degrade gracefully when AI is off) |
+| Grandparents or an accountant to see a curated snapshot | A surface page, published with `people` + `files` |
 | A button that does real work | A handler with `"from_pages": true`, run with `hs.handlers.run(id, input)` |
 | To remember settings | `homestead.state.get()` / `state.update(patch)` |
 | Extra details on existing records | `ext.<app>` with `<collection>:extend` |
 
-## Before you propose
+## Before you deploy
 
 - [ ] Every handler ran in the sandbox and returned what you expected.
 - [ ] Pages work as a member and, if shared, as a guest.
-- [ ] `validate_app` shows no steward warnings, and every permission is
-      needed.
+- [ ] `validate_app` shows no security warnings, and every permission is needed.
 - [ ] The person saw the preview and the permission list.
 - [ ] `description` says in one sentence what the app does for the family.
-
-
-## Building One-Way Source Plugins (`kind: "source"`)
-
-Source plugins bring external data (emails, local folders, REST APIs, webhooks) into your Homestead through a strictly **one-way airlock**:
-
-- **Zero vault read access:** `homestead.records`, `homestead.links`, `homestead.blobs.readText`, and `homestead.ai` do not exist in the Source runtime.
-- **Allowlisted HTTPS & host-injected auth:** Declare exact hostnames in `capabilities.network.allow` and credentials in `capabilities.auth` (`none`, `api_key`, `basic`, `oauth2`). Never hardcode keys; the hub injects auth headers automatically.
-- **Large attachments:** Use `homestead.net.fetchToBlob(url, { mime_type, file_name, extract_json_base64? })` so large PDFs/images stream directly into content-addressed `blobs` without entering QuickJS memory.
-- **Universal `IngestItem` envelope:** Call `homestead.ingest.emit({ external_id, kind, title, text, blobs, data, group_key, source_url, hints })` (and `homestead.ingest.delete(external_id)` for removals).
-- **Offline sandbox testing:** Use `create_sandbox` → `sandbox_install_source` → `sandbox_test_source` (with `mock_http` / `mock_files` and `deliver_to_app`) → `validate_source` → `propose_source`. Reference examples are available via `get_example` (`source:gmail`, `source:folder-watcher`, `source:quick-drop`).

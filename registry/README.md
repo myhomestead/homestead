@@ -1,16 +1,37 @@
 # Homestead App Registry
 
-This folder is the GitHub-hosted app catalog that families browse right inside their Homestead (**Apps → Browse apps**). Every listing lives in `registry/apps/<id>.json`, and `registry/index.json` is built deterministically from those files plus `registry/advisories.json`.
+This folder is the GitHub-hosted app catalog that families browse right inside
+their Homestead (**Apps & Registry**). Every listing lives in
+`registry/apps/<id>.json`, and `registry/index.json` is built deterministically
+from those files plus `registry/advisories.json`.
 
-Homestead does **not** use "verified", "trusted", or "unverified" badges. Instead, every install screen shows objective facts—the exact GitHub repository, pinned commit SHA, verified `bundle_sha256`, requested permissions, declared collections, and automated Steward review notes—together with clear runtime boundaries and 1-click undo.
+Homestead does **not** use "verified", "trusted", or "unverified" badges.
+Instead, every install screen shows objective facts — the exact GitHub
+repository, pinned commit SHA, verified `bundle_sha256`, requested permissions,
+declared collections, and automated static security review notes — together
+with zero-network runtime containment and 1-click Undo.
+
+---
+
+## Starter Apps Included in This Repository
+
+| App | What it does |
+| --- | --- |
+| `documents` | Private household document vault with collections, automatic AI classification, and guest share packets |
+| `grocery-list` | Shared offline-capable grocery list with instant live sync across phones |
+| `recipes` | Household recipe book that pushes ingredients straight to your grocery list |
+| `receipts` | Household & HSA/tax receipt tracker with attached file previews |
+| `people` | Household member profiles and details |
 
 ---
 
 ## Submitting a Bundled Web App (`kind: "bundle"`)
 
-Bundled web apps run privately inside your Homestead with no internet access in their server handlers and strict per-app browser isolation.
+Bundled web apps run privately inside your Homestead with zero outbound network
+access in their server handlers and strict per-app browser isolation.
 
-1. Push your app to a public GitHub repository and note the full 40-character commit SHA you want to publish (branches and tags are not accepted).
+1. Push your app to a public GitHub repository and note the full 40-character
+   commit SHA you want to publish (branches and tags are not accepted).
 2. Generate your registry entry with the Homestead CLI:
 
    ```sh
@@ -21,7 +42,10 @@ Bundled web apps run privately inside your Homestead with no internet access in 
      --out registry/apps/<id>.json
    ```
 
-   Pass `--path <subdir>` if your app lives in a subfolder of your repository, `--author <handle>` to set the author name, and `--summary "<one sentence>"` to override `manifest.json`'s description. Review any Steward notes printed to stderr before opening a PR.
+   Pass `--path <subdir>` if your app lives in a subfolder of your repository,
+   `--author <handle>` to set the author name, and `--summary "<one sentence>"`
+   to override `manifest.json`'s description. Review any static security notes
+   printed to stderr before opening a PR.
 
 3. Rebuild the catalog index and run the validator:
 
@@ -30,7 +54,8 @@ Bundled web apps run privately inside your Homestead with no internet access in 
    cargo run -p homestead-cli -- registry validate
    ```
 
-4. Open a Pull Request adding `registry/apps/<id>.json` and the updated `registry/index.json`.
+4. Open a Pull Request adding `registry/apps/<id>.json` and the updated
+   `registry/index.json`.
 
 ### Bundled Entry Example
 
@@ -58,47 +83,22 @@ Bundled web apps run privately inside your Homestead with no internet access in 
 
 ### Supply-Chain & Scope Policy
 
-- External bundled apps **must** pin a full 40-character lowercase hex Git `commit` SHA and exact canonical `bundle_sha256` (computed by `steward::bundle_sha256`).
-- Registry CI rejects wildcard permissions (`*:*`, `*:read`, `*:write`, `*:extend`, `<collection>:*`), `people:write`, and reserved system/admin scopes (`proposals`, `sandboxes`, `backups`, `settings`, etc.).
-- Every PR runs `.github/workflows/registry.yml`, which validates all entries, verifies in-repo bundles byte-for-byte, and ensures `registry/index.json` is up to date.
-
----
-
-## Submitting a Native Phone App (`kind: "native"`)
-
-Native iOS and Android apps run on a person's phone outside your Homestead and connect using OAuth sign-in with app-declared schemas.
-
-1. Create `registry/apps/<id>.json` with `kind: "native"`, your app's declared `collections`, and at least one `https://` link (`ios`, `android`, or `homepage`):
-
-   ```json
-   {
-     "id": "chorely",
-     "kind": "native",
-     "display_name": "Chorely",
-     "summary": "Native iPhone and Android chore tracker for families.",
-     "author": "bob",
-     "category": "family",
-     "tags": ["chores", "mobile"],
-     "collections": ["chores"],
-     "links": {
-       "ios": "https://apps.apple.com/app/example",
-       "android": "https://play.google.com/store/apps/details?id=example.chorely",
-       "homepage": "https://github.com/bob/chorely"
-     }
-   }
-   ```
-
-2. Rebuild the catalog index and validate:
-
-   ```sh
-   cargo run -p homestead-cli -- registry build-index
-   cargo run -p homestead-cli -- registry validate
-   ```
-
-3. Open a Pull Request with your entry and updated `registry/index.json`.
+- External bundled apps **must** pin a full 40-character lowercase hex Git
+  `commit` SHA and exact canonical `bundle_sha256` (computed by
+  `steward::bundle_sha256`).
+- Registry CI rejects wildcard permissions (`*:*`, `*:read`, `*:write`,
+  `*:extend`, `<collection>:*`), `people:write`, and reserved system/admin
+  scopes (`sandboxes`, `backups`, `settings`, etc.).
+- Every PR runs `.github/workflows/registry.yml`, which validates all entries,
+  verifies in-repo bundles byte-for-byte, and ensures `registry/index.json` is
+  up to date.
 
 ---
 
 ## Advisories (`registry/advisories.json`)
 
-If a published app version is later found to have a serious bug or security issue, maintainers add an entry to `registry/advisories.json` and rebuild `registry/index.json`. Matching Homesteads display a clear warning banner on that installed app—never silently deleting family data—so an admin can inspect, undo recent changes, or uninstall.
+If a published app version is later found to have a serious bug or security
+issue, maintainers add an entry to `registry/advisories.json` and rebuild
+`registry/index.json`. Matching Homesteads display a clear warning banner on
+that installed app — never silently deleting family data — so an admin can
+inspect, undo recent changes, or uninstall.

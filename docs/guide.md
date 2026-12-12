@@ -1,89 +1,83 @@
 # Using Your Homestead
 
-This guide covers day-to-day life with your Homestead: dropping items into the
-Universal Inbox, browsing your Data & Mesh, connecting AI assistants over MCP,
-inviting family & guests, and keeping encrypted backups.
+This guide covers day-to-day life with your Homestead: launching household apps,
+installing from the App Registry, browsing your data, inviting family and
+guests, connecting AI assistants over MCP, and keeping encrypted backups.
 
-## Home Screen & Universal Household Inbox
+## Home Screen (`#/`)
 
-Your Home Screen (`#/`) is your family's daily launcher:
+Your Home Screen is your family's daily app launcher:
 
-- **Universal Inbox bar:** Drag in a PDF bill, photo of a receipt, recipe
-  screenshot, or type *"add oat milk, eggs, and cilantro"* (or `#grocery-list`
-  to direct manually). Homestead stores the file as a content-addressed blob,
-  routes it to the matching app automatically (with **1-click Undo**), and fires
-  any downstream Bridges (like **Documents → HSA Receipts**).
-- **Local Watched Folder:** Under **Settings → Universal Inbox**, point
-  Homestead at any local folder (such as an iCloud Drive folder). Files dropped
-  there are ingested automatically and moved into `Processed/`.
-- **iOS Share Sheet / Apple Shortcut:** Send any PDF, photo, or URL from iPhone
-  straight to `POST /v1/inbox?source=shortcut`.
-- **Global Search (`⌘K`):** Press `⌘K` anywhere in the admin console to search
-  across every household collection using SQLite FTS5, or jump to any app.
+- Open any installed app with one tap (they also work offline via the
+  Homestead Web SDK and service worker cache, syncing changes back when you
+  reconnect).
+- Press **`⌘K`** (or **`Ctrl+K`**) in the admin console to search across every
+  household collection using SQLite FTS5 or jump straight to any app or view.
+- Click **Admin** (for admins) to open the 7-section admin console.
 
-## Data & Mesh
+## Admin Console Navigation
 
-Open **Data & Mesh** (`#/data`) to see the heart of your Homestead:
+The console is organized around seven focused sections:
 
-- **Mesh Overview:** A live view of every household collection, its schema
-  version and active bidirectional lenses, which apps read/write it, active
-  Bridges & Inbox handlers, and which AI assistants have access.
-- **Portability:** Export your entire household database as JSON in 1 click at
-  any time. Your data outlives any UI.
+### 1. Home (`#/admin`)
+An at-a-glance overview of your Homestead: installed apps, household members,
+storage and backup health, remote access status, and recent activity.
 
-## Apps & Starter Packs
+### 2. Apps & Registry (`#/apps`)
+Browse and install starter apps and community registry apps in one click:
 
-Open **Apps** (`#/apps`) to browse starter packs and the community registry:
+- **Documents:** Private household document vault with folders/collections,
+  automatic AI classification (`classify` handler), full-text search, and
+  one-click **Share Packet** guest surfaces for sending a curated bundle of
+  documents (e.g. tax docs or trip paperwork) to someone outside your house.
+- **Grocery List:** Shared household list with instant live sync across phones
+  and offline editing in the store.
+- **Recipes:** Save household recipes and push ingredients straight to your
+  grocery list.
+- **Receipts:** Track household and HSA/tax receipts with attached photos and
+  totals.
+- **People:** Manage household member details and profiles.
 
-- **Paperwork Autopilot:** `Documents` + `Receipts` — drop medical bills or
-  charitable letters once; local AI classifies them and mirrors them into tax
-  and HSA tracking automatically.
-- **Kitchen & Groceries:** `Recipes` + `Grocery List` — save recipes from text
-  or photos, push ingredients straight to the shared grocery list, and check off
-  items live together at the store.
-- Every app runs on an isolated zero-network origin, declares plain-language
-  permissions, supports a per-app **Local AI only** lock, and can be reversed
-  with **1-click Undo**.
+Every bundled app runs on an isolated zero-network origin, shows its exact
+permissions and static security review notes before install, supports a per-app
+**Local AI only** lock, and can be reversed with **1-click Undo**
+(`POST /v1/apps/{id}:undoChanges`).
 
-## AI & Agents
+### 3. Data (`#/data`)
+Browse every dynamic collection registered on your Homestead, inspect schemas
+and record counts, view revision history, and export your entire household
+database as JSON in one click. Your data always outlives any single app.
 
-Open **AI & Agents** (`#/ai`) to connect your existing AI subscriptions and
-configure local-first in-app AI:
+### 4. People & Invites (`#/people`)
+- Add **Admins**, **Family members**, and **Guests**.
+- Generate one-tap **QR codes** and **invite links** (the secret lives in the
+  URL fragment so servers never see it).
+- Manage passkeys, active devices, guest shares (**Surfaces**), and instant
+  **Revoke all access** for lost phones.
 
-- **Assistants (MCP):** Connect Claude Desktop, Claude Code, ChatGPT, Gemini, or
-  Cursor over OAuth 2.1. Grant persistent per-collection **Read**, **Direct
-  Write**, or **Propose Only** permissions — plus optional `read_blob` and
-  sandboxed **App Builder** tools. Adjust or revoke permissions inline anytime.
-- **Personal Backend Kit:** Click **Copy Backend Prompt** to hand your live
-  collections, bindings, and SDK contract to Claude Code, Cursor, Codex, or
-  Lovable, or run `homestead new my-app --template react`.
-- **In-App AI (`homestead.ai`):** Auto-detects local **Ollama** or **LM Studio**
-  (free, private, zero API key) or accepts a single optional cloud API key
-  (Anthropic, OpenAI, or Gemini).
-- **Requests:** Queue an app build, remix, or schema-mesh request and copy a
-  ready-made prompt straight into your connected assistant.
+### 5. AI & MCP (`#/ai`)
+- **AI Assistants (MCP):** Connect Claude Desktop, Claude Code, ChatGPT,
+  Gemini, or Cursor over OAuth 2.1 with per-collection **Read** / **Write**
+  grants, optional `blobs:read`, and sandboxed **App Builder** tools. Update or
+  revoke permissions inline anytime.
+- **Personal Backend Kit:** Copy a live prompt describing your Homestead's
+  collections and SDK (`GET /v1/homestead/backend-prompt`) to build custom apps
+  in Claude Code, Cursor, or Codex.
+- **In-App AI (`homestead.ai`):** Auto-detects local **Ollama** or **LM
+  Studio** (free, private, zero API key) or accepts a single optional cloud API
+  key (Anthropic, OpenAI, or Gemini) with per-app **Local AI only** locks and
+  daily budgets.
 
-## Remote Access (Wi-Fi, Tailscale, or Cloudflare Tunnel)
+### 6. Remote Access (`#/front-door`)
+Choose how your household and extended family connect:
+- **At Home Only** (home Wi-Fi QR & 6-digit pairing)
+- **Tailscale** (1-click private encrypted mesh)
+- **Cloudflare Tunnel** (free public HTTPS on your own domain)
+- **E2E Encrypted Relay** (public HTTPS where TLS terminates on your computer
+  at home — ideal for sharing sandboxed apps and guest surfaces with extended
+  family without a VPN)
 
-Open **Remote Access** (`#/front-door`) to choose how your household connects:
-
-- **At Home Only:** Zero internet exposure; phones sign in on home Wi-Fi via QR
-  code or 6-digit pairing.
-- **Tailscale (1-click):** End-to-end encrypted private mesh for your own
-  devices with zero third-party TLS termination.
-- **Cloudflare Tunnel (Free Front Door):** Free public HTTPS on your own domain
-  with zero server to rent or maintain — paste a scoped Cloudflare API token,
-  pick your domain from the dropdown, and Homestead sets up the tunnel and DNS
-  records automatically. Unlocks family phone access without VPNs, guest invite
-  links, and cloud AI (`claude.ai`, `chatgpt.com`).
-
-## People, Sharing, Proposals & Backups
-
-- **People & Sharing (`#/people`):** Manage Admins, Family members, passkeys,
-  device revocations, and scoped Guest invite links (**Surfaces**).
-- **Proposals (`#/proposals`):** Every app install, schema evolution lens,
-  Steward duplicate merge, and gated agent change arrives as a plain-language
-  Proposal with **1-click Undo**.
-- **Settings (`#/settings`):** Configure your local Watched Inbox Folder,
-  automatic daily encrypted backups + emergency recovery key, and review the
-  security & access log.
+### 7. Settings (`#/settings`)
+Configure household branding, on-disk Apps folder (`~/Homestead Apps`),
+automatic daily encrypted deduplicated backups, your emergency recovery key,
+and review the security & access logs.
