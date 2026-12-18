@@ -2417,7 +2417,8 @@ async fn recovery_keys_backups_and_moving_to_a_new_computer() {
         .header("authorization", format!("Bearer {admin}"))
         .body(Body::empty())
         .unwrap();
-    assert_eq!(raw(&hub, req).await.status(), StatusCode::NOT_FOUND);
+    // Encoded path traversal is rejected at the perimeter (400) before reaching route handlers.
+    assert_eq!(raw(&hub, req).await.status(), StatusCode::BAD_REQUEST);
 
     // A new computer, not set up yet.
     let fresh = TestHub::new();
@@ -3215,14 +3216,16 @@ async fn agents_connect_by_signing_in_with_oauth() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Through the front door, addresses are the Homestead's own.
-    let res = raw(
-        &hub,
-        get(
-            "/.well-known/oauth-authorization-server",
-            "ellis.example.com",
-        ),
-    )
-    .await;
+    let mut fd_req = get(
+        "/.well-known/oauth-authorization-server",
+        "ellis.example.com",
+    );
+    fd_req
+        .extensions_mut()
+        .insert(homestead_hub::frontdoor::FrontDoorClient(
+            "203.0.113.10".into(),
+        ));
+    let res = raw(&hub, fd_req).await;
     let asm: Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(asm["issuer"], ORIGIN);

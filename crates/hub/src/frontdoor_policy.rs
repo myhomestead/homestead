@@ -373,10 +373,20 @@ fn is_permanently_local_only(method: &Method, path: &str, host: &str) -> bool {
         || path == "/v1/homestead/front-door:setUp"
         || path == "/v1/homestead/front-door:remove"
         || path == "/v1/homestead/front-door:checkToken"
+        || path == "/v1/homestead/front-door:listZones"
+        || path == "/v1/homestead/tailscale:enable"
+        || path == "/v1/homestead/tailscale:disable"
         || path == "/v1/homestead:restoreFromFolder"
         || (path == "/v1/homestead/front-door" && *method != Method::GET)
     {
         return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/apps/") {
+        if !rest.contains('/')
+            && (rest.ends_with(":installLocal") || rest.ends_with(":previewLocal"))
+        {
+            return true;
+        }
     }
     false
 }
@@ -412,7 +422,7 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
             return true;
         }
         if let Some(rest) = path.strip_prefix("/v1/blobs/") {
-            return !rest.is_empty() && !rest.contains('/');
+            return rest.ends_with(":download") && !rest.contains('/');
         }
     }
     if *method == Method::HEAD {
@@ -570,8 +580,13 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
         }
     }
     if let Some(rest) = path.strip_prefix("/v1/blobs/") {
-        if !rest.is_empty() && !rest.contains('/') && *method == Method::DELETE {
-            return true;
+        if !rest.is_empty() && !rest.contains('/') {
+            if *method == Method::DELETE && !rest.contains(':') {
+                return true;
+            }
+            if *method == Method::GET && (!rest.contains(':') || rest.ends_with(":inspect")) {
+                return true;
+            }
         }
     }
     if let Some(rest) = path.strip_prefix("/v1/agent-connections/") {
@@ -624,7 +639,8 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
 fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
     if matches!(
         (method, path),
-        (&Method::POST, "/v1/homestead:backup")
+        (&Method::PATCH, "/v1/homestead")
+            | (&Method::POST, "/v1/homestead:backup")
             | (&Method::POST, "/v1/homestead:createRecoveryKey")
             | (&Method::POST, "/v1/homestead:restore")
             | (&Method::POST, "/v1/apps:install")
@@ -632,7 +648,14 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
             | (&Method::POST, "/v1/invites")
             | (&Method::PATCH, "/v1/homestead/ai-settings")
             | (&Method::PATCH, "/v1/homestead/backup-settings")
+            | (&Method::PATCH, "/v1/homestead/registry-settings")
     ) {
+        return true;
+    }
+    if *method == Method::POST
+        && path.starts_with("/v1/registry/")
+        && path.ends_with(":install")
+    {
         return true;
     }
     if *method == Method::GET && path.starts_with("/v1/backups/") {
@@ -644,7 +667,8 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
                 || (*method == Method::POST
                     && (rest.ends_with(":issueToken")
                         || rest.ends_with(":rollback")
-                        || rest.ends_with(":syncFromDisk"))))
+                        || rest.ends_with(":syncFromDisk")
+                        || rest.ends_with(":uninstall"))))
         {
             return true;
         }
@@ -682,11 +706,16 @@ pub async fn enforce(State(hub): State<AppState>, req: Request, next: Next) -> R
     }
 
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path();
+    if crate::hosts::has_encoded_path_delimiter(raw_path) {
+        return ApiError(Error::invalid("encoded path delimiters are not allowed")).into_response();
+    }
+    let path = crate::hosts::percent_decode_path(raw_path);
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()))
         .unwrap_or("")
         .to_string();
 

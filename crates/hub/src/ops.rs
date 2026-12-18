@@ -227,8 +227,16 @@ pub fn list_with_version(
 
     let mut res = hub.store.list(collection, &params)?;
     // Hybrid semantic + FTS5 Reciprocal Rank Fusion when `embed` tier is active
+    // and no explicit CEL filter or pagination cursor would be bypassed.
     if let Some(ref query) = search_q {
-        if matches!(search_mode.as_str(), "auto" | "hybrid" | "semantic") {
+        if params.filter.is_none()
+            && params.page_token.is_none()
+            && matches!(search_mode.as_str(), "auto" | "hybrid" | "semantic")
+        {
+            let page_cap = params
+                .max_page_size
+                .unwrap_or(homestead_core::store::DEFAULT_PAGE_SIZE)
+                .clamp(1, homestead_core::store::MAX_PAGE_SIZE) as usize;
             if let Ok((model_id, qvec)) = crate::ai::AiService::embed_text(hub, who, query) {
                 if let Ok(sem_hits) = hub.store.semantic_search(
                     collection,
@@ -251,8 +259,11 @@ pub fn list_with_version(
                             .into_iter()
                             .map(|r| (r.path(), r))
                             .collect();
-                        let mut merged = Vec::with_capacity(fused.len());
+                        let mut merged = Vec::with_capacity(fused.len().min(page_cap));
                         for path in fused {
+                            if merged.len() >= page_cap {
+                                break;
+                            }
                             if let Some(existing) = by_path.remove(&path) {
                                 merged.push(existing);
                             } else if let Some((c, id)) = path.split_once('/') {

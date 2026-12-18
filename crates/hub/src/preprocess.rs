@@ -1,12 +1,88 @@
 //! Hub-side blob preprocessing, local OCR dispatch, and PDF text/page inspection.
 
 use std::io::Read;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
 use homestead_core::{BlobDerived, Result, Store};
 
 const MAX_EXTRACTED_TEXT: usize = 512 * 1024;
+/// Maximum decompressed size of a single PDF `/FlateDecode` stream (prevents zlib bombs).
+const MAX_PDF_STREAM_DECOMPRESSED: u64 = 8 * 1024 * 1024;
+/// Maximum cumulative decompressed bytes across all streams in one PDF.
+const MAX_PDF_TOTAL_DECOMPRESSED: usize = 24 * 1024 * 1024;
+/// Maximum number of PDF streams inspected per file.
+const MAX_PDF_STREAMS: usize = 512;
+/// Hard wall-clock timeout for external preprocessing helpers (`sips`, `pdftoppm`, `tesseract`).
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum stdout bytes captured from a preprocessing helper.
+const MAX_SUBPROCESS_STDOUT: u64 = 2 * 1024 * 1024;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Option<Self> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", homestead_core::ids::random(12)));
+        std::fs::create_dir_all(&path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        }
+        Some(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<(bool, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(MAX_SUBPROCESS_STDOUT).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    status.map(|st| (st.success(), stdout))
+}
 
 /// Ensures `blob_derived` metadata exists for `blob_path` (`blobs/{id}`),
 /// caching by `sha256` so deduplicated blobs are preprocessed once.
@@ -197,11 +273,18 @@ pub fn count_pdf_pages(bytes: &[u8]) -> u32 {
 }
 
 /// Pure-Rust PDF text extractor supporting uncompressed and `/FlateDecode`
-/// content streams (`Tj`, `TJ`, `'`, `"` text operators).
+/// content streams (`Tj`, `TJ`, `'`, `"` text operators) with strict
+/// decompression caps to defend against `/FlateDecode` zlib bombs.
 pub fn extract_pdf_text(bytes: &[u8]) -> String {
     let mut chunks = Vec::new();
     let mut pos = 0usize;
-    while let Some(stream_start) = find_bytes(&bytes[pos..], b"stream") {
+    let mut streams_seen = 0usize;
+    let mut total_decompressed = 0usize;
+    while streams_seen < MAX_PDF_STREAMS {
+        let Some(stream_start) = find_bytes(&bytes[pos..], b"stream") else {
+            break;
+        };
+        streams_seen += 1;
         let s_idx = pos + stream_start + b"stream".len();
         let data_start = if bytes.get(s_idx..s_idx + 2) == Some(b"\r\n") {
             s_idx + 2
@@ -220,13 +303,21 @@ pub fn extract_pdf_text(bytes: &[u8]) -> String {
 
         let decoded_buf;
         let content: &[u8] = if header.contains("FlateDecode") {
-            let mut dec = ZlibDecoder::new(stream_bytes);
+            let remaining = MAX_PDF_TOTAL_DECOMPRESSED.saturating_sub(total_decompressed);
+            if remaining == 0 {
+                break;
+            }
+            let cap = (remaining as u64).min(MAX_PDF_STREAM_DECOMPRESSED);
+            let mut dec = ZlibDecoder::new(stream_bytes).take(cap.saturating_add(1));
             let mut out = Vec::new();
-            if dec.read_to_end(&mut out).is_ok() {
-                decoded_buf = out;
-                &decoded_buf
-            } else {
-                stream_bytes
+            match dec.read_to_end(&mut out) {
+                Ok(_) if (out.len() as u64) <= cap => {
+                    total_decompressed = total_decompressed.saturating_add(out.len());
+                    decoded_buf = out;
+                    &decoded_buf
+                }
+                // Oversized (zlib bomb) or corrupt stream: skip safely without OOM.
+                _ => &[],
             }
         } else {
             stream_bytes
@@ -329,22 +420,22 @@ fn extract_pdf_text_operators(content: &[u8]) -> String {
 fn convert_heic_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     #[cfg(target_os = "macos")]
     {
-        let dir = std::env::temp_dir().join(format!("hs-heic-{}", homestead_core::ids::random(8)));
-        std::fs::create_dir_all(&dir).ok()?;
-        let src = dir.join("in.heic");
-        let dst = dir.join("out.jpg");
+        let dir = TempDirGuard::new("hs-heic")?;
+        let src = dir.path().join("in.heic");
+        let dst = dir.path().join("out.jpg");
         std::fs::write(&src, bytes).ok()?;
-        let ok = Command::new("/usr/bin/sips")
-            .args(["-s", "format", "jpeg", "-s", "formatOptions", "85"])
+        let mut cmd = Command::new("/usr/bin/sips");
+        cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", "85"])
             .arg(&src)
             .arg("--out")
-            .arg(&dst)
-            .output()
-            .ok()
-            .is_some_and(|o| o.status.success());
-        let out = if ok { std::fs::read(&dst).ok() } else { None };
-        let _ = std::fs::remove_dir_all(&dir);
-        out
+            .arg(&dst);
+        let ok = run_command_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT)
+            .is_some_and(|(success, _)| success);
+        if ok {
+            std::fs::read(&dst).ok()
+        } else {
+            None
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -354,53 +445,49 @@ fn convert_heic_to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn render_pdf_first_page_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("hs-pdf-{}", homestead_core::ids::random(8)));
-    std::fs::create_dir_all(&dir).ok()?;
-    let src = dir.join("in.pdf");
+    let dir = TempDirGuard::new("hs-pdf")?;
+    let src = dir.path().join("in.pdf");
     std::fs::write(&src, bytes).ok()?;
 
     // Try pdftoppm first (works on Linux & macOS with poppler)
-    let prefix = dir.join("page");
-    let ppm_ok = Command::new("pdftoppm")
-        .args(["-png", "-f", "1", "-l", "1", "-r", "144"])
+    let prefix = dir.path().join("page");
+    let mut ppm = Command::new("pdftoppm");
+    ppm.args(["-png", "-f", "1", "-l", "1", "-r", "144"])
         .arg(&src)
-        .arg(&prefix)
-        .output()
-        .ok()
-        .is_some_and(|o| o.status.success());
+        .arg(&prefix);
+    let ppm_ok = run_command_with_timeout(&mut ppm, SUBPROCESS_TIMEOUT)
+        .is_some_and(|(success, _)| success);
     if ppm_ok {
-        let candidate = std::fs::read_dir(&dir)
+        let candidate = std::fs::read_dir(dir.path())
             .ok()?
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .find(|p| p.extension().and_then(|s| s.to_str()) == Some("png"));
-        let out = candidate.and_then(|p| std::fs::read(p).ok());
-        let _ = std::fs::remove_dir_all(&dir);
-        if out.is_some() {
-            return out;
+        if let Some(out) = candidate.and_then(|p| std::fs::read(p).ok()) {
+            return Some(out);
         }
     }
 
     // macOS fallback via sips (renders page 1 of PDF to PNG)
     #[cfg(target_os = "macos")]
     {
-        let dst = dir.join("page1.png");
-        let ok = Command::new("/usr/bin/sips")
-            .args(["-s", "format", "png", "-Z", "1200"])
+        let dst = dir.path().join("page1.png");
+        let mut sips = Command::new("/usr/bin/sips");
+        sips.args(["-s", "format", "png", "-Z", "1200"])
             .arg(&src)
             .arg("--out")
-            .arg(&dst)
-            .output()
-            .ok()
-            .is_some_and(|o| o.status.success());
-        let out = if ok { std::fs::read(&dst).ok() } else { None };
-        let _ = std::fs::remove_dir_all(&dir);
-        out
+            .arg(&dst);
+        let ok = run_command_with_timeout(&mut sips, SUBPROCESS_TIMEOUT)
+            .is_some_and(|(success, _)| success);
+        if ok {
+            std::fs::read(&dst).ok()
+        } else {
+            None
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = std::fs::remove_dir_all(&dir);
         None
     }
 }
@@ -410,29 +497,20 @@ fn run_local_ocr(image_bytes: &[u8], ext: &str) -> Option<(String, String)> {
     if std::env::var("HOMESTEAD_DISABLE_LOCAL_OCR").is_ok() {
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("hs-ocr-{}", homestead_core::ids::random(8)));
-    std::fs::create_dir_all(&dir).ok()?;
-    let img = dir.join(format!("in.{ext}"));
+    let dir = TempDirGuard::new("hs-ocr")?;
+    let img = dir.path().join(format!("in.{ext}"));
     std::fs::write(&img, image_bytes).ok()?;
 
     // Try tesseract if available on PATH
-    if let Ok(out) = Command::new("tesseract")
-        .arg(&img)
-        .arg("stdout")
-        .arg("--psm")
-        .arg("6")
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let _ = std::fs::remove_dir_all(&dir);
-            if !text.is_empty() {
-                return Some((text, "tesseract".into()));
-            }
+    let mut cmd = Command::new("tesseract");
+    cmd.arg(&img).arg("stdout").arg("--psm").arg("6");
+    if let Some((true, stdout)) = run_command_with_timeout(&mut cmd, SUBPROCESS_TIMEOUT) {
+        let text = String::from_utf8_lossy(&stdout).trim().to_string();
+        if !text.is_empty() {
+            return Some((text, "tesseract".into()));
         }
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
     None
 }
 
@@ -475,5 +553,29 @@ mod tests {
             .extracted_text
             .as_deref()
             .is_some_and(|t| t.contains("Smile Care")));
+    }
+
+    #[test]
+    fn extract_pdf_text_safely_skips_flate_zlib_bomb() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        // 10 MiB of zeros compresses to ~10 KiB, exceeding MAX_PDF_STREAM_DECOMPRESSED (8 MiB).
+        let huge = vec![b'A'; 10 * 1024 * 1024];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&huge).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() < 32 * 1024);
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Filter /FlateDecode >>\nstream\n");
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(b"2 0 obj << /Length 26 >>\nstream\nBT (Safe Page Text) Tj ET\nendstream\nendobj\n%%EOF\n");
+
+        let text = extract_pdf_text(&pdf);
+        assert!(text.contains("Safe Page Text"), "got: {text}");
+        assert!(!text.contains("AAAA"));
     }
 }

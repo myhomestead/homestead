@@ -6,16 +6,183 @@
 //!   and activates `remote_access = "tailscale"` live.
 //! - `POST /v1/homestead/tailscale:disable` turns `tailscale serve` off and returns to `local`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
+use hyper_util::rt::TokioTimer;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::auth::Auth;
-use crate::{ok_json, ApiError, ApiResult, AppState};
+use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 use homestead_core::Error;
+
+/// Default dedicated loopback port for `tailscale serve`, keeping Tailscale
+/// traffic strictly separate from the hub's local loopback listener.
+pub const DEFAULT_PORT: u16 = 8790;
+const MAX_TAILSCALE_VISITORS: usize = 256;
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Request extension marking a request that arrived via the dedicated
+/// Tailscale reverse-proxy listener (never `x-homestead-peer: loopback`).
+#[derive(Clone, Debug)]
+pub struct TailscaleClient(pub String);
+
+/// Configured loopback proxy port for `tailscale serve`.
+pub fn proxy_port(hub: &Hub) -> u16 {
+    hub.store
+        .setting("tailscale_port")
+        .ok()
+        .flatten()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// Validates that a request arriving on the Tailscale proxy port carries a
+/// `Host` matching the configured `tailscale_origin` (or its app origins).
+pub fn allowed_tailscale_host(hub: &Hub, raw_host: &str) -> bool {
+    let Some(bare) = crate::hosts::strip_port(raw_host) else {
+        return false;
+    };
+    let Ok(Some(origin)) = hub.store.setting("tailscale_origin") else {
+        return false;
+    };
+    let Some(base) = crate::hosts::host_from_origin(&origin) else {
+        return false;
+    };
+    crate::hosts::matches_origin_host(&bare, &base)
+}
+
+/// Extracts a stable per-peer rate-limit key from Tailscale reverse-proxy
+/// headers (falling back to `"tailscale"`, never `"127.0.0.1"` / `"local"`).
+fn peer_identity_from_headers(headers: &axum::http::HeaderMap) -> String {
+    if let Some(login) = headers
+        .get("tailscale-user-login")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.bytes().any(|b| b <= 0x20 || b == 0x7f))
+    {
+        return format!("ts:{login}");
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.to_string();
+    }
+    "tailscale".to_string()
+}
+
+/// Starts the dedicated loopback listener that `tailscale serve` proxies into.
+pub fn start(hub: Arc<Hub>, router: axum::Router) {
+    let run = hub.front_door.begin();
+    let port = proxy_port(&hub);
+    hub.front_door.set(json!({
+        "state": "connected",
+        "provider": "tailscale",
+        "port": port,
+    }));
+    tokio::spawn(serve_port_with_stop(hub, router, port, run));
+}
+
+/// Serves Tailscale reverse-proxy traffic on a dedicated loopback port with
+/// bounded concurrency, HTTP header read timeouts, strict `Host` validation,
+/// and `TailscaleClient` provenance tagging.
+pub(crate) async fn serve_port_with_stop(
+    hub: Arc<Hub>,
+    router: axum::Router,
+    port: u16,
+    run: crate::frontdoor::RunControl,
+) {
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            hub.front_door.set(json!({
+                "state": "error",
+                "provider": "tailscale",
+                "error": format!("Tailscale proxy port {port} is taken: {e}"),
+            }));
+            return;
+        }
+    };
+    serve_listener_with_stop(hub, router, listener, run).await;
+}
+
+/// Like [`serve_port_with_stop`], using an already-bound listener (for tests).
+pub(crate) async fn serve_listener_with_stop(
+    hub: Arc<Hub>,
+    router: axum::Router,
+    listener: tokio::net::TcpListener,
+    run: crate::frontdoor::RunControl,
+) {
+    let host_hub = hub.clone();
+    let app = router.layer(axum::middleware::from_fn(
+        move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            let h = host_hub.clone();
+            async move {
+                let raw_host = req
+                    .headers()
+                    .get(axum::http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .or_else(|| req.uri().authority().map(|a| a.as_str()))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !allowed_tailscale_host(&h, &raw_host) {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::MISDIRECTED_REQUEST,
+                        "unexpected Host header for this Tailscale Homestead",
+                    ));
+                }
+                let client = peer_identity_from_headers(req.headers());
+                req.extensions_mut().insert(TailscaleClient(client));
+                next.run(req).await
+            }
+        },
+    ));
+    let sem = Arc::new(Semaphore::new(MAX_TAILSCALE_VISITORS));
+    loop {
+        if run.is_stopping() {
+            break;
+        }
+        let accepted = tokio::select! {
+            _ = run.stop.notified() => break,
+            res = listener.accept() => res,
+        };
+        let Ok((stream, _peer)) = accepted else {
+            continue;
+        };
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let svc_router = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let mut r = svc_router.clone();
+                async move {
+                    let req = req.map(axum::body::Body::new);
+                    tower::ServiceExt::oneshot(&mut r, req).await
+                }
+            });
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HTTP_HEADER_TIMEOUT);
+            let _ = builder.serve_connection(io, service).await;
+        });
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Status {
@@ -164,7 +331,7 @@ pub async fn enable(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
             "Enable MagicDNS and HTTPS certificates in your Tailscale admin console first.".into(),
         )));
     };
-    let port = hub.local_port().unwrap_or(8787);
+    let port = proxy_port(&hub);
     let target = format!("http://127.0.0.1:{port}");
     let out = run_tailscale(&["serve", "--bg", &target])
         .await

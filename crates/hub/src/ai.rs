@@ -42,6 +42,9 @@ use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 
 pub const MAX_BLOBS_PER_REQUEST: usize = 4;
 pub const MAX_AI_BLOB_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_AI_PROMPT_BYTES: usize = 256 * 1024;
+pub const MAX_AI_SYSTEM_BYTES: usize = 32 * 1024;
+pub const MAX_EMBED_CHARS: usize = 8_000;
 pub const SANDBOX_LIVE_CALL_LIMIT: u32 = 5;
 pub const ALLOWED_AI_MIMES: &[&str] = &[
     "image/jpeg",
@@ -939,6 +942,51 @@ fn parse_http_url(url: &str) -> Option<(String, String, String)> {
     Some((connect_addr, authority.to_string(), path.to_string()))
 }
 
+fn has_header_injection(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "HTTP header line exceeded limit",
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            break;
+        }
+        let len = available.len();
+        if total + len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP header line exceeded limit",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+        total += len;
+    }
+    *out = String::from_utf8_lossy(&buf).into_owned();
+    Ok(total)
+}
+
 pub(crate) fn open_http_sse_reader(
     url: &str,
     extra_headers: &[(&str, &str)],
@@ -948,6 +996,14 @@ pub(crate) fn open_http_sse_reader(
     cancel: Option<&StreamCancel>,
 ) -> std::result::Result<Box<dyn BufRead + Send>, AiError> {
     if let Some((connect_addr, host_header, path)) = parse_http_url(url) {
+        if has_header_injection(&path) || has_header_injection(&host_header) {
+            return Err(AiError::InvalidRequest("invalid characters in AI provider URL".into()));
+        }
+        for (k, v) in extra_headers {
+            if has_header_injection(k) || has_header_injection(v) {
+                return Err(AiError::InvalidRequest("invalid characters in AI provider headers".into()));
+            }
+        }
         if cancel.is_some_and(StreamCancel::is_cancelled) {
             return Err(AiError::UpstreamError("stream cancelled".into()));
         }
@@ -983,8 +1039,7 @@ pub(crate) fn open_http_sse_reader(
 
         let mut reader = BufReader::new(tcp);
         let mut status_line = String::new();
-        let n = reader
-            .read_line(&mut status_line)
+        let n = read_line_bounded(&mut reader, &mut status_line, 8 * 1024)
             .map_err(|e| AiError::UpstreamError(format!("AI provider read failed: {e}")))?;
         if n == 0 {
             return Err(AiError::UpstreamError(
@@ -1004,10 +1059,15 @@ pub(crate) fn open_http_sse_reader(
 
         let mut chunked = false;
         let mut header_line = String::new();
+        let mut header_count = 0usize;
         loop {
-            header_line.clear();
-            let k = reader
-                .read_line(&mut header_line)
+            header_count += 1;
+            if header_count > 128 {
+                return Err(AiError::UpstreamError(
+                    "AI provider sent too many response headers".into(),
+                ));
+            }
+            let k = read_line_bounded(&mut reader, &mut header_line, 8 * 1024)
                 .map_err(|e| AiError::UpstreamError(format!("AI provider header read failed: {e}")))?;
             if k == 0 || header_line == "\r\n" || header_line == "\n" {
                 break;
@@ -2059,29 +2119,97 @@ impl AiService {
     /// Computes the caller's live AI capabilities, respecting scopes (`ai:use`,
     /// `ai:vision` + `blobs:read`), per-app `local_only` lock, and remaining daily quota.
     /// Computes an embedding vector using the Homestead's `embed` tier (Task 29),
-    /// respecting `local_only` locks and providing deterministic sandbox stub vectors.
+    /// enforcing `ai:use` scope, `local_only` locks, daily quotas, audit logging,
+    /// and API-key redaction, while providing deterministic sandbox stub vectors.
     pub fn embed_text(
         hub: &Hub,
         principal: &Principal,
         text: &str,
     ) -> std::result::Result<(String, Vec<f32>), AiError> {
+        let started = Instant::now();
+        match principal {
+            Principal::Share { .. }
+            | Principal::Person {
+                role: homestead_core::Role::Guest,
+                ..
+            } => {
+                return Err(AiError::PermissionDenied(
+                    "guests cannot invoke Homestead AI embeddings".into(),
+                ));
+            }
+            Principal::App { .. } if !principal.has_exact_scope("ai:use") => {
+                return Err(AiError::PermissionDenied(format!(
+                    "{} needs the ai:use scope for AI embeddings",
+                    principal.path()
+                )));
+            }
+            _ => {}
+        }
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err(AiError::InvalidRequest("embedding text is empty".into()));
         }
+        let bounded: String = trimmed.chars().take(MAX_EMBED_CHARS).collect();
         if matches!(hub.sandbox_ai_mode(), SandboxAiMode::Stub) {
-            return Ok(("sandbox_stub".into(), stub_embedding_vector(trimmed)));
+            return Ok(("sandbox_stub".into(), stub_embedding_vector(&bounded)));
         }
         let settings = hub.store.ai_settings()?;
         let target = resolve_tier_target_from_store(&settings, &hub.store, "embed", true)?;
-        if let Principal::App { id, .. } = principal {
+        let provider_kind = target.provider_kind();
+        let actor = principal.path();
+        let today = utc_today();
+        let app_quota_id = if let Principal::App { id, .. } = principal {
             let policy = hub.store.app_ai_policy(id)?;
-            if policy.local_only && target.provider_kind() == "cloud" {
+            if policy.local_only && provider_kind == "cloud" {
+                let _ = hub.store.log_ai_access(
+                    &actor,
+                    "embed",
+                    provider_kind,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    "local_only_blocked",
+                );
                 return Err(AiError::LocalOnlyBlocked(
                     "app is restricted to local AI only; cloud embed tier blocked".into(),
                 ));
             }
-        }
+            let is_cloud = provider_kind == "cloud";
+            let call_limit = policy.daily_call_limit.unwrap_or(if is_cloud {
+                settings.default_daily_calls_cloud
+            } else {
+                settings.default_daily_calls_local
+            });
+            let token_limit = if is_cloud {
+                Some(
+                    policy
+                        .daily_token_limit
+                        .unwrap_or(settings.default_daily_tokens_cloud),
+                )
+            } else {
+                policy.daily_token_limit
+            };
+            if let Err(err) =
+                hub.store
+                    .check_and_reserve_ai_quota(id, &today, call_limit, token_limit)
+            {
+                let _ = hub.store.log_ai_access(
+                    &actor,
+                    "embed",
+                    provider_kind,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    "quota_exceeded",
+                );
+                return Err(AiError::QuotaExceeded(err.to_string()));
+            }
+            Some(id.clone())
+        } else {
+            None
+        };
         let (endpoint, model, api_key) = match target {
             ResolvedTarget::Local { base_url, model } => (
                 format!("{}/v1/embeddings", base_url.trim_end_matches('/')),
@@ -2103,12 +2231,26 @@ impl AiService {
             .timeout(Duration::from_secs(20))
             .build();
         let mut req = agent.post(&endpoint).set("Content-Type", "application/json");
-        if let Some(key) = api_key {
+        if let Some(ref key) = api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
-        let resp = req
-            .send_json(json!({ "model": model, "input": trimmed }))
-            .map_err(|e| AiError::UpstreamError(format!("embed request failed: {e}")))?;
+        let resp = match req.send_json(json!({ "model": model, "input": bounded })) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = sanitize_ureq_error(e, api_key.as_deref());
+                let _ = hub.store.log_ai_access(
+                    &actor,
+                    "embed",
+                    provider_kind,
+                    0,
+                    0,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                    "error",
+                );
+                return Err(AiError::UpstreamError(format!("embed request failed: {msg}")));
+            }
+        };
         let val: Value = resp
             .into_json()
             .map_err(|e| AiError::UpstreamError(format!("invalid embed JSON: {e}")))?;
@@ -2134,6 +2276,20 @@ impl AiService {
                 "embed response returned empty vector".into(),
             ));
         }
+        let est_tokens = (bounded.len() as u64).div_ceil(4);
+        if let Some(ref aid) = app_quota_id {
+            let _ = hub.store.add_ai_token_usage(aid, &today, est_tokens, 0);
+        }
+        let _ = hub.store.log_ai_access(
+            &actor,
+            "embed",
+            provider_kind,
+            0,
+            est_tokens,
+            0,
+            started.elapsed().as_millis() as u64,
+            "ok",
+        );
         Ok((model, vec))
     }
 
@@ -2432,6 +2588,22 @@ impl AiService {
             return Err(AiError::InvalidRequest(
                 "prompt or blobs must be provided".into(),
             ));
+        }
+        if req.prompt.len() > MAX_AI_PROMPT_BYTES {
+            return Err(AiError::InvalidRequest(format!(
+                "prompt exceeds maximum size ({} KB)",
+                MAX_AI_PROMPT_BYTES / 1024
+            )));
+        }
+        if req
+            .system
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_AI_SYSTEM_BYTES)
+        {
+            return Err(AiError::InvalidRequest(format!(
+                "system prompt exceeds maximum size ({} KB)",
+                MAX_AI_SYSTEM_BYTES / 1024
+            )));
         }
         if req.max_tokens == Some(0) {
             return Err(AiError::InvalidRequest(

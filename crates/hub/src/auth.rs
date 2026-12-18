@@ -276,11 +276,13 @@ fn find_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// The session cookie's value, if the request carries one.
 ///
-/// Over the public front door (always HTTPS), only `__Host-hs_session` is
-/// accepted so sibling subdomains on a shared relay domain cannot perform
+/// Over HTTPS remote transports (the public front door or Tailscale Serve),
+/// only `__Host-hs_session` is accepted so sibling subdomains cannot perform
 /// `Domain=.example` cookie tossing. Locally/LAN HTTP falls back to `hs_session`.
 pub fn cookie(headers: &HeaderMap) -> Option<&str> {
-    if headers.get("x-homestead-via-front-door").is_some() {
+    if headers.get("x-homestead-via-front-door").is_some()
+        || headers.get("x-homestead-via-tailscale").is_some()
+    {
         return find_cookie(headers, HOST_COOKIE);
     }
     find_cookie(headers, HOST_COOKIE).or_else(|| find_cookie(headers, COOKIE))
@@ -319,6 +321,11 @@ pub(crate) fn require_read(hub: &Hub, headers: &HeaderMap) -> Result<Principal, 
 }
 
 impl Hub {
+    /// True when this hub is an ephemeral in-memory App Studio sandbox.
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
     /// Records the shared handle; called once by the router.
     pub(crate) fn set_shared(self: &std::sync::Arc<Self>) {
         let _ = self.me.set(std::sync::Arc::downgrade(self));
@@ -486,8 +493,14 @@ impl Hub {
                 None
             };
             let target = ts
+                .clone()
                 .unwrap_or_else(|| self.local_origin.lock().expect("local origin lock").clone());
             self.set_origin(&target)?;
+            if ts.is_some() {
+                if let Some((router, _)) = self.runtime_handle.get() {
+                    crate::tailscale::start(self.clone(), router.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -759,10 +772,18 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
 pub async fn update_homestead(
     State(hub): State<AppState>,
     Auth(who): Auth,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
+    if headers.get("x-homestead-via-front-door").is_some()
+        && (body.get("front_door").is_some() || body.get("remote_access").is_some())
+    {
+        return Err(ApiError(Error::PermissionDenied(
+            "front-door and remote-access settings can only be changed on your home network or this computer".into(),
+        )));
+    }
 
     // Validate all supplied fields before writing so invalid requests never partially mutate settings.
     let next_name = match body.get("display_name") {

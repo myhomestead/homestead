@@ -239,7 +239,7 @@ pub async fn set_up(
         parsed.domain
     } else {
         let d = field(&body, "domain")?.trim_end_matches('.').to_lowercase();
-        if !d.contains('.') || d.contains(['/', ':', ' ']) {
+        if !crate::hosts::valid_dns_domain(&d) {
             return Err(ApiError(Error::invalid(
                 "the domain looks like example.com",
             )));

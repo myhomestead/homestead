@@ -98,7 +98,7 @@ pub async fn start_with_apps_dir(
     let origin = front_door
         .as_ref()
         .map(|s| s.origin())
-        .or(tailscale_origin)
+        .or_else(|| tailscale_origin.clone())
         .unwrap_or_else(|| origin.to_string());
     let hub = Hub::new(
         store,
@@ -123,7 +123,7 @@ pub async fn start_with_apps_dir(
     let router = crate::router_shared(hub.clone());
     let cert_dir: std::path::PathBuf = format!("{db}.certs").into();
     hub.configure_front_door_runtime(router.clone(), cert_dir.clone(), local.clone());
-    if front_door.is_some() {
+    if front_door.is_some() || tailscale_origin.is_some() {
         hub.apply_front_door()?;
     }
     let lan_origin = hub.lan_origin();

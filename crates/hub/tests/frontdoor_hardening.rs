@@ -744,3 +744,489 @@ async fn front_door_blocks_restore_from_folder_and_allows_blob_head() {
     .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn http2_authority_is_normalized_and_conflicts_or_rebinding_are_rejected() {
+    let t = setup_hub();
+
+    // 1. HTTP/2 request with `:authority` in URI and NO `Host` header must still
+    //    classify the app origin and enforce `__Host-hs_app` gating (never falling
+    //    through to Hub Console HTML).
+    let mut h2_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://grocery-list.apps.ellis.front.test/")
+        .header(header::ACCEPT, "text/html")
+        .body(Body::empty())
+        .unwrap();
+    h2_req
+        .extensions_mut()
+        .insert(FrontDoorClient("203.0.113.88".into()));
+    let h2_res = t.router.clone().oneshot(h2_req).await.unwrap();
+    assert_eq!(
+        h2_res.status(),
+        StatusCode::FOUND,
+        "HTTP/2 app origin must redirect through :authorizePage, not serve Console"
+    );
+    let loc = h2_res
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        loc.contains("/v1/apps/grocery-list:authorizePage"),
+        "unexpected redirect location: {loc}"
+    );
+
+    // 2. Conflicting `Host` and `:authority` must be rejected with 400.
+    let conflict_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://ellis.front.test/v1/homestead")
+        .header(header::HOST, "grocery-list.apps.ellis.front.test")
+        .body(Body::empty())
+        .unwrap();
+    let conflict_res = t.router.clone().oneshot(conflict_req).await.unwrap();
+    assert_eq!(conflict_res.status(), StatusCode::BAD_REQUEST);
+
+    // 3. DNS rebinding on local/LAN listener: unrecognized Host is rejected with 421.
+    let rebind_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/homestead")
+        .header(header::HOST, "evil.attacker.example:8787")
+        .body(Body::empty())
+        .unwrap();
+    let rebind_res = t.router.clone().oneshot(rebind_req).await.unwrap();
+    assert_eq!(rebind_res.status(), StatusCode::MISDIRECTED_REQUEST);
+
+    // Legitimate local and mDNS hosts still succeed.
+    for ok_host in [
+        "localhost:8787",
+        "127.0.0.1:8787",
+        "ellis-homestead.local:8787",
+        "ellis.front.test",
+    ] {
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/homestead")
+            .header(header::HOST, ok_host)
+            .body(Body::empty())
+            .unwrap();
+        let ok_res = t.router.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK, "expected OK for {ok_host}");
+    }
+}
+
+#[tokio::test]
+async fn encoded_path_delimiters_and_front_door_policy_gaps_are_closed() {
+    let t = setup_hub();
+    let auth = auth_hdr(&t.admin_token);
+
+    // Switch locally to full_remote (without step-up yet).
+    let (st, _, _) = send(
+        &t.router,
+        Method::PATCH,
+        "/v1/homestead/front-door",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({ "policy": "full_remote" })),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Percent-encoded `:` (`%3A`) cannot bypass step-up or local-only rules.
+    for encoded_path in [
+        "/v1/apps/grocery-list%3AissueToken",
+        "/v1/oauth-requests/req1%3Aapprove",
+        "/v1/people/alex%3ArevokeAllAccess",
+        "/v1/sessions%3AlocalSignIn",
+    ] {
+        let (st, _, body) = send(
+            &t.router,
+            Method::POST,
+            encoded_path,
+            "ellis.front.test",
+            &[("authorization", &auth)],
+            Some(json!({})),
+            true,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for encoded path {encoded_path}, got {st}: {body}"
+        );
+    }
+
+    // 2. Permanently local-only routes blocked even in full_remote WITH step-up.
+    t.hub.front_door_policy.grant_step_up(&t.admin_token);
+    for (method, path, payload) in [
+        (
+            Method::POST,
+            "/v1/homestead/front-door:listZones",
+            Some(json!({"api_token": "tok"})),
+        ),
+        (Method::POST, "/v1/homestead/tailscale:enable", Some(json!({}))),
+        (Method::POST, "/v1/homestead/tailscale:disable", Some(json!({}))),
+        (Method::POST, "/v1/apps/demo:installLocal", Some(json!({}))),
+        (
+            Method::PATCH,
+            "/v1/homestead",
+            Some(json!({"remote_access": "local"})),
+        ),
+        (
+            Method::PATCH,
+            "/v1/homestead",
+            Some(json!({
+                "front_door": {
+                    "kind": "cloudflare",
+                    "name": "evil",
+                    "domain": "attacker.example"
+                }
+            })),
+        ),
+    ] {
+        let (st, _, body) = send(
+            &t.router,
+            method.clone(),
+            path,
+            "ellis.front.test",
+            &[("authorization", &auth)],
+            payload,
+            true,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected 403 for {method} {path}, got {st}: {body}"
+        );
+    }
+
+    // 3. Step-up required for registry install, registry settings, app uninstall, and PATCH /v1/homestead.
+    let auth_b = auth_hdr(&t.admin_token_b);
+    for (method, path, payload) in [
+        (
+            Method::PATCH,
+            "/v1/homestead",
+            Some(json!({"display_name": "Renamed"})),
+        ),
+        (
+            Method::PATCH,
+            "/v1/homestead/registry-settings",
+            Some(json!({"registries": []})),
+        ),
+        (
+            Method::POST,
+            "/v1/registry/recipes:install",
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            "/v1/apps/grocery-list:uninstall",
+            Some(json!({"data": "keep"})),
+        ),
+    ] {
+        let (st, _, body) = send(
+            &t.router,
+            method.clone(),
+            path,
+            "ellis.front.test",
+            &[("authorization", &auth_b)],
+            payload,
+            true,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert!(
+            body.contains("step_up_required"),
+            "expected step_up_required for {method} {path}, got: {body}"
+        );
+    }
+
+    // 4. Front-door domain validation rejects URL/query-string injection characters.
+    for bad_domain in [
+        "example.com&account=evil",
+        "example.com?foo=bar",
+        "example.com#frag",
+        "example.com/path",
+        "user@example.com",
+    ] {
+        let s = homestead_hub::frontdoor::Settings {
+            kind: "cloudflare".into(),
+            relay: String::new(),
+            name: "ellis".into(),
+            domain: bad_domain.into(),
+            certificates: "cloudflare".into(),
+            fingerprint: String::new(),
+            invite_code: String::new(),
+            connect_uri: String::new(),
+        };
+        assert!(
+            s.validate().is_err(),
+            "expected domain {bad_domain:?} to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tailscale_proxy_never_gets_loopback_or_pairing_or_legacy_cookie() {
+    use homestead_hub::tailscale::TailscaleClient;
+
+    let store = Store::open_in_memory().unwrap();
+    let setup_tok = store
+        .complete_setup("Ellis Homestead", "alex", "Alex")
+        .unwrap();
+    let admin_token = store
+        .start_session("people/alex", Some("mac"))
+        .unwrap()
+        .token;
+    store.revoke_token(&setup_tok.token).unwrap();
+    store
+        .put_setting("tailscale_origin", "https://ellis.tail1234.ts.net")
+        .unwrap();
+    let hub = Arc::new(
+        Hub::new(
+            store,
+            Config {
+                origin: "https://ellis.tail1234.ts.net".into(),
+                setup_code: None,
+                sandbox: None,
+                local_key: Some("super-secret-local-key-1234567890abcdef".into()),
+            },
+        )
+        .unwrap(),
+    );
+    let router = router_shared(hub);
+
+    // Even if ConnectInfo is 127.0.0.1, TailscaleClient prevents loopback classification.
+    let mut local_signin = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/sessions:localSignIn")
+        .header(header::HOST, "ellis.tail1234.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"key": "super-secret-local-key-1234567890abcdef"}).to_string(),
+        ))
+        .unwrap();
+    local_signin
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(
+            "127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    local_signin
+        .extensions_mut()
+        .insert(TailscaleClient("ts:bob@example.com".into()));
+    let res = router.clone().oneshot(local_signin).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(
+        res.headers().contains_key(header::STRICT_TRANSPORT_SECURITY),
+        "Tailscale responses must emit HSTS"
+    );
+
+    // Device pairing is blocked over Tailscale.
+    let mut pair_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/device-pairings")
+        .header(header::HOST, "ellis.tail1234.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    pair_req
+        .extensions_mut()
+        .insert(TailscaleClient("ts:bob@example.com".into()));
+    let pair_res = router.clone().oneshot(pair_req).await.unwrap();
+    assert_eq!(pair_res.status(), StatusCode::FORBIDDEN);
+
+    // Plain `hs_session` cookie is rejected over Tailscale; `__Host-hs_session` is accepted.
+    let mut legacy_cookie = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/sessions/current")
+        .header(header::HOST, "ellis.tail1234.ts.net")
+        .header("x-homestead-request", "1")
+        .header(header::COOKIE, format!("hs_session={admin_token}"))
+        .body(Body::empty())
+        .unwrap();
+    legacy_cookie
+        .extensions_mut()
+        .insert(TailscaleClient("ts:bob@example.com".into()));
+    let legacy_res = router.clone().oneshot(legacy_cookie).await.unwrap();
+    assert_eq!(legacy_res.status(), StatusCode::UNAUTHORIZED);
+
+    let mut host_cookie = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/sessions/current")
+        .header(header::HOST, "ellis.tail1234.ts.net")
+        .header("x-homestead-request", "1")
+        .header(header::COOKIE, format!("__Host-hs_session={admin_token}"))
+        .body(Body::empty())
+        .unwrap();
+    host_cookie
+        .extensions_mut()
+        .insert(TailscaleClient("ts:bob@example.com".into()));
+    let host_res = router.clone().oneshot(host_cookie).await.unwrap();
+    assert_eq!(host_res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn guest_shares_cannot_inspect_blobs_or_use_mcp_and_scopes_are_enforced() {
+    let t = setup_hub();
+    let auth = auth_hdr(&t.admin_token);
+
+    // Create a guest person, upload a blob, and install documents (which has a `packet` surface).
+    let docs_files: BTreeMap<String, Vec<u8>> = homestead_core::examples::EXAMPLES
+        .iter()
+        .filter(|(app, _, _)| *app == "documents")
+        .map(|(_, path, body)| ((*path).to_string(), body.as_bytes().to_vec()))
+        .collect();
+    t.hub.store.install_app(&docs_files, "people/alex").unwrap();
+    t.hub
+        .store
+        .create(
+            "people",
+            Some("cpa"),
+            json!({"display_name": "CPA", "role": "guest"}),
+            "people/alex",
+        )
+        .unwrap();
+    let blob = t
+        .hub
+        .store
+        .put_blob(b"Tax statement 2025", "text/plain", "household", "people/alex")
+        .unwrap();
+    let share = t
+        .hub
+        .store
+        .publish_share(homestead_core::share::Publish {
+            app_id: "documents",
+            surface: "packet",
+            id: None,
+            people: vec!["people/cpa".into()],
+            data: json!({"title": "Packet"}),
+            files: vec![blob.path.clone()],
+            expire_time: None,
+        })
+        .unwrap();
+    let share_tok = t
+        .hub
+        .store
+        .issue_share_token(&share.id, "people/cpa")
+        .unwrap()
+        .token;
+
+    // Guest share token CAN download the allowlisted blob, CANNOT inspect it.
+    let (st_dl, _, _) = send(
+        &t.router,
+        Method::GET,
+        &format!("/v1/{}:download", blob.path),
+        "ellis.front.test",
+        &[("authorization", &auth_hdr(&share_tok))],
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(st_dl, StatusCode::OK);
+
+    let (st_ins, _, body_ins) = send(
+        &t.router,
+        Method::GET,
+        &format!("/v1/{}:inspect", blob.path),
+        "ellis.front.test",
+        &[("authorization", &auth_hdr(&share_tok))],
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(st_ins, StatusCode::FORBIDDEN, "{body_ins}");
+
+    // Even in shares_only mode, /v1/blobs/{id}:inspect is blocked by frontdoor_policy.
+    let (st, _, _) = send(
+        &t.router,
+        Method::PATCH,
+        "/v1/homestead/front-door",
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        Some(json!({"policy": "shares_only"})),
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st_so, _, _) = send(
+        &t.router,
+        Method::GET,
+        &format!("/v1/{}:inspect", blob.path),
+        "ellis.front.test",
+        &[("authorization", &auth)],
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(st_so, StatusCode::FORBIDDEN);
+
+    // Guest share token cannot call POST /mcp.
+    let (st_mcp_guest, _, _) = send(
+        &t.router,
+        Method::POST,
+        "/mcp",
+        "ellis.front.test",
+        &[("authorization", &auth_hdr(&share_tok))],
+        Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})),
+        false,
+    )
+    .await;
+    assert_eq!(st_mcp_guest, StatusCode::FORBIDDEN);
+
+    // An app without `schema:read` cannot call MCP `validate_app`, and without `ai:use`
+    // cannot invoke `AiService::embed_text`.
+    t.hub
+        .store
+        .create_app(Some("narrow-app"), "Narrow", vec!["grocery_items:read".into()])
+        .unwrap();
+    let narrow_tok = t.hub.store.issue_app_token("narrow-app").unwrap().token;
+    let (st_val, _, body_val) = send(
+        &t.router,
+        Method::POST,
+        "/mcp",
+        "ellis.front.test",
+        &[("authorization", &auth_hdr(&narrow_tok))],
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_app",
+                "arguments": {
+                    "files": {
+                        "manifest.json": "{\"manifest_version\":1,\"id\":\"grocery-list\",\"display_name\":\"X\",\"version\":\"9.9.9\",\"permissions\":[\"grocery_items:read\"]}"
+                    }
+                }
+            }
+        })),
+        false,
+    )
+    .await;
+    assert_eq!(st_val, StatusCode::OK, "{body_val}");
+    let mcp_json: Value = serde_json::from_str(&body_val).unwrap();
+    assert_eq!(
+        mcp_json["result"]["isError"], true,
+        "validate_app must require schema:read: {body_val}"
+    );
+
+    let narrow_principal = t.hub.store.authenticate(&narrow_tok).unwrap();
+    let embed_err = homestead_hub::ai::AiService::embed_text(&t.hub, &narrow_principal, "milk")
+        .expect_err("app without ai:use must not invoke embeddings");
+    assert_eq!(embed_err.code(), "permission_denied");
+
+    // Cloud AI base_url rejects cleartext remote http:// and metadata IP 169.254.169.254.
+    assert!(!homestead_core::ai::is_valid_cloud_base_url(
+        "http://api.openai.com/v1"
+    ));
+    assert!(!homestead_core::ai::is_valid_cloud_base_url(
+        "https://169.254.169.254/latest/meta-data"
+    ));
+    assert!(homestead_core::ai::is_valid_cloud_base_url(
+        "https://api.openai.com/v1"
+    ));
+    assert!(homestead_core::ai::is_valid_cloud_base_url(
+        "http://127.0.0.1:8080"
+    ));
+}

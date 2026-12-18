@@ -98,6 +98,13 @@ pub struct Limits {
     pub max_active_connections: usize,
     /// Global cap on concurrent in-flight handshakes on the hub port.
     pub max_hub_handshakes: usize,
+    /// Per-IP cap on concurrent in-flight handshakes on the hub port (prevents
+    /// one source IP from starving `max_hub_handshakes` across a shared relay).
+    pub max_hub_handshakes_per_ip: usize,
+    /// New connections allowed from one source IP per minute on the hub port.
+    pub max_hub_conns_per_ip_per_minute: usize,
+    /// Maximum total claimed names in an open relay registry.
+    pub max_registry_names: usize,
     /// Concurrent active visitor connections allowed from one source IP.
     pub max_conns_per_ip: usize,
     /// New public connections allowed from one source IP per minute.
@@ -120,6 +127,9 @@ impl Default for Limits {
             max_pending_per_ip: 32,
             max_active_connections: 1024,
             max_hub_handshakes: 64,
+            max_hub_handshakes_per_ip: 16,
+            max_hub_conns_per_ip_per_minute: 600,
+            max_registry_names: 10_000,
             max_conns_per_ip: 64,
             max_conns_per_ip_per_minute: 300,
             max_hub_failures_per_ip_per_minute: 20,
@@ -558,7 +568,9 @@ pub struct Relay {
     active_sem: Arc<Semaphore>,
     hub_handshake_sem: Arc<Semaphore>,
     ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    hub_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     visitor_rates: Arc<RateLimiter>,
+    hub_conn_rates: Arc<RateLimiter>,
     hub_fail_rates: Arc<RateLimiter>,
 }
 
@@ -594,7 +606,9 @@ impl Relay {
             active_sem,
             hub_handshake_sem,
             ip_counts: Arc::default(),
+            hub_ip_counts: Arc::default(),
             visitor_rates: Arc::default(),
+            hub_conn_rates: Arc::default(),
             hub_fail_rates: Arc::default(),
         })
     }
@@ -644,12 +658,26 @@ impl Relay {
             ) {
                 continue;
             }
+            if !self.hub_conn_rates.allow(
+                peer.ip(),
+                self.config.limits.max_hub_conns_per_ip_per_minute,
+                RATE_WINDOW,
+            ) {
+                continue;
+            }
+            let Some(ip_guard) = IpGuard::try_acquire(
+                &self.hub_ip_counts,
+                peer.ip(),
+                self.config.limits.max_hub_handshakes_per_ip.max(1),
+            ) else {
+                continue;
+            };
             let Ok(permit) = self.hub_handshake_sem.clone().try_acquire_owned() else {
                 continue;
             };
             let relay = self.clone();
             tokio::spawn(async move {
-                let _ = relay.hub_connection(stream, peer, permit).await;
+                let _ = relay.hub_connection(stream, peer, permit, ip_guard).await;
             });
         }
     }
@@ -850,6 +878,7 @@ impl Relay {
         stream: TcpStream,
         peer: SocketAddr,
         handshake_permit: OwnedSemaphorePermit,
+        handshake_ip_guard: IpGuard,
     ) -> std::io::Result<()> {
         let _ = stream.set_nodelay(true);
         let hs = self.config.limits.hub_handshake;
@@ -888,6 +917,7 @@ impl Relay {
                 return Ok(());
             };
             drop(handshake_permit);
+            drop(handshake_ip_guard);
             let header = json!({"client": p.client.to_string(), "port": p.port});
             tokio::time::timeout(hs, async {
                 write.write_all(format!("{header}\n").as_bytes()).await?;
@@ -970,6 +1000,7 @@ impl Relay {
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ok timeout"))??;
         drop(handshake_permit);
+        drop(handshake_ip_guard);
 
         // Read pongs and track liveness; notice when the hub goes away.
         let last_pong = Arc::new(Mutex::new(Instant::now()));
@@ -1076,6 +1107,9 @@ impl Relay {
                                 .into(),
                         );
                     }
+                }
+                if registry.len() >= self.config.limits.max_registry_names {
+                    return Err("this front door is full and cannot accept new names".into());
                 }
                 registry.insert(name.clone(), public);
                 let text = serde_json::to_string_pretty(&*registry).expect("json");
@@ -1221,21 +1255,27 @@ pub async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>) -> std::io::R
         }
         match buf.iter().position(|&b| b == b'\n') {
             Some(i) => {
+                if line.len() + i > MAX_LINE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "line too long",
+                    ));
+                }
                 line.extend_from_slice(&buf[..i]);
                 r.consume(i + 1);
                 break;
             }
             None => {
                 let n = buf.len();
+                if line.len() + n > MAX_LINE {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "line too long",
+                    ));
+                }
                 line.extend_from_slice(buf);
                 r.consume(n);
             }
-        }
-        if line.len() > MAX_LINE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "line too long",
-            ));
         }
     }
     serde_json::from_slice(&line)
@@ -1679,5 +1719,75 @@ mod tests {
             .unwrap();
         let err = res.expect_err("expected idle timeout error");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn read_line_strictly_enforces_max_line_even_with_newline_in_first_chunk() {
+        let mut oversized = vec![b' '; MAX_LINE + 1];
+        oversized.push(b'\n');
+        let mut reader = BufReader::new(std::io::Cursor::new(oversized));
+        let err = read_line(&mut reader)
+            .await
+            .expect_err("expected oversized line to fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn open_registry_respects_max_registry_names_limit() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let dir = std::env::temp_dir().join(format!("hs-relay-cap-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::simple("front.test", dir.join("names.json"));
+        cfg.limits.max_registry_names = 1;
+        let r = Relay::new(cfg).unwrap();
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let pk = b64(key.verifying_key().as_bytes());
+        let ch = "ch1";
+        let sig1 = b64(&key.sign(signed_message(ch, "first").as_bytes()).to_bytes());
+        let sig2 = b64(&key.sign(signed_message(ch, "second").as_bytes()).to_bytes());
+
+        assert_eq!(
+            r.check_claim(ch, &json!({"name": "first", "public_key": pk, "signature": sig1}))
+                .unwrap(),
+            "first"
+        );
+        // Second new name fails once registry reaches max_registry_names.
+        assert!(r
+            .check_claim(ch, &json!({"name": "second", "public_key": pk, "signature": sig2}))
+            .is_err());
+        // Reconnecting with the existing name still succeeds.
+        assert_eq!(
+            r.check_claim(ch, &json!({"name": "first", "public_key": pk, "signature": sig1}))
+                .unwrap(),
+            "first"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hub_port_per_ip_handshake_cap_prevents_global_starvation() {
+        let dir = std::env::temp_dir().join(format!("hs-relay-ipcap-{}", random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::simple("front.test", dir.join("names.json"));
+        cfg.limits.max_hub_handshakes = 4;
+        cfg.limits.max_hub_handshakes_per_ip = 2;
+        cfg.limits.hub_handshake = Duration::from_millis(200);
+        let relay = Relay::new(cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(relay.clone().serve_hubs(listener));
+
+        // Open 3 silent sockets from 127.0.0.1; at most 2 acquire hub handshake permits,
+        // leaving 2 global permits available for other IPs.
+        let _s1 = TcpStream::connect(addr).await.unwrap();
+        let _s2 = TcpStream::connect(addr).await.unwrap();
+        let _s3 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            relay.hub_handshake_sem.available_permits() >= 2,
+            "single IP must not starve global hub_handshake_sem (available: {})",
+            relay.hub_handshake_sem.available_permits()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
