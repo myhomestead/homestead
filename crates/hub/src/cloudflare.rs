@@ -31,6 +31,8 @@ use crate::Hub;
 const DEFAULT_API: &str = "https://api.cloudflare.com/client/v4";
 /// Where `cloudflared` delivers requests on this computer.
 pub const DEFAULT_PORT: u16 = 8789;
+const MAX_TUNNEL_VISITORS: usize = 256;
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct State {
@@ -416,6 +418,7 @@ async fn serve_port_with_stop(
                     .headers()
                     .get(axum::http::header::HOST)
                     .and_then(|v| v.to_str().ok())
+                    .or_else(|| req.uri().authority().map(|a| a.as_str()))
                     .unwrap_or("")
                     .trim()
                     .to_string();
@@ -437,13 +440,44 @@ async fn serve_port_with_stop(
             }
         },
     ));
-    let _ = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            if !run.is_stopping() {
-                run.stop.notified().await;
-            }
-        })
-        .await;
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_TUNNEL_VISITORS));
+    loop {
+        if run.is_stopping() {
+            break;
+        }
+        let accepted = tokio::select! {
+            _ = run.stop.notified() => break,
+            res = listener.accept() => res,
+        };
+        let Ok((stream, _peer)) = accepted else {
+            continue;
+        };
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let svc_router = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let service = hyper::service::service_fn(
+                move |req: hyper::Request<hyper::body::Incoming>| {
+                    let mut r = svc_router.clone();
+                    async move {
+                        let req = req.map(axum::body::Body::new);
+                        tower::ServiceExt::oneshot(&mut r, req).await
+                    }
+                },
+            );
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            builder
+                .http1()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HTTP_HEADER_TIMEOUT);
+            let _ = builder.serve_connection(io, service).await;
+        });
+    }
 }
 
 /// Where `cloudflared` is: the `cloudflared_path` setting, beside the hub

@@ -327,12 +327,19 @@ async fn forward(router: Router, mut req: Request, path: &str, host: Option<Stri
         .extensions()
         .get::<crate::frontdoor::FrontDoorSni>()
         .cloned();
+    let ts_client = req
+        .extensions()
+        .get::<crate::tailscale::TailscaleClient>()
+        .cloned();
     req.extensions_mut().clear();
     if let Some(c) = fd_client {
         req.extensions_mut().insert(c);
     }
     if let Some(s) = fd_sni {
         req.extensions_mut().insert(s);
+    }
+    if let Some(t) = ts_client {
+        req.extensions_mut().insert(t);
     }
     let query = req
         .uri()

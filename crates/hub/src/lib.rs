@@ -309,7 +309,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             hub.clone(),
             frontdoor_policy::enforce,
         ))
-        .layer(axum::middleware::from_fn(mark_peer))
+        .layer(axum::middleware::from_fn_with_state(
+            hub.clone(),
+            mark_peer,
+        ))
         .with_state(hub)
 }
 
@@ -348,33 +351,75 @@ fn client_ip_bucket(raw: &str) -> Option<String> {
     })
 }
 
-/// Replaces any `X-Homestead-Peer` and `X-Homestead-Client-Ip` headers a client
-/// sent with the truth: `loopback` when the connection comes from this computer,
-/// and the trusted remote IP bucket for rate limiting.
-async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+/// Normalizes `Host` / HTTP/2 `:authority`, rejects encoded path delimiters,
+/// enforces TLS SNI and local/LAN `Host` allowlisting, and replaces spoofable
+/// provenance headers (`X-Homestead-Peer`, `X-Homestead-Client-Ip`,
+/// `X-Homestead-Via-Front-Door`, `X-Homestead-Via-Tailscale`) with server truth.
+async fn mark_peer(
+    State(hub): State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     req.headers_mut().remove("x-homestead-peer");
     req.headers_mut().remove("x-homestead-client-ip");
     req.headers_mut().remove("x-homestead-via-front-door");
-    // Enforce TLS SNI == HTTP Host on front-door TLS connections (RFC 9110 §15.5.21).
+    req.headers_mut().remove("x-homestead-via-tailscale");
+
+    // 1. Canonicalize HTTP/2 `:authority` and HTTP/1.1 `Host` into a single `Host` header.
+    let host_headers: Vec<&HeaderValue> = req.headers().get_all(header::HOST).iter().collect();
+    if host_headers.len() > 1 {
+        return (StatusCode::BAD_REQUEST, "Multiple Host headers").into_response();
+    }
+    let header_host = match host_headers.first() {
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s.trim().to_string()),
+            Err(_) => return (StatusCode::BAD_REQUEST, "Invalid Host header").into_response(),
+        },
+        None => None,
+    };
+    let uri_authority = req.uri().authority().map(|a| a.as_str().trim().to_string());
+    let canonical_host = match (header_host, uri_authority) {
+        (Some(h), Some(a)) => {
+            if !h.eq_ignore_ascii_case(&a) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Host header conflicts with :authority",
+                )
+                    .into_response();
+            }
+            Some(h)
+        }
+        (Some(h), None) => Some(h),
+        (None, Some(a)) => {
+            let Ok(hv) = HeaderValue::from_str(&a) else {
+                return (StatusCode::BAD_REQUEST, "Invalid :authority").into_response();
+            };
+            req.headers_mut().insert(header::HOST, hv);
+            Some(a)
+        }
+        (None, None) => None,
+    };
+
+    // 2. Reject percent-encoded path/method delimiters (`%3A`, `%2F`, `%5C`, `%2E`, `%00`)
+    //    before any policy or Axum route matching runs.
+    if crate::hosts::has_encoded_path_delimiter(req.uri().path()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Encoded path delimiters are not allowed",
+        )
+            .into_response();
+    }
+
+    // 3. Enforce TLS SNI == HTTP Host on front-door TLS connections (RFC 9110 §15.5.21).
     if let Some(expected_sni) = req
         .extensions()
         .get::<frontdoor::FrontDoorSni>()
         .map(|s| s.0.clone())
     {
-        let raw_host = req
-            .headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| req.uri().authority().map(|a| a.as_str()))
-            .unwrap_or("")
-            .trim();
-        let req_host = match raw_host.split_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => h,
-            Some(_) => "",
-            None => raw_host,
-        }
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        let req_host = canonical_host
+            .as_deref()
+            .and_then(crate::hosts::strip_port)
+            .unwrap_or_default();
         if req_host.is_empty() || req_host != expected_sni {
             return (
                 StatusCode::MISDIRECTED_REQUEST,
@@ -383,7 +428,9 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
                 .into_response();
         }
     }
-    // Through the front door is never "this computer", whatever the relay says.
+
+    // 4. Stamp trusted transport provenance. Through the front door or Tailscale
+    //    proxy is never "this computer" (`loopback`).
     let front_door_ip = req
         .extensions()
         .get::<frontdoor::FrontDoorClient>()
@@ -393,11 +440,37 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
         req.headers_mut()
             .insert("x-homestead-via-front-door", HeaderValue::from_static("1"));
     }
+    let tailscale_client = req
+        .extensions()
+        .get::<tailscale::TailscaleClient>()
+        .map(|c| c.0.clone());
+    let via_tailscale = !via_front_door && tailscale_client.is_some();
+    if via_tailscale {
+        req.headers_mut()
+            .insert("x-homestead-via-tailscale", HeaderValue::from_static("1"));
+    }
+
     let connect_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
-    let loopback = !via_front_door && connect_ip.is_some_and(|c| c.ip().is_loopback());
+
+    // 5. Enforce strict local/LAN `Host` allowlisting against DNS rebinding attacks.
+    //    (Real TCP HTTP/1.1 requests missing `Host` are already rejected by hyper.)
+    if !via_front_door && !via_tailscale {
+        if let Some(h) = canonical_host.as_deref() {
+            if !crate::hosts::allowed_local_host(&hub, h) {
+                return (
+                    StatusCode::MISDIRECTED_REQUEST,
+                    "Host header is not allowed for this Homestead",
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let loopback =
+        !via_front_door && !via_tailscale && connect_ip.is_some_and(|c| c.ip().is_loopback());
     if loopback {
         req.headers_mut()
             .insert("x-homestead-peer", HeaderValue::from_static("loopback"));
@@ -405,6 +478,11 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
     let ip_bucket = front_door_ip
         .as_deref()
         .and_then(client_ip_bucket)
+        .or_else(|| {
+            tailscale_client.as_deref().map(|raw| {
+                client_ip_bucket(raw).unwrap_or_else(|| raw.to_string())
+            })
+        })
         .or_else(|| connect_ip.and_then(|c| client_ip_bucket(&c.to_string())));
     if let Some(bucket) = ip_bucket {
         if let Ok(val) = HeaderValue::from_str(&bucket) {
@@ -412,7 +490,7 @@ async fn mark_peer(mut req: axum::extract::Request, next: axum::middleware::Next
         }
     }
     let mut res = next.run(req).await;
-    if via_front_door {
+    if via_front_door || via_tailscale {
         res.headers_mut().insert(
             header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
