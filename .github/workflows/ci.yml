@@ -92,8 +92,8 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
 
-      - name: Build homestead-hub (debug)
-        run: cargo build -p homestead-hub
+      - name: Build homestead (debug)
+        run: cargo build -p homestead-cli --bin homestead
 
       - name: Build macOS desktop package
         run: swift build --package-path desktop-macos

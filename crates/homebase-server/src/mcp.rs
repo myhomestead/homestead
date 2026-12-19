@@ -10,18 +10,24 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "apps")]
 use axum::body::{to_bytes, Body};
 use axum::extract::State;
-use axum::http::{header, HeaderMap, Request, StatusCode};
+#[cfg(feature = "apps")]
+use axum::http::Request;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use homestead_core::{Access, Error, ListParams, Principal, Resource, Result};
 use serde_json::{json, Value};
+#[cfg(feature = "apps")]
 use tower::ServiceExt;
 
 use crate::auth::require;
-use crate::{ops, sandboxes, AppState, Hub};
+#[cfg(feature = "apps")]
+use crate::sandboxes;
+use crate::{ops, AppState, Hub};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DOCS: &str = include_str!("../../../docs/apps.md");
@@ -146,14 +152,6 @@ pub(crate) fn homebase_tools() -> Value {
         }
     }
     list
-}
-
-pub(crate) fn tools_for_edition(edition: homestead_core::Edition) -> Value {
-    if edition.has_apps() {
-        tools()
-    } else {
-        homebase_tools()
-    }
 }
 
 pub(crate) fn tools() -> Value {
@@ -463,7 +461,7 @@ pub async fn handle(
                 .find(|v| *v == asked)
                 .unwrap_or(PROTOCOL_VERSIONS[0]);
             proto = version;
-            let (server_info, instructions) = if hub.edition().has_apps() {
+            let (server_info, instructions) = if hub.has_apps() {
                 (
                     json!({"name": "homestead", "title": "Homestead", "version": env!("CARGO_PKG_VERSION")}),
                     INSTRUCTIONS,
@@ -489,7 +487,14 @@ pub async fn handle(
             )
         }
         "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, json!({"tools": tools_for_edition(hub.edition())})),
+        "tools/list" => {
+            let tools_list = if hub.has_apps() {
+                tools()
+            } else {
+                homebase_tools()
+            };
+            rpc_ok(id, json!({"tools": tools_list}))
+        }
         "resources/list" => rpc_ok(id, json!({"resources": resources()})),
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
@@ -540,6 +545,7 @@ fn s<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
 }
 
 /// Text files plus optional base64 files, as the API's bundle format.
+#[cfg(feature = "apps")]
 fn bundle_body(args: &Value) -> Result<Value> {
     let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let mut files = serde_json::Map::new();
@@ -574,6 +580,7 @@ fn require_scope(who: &Principal, scope: &str) -> Result<()> {
 }
 
 /// Sends a request to a sandbox's API as its admin.
+#[cfg(feature = "apps")]
 async fn sandbox_request(
     hub: &Hub,
     who: &Principal,
@@ -597,6 +604,7 @@ async fn sandbox_request(
 
 /// Like `sandbox_request`, optionally as one of the sandbox's people
 /// (`people/sam`) and with extra headers such as `If-Match`.
+#[cfg(feature = "apps")]
 #[allow(clippy::too_many_arguments)]
 async fn sandbox_request_as(
     hub: &Hub,
@@ -651,7 +659,7 @@ async fn sandbox_request_as(
 }
 
 pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
-    if !hub.edition().has_apps()
+    if !hub.has_apps()
         && matches!(
             name,
             "read_docs"
@@ -1001,12 +1009,14 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 json!({"results": page.results.iter().map(Resource::to_json).collect::<Vec<_>>(), "next_page_token": page.next_page_token}),
             )
         }
+        #[cfg(feature = "apps")]
         "validate_app" => {
             require_scope(who, "schema:read")?;
             let files = homestead_core::app::decode_files(&bundle_body(args)?)?;
             serde_json::to_value(hub.store.preview_install(&files)?)
                 .map_err(|e| Error::Internal(e.to_string()))
         }
+        #[cfg(feature = "apps")]
         "create_sandbox" => {
             let copy = args
                 .get("copy_apps")
@@ -1029,6 +1039,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }
             Ok(out)
         }
+        #[cfg(feature = "apps")]
         "sandbox_install" => {
             let sandbox = s(args, "sandbox")?;
             let (status, body) = sandbox_request(
@@ -1053,6 +1064,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }
             Ok(out)
         }
+        #[cfg(feature = "apps")]
         "get_app_files" => {
             require_scope(who, "schema:read")?;
             let raw_app = s(args, "app")?;
@@ -1080,6 +1092,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }
             Ok(out)
         }
+        #[cfg(feature = "apps")]
         "list_registry_apps" => {
             require_scope(who, "schema:read")?;
             let (sources, catalog) = crate::registry::load_catalog(hub)
@@ -1110,6 +1123,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 "apps": apps,
             }))
         }
+        #[cfg(feature = "apps")]
         "get_registry_app_files" => {
             require_scope(who, "schema:read")?;
             let id = s(args, "id")?;
@@ -1127,6 +1141,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }
             Ok(out)
         }
+        #[cfg(feature = "apps")]
         "sandbox_patch_files" => {
             let sandbox = s(args, "sandbox")?;
             let raw_app = s(args, "app")?;
@@ -1219,6 +1234,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }
             Ok(out)
         }
+        #[cfg(feature = "apps")]
         "sandbox_run_handler" => {
             let sandbox = s(args, "sandbox")?;
             let body = json!({"handler": s(args, "handler")?, "input": args.get("input").cloned().unwrap_or(Value::Null)});
@@ -1233,6 +1249,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             .await?;
             Ok(run)
         }
+        #[cfg(feature = "apps")]
         "sandbox_call" => {
             let method = s(args, "method")?.to_ascii_uppercase();
             if !matches!(method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
@@ -1257,6 +1274,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             .await?;
             Ok(json!({"status": status, "body": body}))
         }
+        #[cfg(feature = "apps")]
         "sandbox_preview" => {
             let sandbox = s(args, "sandbox")?;
             let app = s(args, "app")?;
@@ -1299,6 +1317,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     .unwrap_or_else(|_| format!("{}/", hub.origin())),
             }))
         }
+        #[cfg(feature = "apps")]
         "sandbox_open_share" => {
             let sandbox = s(args, "sandbox")?;
             let share = s(args, "share")?;
@@ -1331,6 +1350,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
     }
 }
 
+#[cfg(feature = "apps")]
 fn encode_bundle_files(
     files: &homestead_core::app::Files,
 ) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
@@ -1352,6 +1372,7 @@ fn encode_bundle_files(
     (text, bin)
 }
 
+#[cfg(feature = "apps")]
 fn bump_semver_patch(v: &str) -> String {
     let (maj, min, pat) = homestead_core::app::version_key(v);
     format!("{maj}.{min}.{}", pat.saturating_add(1))
@@ -1359,6 +1380,7 @@ fn bump_semver_patch(v: &str) -> String {
 
 /// A preview link that signs the page in as the sandbox's admin (or a chosen
 /// sandbox person), so it works in a browser straight away.
+#[cfg(feature = "apps")]
 fn signed_preview(
     hub: &Hub,
     who: &Principal,
@@ -1369,6 +1391,7 @@ fn signed_preview(
     signed_preview_as(hub, who, sandbox, app, path, None)
 }
 
+#[cfg(feature = "apps")]
 pub(crate) fn signed_preview_as(
     hub: &Hub,
     who: &Principal,

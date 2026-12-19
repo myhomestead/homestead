@@ -16,7 +16,7 @@ API say "hub" and "relay."
 
 ## Parts
 
-1. **Hub (`crates/hub`).** A background service on a Mac, Windows, or Linux
+1. **Server (`crates/homebase-server` + `crates/homestead-apps`, embedded in `homestead` and `homebase`).** A background service on a Mac, Windows, or Linux
    computer. It holds the household SQLite database, manages dynamic
    collections, runs zero-network QuickJS handlers, serves isolated offline-first
    web apps and the React admin console, and exposes the AEP HTTP and MCP APIs.

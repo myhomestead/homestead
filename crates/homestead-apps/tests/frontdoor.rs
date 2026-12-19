@@ -149,7 +149,7 @@ async fn visitors_reach_the_hub_through_the_front_door() {
             .unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+    let running = homestead_apps::serve::start(&db, listener, "http://localhost:8787")
         .await
         .unwrap();
     assert_eq!(running.origin, "https://ellis.front.test");
@@ -326,7 +326,7 @@ async fn hub_refuses_relay_with_wrong_fingerprint() {
             .unwrap();
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+    let running = homestead_apps::serve::start(&db, listener, "http://localhost:8787")
         .await
         .unwrap();
 
@@ -476,9 +476,9 @@ async fn hub_auth_rate_limit_is_isolated_per_client_ip() {
     store
         .complete_setup("Ellis Homestead", "alex", "Alex")
         .unwrap();
-    let hub = homestead_hub::Hub::new(
+    let hub = homestead_apps::Hub::new(
         store,
-        homestead_hub::Config {
+        homestead_apps::Config {
             origin: "https://ellis.front.test".into(),
             setup_code: None,
             sandbox: None,
@@ -486,7 +486,7 @@ async fn hub_auth_rate_limit_is_isolated_per_client_ip() {
         },
     )
     .unwrap();
-    let router = homestead_hub::router(hub);
+    let router = homestead_apps::router(hub);
 
     async fn send(router: axum::Router, ip: &str) -> axum::http::StatusCode {
         let mut req = axum::http::Request::builder()
@@ -496,7 +496,7 @@ async fn hub_auth_rate_limit_is_isolated_per_client_ip() {
             .body(axum::body::Body::from(r#"{"person":"people/alex"}"#))
             .unwrap();
         req.extensions_mut()
-            .insert(homestead_hub::frontdoor::FrontDoorClient(format!(
+            .insert(homestead_apps::frontdoor::FrontDoorClient(format!(
                 "{ip}:50000"
             )));
         router.oneshot(req).await.unwrap().status()
@@ -547,7 +547,7 @@ async fn shared_front_door_connects_live_with_one_paste_uri_and_invite_code() {
             .token
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+    let running = homestead_apps::serve::start(&db, listener, "http://localhost:8787")
         .await
         .unwrap();
 
@@ -729,7 +729,7 @@ async fn front_door_security_audit_hardening() {
             .token
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let running = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+    let running = homestead_apps::serve::start(&db, listener, "http://localhost:8787")
         .await
         .unwrap();
 

@@ -1,0 +1,175 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Config {
+    pub hub: String,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+}
+
+pub fn config_path() -> PathBuf {
+    let base = std::env::var_os("HOMESTEAD_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("homestead"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".homestead"));
+    base.join("config.json")
+}
+
+pub fn load_config() -> Result<Config> {
+    let path = config_path();
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| "not logged in; run `homebase login --hub <url> --token <token>`".to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("{} is broken: {e}", path.display()))
+}
+
+pub fn save_config(c: &Config) -> Result<PathBuf> {
+    let path = config_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(c).expect("json"))
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+pub struct Client {
+    pub base: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    pub fn from_config(c: Config) -> Client {
+        Client {
+            base: c.hub.trim_end_matches('/').to_string(),
+            token: c.token,
+            agent: ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(60))
+                .build(),
+        }
+    }
+
+    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+        let req = self
+            .agent
+            .request(method, &url)
+            .set("authorization", &format!("Bearer {}", self.token));
+        let res = match body {
+            Some(b) => req.send_json(b),
+            None => req.call(),
+        };
+        match res {
+            Ok(resp) => resp
+                .into_json::<Value>()
+                .map_err(|e| format!("invalid JSON response: {e}")),
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                let detail = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("detail").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or(text);
+                Err(format!("HTTP {code}: {detail}"))
+            }
+            Err(ureq::Error::Transport(e)) => Err(format!("could not reach {}: {e}", self.base)),
+        }
+    }
+
+    pub fn call_text(&self, method: &str, path: &str) -> Result<String> {
+        let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+        let res = self
+            .agent
+            .request(method, &url)
+            .set("authorization", &format!("Bearer {}", self.token))
+            .call();
+        match res {
+            Ok(resp) => resp
+                .into_string()
+                .map_err(|e| format!("failed to read response: {e}")),
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                let detail = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("detail").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or(text);
+                Err(format!("HTTP {code}: {detail}"))
+            }
+            Err(ureq::Error::Transport(e)) => Err(format!("could not reach {}: {e}", self.base)),
+        }
+    }
+}
+
+pub fn encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn list_collections(client: &Client) -> Result<Value> {
+    client.call("GET", "v1/types", None)
+}
+
+pub fn query_collection(
+    client: &Client,
+    collection: &str,
+    filter: Option<&str>,
+    order_by: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let mut q = vec![format!("max_page_size={limit}")];
+    if let Some(f) = filter.map(str::trim).filter(|v| !v.is_empty()) {
+        q.push(format!("filter={}", encode_query_value(f)));
+    }
+    if let Some(o) = order_by.map(str::trim).filter(|v| !v.is_empty()) {
+        q.push(format!("order_by={}", encode_query_value(o)));
+    }
+    client.call("GET", &format!("v1/{collection}?{}", q.join("&")), None)
+}
+
+pub fn search_records(
+    client: &Client,
+    query: &str,
+    collection: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
+    let mut path = format!(
+        "v1/search?q={}&max_page_size={limit}",
+        encode_query_value(query)
+    );
+    if let Some(c) = collection.map(str::trim).filter(|v| !v.is_empty()) {
+        path.push_str(&format!("&collection={}", encode_query_value(c)));
+    }
+    client.call("GET", &path, None)
+}
+
+pub fn undo_app_changes(client: &Client, app_id: &str, since: Option<&str>) -> Result<Value> {
+    let id = app_id.strip_prefix("apps/").unwrap_or(app_id);
+    let mut body = json!({});
+    if let Some(s) = since {
+        body["since"] = json!(s);
+    }
+    client.call("POST", &format!("v1/apps/{id}:undoChanges"), Some(&body))
+}

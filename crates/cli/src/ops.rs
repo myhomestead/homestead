@@ -54,55 +54,6 @@ pub fn resolve_app_scaffold_parent(cwd: &Path) -> PathBuf {
     }
 }
 
-/// Locates the `homestead-hub` executable:
-/// 1. `HOMESTEAD_HUB_BIN` environment override
-/// 2. Sibling of the currently running `homestead` executable
-/// 3. `./target/debug/homestead-hub` or `./target/release/homestead-hub`
-/// 4. `homestead-hub` on `$PATH`
-pub fn locate_hub_binary() -> Result<PathBuf> {
-    if let Ok(env_bin) = std::env::var("HOMESTEAD_HUB_BIN") {
-        let p = PathBuf::from(env_bin.trim());
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(if cfg!(windows) {
-                "homestead-hub.exe"
-            } else {
-                "homestead-hub"
-            });
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-        }
-    }
-    for rel in ["target/debug/homestead-hub", "target/release/homestead-hub"] {
-        let p = PathBuf::from(rel);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        let name = if cfg!(windows) {
-            "homestead-hub.exe"
-        } else {
-            "homestead-hub"
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    Err(
-        "could not find `homestead-hub`; build it with `cargo build -p homestead-hub` or set HOMESTEAD_HUB_BIN"
-            .to_string(),
-    )
-}
-
 /// Percent-encodes a single URL query parameter value.
 pub fn encode_query_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

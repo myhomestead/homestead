@@ -1087,7 +1087,7 @@ ${minified}
       assert.ok(warns.some((m) => m.includes('minif') || m.includes('hard-to-read') || m.includes('long line')));
 
       // Verify zero trust/verified/unverified badges in console
-      const consoleJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+      const consoleJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
       assert.deepEqual(
         findTrustBadgeViolations(consoleJs),
         [],
@@ -1633,7 +1633,7 @@ ${minified}
       assert.deepEqual(dockerFiles, [], `forbidden Docker files found: ${dockerFiles.join(', ')}`);
 
       // ZERO "hub" in user-facing console copy & ZERO trust/verified badges
-      const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+      const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
       const badHubCopy = findHubCopyViolations(appJs);
       assert.deepEqual(
         badHubCopy,

@@ -126,12 +126,14 @@ pub struct Hub {
     edition: homestead_core::Edition,
     sandbox: Option<String>,
     local_key: Option<String>,
+    #[cfg(feature = "apps")]
     pub sandboxes: crate::sandboxes::Sandboxes,
     /// Set once the hub is shared, for background work that outlives a request.
     me: std::sync::OnceLock<std::sync::Weak<Hub>>,
     /// Set by `serve::start` so front-door setup/removal can start and stop live.
     runtime_handle: std::sync::OnceLock<(axum::Router, std::path::PathBuf)>,
     pub store: Store,
+    #[cfg(feature = "apps")]
     pub runtime: crate::runtime::Runtime,
     /// Serializes backup writes + pruning/GC on this hub.
     pub(crate) backup_lock: Mutex<()>,
@@ -144,6 +146,7 @@ pub struct Hub {
     pub front_door: crate::frontdoor::FrontDoor,
     pub front_door_policy: crate::frontdoor_policy::PolicyState,
     pub pairings: crate::pairing::DevicePairings,
+    #[cfg(feature = "apps")]
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
@@ -179,20 +182,23 @@ impl Hub {
             limiter: Limiter::default(),
             sandbox: config.sandbox,
             local_key: config.local_key,
+            #[cfg(feature = "apps")]
             sandboxes: Default::default(),
             me: std::sync::OnceLock::new(),
             runtime_handle: std::sync::OnceLock::new(),
+            #[cfg(feature = "apps")]
             runtime: crate::runtime::Runtime::default(),
             backup_lock: Mutex::new(()),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
             front_door_policy: Default::default(),
             pairings: Default::default(),
+            #[cfg(feature = "apps")]
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
         };
-        if edition.has_apps() {
+        if hub.has_apps() {
             crate::pages::refresh_all_app_ide_files(&hub);
         }
         Ok(hub)
@@ -200,6 +206,11 @@ impl Hub {
 
     pub fn edition(&self) -> homestead_core::Edition {
         self.edition
+    }
+
+    /// True when the Homestead app platform is compiled in and active for this edition.
+    pub fn has_apps(&self) -> bool {
+        cfg!(feature = "apps") && self.edition.has_apps()
     }
 
     pub(crate) fn limiter_check(
@@ -1834,6 +1845,7 @@ pub async fn app_method(
     // An app's own page may run its `from_pages` handlers or publish declared
     // surfaces for the person signed in; an app itself (or an admin) may sync
     // its schema; everything else here is for admins.
+    #[cfg_attr(not(feature = "apps"), allow(unused_variables))]
     let page_person = match (&who, id_method.split_once(':')) {
         (
             Principal::App {
@@ -1854,6 +1866,7 @@ pub async fn app_method(
     };
     let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
+        #[cfg(feature = "apps")]
         Some((id, "runHandler")) => {
             let handler = field(&body, "handler")?.to_string();
             let input = body.get("input").cloned().unwrap_or(Value::Null);
@@ -1869,6 +1882,7 @@ pub async fn app_method(
             .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
             ok_json(run)
         }
+        #[cfg(feature = "apps")]
         Some((_, "publishSurface")) => {
             let surface = field(&body, "surface")?;
             ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)

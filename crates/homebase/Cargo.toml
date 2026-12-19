@@ -10,12 +10,13 @@ path = "src/main.rs"
 
 [dependencies]
 homestead-core = { path = "../core" }
-homestead-hub = { path = "../hub" }
-homestead-cli = { path = "../cli" }
+homebase-server = { path = "../homebase-server" }
+serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [dev-dependencies]
 axum.workspace = true
 tower.workspace = true
-http-body-util = "0.1"
+http-body-util.workspace = true

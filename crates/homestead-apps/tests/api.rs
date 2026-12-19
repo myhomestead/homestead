@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use homestead_core::Store;
-use homestead_hub::{Config, Hub};
+use homestead_apps::{Config, Hub};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -37,7 +37,7 @@ impl TestHub {
         )
         .unwrap();
         hub.set_flat_app_hosts(flat);
-        TestHub(homestead_hub::router(hub))
+        TestHub(homestead_apps::router(hub))
     }
 
     /// A Homestead that's set up, with Alex as admin. Returns Alex's token.
@@ -1916,7 +1916,7 @@ async fn the_desktop_app_signs_in_locally_and_manages_the_homestead() {
         },
     )
     .unwrap();
-    let hub = TestHub(homestead_hub::router(hub));
+    let hub = TestHub(homestead_apps::router(hub));
     hub.call(
         "POST",
         "/v1/homestead:setup",
@@ -2914,7 +2914,7 @@ fn the_built_in_examples_match_the_examples_folder() {
         }
     }
     on_disk.sort();
-    let mut built_in: Vec<String> = homestead_hub::examples::EXAMPLES
+    let mut built_in: Vec<String> = homestead_apps::examples::EXAMPLES
         .iter()
         .map(|(a, p, _)| format!("{a}/{p}"))
         .collect();
@@ -3222,7 +3222,7 @@ async fn agents_connect_by_signing_in_with_oauth() {
     );
     fd_req
         .extensions_mut()
-        .insert(homestead_hub::frontdoor::FrontDoorClient(
+        .insert(homestead_apps::frontdoor::FrontDoorClient(
             "203.0.113.10".into(),
         ));
     let res = raw(&hub, fd_req).await;
@@ -3875,7 +3875,7 @@ async fn home_wifi_lan_mode_computes_mdns_urls_qr_codes_and_tailscale_is_admin_o
     )
     .unwrap();
     hub_inner.set_lan_info(std::net::Ipv4Addr::new(192, 168, 1, 42), 8787);
-    let hub = TestHub(homestead_hub::router(hub_inner));
+    let hub = TestHub(homestead_apps::router(hub_inner));
 
     let r = hub
         .call(
@@ -5773,7 +5773,7 @@ async fn registry_mock_remote_preview_install_tampered_rejection_updates_and_adv
         },
     )
     .unwrap();
-    let hub = TestHub(homestead_hub::router(hub_core));
+    let hub = TestHub(homestead_apps::router(hub_core));
 
     // Add a non-admin member to verify 403 enforcement on all registry endpoints.
     let maya = hub.person(&admin, "maya", "member").await;
@@ -6008,7 +6008,7 @@ async fn registry_offline_fallback_serves_builtin_examples_when_unreachable() {
         },
     )
     .unwrap();
-    let hub = TestHub(homestead_hub::router(hub_core));
+    let hub = TestHub(homestead_apps::router(hub_core));
 
     let reg = hub.call("GET", "/v1/registry", Some(&admin), &[], None).await;
     assert_eq!(reg.status, StatusCode::OK, "{}", reg.body);
@@ -6312,7 +6312,7 @@ async fn homestead_personalization_validation_persistence_and_dynamic_pwa_brandi
     let db_path = dir.join("homestead.db");
 
     let store = Store::open(&db_path).unwrap();
-    let hub = TestHub(homestead_hub::router(
+    let hub = TestHub(homestead_apps::router(
         Hub::new(
             store,
             Config {
@@ -6508,7 +6508,7 @@ async fn homestead_personalization_validation_persistence_and_dynamic_pwa_brandi
         )
         .unwrap(),
     );
-    let reopened = TestHub(homestead_hub::router_shared(reopened_hub.clone()));
+    let reopened = TestHub(homestead_apps::router_shared(reopened_hub.clone()));
     let after_reopen = reopened.call("GET", "/v1/homestead", None, &[], None).await;
     assert_eq!(after_reopen.status, StatusCode::OK);
     assert_eq!(after_reopen.body["display_name"], "Sunny Hollow");
@@ -6789,7 +6789,7 @@ async fn set_up_shared_hub() -> (TestHub, std::sync::Arc<Hub>, String) {
         )
         .unwrap(),
     );
-    let hub = TestHub(homestead_hub::router_shared(shared.clone()));
+    let hub = TestHub(homestead_apps::router_shared(shared.clone()));
     let r = hub
         .call(
             "POST",
@@ -7144,7 +7144,7 @@ async fn ai_settings_models_test_and_app_policy_http_endpoints() {
 async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
     use base64::Engine;
     use homestead_core::Principal;
-    use homestead_hub::ai::{AiContext, AiError, AiRequest, AiService};
+    use homestead_apps::ai::{AiContext, AiError, AiRequest, AiService};
 
     let (hub, shared, admin) = set_up_shared_hub().await;
 
@@ -7578,7 +7578,7 @@ async fn ai_http_capabilities_generate_sse_streaming_and_disconnect_cancellation
         )
         .unwrap(),
     );
-    let router = homestead_hub::router_shared(hub.clone());
+    let router = homestead_apps::router_shared(hub.clone());
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -8576,7 +8576,7 @@ async fn app_origin_for_host_rejects_spoofed_local_and_userinfo_hosts() {
         },
     )
     .unwrap();
-    let mdns = homestead_hub::lan::mdns_host(&hub);
+    let mdns = homestead_apps::lan::mdns_host(&hub);
 
     // Matching this Homestead's own mDNS host (with valid port) rewrites to local app origin.
     assert_eq!(

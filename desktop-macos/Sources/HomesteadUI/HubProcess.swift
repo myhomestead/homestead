@@ -1,7 +1,7 @@
 import Foundation
 import ServiceManagement
 
-/// Manages the bundled `homestead-hub` child process, keep-awake (`caffeinate`),
+/// Manages the bundled `homestead` server child process, keep-awake (`caffeinate`),
 /// and Launch at Login (`SMAppService`).
 public final class HubProcess {
     public static func resolvePort(environment: [String: String] = ProcessInfo.processInfo.environment) -> UInt16 {
@@ -167,7 +167,7 @@ public final class HubProcess {
         guard let binary = Self.locateHubBinary() else {
             throw HubAPIError.server(
                 status: 0,
-                message: "Could not find the homestead-hub binary. Run `cargo build -p homestead-hub` or `./desktop-macos/dev.sh` first."
+                message: "Could not find the homestead binary. Run `cargo build -p homestead-cli` or `./desktop-macos/dev.sh` first."
             )
         }
 
@@ -184,6 +184,7 @@ public final class HubProcess {
         let proc = Process()
         proc.executableURL = binary
         var args = [
+            "serve",
             "--dir", workspaceDir.path,
             "--db", dbFileURL.path,
             "--listen", listen,
@@ -197,7 +198,7 @@ public final class HubProcess {
                   !rawDataDir.isEmpty,
                   env["HOMESTEAD_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             // Keep isolated/dev launches separate from the user's real ~/homestead folder.
-            args[1] = dataDir.path
+            args[2] = dataDir.path
         }
         proc.arguments = args
 
@@ -247,7 +248,7 @@ public final class HubProcess {
             self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
             self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
             let status = terminated.terminationStatus
-            self.appendLogLine("homestead-hub exited with status \(status).")
+            self.appendLogLine("homestead server exited with status \(status).")
             if !self.isStoppingIntentionally {
                 self.onUnexpectedExit?(status)
             }
@@ -255,7 +256,7 @@ public final class HubProcess {
 
         try proc.run()
         self.process = proc
-        appendLogLine("Started homestead-hub on \(listen).")
+        appendLogLine("Started homestead server on \(listen).")
     }
 
     func stop() {
@@ -307,21 +308,22 @@ public final class HubProcess {
     public static func locateHubBinary() -> URL? {
         let fm = FileManager.default
 
-        if let env = ProcessInfo.processInfo.environment["HOMESTEAD_HUB_BIN"],
+        if let env = ProcessInfo.processInfo.environment["HOMESTEAD_BIN"]
+            ?? ProcessInfo.processInfo.environment["HOMESTEAD_HUB_BIN"],
            fm.isExecutableFile(atPath: env) {
             return URL(fileURLWithPath: env)
         }
 
-        // 1. Inside Homestead.app/Contents/Helpers/homestead-hub
+        // 1. Inside Homestead.app/Contents/Helpers/homestead
         let helper = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/homestead-hub")
+            .appendingPathComponent("Contents/Helpers/homestead")
         if fm.isExecutableFile(atPath: helper.path) {
             return helper
         }
 
         // 2. Adjacent to the executable
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
-            let sibling = execDir.appendingPathComponent("homestead-hub")
+            let sibling = execDir.appendingPathComponent("homestead")
             if fm.isExecutableFile(atPath: sibling.path) {
                 return sibling
             }
@@ -341,7 +343,7 @@ public final class HubProcess {
                     let candidate = dir
                         .appendingPathComponent("target")
                         .appendingPathComponent(profile)
-                        .appendingPathComponent("homestead-hub")
+                        .appendingPathComponent("homestead")
                     return fm.isExecutableFile(atPath: candidate.path) ? candidate : nil
                 }
                 if let best = newestExecutable(among: candidates) {

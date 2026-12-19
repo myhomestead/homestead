@@ -358,8 +358,11 @@ pub fn create_with_version_and_depth(
     )?;
     note(hub, who, collection, true);
     maybe_index_embedding(hub, who, &res);
+    #[cfg(feature = "apps")]
     hub.runtime
         .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
+    #[cfg(not(feature = "apps"))]
+    let _ = trigger_depth;
     Ok(project_guest_person(who, res))
 }
 
@@ -480,8 +483,11 @@ pub fn update_with_version_and_depth(
     )?;
     note(hub, who, collection, true);
     maybe_index_embedding(hub, who, &res);
+    #[cfg(feature = "apps")]
     hub.runtime
         .record_changed_at_depth(hub, "update", &res, who, trigger_depth);
+    #[cfg(not(feature = "apps"))]
+    let _ = trigger_depth;
     Ok(project_guest_person(who, res))
 }
 
@@ -524,8 +530,11 @@ pub fn delete_with_version_and_depth(
         who.acting_person().as_deref(),
     )?;
     note(hub, who, collection, true);
+    #[cfg(feature = "apps")]
     hub.runtime
         .record_changed_at_depth(hub, "delete", &res, who, trigger_depth);
+    #[cfg(not(feature = "apps"))]
+    let _ = trigger_depth;
     Ok(project_guest_person(who, res))
 }
 
@@ -568,8 +577,11 @@ pub fn undelete_with_version_and_depth(
         who.acting_person().as_deref(),
     )?;
     note(hub, who, collection, true);
+    #[cfg(feature = "apps")]
     hub.runtime
         .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
+    #[cfg(not(feature = "apps"))]
+    let _ = trigger_depth;
     Ok(project_guest_person(who, res))
 }
 

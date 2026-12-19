@@ -941,53 +941,18 @@ name = "homebase"
 version = "0.1.0"
 dependencies = [
  "axum",
- "homestead-cli",
+ "homebase-server",
  "homestead-core",
- "homestead-hub",
  "http-body-util",
+ "serde",
  "serde_json",
  "tokio",
  "tower",
-]
-
-[[package]]
-name = "homestead-cli"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "homestead-core",
- "homestead-hub",
- "qrcode",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
  "ureq",
 ]
 
 [[package]]
-name = "homestead-core"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "base64 0.22.1",
- "chacha20poly1305",
- "chrono",
- "croner",
- "ed25519-dalek",
- "rand 0.8.8",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "time",
-]
-
-[[package]]
-name = "homestead-hub"
+name = "homebase-server"
 version = "0.1.0"
 dependencies = [
  "axum",
@@ -1024,6 +989,66 @@ dependencies = [
  "url",
  "webauthn-authenticator-rs",
  "webauthn-rs",
+]
+
+[[package]]
+name = "homestead-apps"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "flate2",
+ "homebase-server",
+ "homestead-core",
+ "homestead-relay",
+ "http-body-util",
+ "rusqlite",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "ureq",
+ "webauthn-authenticator-rs",
+ "webauthn-rs",
+]
+
+[[package]]
+name = "homestead-cli"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "homestead-apps",
+ "homestead-core",
+ "qrcode",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
+name = "homestead-core"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "chrono",
+ "croner",
+ "ed25519-dalek",
+ "rand 0.8.8",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "time",
 ]
 
 [[package]]

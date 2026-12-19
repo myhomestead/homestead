@@ -1,15 +1,19 @@
 [package]
-name = "homestead-hub"
-description = "Homestead2 hub: serves the AEP-style API over the core data store"
+name = "homebase-server"
+description = "Homebase server library: AEP REST API, live OpenAPI 3.1, MCP server, brokered AI, passkeys, OAuth 2.1, encrypted backups, and console UI"
 version.workspace = true
 edition.workspace = true
+
+[features]
+default = []
+apps = ["dep:rquickjs", "dep:croner", "dep:oxc"]
 
 [dependencies]
 homestead-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
-rquickjs.workspace = true
-croner.workspace = true
+rquickjs = { workspace = true, optional = true }
+croner = { workspace = true, optional = true }
 chrono.workspace = true
 axum.workspace = true
 tokio.workspace = true
@@ -34,7 +38,7 @@ flate2.workspace = true
 socket2.workspace = true
 ring.workspace = true
 url.workspace = true
-oxc.workspace = true
+oxc = { workspace = true, optional = true }
 homestead-relay = { path = "../relay" }
 
 [dev-dependencies]

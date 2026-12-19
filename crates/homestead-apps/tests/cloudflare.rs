@@ -191,7 +191,7 @@ async fn the_hub_sets_up_runs_and_removes_a_cloudflare_tunnel() {
             .token
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let first = homestead_hub::serve::start(&db, listener, "http://localhost:8787")
+    let first = homestead_apps::serve::start(&db, listener, "http://localhost:8787")
         .await
         .unwrap();
     let local = first.addr;

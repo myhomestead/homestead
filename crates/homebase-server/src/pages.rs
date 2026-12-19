@@ -11,6 +11,7 @@
 //! Every file is served with the bundle's digest and the hub's signature,
 //! so a browser-side check can refuse code that was swapped in transit.
 
+#[cfg(feature = "apps")]
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -19,6 +20,7 @@ use homestead_core::Error;
 
 use crate::{ApiError, AppState};
 
+#[cfg(feature = "apps")]
 fn content_type(path: &str) -> &'static str {
     match path.rsplit('.').next().unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
@@ -51,9 +53,13 @@ pub const SDK_JS: &str = include_str!("../../../sdk/js/homestead.js");
 pub const APP_SW_JS: &str = include_str!("../../../sdk/js/app-sw.js");
 pub const SDK_TYPES: &str = include_str!("../../../sdk/js/homestead.d.ts");
 pub const SDK_UI_CSS: &str = include_str!("../../../sdk/js/ui.css");
+#[cfg(feature = "apps")]
 pub const RUNTIME_REACT_JS: &str = include_str!("../runtime/react.js");
+#[cfg(feature = "apps")]
 pub const RUNTIME_UI_JS: &str = include_str!("../runtime/ui.js");
+#[cfg(feature = "apps")]
 pub const RUNTIME_ICONS_JS: &str = include_str!("../runtime/icons.js");
+#[cfg(feature = "apps")]
 pub const RUNTIME_UI_CSS: &str = include_str!("../runtime/ui-runtime.css");
 
 /// Returns `SDK_UI_CSS` with the Homestead's validated accent palette applied
@@ -92,6 +98,7 @@ pub fn ui_css_with_accent(accent_color: &str) -> String {
     )
 }
 
+#[cfg(feature = "apps")]
 fn sdk_response(body: impl Into<Body>, content_type: &'static str) -> Response {
     let mut res = (StatusCode::OK, body.into()).into_response();
     let h = res.headers_mut();
@@ -457,6 +464,7 @@ pub fn refresh_all_app_ide_files(hub: &crate::Hub) {
 }
 
 /// Serves `path` from an app's installed version.
+#[cfg(feature = "apps")]
 pub fn serve(hub: &crate::Hub, app_id: &str, path: &str) -> Result<Response, ApiError> {
     match path {
         "/sw.js" | "/_homestead/sw.js" => {
@@ -670,6 +678,7 @@ fn icon_svg_response(label: &str, accent_color: &str) -> Response {
     res
 }
 
+#[cfg(feature = "apps")]
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -681,6 +690,7 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+#[cfg(feature = "apps")]
 fn percent_decode_simple(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -701,6 +711,7 @@ fn percent_decode_simple(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(feature = "apps")]
 fn safe_app_next(raw: Option<String>) -> String {
     match raw {
         Some(p) if p.starts_with('/') && !p.starts_with("//") && !p.starts_with("/\\") && !p.contains('\r') && !p.contains('\n') => p,
@@ -708,6 +719,7 @@ fn safe_app_next(raw: Option<String>) -> String {
     }
 }
 
+#[cfg(feature = "apps")]
 fn is_browser_html_nav(headers: &axum::http::HeaderMap, path: &str) -> bool {
     if headers.contains_key(header::AUTHORIZATION) {
         return false;
@@ -723,6 +735,7 @@ fn is_browser_html_nav(headers: &axum::http::HeaderMap, path: &str) -> bool {
     path == "/" || last.ends_with(".html") || last.ends_with(".htm") || !last.contains('.')
 }
 
+#[cfg(feature = "apps")]
 fn handle_app_enter(hub: &crate::Hub, app_id: &str, req: &Request) -> Response {
     let query = req.uri().query().unwrap_or("");
     let next = safe_app_next(query_param(query, "next"));
@@ -757,6 +770,7 @@ fn handle_app_enter(hub: &crate::Hub, app_id: &str, req: &Request) -> Response {
     res
 }
 
+#[cfg(feature = "apps")]
 fn app_origin_authorized(hub: &crate::Hub, app_id: &str, headers: &axum::http::HeaderMap) -> bool {
     if let Some(c) = crate::frontdoor_policy::app_gate_cookie(headers) {
         if hub.front_door_policy.check_app_gate(app_id, c) {
@@ -782,56 +796,61 @@ fn app_origin_authorized(hub: &crate::Hub, app_id: &str, headers: &axum::http::H
 
 /// Requests to an app origin are app pages; anything else isn't found.
 pub async fn fallback(State(hub): State<AppState>, req: Request) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    let host = host.to_string();
-    let via_front_door = req.headers().get("x-homestead-via-front-door").is_some();
-    if matches!(
-        crate::hosts::classify(&host),
-        crate::hosts::Host::Preview { .. }
-    ) {
-        return match crate::sandboxes::preview(&hub, &host, req).await {
-            Some(res) => res,
-            None => ApiError(Error::NotFound("no such sandbox".into())).into_response(),
-        };
-    }
-    match app_from_host(&host) {
-        Some(app) => {
-            let path = req.uri().path();
-            if path == "/_homestead/enter" {
-                return handle_app_enter(&hub, app, &req);
-            }
-            if via_front_door {
-                if path == "/_homestead/sdk.d.ts" || path == "/_homestead/homestead.d.ts" {
-                    return ApiError(Error::NotFound("not found".into())).into_response();
-                }
-                if !app_origin_authorized(&hub, app, req.headers()) {
-                    if is_browser_html_nav(req.headers(), path) {
-                        let back = match req.uri().query() {
-                            Some(q) if !q.is_empty() => format!("{path}?{q}"),
-                            _ => path.to_string(),
-                        };
-                        let loc = format!(
-                            "{}/v1/apps/{app}:authorizePage?return_to={}",
-                            hub.origin(),
-                            crate::auth::percent_encode(&back)
-                        );
-                        return crate::auth::redirect(&loc)
-                            .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
-                    }
-                    return ApiError(Error::Unauthenticated("sign in first".into()))
-                        .into_response();
-                }
-            }
-            serve(&hub, app, path).unwrap_or_else(IntoResponse::into_response)
+    #[cfg(feature = "apps")]
+    {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        let host = host.to_string();
+        let via_front_door = req.headers().get("x-homestead-via-front-door").is_some();
+        if hub.has_apps()
+            && matches!(
+                crate::hosts::classify(&host),
+                crate::hosts::Host::Preview { .. }
+            )
+        {
+            return match crate::sandboxes::preview(&hub, &host, req).await {
+                Some(res) => res,
+                None => ApiError(Error::NotFound("no such sandbox".into())).into_response(),
+            };
         }
-        None => console(&hub, req.uri().path()).unwrap_or_else(|| {
-            ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()
-        }),
+        if hub.has_apps() {
+            if let Some(app) = app_from_host(&host) {
+                let path = req.uri().path();
+                if path == "/_homestead/enter" {
+                    return handle_app_enter(&hub, app, &req);
+                }
+                if via_front_door {
+                    if path == "/_homestead/sdk.d.ts" || path == "/_homestead/homestead.d.ts" {
+                        return ApiError(Error::NotFound("not found".into())).into_response();
+                    }
+                    if !app_origin_authorized(&hub, app, req.headers()) {
+                        if is_browser_html_nav(req.headers(), path) {
+                            let back = match req.uri().query() {
+                                Some(q) if !q.is_empty() => format!("{path}?{q}"),
+                                _ => path.to_string(),
+                            };
+                            let loc = format!(
+                                "{}/v1/apps/{app}:authorizePage?return_to={}",
+                                hub.origin(),
+                                crate::auth::percent_encode(&back)
+                            );
+                            return crate::auth::redirect(&loc)
+                                .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
+                        }
+                        return ApiError(Error::Unauthenticated("sign in first".into()))
+                            .into_response();
+                    }
+                }
+                return serve(&hub, app, path).unwrap_or_else(IntoResponse::into_response);
+            }
+        }
     }
+    console(&hub, req.uri().path()).unwrap_or_else(|| {
+        ApiError(Error::NotFound(format!("nothing at {}", req.uri().path()))).into_response()
+    })
 }
 
 const CONSOLE_HTML: &str = include_str!("../console/index.html");

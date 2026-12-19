@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use homestead_core::{Edition, Store};
-use homestead_hub::{Config, Hub};
+use homebase_server::{Config, Hub};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -45,7 +45,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
         Edition::Homebase,
     )
     .unwrap();
-    let router = homestead_hub::router(hub);
+    let router = homebase_server::router(hub);
 
     // 1. Capabilities endpoint identifies standalone Homebase edition cleanly.
     let (status, caps) = call(&router, "GET", "/v1/capabilities", None, None).await;

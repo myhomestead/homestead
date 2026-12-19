@@ -10,7 +10,7 @@ Homestead.
 ### My phone can't reach my Homestead on home Wi-Fi
 1. **Check that both devices are on the same Wi-Fi network** (not a guest Wi-Fi
    network or cellular data).
-2. **If you're running `homestead-hub` from the terminal**, make sure you
+2. **If you're running `homestead up` / `homestead serve` from the terminal**, make sure you
    started it with `--listen 0.0.0.0:8787` instead of `127.0.0.1:8787`. (The
    macOS menu-bar app listens on your local network automatically.)
 3. **Check your computer's firewall:** Allow incoming connections on port
@@ -67,8 +67,8 @@ Invites**.
 ## Desktop app & data storage
 
 ### "Something else is using port 8787"
-Another program (or another copy of `homestead-hub`) is already listening on
-port `8787`. Stop the other process — or if running `homestead-hub` from the
+Another program (or another copy of `homestead`) is already listening on
+port `8787`. Stop the other process — or if running `homestead` from the
 command line, pass `--listen 0.0.0.0:8788` (or another free port).
 
 ### Where does Homestead store my data?

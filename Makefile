@@ -76,18 +76,21 @@ mac-snapshots: ## Render PNG screenshots of all views + recovery-kit.pdf into SN
 mac-xcode: ## Open the macOS Swift package in Xcode
 	open desktop-macos/Package.swift
 
-### Rust Hub & CLI
+### Rust Server & CLI
 
-hub: ## Build homestead-hub (debug)
-	cargo build -p homestead-hub
+hub: ## Build homestead (debug)
+	cargo build -p homestead-cli --bin homestead
 
-hub-release: ## Build homestead-hub (release)
-	cargo build --release -p homestead-hub
+hub-release: ## Build homestead (release)
+	cargo build --release -p homestead-cli --bin homestead
 
-hub-run: ## Run homestead-hub locally (DB=homestead.db PORT=8787)
-	cargo run -p homestead-hub -- --db "$(DB)" --listen "127.0.0.1:$(PORT)"
+hub-run: ## Run homestead server locally (DB=homestead.db PORT=8787)
+	cargo run -p homestead-cli --bin homestead -- serve --db "$(DB)" --listen "127.0.0.1:$(PORT)"
 
-cli: ## Build homestead-cli (debug)
+homebase: ## Build standalone homebase (debug)
+	cargo build -p homebase --bin homebase
+
+cli: ## Build homestead CLI (debug)
 	cargo build -p homestead-cli
 
 ### Web UI (React + Tailwind v4 + shadcn/ui)
@@ -95,10 +98,10 @@ cli: ## Build homestead-cli (debug)
 web-install: ## Install web frontend dependencies
 	npm --prefix web install
 
-web-console: ## Build Hub admin console into crates/hub/console/
+web-console: ## Build Console UI into crates/homebase-server/console/
 	npm --prefix web run build:console
 
-web-runtime: ## Build shared React + shadcn/ui + Lucide runtime into crates/hub/runtime/
+web-runtime: ## Build shared React + shadcn/ui + Lucide runtime into crates/homebase-server/runtime/
 	npm --prefix web run build:runtime
 
 web-build: ## Build console and shared hub UI runtime + typecheck
@@ -117,7 +120,7 @@ test-js: ## Run JS SDK tests
 	npm --prefix sdk/js test
 
 lint-js: ## Syntax-check JS files (sdk, examples, console, e2e)
-	@for f in $$(find sdk/js examples crates/hub/console e2e -type f \( -name '*.js' -o -name '*.mjs' \)); do \
+	@for f in $$(find sdk/js examples crates/homebase-server/console e2e -type f \( -name '*.js' -o -name '*.mjs' \)); do \
 		node --check "$$f" || exit 1; \
 	done
 	@echo "✓ JS syntax checks passed"
