@@ -4955,7 +4955,15 @@ async fn dynamic_sdk_typescript_and_ui_kit_served_on_app_origins_and_types_endpo
     assert!(sdk_dts.contains("stocked: boolean;"), "{sdk_dts}");
     assert!(sdk_dts.contains("bought_time?: string;"), "{sdk_dts}");
     assert!(sdk_dts.contains("cost?: Money;"), "{sdk_dts}");
-    assert!(sdk_dts.contains("added_by?: string;"), "{sdk_dts}");
+    assert!(sdk_dts.contains("added_by?: PersonPath;"), "{sdk_dts}");
+    assert!(
+        sdk_dts.contains("export type PantryItemPath = ResourcePath<\"pantry_items\">;"),
+        "{sdk_dts}"
+    );
+    assert!(
+        sdk_dts.contains("export interface CollectionPathMap {"),
+        "{sdk_dts}"
+    );
     assert!(
         sdk_dts.contains("tags?: (\"organic\" | \"sale\")[];"),
         "{sdk_dts}"
@@ -9539,5 +9547,189 @@ async fn documents_guest_packet_isolation() {
         .await;
     assert_eq!(guest_list.status, StatusCode::FORBIDDEN, "{}", guest_list.body);
 }
+
+#[tokio::test]
+async fn aep_client_openapi_batch_get_and_cors() {
+    let (hub, admin) = TestHub::set_up().await;
+
+    // Register a custom dynamic collection with a typed reference to `people` and `blobs`.
+    let created_type = hub
+        .call(
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "name": "recipes",
+                "type_name": "recipe",
+                "id_prefix": "rp",
+                "description": "Household recipes",
+                "fields": [
+                    { "name": "title", "kind": "string", "required": true },
+                    { "name": "servings", "kind": "number" },
+                    { "name": "meal_type", "kind": "enum", "values": ["breakfast", "dinner"] },
+                    { "name": "author", "kind": "reference", "collection": "people" },
+                    { "name": "photo", "kind": "reference", "collection": "blobs" }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(created_type.status, StatusCode::OK, "{}", created_type.body);
+
+    // 1. Live AEP OpenAPI 3.1 endpoint requires auth and emits x-aep-resource metadata.
+    let unauth_spec = hub.call("GET", "/v1/openapi.json", None, &[], None).await;
+    assert_eq!(unauth_spec.status, StatusCode::UNAUTHORIZED);
+
+    let spec = hub
+        .call("GET", "/v1/openapi.json", Some(&admin), &[], None)
+        .await;
+    assert_eq!(spec.status, StatusCode::OK, "{}", spec.body);
+    assert_eq!(spec.body["openapi"], "3.1.0");
+    let recipe_schema = &spec.body["components"]["schemas"]["Recipe"];
+    assert_eq!(recipe_schema["x-aep-resource"]["singular"], "recipe");
+    assert_eq!(recipe_schema["x-aep-resource"]["plural"], "recipes");
+    assert_eq!(
+        recipe_schema["x-aep-resource"]["patterns"][0],
+        "recipes/{recipe_id}"
+    );
+    assert_eq!(
+        recipe_schema["properties"]["author"]["x-aep-resource-reference"]["type"],
+        "homestead.local/people"
+    );
+    assert!(spec.body["paths"]["/v1/recipes"]["get"].is_object());
+    assert!(spec.body["paths"]["/v1/recipes:batchGet"]["post"].is_object());
+    assert!(spec.body["paths"]["/v1/recipes/{recipe_id}:undelete"]["post"].is_object());
+    assert!(spec.body["paths"]["/v1/recipes/{recipe_id}/revisions"]["get"].is_object());
+
+    // 2. AEP-231 batchGet preserves input order, accepts paths & IDs, and fails closed on missing.
+    let r1 = hub
+        .call(
+            "POST",
+            "/v1/recipes?id=rp-first",
+            Some(&admin),
+            &[],
+            Some(json!({ "title": "Shakshuka", "servings": 4, "meal_type": "dinner" })),
+        )
+        .await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.body);
+    let r2 = hub
+        .call(
+            "POST",
+            "/v1/recipes?id=rp-second",
+            Some(&admin),
+            &[],
+            Some(json!({ "title": "Pancakes", "servings": 2, "meal_type": "breakfast" })),
+        )
+        .await;
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.body);
+
+    let batch = hub
+        .call(
+            "POST",
+            "/v1/recipes:batchGet",
+            Some(&admin),
+            &[],
+            Some(json!({ "paths": ["recipes/rp-second", "rp-first"] })),
+        )
+        .await;
+    assert_eq!(batch.status, StatusCode::OK, "{}", batch.body);
+    let results = batch.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["path"], "recipes/rp-second");
+    assert_eq!(results[1]["path"], "recipes/rp-first");
+
+    // Cross-collection path rejected with 400.
+    let wrong_coll = hub
+        .call(
+            "POST",
+            "/v1/recipes:batchGet",
+            Some(&admin),
+            &[],
+            Some(json!({ "paths": ["people/alex"] })),
+        )
+        .await;
+    assert_eq!(wrong_coll.status, StatusCode::BAD_REQUEST);
+
+    // Missing path fails atomically with 404.
+    let missing = hub
+        .call(
+            "POST",
+            "/v1/recipes:batchGet",
+            Some(&admin),
+            &[],
+            Some(json!({ "paths": ["recipes/rp-first", "recipes/rp-nope"] })),
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // 3. Bearer-only CORS allows loopback dev origins & rejects unapproved external origins.
+    let preflight = raw(
+        &hub,
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/recipes")
+            .header("origin", "http://localhost:5173")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "http://localhost:5173"
+    );
+    assert!(preflight
+        .headers()
+        .get("access-control-allow-credentials")
+        .is_none());
+
+    let cors_get = raw(
+        &hub,
+        Request::builder()
+            .method("GET")
+            .uri("/v1/recipes/rp-first")
+            .header("origin", "http://127.0.0.1:3000")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(cors_get.status(), StatusCode::OK);
+    assert_eq!(
+        cors_get
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "http://127.0.0.1:3000"
+    );
+    assert_eq!(
+        cors_get
+            .headers()
+            .get("access-control-expose-headers")
+            .unwrap(),
+        "ETag"
+    );
+
+    let untrusted = raw(
+        &hub,
+        Request::builder()
+            .method("GET")
+            .uri("/v1/recipes/rp-first")
+            .header("origin", "https://evil.example")
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(untrusted.status(), StatusCode::OK);
+    assert!(untrusted
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+}
+
 
 

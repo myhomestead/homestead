@@ -943,7 +943,7 @@ impl Store {
             return Err(Error::AlreadyExists(format!("apps/{id} already exists")));
         }
         let now = timefmt::now();
-        let extensions = vec![crate::app::default_namespace(&id)];
+        let extensions = vec![crate::ids::default_namespace(&id)];
         conn.execute(
             "INSERT INTO apps (id, display_name, scopes, extensions, create_time)
              VALUES (?1, ?2, ?3, ?4, ?5)",

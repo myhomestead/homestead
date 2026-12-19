@@ -1,0 +1,294 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  createClient,
+  createMemoryOfflineStore,
+  cel,
+  evaluateCel,
+  HomesteadError,
+} from "../homestead.js";
+
+function memoryStorage() {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: (k) => m.delete(k),
+  };
+}
+
+function fakeFetch(handler) {
+  const calls = [];
+  const fn = async (url, init = {}) => {
+    calls.push({ url, ...init });
+    const [status, body] =
+      typeof handler === "function"
+        ? await handler(url, init, calls.length - 1)
+        : (handler.shift() ?? [200, {}]);
+    return {
+      status,
+      ok: status >= 200 && status < 300,
+      text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+    };
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+test("createClient requires url and prefixes all requests & blob URLs", async () => {
+  assert.throws(() => createClient({}), TypeError);
+
+  const fetch = fakeFetch([
+    [200, { results: [{ path: "recipes/rp1", title: "Pasta" }] }],
+    [200, { results: [{ path: "documents/do1", collection: "documents", title: "Tax 2025" }] }],
+    [200, { openapi: "3.1.0", paths: {} }],
+  ]);
+  const hs = createClient({
+    url: "http://localhost:8787/",
+    token: "hst_secret",
+    fetch,
+  });
+
+  assert.equal(hs.hub, "http://localhost:8787");
+  assert.equal(hs.token(), "hst_secret");
+  assert.equal(
+    hs.blobs.url("blobs/bl1"),
+    "http://localhost:8787/v1/blobs/bl1:download?access_token=hst_secret",
+  );
+
+  const page = await hs.collection("recipes").list({
+    where: (r) => r.meal_type.eq("dinner").and(r.servings.gte(4)),
+    orderBy: "-create_time",
+    pageSize: 25,
+  });
+  assert.equal(page.results.length, 1);
+  assert.equal(
+    fetch.calls[0].url,
+    "http://localhost:8787/v1/recipes?filter=%28meal_type+%3D%3D+%22dinner%22%29+%26%26+%28servings+%3E%3D+4%29&order_by=-create_time&max_page_size=25",
+  );
+  assert.equal(fetch.calls[0].headers.authorization, "Bearer hst_secret");
+
+  const hits = await hs.search("tax 2025", { collections: ["documents", "receipts"], limit: 5 });
+  assert.equal(hits.length, 1);
+  assert.equal(
+    fetch.calls[1].url,
+    "http://localhost:8787/v1/search?q=tax+2025&collection=documents%2Creceipts&max_page_size=5",
+  );
+
+  const spec = await hs.openapi();
+  assert.equal(spec.openapi, "3.1.0");
+  assert.equal(fetch.calls[2].url, "http://localhost:8787/v1/openapi.json");
+});
+
+test("collection.iterate streams across AEP-158 page_token pages and honors limit", async () => {
+  const fetch = fakeFetch([
+    [200, { results: [{ path: "recipes/rp1" }, { path: "recipes/rp2" }], next_page_token: "p2" }],
+    [200, { results: [{ path: "recipes/rp3" }, { path: "recipes/rp4" }] }],
+  ]);
+  const hs = createClient({ url: "http://localhost:8787", token: "t", fetch });
+
+  const seen = [];
+  for await (const rec of hs.collection("recipes").iterate({ pageSize: 2, limit: 3 })) {
+    seen.push(rec.path);
+  }
+  assert.deepEqual(seen, ["recipes/rp1", "recipes/rp2", "recipes/rp3"]);
+  assert.equal(fetch.calls.length, 2);
+  assert.match(fetch.calls[1].url, /page_token=p2/);
+});
+
+test("collection.batchGet calls AEP-231 :batchGet and normalizes bare IDs", async () => {
+  const fetch = fakeFetch([
+    [200, { results: [{ path: "recipes/rp1" }, { path: "recipes/rp2" }] }],
+  ]);
+  const hs = createClient({ url: "http://localhost:8787", token: "t", fetch });
+
+  const items = await hs.collection("recipes").batchGet(["recipes/rp1", "rp2"]);
+  assert.equal(items.length, 2);
+  assert.equal(fetch.calls[0].method, "POST");
+  assert.equal(fetch.calls[0].url, "http://localhost:8787/v1/recipes:batchGet");
+  assert.deepEqual(JSON.parse(fetch.calls[0].body), {
+    paths: ["recipes/rp1", "recipes/rp2"],
+  });
+});
+
+test("mutate performs AEP-134/154 ETag CAS loop and retries on 412", async () => {
+  const fetch = fakeFetch([
+    [200, { path: "recipes/rp1", servings: 2, etag: '"r1"' }],
+    [412, { title: "Precondition failed", detail: "stale etag" }],
+    [200, { path: "recipes/rp1", servings: 3, etag: '"r2"' }],
+    [200, { path: "recipes/rp1", servings: 5, etag: '"r3"' }],
+  ]);
+  const hs = createClient({ url: "http://localhost:8787", token: "t", fetch });
+
+  const updated = await hs.collection("recipes").mutate("rp1", (r) => ({
+    servings: r.servings + 2,
+    notes: null,
+  }));
+  assert.equal(updated.servings, 5);
+  assert.equal(updated.etag, '"r3"');
+  assert.equal(fetch.calls.length, 4);
+  assert.equal(fetch.calls[1].headers["if-match"], '"r1"');
+  assert.equal(fetch.calls[3].headers["if-match"], '"r2"');
+  assert.deepEqual(JSON.parse(fetch.calls[3].body), { servings: 5, notes: null });
+});
+
+test("polymorphic AEP-122 path helpers route directly without repeating collection", async () => {
+  const fetch = fakeFetch([
+    [200, { path: "documents/do1", title: "W-2", etag: '"r1"' }],
+    [200, { path: "documents/do1", title: "W-2 2025", etag: '"r2"' }],
+    [200, { path: "documents/do1", delete_time: "2026-01-01T00:00:00Z" }],
+    [200, { path: "documents/do1" }],
+    [200, { results: [{ revision: 1 }, { revision: 2 }] }],
+  ]);
+  const hs = createClient({ url: "http://localhost:8787", token: "t", fetch });
+
+  const doc = await hs.get("documents/do1");
+  assert.equal(doc.title, "W-2");
+  await hs.update("documents/do1", { title: "W-2 2025" }, { etag: '"r1"' });
+  await hs.delete("documents/do1", { etag: '"r2"' });
+  await hs.undelete("documents/do1");
+  const revs = await hs.revisions("documents/do1");
+  assert.equal(revs.results.length, 2);
+  assert.equal(fetch.calls[2].headers["if-match"], '"r2"');
+  assert.equal(fetch.calls[3].url, "http://localhost:8787/v1/documents/do1:undelete");
+  assert.equal(fetch.calls[4].url, "http://localhost:8787/v1/documents/do1/revisions");
+});
+
+test("CEL builder compiles valid AEP-160 filters and evaluateCel runs offline", async () => {
+  const expr = cel.and(
+    cel.field("merchant").eq('Bob\'s "Best"'),
+    cel.or(cel.field("total.amount").gt(100), cel.field("flagged").eq(true)),
+    cel.field("purchase_time").gte(cel.timestamp("2026-01-01T00:00:00Z")),
+    cel.field("archived_time").isNull(),
+  );
+  assert.equal(
+    expr.toString(),
+    '(merchant == "Bob\'s \\"Best\\"") && ((total.amount > 100) || (flagged == true)) && (purchase_time >= timestamp("2026-01-01T00:00:00Z")) && (archived_time == null)',
+  );
+
+  const matching = {
+    merchant: 'Bob\'s "Best"',
+    total: { amount: 150 },
+    flagged: false,
+    purchase_time: "2026-06-15T12:00:00Z",
+  };
+  const tooOld = { ...matching, purchase_time: "2025-12-31T23:59:59Z" };
+  const tooCheap = { ...matching, total: { amount: 50 } };
+  const flaggedCheap = { ...tooCheap, flagged: true };
+
+  assert.equal(evaluateCel(expr, matching), true);
+  assert.equal(evaluateCel(expr, tooOld), false);
+  assert.equal(evaluateCel(expr, tooCheap), false);
+  assert.equal(evaluateCel(expr, flaggedCheap), true);
+  assert.equal(evaluateCel(cel.not(cel.field("flagged").eq(true)), matching), true);
+
+  // Verify offline cache filtering uses full CEL evaluator!
+  const store = createMemoryOfflineStore();
+  let online = true;
+  const fetch = fakeFetch(async () => {
+    if (!online) throw new TypeError("Failed to fetch");
+    return [
+      200,
+      {
+        results: [
+          { path: "receipts/rc1", merchant: "Costco", total: { amount: 240 }, purchase_time: "2026-05-01T00:00:00Z" },
+          { path: "receipts/rc2", merchant: "Trader Joes", total: { amount: 45 }, purchase_time: "2026-05-02T00:00:00Z" },
+          { path: "receipts/rc3", merchant: "Costco", total: { amount: 80 }, purchase_time: "2025-05-01T00:00:00Z" },
+        ],
+      },
+    ];
+  });
+  const hs = createClient({
+    url: "http://localhost:8787",
+    token: "t",
+    fetch,
+    offline: true,
+    offlineStore: store,
+  });
+  // Prime offline cache while online
+  await hs.collection("receipts").list();
+  online = false;
+  // Query offline with rich CEL comparisons (>, timestamp, &&)
+  const offlineFiltered = await hs.collection("receipts").list({
+    where: (r) =>
+      r.merchant
+        .eq("Costco")
+        .and(r.total.amount.gt(100))
+        .and(r.purchase_time.gte(cel.timestamp("2026-01-01T00:00:00Z"))),
+  });
+  assert.deepEqual(
+    offlineFiltered.results.map((r) => r.path),
+    ["receipts/rc1"],
+  );
+});
+
+test("OAuth 2.1 PKCE registers client, exchanges code, and single-flight refreshes on 401", async () => {
+  const storage = memoryStorage();
+  let refreshCount = 0;
+  let assignedUrl = null;
+  const fetch = fakeFetch(async (url, init) => {
+    if (url.endsWith("/oauth/register")) {
+      return [201, { client_id: "hoc_123" }];
+    }
+    if (url.endsWith("/oauth/token")) {
+      const form = new URLSearchParams(init.body);
+      if (form.get("grant_type") === "authorization_code") {
+        assert.equal(form.get("client_id"), "hoc_123");
+        assert.ok(form.get("code_verifier"));
+        return [200, { access_token: "acc_1", refresh_token: "ref_1", expires_in: 3600 }];
+      }
+      if (form.get("grant_type") === "refresh_token") {
+        refreshCount += 1;
+        assert.equal(form.get("refresh_token"), "ref_1");
+        return [200, { access_token: "acc_2", refresh_token: "ref_2", expires_in: 3600 }];
+      }
+    }
+    if (url.endsWith("/oauth/revoke")) {
+      return [200, {}];
+    }
+    if (url.endsWith("/v1/recipes")) {
+      if (init.headers.authorization === "Bearer acc_1") {
+        return [401, { title: "Unauthenticated", detail: "expired" }];
+      }
+      if (init.headers.authorization === "Bearer acc_2") {
+        return [200, { results: [{ path: "recipes/rp1" }] }];
+      }
+    }
+    return [404, {}];
+  });
+
+  const hs = createClient({
+    url: "https://ellis.example.com",
+    fetch,
+    auth: {
+      mode: "oauth",
+      clientName: "Kitchen SPA",
+      redirectUri: "http://localhost:5173/callback",
+      storage,
+      location: { assign: (u) => { assignedUrl = u; } },
+    },
+  });
+
+  assert.equal(hs.auth.isSignedIn(), false);
+  const { url, state } = await hs.auth.signIn();
+  assert.equal(assignedUrl, url);
+  assert.match(url, /code_challenge_method=S256/);
+  assert.match(url, /client_id=hoc_123/);
+
+  await hs.auth.handleCallback(`http://localhost:5173/callback?code=authcode_99&state=${encodeURIComponent(state)}`);
+  assert.equal(hs.auth.isSignedIn(), true);
+  assert.equal(hs.token(), "acc_1");
+
+  // Two concurrent requests hit 401 -> single-flight refresh runs ONLY ONCE -> both succeed!
+  const [a, b] = await Promise.all([
+    hs.collection("recipes").list(),
+    hs.collection("recipes").list(),
+  ]);
+  assert.equal(refreshCount, 1);
+  assert.equal(hs.token(), "acc_2");
+  assert.equal(a.results[0].path, "recipes/rp1");
+  assert.equal(b.results[0].path, "recipes/rp1");
+
+  await hs.auth.signOut();
+  assert.equal(hs.auth.isSignedIn(), false);
+});

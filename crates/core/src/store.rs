@@ -1174,11 +1174,24 @@ impl Store {
         actor: &str,
     ) -> Result<UndoReport> {
         ids::validate(app_id)?;
+        let app_actor = format!("apps/{app_id}");
+        self.undo_principal_changes(&app_actor, since, dry_run, actor)
+    }
+
+    /// Reverts every change made by `target_actor` (e.g. `apps/<id>` or
+    /// `people/<id>`) since an optional RFC 3339 timestamp.
+    pub fn undo_principal_changes(
+        &self,
+        target_actor: &str,
+        since: Option<&str>,
+        dry_run: bool,
+        actor: &str,
+    ) -> Result<UndoReport> {
         let since_canonical = match since {
             Some(raw) => Some(timefmt::normalize(raw)?),
             None => None,
         };
-        let app_actor = format!("apps/{app_id}");
+        let app_actor = target_actor.to_string();
 
         enum UndoAction {
             Restore {

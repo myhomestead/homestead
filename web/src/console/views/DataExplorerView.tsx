@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Bot, Database, Download, GitBranch, Layers, Search } from "lucide-react";
+import { Bot, Code2, Database, Download, FileJson, GitBranch, Layers, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { collectionIcon, title, words } from "@/lib/format";
@@ -9,17 +9,41 @@ import { EmptyState } from "@/components/shared/empty-state";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
+interface DraftField {
+  name: string;
+  kind: "string" | "number" | "bool" | "timestamp" | "money" | "enum" | "reference";
+  required: boolean;
+  extra: string;
+}
+
 export function DataExplorerView() {
-  const { types, refreshTypes } = useHomestead();
+  const { types, capabilities, refreshTypes } = useHomestead();
   const [mesh, setMesh] = useState<any>(null);
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [query, setQuery] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newTypeName, setNewTypeName] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [draftFields, setDraftFields] = useState<DraftField[]>([
+    { name: "title", kind: "string", required: true, extra: "" },
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -94,6 +118,96 @@ export function DataExplorerView() {
     }
   };
 
+  const downloadOpenApi = async () => {
+    try {
+      const spec = await api<Record<string, unknown>>("GET", "openapi.json");
+      const blob = new Blob([JSON.stringify(spec, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "openapi.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      toast.success("Downloaded AEP OpenAPI 3.1 spec");
+    } catch (err: any) {
+      toast.error(err?.message || "Could not download OpenAPI spec");
+    }
+  };
+
+  const downloadTypes = async () => {
+    try {
+      const res = await fetch("/v1/types:typescript", {
+        credentials: "same-origin",
+        headers: { "X-Homestead-Request": "1" },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "homestead.d.ts";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+      toast.success("Downloaded TypeScript SDK definitions");
+    } catch (err: any) {
+      toast.error(err?.message || "Could not download TypeScript definitions");
+    }
+  };
+
+  const createCollection = async () => {
+    const cleanName = newName.trim().toLowerCase();
+    if (!cleanName) {
+      toast.error("Collection name is required (e.g. recipes)");
+      return;
+    }
+    const fields = draftFields
+      .filter((f) => f.name.trim())
+      .map((f) => {
+        const base: Record<string, unknown> = {
+          name: f.name.trim().toLowerCase(),
+          kind: f.kind,
+          required: f.required,
+        };
+        if (f.kind === "enum") {
+          base.values = f.extra
+            .split(",")
+            .map((v) => v.trim())
+            .filter(Boolean);
+        } else if (f.kind === "reference") {
+          base.collection = f.extra.trim() || "people";
+        }
+        return base;
+      });
+    if (fields.length === 0) {
+      toast.error("Add at least one field");
+      return;
+    }
+    setCreating(true);
+    try {
+      const singular =
+        newTypeName.trim().toLowerCase() ||
+        (cleanName.endsWith("s") && cleanName.length > 2 ? cleanName.slice(0, -1) : cleanName);
+      await api("POST", "types", {
+        name: cleanName,
+        type_name: singular,
+        description: newDesc.trim(),
+        fields,
+      });
+      await refreshTypes();
+      setCreateOpen(false);
+      setNewName("");
+      setNewTypeName("");
+      setNewDesc("");
+      setDraftFields([{ name: "title", kind: "string", required: true, extra: "" }]);
+      toast.success(`Created collection "${cleanName}"`);
+    } catch (err: any) {
+      toast.error(err?.message || "Could not create collection");
+    } finally {
+      setCreating(false);
+    }
+  };
+
   const meshCollections: any[] = mesh?.collections || [];
   const meshApps: any[] = mesh?.apps || [];
 
@@ -103,16 +217,175 @@ export function DataExplorerView() {
         title="Data"
         description={
           loading
-            ? "Loading your household vault…"
+            ? "Loading your vault…"
             : `${ordered.length} ${ordered.length === 1 ? "collection" : "collections"} · ${totalRecords} ${totalRecords === 1 ? "record" : "records"} · owned privately on your computer`
         }
         actions={
-          <Button type="button" variant="outline" size="sm" disabled={exporting} onClick={exportJson}>
-            <Download className="mr-1.5 size-3.5" />
-            {exporting ? "Exporting…" : "Export JSON"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="mr-1.5 size-3.5" />
+              New Collection
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={downloadOpenApi}>
+              <FileJson className="mr-1.5 size-3.5" />
+              OpenAPI
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={downloadTypes}>
+              <Code2 className="mr-1.5 size-3.5" />
+              TS Types
+            </Button>
+            <Button type="button" variant="outline" size="sm" disabled={exporting} onClick={exportJson}>
+              <Download className="mr-1.5 size-3.5" />
+              {exporting ? "Exporting…" : "Export JSON"}
+            </Button>
+          </div>
         }
       />
+
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>New AEP Collection</DialogTitle>
+            <DialogDescription>
+              Collections are immediately available over the AEP REST API, live OpenAPI 3.1, Client SDK, and MCP.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-1">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="coll-name">Collection name</Label>
+                <Input
+                  id="coll-name"
+                  placeholder="recipes"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="coll-singular">Singular type name</Label>
+                <Input
+                  id="coll-singular"
+                  placeholder="recipe"
+                  value={newTypeName}
+                  onChange={(e) => setNewTypeName(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="coll-desc">Description</Label>
+              <Input
+                id="coll-desc"
+                placeholder="What records live in this collection"
+                value={newDesc}
+                onChange={(e) => setNewDesc(e.target.value)}
+              />
+            </div>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label>Fields</Label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() =>
+                    setDraftFields((prev) => [
+                      ...prev,
+                      { name: "", kind: "string", required: false, extra: "" },
+                    ])
+                  }
+                >
+                  <Plus className="mr-1 size-3.5" />
+                  Add field
+                </Button>
+              </div>
+              <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
+                {draftFields.map((f, idx) => (
+                  <div key={idx} className="space-y-1.5 rounded-lg border border-border p-2.5">
+                    <div className="flex items-center gap-2">
+                      <Input
+                        placeholder="field_name"
+                        value={f.name}
+                        onChange={(e) =>
+                          setDraftFields((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, name: e.target.value } : row)),
+                          )
+                        }
+                        className="h-8 text-xs"
+                      />
+                      <select
+                        value={f.kind}
+                        onChange={(e) =>
+                          setDraftFields((prev) =>
+                            prev.map((row, i) =>
+                              i === idx ? { ...row, kind: e.target.value as DraftField["kind"] } : row,
+                            ),
+                          )
+                        }
+                        className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                      >
+                        <option value="string">string</option>
+                        <option value="number">number</option>
+                        <option value="bool">bool</option>
+                        <option value="timestamp">timestamp</option>
+                        <option value="money">money</option>
+                        <option value="enum">enum</option>
+                        <option value="reference">reference</option>
+                      </select>
+                      <label className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                        <input
+                          type="checkbox"
+                          checked={f.required}
+                          onChange={(e) =>
+                            setDraftFields((prev) =>
+                              prev.map((row, i) => (i === idx ? { ...row, required: e.target.checked } : row)),
+                            )
+                          }
+                        />
+                        Req
+                      </label>
+                      {draftFields.length > 1 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 shrink-0"
+                          onClick={() => setDraftFields((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 className="size-3.5 text-muted-foreground" />
+                        </Button>
+                      )}
+                    </div>
+                    {(f.kind === "enum" || f.kind === "reference") && (
+                      <Input
+                        placeholder={
+                          f.kind === "enum"
+                            ? "Comma-separated values: draft, published"
+                            : "Target collection: people or blobs"
+                        }
+                        value={f.extra}
+                        onChange={(e) =>
+                          setDraftFields((prev) =>
+                            prev.map((row, i) => (i === idx ? { ...row, extra: e.target.value } : row)),
+                          )
+                        }
+                        className="h-8 text-xs"
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="button" disabled={creating} onClick={createCollection}>
+              {creating ? "Creating…" : "Create collection"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Tabs defaultValue="collections" className="space-y-4">
         <TabsList>
@@ -120,10 +393,12 @@ export function DataExplorerView() {
             <Database className="size-3.5" />
             Collections ({ordered.length})
           </TabsTrigger>
-          <TabsTrigger value="mesh" className="gap-1.5">
-            <GitBranch className="size-3.5" />
-            Apps &amp; Access
-          </TabsTrigger>
+          {capabilities.features.apps && (
+            <TabsTrigger value="mesh" className="gap-1.5">
+              <GitBranch className="size-3.5" />
+              Apps &amp; Access
+            </TabsTrigger>
+          )}
         </TabsList>
 
         <TabsContent value="mesh" className="space-y-4">

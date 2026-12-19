@@ -22,6 +22,11 @@ pub fn random(len: usize) -> String {
         .collect()
 }
 
+/// Default `ext.<namespace>` derived from an AEP-122 hyphenated ID.
+pub fn default_namespace(id: &str) -> String {
+    id.replace('-', "_")
+}
+
 /// Checks a caller-chosen ID against the AEP-122 rules.
 pub fn validate(id: &str) -> Result<()> {
     let bytes = id.as_bytes();

@@ -1,0 +1,21 @@
+[package]
+name = "homebase"
+description = "Homebase: single-binary AI-native AEP personal backend with Data UI, OpenAPI 3.1, Client SDK, MCP server, and local-first AI"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "homebase"
+path = "src/main.rs"
+
+[dependencies]
+homestead-core = { path = "../core" }
+homestead-hub = { path = "../hub" }
+homestead-cli = { path = "../cli" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
+
+[dev-dependencies]
+axum.workspace = true
+tower.workspace = true
+http-body-util = "0.1"

@@ -218,6 +218,54 @@ pub(crate) fn redirect_ok(uri: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
+/// Extracts a normalized `scheme://host[:port]` origin from an `http` or `https` URI.
+pub fn normalize_origin(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+}
+
+/// True when `origin` is a valid loopback origin (`http://localhost[:port]`,
+/// `http://127.0.0.1[:port]`, or `http://[::1][:port]`).
+pub fn is_loopback_origin(origin: &str) -> bool {
+    let Some(norm) = normalize_origin(origin) else {
+        return false;
+    };
+    let Some(authority) = norm.strip_prefix("http://") else {
+        return false;
+    };
+    let host = if let Some(rest) = authority.strip_prefix("[::1]") {
+        if rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok())
+        {
+            "[::1]"
+        } else {
+            return false;
+        }
+    } else {
+        authority.rsplit_once(':').map_or(authority, |(h, p)| {
+            if p.parse::<u16>().is_ok() {
+                h
+            } else {
+                ""
+            }
+        })
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
 fn is_loopback(uri: &str) -> bool {
     uri.starts_with("http://")
 }
@@ -334,6 +382,33 @@ impl Store {
             client_name: name,
             redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
         }))
+    }
+
+    /// True if `origin` matches a redirect URI of any currently active (approved,
+    /// non-revoked) OAuth client connection.
+    pub fn has_approved_oauth_origin(&self, origin: &str) -> Result<bool> {
+        let Some(target) = normalize_origin(origin) else {
+            return Ok(false);
+        };
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT c.redirect_uris
+             FROM oauth_clients c
+             INNER JOIN agent_connections a ON a.client_id = c.id
+             WHERE a.revoke_time IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            let uris: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            if uris
+                .iter()
+                .any(|u| normalize_origin(u).as_deref() == Some(target.as_str()))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Checks a client and its redirect URI. Until both check out, errors go

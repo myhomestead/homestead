@@ -210,36 +210,336 @@ function sortRecords(records, orderBy) {
   });
 }
 
-function parseSimpleLiteral(raw) {
-  const s = raw.trim();
-  if (s === "true") return { ok: true, value: true };
-  if (s === "false") return { ok: true, value: false };
-  if (s === "null") return { ok: true, value: null };
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    return { ok: true, value: s.slice(1, -1) };
+// ---- AEP-160 CEL builder & offline evaluator -------------------------------
+
+function formatCelString(str) {
+  return `"${String(str).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function formatCelValue(val) {
+  if (val === null) return "null";
+  if (typeof val === "boolean") return val ? "true" : "false";
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) throw new TypeError("CEL numeric literal must be finite");
+    return String(val);
   }
-  if (/^-?\d+(?:\.\d+)?$/.test(s)) return { ok: true, value: Number(s) };
-  return { ok: false, value: undefined };
+  if (typeof val === "string") return formatCelString(val);
+  if (val instanceof Date) return `timestamp(${formatCelString(val.toISOString())})`;
+  if (val && typeof val === "object" && typeof val.__celTimestamp === "string") {
+    return `timestamp(${formatCelString(val.__celTimestamp)})`;
+  }
+  throw new TypeError(`Unsupported CEL literal value: ${typeof val}`);
+}
+
+function makeCelExpr(text) {
+  const expr = {
+    __celExpr: true,
+    toString() {
+      return text;
+    },
+    and(other) {
+      return cel.and(expr, other);
+    },
+    or(other) {
+      return cel.or(expr, other);
+    },
+    not() {
+      return cel.not(expr);
+    },
+  };
+  return expr;
+}
+
+function exprText(item) {
+  if (!item) return "";
+  if (typeof item === "string") return item.trim();
+  if (typeof item.toString === "function") return String(item.toString()).trim();
+  return "";
+}
+
+function createFieldProxy(prefix) {
+  const cmp = (op, val) => makeCelExpr(`${prefix} ${op} ${formatCelValue(val)}`);
+  const methods = {
+    eq: (v) => cmp("==", v),
+    ne: (v) => cmp("!=", v),
+    lt: (v) => cmp("<", v),
+    lte: (v) => cmp("<=", v),
+    gt: (v) => cmp(">", v),
+    gte: (v) => cmp(">=", v),
+    isNull: () => makeCelExpr(`${prefix} == null`),
+    isNotNull: () => makeCelExpr(`${prefix} != null`),
+    path: () => prefix,
+  };
+  return new Proxy(methods, {
+    get(target, prop) {
+      if (typeof prop === "symbol") return undefined;
+      if (prefix && Object.prototype.hasOwnProperty.call(target, prop)) {
+        return target[prop];
+      }
+      const nextPath = prefix ? `${prefix}.${prop}` : prop;
+      return createFieldProxy(nextPath);
+    },
+  });
+}
+
+/**
+ * Type-safe AEP-160 CEL expression builder aligned with `crates/core/src/filter.rs`.
+ */
+export const cel = {
+  field(path) {
+    if (typeof path !== "string" || !/^[a-zA-Z_][a-zA-Z0-9_.]*$/.test(path)) {
+      throw new TypeError(`Invalid CEL field path: ${path}`);
+    }
+    return createFieldProxy(path);
+  },
+  proxy() {
+    return createFieldProxy("");
+  },
+  timestamp(value) {
+    const iso = value instanceof Date ? value.toISOString() : String(value);
+    return { __celTimestamp: iso };
+  },
+  expr(raw) {
+    return makeCelExpr(String(raw));
+  },
+  and(...exprs) {
+    const parts = exprs.map(exprText).filter(Boolean);
+    if (parts.length === 0) return makeCelExpr("");
+    if (parts.length === 1) return makeCelExpr(parts[0]);
+    return makeCelExpr(parts.map((p) => `(${p})`).join(" && "));
+  },
+  or(...exprs) {
+    const parts = exprs.map(exprText).filter(Boolean);
+    if (parts.length === 0) return makeCelExpr("");
+    if (parts.length === 1) return makeCelExpr(parts[0]);
+    return makeCelExpr(parts.map((p) => `(${p})`).join(" || "));
+  },
+  not(expr) {
+    const s = exprText(expr);
+    return makeCelExpr(s ? `!(${s})` : "");
+  },
+};
+
+function resolveFilterOption(opts = {}) {
+  const parts = [];
+  if (opts.filter !== undefined && opts.filter !== null) {
+    const s = exprText(opts.filter);
+    if (s) parts.push(s);
+  }
+  if (typeof opts.where === "function") {
+    const built = exprText(opts.where(cel.proxy()));
+    if (built) parts.push(built);
+  } else if (opts.where !== undefined && opts.where !== null) {
+    const built = exprText(opts.where);
+    if (built) parts.push(built);
+  }
+  if (parts.length === 0) return undefined;
+  if (parts.length === 1) return parts[0];
+  return parts.map((p) => `(${p})`).join(" && ");
+}
+
+function tokenizeCel(input) {
+  const tokens = [];
+  let i = 0;
+  while (i < input.length) {
+    const c = input[i];
+    if (/\s/.test(c)) {
+      i++;
+    } else if (c === "(") {
+      tokens.push({ kind: "lparen" });
+      i++;
+    } else if (c === ")") {
+      tokens.push({ kind: "rparen" });
+      i++;
+    } else if (c === '"') {
+      let s = "";
+      i++;
+      let closed = false;
+      while (i < input.length) {
+        const ch = input[i];
+        if (ch === '"') {
+          closed = true;
+          i++;
+          break;
+        }
+        if (ch === "\\") {
+          const next = input[i + 1];
+          if (next === '"' || next === "\\") {
+            s += next;
+            i += 2;
+            continue;
+          }
+          throw new SyntaxError("CEL filter has an unsupported escape");
+        }
+        s += ch;
+        i++;
+      }
+      if (!closed) throw new SyntaxError("CEL filter has an unterminated string");
+      tokens.push({ kind: "str", value: s });
+    } else if (/[0-9]/.test(c) || (c === "-" && i + 1 < input.length && /[0-9]/.test(input[i + 1]))) {
+      const start = i;
+      i++;
+      while (i < input.length && (/[0-9.]/.test(input[i]))) i++;
+      const n = Number(input.slice(start, i));
+      if (!Number.isFinite(n)) throw new SyntaxError("CEL filter has an invalid number");
+      tokens.push({ kind: "num", value: n });
+    } else if (/[a-zA-Z_]/.test(c)) {
+      const start = i;
+      while (i < input.length && /[a-zA-Z0-9_.]/.test(input[i])) i++;
+      tokens.push({ kind: "ident", value: input.slice(start, i) });
+    } else {
+      const two = input.slice(i, i + 2);
+      if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||") {
+        tokens.push({ kind: "op", value: two });
+        i += 2;
+      } else if (c === "<" || c === ">" || c === "!") {
+        tokens.push({ kind: "op", value: c });
+        i++;
+      } else {
+        throw new SyntaxError(`CEL filter has unexpected character '${c}'`);
+      }
+    }
+  }
+  return tokens;
+}
+
+function parseCelAst(input) {
+  const tokens = tokenizeCel(input);
+  let pos = 0;
+  const peek = () => tokens[pos] || null;
+  const next = () => tokens[pos++] || null;
+
+  function parseOr() {
+    let left = parseAnd();
+    while (peek()?.kind === "op" && peek().value === "||") {
+      next();
+      left = { kind: "or", left, right: parseAnd() };
+    }
+    return left;
+  }
+
+  function parseAnd() {
+    let left = parseUnary();
+    while (peek()?.kind === "op" && peek().value === "&&") {
+      next();
+      left = { kind: "and", left, right: parseUnary() };
+    }
+    return left;
+  }
+
+  function parseUnary() {
+    if (peek()?.kind === "op" && peek().value === "!") {
+      next();
+      return { kind: "not", expr: parseUnary() };
+    }
+    if (peek()?.kind === "lparen") {
+      next();
+      const inner = parseOr();
+      if (next()?.kind !== "rparen") throw new SyntaxError("CEL filter missing ')'");
+      return inner;
+    }
+    return parseCmp();
+  }
+
+  function parseTerm() {
+    const t = next();
+    if (!t) throw new SyntaxError("CEL filter ended unexpectedly");
+    if (t.kind === "str") return { kind: "lit", value: t.value };
+    if (t.kind === "num") return { kind: "lit", value: t.value };
+    if (t.kind === "ident") {
+      if (t.value === "true") return { kind: "lit", value: true };
+      if (t.value === "false") return { kind: "lit", value: false };
+      if (t.value === "null") return { kind: "lit", value: null };
+      if (t.value === "timestamp" && peek()?.kind === "lparen") {
+        next();
+        const arg = next();
+        if (arg?.kind !== "str") throw new SyntaxError("timestamp() requires a string argument");
+        if (next()?.kind !== "rparen") throw new SyntaxError("timestamp() missing ')'");
+        const ms = Date.parse(arg.value);
+        if (Number.isNaN(ms)) throw new SyntaxError(`invalid timestamp "${arg.value}"`);
+        return { kind: "timestamp", ms, iso: new Date(ms).toISOString() };
+      }
+      return { kind: "field", path: t.value };
+    }
+    throw new SyntaxError("CEL filter expected a field or literal");
+  }
+
+  function parseCmp() {
+    const left = parseTerm();
+    const op = next();
+    if (op?.kind !== "op" || !["==", "!=", "<", "<=", ">", ">="].includes(op.value)) {
+      throw new SyntaxError("CEL filter expected a comparison operator");
+    }
+    const right = parseTerm();
+    return { kind: "cmp", op: op.value, left, right };
+  }
+
+  const ast = parseOr();
+  if (pos < tokens.length) throw new SyntaxError("CEL filter has trailing tokens");
+  return ast;
+}
+
+function evalCelTerm(term, record) {
+  if (term.kind === "field") return { value: getFieldValue(record, term.path), isTs: false };
+  if (term.kind === "timestamp") return { value: term.ms, isTs: true };
+  return { value: term.value, isTs: false };
+}
+
+function evalCelNode(node, record) {
+  if (node.kind === "or") return evalCelNode(node.left, record) || evalCelNode(node.right, record);
+  if (node.kind === "and") return evalCelNode(node.left, record) && evalCelNode(node.right, record);
+  if (node.kind === "not") return !evalCelNode(node.expr, record);
+  if (node.kind === "cmp") {
+    const l = evalCelTerm(node.left, record);
+    const r = evalCelTerm(node.right, record);
+    let lv = l.value;
+    let rv = r.value;
+    if (l.isTs && typeof rv === "string") {
+      const ms = Date.parse(rv);
+      rv = Number.isNaN(ms) ? undefined : ms;
+    } else if (r.isTs && typeof lv === "string") {
+      const ms = Date.parse(lv);
+      lv = Number.isNaN(ms) ? undefined : ms;
+    }
+    if (node.op === "==" || node.op === "!=") {
+      const eq =
+        lv === null || lv === undefined
+          ? rv === null || rv === undefined
+          : rv === null || rv === undefined
+            ? false
+            : lv === rv;
+      return node.op === "==" ? eq : !eq;
+    }
+    if (lv === null || lv === undefined || rv === null || rv === undefined) return false;
+    if (typeof lv !== typeof rv) return false;
+    if (node.op === "<") return lv < rv;
+    if (node.op === "<=") return lv <= rv;
+    if (node.op === ">") return lv > rv;
+    if (node.op === ">=") return lv >= rv;
+  }
+  return false;
+}
+
+/**
+ * Evaluates a Homestead AEP-160 CEL filter string (or `cel` expression) against
+ * an in-memory record object. Matches `crates/core/src/filter.rs`.
+ */
+export function evaluateCel(filter, record) {
+  const s = exprText(filter);
+  if (!s) return true;
+  return evalCelNode(parseCelAst(s), record);
 }
 
 function filterRecordsSimple(records, filter) {
-  if (!filter || typeof filter !== "string" || !filter.trim()) return records;
-  const parts = filter.split("&&").map((p) => p.trim()).filter(Boolean);
-  const predicates = [];
-  for (const part of parts) {
-    const m = /^([a-zA-Z_][a-zA-Z0-9_.]*)\s*(==|!=)\s*(.+)$/.exec(part);
-    if (!m) return records; // Complex CEL expression: return cached records unfiltered rather than dropping valid ones.
-    const lit = parseSimpleLiteral(m[3]);
-    if (!lit.ok) return records;
-    predicates.push({ field: m[1], op: m[2], value: lit.value });
+  const s = exprText(filter);
+  if (!s) return records;
+  let ast;
+  try {
+    ast = parseCelAst(s);
+  } catch (_) {
+    return records; // Unsupported CEL syntax: return cached records unfiltered rather than dropping valid ones.
   }
-  return records.filter((rec) =>
-    predicates.every((p) => {
-      const actual = getFieldValue(rec, p.field);
-      const eq = p.value === null ? actual === null || actual === undefined : actual === p.value;
-      return p.op === "==" ? eq : !eq;
-    }),
-  );
+  return records.filter((rec) => evalCelNode(ast, rec));
 }
 
 /**
@@ -518,8 +818,315 @@ function createIndexedDbOfflineStore(dbName) {
   };
 }
 
+// ---- OAuth 2.1 + PKCE S256 helper (for external Client SDK apps) -----------
+
+function base64UrlEncode(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = typeof btoa === "function"
+    ? btoa(bin)
+    : Buffer.from(bytes).toString("base64");
+  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function randomBase64Url(numBytes = 32) {
+  const bytes = new Uint8Array(numBytes);
+  if (typeof globalThis.crypto !== "undefined" && globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return base64UrlEncode(bytes);
+}
+
+async function sha256Base64Url(input) {
+  const data = new TextEncoder().encode(input);
+  if (typeof globalThis.crypto === "undefined" || !globalThis.crypto?.subtle?.digest) {
+    throw new Error("Web Crypto subtle.digest is required for OAuth PKCE S256");
+  }
+  const hash = await globalThis.crypto.subtle.digest("SHA-256", data);
+  return base64UrlEncode(new Uint8Array(hash));
+}
+
+function createOAuthController(apiBase, authOpts, doFetch) {
+  const storage =
+    authOpts.storage !== undefined
+      ? authOpts.storage
+      : (typeof globalThis.localStorage !== "undefined" ? globalThis.localStorage : null);
+  const storageKey = authOpts.storageKey || `homestead_oauth_${apiBase}`;
+  const loc = authOpts.location || globalThis.location;
+  const hist = authOpts.history || globalThis.history;
+  const clientName = authOpts.clientName || "Homestead App";
+  const scope = authOpts.scope || "build";
+
+  const readState = () => {
+    if (!storage) return {};
+    try {
+      const raw = storage.getItem(storageKey);
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  };
+  let state = readState();
+  const saveState = (next) => {
+    state = { ...state, ...next };
+    if (storage) {
+      try { storage.setItem(storageKey, JSON.stringify(state)); } catch (_) { /* ignore */ }
+    }
+  };
+  const clearState = (keepClient = true) => {
+    state = keepClient && state.clientId ? { clientId: state.clientId } : {};
+    if (storage) {
+      try {
+        if (Object.keys(state).length === 0) storage.removeItem(storageKey);
+        else storage.setItem(storageKey, JSON.stringify(state));
+      } catch (_) { /* ignore */ }
+    }
+  };
+
+  let refreshInFlight = null;
+
+  const resolveRedirectUri = (override) => {
+    if (override) return override;
+    if (authOpts.redirectUri) return authOpts.redirectUri;
+    if (loc && loc.origin) return `${loc.origin}${loc.pathname || "/"}`;
+    throw new Error("OAuth signIn requires redirectUri");
+  };
+
+  async function ensureRegistered(redirectUri) {
+    if (state.clientId && state.registeredRedirectUri === redirectUri) {
+      return state.clientId;
+    }
+    const res = await doFetch(`${apiBase}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: clientName,
+        redirect_uris: [redirectUri],
+      }),
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok || !data.client_id) {
+      throw new HomesteadError(
+        res.status,
+        data.error || "OAuth registration failed",
+        data.error_description || text || "Failed to register OAuth client",
+        data.error,
+      );
+    }
+    saveState({ clientId: data.client_id, registeredRedirectUri: redirectUri });
+    return data.client_id;
+  }
+
+  async function signIn(opts = {}) {
+    const redirectUri = resolveRedirectUri(opts.redirectUri);
+    const clientId = await ensureRegistered(redirectUri);
+    const verifier = randomBase64Url(32);
+    const challenge = await sha256Base64Url(verifier);
+    const oauthState = randomBase64Url(16);
+    saveState({ pendingVerifier: verifier, pendingState: oauthState, pendingRedirectUri: redirectUri });
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      state: oauthState,
+      scope,
+    });
+    const authorizeUrl = `${apiBase}/oauth/authorize?${params.toString()}`;
+    if (opts.redirect !== false && loc && typeof loc.assign === "function") {
+      loc.assign(authorizeUrl);
+    }
+    return { url: authorizeUrl, state: oauthState };
+  }
+
+  async function handleCallback(callbackUrl) {
+    const rawUrl = callbackUrl || (loc && loc.href);
+    if (!rawUrl) throw new Error("handleCallback requires a callback URL");
+    const u = new URL(rawUrl);
+    const err = u.searchParams.get("error");
+    if (err) {
+      throw new HomesteadError(400, err, u.searchParams.get("error_description") || err, err);
+    }
+    const code = u.searchParams.get("code");
+    const returnedState = u.searchParams.get("state");
+    if (!code) return null;
+    if (state.pendingState && returnedState !== state.pendingState) {
+      throw new HomesteadError(400, "OAuth state mismatch", "OAuth state parameter did not match", "invalid_state");
+    }
+    const redirectUri = state.pendingRedirectUri || resolveRedirectUri();
+    const form = new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      client_id: state.clientId || "",
+      redirect_uri: redirectUri,
+      code_verifier: state.pendingVerifier || "",
+    });
+    const res = await doFetch(`${apiBase}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok || !data.access_token) {
+      throw new HomesteadError(
+        res.status,
+        data.error || "OAuth token exchange failed",
+        data.error_description || text || "Could not exchange OAuth authorization code",
+        data.error,
+      );
+    }
+    const expiresAt = typeof data.expires_in === "number"
+      ? Date.now() + data.expires_in * 1000
+      : null;
+    saveState({
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || state.refreshToken || null,
+      expiresAt,
+      pendingVerifier: null,
+      pendingState: null,
+      pendingRedirectUri: null,
+    });
+    if (!callbackUrl && hist && typeof hist.replaceState === "function" && loc) {
+      u.searchParams.delete("code");
+      u.searchParams.delete("state");
+      const clean = `${u.pathname}${u.search}${u.hash}`;
+      hist.replaceState(null, "", clean);
+    }
+    return data;
+  }
+
+  async function refresh() {
+    if (!state.refreshToken) return null;
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = (async () => {
+      try {
+        const form = new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: state.refreshToken,
+          client_id: state.clientId || "",
+        });
+        const res = await doFetch(`${apiBase}/oauth/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+        });
+        const text = await res.text();
+        const data = text ? JSON.parse(text) : {};
+        if (!res.ok || !data.access_token) {
+          clearState(true);
+          return null;
+        }
+        const expiresAt = typeof data.expires_in === "number"
+          ? Date.now() + data.expires_in * 1000
+          : null;
+        saveState({
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || state.refreshToken,
+          expiresAt,
+        });
+        return data.access_token;
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+    return refreshInFlight;
+  }
+
+  async function signOut() {
+    const revoking = state.refreshToken || state.accessToken;
+    clearState(true);
+    if (revoking) {
+      try {
+        const form = new URLSearchParams({ token: revoking });
+        await doFetch(`${apiBase}/oauth/revoke`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+        });
+      } catch (_) { /* best effort */ }
+    }
+  }
+
+  return {
+    isSignedIn: () => Boolean(state.accessToken),
+    token: () => state.accessToken || null,
+    signIn,
+    handleCallback,
+    refresh,
+    signOut,
+  };
+}
+
 /**
- * Connects the page to its Homestead.
+ * Creates a standalone AEP-native Homestead client for external web apps,
+ * scripts, CLIs, Node/Bun/Deno, or mobile apps.
+ *
+ * Unlike `connect()` (which is zero-config for bundled app pages), `createClient()`
+ * is synchronous and takes an explicit `url` plus either a `token` (static string
+ * or async getter) or `auth: { mode: "oauth", ... }`.
+ */
+export function createClient(options = {}) {
+  if (!options || typeof options.url !== "string" || !options.url.trim()) {
+    throw new TypeError("createClient requires a non-empty `url` (e.g. 'http://localhost:8787')");
+  }
+  const apiBase = options.url.trim().replace(/\/+$/, "");
+  const doFetch = options.fetch || globalThis.fetch.bind(globalThis);
+  const authController =
+    options.auth && options.auth.mode === "oauth"
+      ? createOAuthController(apiBase, options.auth, doFetch)
+      : null;
+
+  const offlineEnabled = options.offline === true || Boolean(options.offlineStore);
+  const dbName = options.offlineDbName || `homestead_client_${apiBase.replace(/[^a-zA-Z0-9]+/g, "_")}`;
+  const offlineStore = offlineEnabled
+    ? (options.offlineStore ||
+        (typeof globalThis.indexedDB !== "undefined"
+          ? createIndexedDbOfflineStore(dbName)
+          : createMemoryOfflineStore()))
+    : null;
+
+  const { client } = buildClientCore({
+    apiBase,
+    hub: apiBase,
+    app: options.app || null,
+    isSandbox: false,
+    shareId: null,
+    doFetch,
+    getToken: async () => {
+      if (typeof options.token === "function") return await options.token();
+      if (typeof options.token === "string" && options.token) return options.token;
+      if (authController) return authController.token();
+      return null;
+    },
+    getTokenSync: () => {
+      if (typeof options.token === "string" && options.token) return options.token;
+      if (authController) return authController.token() || "";
+      return "";
+    },
+    onUnauthorized: async () => {
+      if (authController) {
+        const refreshed = await authController.refresh();
+        if (refreshed) return { retry: true };
+      }
+      return { retry: false };
+    },
+    offlineEnabled,
+    offlineStore,
+    customFetchProvided: Boolean(options.fetch),
+    registerSw: false,
+    authController,
+  });
+
+  return client;
+}
+
+/**
+ * Connects a bundled app page (or guest share page) to its Homestead.
  *
  * Options: `fetch`, `location`, `storage`, `history` (for tests or other
  * environments), `token` to supply one directly, `offline` (default true for
@@ -570,8 +1177,55 @@ export async function connect(options = {}) {
     ? (options.offlineStore || createIndexedDbOfflineStore(dbName))
     : null;
 
+  const { client, ensureOfflineReady } = buildClientCore({
+    apiBase: "",
+    hub,
+    app,
+    isSandbox,
+    shareId,
+    doFetch,
+    getToken: async () => token,
+    getTokenSync: () => token,
+    onUnauthorized: async () => {
+      await signIn();
+      return { retry: false };
+    },
+    offlineEnabled,
+    offlineStore,
+    customFetchProvided: Boolean(options.fetch),
+    registerSw: true,
+    authController: null,
+  });
+
+  await ensureOfflineReady();
+
+  if (options.nav !== false && typeof globalThis.document !== "undefined" && globalThis.document && globalThis.document.body) {
+    ensurePwaHead(globalThis.document);
+    mountHomeBar(globalThis.document, hub, doFetch, storage, token, loc, offlineEnabled ? client.offline : null);
+  }
+  return client;
+}
+
+function buildClientCore({
+  apiBase,
+  hub,
+  app,
+  isSandbox,
+  shareId,
+  doFetch,
+  getToken,
+  getTokenSync,
+  onUnauthorized,
+  offlineEnabled,
+  offlineStore,
+  customFetchProvided,
+  registerSw,
+  authController,
+}) {
+  const apiUrl = (path) => `${apiBase}/v1/${path}`;
+
   const isBrowserOffline = () =>
-    !options.fetch &&
+    !customFetchProvided &&
     typeof globalThis.navigator !== "undefined" &&
     globalThis.navigator &&
     globalThis.navigator.onLine === false;
@@ -586,6 +1240,7 @@ export async function connect(options = {}) {
   let syncInFlight = null;
   let retryTimer = null;
   let retryDelayMs = 3000;
+  let offlineInitPromise = null;
   const statusListeners = new Set();
   const watchObservers = new Set(); // { collection, onChange }
 
@@ -643,28 +1298,34 @@ export async function connect(options = {}) {
     }
   };
 
-  if (offlineEnabled && offlineStore) {
-    try {
-      const [loadedOutbox, loadedConflicts, savedLastSync] = await Promise.all([
-        offlineStore.getOutbox(),
-        offlineStore.getMeta("conflicts"),
-        offlineStore.getMeta("last_sync_time"),
-      ]);
-      if (Array.isArray(loadedOutbox)) {
-        cachedOutbox = loadedOutbox;
-        for (const item of cachedOutbox) {
-          if (typeof item.id === "number" && item.id >= nextMutationId) {
-            nextMutationId = item.id + 1;
+  function ensureOfflineReady() {
+    if (!offlineEnabled || !offlineStore) return Promise.resolve();
+    if (!offlineInitPromise) {
+      offlineInitPromise = (async () => {
+        try {
+          const [loadedOutbox, loadedConflicts, savedLastSync] = await Promise.all([
+            offlineStore.getOutbox(),
+            offlineStore.getMeta("conflicts"),
+            offlineStore.getMeta("last_sync_time"),
+          ]);
+          if (Array.isArray(loadedOutbox)) {
+            cachedOutbox = loadedOutbox;
+            for (const item of cachedOutbox) {
+              if (typeof item.id === "number" && item.id >= nextMutationId) {
+                nextMutationId = item.id + 1;
+              }
+            }
           }
-        }
-      }
-      if (Array.isArray(loadedConflicts)) {
-        cachedConflicts = loadedConflicts;
-      }
-      if (typeof savedLastSync === "string") {
-        lastSyncTime = savedLastSync;
-      }
-    } catch (_) { /* ignore store init errors */ }
+          if (Array.isArray(loadedConflicts)) {
+            cachedConflicts = loadedConflicts;
+          }
+          if (typeof savedLastSync === "string") {
+            lastSyncTime = savedLastSync;
+          }
+        } catch (_) { /* ignore store init errors */ }
+      })();
+    }
+    return offlineInitPromise;
   }
 
   function parseProblem(text) {
@@ -677,23 +1338,29 @@ export async function connect(options = {}) {
   }
 
   async function requestRaw(method, path, body, extraHeaders = {}, extraInit = {}) {
+    if (offlineEnabled) await ensureOfflineReady();
     if (!extraInit.forceNetwork && offlineEnabled && isBrowserOffline()) {
       setOnline(false);
       throw new TypeError("Offline");
     }
-    const headers = { authorization: `Bearer ${token}`, ...extraHeaders };
-    let payload;
-    if (body instanceof Blob || (typeof ArrayBuffer !== "undefined" && body instanceof ArrayBuffer)) {
-      payload = body;
-    } else if (body !== undefined) {
-      headers["content-type"] = method === "PATCH" ? "application/merge-patch+json" : "application/json";
-      payload = JSON.stringify(body);
-    }
-    const init = { method, headers, body: payload };
-    if (extraInit && extraInit.signal) init.signal = extraInit.signal;
+    const buildInit = async () => {
+      const tok = await getToken();
+      const headers = { ...extraHeaders };
+      if (tok) headers.authorization = `Bearer ${tok}`;
+      let payload;
+      if (body instanceof Blob || (typeof ArrayBuffer !== "undefined" && body instanceof ArrayBuffer)) {
+        payload = body;
+      } else if (body !== undefined) {
+        headers["content-type"] = method === "PATCH" ? "application/merge-patch+json" : "application/json";
+        payload = JSON.stringify(body);
+      }
+      const init = { method, headers, body: payload };
+      if (extraInit && extraInit.signal) init.signal = extraInit.signal;
+      return init;
+    };
     let res;
     try {
-      res = await doFetch(`/v1/${path}`, init);
+      res = await doFetch(apiUrl(path), await buildInit());
     } catch (err) {
       if (isNetworkError(err)) {
         setOnline(false);
@@ -701,8 +1368,11 @@ export async function connect(options = {}) {
       throw err;
     }
     setOnline(true);
-    if (res.status === 401) {
-      await signIn();
+    if (res.status === 401 && !extraInit._retriedAuth && typeof onUnauthorized === "function") {
+      const outcome = await onUnauthorized();
+      if (outcome && outcome.retry) {
+        return requestRaw(method, path, body, extraHeaders, { ...extraInit, _retriedAuth: true });
+      }
     }
     if (!res.ok) {
       const text = await res.text();
@@ -1095,9 +1765,10 @@ export async function connect(options = {}) {
     const q = new URLSearchParams();
     const pick = (snake, camel) => opts[snake] ?? opts[camel];
     const add = (k, v) => { if (v !== undefined && v !== null) q.set(k, String(v)); };
-    add("filter", opts.filter);
+    const resolvedFilter = resolveFilterOption(opts);
+    add("filter", resolvedFilter);
     add("order_by", pick("order_by", "orderBy"));
-    add("max_page_size", pick("max_page_size", "maxPageSize"));
+    add("max_page_size", pick("max_page_size", "maxPageSize") ?? opts.pageSize);
     add("page_token", pick("page_token", "pageToken"));
     add("show_deleted", pick("show_deleted", "showDeleted"));
     add("search", opts.search);
@@ -1107,6 +1778,8 @@ export async function connect(options = {}) {
   };
 
   async function listFromCache(collection, opts = {}) {
+    await ensureOfflineReady();
+    const resolvedFilter = resolveFilterOption(opts);
     const qKey = `query:${collection}:${query(opts)}`;
     const synced = await isCollectionSynced(collection);
     const hasPending = pendingPathsForCollection(collection).size > 0;
@@ -1115,16 +1788,16 @@ export async function connect(options = {}) {
       return null;
     }
     let records;
-    if (opts.filter && cachedQuery && Array.isArray(cachedQuery.results)) {
+    if (resolvedFilter && cachedQuery && Array.isArray(cachedQuery.results)) {
       records = applyOutboxToCollection(collection, cachedQuery.results);
-      records = filterRecordsSimple(records, opts.filter);
+      records = filterRecordsSimple(records, resolvedFilter);
     } else {
       const stored = await offlineStore.listRecords(collection);
       records = applyOutboxToCollection(collection, stored);
-      if (opts.filter) records = filterRecordsSimple(records, opts.filter);
+      if (resolvedFilter) records = filterRecordsSimple(records, resolvedFilter);
     }
     records = sortRecords(records, opts.order_by ?? opts.orderBy);
-    const maxPage = opts.max_page_size ?? opts.maxPageSize;
+    const maxPage = opts.max_page_size ?? opts.maxPageSize ?? opts.pageSize;
     if (typeof maxPage === "number" && maxPage > 0 && records.length > maxPage) {
       records = records.slice(0, maxPage);
     }
@@ -1135,12 +1808,13 @@ export async function connect(options = {}) {
   }
 
   async function listRecords(collection, opts = {}) {
+    const resolvedFilter = resolveFilterOption(opts);
     const qs = query(opts);
     try {
       const page = await request("GET", `${collection}${qs}`);
       if (offlineEnabled && offlineStore && page && Array.isArray(page.results)) {
         const isFullUnfiltered =
-          !opts.filter &&
+          !resolvedFilter &&
           !opts.search &&
           !(opts.page_token ?? opts.pageToken) &&
           !page.next_page_token;
@@ -1151,16 +1825,15 @@ export async function connect(options = {}) {
           pendingPathsForCollection(collection),
         );
         await markCollectionSynced(collection);
-        if (opts.filter || opts.search) {
+        if (resolvedFilter || opts.search) {
           await offlineStore.setMeta(`query:${collection}:${qs}`, page);
         }
         if (cachedOutbox.length > 0) {
+          const merged = applyOutboxToCollection(collection, page.results);
+          const filtered = resolvedFilter ? filterRecordsSimple(merged, resolvedFilter) : merged;
           return {
             ...page,
-            results: sortRecords(
-              applyOutboxToCollection(collection, page.results),
-              opts.order_by ?? opts.orderBy,
-            ),
+            results: sortRecords(filtered, opts.order_by ?? opts.orderBy),
           };
         }
       }
@@ -1177,6 +1850,7 @@ export async function connect(options = {}) {
   }
 
   async function listAll(collection, opts = {}) {
+    const resolvedFilter = resolveFilterOption(opts);
     const limit = opts.limit === undefined ? 10000 : opts.limit;
     if (limit <= 0) return [];
     const results = [];
@@ -1208,7 +1882,7 @@ export async function connect(options = {}) {
       }
       if (offlineEnabled && offlineStore) {
         const isFullUnfiltered =
-          !opts.filter &&
+          !resolvedFilter &&
           !opts.search &&
           !(opts.page_token ?? opts.pageToken);
         await offlineStore.putRecords(
@@ -1218,12 +1892,12 @@ export async function connect(options = {}) {
           pendingPathsForCollection(collection),
         );
         await markCollectionSynced(collection);
-        if (opts.filter || opts.search) {
+        if (resolvedFilter || opts.search) {
           await offlineStore.setMeta(`query:${collection}:${query(opts)}`, { results });
         }
         if (cachedOutbox.length > 0) {
           const merged = applyOutboxToCollection(collection, results);
-          const filtered = opts.filter ? filterRecordsSimple(merged, opts.filter) : merged;
+          const filtered = resolvedFilter ? filterRecordsSimple(merged, resolvedFilter) : merged;
           return sortRecords(filtered, opts.order_by ?? opts.orderBy).slice(0, limit);
         }
       }
@@ -1232,6 +1906,58 @@ export async function connect(options = {}) {
       if (offlineEnabled && offlineStore && isNetworkError(err)) {
         const cached = await listFromCache(collection, { ...opts, limit });
         if (cached !== null) return cached;
+      }
+      throw err;
+    }
+  }
+
+  async function* iterateRecords(collection, opts = {}) {
+    const limit = opts.limit === undefined ? Infinity : opts.limit;
+    if (limit <= 0) return;
+    let yielded = 0;
+    let pageToken = opts.page_token ?? opts.pageToken;
+    while (yielded < limit) {
+      const pageOpts = { ...opts };
+      delete pageOpts.limit;
+      delete pageOpts.pageToken;
+      if (pageToken !== undefined && pageToken !== null) {
+        pageOpts.page_token = pageToken;
+      } else {
+        delete pageOpts.page_token;
+      }
+      const page = await listRecords(collection, pageOpts);
+      const batch = page && Array.isArray(page.results) ? page.results : [];
+      for (const rec of batch) {
+        yield rec;
+        yielded += 1;
+        if (yielded >= limit) return;
+      }
+      const next = page && page.next_page_token;
+      if (!next || next === pageToken) return;
+      pageToken = next;
+    }
+  }
+
+  async function batchGetRecords(collection, paths) {
+    if (!Array.isArray(paths) || paths.length === 0) return [];
+    const normalized = paths.map((p) => (p.includes("/") ? p : `${collection}/${p}`));
+    try {
+      const res = await request("POST", `${collection}:batchGet`, { paths: normalized });
+      const list = res && Array.isArray(res.results) ? res.results : [];
+      if (offlineEnabled && offlineStore && list.length > 0) {
+        await offlineStore.putRecords(collection, list, false);
+      }
+      return list;
+    } catch (err) {
+      if (offlineEnabled && offlineStore && isNetworkError(err)) {
+        await ensureOfflineReady();
+        const out = [];
+        for (const p of normalized) {
+          const cached = await offlineStore.getRecord(p);
+          if (!cached) throw err;
+          out.push(cached);
+        }
+        return out;
       }
       throw err;
     }
@@ -1301,12 +2027,14 @@ export async function connect(options = {}) {
     }
   }
 
-  async function deleteRecord(path) {
+  async function deleteRecord(path, opts = {}) {
+    if (offlineEnabled) await ensureOfflineReady();
     if (offlineEnabled && cachedOutbox.some((m) => m.op === "create" && m.path === path)) {
       return await enqueueDelete(path);
     }
     try {
-      const res = await request("DELETE", path);
+      const hdrs = opts && opts.etag ? { "if-match": opts.etag } : {};
+      const res = await request("DELETE", path, undefined, hdrs);
       if (offlineEnabled && offlineStore) {
         await offlineStore.deleteRecord(path);
       }
@@ -1319,9 +2047,10 @@ export async function connect(options = {}) {
     }
   }
 
-  async function undeleteRecord(path) {
+  async function undeleteRecord(path, opts = {}) {
     try {
-      const restored = await request("POST", `${path}:undelete`);
+      const hdrs = opts && opts.etag ? { "if-match": opts.etag } : {};
+      const restored = await request("POST", `${path}:undelete`, undefined, hdrs);
       if (offlineEnabled && offlineStore && restored && restored.path) {
         await offlineStore.putRecord(collectionFromPath(restored.path), restored);
       }
@@ -1332,6 +2061,47 @@ export async function connect(options = {}) {
       }
       throw err;
     }
+  }
+
+  /**
+   * Optimistic concurrency read-modify-write helper (AEP-134 JSON Merge Patch +
+   * AEP-154 `If-Match` ETag precondition). Automatically retries on HTTP 412.
+   */
+  async function mutateRecord(path, updater, opts = {}) {
+    const maxRetries = typeof opts.maxRetries === "number" && opts.maxRetries >= 0 ? opts.maxRetries : 3;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const current = await getRecord(path);
+      const patch = await updater(current);
+      if (patch === null || patch === undefined) {
+        return current;
+      }
+      try {
+        return await updateRecord(path, patch, { etag: current.etag });
+      } catch (err) {
+        if (err instanceof HomesteadError && err.status === 412 && attempt < maxRetries) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new HomesteadError(412, "Precondition failed", "mutate exceeded maxRetries");
+  }
+
+  async function searchRecords(q, opts = {}) {
+    const params = new URLSearchParams();
+    if (typeof q === "string") params.set("q", q);
+    const colls = opts.collections || opts.collection;
+    if (Array.isArray(colls) && colls.length > 0) {
+      params.set("collection", colls.join(","));
+    } else if (typeof colls === "string" && colls.trim()) {
+      params.set("collection", colls.trim());
+    }
+    const maxPage = opts.max_page_size ?? opts.maxPageSize ?? opts.limit;
+    if (typeof maxPage === "number" && maxPage > 0) {
+      params.set("max_page_size", String(maxPage));
+    }
+    const res = await request("GET", `search?${params.toString()}`);
+    return res && Array.isArray(res.results) ? res.results : [];
   }
 
   async function cachedMetaRequest(metaKey, path) {
@@ -1705,6 +2475,7 @@ export async function connect(options = {}) {
 
   // Register the platform-controlled app service worker so the app shell opens offline.
   if (
+    registerSw &&
     offlineEnabled &&
     !isSandbox &&
     typeof globalThis.navigator !== "undefined" &&
@@ -1715,12 +2486,42 @@ export async function connect(options = {}) {
     globalThis.navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
 
+  const normalizeCollPath = (coll, pathOrId) =>
+    pathOrId.includes("/") ? pathOrId : `${coll}/${pathOrId}`;
+
+  const collectionHandle = (name) => ({
+    name,
+    list: (opts) => listRecords(name, opts),
+    listAll: (opts) => listAll(name, opts),
+    iterate: (opts) => iterateRecords(name, opts),
+    get: (pathOrId) => getRecord(normalizeCollPath(name, pathOrId)),
+    batchGet: (paths) => batchGetRecords(name, paths),
+    create: (body, opts) => createRecord(name, body, opts),
+    update: (pathOrId, patch, opts) => updateRecord(normalizeCollPath(name, pathOrId), patch, opts),
+    mutate: (pathOrId, updater, opts) => mutateRecord(normalizeCollPath(name, pathOrId), updater, opts),
+    delete: (pathOrId, opts) => deleteRecord(normalizeCollPath(name, pathOrId), opts),
+    undelete: (pathOrId, opts) => undeleteRecord(normalizeCollPath(name, pathOrId), opts),
+    revisions: (pathOrId) => request("GET", `${normalizeCollPath(name, pathOrId)}/revisions`),
+    watch: (onChange, opts) => watch(name, onChange, opts),
+  });
+
   const homestead = {
     hub,
-    token: () => token,
+    token: () => getTokenSync(),
+    auth: authController,
     me: () => cachedMetaRequest("me", "sessions/current"),
     info: () => cachedMetaRequest("info", "homestead"),
     types: () => cachedMetaRequest("types", "types"),
+    openapi: () => request("GET", "openapi.json"),
+    search: searchRecords,
+    collection: collectionHandle,
+    // Polymorphic AEP-122 path shortcuts
+    get: getRecord,
+    update: updateRecord,
+    mutate: mutateRecord,
+    delete: deleteRecord,
+    undelete: undeleteRecord,
+    revisions: (path) => request("GET", `${path}/revisions`),
     offline,
     /** Runs one of the app's handlers marked "from_pages", for this person. */
     runHandler,
@@ -1734,9 +2535,12 @@ export async function connect(options = {}) {
     records: {
       list: listRecords,
       listAll,
+      iterate: iterateRecords,
       get: getRecord,
+      batchGet: batchGetRecords,
       create: createRecord,
       update: updateRecord,
+      mutate: mutateRecord,
       delete: deleteRecord,
       undelete: undeleteRecord,
       revisions: (path) => request("GET", `${path}/revisions`),
@@ -1744,8 +2548,8 @@ export async function connect(options = {}) {
     },
     blobs: {
       get: (path) => request("GET", blobPath(path)),
-      /** A URL usable in <img src>, signed with this page's token. */
-      url: (path) => `/v1/${blobPath(path)}:download?access_token=${encodeURIComponent(token)}`,
+      /** A URL usable in <img src>, signed with this client's current token. */
+      url: (path) => `${apiUrl(`${blobPath(path)}:download`)}?access_token=${encodeURIComponent(getTokenSync())}`,
       upload: (file, opts = {}) =>
         request("POST", `blobs${opts.owner ? `?owner=${encodeURIComponent(opts.owner)}` : ""}`, file, {
           "content-type": file.type || "application/octet-stream",
@@ -1837,11 +2641,7 @@ export async function connect(options = {}) {
       respond: (response) => request("POST", `shares/${shareId}:respond`, { response }),
     };
   }
-  if (options.nav !== false && typeof globalThis.document !== "undefined" && globalThis.document && globalThis.document.body) {
-    ensurePwaHead(globalThis.document);
-    mountHomeBar(globalThis.document, hub, doFetch, storage, token, loc, offlineEnabled ? offline : null);
-  }
-  return homestead;
+  return { client: homestead, ensureOfflineReady };
 }
 
 function ensurePwaHead(doc) {

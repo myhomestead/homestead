@@ -1,0 +1,706 @@
+//! Live AEP-compliant OpenAPI 3.1 generator (`GET /v1/openapi.json`).
+//!
+//! Synthesizes an OpenAPI document directly from the live SQLite `collections`
+//! table with `x-aep-resource` annotations so multi-language SDK generators,
+//! `aepcli`, and AI agents can discover every dynamic collection uniformly.
+
+use std::collections::HashSet;
+
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use homestead_core::{Collection, Kind, Principal};
+use serde_json::{json, Map, Value};
+
+use crate::auth::Auth;
+use crate::{oauth, pages, ApiResult, AppState};
+
+fn to_pascal_case(raw: &str) -> String {
+    let mut out = String::new();
+    for part in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() || !out.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+        format!("Collection{out}")
+    } else {
+        out
+    }
+}
+
+fn schema_for_kind(kind: &Kind) -> Value {
+    match kind {
+        Kind::String => json!({ "type": "string" }),
+        Kind::Enum { values } => json!({
+            "type": "string",
+            "enum": values,
+        }),
+        Kind::Number => json!({ "type": "number" }),
+        Kind::Bool => json!({ "type": "boolean" }),
+        Kind::Timestamp => json!({
+            "type": "string",
+            "format": "date-time",
+        }),
+        Kind::Money => json!({ "$ref": "#/components/schemas/Money" }),
+        Kind::Reference { collection } => json!({
+            "type": "string",
+            "pattern": format!("^{collection}/[a-z][a-z0-9-]*$"),
+            "x-aep-resource-reference": {
+                "type": format!("homestead.local/{collection}"),
+            }
+        }),
+        Kind::Array { of } => json!({
+            "type": "array",
+            "items": schema_for_kind(of),
+        }),
+        Kind::Object { fields } => {
+            let mut props = Map::new();
+            let mut required = Vec::new();
+            for f in fields {
+                let mut prop = schema_for_kind(&f.kind);
+                if !f.description.trim().is_empty() {
+                    if let Some(obj) = prop.as_object_mut() {
+                        obj.insert("description".into(), json!(f.description.trim()));
+                    }
+                }
+                props.insert(f.name.clone(), prop);
+                if f.required {
+                    required.push(Value::String(f.name.clone()));
+                }
+            }
+            let mut obj = json!({
+                "type": "object",
+                "properties": props,
+            });
+            if !required.is_empty() {
+                obj["required"] = Value::Array(required);
+            }
+            obj
+        }
+    }
+}
+
+fn problem_response(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": {
+            "application/problem+json": {
+                "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+            }
+        }
+    })
+}
+
+/// Builds a live AEP-compliant OpenAPI 3.1 JSON document for `collections`.
+pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Collection]) -> Value {
+    let mut schemas = Map::new();
+    let mut paths = Map::new();
+
+    schemas.insert(
+        "ProblemDetails".into(),
+        json!({
+            "type": "object",
+            "description": "RFC 9457 Problem Details error response.",
+            "properties": {
+                "type": { "type": "string" },
+                "title": { "type": "string" },
+                "status": { "type": "integer" },
+                "detail": { "type": "string" },
+                "code": { "type": "string" }
+            },
+            "required": ["title", "status"]
+        }),
+    );
+
+    schemas.insert(
+        "Money".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "amount": { "type": "number" },
+                "currency_code": { "type": "string", "example": "USD" }
+            },
+            "required": ["amount", "currency_code"]
+        }),
+    );
+
+    schemas.insert(
+        "Blob".into(),
+        json!({
+            "type": "object",
+            "x-aep-resource": {
+                "type": "homestead.local/blob",
+                "singular": "blob",
+                "plural": "blobs",
+                "patterns": ["blobs/{blob_id}"]
+            },
+            "properties": {
+                "path": { "type": "string", "readOnly": true },
+                "id": { "type": "string", "readOnly": true },
+                "sha256": { "type": "string", "readOnly": true },
+                "size_bytes": { "type": "integer", "readOnly": true },
+                "content_type": { "type": "string" },
+                "owner": { "type": "string" },
+                "create_time": { "type": "string", "format": "date-time", "readOnly": true }
+            },
+            "required": ["path", "id", "sha256", "size_bytes", "content_type", "owner", "create_time"]
+        }),
+    );
+
+    schemas.insert(
+        "Revision".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "revision": { "type": "integer" },
+                "update_time": { "type": "string", "format": "date-time" },
+                "actor": { "type": "string" },
+                "record": { "type": "object" }
+            },
+            "required": ["revision", "update_time", "actor", "record"]
+        }),
+    );
+
+    schemas.insert(
+        "SearchHit".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "collection": { "type": "string" },
+                "title": { "type": "string" },
+                "snippet": { "type": "string" },
+                "score": { "type": "number" }
+            },
+            "required": ["path", "collection"]
+        }),
+    );
+
+    let reserved = ["ProblemDetails", "Money", "Blob", "Revision", "SearchHit"];
+    let mut seen_names: HashSet<String> = reserved.iter().map(|s| (*s).to_string()).collect();
+
+    for coll in collections {
+        let singular = if coll.type_name.is_empty() {
+            coll.name.clone()
+        } else {
+            coll.type_name.clone()
+        };
+        let mut schema_name = to_pascal_case(&singular);
+        if seen_names.contains(&schema_name) {
+            schema_name.push_str("Record");
+        }
+        while seen_names.contains(&schema_name) {
+            schema_name.push('_');
+        }
+        seen_names.insert(schema_name.clone());
+
+        let input_schema_name = format!("{schema_name}Input");
+        let id_param = format!("{singular}_id");
+
+        let mut props = Map::new();
+        props.insert(
+            "path".into(),
+            json!({
+                "type": "string",
+                "readOnly": true,
+                "pattern": format!("^{}/[a-z][a-z0-9-]*$", coll.name),
+            }),
+        );
+        props.insert("id".into(), json!({ "type": "string", "readOnly": true }));
+        props.insert("owner".into(), json!({ "type": "string" }));
+        props.insert(
+            "create_time".into(),
+            json!({ "type": "string", "format": "date-time", "readOnly": true }),
+        );
+        props.insert(
+            "update_time".into(),
+            json!({ "type": "string", "format": "date-time", "readOnly": true }),
+        );
+        props.insert(
+            "delete_time".into(),
+            json!({ "type": "string", "format": "date-time", "readOnly": true }),
+        );
+        props.insert("etag".into(), json!({ "type": "string", "readOnly": true }));
+        props.insert(
+            "ext".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": { "type": "object" },
+                "description": "Per-app extension namespaces."
+            }),
+        );
+
+        let mut required: Vec<Value> = ["path", "id", "owner", "create_time", "update_time", "etag"]
+            .into_iter()
+            .map(|s| Value::String(s.into()))
+            .collect();
+
+        let mut input_props = Map::new();
+        let mut input_required = Vec::new();
+        input_props.insert("owner".into(), json!({ "type": "string" }));
+        input_props.insert(
+            "ext".into(),
+            json!({
+                "type": "object",
+                "additionalProperties": { "type": "object" }
+            }),
+        );
+
+        for f in &coll.fields {
+            let mut prop = schema_for_kind(&f.kind);
+            if !f.description.trim().is_empty() {
+                if let Some(obj) = prop.as_object_mut() {
+                    obj.insert("description".into(), json!(f.description.trim()));
+                }
+            }
+            props.insert(f.name.clone(), prop.clone());
+            input_props.insert(f.name.clone(), prop);
+            if f.required {
+                required.push(Value::String(f.name.clone()));
+                input_required.push(Value::String(f.name.clone()));
+            }
+        }
+
+        let mut resource_schema = json!({
+            "type": "object",
+            "x-aep-resource": {
+                "type": format!("homestead.local/{singular}"),
+                "singular": singular,
+                "plural": coll.name,
+                "patterns": [format!("{}/{{{id_param}}}", coll.name)],
+            },
+            "properties": props,
+            "required": required,
+        });
+        if !coll.description.trim().is_empty() {
+            resource_schema["description"] = json!(coll.description.trim());
+        }
+        schemas.insert(schema_name.clone(), resource_schema);
+
+        let mut input_schema = json!({
+            "type": "object",
+            "properties": input_props,
+        });
+        if !input_required.is_empty() {
+            input_schema["required"] = Value::Array(input_required);
+        }
+        schemas.insert(input_schema_name.clone(), input_schema);
+
+        let schema_ref = format!("#/components/schemas/{schema_name}");
+        let input_ref = format!("#/components/schemas/{input_schema_name}");
+
+        // Collection path: GET (List, AEP-132/158/160) & POST (Create, AEP-133)
+        paths.insert(
+            format!("/v1/{}", coll.name),
+            json!({
+                "get": {
+                    "operationId": format!("list_{}", coll.name),
+                    "summary": format!("List {}", coll.name),
+                    "tags": [coll.name],
+                    "parameters": [
+                        { "name": "max_page_size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 1000 } },
+                        { "name": "page_token", "in": "query", "schema": { "type": "string" } },
+                        { "name": "filter", "in": "query", "description": "AEP-160 CEL filter expression.", "schema": { "type": "string" } },
+                        { "name": "order_by", "in": "query", "schema": { "type": "string" } },
+                        { "name": "show_deleted", "in": "query", "schema": { "type": "boolean" } }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": format!("Page of {} records.", coll.name),
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "results": { "type": "array", "items": { "$ref": schema_ref } },
+                                            "next_page_token": { "type": "string" }
+                                        },
+                                        "required": ["results"]
+                                    }
+                                }
+                            }
+                        },
+                        "400": problem_response("Invalid filter or query parameter"),
+                        "401": problem_response("Unauthenticated"),
+                        "403": problem_response("Permission denied")
+                    }
+                },
+                "post": {
+                    "operationId": format!("create_{singular}"),
+                    "summary": format!("Create {singular}"),
+                    "tags": [coll.name],
+                    "parameters": [
+                        { "name": "id", "in": "query", "description": "Optional caller-chosen AEP-122 resource ID (AEP-133).", "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": input_ref }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": format!("Created {singular}."),
+                            "headers": {
+                                "ETag": { "schema": { "type": "string" } }
+                            },
+                            "content": {
+                                "application/json": { "schema": { "$ref": schema_ref } }
+                            }
+                        },
+                        "400": problem_response("Validation error"),
+                        "409": problem_response("Resource ID already exists")
+                    }
+                }
+            }),
+        );
+
+        // Batch Get (AEP-231): POST /v1/{collection}:batchGet
+        paths.insert(
+            format!("/v1/{}:batchGet", coll.name),
+            json!({
+                "post": {
+                    "operationId": format!("batch_get_{}", coll.name),
+                    "summary": format!("Batch get {}", coll.name),
+                    "tags": [coll.name],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "paths": {
+                                            "type": "array",
+                                            "items": { "type": "string" },
+                                            "maxItems": 100
+                                        }
+                                    },
+                                    "required": ["paths"]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": format!("Requested {} records in input order.", coll.name),
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "results": { "type": "array", "items": { "$ref": schema_ref } }
+                                        },
+                                        "required": ["results"]
+                                    }
+                                }
+                            }
+                        },
+                        "400": problem_response("Invalid paths"),
+                        "404": problem_response("One or more resources not found")
+                    }
+                }
+            }),
+        );
+
+        // Single resource: GET (AEP-131), PATCH (AEP-134 + AEP-154), DELETE (AEP-135 + AEP-164)
+        paths.insert(
+            format!("/v1/{}/{{{id_param}}}", coll.name),
+            json!({
+                "parameters": [
+                    { "name": id_param, "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "get": {
+                    "operationId": format!("get_{singular}"),
+                    "summary": format!("Get {singular}"),
+                    "tags": [coll.name],
+                    "responses": {
+                        "200": {
+                            "description": format!("The {singular} resource."),
+                            "headers": { "ETag": { "schema": { "type": "string" } } },
+                            "content": { "application/json": { "schema": { "$ref": schema_ref } } }
+                        },
+                        "404": problem_response("Not found")
+                    }
+                },
+                "patch": {
+                    "operationId": format!("update_{singular}"),
+                    "summary": format!("Update {singular} (RFC 7396 JSON Merge Patch)"),
+                    "tags": [coll.name],
+                    "parameters": [
+                        { "name": "If-Match", "in": "header", "description": "Optional ETag precondition (AEP-154).", "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/merge-patch+json": { "schema": { "$ref": input_ref } }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": format!("Updated {singular}."),
+                            "headers": { "ETag": { "schema": { "type": "string" } } },
+                            "content": { "application/json": { "schema": { "$ref": schema_ref } } }
+                        },
+                        "412": problem_response("ETag precondition failed")
+                    }
+                },
+                "delete": {
+                    "operationId": format!("delete_{singular}"),
+                    "summary": format!("Soft-delete {singular} (AEP-164)"),
+                    "tags": [coll.name],
+                    "parameters": [
+                        { "name": "If-Match", "in": "header", "description": "Optional ETag precondition (AEP-154).", "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": format!("Soft-deleted {singular}."),
+                            "content": { "application/json": { "schema": { "$ref": schema_ref } } }
+                        },
+                        "404": problem_response("Not found"),
+                        "412": problem_response("ETag precondition failed")
+                    }
+                }
+            }),
+        );
+
+        // Undelete (AEP-136 / AEP-164)
+        paths.insert(
+            format!("/v1/{}/{{{id_param}}}:undelete", coll.name),
+            json!({
+                "parameters": [
+                    { "name": id_param, "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "post": {
+                    "operationId": format!("undelete_{singular}"),
+                    "summary": format!("Restore a soft-deleted {singular}"),
+                    "tags": [coll.name],
+                    "responses": {
+                        "200": {
+                            "description": format!("Restored {singular}."),
+                            "content": { "application/json": { "schema": { "$ref": schema_ref } } }
+                        },
+                        "404": problem_response("Not found")
+                    }
+                }
+            }),
+        );
+
+        // Revisions (AEP-162)
+        paths.insert(
+            format!("/v1/{}/{{{id_param}}}/revisions", coll.name),
+            json!({
+                "parameters": [
+                    { "name": id_param, "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "get": {
+                    "operationId": format!("list_{singular}_revisions"),
+                    "summary": format!("List revisions of {singular} (AEP-162)"),
+                    "tags": [coll.name],
+                    "responses": {
+                        "200": {
+                            "description": "Revision history.",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "results": { "type": "array", "items": { "$ref": "#/components/schemas/Revision" } }
+                                        },
+                                        "required": ["results"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+    }
+
+    // Core platform endpoints
+    paths.insert(
+        "/v1/search".into(),
+        json!({
+            "get": {
+                "operationId": "search_records",
+                "summary": "Global SQLite FTS5 search across permitted collections",
+                "tags": ["platform"],
+                "parameters": [
+                    { "name": "q", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "collection", "in": "query", "description": "Comma-separated collection names.", "schema": { "type": "string" } },
+                    { "name": "max_page_size", "in": "query", "schema": { "type": "integer" } }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Search hits.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/SearchHit" } }
+                                    },
+                                    "required": ["results"]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/changes".into(),
+        json!({
+            "get": {
+                "operationId": "list_changes",
+                "summary": "Incremental change feed with optional long-poll",
+                "tags": ["platform"],
+                "parameters": [
+                    { "name": "since", "in": "query", "schema": { "type": "string" } },
+                    { "name": "wait", "in": "query", "schema": { "type": "integer", "minimum": 0, "maximum": 30 } }
+                ],
+                "responses": {
+                    "200": { "description": "Change events and next_cursor." }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/types".into(),
+        json!({
+            "get": {
+                "operationId": "list_types",
+                "summary": "List registered dynamic collections",
+                "tags": ["platform"],
+                "responses": { "200": { "description": "Collection schemas." } }
+            },
+            "post": {
+                "operationId": "create_type",
+                "summary": "Register a new dynamic collection (admin)",
+                "tags": ["platform"],
+                "responses": { "200": { "description": "Created collection." } }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/blobs".into(),
+        json!({
+            "get": {
+                "operationId": "list_blobs",
+                "summary": "List content-addressed blobs",
+                "tags": ["blobs"],
+                "responses": {
+                    "200": {
+                        "description": "Blob list.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/Blob" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "operationId": "upload_blob",
+                "summary": "Upload raw bytes to content-addressed blob storage",
+                "tags": ["blobs"],
+                "responses": {
+                    "200": {
+                        "description": "Uploaded blob metadata.",
+                        "content": {
+                            "application/json": { "schema": { "$ref": "#/components/schemas/Blob" } }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/ai/capabilities".into(),
+        json!({
+            "get": {
+                "operationId": "get_ai_capabilities",
+                "summary": "Inspect available local/cloud AI capability tiers and remaining quota",
+                "tags": ["ai"],
+                "responses": { "200": { "description": "AI capabilities." } }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/ai:generate".into(),
+        json!({
+            "post": {
+                "operationId": "generate_ai",
+                "summary": "Run Homestead-brokered AI generation or structured JSON extraction",
+                "tags": ["ai"],
+                "responses": { "200": { "description": "AI generation result or SSE stream." } }
+            }
+        }),
+    );
+
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": format!("{homestead_name} API"),
+            "version": "1.0.0",
+            "description": "AEP-compliant Homestead personal backend API synthesized from live collections."
+        },
+        "servers": [{ "url": server_url }],
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer"
+                }
+            },
+            "schemas": schemas
+        },
+        "paths": paths
+    })
+}
+
+pub async fn get_spec(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: HeaderMap,
+) -> ApiResult {
+    let collections = match &who {
+        Principal::App { id, .. } => pages::app_typescript_collections(&hub, id)?,
+        _ => hub.store.collections()?,
+    };
+    let name = hub
+        .store
+        .setting("homestead_name")?
+        .unwrap_or_else(|| "Homestead".into());
+    let server_url = oauth::base_url(&hub, &headers);
+    let spec = build_openapi(&name, &server_url, &collections);
+    let mut res = (StatusCode::OK, axum::Json(spec)).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(res)
+}

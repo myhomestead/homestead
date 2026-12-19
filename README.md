@@ -96,10 +96,12 @@ Read the **[Getting Started Guide](docs/getting-started.md)** and
 | Guide | What's inside |
 | --- | --- |
 | [Architecture](docs/architecture.md) | How the hub, SQLite store, FTS5 search, QuickJS runtime, sandboxes, and relay fit together |
+| [Ecosystem Architecture](docs/ecosystem-architecture.md) | Four-project blueprint: `homebase` (AEP AI backend), `homestead` (app platform), `homestead-app` (macOS), and `homestead-remote-control` (E2E proxy) |
 | [AI Agents & MCP](docs/agents.md) | Household Assistant MCP, per-collection OAuth grants, and sandboxed App Builder tools |
 | [Building Apps](docs/apps.md) | App bundles, manifests, dynamic collections, handlers, offline Web SDK, surfaces, and HTTP API reference |
 | [Agent Building Guide](docs/building.md) | Concise workflow and patterns for building and previewing apps in sandboxes |
 | [App Schemas & SDK](docs/app-schemas-and-sdk.md) | Dynamic collections, additive schema updates, `ext.<app>`, offline Web SDK, and shared UI kit |
+| [AEP Client SDK & OpenAPI](docs/aep-client-sdk.md) | Standalone `createClient()`, OAuth 2.1 PKCE, typed CEL queries, `:batchGet`, CORS, and live `x-aep-resource` OpenAPI |
 | [App AI Service](docs/app-ai-service.md) | Using `homestead.ai` from apps with local-first privacy locks and budgets |
 | [App Registry & Security](docs/app-registry-and-security.md) | Publishing apps, zero-network sandboxing, static install review, and 1-click Undo |
 
@@ -109,9 +111,10 @@ Read the **[Getting Started Guide](docs/getting-started.md)** and
 
 | Path | What it is |
 | --- | --- |
-| `crates/core` | SQLite store: dynamic collections, FTS5/hybrid search, revisions, CEL filters, encrypted deduplicated backups, static manifest/security review |
-| `crates/hub` | `homestead-hub`: AEP REST API, passkey & OAuth 2.1 auth, QuickJS + OXC TSX app runtime, preview sandboxes, `homestead.ai`, E2E Relay client, Cloudflare Tunnel & Tailscale, MCP server, and React console UI |
-| `crates/relay` | `homestead-relay`: zero-knowledge SNI-splicing relay for end-to-end encrypted remote access |
+| `crates/core` | SQLite store: dynamic collections, FTS5/hybrid search, revisions, CEL filters, encrypted deduplicated backups, static manifest/security review, and `Edition` (`Homebase` / `Homestead`) |
+| `crates/hub` | `homestead-hub`: AEP REST API, live `x-aep-resource` OpenAPI 3.1, `:batchGet`, bearer-only CORS, passkey & OAuth 2.1 auth, QuickJS + OXC TSX app runtime, preview sandboxes, `homestead.ai`, E2E Relay client, Cloudflare Tunnel & Tailscale, MCP server, and React console UI |
+| `crates/homebase` | `homebase`: standalone single-binary AI-native AEP backend & CLI (`serve`, `collections`, `token`, `typegen`, `openapi`, `mcp`, `backup`) without the app-hosting layer |
+| `crates/relay` | `homestead-remote-control` (alias `homestead-relay`): zero-knowledge SNI-splicing relay for end-to-end encrypted remote access |
 | `crates/cli` | `homestead`: developer CLI for React/vanilla scaffolding, sandbox dev loops, deployment, and registry publishing |
 | `desktop-macos` | Native SwiftUI macOS menu-bar app & Setup Assistant wrapping `homestead-hub` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
 | `examples` | Five starter apps (`documents`, `grocery-list`, `people`, `receipts`, `recipes`) |

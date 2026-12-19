@@ -29,6 +29,7 @@ pub mod hosts;
 pub mod lan;
 pub mod mcp;
 pub mod oauth;
+pub mod openapi;
 pub mod ops;
 pub mod pages;
 pub mod pairing;
@@ -70,11 +71,15 @@ pub fn router(hub: Hub) -> Router {
 /// Like [`router`], for a hub that's already shared.
 pub fn router_shared(hub: Arc<Hub>) -> Router {
     hub.set_shared();
+    let has_apps = hub.edition().has_apps();
     if tokio::runtime::Handle::try_current().is_ok() {
-        runtime::start(hub.clone());
+        if has_apps {
+            runtime::start(hub.clone());
+        }
         backups::start(hub.clone());
     }
-    Router::new()
+    let mut r = Router::new()
+        .route("/v1/capabilities", get(capabilities))
         .route(
             "/v1/homestead",
             get(auth::get_homestead).patch(auth::update_homestead),
@@ -149,10 +154,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/backup-settings",
             get(backups::get_settings).patch(backups::set_settings),
         )
-        .route(
-            "/v1/homestead/app-storage-settings",
-            get(auth::get_app_storage_settings).patch(auth::set_app_storage_settings),
-        )
         .route("/v1/backups", get(backups::list))
         .route("/v1/changes", get(sync::changes))
         .route("/v1/access-log", get(sync::access_log))
@@ -168,13 +169,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/search", get(search_records))
         .route("/v1/types", get(list_types).post(create_type))
         .route("/v1/types:typescript", get(list_types_typescript))
-        .route("/v1/examples", get(auth::list_examples))
-        .route("/v1/registry", get(registry::list))
-        .route("/v1/registry/{id}", post(registry::method))
-        .route(
-            "/v1/homestead/registry-settings",
-            get(registry::get_settings).patch(registry::set_settings),
-        )
+        .route("/v1/openapi.json", get(openapi::get_spec))
         .route("/v1/auth-events", get(auth::list_auth_events))
         .route(
             "/v1/blobs",
@@ -189,14 +184,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .post(blobs::method)
                 .delete(blobs::delete),
         )
-        .route("/v1/shares", get(surfaces::list))
-        .route(
-            "/v1/shares/{id}",
-            get(surfaces::get)
-                .delete(surfaces::revoke)
-                .post(surfaces::method),
-        )
-        .route("/i/{invite}", get(surfaces::landing))
         .route(
             "/.well-known/oauth-protected-resource",
             get(oauth::protected_resource),
@@ -230,39 +217,8 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .delete(mcp::handle_delete)
                 .layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
         )
-        .route(
-            "/v1/sandboxes",
-            get(sandboxes::list).post(sandboxes::create),
-        )
-        .route(
-            "/v1/sandboxes/{id}",
-            delete(sandboxes::delete).post(sandboxes::method),
-        )
-        .route(
-            "/sandboxes/{id}/{*rest}",
-            axum::routing::any(sandboxes::proxy),
-        )
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
-        .route(
-            "/v1/apps/local-discovered",
-            get(auth::list_local_discovered_apps),
-        )
-        .route(
-            "/v1/apps:install",
-            post(auth::install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
-        )
-        .route("/v1/apps:installExample", post(auth::install_example))
-        .route(
-            "/v1/apps:previewInstall",
-            post(auth::preview_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
-        )
-        .route("/v1/apps/{id}/versions", get(auth::list_app_versions))
-        .route("/v1/apps/{id}/runs", get(auth::list_app_runs))
-        .route(
-            "/v1/apps/{id}/state",
-            get(auth::get_app_state).patch(auth::patch_app_state),
-        )
         .route(
             "/v1/apps/{id}/ai-policy",
             get(ai::get_app_policy).patch(ai::patch_app_policy),
@@ -290,7 +246,63 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/people/{person}/passkeys/{id}",
             delete(auth::delete_passkey),
-        )
+        );
+
+    if has_apps {
+        r = r
+            .route(
+                "/v1/homestead/app-storage-settings",
+                get(auth::get_app_storage_settings).patch(auth::set_app_storage_settings),
+            )
+            .route("/v1/examples", get(auth::list_examples))
+            .route("/v1/registry", get(registry::list))
+            .route("/v1/registry/{id}", post(registry::method))
+            .route(
+                "/v1/homestead/registry-settings",
+                get(registry::get_settings).patch(registry::set_settings),
+            )
+            .route("/v1/shares", get(surfaces::list))
+            .route(
+                "/v1/shares/{id}",
+                get(surfaces::get)
+                    .delete(surfaces::revoke)
+                    .post(surfaces::method),
+            )
+            .route("/i/{invite}", get(surfaces::landing))
+            .route(
+                "/v1/sandboxes",
+                get(sandboxes::list).post(sandboxes::create),
+            )
+            .route(
+                "/v1/sandboxes/{id}",
+                delete(sandboxes::delete).post(sandboxes::method),
+            )
+            .route(
+                "/sandboxes/{id}/{*rest}",
+                axum::routing::any(sandboxes::proxy),
+            )
+            .route(
+                "/v1/apps/local-discovered",
+                get(auth::list_local_discovered_apps),
+            )
+            .route(
+                "/v1/apps:install",
+                post(auth::install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+            )
+            .route("/v1/apps:installExample", post(auth::install_example))
+            .route(
+                "/v1/apps:previewInstall",
+                post(auth::preview_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+            )
+            .route("/v1/apps/{id}/versions", get(auth::list_app_versions))
+            .route("/v1/apps/{id}/runs", get(auth::list_app_runs))
+            .route(
+                "/v1/apps/{id}/state",
+                get(auth::get_app_state).patch(auth::patch_app_state),
+            );
+    }
+
+    r = r
         .route("/v1/{collection}", get(list).post(create))
         .route(
             "/v1/{collection}/{id}",
@@ -300,17 +312,122 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .post(custom_method),
         )
         .route("/v1/{collection}/{id}/revisions", get(list_revisions))
-        .fallback(pages::fallback)
-        .layer(axum::middleware::from_fn_with_state(
+        .fallback(pages::fallback);
+
+    if has_apps {
+        r = r.layer(axum::middleware::from_fn_with_state(
             hub.clone(),
             sandboxes::route_preview_hosts,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            hub.clone(),
-            frontdoor_policy::enforce,
-        ))
-        .layer(axum::middleware::from_fn(mark_peer))
-        .with_state(hub)
+        ));
+    }
+
+    r.layer(axum::middleware::from_fn_with_state(
+        hub.clone(),
+        frontdoor_policy::enforce,
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        hub.clone(),
+        cors_middleware,
+    ))
+    .layer(axum::middleware::from_fn(mark_peer))
+    .with_state(hub)
+}
+
+async fn capabilities(State(hub): State<AppState>) -> ApiResult {
+    let edition = hub.edition();
+    let has_apps = edition.has_apps();
+    ok_json(json!({
+        "edition": edition.as_str(),
+        "features": {
+            "apps": has_apps,
+            "registry": has_apps,
+            "surfaces": has_apps,
+            "sandboxes": has_apps,
+            "openapi": true,
+            "mcp": true,
+            "ai": true,
+            "remote_control": true,
+        }
+    }))
+}
+
+const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str =
+    "Authorization, Content-Type, If-Match, X-Homestead-Schema-Version";
+const CORS_EXPOSE_HEADERS: &str = "ETag";
+
+fn cors_allowed_origin(hub: &Hub, path: &str, origin: &str) -> Option<HeaderValue> {
+    let norm = homestead_core::oauth::normalize_origin(origin)?;
+    let is_oauth_public = path.starts_with("/.well-known/")
+        || matches!(path, "/oauth/register" | "/oauth/token" | "/oauth/revoke");
+    let allowed = if is_oauth_public {
+        homestead_core::oauth::is_loopback_origin(&norm) || norm.starts_with("https://")
+    } else if path.starts_with("/v1/") {
+        homestead_core::oauth::is_loopback_origin(&norm)
+            || hub
+                .store
+                .has_approved_oauth_origin(&norm)
+                .unwrap_or(false)
+    } else {
+        false
+    };
+    if !allowed {
+        return None;
+    }
+    HeaderValue::from_str(origin.trim()).ok()
+}
+
+/// Bearer-only CORS for external Client SDKs (loopback dev origins and
+/// approved OAuth client origins). Never sets `Access-Control-Allow-Credentials`,
+/// so browser cookies are never accepted cross-origin.
+async fn cors_middleware(
+    State(hub): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let allow_origin = origin
+        .as_deref()
+        .and_then(|o| cors_allowed_origin(&hub, &path, o));
+
+    if req.method() == axum::http::Method::OPTIONS {
+        if let Some(allowed) = allow_origin {
+            let mut res = StatusCode::NO_CONTENT.into_response();
+            let h = res.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static(CORS_ALLOW_METHODS),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static(CORS_ALLOW_HEADERS),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("600"),
+            );
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            return res;
+        }
+    }
+
+    let mut res = next.run(req).await;
+    if let Some(allowed) = allow_origin {
+        let h = res.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed);
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+        );
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    res
 }
 
 /// Reads or creates the desktop sign-in key beside the database
@@ -773,7 +890,9 @@ async fn create_type(
     let created = hub.store.register_collection(&spec, &who.path())?;
     hub.store
         .log_auth(&who.path(), "type.create", &format!("types/{}", created.name))?;
-    crate::pages::refresh_all_app_ide_files(&hub);
+    if hub.edition().has_apps() {
+        crate::pages::refresh_all_app_ide_files(&hub);
+    }
     ok_json(created)
 }
 
@@ -839,12 +958,55 @@ async fn create(
 ) -> ApiResult {
     let body = parse_json(&body)?;
     if let Some((coll, method)) = collection.split_once(':') {
+        if method == "batchGet" {
+            return batch_get(&hub, &headers, coll, body);
+        }
         return auth::collection_method(&hub, &headers, coll, method, body);
     }
     let who = auth::require(&hub, &headers)?;
     let schema_ver = schema_version(&headers)?;
     let res = ops::create_with_version(&hub, &who, &collection, q.id.as_deref(), body, schema_ver)?;
     Ok(resource_response(&res))
+}
+
+const MAX_BATCH_GET: usize = 100;
+
+/// AEP-231 batch get: `POST /v1/{collection}:batchGet` with `{"paths": [...]}`.
+fn batch_get(hub: &Hub, headers: &HeaderMap, collection: &str, body: Value) -> ApiResult {
+    let who = auth::require(hub, headers)?;
+    let schema_ver = schema_version(headers)?;
+    let Some(paths) = body.get("paths").and_then(Value::as_array) else {
+        return Err(ApiError(Error::invalid(
+            "paths must be an array of resource paths",
+        )));
+    };
+    if paths.len() > MAX_BATCH_GET {
+        return Err(ApiError(Error::invalid(format!(
+            "batchGet supports at most {MAX_BATCH_GET} paths"
+        ))));
+    }
+    let mut results = Vec::with_capacity(paths.len());
+    for entry in paths {
+        let Some(raw) = entry.as_str() else {
+            return Err(ApiError(Error::invalid("every path must be a string")));
+        };
+        let id = if let Some((c, id)) = raw.split_once('/') {
+            if c != collection || id.is_empty() || id.contains('/') {
+                return Err(ApiError(Error::invalid(format!(
+                    "path \"{raw}\" does not belong to collection \"{collection}\""
+                ))));
+            }
+            id
+        } else {
+            if raw.is_empty() {
+                return Err(ApiError(Error::invalid("path must not be empty")));
+            }
+            raw
+        };
+        let rec = ops::visible_with_version(hub, &who, collection, id, Access::Read, schema_ver)?;
+        results.push(rec.to_json());
+    }
+    Ok(Json(json!({ "results": results })).into_response())
 }
 
 async fn get_one(

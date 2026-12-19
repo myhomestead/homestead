@@ -51,6 +51,15 @@ pub async fn start(
     start_with_apps_dir(db, listener, origin, None).await
 }
 
+/// Starts a standalone `homebase` AEP backend server (`Edition::Homebase`).
+pub async fn start_homebase(
+    db: &str,
+    listener: tokio::net::TcpListener,
+    origin: &str,
+) -> Result<Running, String> {
+    start_with_options(db, listener, origin, None, homestead_core::Edition::Homebase).await
+}
+
 /// Like [`start`], with an optional default Apps folder (used by `homestead-hub`
 /// to default to a visible folder like `~/homestead` when no custom
 /// `apps_dir` setting has been saved yet).
@@ -59,6 +68,23 @@ pub async fn start_with_apps_dir(
     listener: tokio::net::TcpListener,
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
+) -> Result<Running, String> {
+    start_with_options(
+        db,
+        listener,
+        origin,
+        default_apps_dir,
+        homestead_core::Edition::Homestead,
+    )
+    .await
+}
+
+async fn start_with_options(
+    db: &str,
+    listener: tokio::net::TcpListener,
+    origin: &str,
+    default_apps_dir: Option<std::path::PathBuf>,
+    edition: homestead_core::Edition,
 ) -> Result<Running, String> {
     let store = match default_apps_dir {
         Some(dir) => Store::open_with_apps_dir(db, dir),
@@ -100,7 +126,7 @@ pub async fn start_with_apps_dir(
         .map(|s| s.origin())
         .or(tailscale_origin)
         .unwrap_or_else(|| origin.to_string());
-    let hub = Hub::new(
+    let hub = Hub::new_with_edition(
         store,
         Config {
             origin: origin.clone(),
@@ -108,12 +134,15 @@ pub async fn start_with_apps_dir(
             sandbox: None,
             local_key: Some(local_key.clone()),
         },
+        edition,
     )
     .map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let local = format!("http://localhost:{}", addr.port());
     let hub = std::sync::Arc::new(hub);
-    crate::pages::refresh_all_app_ide_files(&hub);
+    if edition.has_apps() {
+        crate::pages::refresh_all_app_ide_files(&hub);
+    }
     if !addr.ip().is_loopback() {
         if let Some(ip) = crate::lan::local_ipv4() {
             hub.set_lan_info(ip, addr.port());

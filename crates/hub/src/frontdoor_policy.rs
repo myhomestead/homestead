@@ -67,6 +67,8 @@ const RESERVED_V1_SEGMENTS: &[&str] = &[
     "blobs",
     "shares",
     "types",
+    "capabilities",
+    "openapi.json",
     "bindings",
     "examples",
     "registry",
@@ -401,6 +403,7 @@ fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
                     | "/icon.svg"
                     | "/apple-touch-icon.png"
                     | "/v1/homestead"
+                    | "/v1/capabilities"
                     | "/v1/sessions/current"
             )
         {
@@ -440,10 +443,15 @@ fn is_record_collection_route(hub: Option<&Hub>, method: &Method, path: &str) ->
         return false;
     };
     let mut parts = rest.split('/');
-    let Some(coll) = parts.next() else {
+    let Some(raw_coll) = parts.next() else {
         return false;
     };
-    if coll.is_empty() || coll.contains(':') || RESERVED_V1_SEGMENTS.contains(&coll) {
+    let (coll, is_batch_get) = match raw_coll.split_once(':') {
+        Some((c, "batchGet")) => (c, true),
+        Some(_) => return false,
+        None => (raw_coll, false),
+    };
+    if coll.is_empty() || RESERVED_V1_SEGMENTS.contains(&coll) {
         return false;
     }
     if coll != "people" {
@@ -454,6 +462,9 @@ fn is_record_collection_route(hub: Option<&Hub>, method: &Method, path: &str) ->
         } else if !homestead_core::schema::is_valid_collection_ref(coll) {
             return false;
         }
+    }
+    if is_batch_get {
+        return *method == Method::POST && parts.next().is_none();
     }
     match (parts.next(), parts.next(), parts.next()) {
         // `/v1/{collection}`
