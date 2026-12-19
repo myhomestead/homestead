@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Plus, Search } from "lucide-react";
+import { Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { collectionIcon, prettyValue, title, when, words } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
+import { CollectionSchemaDialog } from "../components/CollectionSchemaDialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
 import { SchemaForm } from "../components/SchemaForm";
@@ -14,14 +15,29 @@ import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+function fieldNamesOf(fields: any): string[] {
+  if (!fields) return [];
+  if (Array.isArray(fields)) {
+    return fields.map((f: any) => String(f?.name || "")).filter(Boolean);
+  }
+  return Object.keys(fields);
+}
 
 function looksLikeCel(q: string): boolean {
   return /(==|!=|<=|>=|<|>|\bAND\b|\bOR\b|\bIN\b|\.contains\(|\.startsWith\()/i.test(q);
 }
 
 export function CollectionView({ name }: { name: string }) {
-  const { types, navigate } = useHomestead();
+  const { types, navigate, refreshTypes } = useHomestead();
   const type = types.find((t) => t.name === name);
   const [records, setRecords] = useState<any[]>([]);
   const [nextToken, setNextToken] = useState<string | null>(null);
@@ -30,6 +46,10 @@ export function CollectionView({ name }: { name: string }) {
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [editSchemaOpen, setEditSchemaOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [forceDelete, setForceDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(
     async (pageToken?: string, query = appliedQuery) => {
@@ -72,7 +92,24 @@ export function CollectionView({ name }: { name: string }) {
     load(undefined, q);
   };
 
-  const columns = Object.keys(type?.fields || {}).slice(0, 4);
+  const allFieldNames = fieldNamesOf(type?.fields);
+  const columns = allFieldNames.slice(0, 4);
+
+  const handleDeleteCollection = async () => {
+    setDeleting(true);
+    try {
+      const qs = forceDelete ? "?force=true" : "";
+      await api("DELETE", `types/${encodeURIComponent(name)}${qs}`);
+      await refreshTypes();
+      toast.success(`Deleted collection "${name}"`);
+      setDeleteOpen(false);
+      navigate("#/data");
+    } catch (e: any) {
+      toast.error(e?.message || "Could not delete collection");
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -87,10 +124,31 @@ export function CollectionView({ name }: { name: string }) {
         }
         description={type?.description || `Records in the ${name} collection`}
         actions={
-          <Button onClick={() => setCreateOpen(true)}>
-            <Plus className="mr-1.5 size-4" />
-            New {words(name).replace(/s$/, "")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {name !== "people" && type && (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setEditSchemaOpen(true)}>
+                  <Pencil className="mr-1.5 size-3.5" />
+                  Edit schema
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setForceDelete(records.length > 0);
+                    setDeleteOpen(true);
+                  }}
+                >
+                  <Trash2 className="mr-1.5 size-3.5 text-destructive" />
+                  Delete
+                </Button>
+              </>
+            )}
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Plus className="mr-1.5 size-4" />
+              New {words(name).replace(/s$/, "")}
+            </Button>
+          </div>
         }
       />
 
@@ -202,16 +260,61 @@ export function CollectionView({ name }: { name: string }) {
         </div>
       )}
 
-      {type?.fields && (
+      {allFieldNames.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
           <span>Schema fields:</span>
-          {Object.keys(type.fields).map((f) => (
+          {allFieldNames.map((f) => (
             <Badge key={f} variant="secondary" className="font-mono text-[11px]">
               {f}
             </Badge>
           ))}
         </div>
       )}
+
+      <CollectionSchemaDialog
+        open={editSchemaOpen}
+        onOpenChange={setEditSchemaOpen}
+        initial={type}
+        onSaved={async () => {
+          await refreshTypes();
+        }}
+      />
+
+      <Dialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Delete "{name}" collection?</DialogTitle>
+            <DialogDescription>
+              This removes the collection schema from your backend. Referenced collections cannot be deleted until references are removed.
+            </DialogDescription>
+          </DialogHeader>
+          {records.length > 0 && (
+            <label className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-xs">
+              <input
+                type="checkbox"
+                checked={forceDelete}
+                onChange={(e) => setForceDelete(e.target.checked)}
+              />
+              <span>
+                Force delete even though this collection currently has live records
+              </span>
+            </label>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setDeleteOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleting}
+              onClick={handleDeleteCollection}
+            >
+              {deleting ? "Deleting…" : "Delete collection"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">

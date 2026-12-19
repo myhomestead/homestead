@@ -292,3 +292,25 @@ test("OAuth 2.1 PKCE registers client, exchanges code, and single-flight refresh
   await hs.auth.signOut();
   assert.equal(hs.auth.isSignedIn(), false);
 });
+
+test("hs.schemas manages dynamic collections via /v1/types/{name}", async () => {
+  const fetch = fakeFetch([
+    [200, { name: "notes", type_name: "note", id_prefix: "no", fields: [{ name: "title", kind: "string" }] }],
+    [200, { name: "notes", type_name: "note", id_prefix: "no", description: "Updated", fields: [{ name: "title", kind: "string" }] }],
+    [200, { deleted: true, name: "notes" }],
+  ]);
+  const hs = createClient({ url: "http://localhost:8787", token: "t", fetch });
+
+  const got = await hs.schemas.get("notes");
+  assert.equal(got.name, "notes");
+  const updated = await hs.schemas.update("notes", { description: "Updated" });
+  assert.equal(updated.description, "Updated");
+  const del = await hs.schemas.delete("notes", { force: true });
+  assert.equal(del.deleted, true);
+
+  assert.equal(fetch.calls[0].url, "http://localhost:8787/v1/types/notes");
+  assert.equal(fetch.calls[1].method, "PATCH");
+  assert.equal(fetch.calls[1].url, "http://localhost:8787/v1/types/notes");
+  assert.equal(fetch.calls[2].method, "DELETE");
+  assert.equal(fetch.calls[2].url, "http://localhost:8787/v1/types/notes?force=true");
+});

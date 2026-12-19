@@ -14,6 +14,8 @@ Server:
 Collections & Data:
   homebase collections [--json]
   homebase collection create <name> --fields <json> [--type-name <singular>] [--prefix <xx>] [--description <text>]
+  homebase collection update <name> [--fields <json>] [--type-name <singular>] [--description <text>]
+  homebase collection delete <name> [--force]
   homebase query <collection> [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
   homebase search <query> [--collection <name>] [--limit <n>] [--json]
 
@@ -216,34 +218,75 @@ async fn main() {
         }
         "collection" => {
             let sub = positional.get(1).map(|s| s.as_str());
-            if sub != Some("create") {
-                fail("usage: homebase collection create <name> --fields '<json array>'");
+            match sub {
+                Some("create") => {
+                    let name = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homebase collection create <name> --fields '<json array>'")
+                    });
+                    let raw_fields = flag("--fields")
+                        .unwrap_or_else(|| fail("--fields '<json array>' is required"));
+                    let fields: Value = serde_json::from_str(&raw_fields)
+                        .unwrap_or_else(|e| fail(format!("invalid --fields JSON: {e}")));
+                    let type_name = flag("--type-name")
+                        .unwrap_or_else(|| name.strip_suffix('s').unwrap_or(name).to_string());
+                    let mut body = json!({
+                        "name": name,
+                        "type_name": type_name,
+                        "fields": fields,
+                    });
+                    if let Some(prefix) = flag("--prefix") {
+                        body["id_prefix"] = json!(prefix);
+                    }
+                    if let Some(desc) = flag("--description") {
+                        body["description"] = json!(desc);
+                    }
+                    let created = client()
+                        .call("POST", "v1/types", Some(&body))
+                        .unwrap_or_else(|e| fail(e));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&created).unwrap_or_default()
+                    );
+                }
+                Some("update") => {
+                    let name = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homebase collection update <name> [--fields '<json>'] [--description <text>]")
+                    });
+                    let mut body = serde_json::Map::new();
+                    if let Some(raw_fields) = flag("--fields") {
+                        let fields: Value = serde_json::from_str(&raw_fields)
+                            .unwrap_or_else(|e| fail(format!("invalid --fields JSON: {e}")));
+                        body.insert("fields".into(), fields);
+                    }
+                    if let Some(desc) = flag("--description") {
+                        body.insert("description".into(), json!(desc));
+                    }
+                    if let Some(tn) = flag("--type-name") {
+                        body.insert("type_name".into(), json!(tn));
+                    }
+                    if let Some(prefix) = flag("--prefix") {
+                        body.insert("id_prefix".into(), json!(prefix));
+                    }
+                    let updated = client()
+                        .call("PATCH", &format!("v1/types/{name}"), Some(&Value::Object(body)))
+                        .unwrap_or_else(|e| fail(e));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&updated).unwrap_or_default()
+                    );
+                }
+                Some("delete") => {
+                    let name = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homebase collection delete <name> [--force]")
+                    });
+                    let suffix = if has("--force") { "?force=true" } else { "" };
+                    let res = client()
+                        .call("DELETE", &format!("v1/types/{name}{suffix}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                _ => fail("usage: homebase collection <create|update|delete> <name> ..."),
             }
-            let name = positional
-                .get(2)
-                .unwrap_or_else(|| fail("usage: homebase collection create <name> --fields '<json array>'"));
-            let raw_fields = flag("--fields")
-                .unwrap_or_else(|| fail("--fields '<json array>' is required"));
-            let fields: Value = serde_json::from_str(&raw_fields)
-                .unwrap_or_else(|e| fail(format!("invalid --fields JSON: {e}")));
-            let type_name = flag("--type-name").unwrap_or_else(|| {
-                name.strip_suffix('s').unwrap_or(name).to_string()
-            });
-            let mut body = json!({
-                "name": name,
-                "type_name": type_name,
-                "fields": fields,
-            });
-            if let Some(prefix) = flag("--prefix") {
-                body["id_prefix"] = json!(prefix);
-            }
-            if let Some(desc) = flag("--description") {
-                body["description"] = json!(desc);
-            }
-            let created = client()
-                .call("POST", "v1/types", Some(&body))
-                .unwrap_or_else(|e| fail(e));
-            println!("{}", serde_json::to_string_pretty(&created).unwrap_or_default());
         }
         "query" => {
             let coll = positional

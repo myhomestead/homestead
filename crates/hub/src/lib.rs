@@ -168,6 +168,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/ai:generate", post(ai::post_generate))
         .route("/v1/search", get(search_records))
         .route("/v1/types", get(list_types).post(create_type))
+        .route(
+            "/v1/types/{name}",
+            get(get_type).patch(update_type).delete(delete_type),
+        )
         .route("/v1/types:typescript", get(list_types_typescript))
         .route("/v1/openapi.json", get(openapi::get_spec))
         .route("/v1/auth-events", get(auth::list_auth_events))
@@ -972,6 +976,77 @@ async fn create_type(
         crate::pages::refresh_all_app_ide_files(&hub);
     }
     ok_json(created)
+}
+
+async fn get_type(
+    State(hub): State<AppState>,
+    Auth(_): Auth,
+    Path(name): Path<String>,
+) -> ApiResult {
+    ok_json(hub.store.collection(&name)?)
+}
+
+async fn update_type(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    who.require_admin()?;
+    let body = parse_json(&body)?;
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError(Error::invalid("update body must be a JSON object")));
+    };
+    let mut merged = hub.store.collection(&name)?;
+    if let Some(v) = obj.get("name").and_then(Value::as_str) {
+        if v != name {
+            return Err(ApiError(Error::invalid(
+                "collection name in body must match URL path",
+            )));
+        }
+    }
+    if let Some(v) = obj.get("type_name").and_then(Value::as_str) {
+        merged.type_name = v.to_string();
+    }
+    if let Some(v) = obj.get("id_prefix").and_then(Value::as_str) {
+        merged.id_prefix = v.to_string();
+    }
+    if let Some(v) = obj.get("description").and_then(Value::as_str) {
+        merged.description = v.to_string();
+    }
+    if let Some(fields_val) = obj.get("fields") {
+        merged.fields = serde_json::from_value(fields_val.clone())
+            .map_err(|e| ApiError(Error::invalid(format!("fields aren't valid: {e}"))))?;
+    }
+    let updated = hub.store.update_collection(&merged, &who.path())?;
+    hub.store
+        .log_auth(&who.path(), "type.update", &format!("types/{}", updated.name))?;
+    if hub.edition().has_apps() {
+        crate::pages::refresh_all_app_ide_files(&hub);
+    }
+    ok_json(updated)
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteTypeQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn delete_type(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(name): Path<String>,
+    Query(q): Query<DeleteTypeQuery>,
+) -> ApiResult {
+    who.require_admin()?;
+    hub.store.delete_collection_force(&name, q.force)?;
+    hub.store
+        .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
+    if hub.edition().has_apps() {
+        crate::pages::refresh_all_app_ide_files(&hub);
+    }
+    ok_json(json!({ "deleted": true, "name": name }))
 }
 
 #[derive(Deserialize, Default)]

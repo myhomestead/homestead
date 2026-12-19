@@ -596,6 +596,47 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
     );
 
     paths.insert(
+        "/v1/types/{name}".into(),
+        json!({
+            "parameters": [
+                { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "get": {
+                "operationId": "get_type",
+                "summary": "Get a dynamic collection schema",
+                "tags": ["platform"],
+                "responses": {
+                    "200": { "description": "Collection schema." },
+                    "404": problem_response("Not found")
+                }
+            },
+            "patch": {
+                "operationId": "update_type",
+                "summary": "Update a dynamic collection's metadata or fields (admin)",
+                "tags": ["platform"],
+                "responses": {
+                    "200": { "description": "Updated collection schema." },
+                    "400": problem_response("Invalid schema"),
+                    "404": problem_response("Not found")
+                }
+            },
+            "delete": {
+                "operationId": "delete_type",
+                "summary": "Delete a dynamic collection (admin)",
+                "tags": ["platform"],
+                "parameters": [
+                    { "name": "force", "in": "query", "description": "Delete even if live records exist.", "schema": { "type": "boolean" } }
+                ],
+                "responses": {
+                    "200": { "description": "Deleted collection confirmation." },
+                    "404": problem_response("Not found"),
+                    "412": problem_response("Collection has live records or is referenced by another collection")
+                }
+            }
+        }),
+    );
+
+    paths.insert(
         "/v1/blobs".into(),
         json!({
             "get": {
