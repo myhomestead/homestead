@@ -397,6 +397,14 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   info(): Promise<HomesteadInfo>;
   /** Returns live collection schemas visible in this Homestead. */
   types(): Promise<ListResult<CollectionSchema>>;
+  /** Manage dynamic AEP collection schemas (`GET/POST /v1/types`, `GET/PATCH/DELETE /v1/types/{name}`). */
+  schemas: {
+    list(): Promise<ListResult<CollectionSchema>>;
+    get(name: string): Promise<CollectionSchema>;
+    create(spec: Partial<CollectionSchema> & { name: string; fields: FieldSchema[] }): Promise<CollectionSchema>;
+    update(name: string, patch: Partial<CollectionSchema>): Promise<CollectionSchema>;
+    delete(name: string, options?: { force?: boolean }): Promise<{ deleted: boolean; name: string }>;
+  };
   /** Returns the live AEP-compliant OpenAPI 3.1 document (`GET /v1/openapi.json`). */
   openapi(): Promise<Record<string, unknown>>;
   /** Global SQLite FTS5 search across permitted collections (`GET /v1/search`). */

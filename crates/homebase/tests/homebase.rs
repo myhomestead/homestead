@@ -227,4 +227,70 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
     let (status, after) = call(&router, "GET", "/v1/tasks", Some(&admin), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(after["results"].as_array().unwrap().is_empty());
+
+    // 5. Update and delete schemas via REST (`PATCH/DELETE /v1/types/{name}`) and MCP (`update_schema`, `delete_schema`).
+    let (status, patched) = call(
+        &router,
+        "PATCH",
+        "/v1/types/tasks",
+        Some(&admin),
+        Some(json!({
+            "description": "Updated personal tasks",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "done", "kind": "bool" },
+                { "name": "priority", "kind": "enum", "values": ["low", "high"] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["description"], "Updated personal tasks");
+    assert_eq!(patched["fields"].as_array().unwrap().len(), 3);
+
+    let (status, mcp_upd) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "update_schema",
+                "arguments": { "name": "tasks", "description": "MCP updated tasks" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mcp_upd}");
+    assert_eq!(mcp_upd["result"]["isError"], false, "{mcp_upd}");
+
+    let (status, got_type) = call(&router, "GET", "/v1/types/tasks", Some(&admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{got_type}");
+    assert_eq!(got_type["description"], "MCP updated tasks");
+
+    // Delete via MCP `delete_schema` works cleanly once empty, and refuses built-in `people`.
+    let (status, mcp_del) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "delete_schema", "arguments": { "name": "tasks" } }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mcp_del}");
+    assert_eq!(mcp_del["result"]["isError"], false, "{mcp_del}");
+
+    let (status, gone) = call(&router, "GET", "/v1/types/tasks", Some(&admin), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+
+    let (status, ref_people) = call(&router, "DELETE", "/v1/types/people?force=true", Some(&admin), None).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{ref_people}");
 }

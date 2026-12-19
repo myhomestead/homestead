@@ -2512,6 +2512,14 @@ function buildClientCore({
     me: () => cachedMetaRequest("me", "sessions/current"),
     info: () => cachedMetaRequest("info", "homestead"),
     types: () => cachedMetaRequest("types", "types"),
+    schemas: {
+      list: () => cachedMetaRequest("types", "types"),
+      get: (name) => request("GET", `types/${encodeURIComponent(name)}`),
+      create: (spec) => request("POST", "types", spec),
+      update: (name, patch) => request("PATCH", `types/${encodeURIComponent(name)}`, patch),
+      delete: (name, opts = {}) =>
+        request("DELETE", `types/${encodeURIComponent(name)}${opts && opts.force ? "?force=true" : ""}`),
+    },
     openapi: () => request("GET", "openapi.json"),
     search: searchRecords,
     collection: collectionHandle,

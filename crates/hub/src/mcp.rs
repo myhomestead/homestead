@@ -71,6 +71,19 @@ pub(crate) fn homebase_tools() -> Value {
             "id_prefix": {"type": "string", "description": "Optional 2-letter ID prefix, e.g. rp"},
             "description": {"type": "string"},
             "fields": {"type": "array", "items": {"type": "object"}}}}},
+        {"name": "update_schema",
+         "description": "Update an existing dynamic AEP collection's description, type_name, or fields (admin only).",
+         "inputSchema": {"type": "object", "required": ["name"], "properties": {
+            "name": {"type": "string", "description": "Existing collection name"},
+            "type_name": {"type": "string"},
+            "id_prefix": {"type": "string"},
+            "description": {"type": "string"},
+            "fields": {"type": "array", "items": {"type": "object"}}}}},
+        {"name": "delete_schema",
+         "description": "Delete a custom dynamic AEP collection (admin only). Refuses 'people' or referenced collections; pass force: true to delete even with live records.",
+         "inputSchema": {"type": "object", "required": ["name"], "properties": {
+            "name": {"type": "string"},
+            "force": {"type": "boolean"}}}},
         {"name": "search_records",
          "description": "Full-text search (FTS5) across all collections you have permission to read.",
          "inputSchema": {"type": "object", "required": ["query"], "properties": {
@@ -789,6 +802,46 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 crate::pages::refresh_all_app_ide_files(hub);
             }
             serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "update_schema" => {
+            who.require_admin()?;
+            let name = s(args, "name")?;
+            let mut merged = hub.store.collection(name)?;
+            if let Some(v) = args.get("type_name").and_then(Value::as_str) {
+                merged.type_name = v.to_string();
+            }
+            if let Some(v) = args.get("id_prefix").and_then(Value::as_str) {
+                merged.id_prefix = v.to_string();
+            }
+            if let Some(v) = args.get("description").and_then(Value::as_str) {
+                merged.description = v.to_string();
+            }
+            if let Some(fields_val) = args.get("fields") {
+                merged.fields = serde_json::from_value(fields_val.clone())
+                    .map_err(|e| Error::invalid(format!("fields aren't valid: {e}")))?;
+            }
+            let updated = hub.store.update_collection(&merged, &who.path())?;
+            hub.store.log_auth(
+                &who.path(),
+                "type.update",
+                &format!("types/{}", updated.name),
+            )?;
+            if hub.edition().has_apps() {
+                crate::pages::refresh_all_app_ide_files(hub);
+            }
+            serde_json::to_value(updated).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "delete_schema" => {
+            who.require_admin()?;
+            let name = s(args, "name")?;
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            hub.store.delete_collection_force(name, force)?;
+            hub.store
+                .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
+            if hub.edition().has_apps() {
+                crate::pages::refresh_all_app_ide_files(hub);
+            }
+            Ok(json!({ "deleted": true, "name": name }))
         }
         "list_schemas" => {
             require_scope(who, "schema:read")?;
