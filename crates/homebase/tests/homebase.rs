@@ -562,3 +562,358 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
         .unwrap();
     assert!(note_list_params.iter().any(|p| p["name"] == "expand"));
 }
+
+#[tokio::test]
+async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
+    let store = Store::open_in_memory().unwrap();
+    let hub = Hub::new_with_edition(
+        store,
+        Config {
+            origin: "http://localhost:8787".into(),
+            setup_code: Some("setup-pol-123".into()),
+            sandbox: None,
+            local_key: None,
+        },
+        Edition::Homebase,
+    )
+    .unwrap();
+    let router = homebase_server::router(hub);
+
+    // 1. Setup admin
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/homestead:setup",
+        None,
+        Some(json!({
+            "setup_code": "setup-pol-123",
+            "homestead_name": "Policy Homebase",
+            "admin_id": "alex",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    // 2. Invalid CEL policy is rejected with 400 (read.require_proposal is disallowed, unknown root disallowed).
+    let (st, bad_pol) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "badcoll",
+            "type_name": "bad",
+            "fields": [{ "name": "title", "kind": "string", "required": true }],
+            "policy": { "read": { "require_proposal": "true" } }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_pol}");
+
+    // 3. Create `expenses` with rich CEL policy:
+    // - read.allow: hide `secret == true` rows from non-admins
+    // - create.require_proposal: agents must propose creating expenses over 500
+    // - update.require_proposal: agents must propose changing `status`
+    // - delete.require_proposal: agents must propose all deletes
+    let (st, created) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "expenses",
+            "type_name": "expense",
+            "fields": [
+                { "name": "merchant", "kind": "string", "required": true },
+                { "name": "amount", "kind": "number", "required": true },
+                { "name": "status", "kind": "enum", "values": ["draft", "approved"] },
+                { "name": "note", "kind": "string" },
+                { "name": "secret", "kind": "bool" }
+            ],
+            "policy": {
+                "read": { "allow": "actor.role == \"admin\" || record.secret != true" },
+                "create": { "require_proposal": "actor.is_agent && input.amount > 500" },
+                "update": { "require_proposal": "actor.is_agent && changed_fields.contains(\"status\")" },
+                "delete": { "require_proposal": "actor.is_agent" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    assert_eq!(created["policy"]["delete"]["require_proposal"], "actor.is_agent");
+
+    // OpenAPI documents CollectionPolicy and VerbPolicy schemas.
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(spec["components"]["schemas"].get("CollectionPolicy").is_some());
+    assert!(spec["components"]["schemas"].get("VerbPolicy").is_some());
+
+    // Seed three expenses as admin: two visible, one secret.
+    for (id, merchant, amount, secret) in [
+        ("ex-1", "Coffee", 12, false),
+        ("ex-2", "Secret Gift", 250, true),
+        ("ex-3", "Groceries", 85, false),
+    ] {
+        let (st, r) = call(
+            &router,
+            "POST",
+            &format!("/v1/expenses?id={id}"),
+            Some(&admin),
+            Some(json!({
+                "merchant": merchant,
+                "amount": amount,
+                "status": "draft",
+                "secret": secret
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+    }
+
+    // 4. Create three scoped clients:
+    // - `proposer` (`expenses:propose`, client_kind="app")
+    // - `frontend-app` (`expenses:write`, client_kind="app")
+    // - `finance-agent` (`expenses:write`, client_kind="agent")
+    let mut tokens = std::collections::HashMap::new();
+    for (id, kind, scopes) in [
+        ("proposer", "app", json!(["expenses:propose"])),
+        ("frontend-app", "app", json!(["expenses:write"])),
+        ("finance-agent", "agent", json!(["expenses:write"])),
+    ] {
+        let (st, app) = call(
+            &router,
+            "POST",
+            &format!("/v1/apps?id={id}"),
+            Some(&admin),
+            Some(json!({ "display_name": id, "scopes": scopes, "client_kind": kind })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{app}");
+        assert_eq!(app["client_kind"], kind);
+        let (st, tok) = call(
+            &router,
+            "POST",
+            &format!("/v1/apps/{id}:issueToken"),
+            Some(&admin),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{tok}");
+        tokens.insert(id, tok["token"].as_str().unwrap().to_string());
+    }
+    let proposer_tok = &tokens["proposer"];
+    let app_tok = &tokens["frontend-app"];
+    let agent_tok = &tokens["finance-agent"];
+
+    // 5. `read.allow` filters out secret row on LIST (with pagination) and hides it with 404 on GET.
+    let (st, page1) = call(
+        &router,
+        "GET",
+        "/v1/expenses?max_page_size=1",
+        Some(app_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{page1}");
+    assert_eq!(page1["results"].as_array().unwrap().len(), 1);
+    let next_token = page1["next_page_token"].as_str().expect("page 2 token");
+    let (st, page2) = call(
+        &router,
+        "GET",
+        &format!("/v1/expenses?max_page_size=1&page_token={next_token}"),
+        Some(app_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{page2}");
+    assert_eq!(page2["results"].as_array().unwrap().len(), 1);
+    assert!(
+        page2.get("next_page_token").is_none() || page2["next_page_token"].is_null(),
+        "only 2 non-secret records exist: {page2}"
+    );
+    let seen_ids: Vec<&str> = [
+        page1["results"][0]["id"].as_str().unwrap(),
+        page2["results"][0]["id"].as_str().unwrap(),
+    ]
+    .into_iter()
+    .collect();
+    assert!(!seen_ids.contains(&"ex-2"), "secret row leaked: {seen_ids:?}");
+
+    let (st, _) = call(&router, "GET", "/v1/expenses/ex-2", Some(app_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "denied read.allow must return 404");
+    let (st, secret_rec) = call(&router, "GET", "/v1/expenses/ex-2", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{secret_rec}");
+
+    // 6. `:propose` scope allows reads and requires proposals on create/update/delete.
+    let (st, prop_list) = call(&router, "GET", "/v1/expenses", Some(proposer_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{prop_list}");
+    assert_eq!(prop_list["results"].as_array().unwrap().len(), 2);
+
+    let (st, prop_create) = call(
+        &router,
+        "POST",
+        "/v1/expenses?id=ex-prop",
+        Some(proposer_tok),
+        Some(json!({ "merchant": "Tea", "amount": 5 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{prop_create}");
+    assert!(
+        prop_create["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("proposal required"),
+        "{prop_create}"
+    );
+
+    let (st, prop_patch) = call(
+        &router,
+        "PATCH",
+        "/v1/expenses/ex-1",
+        Some(proposer_tok),
+        Some(json!({ "note": "proposed note" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{prop_patch}");
+    assert!(prop_patch["detail"].as_str().unwrap_or("").contains("proposal required"));
+
+    // 7. `client_kind: "app"` vs `client_kind: "agent"` with `expenses:write`:
+    // App (is_agent=false) can create >500 and update `status` directly.
+    let (st, app_big) = call(
+        &router,
+        "POST",
+        "/v1/expenses?id=ex-big-app",
+        Some(app_tok),
+        Some(json!({ "merchant": "Laptop", "amount": 1200, "status": "draft" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{app_big}");
+    let (st, app_status) = call(
+        &router,
+        "PATCH",
+        "/v1/expenses/ex-big-app",
+        Some(app_tok),
+        Some(json!({ "status": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{app_status}");
+
+    // Agent (is_agent=true) can create <=500 and update `note`, but >500, `status` changes, and deletes require proposal.
+    let (st, agent_small) = call(
+        &router,
+        "POST",
+        "/v1/expenses?id=ex-small-agent",
+        Some(agent_tok),
+        Some(json!({ "merchant": "Snack", "amount": 9, "status": "draft" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{agent_small}");
+
+    let (st, agent_big) = call(
+        &router,
+        "POST",
+        "/v1/expenses?id=ex-big-agent",
+        Some(agent_tok),
+        Some(json!({ "merchant": "TV", "amount": 900, "status": "draft" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{agent_big}");
+    assert!(agent_big["detail"].as_str().unwrap_or("").contains("proposal required"));
+
+    let (st, agent_note) = call(
+        &router,
+        "PATCH",
+        "/v1/expenses/ex-small-agent",
+        Some(agent_tok),
+        Some(json!({ "note": "categorized by agent" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{agent_note}");
+
+    let (st, agent_status) = call(
+        &router,
+        "PATCH",
+        "/v1/expenses/ex-small-agent",
+        Some(agent_tok),
+        Some(json!({ "status": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{agent_status}");
+    assert!(agent_status["detail"].as_str().unwrap_or("").contains("proposal required"));
+
+    let (st, agent_del) = call(
+        &router,
+        "DELETE",
+        "/v1/expenses/ex-small-agent",
+        Some(agent_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{agent_del}");
+    assert!(agent_del["detail"].as_str().unwrap_or("").contains("proposal required"));
+
+    // 8. MCP channel ALWAYS forces `actor.is_agent == true`, even when called with an Admin token!
+    let (st, mcp_big) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "create_record",
+                "arguments": {
+                    "collection": "expenses",
+                    "body": { "merchant": "Couch", "amount": 1500, "status": "draft" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_big}");
+    assert_eq!(mcp_big["result"]["isError"], true, "MCP must evaluate with is_agent=true: {mcp_big}");
+    assert!(
+        mcp_big["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("proposal required"),
+        "{mcp_big}"
+    );
+
+    // Direct human admin REST create >500 succeeds (is_direct_admin bypasses require_proposal).
+    let (st, admin_big) = call(
+        &router,
+        "POST",
+        "/v1/expenses?id=ex-big-admin",
+        Some(&admin),
+        Some(json!({ "merchant": "Couch", "amount": 1500, "status": "draft" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{admin_big}");
+
+    // 9. Clearing policy via `PATCH /v1/types/expenses` with `policy: null` lifts the agent delete gate.
+    let (st, cleared) = call(
+        &router,
+        "PATCH",
+        "/v1/types/expenses",
+        Some(&admin),
+        Some(json!({ "policy": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cleared}");
+    assert!(cleared.get("policy").is_none() || cleared["policy"].is_null());
+
+    let (st, agent_del_ok) = call(
+        &router,
+        "DELETE",
+        "/v1/expenses/ex-small-agent",
+        Some(agent_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{agent_del_ok}");
+}

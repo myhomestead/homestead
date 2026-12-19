@@ -76,15 +76,17 @@ pub(crate) fn homebase_tools() -> Value {
             "type_name": {"type": "string", "description": "Singular resource name, e.g. recipe"},
             "id_prefix": {"type": "string", "description": "Optional 2-letter ID prefix, e.g. rp"},
             "description": {"type": "string"},
-            "fields": {"type": "array", "items": {"type": "object"}}}}},
+            "fields": {"type": "array", "items": {"type": "object"}},
+            "policy": {"type": "object", "description": "Optional per-verb CEL access & proposal rules ({ read, create, update, delete })."}}}},
         {"name": "update_schema",
-         "description": "Update an existing dynamic AEP collection's description, type_name, or fields (admin only).",
+         "description": "Update an existing dynamic AEP collection's description, type_name, fields, or CEL policy (admin only).",
          "inputSchema": {"type": "object", "required": ["name"], "properties": {
             "name": {"type": "string", "description": "Existing collection name"},
             "type_name": {"type": "string"},
             "id_prefix": {"type": "string"},
             "description": {"type": "string"},
-            "fields": {"type": "array", "items": {"type": "object"}}}}},
+            "fields": {"type": "array", "items": {"type": "object"}},
+            "policy": {"type": ["object", "null"]}}}},
         {"name": "delete_schema",
          "description": "Delete a custom dynamic AEP collection (admin only). Refuses 'people' or referenced collections; pass force: true to delete even with live records.",
          "inputSchema": {"type": "object", "required": ["name"], "properties": {
@@ -828,6 +830,16 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 merged.fields = serde_json::from_value(fields_val.clone())
                     .map_err(|e| Error::invalid(format!("fields aren't valid: {e}")))?;
             }
+            if let Some(policy_val) = args.get("policy") {
+                merged.policy = if policy_val.is_null() {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_value(policy_val.clone())
+                            .map_err(|e| Error::invalid(format!("policy isn't valid: {e}")))?,
+                    )
+                };
+            }
             let updated = hub.store.update_collection(&merged, &who.path())?;
             hub.store.log_auth(
                 &who.path(),
@@ -950,10 +962,18 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         }
         "create_record" => {
             let collection = s(args, "collection")?;
-            if !who.can(Access::Write, collection) {
-                return Err(Error::PermissionDenied(format!(
-                    "direct write is not enabled for \"{collection}\""
-                )));
+            if let Principal::App { scopes, .. } = who {
+                if homestead_core::policy::scope_decision_for_record(
+                    scopes,
+                    collection,
+                    homestead_core::access::RecordVerb::Create,
+                )
+                .is_deny()
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "direct write is not enabled for `{collection}`; enable write access for this assistant in Settings"
+                    )));
+                }
             }
             let id = args
                 .get("id")
@@ -964,16 +984,25 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .cloned()
                 .filter(Value::is_object)
                 .ok_or_else(|| Error::invalid("body must be a JSON object"))?;
-            let res = ops::create(hub, who, collection, id, body)?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let res = ops::create_with_actor(hub, who, &actor, collection, id, body)?;
             Ok(res.to_json())
         }
         "update_record" => {
             let path = s(args, "path")?;
             let (collection, id) = ops::split_path(path)?;
-            if !who.can(Access::Write, collection) {
-                return Err(Error::PermissionDenied(format!(
-                    "direct write is not enabled for \"{collection}\""
-                )));
+            if let Principal::App { scopes, .. } = who {
+                if homestead_core::policy::scope_decision_for_record(
+                    scopes,
+                    collection,
+                    homestead_core::access::RecordVerb::Update,
+                )
+                .is_deny()
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "direct write is not enabled for `{collection}`; enable write access for this assistant in Settings"
+                    )));
+                }
             }
             let patch = args
                 .get("patch")
@@ -984,7 +1013,8 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .get("if_match")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty());
-            let res = ops::update(hub, who, collection, id, patch, if_match)?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let res = ops::update_with_actor(hub, who, &actor, collection, id, patch, if_match)?;
             Ok(res.to_json())
         }
         "list_records" => {

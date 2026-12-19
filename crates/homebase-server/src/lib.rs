@@ -1033,6 +1033,15 @@ async fn update_type(
         merged.fields = serde_json::from_value(fields_val.clone())
             .map_err(|e| ApiError(Error::invalid(format!("fields aren't valid: {e}"))))?;
     }
+    if let Some(policy_val) = obj.get("policy") {
+        merged.policy = if policy_val.is_null() {
+            None
+        } else {
+            Some(serde_json::from_value(policy_val.clone()).map_err(|e| {
+                ApiError(Error::invalid(format!("policy isn't valid: {e}")))
+            })?)
+        };
+    }
     let updated = hub.store.update_collection(&merged, &who.path())?;
     hub.store
         .log_auth(&who.path(), "type.update", &format!("types/{}", updated.name))?;

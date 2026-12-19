@@ -23,6 +23,7 @@ pub mod filter;
 pub mod ids;
 pub mod merge;
 pub mod oauth;
+pub mod policy;
 pub mod registry;
 pub mod schema;
 pub mod search;
@@ -46,6 +47,7 @@ pub use auth::{
 };
 pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
+pub use policy::{ActorContext, ActorKind, ClientKind, CollectionPolicy, Decision, VerbPolicy};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use search::SearchHit;
 pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};

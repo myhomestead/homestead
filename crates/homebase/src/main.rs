@@ -24,7 +24,7 @@ Collections & Data:
 Client SDK & OpenAPI:
   homebase typegen [--out <file>]
   homebase openapi [--out <file>]
-  homebase token create <id> [--name <display_name>] --scopes <s1,s2>
+  homebase token create <id> [--name <display_name>] [--kind app|agent] --scopes <s1,s2>
   homebase token undo <id> [--since <iso>]
 
 Backups:
@@ -105,6 +105,7 @@ async fn main() {
                     | "--collection"
                     | "--out"
                     | "--name"
+                    | "--kind"
                     | "--scopes"
                     | "--since"
                     | "--recovery-key"
@@ -365,12 +366,17 @@ async fn main() {
                         .map(str::to_string)
                         .collect();
                     let display_name = flag("--name").unwrap_or_else(|| id.to_string());
+                    let client_kind = flag("--kind").unwrap_or_else(|| "app".into());
                     let c = client();
                     let _ = c
                         .call(
                             "POST",
                             &format!("v1/apps?id={id}"),
-                            Some(&json!({ "display_name": display_name, "scopes": scopes })),
+                            Some(&json!({
+                                "display_name": display_name,
+                                "client_kind": client_kind,
+                                "scopes": scopes,
+                            })),
                         )
                         .unwrap_or_else(|e| fail(e));
                     let issued = c

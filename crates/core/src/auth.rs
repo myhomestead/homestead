@@ -393,7 +393,7 @@ fn scope_allows(scope: &str, access: Access, collection: &str) -> bool {
     let level_ok = match level {
         "write" => true,
         "extend" => access != Access::Write,
-        "read" => access == Access::Read,
+        "read" | "propose" => access == Access::Read,
         _ => false,
     };
     coll_ok && level_ok
@@ -425,16 +425,22 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
                 return level == "create_guest";
             }
             if coll == "blobs" {
-                return matches!(level, "read" | "write" | "read_referenced" | "write_referenced");
+                return matches!(
+                    level,
+                    "read" | "propose" | "write" | "read_referenced" | "write_referenced"
+                );
+            }
+            if coll == "schema" {
+                return matches!(level, "read" | "propose" | "write");
             }
             let record = coll == "*" || schema::is_valid_collection_ref(coll);
             (record || SERVICE_SCOPES.contains(&coll))
                 && (matches!(level, "read" | "write")
-                    || (matches!(level, "extend" | "share") && record))
+                    || (matches!(level, "propose" | "extend" | "share") && record))
         });
         if !ok {
             return Err(Error::invalid(format!(
-                "scope \"{scope}\" must look like receipts:read, receipts:extend, receipts:write, albums:share, grants:manage, groups:read, invites:create_guest, blobs:read_referenced, ai:use, ai:vision, or *:read"
+                "scope \"{scope}\" must look like receipts:read, receipts:propose, receipts:extend, receipts:write, schema:propose, albums:share, grants:manage, groups:read, invites:create_guest, blobs:read_referenced, ai:use, ai:vision, or *:read"
             )));
         }
     }
@@ -467,6 +473,8 @@ pub struct App {
     pub display_name: String,
     pub scopes: Vec<String>,
     pub extensions: Vec<String>,
+    /// Whether this client is a human-driven `app` or an autonomous `agent`.
+    pub client_kind: crate::policy::ClientKind,
     /// The installed bundle's version; `None` for apps that only hold a token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -901,8 +909,18 @@ impl Store {
         display_name: &str,
         scopes: Vec<String>,
     ) -> Result<App> {
+        self.create_app_with_kind(id, display_name, scopes, crate::policy::ClientKind::App)
+    }
+
+    pub fn create_app_with_kind(
+        &self,
+        id: Option<&str>,
+        display_name: &str,
+        scopes: Vec<String>,
+        client_kind: crate::policy::ClientKind,
+    ) -> Result<App> {
         validate_scopes(&scopes)?;
-        self.insert_app_row(id, display_name, scopes)
+        self.insert_app_row(id, display_name, scopes, client_kind)
     }
 
     pub(crate) fn create_agent_app(
@@ -914,7 +932,7 @@ impl Store {
         if !scopes.is_empty() {
             validate_scopes(&scopes)?;
         }
-        self.insert_app_row(Some(id), display_name, scopes)
+        self.insert_app_row(Some(id), display_name, scopes, crate::policy::ClientKind::Agent)
     }
 
     fn insert_app_row(
@@ -922,6 +940,7 @@ impl Store {
         id: Option<&str>,
         display_name: &str,
         scopes: Vec<String>,
+        client_kind: crate::policy::ClientKind,
     ) -> Result<App> {
         if display_name.trim().is_empty() {
             return Err(Error::invalid("an app needs a display_name"));
@@ -945,13 +964,14 @@ impl Store {
         let now = timefmt::now();
         let extensions = vec![crate::ids::default_namespace(&id)];
         conn.execute(
-            "INSERT INTO apps (id, display_name, scopes, extensions, create_time)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO apps (id, display_name, scopes, extensions, client_kind, create_time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 id,
                 display_name.trim(),
                 serde_json::to_string(&scopes).expect("json"),
                 serde_json::to_string(&extensions).expect("json"),
+                client_kind.as_str(),
                 now
             ],
         )?;
@@ -961,6 +981,7 @@ impl Store {
             display_name: display_name.trim().into(),
             scopes,
             extensions,
+            client_kind,
             version: None,
             create_time: now,
         })
@@ -969,24 +990,50 @@ impl Store {
     pub fn apps(&self) -> Result<Vec<App>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, display_name, scopes, extensions, version, create_time FROM apps
+            "SELECT id, display_name, scopes, extensions, version, create_time, client_kind FROM apps
              WHERE delete_time IS NULL ORDER BY create_time, id",
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
             let scopes: String = r.get(2)?;
             let extensions: String = r.get(3)?;
+            let raw_kind: String = r.get::<_, Option<String>>(6)?.unwrap_or_else(|| "app".into());
+            let client_kind =
+                crate::policy::ClientKind::parse(&raw_kind).unwrap_or(crate::policy::ClientKind::App);
             Ok(App {
                 path: format!("apps/{id}"),
                 id,
                 display_name: r.get(1)?,
                 scopes: serde_json::from_str(&scopes).unwrap_or_default(),
                 extensions: serde_json::from_str(&extensions).unwrap_or_default(),
+                client_kind,
                 version: r.get(4)?,
                 create_time: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Returns whether `app_id` is classified as an autonomous `agent` (either explicitly
+    /// via `apps.client_kind == 'agent'` or by being backed by an OAuth `agent_connections` row).
+    pub fn is_agent_app(&self, app_id: &str) -> Result<bool> {
+        let conn = self.conn();
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT client_kind FROM apps WHERE id = ?1",
+                params![app_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if kind.as_deref() == Some("agent") {
+            return Ok(true);
+        }
+        let found: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_connections WHERE app_id = ?1)",
+            params![app_id],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
     }
 
     pub fn app(&self, id: &str) -> Result<App> {

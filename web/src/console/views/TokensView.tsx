@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, KeyRound, Plus, RefreshCw, RotateCcw, Shield, Trash2 } from "lucide-react";
+import { Bot, Check, Copy, KeyRound, Plus, RefreshCw, RotateCcw, Shield, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { when } from "@/lib/format";
@@ -21,7 +21,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 
-type ScopeLevel = "none" | "read" | "extend" | "write";
+type ScopeLevel = "none" | "read" | "propose" | "extend" | "write";
+type ClientKind = "app" | "agent";
 
 function slugifyClientId(raw: string): string {
   return raw
@@ -41,11 +42,14 @@ export function TokensView() {
   const [creating, setCreating] = useState(false);
   const [displayName, setDisplayName] = useState("");
   const [clientId, setClientId] = useState("");
+  const [clientKind, setClientKind] = useState<ClientKind>("app");
   const [idTouched, setIdTouched] = useState(false);
   const [collScopes, setCollScopes] = useState<Record<string, ScopeLevel>>({});
   const [serviceScopes, setServiceScopes] = useState<Record<string, boolean>>({
     "blobs:read": false,
     "blobs:write": false,
+    "schema:read": false,
+    "schema:propose": false,
     "ai:use": false,
     "ai:vision": false,
   });
@@ -86,6 +90,7 @@ export function TokensView() {
   const openCreate = () => {
     setDisplayName("");
     setClientId("");
+    setClientKind("app");
     setIdTouched(false);
     const initial: Record<string, ScopeLevel> = {};
     for (const t of types) {
@@ -95,6 +100,8 @@ export function TokensView() {
     setServiceScopes({
       "blobs:read": false,
       "blobs:write": false,
+      "schema:read": false,
+      "schema:propose": false,
       "ai:use": false,
       "ai:vision": false,
     });
@@ -124,6 +131,7 @@ export function TokensView() {
       await api("POST", `apps?id=${encodeURIComponent(cleanId)}`, {
         display_name: cleanName,
         scopes,
+        client_kind: clientKind,
       });
       const issued = await api<{ token: string }>("POST", `apps/${encodeURIComponent(cleanId)}:issueToken`, {});
       setCreateOpen(false);
@@ -260,6 +268,12 @@ export function TokensView() {
                       <Badge variant="outline" className="font-mono text-[11px]">
                         apps/{c.id}
                       </Badge>
+                      {c.client_kind === "agent" && (
+                        <Badge variant="secondary" className="gap-1 text-[11px]">
+                          <Bot className="size-3" />
+                          Agent
+                        </Badge>
+                      )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {(c.scopes || []).map((s: string) => (
@@ -386,6 +400,22 @@ export function TokensView() {
               </div>
             </div>
 
+            <div className="space-y-1.5">
+              <Label htmlFor="tok-kind">Client kind</Label>
+              <select
+                id="tok-kind"
+                value={clientKind}
+                onChange={(e) => setClientKind(e.target.value as ClientKind)}
+                className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
+              >
+                <option value="app">App (frontend, script, CLI — actor.is_agent = false)</option>
+                <option value="agent">Agent (AI assistant / automation — actor.is_agent = true)</option>
+              </select>
+              <p className="text-[11px] text-muted-foreground">
+                Controls <code className="font-mono">actor.is_agent</code> in collection CEL policies. MCP requests always evaluate as an agent.
+              </p>
+            </div>
+
             <div className="space-y-2">
               <Label>Collection permissions</Label>
               <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-lg border border-border p-2.5">
@@ -404,6 +434,7 @@ export function TokensView() {
                     >
                       <option value="none">No access</option>
                       <option value="read">Read</option>
+                      <option value="propose">Read &amp; Propose</option>
                       <option value="extend">Extend (ext only)</option>
                       <option value="write">Read &amp; Write</option>
                     </select>

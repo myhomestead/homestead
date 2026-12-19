@@ -205,6 +205,7 @@ mod tests {
                     description: String::new(),
                 },
             ],
+            policy: None,
         };
         store.register_collection(&tasks, "test").unwrap();
 
