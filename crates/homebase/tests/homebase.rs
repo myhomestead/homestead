@@ -746,7 +746,7 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
     let (st, secret_rec) = call(&router, "GET", "/v1/expenses/ex-2", Some(&admin), None).await;
     assert_eq!(st, StatusCode::OK, "{secret_rec}");
 
-    // 6. `:propose` scope allows reads and requires proposals on create/update/delete.
+    // 6. `:propose` scope allows reads and stages AEP-151 Operations (202 Accepted) on writes.
     let (st, prop_list) = call(&router, "GET", "/v1/expenses", Some(proposer_tok), None).await;
     assert_eq!(st, StatusCode::OK, "{prop_list}");
     assert_eq!(prop_list["results"].as_array().unwrap().len(), 2);
@@ -759,14 +759,13 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
         Some(json!({ "merchant": "Tea", "amount": 5 })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{prop_create}");
-    assert!(
-        prop_create["detail"]
-            .as_str()
-            .unwrap_or("")
-            .contains("proposal required"),
-        "{prop_create}"
-    );
+    assert_eq!(st, StatusCode::ACCEPTED, "{prop_create}");
+    assert_eq!(prop_create["done"], false);
+    assert!(prop_create["path"].as_str().unwrap().starts_with("operations/"));
+    assert!(prop_create["metadata"]["proposal"]
+        .as_str()
+        .unwrap()
+        .starts_with("proposals/"));
 
     let (st, prop_patch) = call(
         &router,
@@ -776,8 +775,8 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
         Some(json!({ "note": "proposed note" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{prop_patch}");
-    assert!(prop_patch["detail"].as_str().unwrap_or("").contains("proposal required"));
+    assert_eq!(st, StatusCode::ACCEPTED, "{prop_patch}");
+    assert_eq!(prop_patch["done"], false);
 
     // 7. `client_kind: "app"` vs `client_kind: "agent"` with `expenses:write`:
     // App (is_agent=false) can create >500 and update `status` directly.
@@ -800,7 +799,7 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
     .await;
     assert_eq!(st, StatusCode::OK, "{app_status}");
 
-    // Agent (is_agent=true) can create <=500 and update `note`, but >500, `status` changes, and deletes require proposal.
+    // Agent (is_agent=true) can create <=500 and update `note`, but >500, `status` changes, and deletes stage 202 Operations.
     let (st, agent_small) = call(
         &router,
         "POST",
@@ -819,8 +818,8 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
         Some(json!({ "merchant": "TV", "amount": 900, "status": "draft" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{agent_big}");
-    assert!(agent_big["detail"].as_str().unwrap_or("").contains("proposal required"));
+    assert_eq!(st, StatusCode::ACCEPTED, "{agent_big}");
+    assert_eq!(agent_big["done"], false);
 
     let (st, agent_note) = call(
         &router,
@@ -840,8 +839,8 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
         Some(json!({ "status": "approved" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{agent_status}");
-    assert!(agent_status["detail"].as_str().unwrap_or("").contains("proposal required"));
+    assert_eq!(st, StatusCode::ACCEPTED, "{agent_status}");
+    assert_eq!(agent_status["done"], false);
 
     let (st, agent_del) = call(
         &router,
@@ -851,10 +850,11 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{agent_del}");
-    assert!(agent_del["detail"].as_str().unwrap_or("").contains("proposal required"));
+    assert_eq!(st, StatusCode::ACCEPTED, "{agent_del}");
+    assert_eq!(agent_del["done"], false);
 
-    // 8. MCP channel ALWAYS forces `actor.is_agent == true`, even when called with an Admin token!
+    // 8. MCP channel ALWAYS forces `actor.is_agent == true`, even when called with an Admin token,
+    // returning an AEP-151 Operation JSON (not an error) when gated by `require_proposal`.
     let (st, mcp_big) = call(
         &router,
         "POST",
@@ -875,14 +875,13 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{mcp_big}");
-    assert_eq!(mcp_big["result"]["isError"], true, "MCP must evaluate with is_agent=true: {mcp_big}");
-    assert!(
-        mcp_big["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .contains("proposal required"),
-        "{mcp_big}"
-    );
+    assert_eq!(mcp_big["result"]["isError"], false, "{mcp_big}");
+    let mcp_op: Value = serde_json::from_str(
+        mcp_big["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mcp_op["done"], false, "MCP must gate with is_agent=true: {mcp_op}");
+    assert!(mcp_op["path"].as_str().unwrap().starts_with("operations/"));
 
     // Direct human admin REST create >500 succeeds (is_direct_admin bypasses require_proposal).
     let (st, admin_big) = call(
@@ -916,4 +915,342 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{agent_del_ok}");
+}
+
+#[tokio::test]
+async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp() {
+    let store = Store::open_in_memory().unwrap();
+    let hub = Hub::new_with_edition(
+        store,
+        Config {
+            origin: "http://localhost:8787".into(),
+            setup_code: Some("setup-lro-123".into()),
+            sandbox: None,
+            local_key: None,
+        },
+        Edition::Homebase,
+    )
+    .unwrap();
+    let router = homebase_server::router(hub);
+
+    // 1. Setup admin & initial collection
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/homestead:setup",
+        None,
+        Some(json!({
+            "setup_code": "setup-lro-123",
+            "homestead_name": "LRO Homebase",
+            "admin_id": "alex",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "tasks",
+            "type_name": "task",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "done", "kind": "bool" }
+            ],
+            "policy": {
+                "delete": { "require_proposal": "actor.is_agent" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create two agents: agent-a (tasks:propose, schema:propose, blobs:propose) and agent-b (tasks:write).
+    let mut toks = std::collections::HashMap::new();
+    for (id, scopes) in [
+        ("agent-a", json!(["tasks:propose", "schema:propose", "blobs:propose"])),
+        ("agent-b", json!(["tasks:write"])),
+    ] {
+        let (st, _) = call(
+            &router,
+            "POST",
+            &format!("/v1/apps?id={id}"),
+            Some(&admin),
+            Some(json!({ "display_name": id, "scopes": scopes, "client_kind": "agent" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, t) = call(
+            &router,
+            "POST",
+            &format!("/v1/apps/{id}:issueToken"),
+            Some(&admin),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        toks.insert(id, t["token"].as_str().unwrap().to_string());
+    }
+    let agent_a = &toks["agent-a"];
+    let agent_b = &toks["agent-b"];
+
+    // Record initial `/v1/changes` cursor for agent-a so we verify operation completion events later.
+    let (st, init_feed) = call(&router, "GET", "/v1/changes", Some(agent_a), None).await;
+    assert_eq!(st, StatusCode::OK, "{init_feed}");
+    let cursor0 = init_feed["next_cursor"].as_str().unwrap().to_string();
+
+    // 2. Agent-A submits a multi-op proposal (`POST /v1/proposals`) with `$ref:0` link creation!
+    let (st, batch_op) = call(
+        &router,
+        "POST",
+        "/v1/proposals",
+        Some(agent_a),
+        Some(json!({
+            "title": "Plan groceries",
+            "reason": "From weekly meal plan",
+            "derived_from": ["people/alex"],
+            "changes": [
+                { "op": "record_create", "collection": "tasks", "id": "tk-parent", "body": { "title": "Weekly shop", "done": false } },
+                { "op": "record_create", "collection": "tasks", "id": "tk-child", "body": { "title": "Buy milk", "done": false } },
+                { "op": "link_create", "from_path": "$ref:1", "relation": "part_of", "to_path": "$ref:0" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{batch_op}");
+    let op_id = batch_op["id"].as_str().unwrap().to_string();
+    let prop_path = batch_op["metadata"]["proposal"].as_str().unwrap().to_string();
+    let prop_id = prop_path.strip_prefix("proposals/").unwrap().to_string();
+
+    // `/v1/homestead/stats` reflects real pending proposals count!
+    let (st, stats) = call(&router, "GET", "/v1/homestead/stats", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{stats}");
+    assert_eq!(stats["open_proposals"], 1);
+
+    // Agent-B cannot view Agent-A's operation or proposal (404).
+    let (st, _) = call(&router, "GET", &format!("/v1/operations/{op_id}"), Some(agent_b), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = call(&router, "GET", &format!("/v1/proposals/{prop_id}"), Some(agent_b), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Agent-A cannot approve its own proposal (403).
+    let (st, self_app) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{prop_id}:approve"),
+        Some(agent_a),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{self_app}");
+
+    // Admin approves the batch proposal.
+    let (st, approved) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{prop_id}:approve"),
+        Some(&admin),
+        Some(json!({ "note": "Approved!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["proposal"]["status"], "approved");
+    assert_eq!(approved["operation"]["done"], true);
+
+    // Agent-A polls the operation and also sees the completion event in `/v1/changes`!
+    let (st, polled_op) = call(&router, "GET", &format!("/v1/operations/{op_id}"), Some(agent_a), None).await;
+    assert_eq!(st, StatusCode::OK, "{polled_op}");
+    assert_eq!(polled_op["done"], true);
+    assert_eq!(polled_op["response"]["results"].as_array().unwrap().len(), 3);
+
+    let (st, feed) = call(
+        &router,
+        "GET",
+        &format!("/v1/changes?since={cursor0}"),
+        Some(agent_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{feed}");
+    assert!(
+        feed["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == format!("operations/{op_id}") && e["record"]["done"] == true),
+        "expected operation completion event in /v1/changes: {feed}"
+    );
+
+    // Verify link was created via `$ref:0` and 1-click Undo reverts agent-a's approved records!
+    let (st, links) = call(&router, "GET", "/v1/links?path=tasks/tk-child", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{links}");
+    assert_eq!(links["results"].as_array().unwrap().len(), 1);
+    assert_eq!(links["results"][0]["to_path"], "tasks/tk-parent");
+
+    let (st, undo) = call(
+        &router,
+        "POST",
+        "/v1/apps/agent-a:undoChanges",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{undo}");
+    assert_eq!(undo["deleted"], 2);
+
+    // 3. Schema proposal (`schema:propose`) & Blob delete proposal (`blobs:propose`) return 202 and apply on approve!
+    let (st, schema_op) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(agent_a),
+        Some(json!({
+            "name": "bookmarks",
+            "type_name": "bookmark",
+            "fields": [{ "name": "url", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{schema_op}");
+    let schema_prop = schema_op["metadata"]["proposal"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("proposals/")
+        .unwrap();
+    let (st, _) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{schema_prop}:approve"),
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, bm_type) = call(&router, "GET", "/v1/types/bookmarks", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{bm_type}");
+
+    // Upload a blob as admin, then agent-a (blobs:propose) tries DELETE /v1/blobs/{id} -> 202 -> reject -> blob stays!
+    let upload_req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "text/plain")
+        .body(Body::from("hello world"))
+        .unwrap();
+    let upload_res = router.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(upload_res.status(), StatusCode::OK);
+    let blob_json: Value = serde_json::from_slice(
+        &upload_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let blob_id = blob_json["id"].as_str().unwrap();
+
+    let (st, blob_op) = call(
+        &router,
+        "DELETE",
+        &format!("/v1/blobs/{blob_id}"),
+        Some(agent_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{blob_op}");
+    let blob_op_id = blob_op["id"].as_str().unwrap();
+    let blob_prop_id = blob_op["metadata"]["proposal"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("proposals/")
+        .unwrap();
+    let (st, rej) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{blob_prop_id}:reject"),
+        Some(&admin),
+        Some(json!({ "reason": "Keep this file" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rej}");
+    let (st, done_blob_op) = call(
+        &router,
+        "GET",
+        &format!("/v1/operations/{blob_op_id}"),
+        Some(agent_a),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(done_blob_op["done"], true);
+    assert_eq!(done_blob_op["error"]["status"], 403);
+    // Blob still exists!
+    let (st, _) = call(&router, "GET", &format!("/v1/blobs/{blob_id}"), Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. MCP `propose_changes`, `list_operations`, `get_operation`, and `cancel_operation`!
+    let (st, mcp_prop) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(agent_a),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_changes",
+                "arguments": {
+                    "title": "MCP staged task",
+                    "changes": [
+                        { "op": "record_create", "collection": "tasks", "body": { "title": "From MCP" } }
+                    ]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_prop}");
+    assert_eq!(mcp_prop["result"]["isError"], false, "{mcp_prop}");
+    let mcp_op: Value = serde_json::from_str(
+        mcp_prop["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    let mcp_op_path = mcp_op["path"].as_str().unwrap().to_string();
+    assert_eq!(mcp_op["done"], false);
+
+    let (st, mcp_cancel) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(agent_a),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "cancel_operation",
+                "arguments": { "path": mcp_op_path }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_cancel}");
+    assert_eq!(mcp_cancel["result"]["isError"], false, "{mcp_cancel}");
+    let cancelled_op: Value = serde_json::from_str(
+        mcp_cancel["result"]["content"][0]["text"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cancelled_op["done"], true);
+    assert_eq!(cancelled_op["error"]["status"], 499);
+
+    // 5. OpenAPI documents Operation, Proposal, 202 Accepted, /v1/operations, /v1/proposals.
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(spec["components"]["schemas"].get("Operation").is_some());
+    assert!(spec["components"]["schemas"].get("Proposal").is_some());
+    assert!(spec["paths"].get("/v1/operations").is_some());
+    assert!(spec["paths"].get("/v1/proposals").is_some());
+    assert!(spec["paths"]["/v1/tasks"]["post"]["responses"].get("202").is_some());
 }

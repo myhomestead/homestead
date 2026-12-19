@@ -975,7 +975,7 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     ok_json(json!({
         "collections": collections,
         "apps": hub.store.apps()?.len(),
-        "open_proposals": 0,
+        "open_proposals": hub.store.count_pending_proposals(&who).unwrap_or(0),
         "pending_app_approvals": 0,
         "files": hub.store.blobs(None, 1000)?.len(),
         "sample_data_count": homestead_core::seed::sample_data_count(&hub.store).unwrap_or(0),

@@ -75,6 +75,92 @@ export interface CollectionSchema {
   policy?: CollectionPolicy | null;
 }
 
+export interface ProblemDetails {
+  type?: string;
+  title: string;
+  status: number;
+  detail?: string;
+  code?: string;
+}
+
+/** AEP-151 Long-Running Operation returned on `202 Accepted`. */
+export interface Operation<T = unknown> {
+  path: `operations/${string}`;
+  id: string;
+  done: boolean;
+  metadata: {
+    kind?: string;
+    proposal?: `proposals/${string}`;
+    actor?: string;
+    reason?: string;
+    title?: string;
+    create_time?: string;
+    update_time?: string;
+    [key: string]: unknown;
+  };
+  response?: T;
+  error?: ProblemDetails;
+}
+
+export type ProposalChange =
+  | { op: "record_create"; collection: string; id?: string; body: Record<string, unknown> }
+  | { op: "record_update"; path: string; patch: Record<string, unknown>; base_etag?: string }
+  | { op: "record_delete"; path: string; base_etag?: string }
+  | { op: "record_undelete"; path: string; base_etag?: string }
+  | { op: "link_create"; from_path: string; relation: string; to_path: string }
+  | { op: "link_delete"; from_path: string; relation: string; to_path: string }
+  | { op: "schema_create"; spec: Partial<CollectionSchema> & { name: string; fields: FieldSchema[] } }
+  | { op: "schema_update"; name: string; patch: Partial<CollectionSchema> }
+  | { op: "schema_delete"; name: string; force?: boolean }
+  | { op: "blob_delete"; path: string };
+
+export interface Proposal {
+  path: `proposals/${string}`;
+  id: string;
+  operation: `operations/${string}`;
+  operation_id: string;
+  status: "pending" | "approved" | "rejected" | "cancelled" | "expired";
+  title: string;
+  reason: string;
+  policy_reason: string;
+  derived_from: string[];
+  changes: ProposalChange[];
+  proposed_by: string;
+  acting_person?: string;
+  target_owner: string;
+  decided_by?: string;
+  decision_note?: string;
+  edited_by_approver: boolean;
+  create_time: string;
+  update_time: string;
+  expire_time: string;
+}
+
+export interface ProposalDetail extends Proposal {
+  current_snapshots: Record<string, Resource>;
+}
+
+export interface WaitOperationOptions {
+  /** Wait for an AEP-151 Operation to finish and unwrap `response` (or throw on `error`). */
+  wait?: boolean;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface CreateProposalRequest {
+  title?: string;
+  reason?: string;
+  derived_from?: string[];
+  changes: ProposalChange[];
+}
+
+export interface ApproveProposalOptions {
+  edits?: ProposalChange[];
+  note?: string;
+  force?: boolean;
+}
+
 export interface CelTimestamp {
   __celTimestamp: string;
 }
@@ -409,15 +495,15 @@ export interface CollectionClient<T extends Resource = Resource, P extends strin
   get(pathOrId: P | string, options: ExpandOptions): Promise<ExpandedRecordResult<T>>;
   batchGet(pathsOrIds: (P | string)[]): Promise<T[]>;
   batchGet(pathsOrIds: (P | string)[], options: ExpandOptions): Promise<ListResult<T>>;
-  create(body: Record<string, unknown>, options?: { id?: string }): Promise<T>;
-  update(pathOrId: P | string, patch: Record<string, unknown>, options?: { etag?: string }): Promise<T>;
+  create(body: Record<string, unknown>, options?: { id?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
+  update(pathOrId: P | string, patch: Record<string, unknown>, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   mutate(
     pathOrId: P | string,
     updater: (current: T) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
     options?: { maxRetries?: number },
-  ): Promise<T>;
-  delete(pathOrId: P | string, options?: { etag?: string }): Promise<T>;
-  undelete(pathOrId: P | string, options?: { etag?: string }): Promise<T>;
+  ): Promise<T | Operation<T>>;
+  delete(pathOrId: P | string, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
+  undelete(pathOrId: P | string, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   revisions(pathOrId: P | string): Promise<ListResult<unknown>>;
   watch(onChange: (change: ChangeEvent<T>) => void | Promise<void>, options?: WatchOptions): () => void;
 }
@@ -444,9 +530,26 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   schemas: {
     list(): Promise<ListResult<CollectionSchema>>;
     get(name: string): Promise<CollectionSchema>;
-    create(spec: Partial<CollectionSchema> & { name: string; fields: FieldSchema[] }): Promise<CollectionSchema>;
-    update(name: string, patch: Partial<CollectionSchema>): Promise<CollectionSchema>;
-    delete(name: string, options?: { force?: boolean }): Promise<{ deleted: boolean; name: string }>;
+    create(spec: Partial<CollectionSchema> & { name: string; fields: FieldSchema[] }, options?: WaitOperationOptions): Promise<CollectionSchema | Operation<CollectionSchema>>;
+    update(name: string, patch: Partial<CollectionSchema>, options?: WaitOperationOptions): Promise<CollectionSchema | Operation<CollectionSchema>>;
+    delete(name: string, options?: { force?: boolean } & WaitOperationOptions): Promise<{ deleted: boolean; name: string } | Operation<{ deleted: boolean; name: string }>>;
+  };
+  /** Type guard distinguishing an AEP-151 Operation (`202 Accepted`) from an immediate resource. */
+  isOperation<T = unknown>(val: unknown): val is Operation<T>;
+  /** AEP-151 Long-Running Operations (`GET /v1/operations`, `POST /v1/operations/{id}:cancel`). */
+  operations: {
+    list(options?: { done?: boolean; max_page_size?: number; maxPageSize?: number }): Promise<Operation[]>;
+    get<T = unknown>(path: string | Operation<T>): Promise<Operation<T>>;
+    wait<T = unknown>(path: string | Operation<T>, options?: Omit<WaitOperationOptions, "wait">): Promise<Operation<T>>;
+    cancel<T = unknown>(path: string | Operation<T>): Promise<Operation<T>>;
+  };
+  /** Human-in-the-loop Proposals (`GET/POST /v1/proposals`, `:approve`, `:reject`). */
+  proposals: {
+    list(options?: { status?: Proposal["status"]; max_page_size?: number; maxPageSize?: number }): Promise<Proposal[]>;
+    get(path: string | Proposal): Promise<ProposalDetail>;
+    create(input: CreateProposalRequest, options?: WaitOperationOptions): Promise<Operation | Record<string, unknown>>;
+    approve(path: string | Proposal, options?: ApproveProposalOptions): Promise<{ proposal: Proposal; operation: Operation }>;
+    reject(path: string | Proposal, options?: { reason?: string }): Promise<{ proposal: Proposal; operation: Operation }>;
   };
   /** Returns the live AEP-compliant OpenAPI 3.1 document (`GET /v1/openapi.json`). */
   openapi(): Promise<Record<string, unknown>>;
@@ -504,8 +607,8 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   /** Cross-record links (`GET/POST/DELETE /v1/links`). */
   links: {
     list(path: string, options?: LinkListOptions): Promise<Link[]>;
-    create(fromPath: string, relation: string, toPath: string): Promise<Link>;
-    delete(fromPath: string, relation: string, toPath: string): Promise<{ deleted: boolean; from_path: string; relation: string; to_path: string }>;
+    create(fromPath: string, relation: string, toPath: string, options?: WaitOperationOptions): Promise<Link | Operation<Link>>;
+    delete(fromPath: string, relation: string, toPath: string, options?: WaitOperationOptions): Promise<{ deleted: boolean; from_path: string; relation: string; to_path: string } | Operation<{ deleted: boolean; from_path: string; relation: string; to_path: string }>>;
   };
   blobs: {
     get(path: BlobPath | string): Promise<Blob>;
@@ -517,7 +620,7 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     /** Extracts safe PDF/text metadata and preview text for a stored blob. */
     inspect(path: BlobPath | string): Promise<Record<string, unknown>>;
     reprocess(path: BlobPath | string): Promise<Record<string, unknown>>;
-    delete(path: BlobPath | string): Promise<Record<string, unknown>>;
+    delete(path: BlobPath | string, options?: WaitOperationOptions): Promise<Record<string, unknown> | Operation<Record<string, unknown>>>;
   };
   surfaces: {
     /** Publishes or updates a declared surface. */
@@ -584,6 +687,9 @@ export const cel: {
 export function evaluateCel(filter: string | CelExpr, record: Record<string, unknown>): boolean;
 
 export function createMemoryOfflineStore(): unknown;
+
+/** Type guard for AEP-151 Long-Running Operations returned on `202 Accepted`. */
+export function isOperation<T = unknown>(val: unknown): val is Operation<T>;
 
 export function hubOrigin(location?: Location): string;
 

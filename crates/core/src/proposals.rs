@@ -1,0 +1,1870 @@
+//! Human-in-the-loop Proposals (`proposals/{id}`) linked to AEP-151 Operations.
+//!
+//! A `Proposal` stages 1..=100 atomic mutations (`ProposalChange`) spanning
+//! records, links, collection schemas, and blob deletes. Every proposal is
+//! paired 1:1 with an AEP-151 `Operation` (`operations/{id}`) that remains
+//! `done: false` until a human approves or rejects it, the caller cancels it,
+//! or its 14-day TTL expires.
+
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::access::RecordVerb;
+use crate::operations::{
+    complete_operation_on_tx, insert_operation_on_tx, problem_error, Operation,
+};
+use crate::policy::{ActorContext, Decision};
+use crate::schema::Collection;
+use crate::store::{
+    collection_for_conn, create_on_tx, delete_collection_on_tx, get_row, link_on_tx,
+    register_collection_on_tx, set_deleted_on_tx, unlink_on_tx, update_collection_on_tx,
+    update_on_tx, Resource, Store,
+};
+use crate::{ids, timefmt, Access, Error, Principal, Result, Role};
+
+pub const MAX_PENDING_PER_ACTOR: i64 = 50;
+pub const MAX_CHANGES_PER_PROPOSAL: usize = 100;
+pub const DEFAULT_TTL_DAYS: i64 = 14;
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS proposals (
+    id                 TEXT PRIMARY KEY,
+    operation_id       TEXT NOT NULL UNIQUE,
+    status             TEXT NOT NULL,
+    title              TEXT NOT NULL DEFAULT '',
+    reason             TEXT NOT NULL DEFAULT '',
+    policy_reason      TEXT NOT NULL DEFAULT '',
+    derived_from       TEXT NOT NULL DEFAULT '[]',
+    changes            TEXT NOT NULL,
+    proposed_by        TEXT NOT NULL,
+    acting_person      TEXT,
+    target_owner       TEXT NOT NULL DEFAULT 'household',
+    decided_by         TEXT,
+    decision_note      TEXT,
+    edited_by_approver INTEGER NOT NULL DEFAULT 0,
+    create_time        TEXT NOT NULL,
+    update_time        TEXT NOT NULL,
+    expire_time        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS proposals_by_status ON proposals (status, create_time DESC);
+CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, status);
+"#;
+
+/// One atomic mutation inside a `Proposal`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ProposalChange {
+    RecordCreate {
+        collection: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        body: Value,
+    },
+    RecordUpdate {
+        path: String,
+        patch: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_etag: Option<String>,
+    },
+    RecordDelete {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_etag: Option<String>,
+    },
+    RecordUndelete {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_etag: Option<String>,
+    },
+    LinkCreate {
+        from_path: String,
+        relation: String,
+        to_path: String,
+    },
+    LinkDelete {
+        from_path: String,
+        relation: String,
+        to_path: String,
+    },
+    SchemaCreate {
+        spec: Box<Collection>,
+    },
+    SchemaUpdate {
+        name: String,
+        patch: Value,
+    },
+    SchemaDelete {
+        name: String,
+        #[serde(default)]
+        force: bool,
+    },
+    BlobDelete {
+        path: String,
+    },
+}
+
+/// A staged Proposal resource (`proposals/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub path: String,
+    pub id: String,
+    pub operation: String,
+    pub operation_id: String,
+    pub status: String,
+    pub title: String,
+    pub reason: String,
+    pub policy_reason: String,
+    pub derived_from: Vec<String>,
+    pub changes: Vec<ProposalChange>,
+    pub proposed_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acting_person: Option<String>,
+    pub target_owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_note: Option<String>,
+    pub edited_by_approver: bool,
+    pub create_time: String,
+    pub update_time: String,
+    pub expire_time: String,
+}
+
+/// Detailed view returned by `GET /v1/proposals/{id}` including live snapshots
+/// for targeted records so UIs can render exact before/after diffs.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProposalDetail {
+    #[serde(flatten)]
+    pub proposal: Proposal,
+    pub current_snapshots: Map<String, Value>,
+}
+
+/// Input for creating a proposal + linked AEP-151 operation.
+#[derive(Debug, Clone)]
+pub struct CreateProposalInput {
+    pub title: String,
+    pub reason: String,
+    pub policy_reason: String,
+    pub derived_from: Vec<String>,
+    pub changes: Vec<ProposalChange>,
+    /// When `true` (used by standard single-resource endpoints returning `202`),
+    /// the completed `Operation.response` unwraps `results[0]` directly so
+    /// `hs.<coll>.create(..., { wait: true })` resolves to the created resource.
+    pub unwrap_single: bool,
+}
+
+/// Options accepted by `POST /v1/proposals/{id}:approve`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ApproveProposalOptions {
+    /// Optional replacement change list edited inline by the human approver.
+    pub edits: Option<Vec<ProposalChange>>,
+    /// Optional human decision note.
+    pub note: Option<String>,
+    /// Skip `base_etag` conflict checks when `true`.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Post-commit summary of each applied change for server side-effects
+/// (embeddings, QuickJS triggers, IDE file refresh).
+#[derive(Debug, Clone)]
+pub enum AppliedChange {
+    Record {
+        op: &'static str,
+        resource: Box<Resource>,
+    },
+    SchemaChanged,
+    LinkOrBlob,
+}
+
+fn split_record_path(path: &str) -> Result<(&str, &str)> {
+    path.split_once('/')
+        .filter(|(c, id)| !c.is_empty() && !id.is_empty() && !id.contains('/'))
+        .ok_or_else(|| Error::invalid(format!("\"{path}\" is not a resource path like collection/id")))
+}
+
+fn parse_ref_index(raw: &str) -> Option<usize> {
+    raw.strip_prefix("$ref:")
+        .and_then(|n| n.parse::<usize>().ok())
+}
+
+fn resolve_refs_in_value(val: &Value, created_paths: &[Option<String>], current_idx: usize) -> Result<Value> {
+    match val {
+        Value::String(s) => {
+            if let Some(ref_idx) = parse_ref_index(s) {
+                if ref_idx >= current_idx {
+                    return Err(Error::invalid(format!(
+                        "$ref:{ref_idx} must point to an earlier change (< {current_idx})"
+                    )));
+                }
+                let resolved = created_paths
+                    .get(ref_idx)
+                    .and_then(|p| p.as_deref())
+                    .ok_or_else(|| {
+                        Error::invalid(format!(
+                            "$ref:{ref_idx} does not refer to a record_create change"
+                        ))
+                    })?;
+                Ok(Value::String(resolved.to_string()))
+            } else {
+                Ok(Value::String(s.clone()))
+            }
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(resolve_refs_in_value(item, created_paths, current_idx)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), resolve_refs_in_value(v, created_paths, current_idx)?);
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn resolve_path_ref(raw: &str, created_paths: &[Option<String>], current_idx: usize) -> Result<String> {
+    if let Some(ref_idx) = parse_ref_index(raw) {
+        if ref_idx >= current_idx {
+            return Err(Error::invalid(format!(
+                "$ref:{ref_idx} must point to an earlier change (< {current_idx})"
+            )));
+        }
+        created_paths
+            .get(ref_idx)
+            .and_then(|p| p.clone())
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "$ref:{ref_idx} does not refer to a record_create change"
+                ))
+            })
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn check_ref_syntax_in_value(val: &Value, current_idx: usize, created_owners: &[Option<String>]) -> Result<()> {
+    match val {
+        Value::String(s) => {
+            if let Some(ref_idx) = parse_ref_index(s) {
+                if ref_idx >= current_idx || created_owners.get(ref_idx).and_then(|o| o.as_ref()).is_none() {
+                    return Err(Error::invalid(format!(
+                        "$ref:{ref_idx} must reference an earlier record_create change"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_ref_syntax_in_value(item, current_idx, created_owners)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                check_ref_syntax_in_value(v, current_idx, created_owners)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn auto_title(changes: &[ProposalChange]) -> String {
+    if changes.len() == 1 {
+        match &changes[0] {
+            ProposalChange::RecordCreate { collection, .. } => format!("Create record in {collection}"),
+            ProposalChange::RecordUpdate { path, .. } => format!("Update {path}"),
+            ProposalChange::RecordDelete { path, .. } => format!("Delete {path}"),
+            ProposalChange::RecordUndelete { path, .. } => format!("Restore {path}"),
+            ProposalChange::LinkCreate {
+                from_path,
+                relation,
+                to_path,
+            } => format!("Link {from_path} —{relation}→ {to_path}"),
+            ProposalChange::LinkDelete {
+                from_path,
+                relation,
+                to_path,
+            } => format!("Unlink {from_path} —{relation}→ {to_path}"),
+            ProposalChange::SchemaCreate { spec } => format!("Create collection \"{}\"", spec.name),
+            ProposalChange::SchemaUpdate { name, .. } => format!("Update collection \"{name}\""),
+            ProposalChange::SchemaDelete { name, .. } => format!("Delete collection \"{name}\""),
+            ProposalChange::BlobDelete { path } => format!("Delete {path}"),
+        }
+    } else {
+        format!("Proposed batch ({} changes)", changes.len())
+    }
+}
+
+fn can_view_proposal(who: &Principal, p: &Proposal) -> bool {
+    match who {
+        Principal::Person {
+            id,
+            role: Role::Admin,
+        } => {
+            let my_path = format!("people/{id}");
+            p.target_owner == "household"
+                || p.target_owner == "system"
+                || p.target_owner == my_path
+                || p.proposed_by == my_path
+        }
+        Principal::Person {
+            id,
+            role: Role::Member,
+        } => {
+            let my_path = format!("people/{id}");
+            p.target_owner == my_path || p.proposed_by == my_path
+        }
+        Principal::Person {
+            id,
+            role: Role::Guest,
+        } => p.proposed_by == format!("people/{id}"),
+        Principal::App { .. } => p.proposed_by == who.path(),
+        Principal::Share { .. } => false,
+    }
+}
+
+fn require_approval_authority(who: &Principal, target_owner: &str) -> Result<String> {
+    match who {
+        Principal::App { .. } | Principal::Share { .. } => Err(Error::PermissionDenied(
+            "only signed-in people can approve or reject proposals".into(),
+        )),
+        Principal::Person { id, role } => {
+            let person_path = format!("people/{id}");
+            match target_owner {
+                "system" | "household" => {
+                    if *role != Role::Admin {
+                        return Err(Error::PermissionDenied(format!(
+                            "only an admin can decide {target_owner} proposals"
+                        )));
+                    }
+                    Ok(person_path)
+                }
+                owner if owner.starts_with("people/") => {
+                    if owner != person_path {
+                        return Err(Error::PermissionDenied(format!(
+                            "only {owner} can decide proposals for their private records"
+                        )));
+                    }
+                    Ok(person_path)
+                }
+                _ => {
+                    if *role != Role::Admin {
+                        return Err(Error::PermissionDenied(
+                            "only an admin can decide this proposal".into(),
+                        ));
+                    }
+                    Ok(person_path)
+                }
+            }
+        }
+    }
+}
+
+fn row_to_proposal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
+    let id: String = r.get(0)?;
+    let operation_id: String = r.get(1)?;
+    let derived_s: String = r.get(6)?;
+    let changes_s: String = r.get(7)?;
+    let edited: i64 = r.get(13)?;
+    Ok(Proposal {
+        path: format!("proposals/{id}"),
+        id,
+        operation: format!("operations/{operation_id}"),
+        operation_id,
+        status: r.get(2)?,
+        title: r.get(3)?,
+        reason: r.get(4)?,
+        policy_reason: r.get(5)?,
+        derived_from: serde_json::from_str(&derived_s).unwrap_or_default(),
+        changes: serde_json::from_str(&changes_s).unwrap_or_default(),
+        proposed_by: r.get(8)?,
+        acting_person: r.get(9)?,
+        target_owner: r.get(10)?,
+        decided_by: r.get(11)?,
+        decision_note: r.get(12)?,
+        edited_by_approver: edited != 0,
+        create_time: r.get(14)?,
+        update_time: r.get(15)?,
+        expire_time: r.get(16)?,
+    })
+}
+
+fn get_proposal_row(conn: &Connection, id: &str) -> Result<Proposal> {
+    conn.query_row(
+        "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
+                changes, proposed_by, acting_person, target_owner, decided_by,
+                decision_note, edited_by_approver, create_time, update_time, expire_time
+         FROM proposals WHERE id = ?1",
+        params![id],
+        row_to_proposal,
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound(format!("proposals/{id} not found")))
+}
+
+fn merge_schema_patch(existing: &Collection, patch: &Value) -> Result<Collection> {
+    let Some(obj) = patch.as_object() else {
+        return Err(Error::invalid("schema update patch must be a JSON object"));
+    };
+    let mut merged = existing.clone();
+    if let Some(v) = obj.get("name").and_then(Value::as_str) {
+        if v != existing.name {
+            return Err(Error::invalid(
+                "collection name in patch must match target collection",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("type_name").and_then(Value::as_str) {
+        merged.type_name = v.to_string();
+    }
+    if let Some(v) = obj.get("id_prefix").and_then(Value::as_str) {
+        merged.id_prefix = v.to_string();
+    }
+    if let Some(v) = obj.get("description").and_then(Value::as_str) {
+        merged.description = v.to_string();
+    }
+    if let Some(fields_val) = obj.get("fields") {
+        merged.fields = serde_json::from_value(fields_val.clone())
+            .map_err(|e| Error::invalid(format!("fields aren't valid: {e}")))?;
+    }
+    if let Some(policy_val) = obj.get("policy") {
+        merged.policy = if policy_val.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value(policy_val.clone())
+                    .map_err(|e| Error::invalid(format!("policy isn't valid: {e}")))?,
+            )
+        };
+    }
+    Ok(merged)
+}
+
+impl Store {
+    /// Lazily flips any expired `pending` proposals to `expired` and completes
+    /// their linked AEP-151 Operations with a `408` error.
+    pub fn sweep_expired_proposals(&self) -> Result<usize> {
+        let now = timefmt::now();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let expired: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, operation_id FROM proposals
+                 WHERE status = 'pending' AND expire_time <= ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let err = problem_error(
+            408,
+            "Proposal expired",
+            format!("proposal expired after {DEFAULT_TTL_DAYS} days without human review"),
+        );
+        for (prop_id, op_id) in &expired {
+            tx.execute(
+                "UPDATE proposals SET status = 'expired', update_time = ?2 WHERE id = ?1",
+                params![prop_id, now],
+            )?;
+            let _ = complete_operation_on_tx(&tx, op_id, None, Some(&err), &now)?;
+        }
+        tx.commit()?;
+        Ok(expired.len())
+    }
+
+    /// Validates, policy-checks, and persists a new `Proposal` + linked AEP-151 `Operation`.
+    /// Rejects immediately with `403 PermissionDenied` if any change evaluates to `Decision::Deny`,
+    /// `429 ResourceExhausted` if the caller already has 50 pending proposals, or
+    /// `400 InvalidArgument` for mixed owners / invalid targets.
+    pub fn create_proposal(
+        &self,
+        who: &Principal,
+        actor: &ActorContext,
+        input: CreateProposalInput,
+    ) -> Result<(Proposal, Operation)> {
+        if matches!(who, Principal::Share { .. }) {
+            return Err(Error::PermissionDenied(
+                "shared pages can't submit proposals".into(),
+            ));
+        }
+        if input.changes.is_empty() {
+            return Err(Error::invalid("proposal must contain at least one change"));
+        }
+        if input.changes.len() > MAX_CHANGES_PER_PROPOSAL {
+            return Err(Error::invalid(format!(
+                "proposal supports at most {MAX_CHANGES_PER_PROPOSAL} changes"
+            )));
+        }
+        let _ = self.sweep_expired_proposals();
+
+        // Enforce runaway-agent cap: max 50 pending proposals per proposed_by principal.
+        let pending_count: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM proposals WHERE proposed_by = ?1 AND status = 'pending'",
+            params![actor.path],
+            |r| r.get(0),
+        )?;
+        if pending_count >= MAX_PENDING_PER_ACTOR {
+            return Err(Error::ResourceExhausted(format!(
+                "{} already has {pending_count} pending proposals (limit {MAX_PENDING_PER_ACTOR})",
+                actor.path
+            )));
+        }
+
+        // Validate every change, check policy (Deny rejects immediately), capture base_etags,
+        // and verify single target_owner boundary.
+        let mut normalized_changes = Vec::with_capacity(input.changes.len());
+        let mut created_owners: Vec<Option<String>> = vec![None; input.changes.len()];
+        let mut target_owner: Option<String> = None;
+        let mut collected_policy_reasons: Vec<String> = Vec::new();
+        let mut pending_schema_creates: Vec<String> = Vec::new();
+
+        let mut check_owner = |owner: String| -> Result<()> {
+            match &target_owner {
+                None => {
+                    target_owner = Some(owner);
+                    Ok(())
+                }
+                Some(existing) if existing == &owner => Ok(()),
+                Some(existing) => Err(Error::invalid(format!(
+                    "proposal cannot mix target owners \"{existing}\" and \"{owner}\""
+                ))),
+            }
+        };
+
+        for (idx, change) in input.changes.into_iter().enumerate() {
+            match change {
+                ProposalChange::RecordCreate {
+                    collection,
+                    id,
+                    body,
+                } => {
+                    if !body.is_object() {
+                        return Err(Error::invalid("record_create body must be a JSON object"));
+                    }
+                    check_ref_syntax_in_value(&body, idx, &created_owners)?;
+                    let owner = body
+                        .get("owner")
+                        .and_then(Value::as_str)
+                        .unwrap_or("household")
+                        .to_string();
+                    if !who.can_see_owner(&owner) {
+                        return Err(Error::PermissionDenied(format!(
+                            "{} can't write records owned by \"{owner}\"",
+                            who.path()
+                        )));
+                    }
+                    who.check_ext(&body)?;
+                    // Allow targeting a collection being created earlier in the same batch.
+                    let decision = if pending_schema_creates.contains(&collection) {
+                        crate::policy::scope_decision_for_record(
+                            &actor.scopes,
+                            &collection,
+                            RecordVerb::Create,
+                        )
+                    } else {
+                        self.evaluate_create_policy(
+                            who,
+                            Some(actor),
+                            &collection,
+                            &collection,
+                            &owner,
+                            &body,
+                        )?
+                    };
+                    match decision {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(format!(
+                                "{} can't create in {collection}: {reason}",
+                                who.path()
+                            )));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner(owner.clone())?;
+                    created_owners[idx] = Some(owner);
+                    normalized_changes.push(ProposalChange::RecordCreate {
+                        collection,
+                        id,
+                        body,
+                    });
+                }
+                ProposalChange::RecordUpdate {
+                    path,
+                    patch,
+                    base_etag,
+                } => {
+                    if !patch.is_object() {
+                        return Err(Error::invalid("record_update patch must be a JSON object"));
+                    }
+                    check_ref_syntax_in_value(&patch, idx, &created_owners)?;
+                    let (coll, id) = split_record_path(&path)?;
+                    let rec = self.get(coll, id)?;
+                    if !who.can_see_owner(&rec.owner) {
+                        return Err(Error::NotFound(format!("{path} not found")));
+                    }
+                    who.check_ext(&patch)?;
+                    let read_d = self.evaluate_record_policy(
+                        who,
+                        Some(actor),
+                        coll,
+                        coll,
+                        &rec,
+                        RecordVerb::Read,
+                        None,
+                    )?;
+                    if !read_d.is_allow() {
+                        return Err(Error::NotFound(format!("{path} not found")));
+                    }
+                    let only_ext = patch
+                        .as_object()
+                        .is_some_and(|o| o.keys().all(|k| k == "ext"));
+                    let verb = if only_ext {
+                        RecordVerb::Extend
+                    } else {
+                        RecordVerb::Update
+                    };
+                    let d = self.evaluate_record_policy(
+                        who,
+                        Some(actor),
+                        coll,
+                        coll,
+                        &rec,
+                        verb,
+                        Some(&patch),
+                    )?;
+                    match d {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(format!(
+                                "{} can't update {path}: {reason}",
+                                who.path()
+                            )));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner(rec.owner.clone())?;
+                    let captured_etag = base_etag.or_else(|| Some(rec.etag()));
+                    normalized_changes.push(ProposalChange::RecordUpdate {
+                        path: rec.path(),
+                        patch,
+                        base_etag: captured_etag,
+                    });
+                }
+                ProposalChange::RecordDelete { path, base_etag } => {
+                    let (coll, id) = split_record_path(&path)?;
+                    let rec = self.get(coll, id)?;
+                    if !who.can_see_owner(&rec.owner) {
+                        return Err(Error::NotFound(format!("{path} not found")));
+                    }
+                    let read_d = self.evaluate_record_policy(
+                        who,
+                        Some(actor),
+                        coll,
+                        coll,
+                        &rec,
+                        RecordVerb::Read,
+                        None,
+                    )?;
+                    if !read_d.is_allow() {
+                        return Err(Error::NotFound(format!("{path} not found")));
+                    }
+                    let d = self.evaluate_record_policy(
+                        who,
+                        Some(actor),
+                        coll,
+                        coll,
+                        &rec,
+                        RecordVerb::Delete,
+                        None,
+                    )?;
+                    match d {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(format!(
+                                "{} can't delete {path}: {reason}",
+                                who.path()
+                            )));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner(rec.owner.clone())?;
+                    let captured_etag = base_etag.or_else(|| Some(rec.etag()));
+                    normalized_changes.push(ProposalChange::RecordDelete {
+                        path: rec.path(),
+                        base_etag: captured_etag,
+                    });
+                }
+                ProposalChange::RecordUndelete { path, base_etag } => {
+                    let (coll, id) = split_record_path(&path)?;
+                    let rec = self.get(coll, id)?;
+                    if !who.can_see_owner(&rec.owner) {
+                        return Err(Error::NotFound(format!("{path} not found")));
+                    }
+                    let d = self.evaluate_record_policy(
+                        who,
+                        Some(actor),
+                        coll,
+                        coll,
+                        &rec,
+                        RecordVerb::Delete,
+                        None,
+                    )?;
+                    match d {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(format!(
+                                "{} can't undelete {path}: {reason}",
+                                who.path()
+                            )));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner(rec.owner.clone())?;
+                    let captured_etag = base_etag.or_else(|| Some(rec.etag()));
+                    normalized_changes.push(ProposalChange::RecordUndelete {
+                        path: rec.path(),
+                        base_etag: captured_etag,
+                    });
+                }
+                ProposalChange::LinkCreate {
+                    from_path,
+                    relation,
+                    to_path,
+                } => {
+                    if relation.trim().is_empty() {
+                        return Err(Error::invalid("link relation must not be empty"));
+                    }
+                    crate::filter::check_path(&relation)?;
+                    let from_owner = self.check_link_endpoint_for_proposal(
+                        who,
+                        actor,
+                        &from_path,
+                        idx,
+                        &created_owners,
+                    )?;
+                    let to_owner = self.check_link_endpoint_for_proposal(
+                        who,
+                        actor,
+                        &to_path,
+                        idx,
+                        &created_owners,
+                    )?;
+                    // At least one endpoint must allow update/extend/propose.
+                    let can_from = self.link_endpoint_mutable_decision(who, actor, &from_path, idx, &created_owners)?;
+                    let can_to = self.link_endpoint_mutable_decision(who, actor, &to_path, idx, &created_owners)?;
+                    let best = best_of_two(can_from, can_to);
+                    match best {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(format!(
+                                "{} can't create link: {reason}",
+                                who.path()
+                            )));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner(from_owner)?;
+                    check_owner(to_owner)?;
+                    normalized_changes.push(ProposalChange::LinkCreate {
+                        from_path,
+                        relation,
+                        to_path,
+                    });
+                }
+                ProposalChange::LinkDelete {
+                    from_path,
+                    relation,
+                    to_path,
+                } => {
+                    if relation.trim().is_empty() {
+                        return Err(Error::invalid("link relation must not be empty"));
+                    }
+                    crate::filter::check_path(&relation)?;
+                    let from_owner = self.check_link_endpoint_for_proposal(
+                        who,
+                        actor,
+                        &from_path,
+                        idx,
+                        &created_owners,
+                    )?;
+                    let to_owner = self.check_link_endpoint_for_proposal(
+                        who,
+                        actor,
+                        &to_path,
+                        idx,
+                        &created_owners,
+                    )?;
+                    let can_from = self.link_endpoint_mutable_decision(who, actor, &from_path, idx, &created_owners)?;
+                    let can_to = self.link_endpoint_mutable_decision(who, actor, &to_path, idx, &created_owners)?;
+                    let best = best_of_two(can_from, can_to);
+                    match best {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(format!(
+                                "{} can't delete link: {reason}",
+                                who.path()
+                            )));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner(from_owner)?;
+                    check_owner(to_owner)?;
+                    normalized_changes.push(ProposalChange::LinkDelete {
+                        from_path,
+                        relation,
+                        to_path,
+                    });
+                }
+                ProposalChange::SchemaCreate { spec } => {
+                    let norm = crate::schema::normalize_collection_spec(&spec)?;
+                    let d = self.evaluate_schema_policy(who, true);
+                    match d {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(reason));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner("system".to_string())?;
+                    pending_schema_creates.push(norm.name.clone());
+                    normalized_changes.push(ProposalChange::SchemaCreate {
+                        spec: Box::new(norm),
+                    });
+                }
+                ProposalChange::SchemaUpdate { name, patch } => {
+                    let existing = self.collection(&name)?;
+                    let merged = merge_schema_patch(&existing, &patch)?;
+                    crate::schema::normalize_collection_spec(&merged)?;
+                    let d = self.evaluate_schema_policy(who, true);
+                    match d {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(reason));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner("system".to_string())?;
+                    normalized_changes.push(ProposalChange::SchemaUpdate { name, patch });
+                }
+                ProposalChange::SchemaDelete { name, force } => {
+                    if name == "people" {
+                        return Err(Error::FailedPrecondition(
+                            "the built-in \"people\" collection cannot be deleted".into(),
+                        ));
+                    }
+                    let _ = self.collection(&name)?;
+                    let d = self.evaluate_schema_policy(who, true);
+                    match d {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(reason));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner("system".to_string())?;
+                    normalized_changes.push(ProposalChange::SchemaDelete { name, force });
+                }
+                ProposalChange::BlobDelete { path } => {
+                    let id = path.strip_prefix("blobs/").unwrap_or(&path);
+                    let blob = self.blob(id)?;
+                    if !self.authorize_blob(who, &blob, Access::Read)? {
+                        return Err(Error::NotFound(format!("blobs/{id} not found")));
+                    }
+                    let d = self.evaluate_blob_policy(who, Some(&blob), Some(&blob.owner), Access::Write);
+                    match d {
+                        Decision::Deny { reason } => {
+                            return Err(Error::PermissionDenied(reason));
+                        }
+                        Decision::RequireProposal { reason } => {
+                            collected_policy_reasons.push(reason);
+                        }
+                        Decision::Allow => {}
+                    }
+                    check_owner(blob.owner.clone())?;
+                    normalized_changes.push(ProposalChange::BlobDelete {
+                        path: format!("blobs/{id}"),
+                    });
+                }
+            }
+        }
+
+        let final_owner = target_owner.unwrap_or_else(|| "household".into());
+        let title = if input.title.trim().is_empty() {
+            auto_title(&normalized_changes)
+        } else {
+            input.title.trim().to_string()
+        };
+        let policy_reason = if !input.policy_reason.trim().is_empty() {
+            input.policy_reason.trim().to_string()
+        } else if !collected_policy_reasons.is_empty() {
+            collected_policy_reasons.join("; ")
+        } else {
+            "explicit proposal".to_string()
+        };
+
+        let prop_id = ids::generate("pr");
+        let op_id = ids::generate("op");
+        let now_dt = Utc::now();
+        let now = now_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let expire_time = (now_dt + Duration::days(DEFAULT_TTL_DAYS))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        let derived_json = serde_json::to_string(&input.derived_from)
+            .map_err(|e| Error::Internal(format!("can't serialize derived_from: {e}")))?;
+        let changes_json = serde_json::to_string(&normalized_changes)
+            .map_err(|e| Error::Internal(format!("can't serialize changes: {e}")))?;
+
+        let op_meta = json!({
+            "kind": "proposal_approval",
+            "proposal": format!("proposals/{prop_id}"),
+            "actor": actor.path,
+            "reason": policy_reason,
+            "title": title,
+            "unwrap_single": input.unwrap_single,
+            "create_time": now,
+            "update_time": now,
+        });
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO proposals (
+                id, operation_id, status, title, reason, policy_reason, derived_from,
+                changes, proposed_by, acting_person, target_owner, decided_by,
+                decision_note, edited_by_approver, create_time, update_time, expire_time
+             ) VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 0, ?11, ?11, ?12)",
+            params![
+                prop_id,
+                op_id,
+                title,
+                input.reason.trim(),
+                policy_reason,
+                derived_json,
+                changes_json,
+                actor.path,
+                actor.person,
+                final_owner,
+                now,
+                expire_time
+            ],
+        )?;
+        let op = insert_operation_on_tx(
+            &tx,
+            &op_id,
+            "proposal_approval",
+            &actor.path,
+            &op_meta,
+            Some(&prop_id),
+            &now,
+        )?;
+        let prop = get_proposal_row(&tx, &prop_id)?;
+        tx.commit()?;
+        Ok((prop, op))
+    }
+
+    fn check_link_endpoint_for_proposal(
+        &self,
+        who: &Principal,
+        actor: &ActorContext,
+        raw_path: &str,
+        idx: usize,
+        created_owners: &[Option<String>],
+    ) -> Result<String> {
+        if let Some(ref_idx) = parse_ref_index(raw_path) {
+            if ref_idx >= idx {
+                return Err(Error::invalid(format!(
+                    "$ref:{ref_idx} must point to an earlier record_create change"
+                )));
+            }
+            return created_owners
+                .get(ref_idx)
+                .and_then(|o| o.clone())
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "$ref:{ref_idx} does not refer to a record_create change"
+                    ))
+                });
+        }
+        let (coll, id) = split_record_path(raw_path)?;
+        let rec = self.get(coll, id)?;
+        if !who.can_see_owner(&rec.owner) {
+            return Err(Error::NotFound(format!("{raw_path} not found")));
+        }
+        let read_d = self.evaluate_record_policy(
+            who,
+            Some(actor),
+            coll,
+            coll,
+            &rec,
+            RecordVerb::Read,
+            None,
+        )?;
+        if !read_d.is_allow() {
+            return Err(Error::NotFound(format!("{raw_path} not found")));
+        }
+        Ok(rec.owner)
+    }
+
+    fn link_endpoint_mutable_decision(
+        &self,
+        who: &Principal,
+        actor: &ActorContext,
+        raw_path: &str,
+        idx: usize,
+        created_owners: &[Option<String>],
+    ) -> Result<Decision> {
+        if let Some(ref_idx) = parse_ref_index(raw_path) {
+            if ref_idx < idx && created_owners.get(ref_idx).and_then(|o| o.as_ref()).is_some() {
+                return Ok(Decision::Allow);
+            }
+            return Ok(Decision::deny("invalid $ref endpoint"));
+        }
+        let (coll, id) = split_record_path(raw_path)?;
+        let rec = self.get(coll, id)?;
+        let upd = self.evaluate_record_policy(
+            who,
+            Some(actor),
+            coll,
+            coll,
+            &rec,
+            RecordVerb::Update,
+            None,
+        )?;
+        let ext = self.evaluate_record_policy(
+            who,
+            Some(actor),
+            coll,
+            coll,
+            &rec,
+            RecordVerb::Extend,
+            None,
+        )?;
+        Ok(best_of_two(upd, ext))
+    }
+
+    /// Lists proposals visible to `who`.
+    pub fn list_proposals(
+        &self,
+        who: &Principal,
+        status: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Proposal>> {
+        if matches!(who, Principal::Share { .. }) {
+            return Err(Error::PermissionDenied(
+                "shared pages can't list proposals".into(),
+            ));
+        }
+        let _ = self.sweep_expired_proposals();
+        let limit = limit.clamp(1, 200);
+        let conn = self.conn();
+        let mut sql = String::from(
+            "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
+                    changes, proposed_by, acting_person, target_owner, decided_by,
+                    decision_note, edited_by_approver, create_time, update_time, expire_time
+             FROM proposals WHERE 1=1",
+        );
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND status = ?");
+            params_vec.push(rusqlite::types::Value::Text(st.to_string()));
+        }
+        sql.push_str(" ORDER BY create_time DESC, id DESC LIMIT ?");
+        params_vec.push(rusqlite::types::Value::Integer(limit * 4));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let all = stmt
+            .query_map(rusqlite::params_from_iter(params_vec), row_to_proposal)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(all
+            .into_iter()
+            .filter(|p| can_view_proposal(who, p))
+            .take(limit as usize)
+            .collect())
+    }
+
+    /// Counts pending proposals visible to `who` (powers the Console Review Inbox badge).
+    pub fn count_pending_proposals(&self, who: &Principal) -> Result<i64> {
+        let list = self.list_proposals(who, Some("pending"), 200)?;
+        Ok(list.len() as i64)
+    }
+
+    /// Fetches a single proposal plus live current snapshots of any targeted existing records.
+    pub fn get_proposal_detail(&self, who: &Principal, raw_id: &str) -> Result<ProposalDetail> {
+        if matches!(who, Principal::Share { .. }) {
+            return Err(Error::PermissionDenied(
+                "shared pages can't view proposals".into(),
+            ));
+        }
+        let _ = self.sweep_expired_proposals();
+        let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
+        let conn = self.conn();
+        let proposal = get_proposal_row(&conn, id)?;
+        if !can_view_proposal(who, &proposal) {
+            return Err(Error::NotFound(format!("proposals/{id} not found")));
+        }
+        let mut snapshots = Map::new();
+        for ch in &proposal.changes {
+            let path = match ch {
+                ProposalChange::RecordUpdate { path, .. }
+                | ProposalChange::RecordDelete { path, .. }
+                | ProposalChange::RecordUndelete { path, .. } => Some(path.as_str()),
+                _ => None,
+            };
+            if let Some(p) = path {
+                if let Ok((coll, rec_id)) = split_record_path(p) {
+                    if let Ok(rec) = get_row(&conn, coll, rec_id) {
+                        snapshots.insert(p.to_string(), rec.to_json());
+                    }
+                }
+            }
+        }
+        Ok(ProposalDetail {
+            proposal,
+            current_snapshots: snapshots,
+        })
+    }
+
+    /// Approves a pending proposal and applies all changes inside one atomic SQLite transaction.
+    /// Hard-blocked for `Principal::App` and `Principal::Share`.
+    pub fn approve_proposal(
+        &self,
+        who: &Principal,
+        raw_id: &str,
+        opts: ApproveProposalOptions,
+    ) -> Result<(Proposal, Operation, Vec<AppliedChange>)> {
+        let _ = self.sweep_expired_proposals();
+        let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let proposal = get_proposal_row(&tx, id)?;
+        let approver = require_approval_authority(who, &proposal.target_owner)?;
+        if proposal.status != "pending" {
+            return Err(Error::FailedPrecondition(format!(
+                "proposals/{id} is already {}",
+                proposal.status
+            )));
+        }
+
+        let (changes_to_apply, edited) = match opts.edits {
+            Some(edited_changes) => {
+                if edited_changes.is_empty() || edited_changes.len() > MAX_CHANGES_PER_PROPOSAL {
+                    return Err(Error::invalid(format!(
+                        "edits must contain between 1 and {MAX_CHANGES_PER_PROPOSAL} changes"
+                    )));
+                }
+                (edited_changes, true)
+            }
+            None => (proposal.changes.clone(), false),
+        };
+
+        let mut created_paths: Vec<Option<String>> = vec![None; changes_to_apply.len()];
+        let mut results_json: Vec<Value> = Vec::with_capacity(changes_to_apply.len());
+        let mut applied: Vec<AppliedChange> = Vec::with_capacity(changes_to_apply.len());
+        let mut blobs_to_unlink: Vec<String> = Vec::new();
+        let actor_str = proposal.proposed_by.as_str();
+        let person_opt = Some(approver.as_str());
+
+        for (idx, change) in changes_to_apply.iter().enumerate() {
+            match change {
+                ProposalChange::RecordCreate {
+                    collection,
+                    id: rec_id,
+                    body,
+                } => {
+                    let resolved_body = resolve_refs_in_value(body, &created_paths, idx)?;
+                    let res = create_on_tx(
+                        &tx,
+                        collection,
+                        rec_id.as_deref(),
+                        resolved_body,
+                        actor_str,
+                        person_opt,
+                    )?;
+                    created_paths[idx] = Some(res.path());
+                    results_json.push(res.to_json());
+                    applied.push(AppliedChange::Record {
+                        op: "create",
+                        resource: Box::new(res),
+                    });
+                }
+                ProposalChange::RecordUpdate {
+                    path,
+                    patch,
+                    base_etag,
+                } => {
+                    let (coll, rec_id) = split_record_path(path)?;
+                    let resolved_patch = resolve_refs_in_value(patch, &created_paths, idx)?;
+                    let if_match = if opts.force { None } else { base_etag.as_deref() };
+                    let res = update_on_tx(
+                        &tx,
+                        coll,
+                        rec_id,
+                        resolved_patch,
+                        if_match,
+                        actor_str,
+                        person_opt,
+                    )?;
+                    results_json.push(res.to_json());
+                    applied.push(AppliedChange::Record {
+                        op: "update",
+                        resource: Box::new(res),
+                    });
+                }
+                ProposalChange::RecordDelete { path, base_etag } => {
+                    let (coll, rec_id) = split_record_path(path)?;
+                    let if_match = if opts.force { None } else { base_etag.as_deref() };
+                    let res = set_deleted_on_tx(
+                        &tx, coll, rec_id, if_match, actor_str, person_opt, true,
+                    )?;
+                    results_json.push(res.to_json());
+                    applied.push(AppliedChange::Record {
+                        op: "delete",
+                        resource: Box::new(res),
+                    });
+                }
+                ProposalChange::RecordUndelete { path, base_etag } => {
+                    let (coll, rec_id) = split_record_path(path)?;
+                    let if_match = if opts.force { None } else { base_etag.as_deref() };
+                    let res = set_deleted_on_tx(
+                        &tx, coll, rec_id, if_match, actor_str, person_opt, false,
+                    )?;
+                    results_json.push(res.to_json());
+                    applied.push(AppliedChange::Record {
+                        op: "create",
+                        resource: Box::new(res),
+                    });
+                }
+                ProposalChange::LinkCreate {
+                    from_path,
+                    relation,
+                    to_path,
+                } => {
+                    let from = resolve_path_ref(from_path, &created_paths, idx)?;
+                    let to = resolve_path_ref(to_path, &created_paths, idx)?;
+                    link_on_tx(&tx, &from, relation, &to, actor_str)?;
+                    results_json.push(json!({
+                        "from_path": from,
+                        "relation": relation,
+                        "to_path": to,
+                    }));
+                    applied.push(AppliedChange::LinkOrBlob);
+                }
+                ProposalChange::LinkDelete {
+                    from_path,
+                    relation,
+                    to_path,
+                } => {
+                    let from = resolve_path_ref(from_path, &created_paths, idx)?;
+                    let to = resolve_path_ref(to_path, &created_paths, idx)?;
+                    unlink_on_tx(&tx, &from, relation, &to)?;
+                    results_json.push(json!({
+                        "deleted": true,
+                        "from_path": from,
+                        "relation": relation,
+                        "to_path": to,
+                    }));
+                    applied.push(AppliedChange::LinkOrBlob);
+                }
+                ProposalChange::SchemaCreate { spec } => {
+                    let created_coll = register_collection_on_tx(&tx, spec, actor_str)?;
+                    results_json.push(
+                        serde_json::to_value(&created_coll)
+                            .map_err(|e| Error::Internal(e.to_string()))?,
+                    );
+                    applied.push(AppliedChange::SchemaChanged);
+                }
+                ProposalChange::SchemaUpdate { name, patch } => {
+                    let existing = collection_for_conn(&tx, name)?;
+                    let merged = merge_schema_patch(&existing, patch)?;
+                    let updated_coll = update_collection_on_tx(&tx, &merged)?;
+                    results_json.push(
+                        serde_json::to_value(&updated_coll)
+                            .map_err(|e| Error::Internal(e.to_string()))?,
+                    );
+                    applied.push(AppliedChange::SchemaChanged);
+                }
+                ProposalChange::SchemaDelete { name, force } => {
+                    delete_collection_on_tx(&tx, name, *force)?;
+                    results_json.push(json!({ "deleted": true, "name": name }));
+                    applied.push(AppliedChange::SchemaChanged);
+                }
+                ProposalChange::BlobDelete { path } => {
+                    let blob_id = path.strip_prefix("blobs/").unwrap_or(path);
+                    let (blob, unlink_sha) = Store::delete_blob_on_tx(&tx, blob_id)?;
+                    if let Some(sha) = unlink_sha {
+                        blobs_to_unlink.push(sha);
+                    }
+                    results_json.push(json!({ "deleted": true, "path": blob.path }));
+                    applied.push(AppliedChange::LinkOrBlob);
+                }
+            }
+        }
+
+        let now = timefmt::now();
+        let changes_json = serde_json::to_string(&changes_to_apply)
+            .map_err(|e| Error::Internal(format!("can't serialize changes: {e}")))?;
+
+        let op_row = crate::operations::get_operation_row(&tx, &proposal.operation_id)?;
+        let unwrap_single = op_row
+            .op
+            .metadata
+            .get("unwrap_single")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let response_val = if unwrap_single && results_json.len() == 1 {
+            results_json.remove(0)
+        } else {
+            json!({ "results": results_json })
+        };
+
+        tx.execute(
+            "UPDATE proposals
+             SET status = 'approved',
+                 changes = ?2,
+                 decided_by = ?3,
+                 decision_note = ?4,
+                 edited_by_approver = ?5,
+                 update_time = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                changes_json,
+                approver,
+                opts.note.as_deref().map(str::trim),
+                if edited { 1 } else { 0 },
+                now
+            ],
+        )?;
+
+        let op = complete_operation_on_tx(
+            &tx,
+            &proposal.operation_id,
+            Some(&response_val),
+            None,
+            &now,
+        )?;
+        let updated_prop = get_proposal_row(&tx, id)?;
+        tx.commit()?;
+        drop(conn);
+
+        for sha in blobs_to_unlink {
+            self.remove_blob_file_if_unreferenced(&sha);
+        }
+
+        Ok((updated_prop, op, applied))
+    }
+
+    /// Rejects a pending proposal and completes its linked AEP-151 Operation with a `403` error.
+    /// Hard-blocked for `Principal::App` and `Principal::Share`.
+    pub fn reject_proposal(
+        &self,
+        who: &Principal,
+        raw_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(Proposal, Operation)> {
+        let _ = self.sweep_expired_proposals();
+        let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let proposal = get_proposal_row(&tx, id)?;
+        let decider = require_approval_authority(who, &proposal.target_owner)?;
+        if proposal.status != "pending" {
+            return Err(Error::FailedPrecondition(format!(
+                "proposals/{id} is already {}",
+                proposal.status
+            )));
+        }
+
+        let now = timefmt::now();
+        let clean_reason = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Rejected by reviewer");
+        tx.execute(
+            "UPDATE proposals
+             SET status = 'rejected', decided_by = ?2, decision_note = ?3, update_time = ?4
+             WHERE id = ?1",
+            params![id, decider, clean_reason, now],
+        )?;
+        let err = problem_error(403, "Proposal rejected", clean_reason);
+        let op = complete_operation_on_tx(&tx, &proposal.operation_id, None, Some(&err), &now)?;
+        let updated_prop = get_proposal_row(&tx, id)?;
+        tx.commit()?;
+        Ok((updated_prop, op))
+    }
+}
+
+fn best_of_two(a: Decision, b: Decision) -> Decision {
+    match (&a, &b) {
+        (Decision::Allow, _) | (_, Decision::Allow) => Decision::Allow,
+        (Decision::RequireProposal { .. }, _) => a,
+        (_, Decision::RequireProposal { .. }) => b,
+        _ => a,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::{ClientKind, CollectionPolicy, VerbPolicy};
+    use crate::schema::{Field, Kind};
+
+    fn setup_store() -> (Store, Principal, Principal, Principal) {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create(
+                "people",
+                Some("alex"),
+                json!({ "display_name": "Alex", "role": "admin" }),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create(
+                "people",
+                Some("sam"),
+                json!({ "display_name": "Sam", "role": "member" }),
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .register_collection(
+                &Collection {
+                    name: "tasks".into(),
+                    type_name: "task".into(),
+                    id_prefix: "tk".into(),
+                    description: "Tasks".into(),
+                    fields: vec![
+                        Field {
+                            name: "title".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        },
+                        Field {
+                            name: "done".into(),
+                            kind: Kind::Bool,
+                            required: false,
+                            description: String::new(),
+                        },
+                    ],
+                    policy: Some(CollectionPolicy::agent_safe_default()),
+                },
+                "people/alex",
+            )
+            .unwrap();
+        store
+            .create_app_with_kind(
+                Some("bot"),
+                "Bot",
+                vec!["tasks:propose".into(), "schema:propose".into()],
+                ClientKind::Agent,
+            )
+            .unwrap();
+
+        let admin = Principal::Person {
+            id: "alex".into(),
+            role: Role::Admin,
+        };
+        let member = Principal::Person {
+            id: "sam".into(),
+            role: Role::Member,
+        };
+        let agent = Principal::App {
+            id: "bot".into(),
+            scopes: vec!["tasks:propose".into(), "schema:propose".into()],
+            extensions: vec![],
+            granted: vec![],
+            person: None,
+        };
+        (store, admin, member, agent)
+    }
+
+    #[test]
+    fn multi_op_proposal_with_dollar_ref_applies_atomically_and_blocks_agent_approval() {
+        let (store, admin, _member, agent) = setup_store();
+        let actor = store.actor_context(&agent).unwrap();
+
+        let (prop, op) = store
+            .create_proposal(
+                &agent,
+                &actor,
+                CreateProposalInput {
+                    title: "Create parent and child tasks".into(),
+                    reason: "Planned sprint".into(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![
+                        ProposalChange::RecordCreate {
+                            collection: "tasks".into(),
+                            id: None,
+                            body: json!({ "title": "Parent task", "done": false }),
+                        },
+                        ProposalChange::RecordCreate {
+                            collection: "tasks".into(),
+                            id: None,
+                            body: json!({ "title": "Child task", "done": false }),
+                        },
+                        ProposalChange::LinkCreate {
+                            from_path: "$ref:1".into(),
+                            relation: "subtask_of".into(),
+                            to_path: "$ref:0".into(),
+                        },
+                    ],
+                    unwrap_single: false,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(prop.status, "pending");
+        assert!(!op.done);
+
+        // Agent cannot approve its own proposal!
+        let err = store
+            .approve_proposal(&agent, &prop.id, ApproveProposalOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, Error::PermissionDenied(_)));
+
+        // Admin approves and applies all 3 changes atomically.
+        let (approved, done_op, applied) = store
+            .approve_proposal(
+                &admin,
+                &prop.id,
+                ApproveProposalOptions {
+                    edits: None,
+                    note: Some("Looks great".into()),
+                    force: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        assert_eq!(approved.decided_by.as_deref(), Some("people/alex"));
+        assert!(done_op.done);
+        assert_eq!(applied.len(), 3);
+        let results = done_op.response.unwrap()["results"].as_array().unwrap().clone();
+        assert_eq!(results.len(), 3);
+        let p0 = results[0]["path"].as_str().unwrap();
+        let p1 = results[1]["path"].as_str().unwrap();
+        let links = store.links(p1).unwrap();
+        assert_eq!(links, vec![(p1.to_string(), "subtask_of".into(), p0.to_string())]);
+    }
+
+    #[test]
+    fn base_etag_conflict_and_edit_before_approve_work() {
+        let (store, admin, _member, agent) = setup_store();
+        let rec = store
+            .create("tasks", Some("tk-1"), json!({ "title": "Original" }), "people/alex")
+            .unwrap();
+        let actor = store.actor_context(&agent).unwrap();
+        let (prop, _) = store
+            .create_proposal(
+                &agent,
+                &actor,
+                CreateProposalInput {
+                    title: "Rename".into(),
+                    reason: String::new(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordUpdate {
+                        path: rec.path(),
+                        patch: json!({ "title": "Agent Title" }),
+                        base_etag: None, // auto-captured!
+                    }],
+                    unwrap_single: true,
+                },
+            )
+            .unwrap();
+
+        // Concurrent human edit bumps revision -> stale base_etag -> 412 FailedPrecondition.
+        store
+            .update("tasks", "tk-1", json!({ "done": true }), None, "people/alex")
+            .unwrap();
+        let conflict = store
+            .approve_proposal(&admin, &prop.id, ApproveProposalOptions::default())
+            .unwrap_err();
+        assert!(matches!(conflict, Error::FailedPrecondition(_)));
+
+        // Force + inline edit succeeds and marks edited_by_approver = true.
+        let (approved, done_op, _) = store
+            .approve_proposal(
+                &admin,
+                &prop.id,
+                ApproveProposalOptions {
+                    edits: Some(vec![ProposalChange::RecordUpdate {
+                        path: rec.path(),
+                        patch: json!({ "title": "Human Tweaked Title" }),
+                        base_etag: None,
+                    }]),
+                    note: None,
+                    force: true,
+                },
+            )
+            .unwrap();
+        assert!(approved.edited_by_approver);
+        assert_eq!(done_op.response.unwrap()["title"], "Human Tweaked Title");
+    }
+
+    #[test]
+    fn private_owner_authority_and_pending_cap_and_expiration_work() {
+        let (store, admin, member, agent) = setup_store();
+        // Private record owned by Sam (insert household record then set owner column directly
+        // to test private-owner proposal approval authority).
+        let sam_rec = store
+            .create(
+                "tasks",
+                Some("tk-sam"),
+                json!({ "title": "Sam secret" }),
+                "people/sam",
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE records SET owner = 'people/sam' WHERE collection = 'tasks' AND id = 'tk-sam'",
+                [],
+            )
+            .unwrap();
+        // Agent acting on behalf of Sam proposes update to Sam's private record
+        let agent_for_sam = Principal::App {
+            id: "bot".into(),
+            scopes: vec!["tasks:propose".into()],
+            extensions: vec![],
+            granted: vec![],
+            person: Some(("sam".into(), Role::Member)),
+        };
+        let actor_sam = store.actor_context(&agent_for_sam).unwrap();
+        let (prop, _) = store
+            .create_proposal(
+                &agent_for_sam,
+                &actor_sam,
+                CreateProposalInput {
+                    title: "Update Sam task".into(),
+                    reason: String::new(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordDelete {
+                        path: sam_rec.path(),
+                        base_etag: None,
+                    }],
+                    unwrap_single: true,
+                },
+            )
+            .unwrap();
+        // Admin CANNOT approve Sam's private record proposal!
+        let err = store
+            .approve_proposal(&admin, &prop.id, ApproveProposalOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, Error::PermissionDenied(_)));
+        // Sam CAN approve it!
+        let (ok_prop, _, _) = store
+            .approve_proposal(&member, &prop.id, ApproveProposalOptions::default())
+            .unwrap();
+        assert_eq!(ok_prop.status, "approved");
+
+        // Cap at 50 pending proposals per agent
+        let actor = store.actor_context(&agent).unwrap();
+        for i in 0..MAX_PENDING_PER_ACTOR {
+            store
+                .create_proposal(
+                    &agent,
+                    &actor,
+                    CreateProposalInput {
+                        title: format!("Item {i}"),
+                        reason: String::new(),
+                        policy_reason: String::new(),
+                        derived_from: vec![],
+                        changes: vec![ProposalChange::RecordCreate {
+                            collection: "tasks".into(),
+                            id: None,
+                            body: json!({ "title": format!("Task {i}") }),
+                        }],
+                        unwrap_single: true,
+                    },
+                )
+                .unwrap();
+        }
+        let capped = store
+            .create_proposal(
+                &agent,
+                &actor,
+                CreateProposalInput {
+                    title: "Overflow".into(),
+                    reason: String::new(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: "tasks".into(),
+                        id: None,
+                        body: json!({ "title": "Overflow" }),
+                    }],
+                    unwrap_single: true,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(capped, Error::ResourceExhausted(_)));
+
+        // Force expire one proposal and confirm lazy sweep flips both proposal & operation.
+        let list = store.list_proposals(&agent, Some("pending"), 5).unwrap();
+        let victim = &list[0];
+        store
+            .conn()
+            .execute(
+                "UPDATE proposals SET expire_time = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                params![victim.id],
+            )
+            .unwrap();
+        let swept_op = store.get_operation(&agent, &victim.operation_id).unwrap();
+        assert!(swept_op.done);
+        assert_eq!(swept_op.error.unwrap()["status"], 408);
+        let swept_prop = store.get_proposal_detail(&agent, &victim.id).unwrap();
+        assert_eq!(swept_prop.proposal.status, "expired");
+    }
+
+    #[test]
+    fn mixed_owners_rejected_and_cancel_marks_proposal_cancelled() {
+        let (store, _admin, _member, agent) = setup_store();
+        let agent_for_sam = Principal::App {
+            id: "bot".into(),
+            scopes: vec!["tasks:propose".into()],
+            extensions: vec![],
+            granted: vec![],
+            person: Some(("sam".into(), Role::Member)),
+        };
+        let actor_sam = store.actor_context(&agent_for_sam).unwrap();
+        let mixed = store
+            .create_proposal(
+                &agent_for_sam,
+                &actor_sam,
+                CreateProposalInput {
+                    title: "Mixed".into(),
+                    reason: String::new(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![
+                        ProposalChange::RecordCreate {
+                            collection: "tasks".into(),
+                            id: None,
+                            body: json!({ "title": "A", "owner": "household" }),
+                        },
+                        ProposalChange::RecordCreate {
+                            collection: "tasks".into(),
+                            id: None,
+                            body: json!({ "title": "B", "owner": "people/sam" }),
+                        },
+                    ],
+                    unwrap_single: false,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(mixed, Error::InvalidArgument(_)));
+
+        let actor = store.actor_context(&agent).unwrap();
+        let (prop, op) = store
+            .create_proposal(
+                &agent,
+                &actor,
+                CreateProposalInput {
+                    title: "Cancel me".into(),
+                    reason: String::new(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: "tasks".into(),
+                        id: None,
+                        body: json!({ "title": "Soon cancelled" }),
+                    }],
+                    unwrap_single: true,
+                },
+            )
+            .unwrap();
+        let cancelled = store.cancel_operation(&agent, &op.id).unwrap();
+        assert!(cancelled.done);
+        assert_eq!(cancelled.error.unwrap()["status"], 499);
+        let detail = store.get_proposal_detail(&agent, &prop.id).unwrap();
+        assert_eq!(detail.proposal.status, "cancelled");
+    }
+
+    #[test]
+    fn deny_rule_prevents_staging_a_proposal() {
+        let (store, _admin, _member, agent) = setup_store();
+        store
+            .register_collection(
+                &Collection {
+                    name: "locked".into(),
+                    type_name: "locked_item".into(),
+                    id_prefix: "lk".into(),
+                    description: "Locked".into(),
+                    fields: vec![Field {
+                        name: "title".into(),
+                        kind: Kind::String,
+                        required: true,
+                        description: String::new(),
+                    }],
+                    policy: Some(CollectionPolicy {
+                        create: Some(VerbPolicy {
+                            allow: Some("actor.role == \"admin\"".into()),
+                            require_proposal: None,
+                        }),
+                        ..Default::default()
+                    }),
+                },
+                "people/alex",
+            )
+            .unwrap();
+        let actor = store.actor_context(&agent).unwrap();
+        let denied = store
+            .create_proposal(
+                &agent,
+                &actor,
+                CreateProposalInput {
+                    title: "Bypass".into(),
+                    reason: String::new(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: "locked".into(),
+                        id: None,
+                        body: json!({ "title": "Nope" }),
+                    }],
+                    unwrap_single: true,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(denied, Error::PermissionDenied(_)));
+    }
+}

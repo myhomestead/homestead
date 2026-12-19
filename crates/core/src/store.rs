@@ -218,6 +218,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
     conn.execute_batch(crate::search::SCHEMA)?;
+    conn.execute_batch(crate::operations::SCHEMA)?;
+    conn.execute_batch(crate::proposals::SCHEMA)?;
     for (table, column, decl) in [
         ("records", "created_by", "TEXT"),
         ("changes", "person", "TEXT"),
@@ -1600,7 +1602,7 @@ impl FieldMap for RecordColumns {
     }
 }
 
-fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<Resource> {
+pub(crate) fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<Resource> {
     conn.query_row(
         "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
          FROM records WHERE collection = ?1 AND id = ?2",
@@ -1660,6 +1662,414 @@ fn log_change(
     )?;
     sync_fts_conn(conn, res)?;
     crate::search::sync_record_conn(conn, res)?;
+    Ok(())
+}
+
+pub(crate) fn collection_for_conn(conn: &Connection, name: &str) -> Result<Collection> {
+    if name == "people" {
+        return Ok(schema::people_collection());
+    }
+    get_collection_conn(conn, name)
+}
+
+pub(crate) fn create_on_tx(
+    tx: &Connection,
+    collection: &str,
+    id: Option<&str>,
+    body: Value,
+    actor: &str,
+    person: Option<&str>,
+) -> Result<Resource> {
+    let coll = collection_for_conn(tx, collection)?;
+    let id = match id {
+        Some(id) => {
+            ids::validate(id)?;
+            id.to_string()
+        }
+        None => ids::generate(&coll.id_prefix),
+    };
+    let (owner, data) = split_body(&coll, body, "household")?;
+    let now = timefmt::now();
+    let created_by = Some(person.unwrap_or(actor).to_string());
+    let res = Resource {
+        collection: coll.name.clone(),
+        id,
+        owner,
+        data,
+        revision: 1,
+        created_by,
+        create_time: now.clone(),
+        update_time: now,
+        delete_time: None,
+    };
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM records WHERE collection = ?1 AND id = ?2",
+            params![res.collection, res.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Err(Error::AlreadyExists(format!(
+            "{} already exists",
+            res.path()
+        )));
+    }
+    tx.execute(
+        "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time, created_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            res.collection,
+            res.id,
+            res.owner,
+            Value::Object(res.data.clone()).to_string(),
+            res.revision,
+            res.create_time,
+            res.update_time,
+            res.created_by
+        ],
+    )?;
+    log_change(tx, &res, "create", actor, person, None)?;
+    Ok(res)
+}
+
+pub(crate) fn update_on_tx(
+    tx: &Connection,
+    collection: &str,
+    id: &str,
+    patch: Value,
+    if_match: Option<&str>,
+    actor: &str,
+    person: Option<&str>,
+) -> Result<Resource> {
+    let coll = collection_for_conn(tx, collection)?;
+    let current = get_row(tx, collection, id)?;
+    if current.delete_time.is_some() {
+        return Err(Error::FailedPrecondition(format!(
+            "{} is deleted; undelete it first",
+            current.path()
+        )));
+    }
+    check_etag(
+        &current,
+        if_match.or_else(|| patch.get("etag").and_then(Value::as_str)),
+    )?;
+
+    let mut patch = patch;
+    if let Some(obj) = patch.as_object_mut() {
+        for key in OUTPUT_ONLY {
+            obj.remove(*key);
+        }
+    } else {
+        return Err(Error::invalid("an update must be a JSON object"));
+    }
+
+    let mut merged = Value::Object(current.data.clone());
+    merged
+        .as_object_mut()
+        .expect("object")
+        .insert("owner".into(), current.owner.clone().into());
+    merge::apply(&mut merged, &patch);
+    let (owner, data) = split_body(&coll, merged, &current.owner)?;
+    let stays_admin = data.get("role").and_then(Value::as_str) == Some("admin");
+    if collection == "people" && is_admin(&current) && !stays_admin {
+        keep_an_admin(tx, id)?;
+    }
+
+    let updated = Resource {
+        owner,
+        data,
+        revision: current.revision + 1,
+        update_time: timefmt::now(),
+        ..current
+    };
+    tx.execute(
+        "UPDATE records SET owner = ?3, data = ?4, revision = ?5, update_time = ?6
+         WHERE collection = ?1 AND id = ?2",
+        params![
+            updated.collection,
+            updated.id,
+            updated.owner,
+            Value::Object(updated.data.clone()).to_string(),
+            updated.revision,
+            updated.update_time
+        ],
+    )?;
+    log_change(tx, &updated, "update", actor, person, Some(&patch))?;
+    Ok(updated)
+}
+
+pub(crate) fn set_deleted_on_tx(
+    tx: &Connection,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+    actor: &str,
+    person: Option<&str>,
+    deleted: bool,
+) -> Result<Resource> {
+    let coll = collection_for_conn(tx, collection)?;
+    let current = get_row(tx, collection, id)?;
+    check_etag(&current, if_match)?;
+    if current.delete_time.is_some() == deleted {
+        return Err(Error::FailedPrecondition(format!(
+            "{} is {}",
+            current.path(),
+            if deleted {
+                "already deleted"
+            } else {
+                "not deleted"
+            }
+        )));
+    }
+    if deleted && collection == "people" && is_admin(&current) {
+        keep_an_admin(tx, id)?;
+    }
+    let mut data = current.data.clone();
+    if !deleted {
+        coll.validate(&mut data)?;
+    }
+    let now = timefmt::now();
+    let updated = Resource {
+        data,
+        revision: current.revision + 1,
+        update_time: now.clone(),
+        delete_time: deleted.then_some(now),
+        ..current
+    };
+    tx.execute(
+        "UPDATE records SET data = ?3, revision = ?4, update_time = ?5, delete_time = ?6
+         WHERE collection = ?1 AND id = ?2",
+        params![
+            updated.collection,
+            updated.id,
+            Value::Object(updated.data.clone()).to_string(),
+            updated.revision,
+            updated.update_time,
+            updated.delete_time
+        ],
+    )?;
+    log_change(
+        tx,
+        &updated,
+        if deleted { "delete" } else { "undelete" },
+        actor,
+        person,
+        None,
+    )?;
+    Ok(updated)
+}
+
+pub(crate) fn link_on_tx(
+    tx: &Connection,
+    from_path: &str,
+    rel: &str,
+    to_path: &str,
+    actor: &str,
+) -> Result<()> {
+    filter::check_path(rel)?;
+    for path in [from_path, to_path] {
+        let (c, id) = split_path(path)?;
+        get_row(tx, c, id)?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO links (from_path, rel, to_path, actor, create_time)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![from_path, rel, to_path, actor, timefmt::now()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn unlink_on_tx(
+    tx: &Connection,
+    from_path: &str,
+    rel: &str,
+    to_path: &str,
+) -> Result<()> {
+    filter::check_path(rel)?;
+    split_path(from_path)?;
+    split_path(to_path)?;
+    tx.execute(
+        "DELETE FROM links WHERE from_path = ?1 AND rel = ?2 AND to_path = ?3",
+        params![from_path, rel, to_path],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn register_collection_on_tx(
+    tx: &Connection,
+    spec: &Collection,
+    actor: &str,
+) -> Result<Collection> {
+    let norm = schema::normalize_collection_spec(spec)?;
+    if collection_exists_conn(tx, &norm.name)? {
+        return Err(Error::AlreadyExists(format!(
+            "collection \"{}\" already exists",
+            norm.name
+        )));
+    }
+    for target in schema::reference_targets(&norm) {
+        let ok = target == "people"
+            || target == "blobs"
+            || target == norm.name
+            || collection_exists_conn(tx, target)?;
+        if !ok {
+            return Err(Error::invalid(format!(
+                "collection \"{}\" references unknown collection \"{target}\"",
+                norm.name
+            )));
+        }
+    }
+    let fields_json = serde_json::to_string(&norm.fields)
+        .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+    let policy_json = norm
+        .policy
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| Error::Internal(format!("can't serialize policy: {e}")))?;
+    let now = timefmt::now();
+    tx.execute(
+        "INSERT INTO collections (name, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            norm.name,
+            norm.type_name,
+            norm.id_prefix,
+            norm.description,
+            fields_json,
+            policy_json,
+            actor,
+            now,
+            now
+        ],
+    )?;
+    Ok(norm)
+}
+
+pub(crate) fn update_collection_on_tx(tx: &Connection, spec: &Collection) -> Result<Collection> {
+    if spec.name == "people" {
+        return Err(Error::FailedPrecondition(
+            "the built-in \"people\" collection cannot be modified".into(),
+        ));
+    }
+    let existing = get_collection_conn(tx, &spec.name)?;
+    let mut merged = spec.clone();
+    if merged.id_prefix.is_empty() {
+        merged.id_prefix = existing.id_prefix;
+    }
+    if merged.type_name.is_empty() {
+        merged.type_name = existing.type_name;
+    }
+    let updated = schema::normalize_collection_spec(&merged)?;
+    for target in schema::reference_targets(&updated) {
+        let ok = target == "people"
+            || target == "blobs"
+            || target == updated.name
+            || collection_exists_conn(tx, target)?;
+        if !ok {
+            return Err(Error::invalid(format!(
+                "collection \"{}\" references unknown collection \"{target}\"",
+                updated.name
+            )));
+        }
+    }
+    let fields_json = serde_json::to_string(&updated.fields)
+        .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+    let policy_json = updated
+        .policy
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| Error::Internal(format!("can't serialize policy: {e}")))?;
+    let now = timefmt::now();
+    tx.execute(
+        "UPDATE collections
+         SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, policy = ?6, update_time = ?7
+         WHERE name = ?1",
+        params![
+            updated.name,
+            updated.type_name,
+            updated.id_prefix,
+            updated.description,
+            fields_json,
+            policy_json,
+            now
+        ],
+    )?;
+    Ok(updated)
+}
+
+pub(crate) fn delete_collection_on_tx(tx: &Connection, name: &str, force: bool) -> Result<()> {
+    if name == "people" {
+        return Err(Error::FailedPrecondition(
+            "the built-in \"people\" collection cannot be deleted".into(),
+        ));
+    }
+    if !collection_exists_conn(tx, name)? {
+        return Err(Error::NotFound(format!("no collection named \"{name}\"")));
+    }
+    let others: Vec<Collection> = {
+        let mut stmt = tx.prepare(
+            "SELECT name, type_name, id_prefix, description, fields, policy
+             FROM collections WHERE name != ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![name], row_to_collection)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        out
+    };
+    for other in &others {
+        if schema::reference_targets(other).contains(&name) {
+            return Err(Error::FailedPrecondition(format!(
+                "collection \"{name}\" is still referenced by \"{}\"",
+                other.name
+            )));
+        }
+    }
+    if force {
+        let live_rows: Vec<Resource> = {
+            let mut stmt = tx.prepare(
+                "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
+                 FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![name], row_to_resource)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
+            }
+            out
+        };
+        let now = timefmt::now();
+        for mut rec in live_rows {
+            rec.revision += 1;
+            rec.update_time = now.clone();
+            rec.delete_time = Some(now.clone());
+            log_change(tx, &rec, "delete", "system", None, None)?;
+        }
+    } else {
+        let live: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
+            params![name],
+            |r| r.get(0),
+        )?;
+        if live > 0 {
+            return Err(Error::FailedPrecondition(format!(
+                "collection \"{name}\" still has {live} live record(s)"
+            )));
+        }
+    }
+    tx.execute(
+        "DELETE FROM links
+         WHERE substr(from_path, 1, length(?1) + 1) = ?1 || '/'
+            OR substr(to_path, 1, length(?1) + 1) = ?1 || '/'",
+        params![name],
+    )?;
+    tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
+    crate::search::remove_collection_conn(tx, name)?;
+    tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
     Ok(())
 }
 

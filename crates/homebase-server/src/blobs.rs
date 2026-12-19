@@ -532,7 +532,41 @@ pub async fn delete(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    authorize_delete(&hub, &who, &id)?;
-    hub.store.delete_blob(&id)?;
-    ok_json(json!({}))
+    if matches!(who, Principal::Share { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "that shared page can't access this file".into(),
+        )));
+    }
+    let blob = hub.store.blob(&id)?;
+    if !hub.store.authorize_blob(&who, &blob, Access::Read)? {
+        return Err(ApiError(Error::NotFound(format!("blobs/{id} not found"))));
+    }
+    let decision = hub
+        .store
+        .evaluate_blob_policy(&who, Some(&blob), Some(&blob.owner), Access::Write);
+    match decision {
+        homestead_core::Decision::Allow => {
+            hub.store.delete_blob(&id)?;
+            ok_json(json!({}))
+        }
+        homestead_core::Decision::RequireProposal { reason } => {
+            let actor = hub.store.actor_context(&who)?;
+            let (_, op) = hub.store.create_proposal(
+                &who,
+                &actor,
+                homestead_core::CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![homestead_core::ProposalChange::BlobDelete {
+                        path: blob.path,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(crate::proposals::accepted_operation(&op))
+        }
+        homestead_core::Decision::Deny { reason } => Err(ApiError(Error::PermissionDenied(reason))),
+    }
 }

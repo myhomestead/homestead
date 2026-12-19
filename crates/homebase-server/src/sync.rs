@@ -74,6 +74,37 @@ fn page(
         }
         cursor = row.seq;
 
+        if row.collection == "operations" {
+            let op_actor = row
+                .snapshot
+                .get("metadata")
+                .and_then(|m| m.get("actor"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let can_see_op = matches!(
+                who,
+                Principal::Person {
+                    role: homestead_core::Role::Admin,
+                    ..
+                }
+            ) || who.path() == op_actor;
+            if !can_see_op {
+                continue;
+            }
+            let path = format!("operations/{}", row.id);
+            let mut entry = json!({
+                "op": "upsert",
+                "path": path,
+                "collection": "operations",
+                "id": row.id,
+                "time": row.time,
+                "record": row.snapshot,
+            });
+            entry["cursor"] = row.seq.to_string().into();
+            out.push(entry);
+            continue;
+        }
+
         if let Principal::App { scopes, .. } = who {
             if !app_allows_record_verb(scopes, &row.collection, RecordVerb::Read) {
                 continue;

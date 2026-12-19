@@ -386,6 +386,36 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes a blob row inside an active SQLite transaction.
+    /// Returns `Some(sha256)` when no remaining blob references that hash so the
+    /// caller can unlink the on-disk file **after** committing the transaction.
+    pub(crate) fn delete_blob_on_tx(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<(Blob, Option<String>)> {
+        let blob: Blob = conn
+            .query_row(
+                "SELECT id, sha256, size_bytes, content_type, owner, creator, create_time
+                 FROM blobs WHERE id = ?1",
+                params![id],
+                row_to_blob,
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(format!("blobs/{id} not found")))?;
+        conn.execute("DELETE FROM blobs WHERE id = ?1", params![id])?;
+        let others: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM blobs WHERE sha256 = ?1",
+            params![blob.sha256],
+            |r| r.get(0),
+        )?;
+        let unlink_sha = (others == 0).then(|| blob.sha256.clone());
+        Ok((blob, unlink_sha))
+    }
+
+    pub(crate) fn remove_blob_file_if_unreferenced(&self, sha256: &str) {
+        let _ = std::fs::remove_file(self.blob_file(sha256));
+    }
+
     /// Deletes a blob. The file goes too once no other blob shares it.
     pub fn delete_blob(&self, id: &str) -> Result<()> {
         let blob = self.blob(id)?;

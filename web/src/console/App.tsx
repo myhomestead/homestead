@@ -18,6 +18,7 @@ import { SettingsView } from "./views/SettingsView";
 import { FrontDoorView } from "./views/FrontDoorView";
 import { AiAgentsView } from "./views/AiAgentsView";
 import { TokensView } from "./views/TokensView";
+import { InboxView } from "./views/InboxView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -213,6 +214,8 @@ function ConsoleRouter() {
     content = <AppsView />;
   } else if (path === "/tokens") {
     content = <TokensView />;
+  } else if (path === "/inbox") {
+    content = <InboxView />;
   } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
     content = <AppDetailView id={m[1]} />;
   } else if ((m = path.match(/^\/(?:ai|studio)(?:\?(.*))?$/))) {
