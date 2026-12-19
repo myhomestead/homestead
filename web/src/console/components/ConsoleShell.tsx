@@ -30,13 +30,14 @@ interface ConsoleShellProps {
 }
 
 export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps) {
-  const { homestead, badges, online, hash, signOut } = useHomestead();
+  const { homestead, capabilities, badges, online, hash, signOut } = useHomestead();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
 
+  const hasApps = capabilities.features.apps;
   const path = (hash.startsWith("#") ? hash.slice(1) : hash).split("?")[0] || "/";
   const emblem = homesteadEmblem(homestead);
-  const homeName = (homestead?.display_name as string) || "Your Homestead";
+  const homeName = (homestead?.display_name as string) || (hasApps ? "Your Homestead" : "Homebase");
 
   if (hideChrome) {
     return (
@@ -47,7 +48,11 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     );
   }
 
-  const isDataRoute = path === "/data" || path.startsWith("/c/") || path.startsWith("/r/");
+  const isDataRoute =
+    path === "/data" ||
+    (!hasApps && (path === "/" || path === "/admin")) ||
+    path.startsWith("/c/") ||
+    path.startsWith("/r/");
   const isActive = (href: string) => {
     const clean = href.slice(1);
     if (clean === "/data") return isDataRoute;
@@ -55,10 +60,14 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   };
 
   const navItems = [
-    { href: "#/admin", label: "Home", icon: LayoutDashboard },
-    { href: "#/apps", label: "Apps & Registry", icon: LayoutGrid },
+    ...(hasApps
+      ? [
+          { href: "#/admin", label: "Home", icon: LayoutDashboard },
+          { href: "#/apps", label: "Apps & Registry", icon: LayoutGrid },
+        ]
+      : []),
     { href: "#/data", label: "Data", icon: Database },
-    { href: "#/people", label: "People & Invites", icon: Users },
+    { href: "#/people", label: hasApps ? "People & Invites" : "People & Access", icon: Users },
     { href: "#/ai", label: "AI & MCP", icon: Bot },
     { href: "#/front-door", label: "Remote Access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
@@ -68,7 +77,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     <div className="flex h-full flex-col">
       <div className="px-4 pt-5 pb-3">
         <a
-          href="#/admin"
+          href={hasApps ? "#/admin" : "#/data"}
           onClick={() => setMobileOpen(false)}
           className="flex items-center gap-2.5 rounded-xl transition-opacity duration-150 hover:opacity-85"
         >
@@ -82,23 +91,27 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             <div className="truncate text-[15px] font-semibold tracking-tight text-sidebar-foreground">
               {homeName}
             </div>
-            <div className="text-[13px] text-muted-foreground">Admin console</div>
+            <div className="text-[13px] text-muted-foreground">
+              {hasApps ? "Admin console" : "Homebase AEP backend"}
+            </div>
           </div>
         </a>
       </div>
 
       <div className="space-y-2 px-3 pb-3">
-        <Button
-          asChild
-          variant="secondary"
-          size="sm"
-          className="h-9 w-full justify-start gap-2 bg-card/90 px-2.5 text-[13px] font-medium text-foreground shadow-2xs hover:bg-accent"
-        >
-          <a href="#/" onClick={() => setMobileOpen(false)}>
-            <ArrowLeft className="size-3.5 text-primary" />
-            <span>Back to Home Screen</span>
-          </a>
-        </Button>
+        {hasApps && (
+          <Button
+            asChild
+            variant="secondary"
+            size="sm"
+            className="h-9 w-full justify-start gap-2 bg-card/90 px-2.5 text-[13px] font-medium text-foreground shadow-2xs hover:bg-accent"
+          >
+            <a href="#/" onClick={() => setMobileOpen(false)}>
+              <ArrowLeft className="size-3.5 text-primary" />
+              <span>Back to Home Screen</span>
+            </a>
+          </Button>
+        )}
 
         <Button
           type="button"

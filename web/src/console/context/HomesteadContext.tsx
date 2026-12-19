@@ -29,8 +29,37 @@ export interface ActivityItem {
   time: string;
 }
 
+export interface ServerCapabilities {
+  edition: "homebase" | "homestead" | string;
+  features: {
+    apps: boolean;
+    registry: boolean;
+    surfaces: boolean;
+    sandboxes: boolean;
+    openapi: boolean;
+    mcp: boolean;
+    ai: boolean;
+    remote_control: boolean;
+  };
+}
+
+const DEFAULT_CAPABILITIES: ServerCapabilities = {
+  edition: "homestead",
+  features: {
+    apps: true,
+    registry: true,
+    surfaces: true,
+    sandboxes: true,
+    openapi: true,
+    mcp: true,
+    ai: true,
+    remote_control: true,
+  },
+};
+
 interface HomesteadContextValue {
   homestead: HomesteadSummary | null;
+  capabilities: ServerCapabilities;
   me: CurrentSession | null;
   types: CollectionType[];
   badges: { proposals: number; approvals: number };
@@ -58,6 +87,7 @@ export function useHomestead() {
 
 export function HomesteadProvider({ children }: { children: ReactNode }) {
   const [homestead, setHomesteadState] = useState<HomesteadSummary | null>(null);
+  const [capabilities, setCapabilities] = useState<ServerCapabilities>(DEFAULT_CAPABILITIES);
   const [me, setMe] = useState<CurrentSession | null>(null);
   const [types, setTypes] = useState<CollectionType[]>([]);
   const [badges, setBadges] = useState({ proposals: 0, approvals: 0 });
@@ -96,7 +126,13 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
   }, [homestead]);
 
   const refreshHomestead = useCallback(async () => {
-    const hs = await api<HomesteadSummary>("GET", "homestead");
+    const [hs, caps] = await Promise.all([
+      api<HomesteadSummary>("GET", "homestead"),
+      api<ServerCapabilities>("GET", "capabilities").catch(() => null),
+    ]);
+    if (caps && caps.features) {
+      setCapabilities(caps);
+    }
     setHomestead(hs);
     return hs;
   }, [setHomestead]);
@@ -260,6 +296,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
     <HomesteadContext.Provider
       value={{
         homestead,
+        capabilities,
         me,
         types,
         badges,

@@ -1,10 +1,23 @@
 {
   "name": "@homestead2/sdk",
   "version": "0.1.0",
-  "private": true,
+  "description": "AEP-native offline-first JavaScript/TypeScript Client SDK for Homestead",
   "type": "module",
-  "main": "homestead.js",
-  "types": "homestead.d.ts",
+  "main": "./homestead.js",
+  "types": "./homestead.d.ts",
+  "exports": {
+    ".": {
+      "types": "./homestead.d.ts",
+      "import": "./homestead.js"
+    }
+  },
+  "files": [
+    "homestead.js",
+    "homestead.d.ts",
+    "app-sw.js",
+    "ui.css",
+    "README.md"
+  ],
   "scripts": {
     "test": "node --test"
   }

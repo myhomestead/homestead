@@ -1,8 +1,16 @@
 [package]
 name = "homestead-relay"
-description = "Homestead2 front door: routes encrypted traffic to hubs by name without reading it"
+description = "Homestead Remote Control: zero-knowledge E2E-encrypted SNI-splicing proxy for Homebase and Homestead"
 version.workspace = true
 edition.workspace = true
+
+[[bin]]
+name = "homestead-relay"
+path = "src/main.rs"
+
+[[bin]]
+name = "homestead-remote-control"
+path = "src/bin/homestead-remote-control.rs"
 
 [dependencies]
 serde_json.workspace = true

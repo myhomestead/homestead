@@ -1,43 +1,62 @@
-# Homestead SDK (JavaScript)
+# Homestead SDK (JavaScript / TypeScript)
 
-Two halves, one shape:
+An AEP-native, zero-dependency Client SDK for both **standalone external apps**
+(Vite, Next.js, Node/Bun/Deno, CLIs, mobile) and **bundled zero-network
+Homestead apps**. See [`docs/aep-client-sdk.md`](../../docs/aep-client-sdk.md).
 
-- **Pages** (an app's own pages and shared pages) import the SDK from their
-  own origin. Every app origin serves it at `/_homestead/sdk.js`, matching
-  the hub's version:
+## 1. Standalone Client (`createClient`)
 
-  ```js
-  import { connect } from "/_homestead/sdk.js";
+```ts
+import { createClient, cel } from "@homestead2/sdk";
+import type { CollectionRecordMap } from "./homestead.d.ts"; // from `homestead typegen`
 
-  const homestead = await connect();          // signs the page in, via the hub if needed
-  const { results } = await homestead.records.list("events", { order_by: "-start_time" });
-  await homestead.records.update(results[0].path, { ext: { chores: { done: true } } });
-  img.src = homestead.blobs.url("blobs/b…");   // works in <img>
-  ```
+// Token mode (scripts, Node/Bun, server-side, local dev)
+const hs = createClient<CollectionRecordMap>({
+  url: "http://localhost:8787",
+  token: process.env.HOMESTEAD_TOKEN,
+});
 
-  On a shared page (opened from an invite, with `?share=`):
+// Typed collection handle + AEP-160 CEL builder + AEP-158 async iterator
+for await (const recipe of hs.collection("recipes").iterate({
+  where: (r) => r.meal_type.eq("dinner").and(r.servings.gte(4)),
+  orderBy: ["-create_time"],
+})) {
+  console.log(recipe.path, recipe.title);
+}
 
-  ```js
-  const homestead = await connect();
-  const { data, files } = await homestead.share.content();
-  await homestead.share.respond({ heart: true });
-  ```
+// AEP-134 Merge Patch + AEP-154 ETag optimistic concurrency retry loop
+await hs.collection("recipes").mutate("recipes/rp8f3k2m9q", (r) => ({
+  servings: (r.servings ?? 2) + 2,
+  notes: null,
+}));
 
-- **Handlers** get a global `homestead` with the same calls, synchronous
-  (see `docs/apps.md`). Add `/// <reference path="homestead.d.ts" />` or
-  copy `homestead.d.ts` for types in either half; it's also served at
-  `/_homestead/sdk.d.ts`.
+// AEP-231 batch get, AEP-122 polymorphic path shortcuts, FTS5 search, and brokered AI
+const batch = await hs.collection("recipes").batchGet(["recipes/rp1", "recipes/rp2"]);
+await hs.delete("recipes/rp1");
+await hs.undelete("recipes/rp1");
+const hits = await hs.search("costco");
+```
 
-Errors throw `HomesteadError` with the API's `status`, `title` and `detail`.
-A 401 sends the page back through sign-in.
+For external browser apps, pass `auth: { mode: "oauth", clientName: "My App" }`
+to use Homestead's built-in **OAuth 2.1 + PKCE S256** flow with automatic
+refresh-token rotation.
 
-## Offline-First Caching & Sync
+## 2. Bundled App Pages (`connect`)
 
-App pages automatically get offline support out of the box (pass `{ offline: false }` to `connect()` to opt out):
+Bundled app pages import the SDK directly from their isolated origin at
+`/_homestead/sdk.js`:
 
-- **App shell caching:** Each app origin serves a platform-controlled service worker at `/sw.js` that caches static app shell assets (network-first) while never caching `/v1/*` API responses or auth tokens.
-- **Record & state cache:** Reads (`records.list`, `records.listAll`, `records.get`, `state.get`, `info`, `me`, `types`) are cached in IndexedDB per app origin and served automatically when offline.
-- **Optimistic mutation queue:** Offline writes (`records.create`, `update`, `delete`, `undelete`, `state.update`) update the local cache immediately, coalesce repeated edits to the same record, and replay in order on reconnect (remapping temporary offline paths to canonical server paths).
-- **Status & manual sync:** Observe connection/queue state via `homestead.offline.subscribe(fn)` or trigger a flush with `await homestead.offline.sync()`. The Homestead top nav bar also displays an automatic offline/syncing pill.
+```js
+import { connect } from "/_homestead/sdk.js";
 
-Test: `node --test` (Node 22+).
+const homestead = await connect(); // signs in via the hub, enables offline cache/outbox
+const { results } = await homestead.collection("grocery_items").list({ orderBy: "-create_time" });
+img.src = homestead.blobs.url("blobs/b…");
+```
+
+## 3. Handlers
+
+QuickJS handlers receive a synchronous global `homestead` object with the same
+resource shapes (see [`docs/apps.md`](../../docs/apps.md)).
+
+Test: `npm --prefix sdk/js test` (Node 22+).

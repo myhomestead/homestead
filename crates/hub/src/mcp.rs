@@ -40,6 +40,109 @@ The build loop: `create_sandbox`, `sandbox_install`, iterate with `sandbox_patch
 `sandbox_run_handler`, `sandbox_call`, `sandbox_preview`, and `sandbox_open_share`, and run \
 `validate_app` until there are no unexpected warnings. Ask for the fewest permissions that work.";
 
+pub(crate) const HOMEBASE_INSTRUCTIONS: &str = "This is a Homebase: an AEP-compliant single-binary personal backend kept at home. \
+Use `describe_homebase`, `list_schemas`, `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
+to inspect and query structured collections, and `create_record`, `update_record`, or `create_schema` (admin) where write permission is granted.";
+
+pub(crate) fn homebase_tools() -> Value {
+    let read_only = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
+    let local_write = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "openWorldHint": false
+    });
+    let mut list = json!([
+        {"name": "describe_homebase",
+         "description": "Describe this Homebase instance: registered collections, live OpenAPI URL, and your effective permissions.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_schemas",
+         "description": "List all registered AEP collections and their field schemas.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "create_schema",
+         "description": "Register a new dynamic AEP collection schema (admin only).",
+         "inputSchema": {"type": "object", "required": ["name", "fields"], "properties": {
+            "name": {"type": "string", "description": "Lowercase AEP-122 collection name, e.g. recipes"},
+            "type_name": {"type": "string", "description": "Singular resource name, e.g. recipe"},
+            "id_prefix": {"type": "string", "description": "Optional 2-letter ID prefix, e.g. rp"},
+            "description": {"type": "string"},
+            "fields": {"type": "array", "items": {"type": "object"}}}}},
+        {"name": "search_records",
+         "description": "Full-text search (FTS5) across all collections you have permission to read.",
+         "inputSchema": {"type": "object", "required": ["query"], "properties": {
+            "query": {"type": "string"},
+            "collection": {"type": "string"},
+            "limit": {"type": "integer"}}}},
+        {"name": "list_records",
+         "description": "List records in a collection with optional AEP-160 CEL filter and ordering.",
+         "inputSchema": {"type": "object", "required": ["collection"], "properties": {
+            "collection": {"type": "string"},
+            "filter": {"type": "string"},
+            "order_by": {"type": "string"},
+            "max_page_size": {"type": "integer"}}}},
+        {"name": "get_record",
+         "description": "Fetch a single record by canonical AEP-122 path along with its cross-collection links.",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}}}},
+        {"name": "read_blob",
+         "description": "Read a content-addressed file blob (requires blobs:read).",
+         "inputSchema": {"type": "object", "required": ["blob"], "properties": {
+            "blob": {"type": "string"},
+            "max_chars": {"type": "integer"}}}},
+        {"name": "list_links",
+         "description": "List typed cross-collection links touching a record path.",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"},
+            "rel": {"type": "string"},
+            "direction": {"type": "string", "enum": ["both", "from", "to"]}}}},
+        {"name": "create_record",
+         "description": "Create a record in a collection granted Write permission.",
+         "inputSchema": {"type": "object", "required": ["collection", "record"], "properties": {
+            "collection": {"type": "string"},
+            "id": {"type": "string"},
+            "record": {"type": "object"}}}},
+        {"name": "update_record",
+         "description": "Update a record via RFC 7396 JSON Merge Patch (with optional AEP-154 if_match ETag).",
+         "inputSchema": {"type": "object", "required": ["path", "patch"], "properties": {
+            "path": {"type": "string"},
+            "patch": {"type": "object"},
+            "if_match": {"type": "string"}}}}
+    ]);
+    if let Some(items) = list.as_array_mut() {
+        for item in items {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let is_read_only = matches!(
+                name,
+                "describe_homebase"
+                    | "list_schemas"
+                    | "search_records"
+                    | "list_records"
+                    | "get_record"
+                    | "read_blob"
+                    | "list_links"
+            );
+            item["annotations"] = if is_read_only {
+                read_only.clone()
+            } else {
+                local_write.clone()
+            };
+        }
+    }
+    list
+}
+
+pub(crate) fn tools_for_edition(edition: homestead_core::Edition) -> Value {
+    if edition.has_apps() {
+        tools()
+    } else {
+        homebase_tools()
+    }
+}
+
 pub(crate) fn tools() -> Value {
     let files = json!({
         "type": "object",
@@ -347,6 +450,17 @@ pub async fn handle(
                 .find(|v| *v == asked)
                 .unwrap_or(PROTOCOL_VERSIONS[0]);
             proto = version;
+            let (server_info, instructions) = if hub.edition().has_apps() {
+                (
+                    json!({"name": "homestead", "title": "Homestead", "version": env!("CARGO_PKG_VERSION")}),
+                    INSTRUCTIONS,
+                )
+            } else {
+                (
+                    json!({"name": "homebase", "title": "Homebase", "version": env!("CARGO_PKG_VERSION")}),
+                    HOMEBASE_INSTRUCTIONS,
+                )
+            };
             rpc_ok(
                 id,
                 json!({
@@ -356,13 +470,13 @@ pub async fn handle(
                         "resources": {"listChanged": false},
                         "prompts": {"listChanged": false},
                     },
-                    "serverInfo": {"name": "homestead", "title": "Homestead", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": INSTRUCTIONS,
+                    "serverInfo": server_info,
+                    "instructions": instructions,
                 }),
             )
         }
         "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, json!({"tools": tools()})),
+        "tools/list" => rpc_ok(id, json!({"tools": tools_for_edition(hub.edition())})),
         "resources/list" => rpc_ok(id, json!({"resources": resources()})),
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
@@ -524,6 +638,29 @@ async fn sandbox_request_as(
 }
 
 pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
+    if !hub.edition().has_apps()
+        && matches!(
+            name,
+            "read_docs"
+                | "get_example"
+                | "describe_homestead"
+                | "validate_app"
+                | "create_sandbox"
+                | "sandbox_install"
+                | "sandbox_patch_files"
+                | "sandbox_run_handler"
+                | "sandbox_call"
+                | "sandbox_open_share"
+                | "sandbox_preview"
+                | "get_app_files"
+                | "list_registry_apps"
+                | "get_registry_app_files"
+        )
+    {
+        return Err(Error::NotFound(format!(
+            "tool \"{name}\" is only available in Homestead app platform edition"
+        )));
+    }
     match name {
         "read_docs" => Ok(Value::String(
             match args.get("topic").and_then(Value::as_str) {
@@ -614,6 +751,44 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 "installed_apps": apps,
                 "you": who.path(),
             }))
+        }
+        "describe_homebase" => {
+            let collections = hub.store.collections()?;
+            let permissions: Vec<Value> = collections
+                .iter()
+                .map(|c| {
+                    json!({
+                        "collection": c.name,
+                        "can_read": who.can(Access::Read, &c.name),
+                        "can_write": who.can(Access::Write, &c.name),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "edition": hub.edition().as_str(),
+                "name": hub.store.setting("homestead_name")?,
+                "openapi_url": format!("{}/v1/openapi.json", hub.origin()),
+                "typescript_url": format!("{}/v1/types:typescript", hub.origin()),
+                "collections": collections,
+                "permissions": permissions,
+                "can_read_blobs": who.can(Access::Read, "blobs"),
+                "you": who.path(),
+            }))
+        }
+        "create_schema" => {
+            who.require_admin()?;
+            let spec: homestead_core::Collection = serde_json::from_value(args.clone())
+                .map_err(|e| Error::invalid(format!("collection spec isn't valid: {e}")))?;
+            let created = hub.store.register_collection(&spec, &who.path())?;
+            hub.store.log_auth(
+                &who.path(),
+                "type.create",
+                &format!("types/{}", created.name),
+            )?;
+            if hub.edition().has_apps() {
+                crate::pages::refresh_all_app_ide_files(hub);
+            }
+            serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
         }
         "list_schemas" => {
             require_scope(who, "schema:read")?;

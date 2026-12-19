@@ -123,6 +123,7 @@ fn build_origin_state(raw: &str) -> Result<OriginState, String> {
 }
 
 pub struct Hub {
+    edition: homestead_core::Edition,
     sandbox: Option<String>,
     local_key: Option<String>,
     pub sandboxes: crate::sandboxes::Sandboxes,
@@ -150,6 +151,14 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(store: Store, config: Config) -> Result<Hub, String> {
+        Self::new_with_edition(store, config, homestead_core::Edition::Homestead)
+    }
+
+    pub fn new_with_edition(
+        store: Store,
+        config: Config,
+        edition: homestead_core::Edition,
+    ) -> Result<Hub, String> {
         let origin_state = build_origin_state(&config.origin)?;
         let local_origin = origin_state.origin.clone();
         if let Err(e) = store.migrate_legacy_steward_ai() {
@@ -161,6 +170,7 @@ impl Hub {
             crate::ai::SandboxAiMode::None
         };
         let hub = Hub {
+            edition,
             store,
             local_origin: Mutex::new(local_origin),
             lan_info: Mutex::new(None),
@@ -182,8 +192,14 @@ impl Hub {
             flat_hosts: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
         };
-        crate::pages::refresh_all_app_ide_files(&hub);
+        if edition.has_apps() {
+            crate::pages::refresh_all_app_ide_files(&hub);
+        }
         Ok(hub)
+    }
+
+    pub fn edition(&self) -> homestead_core::Edition {
+        self.edition
     }
 
     pub(crate) fn limiter_check(

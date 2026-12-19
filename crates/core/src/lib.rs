@@ -49,3 +49,33 @@ pub use error::{Error, Result};
 pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
 pub use search::SearchHit;
 pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};
+
+/// Server edition distinguishing the standalone `homebase` AEP backend from the
+/// full `homestead` private software app platform built on top of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Edition {
+    /// Standalone single-binary AI-native AEP backend (Data UI, OpenAPI, SDK, MCP data tools, brokered AI).
+    Homebase,
+    /// Full opinionated private software app platform (embeds Homebase + manifests, OXC TSX, QuickJS, Registry, Sandboxes, Guest Surfaces).
+    #[default]
+    Homestead,
+}
+
+impl Edition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Edition::Homebase => "homebase",
+            Edition::Homestead => "homestead",
+        }
+    }
+
+    /// True when the opinionated app platform (bundles, QuickJS runtime, registry, sandboxes, surfaces) is active.
+    pub const fn has_apps(self) -> bool {
+        matches!(self, Edition::Homestead)
+    }
+}
+
+/// Extension hook notified whenever dynamic collection schemas change.
+pub trait SchemaObserver: Send + Sync {
+    fn on_schema_change(&self);
+}

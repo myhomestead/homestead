@@ -35,6 +35,8 @@
 //! The claim signature covers `homestead-relay-v1:{challenge}:{name}`.
 //! The data `auth` tag is `sha256("homestead-relay-data-v1:{session_key}:{id}")`.
 
+pub mod cli;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};

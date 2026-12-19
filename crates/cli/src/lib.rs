@@ -128,6 +128,22 @@ impl Client {
         }
     }
 
+    /// Calls `{base}/{path}` and returns the raw text body, or the problem's detail.
+    pub fn call_text(&self, method: &str, path: &str) -> Result<String> {
+        match self.send(method, path, None) {
+            Err(ureq::Error::Status(401, _)) if self.renew.is_some() => {
+                let renew = self.renew.as_ref().expect("checked");
+                let mut c = renew.lock().unwrap_or_else(|e| e.into_inner());
+                oauth::refresh(&mut c)?;
+                save_config(&c)?;
+                *self.token.lock().unwrap_or_else(|e| e.into_inner()) = c.token.clone();
+                drop(c);
+                self.finish_text(self.send(method, path, None))
+            }
+            res => self.finish_text(res),
+        }
+    }
+
     #[allow(clippy::result_large_err)]
     fn send(
         &self,
@@ -151,6 +167,24 @@ impl Client {
     fn finish(&self, res: std::result::Result<ureq::Response, ureq::Error>) -> Result<Value> {
         match res {
             Ok(r) => r.into_json().map_err(|e| e.to_string()),
+            Err(ureq::Error::Status(code, r)) => {
+                let v: Value = r.into_json().unwrap_or(Value::Null);
+                Err(format!(
+                    "{code}: {}",
+                    v["detail"]
+                        .as_str()
+                        .or(v["title"].as_str())
+                        .unwrap_or("request failed")
+                ))
+            }
+            Err(e) => Err(format!("can't reach {}: {e}", self.base)),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish_text(&self, res: std::result::Result<ureq::Response, ureq::Error>) -> Result<String> {
+        match res {
+            Ok(r) => r.into_string().map_err(|e| e.to_string()),
             Err(ureq::Error::Status(code, r)) => {
                 let v: Value = r.into_json().unwrap_or(Value::Null);
                 Err(format!(

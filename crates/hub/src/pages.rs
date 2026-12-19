@@ -144,6 +144,19 @@ const RESERVED_TS_INTERFACES: &[&str] = &[
     "OfflineStatus",
     "OfflineSyncResult",
     "OfflineController",
+    "ResourcePath",
+    "BlobPath",
+    "SearchHit",
+    "SearchOptions",
+    "CelExpr",
+    "CelField",
+    "CelBuilder",
+    "CollectionClient",
+    "CollectionPathMap",
+    "OAuthOptions",
+    "OAuthController",
+    "CreateClientOptions",
+    "HomesteadClient",
 ];
 
 fn to_pascal_case(raw: &str) -> String {
@@ -169,10 +182,17 @@ fn sanitize_jsdoc(s: &str) -> String {
     s.replace("*/", "* /").replace(['\r', '\n'], " ")
 }
 
-fn ts_kind(kind: &homestead_core::Kind) -> String {
+fn ts_kind(
+    kind: &homestead_core::Kind,
+    path_types: &std::collections::HashMap<String, String>,
+) -> String {
     use homestead_core::Kind;
     match kind {
-        Kind::String | Kind::Timestamp | Kind::Reference { .. } => "string".to_string(),
+        Kind::String | Kind::Timestamp => "string".to_string(),
+        Kind::Reference { collection } => path_types
+            .get(collection)
+            .cloned()
+            .unwrap_or_else(|| format!("ResourcePath<{}>", serde_json::to_string(collection).unwrap_or_else(|_| "\"\"".into()))),
         Kind::Enum { values } => {
             if values.is_empty() {
                 "string".to_string()
@@ -188,7 +208,7 @@ fn ts_kind(kind: &homestead_core::Kind) -> String {
         Kind::Bool => "boolean".to_string(),
         Kind::Money => "Money".to_string(),
         Kind::Array { of } => {
-            let inner = ts_kind(of);
+            let inner = ts_kind(of, path_types);
             if matches!(of.as_ref(), Kind::Enum { values } if values.len() > 1) {
                 format!("({inner})[]")
             } else {
@@ -203,7 +223,7 @@ fn ts_kind(kind: &homestead_core::Kind) -> String {
                     .iter()
                     .map(|f| {
                         let opt = if f.required { "" } else { "?" };
-                        format!("{}{}: {}", f.name, opt, ts_kind(&f.kind))
+                        format!("{}{}: {}", f.name, opt, ts_kind(&f.kind, path_types))
                     })
                     .collect();
                 format!("{{ {}; }}", parts.join("; "))
@@ -212,16 +232,19 @@ fn ts_kind(kind: &homestead_core::Kind) -> String {
     }
 }
 
-/// Renders TypeScript interfaces for the given collections, intended to follow
-/// `SDK_TYPES` (which defines `Resource` and `Money`).
+/// Renders TypeScript interfaces and branded AEP-122 path types for the given
+/// collections, intended to follow `SDK_TYPES` (which defines `Resource`,
+/// `ResourcePath`, `BlobPath`, and `Money`).
 pub fn typescript_for_collections(collections: &[homestead_core::Collection]) -> String {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::fmt::Write;
 
     let mut out = String::new();
     out.push_str("// ---- Generated collection types -------------------------------------------\n");
     let mut seen_ifaces: HashSet<String> = HashSet::new();
-    let mut map_entries: Vec<(String, String)> = Vec::new();
+    let mut resolved: Vec<(&homestead_core::Collection, String, String)> = Vec::new();
+    let mut path_types: HashMap<String, String> = HashMap::new();
+    path_types.insert("blobs".to_string(), "BlobPath".to_string());
 
     for coll in collections {
         let base_name = if !coll.type_name.is_empty() {
@@ -237,27 +260,49 @@ pub fn typescript_for_collections(collections: &[homestead_core::Collection]) ->
             iface.push('_');
         }
         seen_ifaces.insert(iface.clone());
-        map_entries.push((coll.name.clone(), iface.clone()));
+        let path_alias = format!("{iface}Path");
+        path_types.insert(coll.name.clone(), path_alias.clone());
+        resolved.push((coll, iface, path_alias));
+    }
 
+    if !resolved.is_empty() {
+        out.push('\n');
+        for (coll, _, path_alias) in &resolved {
+            let _ = writeln!(
+                out,
+                "export type {path_alias} = ResourcePath<{}>;",
+                serde_json::to_string(&coll.name).unwrap_or_else(|_| "\"\"".into())
+            );
+        }
+    }
+
+    for (coll, iface, path_alias) in &resolved {
         out.push('\n');
         if !coll.description.trim().is_empty() {
             let _ = writeln!(out, "/** {} */", sanitize_jsdoc(coll.description.trim()));
         }
         let _ = writeln!(out, "export interface {iface} extends Resource {{");
+        let _ = writeln!(out, "  path: {path_alias};");
         for f in &coll.fields {
             if !f.description.trim().is_empty() {
                 let _ = writeln!(out, "  /** {} */", sanitize_jsdoc(f.description.trim()));
             }
             let opt = if f.required { "" } else { "?" };
-            let _ = writeln!(out, "  {}{}: {};", f.name, opt, ts_kind(&f.kind));
+            let _ = writeln!(out, "  {}{}: {};", f.name, opt, ts_kind(&f.kind, &path_types));
         }
         out.push_str("}\n");
     }
 
-    if !map_entries.is_empty() {
+    if !resolved.is_empty() {
         out.push_str("\nexport interface CollectionRecordMap {\n");
-        for (coll_name, iface) in map_entries {
-            let _ = writeln!(out, "  {coll_name}: {iface};");
+        for (coll, iface, _) in &resolved {
+            let _ = writeln!(out, "  {}: {iface};", coll.name);
+        }
+        out.push_str("}\n");
+
+        out.push_str("\nexport interface CollectionPathMap {\n");
+        for (coll, _, path_alias) in &resolved {
+            let _ = writeln!(out, "  {}: {path_alias};", coll.name);
         }
         out.push_str("}\n");
     }

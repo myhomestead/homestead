@@ -22,6 +22,8 @@ Data:
   homestead collections [--json]
   homestead search <query> [--collection <name>] [--limit <n>] [--json]
   homestead query <collection> [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
+  homestead typegen [--out <file>]
+  homestead openapi [--out <file>]
 
 Building & remixing apps:
   homestead login --hub <url> [--token <token>]
@@ -500,6 +502,41 @@ fn main() {
                     t["name"].as_str().unwrap_or("?"),
                     t["description"].as_str().unwrap_or("")
                 );
+            }
+        }
+        Some("typegen") => {
+            let dts = client()
+                .call_text("GET", "v1/types:typescript")
+                .unwrap_or_else(|e| fail(e));
+            if let Some(out) = flag("--out") {
+                let path = PathBuf::from(&out);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(e));
+                    }
+                }
+                std::fs::write(&path, dts).unwrap_or_else(|e| fail(e));
+                println!("wrote {}", path.display());
+            } else {
+                print!("{dts}");
+            }
+        }
+        Some("openapi") => {
+            let spec = client()
+                .call("GET", "v1/openapi.json", None)
+                .unwrap_or_else(|e| fail(e));
+            let text = serde_json::to_string_pretty(&spec).unwrap_or_else(|e| fail(e));
+            if let Some(out) = flag("--out") {
+                let path = PathBuf::from(&out);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(e));
+                    }
+                }
+                std::fs::write(&path, format!("{text}\n")).unwrap_or_else(|e| fail(e));
+                println!("wrote {}", path.display());
+            } else {
+                println!("{text}");
             }
         }
         Some("search") => {

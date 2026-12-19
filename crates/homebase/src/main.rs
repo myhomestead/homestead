@@ -1,0 +1,396 @@
+use std::path::PathBuf;
+
+use homestead_cli::{load_config, ops, save_config, Client, Config};
+use serde_json::{json, Value};
+
+const HELP: &str = "homebase: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
+
+Server:
+  homebase serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
+  homebase status [--json]
+  homebase login --hub <url> [--token <token>]
+  homebase mcp
+
+Collections & Data:
+  homebase collections [--json]
+  homebase collection create <name> --fields <json> [--type-name <singular>] [--prefix <xx>] [--description <text>]
+  homebase query <collection> [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
+  homebase search <query> [--collection <name>] [--limit <n>] [--json]
+
+Client SDK & OpenAPI:
+  homebase typegen [--out <file>]
+  homebase openapi [--out <file>]
+  homebase token create <id> [--name <display_name>] --scopes <s1,s2>
+  homebase token undo <id> [--since <iso>]
+
+Backups:
+  homebase backup [now | list | verify [--recovery-key <key>]]
+";
+
+fn fail(msg: impl std::fmt::Display) -> ! {
+    eprintln!("homebase: {msg}");
+    std::process::exit(1)
+}
+
+fn open_browser(url: &str) {
+    let cmd = if cfg!(target_os = "macos") {
+        ("open", vec![url])
+    } else if cfg!(windows) {
+        ("cmd", vec!["/C", "start", "", url])
+    } else {
+        ("xdg-open", vec![url])
+    };
+    let _ = std::process::Command::new(cmd.0)
+        .args(cmd.1)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn client() -> Client {
+    Client::from_config(load_config().unwrap_or_else(|e| fail(e)))
+}
+
+fn default_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("HOMEBASE_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join("homebase");
+    }
+    PathBuf::from("./homebase")
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let has = |name: &str| args.iter().any(|a| a == name);
+    let positional: Vec<&String> = {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for a in &args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if matches!(
+                a.as_str(),
+                "--dir"
+                    | "--db"
+                    | "--listen"
+                    | "--origin"
+                    | "--port"
+                    | "--hub"
+                    | "--token"
+                    | "--fields"
+                    | "--type-name"
+                    | "--prefix"
+                    | "--description"
+                    | "--filter"
+                    | "--order-by"
+                    | "--limit"
+                    | "--collection"
+                    | "--out"
+                    | "--name"
+                    | "--scopes"
+                    | "--since"
+                    | "--recovery-key"
+            ) {
+                skip = true;
+                continue;
+            }
+            if !a.starts_with('-') {
+                out.push(a);
+            }
+        }
+        out
+    };
+
+    if has("-h") || has("--help") || positional.is_empty() {
+        print!("{HELP}");
+        return;
+    }
+
+    match positional[0].as_str() {
+        "serve" => {
+            let dir = flag("--dir").map(PathBuf::from).unwrap_or_else(default_dir);
+            let data_dir = dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| fail(e));
+            let db = flag("--db").unwrap_or_else(|| {
+                data_dir
+                    .join("homebase.db")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            let port: u16 = flag("--port")
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(8787);
+            let listen = flag("--listen").unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            let origin = flag("--origin").unwrap_or_else(|| format!("http://localhost:{port}"));
+
+            let listener = tokio::net::TcpListener::bind(&listen)
+                .await
+                .unwrap_or_else(|e| fail(format!("could not listen on {listen}: {e}")));
+            let running = homestead_hub::serve::start_homebase(&db, listener, &origin)
+                .await
+                .unwrap_or_else(|e| fail(e));
+
+            let console_url = running.console_url();
+            println!("Homebase is running!");
+            println!("  Data UI:  {console_url}");
+            println!("  AEP API:  {}/v1/", running.local);
+            println!("  OpenAPI:  {}/v1/openapi.json", running.local);
+            println!("  MCP:      {}/mcp", running.local);
+            println!("  Database: {db}");
+            if has("--open") {
+                open_browser(&console_url);
+            }
+            println!("\nPress Ctrl-C to stop.");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        "login" => {
+            let hub = flag("--hub").unwrap_or_else(|| "http://localhost:8787".into());
+            let hub = hub.trim_end_matches('/').to_string();
+            if let Some(token) = flag("--token") {
+                save_config(&Config {
+                    hub: hub.clone(),
+                    token,
+                    client_id: None,
+                    refresh_token: None,
+                })
+                .unwrap_or_else(|e| fail(e));
+                println!("Signed in to {hub}");
+            } else {
+                fail("pass --token <token> (or use `homestead login --hub <url>` for browser OAuth)");
+            }
+        }
+        "status" => {
+            let c = client();
+            let caps = c.call("GET", "v1/capabilities", None).unwrap_or_else(|e| fail(e));
+            let hs = c.call("GET", "v1/homestead", None).unwrap_or_else(|e| fail(e));
+            let types = c.call("GET", "v1/types", None).unwrap_or_else(|e| fail(e));
+            let out = json!({
+                "capabilities": caps,
+                "server": hs,
+                "collections": types["results"],
+            });
+            if has("--json") {
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                println!(
+                    "{} ({})",
+                    hs["display_name"].as_str().unwrap_or("Homebase"),
+                    caps["edition"].as_str().unwrap_or("homebase")
+                );
+                println!("  Address:     {}", c.base);
+                println!("  OpenAPI:     {}/v1/openapi.json", c.base);
+                println!("  MCP:         {}/mcp", c.base);
+                println!(
+                    "  Collections: {}",
+                    types["results"].as_array().map(Vec::len).unwrap_or(0)
+                );
+            }
+        }
+        "collections" => {
+            let res = ops::list_collections(&client()).unwrap_or_else(|e| fail(e));
+            if has("--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                return;
+            }
+            for t in res["results"].as_array().into_iter().flatten() {
+                println!(
+                    "  {:<24} {}",
+                    t["name"].as_str().unwrap_or("?"),
+                    t["description"].as_str().unwrap_or("")
+                );
+            }
+        }
+        "collection" => {
+            let sub = positional.get(1).map(|s| s.as_str());
+            if sub != Some("create") {
+                fail("usage: homebase collection create <name> --fields '<json array>'");
+            }
+            let name = positional
+                .get(2)
+                .unwrap_or_else(|| fail("usage: homebase collection create <name> --fields '<json array>'"));
+            let raw_fields = flag("--fields")
+                .unwrap_or_else(|| fail("--fields '<json array>' is required"));
+            let fields: Value = serde_json::from_str(&raw_fields)
+                .unwrap_or_else(|e| fail(format!("invalid --fields JSON: {e}")));
+            let type_name = flag("--type-name").unwrap_or_else(|| {
+                name.strip_suffix('s').unwrap_or(name).to_string()
+            });
+            let mut body = json!({
+                "name": name,
+                "type_name": type_name,
+                "fields": fields,
+            });
+            if let Some(prefix) = flag("--prefix") {
+                body["id_prefix"] = json!(prefix);
+            }
+            if let Some(desc) = flag("--description") {
+                body["description"] = json!(desc);
+            }
+            let created = client()
+                .call("POST", "v1/types", Some(&body))
+                .unwrap_or_else(|e| fail(e));
+            println!("{}", serde_json::to_string_pretty(&created).unwrap_or_default());
+        }
+        "query" => {
+            let coll = positional
+                .get(1)
+                .unwrap_or_else(|| fail("usage: homebase query <collection> [--filter <cel>]"));
+            let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(50);
+            let res = ops::query_collection(
+                &client(),
+                coll,
+                flag("--filter").as_deref(),
+                flag("--order-by").as_deref(),
+                limit,
+            )
+            .unwrap_or_else(|e| fail(e));
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+        }
+        "search" => {
+            let q = positional
+                .get(1)
+                .unwrap_or_else(|| fail("usage: homebase search <query>"));
+            let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(25);
+            let res = ops::search_records(&client(), q, flag("--collection").as_deref(), limit)
+                .unwrap_or_else(|e| fail(e));
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+        }
+        "typegen" => {
+            let dts = client()
+                .call_text("GET", "v1/types:typescript")
+                .unwrap_or_else(|e| fail(e));
+            if let Some(out) = flag("--out") {
+                let path = PathBuf::from(&out);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(e));
+                    }
+                }
+                std::fs::write(&path, dts).unwrap_or_else(|e| fail(e));
+                println!("wrote {}", path.display());
+            } else {
+                print!("{dts}");
+            }
+        }
+        "openapi" => {
+            let spec = client()
+                .call("GET", "v1/openapi.json", None)
+                .unwrap_or_else(|e| fail(e));
+            let text = serde_json::to_string_pretty(&spec).unwrap_or_else(|e| fail(e));
+            if let Some(out) = flag("--out") {
+                let path = PathBuf::from(&out);
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).unwrap_or_else(|e| fail(e));
+                    }
+                }
+                std::fs::write(&path, format!("{text}\n")).unwrap_or_else(|e| fail(e));
+                println!("wrote {}", path.display());
+            } else {
+                println!("{text}");
+            }
+        }
+        "token" => {
+            let sub = positional.get(1).map(|s| s.as_str());
+            match sub {
+                Some("create") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase token create <id> --scopes <s1,s2>"));
+                    let scopes_raw = flag("--scopes")
+                        .unwrap_or_else(|| fail("--scopes <s1,s2> is required (e.g. recipes:write,ai:use)"));
+                    let scopes: Vec<String> = scopes_raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let display_name = flag("--name").unwrap_or_else(|| id.to_string());
+                    let c = client();
+                    let _ = c
+                        .call(
+                            "POST",
+                            &format!("v1/apps?id={id}"),
+                            Some(&json!({ "display_name": display_name, "scopes": scopes })),
+                        )
+                        .unwrap_or_else(|e| fail(e));
+                    let issued = c
+                        .call("POST", &format!("v1/apps/{id}:issueToken"), Some(&json!({})))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&issued).unwrap_or_default());
+                }
+                Some("undo") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase token undo <id> [--since <iso>]"));
+                    let report = ops::undo_app_changes(&client(), id, flag("--since").as_deref())
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+                }
+                _ => fail("usage: homebase token <create|undo> <id> ..."),
+            }
+        }
+        "mcp" => {
+            let base = load_config()
+                .map(|c| c.hub)
+                .unwrap_or_else(|_| "http://localhost:8787".into());
+            let url = format!("{}/mcp", base.trim_end_matches('/'));
+            println!("Claude Code:");
+            println!("  claude mcp add --transport http homebase {url}\n");
+            println!(".mcp.json / Cursor:");
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "mcpServers": {
+                        "homebase": {
+                            "type": "http",
+                            "url": url
+                        }
+                    }
+                }))
+                .unwrap_or_default()
+            );
+        }
+        "backup" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                None | Some("now") => {
+                    let res = c
+                        .call("POST", "v1/homestead:backup", Some(&json!({})))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("list") => {
+                    let res = c.call("GET", "v1/backups", None).unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("verify") => {
+                    let mut body = json!({});
+                    if let Some(rk) = flag("--recovery-key") {
+                        body["recovery_key"] = json!(rk);
+                    }
+                    let res = c
+                        .call("POST", "v1/homestead:verifyBackup", Some(&body))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown backup subcommand \"{other}\"")),
+            }
+        }
+        other => fail(format!("unknown command \"{other}\"; run `homebase --help`")),
+    }
+}

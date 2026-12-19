@@ -1,4 +1,10 @@
-// Types for the Homestead SDK (app and shared pages) and for handlers.
+// Types for the Homestead SDK (standalone clients, app pages, shared pages, and handlers).
+
+/** Branded AEP-122 canonical resource path, e.g. `recipes/rp8f3k2m9q`. */
+export type ResourcePath<C extends string = string> = `${C}/${string}`;
+
+/** Branded AEP-122 path for content-addressed blobs (`blobs/...`). */
+export type BlobPath = ResourcePath<"blobs">;
 
 /** Any record, as the API returns it: the type's fields plus these. */
 export interface Resource {
@@ -54,22 +60,71 @@ export interface CollectionSchema {
   fields: FieldSchema[];
 }
 
-export interface ListOptions {
-  /** A CEL filter, e.g. `merchant == "Costco" && total.amount > 100`. */
-  filter?: string;
+export interface CelTimestamp {
+  __celTimestamp: string;
+}
+
+export interface CelExpr {
+  __celExpr: true;
+  toString(): string;
+  and(other: CelExpr | string): CelExpr;
+  or(other: CelExpr | string): CelExpr;
+  not(): CelExpr;
+}
+
+export interface CelField<V = unknown> {
+  eq(value: V | CelTimestamp | null): CelExpr;
+  ne(value: V | CelTimestamp | null): CelExpr;
+  lt(value: V | CelTimestamp): CelExpr;
+  lte(value: V | CelTimestamp): CelExpr;
+  gt(value: V | CelTimestamp): CelExpr;
+  gte(value: V | CelTimestamp): CelExpr;
+  isNull(): CelExpr;
+  isNotNull(): CelExpr;
+  path(): string;
+}
+
+export type CelBuilder<T> = {
+  [K in keyof T]-?: NonNullable<T[K]> extends Record<string, unknown>
+    ? CelField<T[K]> & CelBuilder<NonNullable<T[K]>>
+    : CelField<T[K]>;
+};
+
+export interface ListOptions<T = Resource> {
+  /** A CEL filter string or `cel` expression, e.g. `merchant == "Costco" && total.amount > 100`. */
+  filter?: string | CelExpr;
+  /** Type-safe AEP-160 CEL filter builder callback. */
+  where?: ((fields: CelBuilder<T>) => CelExpr | string) | CelExpr | string;
   /** Comma-separated fields, `-` for descending, e.g. `-purchase_time`. */
   order_by?: string;
   orderBy?: string;
   max_page_size?: number;
   maxPageSize?: number;
+  pageSize?: number;
   page_token?: string;
   pageToken?: string;
   show_deleted?: boolean;
   showDeleted?: boolean;
 }
 
-export interface ListAllOptions extends ListOptions {
+export interface ListAllOptions<T = Resource> extends ListOptions<T> {
   /** Maximum total records to collect before stopping (default 10000). */
+  limit?: number;
+}
+
+export interface SearchHit {
+  path: string;
+  collection: string;
+  title?: string;
+  snippet?: string;
+  score?: number;
+}
+
+export interface SearchOptions {
+  collections?: string[];
+  collection?: string | string[];
+  max_page_size?: number;
+  maxPageSize?: number;
   limit?: number;
 }
 
@@ -284,15 +339,82 @@ export interface OfflineController {
   discardConflict(id: number): Promise<void>;
 }
 
-export interface PageClient {
+export interface OAuthOptions {
+  mode: "oauth";
+  clientName?: string;
+  redirectUri?: string;
+  scope?: string;
+  storage?: Storage | null;
+  storageKey?: string;
+  location?: Location;
+  history?: History;
+}
+
+export interface OAuthController {
+  isSignedIn(): boolean;
+  token(): string | null;
+  signIn(options?: { redirectUri?: string; redirect?: boolean }): Promise<{ url: string; state: string }>;
+  handleCallback(callbackUrl?: string): Promise<Record<string, unknown> | null>;
+  refresh(): Promise<string | null>;
+  signOut(): Promise<void>;
+}
+
+export interface CollectionClient<T extends Resource = Resource, P extends string = string> {
+  name: string;
+  list(options?: ListOptions<T>): Promise<ListResult<T>>;
+  listAll(options?: ListAllOptions<T>): Promise<T[]>;
+  iterate(options?: ListAllOptions<T>): AsyncGenerator<T, void, unknown>;
+  get(pathOrId: P | string): Promise<T>;
+  batchGet(pathsOrIds: (P | string)[]): Promise<T[]>;
+  create(body: Record<string, unknown>, options?: { id?: string }): Promise<T>;
+  update(pathOrId: P | string, patch: Record<string, unknown>, options?: { etag?: string }): Promise<T>;
+  mutate(
+    pathOrId: P | string,
+    updater: (current: T) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
+    options?: { maxRetries?: number },
+  ): Promise<T>;
+  delete(pathOrId: P | string, options?: { etag?: string }): Promise<T>;
+  undelete(pathOrId: P | string, options?: { etag?: string }): Promise<T>;
+  revisions(pathOrId: P | string): Promise<ListResult<unknown>>;
+  watch(onChange: (change: ChangeEvent<T>) => void | Promise<void>, options?: WatchOptions): () => void;
+}
+
+type PathToRecord<Schema extends Record<string, Resource>, P extends string> =
+  P extends `${infer Coll}/${string}`
+    ? Coll extends keyof Schema
+      ? Schema[Coll]
+      : Resource
+    : Resource;
+
+export interface HomesteadClient<Schema extends Record<string, Resource> = Record<string, Resource>> {
   /** The hub's origin, e.g. http://localhost:8787. */
   hub: string;
   token(): string;
+  /** OAuth 2.1 PKCE controller when created with `auth: { mode: "oauth" }`, otherwise `null`. */
+  auth: OAuthController | null;
   me(): Promise<{ principal: string; role?: string; acting_for?: string; scopes?: string[] }>;
   /** Returns household info such as `display_name`. */
   info(): Promise<HomesteadInfo>;
   /** Returns live collection schemas visible in this Homestead. */
   types(): Promise<ListResult<CollectionSchema>>;
+  /** Returns the live AEP-compliant OpenAPI 3.1 document (`GET /v1/openapi.json`). */
+  openapi(): Promise<Record<string, unknown>>;
+  /** Global SQLite FTS5 search across permitted collections (`GET /v1/search`). */
+  search(query: string, options?: SearchOptions): Promise<SearchHit[]>;
+  /** Returns a strongly-typed AEP collection handle. */
+  collection<K extends keyof Schema & string>(name: K): CollectionClient<Schema[K], `${K}/${string}`>;
+  collection<T extends Resource = Resource>(name: string): CollectionClient<T, string>;
+  /** Polymorphic AEP-122 path shortcuts. */
+  get<P extends string>(path: P): Promise<PathToRecord<Schema, P>>;
+  update<P extends string>(path: P, patch: Record<string, unknown>, options?: { etag?: string }): Promise<PathToRecord<Schema, P>>;
+  mutate<P extends string>(
+    path: P,
+    updater: (current: PathToRecord<Schema, P>) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
+    options?: { maxRetries?: number },
+  ): Promise<PathToRecord<Schema, P>>;
+  delete<P extends string>(path: P, options?: { etag?: string }): Promise<PathToRecord<Schema, P>>;
+  undelete<P extends string>(path: P, options?: { etag?: string }): Promise<PathToRecord<Schema, P>>;
+  revisions(path: string): Promise<ListResult<unknown>>;
   /** Offline cache & queued-mutation sync state. */
   offline: OfflineController;
   /** Runs a handler marked "from_pages" for the signed-in person. */
@@ -306,8 +428,16 @@ export interface PageClient {
     update(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
   };
   records: Records<Promise<unknown>> & {
-    listAll<T = Resource>(collection: string, options?: ListAllOptions): Promise<T[]>;
-    undelete(path: string): Promise<Resource>;
+    listAll<T = Resource>(collection: string, options?: ListAllOptions<T>): Promise<T[]>;
+    iterate<T = Resource>(collection: string, options?: ListAllOptions<T>): AsyncGenerator<T, void, unknown>;
+    batchGet<T = Resource>(collection: string, paths: string[]): Promise<T[]>;
+    mutate<T = Resource>(
+      path: string,
+      updater: (current: T) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
+      options?: { maxRetries?: number },
+    ): Promise<T>;
+    delete(path: string, options?: { etag?: string }): Promise<Resource>;
+    undelete(path: string, options?: { etag?: string }): Promise<Resource>;
     revisions(path: string): Promise<ListResult<unknown>>;
     /** Long-polls `/v1/changes` for updates to `collection` (or `"*"` for all). Returns `unsubscribe()`. */
     watch<T = Resource>(
@@ -317,16 +447,16 @@ export interface PageClient {
     ): () => void;
   };
   blobs: {
-    get(path: string): Promise<Blob>;
-    /** A URL for <img src>, signed with this page's token. */
-    url(path: string): string;
+    get(path: BlobPath | string): Promise<Blob>;
+    /** A URL for <img src>, signed with this client's token. */
+    url(path: BlobPath | string): string;
     upload(file: File | globalThis.Blob, options?: { owner?: string }): Promise<Blob>;
-    download(path: string): Promise<globalThis.Blob>;
-    downloadText(path: string): Promise<string>;
+    download(path: BlobPath | string): Promise<globalThis.Blob>;
+    downloadText(path: BlobPath | string): Promise<string>;
     /** Extracts safe PDF/text metadata and preview text for a stored blob. */
-    inspect(path: string): Promise<Record<string, unknown>>;
-    reprocess(path: string): Promise<Record<string, unknown>>;
-    delete(path: string): Promise<Record<string, unknown>>;
+    inspect(path: BlobPath | string): Promise<Record<string, unknown>>;
+    reprocess(path: BlobPath | string): Promise<Record<string, unknown>>;
+    delete(path: BlobPath | string): Promise<Record<string, unknown>>;
   };
   surfaces: {
     /** Publishes or updates a declared surface. */
@@ -344,8 +474,31 @@ export interface PageClient {
   };
 }
 
-/** Signs the page in, redirecting through the hub if it needs a token. */
-export function connect(options?: {
+export type PageClient<Schema extends Record<string, Resource> = Record<string, Resource>> = HomesteadClient<Schema>;
+
+export interface CreateClientOptions {
+  /** Base URL of your Homestead hub, e.g. `http://localhost:8787` or `https://ellis.example.com`. */
+  url: string;
+  /** Static Bearer token or async token getter. */
+  token?: string | (() => string | null | Promise<string | null>);
+  /** Optional OAuth 2.1 + PKCE S256 browser/mobile sign-in controller. */
+  auth?: OAuthOptions;
+  /** Optional app ID when calling `handlers.run` / `state` / `surfaces`. */
+  app?: string;
+  fetch?: typeof fetch;
+  /** Enable offline cache & mutation queue (default false for standalone clients). */
+  offline?: boolean;
+  offlineStore?: unknown;
+  offlineDbName?: string;
+}
+
+/** Creates a standalone AEP-native Homestead client for external apps, scripts, or servers. */
+export function createClient<Schema extends Record<string, Resource> = Record<string, Resource>>(
+  options: CreateClientOptions,
+): HomesteadClient<Schema>;
+
+/** Signs a bundled app page in, redirecting through the hub if it needs a token. */
+export function connect<Schema extends Record<string, Resource> = Record<string, Resource>>(options?: {
   token?: string;
   fetch?: typeof fetch;
   location?: Location;
@@ -354,7 +507,20 @@ export function connect(options?: {
   nav?: boolean;
   offline?: boolean;
   offlineStore?: unknown;
-}): Promise<PageClient>;
+}): Promise<PageClient<Schema>>;
+
+export const cel: {
+  field<V = unknown>(path: string): CelField<V>;
+  proxy<T = Record<string, unknown>>(): CelBuilder<T>;
+  timestamp(value: Date | string): CelTimestamp;
+  expr(raw: string): CelExpr;
+  and(...exprs: (CelExpr | string)[]): CelExpr;
+  or(...exprs: (CelExpr | string)[]): CelExpr;
+  not(expr: CelExpr | string): CelExpr;
+};
+
+/** Evaluates a Homestead AEP-160 CEL filter string against an in-memory record. */
+export function evaluateCel(filter: string | CelExpr, record: Record<string, unknown>): boolean;
 
 export function createMemoryOfflineStore(): unknown;
 

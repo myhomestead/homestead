@@ -468,6 +468,17 @@ async fn cli_ops_cover_status_apps_pull_invite_search_and_query() {
         let qr = homestead_cli::ops::render_terminal_qr(link).unwrap();
         assert!(qr.contains('█') && qr.lines().count() > 10);
 
+        // 4b. Fetch live TypeScript definitions and AEP OpenAPI 3.1 spec via CLI client.
+        let dts = c.call_text("GET", "v1/types:typescript").unwrap();
+        assert!(dts.contains("export type GroceryItemPath = ResourcePath<\"grocery_items\">;"));
+        assert!(dts.contains("export interface CollectionPathMap {"));
+        let openapi = c.call("GET", "v1/openapi.json", None).unwrap();
+        assert_eq!(openapi["openapi"], "3.1.0");
+        assert_eq!(
+            openapi["components"]["schemas"]["GroceryItem"]["x-aep-resource"]["plural"],
+            "grocery_items"
+        );
+
         // 5. Undo & uninstall app cleanly.
         let undo = homestead_cli::ops::undo_app_changes(&c, "grocery-list", None).unwrap();
         assert!(undo.is_object());

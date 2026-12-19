@@ -45,7 +45,7 @@ function takeFragment() {
 }
 
 function ConsoleRouter() {
-  const { homestead, me, hash, navigate, refreshHomestead, refreshSession, signOut } = useHomestead();
+  const { homestead, capabilities, me, hash, navigate, refreshHomestead, refreshSession, signOut } = useHomestead();
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState("");
   const [frag, setFrag] = useState<{
@@ -171,28 +171,33 @@ function ConsoleRouter() {
     );
   }
 
-  // Everyone (including admins) lands on the User Home Screen at #/
+  const hasApps = capabilities.features.apps;
+
+  // In Homestead edition, everyone lands on the User Home Screen at #/.
+  // In standalone Homebase edition, admins land directly in Data Explorer.
   if (path === "/") {
-    return <HomeScreenView />;
+    return hasApps ? <HomeScreenView /> : <ConsoleShell><DataExplorerView /></ConsoleShell>;
   }
 
   let content = (
     <div className="space-y-2 py-8">
       <h1 className="text-2xl font-semibold">Not found</h1>
       <p className="flex flex-wrap gap-4 text-sm text-muted-foreground">
-        <a href="#/" className="text-primary underline underline-offset-4">
-          Go to Home Screen
+        <a href={hasApps ? "#/" : "#/data"} className="text-primary underline underline-offset-4">
+          {hasApps ? "Go to Home Screen" : "Go to Data Explorer"}
         </a>
-        <a href="#/admin" className="text-primary underline underline-offset-4">
-          Go to Admin Home
-        </a>
+        {hasApps && (
+          <a href="#/admin" className="text-primary underline underline-offset-4">
+            Go to Admin Home
+          </a>
+        )}
       </p>
     </div>
   );
 
   let m: RegExpMatchArray | null;
   if (path === "/admin" || path === "/welcome" || path.startsWith("/welcome?")) {
-    content = <HomeView />;
+    content = hasApps ? <HomeView /> : <DataExplorerView />;
   } else if (path === "/data") {
     content = <DataExplorerView />;
   } else if ((m = path.match(/^\/c\/([a-z_-]+)$/))) {
