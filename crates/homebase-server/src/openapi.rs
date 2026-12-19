@@ -97,6 +97,20 @@ fn problem_response(description: &str) -> Value {
     })
 }
 
+fn accepted_operation_response() -> Value {
+    json!({
+        "description": "Staged as a Proposal awaiting human review (AEP-151 Long-Running Operation).",
+        "headers": {
+            "Location": { "schema": { "type": "string" } }
+        },
+        "content": {
+            "application/json": {
+                "schema": { "$ref": "#/components/schemas/Operation" }
+            }
+        }
+    })
+}
+
 /// Builds a live AEP-compliant OpenAPI 3.1 JSON document for `collections`.
 pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Collection]) -> Value {
     let mut schemas = Map::new();
@@ -227,6 +241,92 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         }),
     );
 
+    schemas.insert(
+        "Operation".into(),
+        json!({
+            "type": "object",
+            "description": "AEP-151 Long-Running Operation tracking a pending or decided Proposal.",
+            "x-aep-resource": {
+                "type": "homestead.local/operation",
+                "singular": "operation",
+                "plural": "operations",
+                "patterns": ["operations/{operation_id}"]
+            },
+            "properties": {
+                "path": { "type": "string", "readOnly": true },
+                "id": { "type": "string", "readOnly": true },
+                "done": { "type": "boolean" },
+                "metadata": { "type": "object" },
+                "response": { "type": "object" },
+                "error": { "$ref": "#/components/schemas/ProblemDetails" }
+            },
+            "required": ["path", "id", "done", "metadata"]
+        }),
+    );
+
+    schemas.insert(
+        "ProposalChange".into(),
+        json!({
+            "type": "object",
+            "description": "One atomic mutation inside a Proposal (record_create, record_update, record_delete, record_undelete, link_create, link_delete, schema_create, schema_update, schema_delete, blob_delete).",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "record_create",
+                        "record_update",
+                        "record_delete",
+                        "record_undelete",
+                        "link_create",
+                        "link_delete",
+                        "schema_create",
+                        "schema_update",
+                        "schema_delete",
+                        "blob_delete"
+                    ]
+                }
+            },
+            "required": ["op"],
+            "additionalProperties": true
+        }),
+    );
+
+    schemas.insert(
+        "Proposal".into(),
+        json!({
+            "type": "object",
+            "description": "Human-in-the-loop Proposal staging 1..=100 atomic mutations.",
+            "x-aep-resource": {
+                "type": "homestead.local/proposal",
+                "singular": "proposal",
+                "plural": "proposals",
+                "patterns": ["proposals/{proposal_id}"]
+            },
+            "properties": {
+                "path": { "type": "string", "readOnly": true },
+                "id": { "type": "string", "readOnly": true },
+                "operation": { "type": "string", "readOnly": true },
+                "operation_id": { "type": "string", "readOnly": true },
+                "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled", "expired"] },
+                "title": { "type": "string" },
+                "reason": { "type": "string" },
+                "policy_reason": { "type": "string" },
+                "derived_from": { "type": "array", "items": { "type": "string" } },
+                "changes": { "type": "array", "items": { "$ref": "#/components/schemas/ProposalChange" } },
+                "proposed_by": { "type": "string" },
+                "acting_person": { "type": "string" },
+                "target_owner": { "type": "string" },
+                "decided_by": { "type": "string" },
+                "decision_note": { "type": "string" },
+                "edited_by_approver": { "type": "boolean" },
+                "create_time": { "type": "string", "format": "date-time" },
+                "update_time": { "type": "string", "format": "date-time" },
+                "expire_time": { "type": "string", "format": "date-time" }
+            },
+            "required": ["path", "id", "operation", "status", "changes", "proposed_by", "target_owner", "create_time", "update_time", "expire_time"]
+        }),
+    );
+
     let reserved = [
         "ProblemDetails",
         "Money",
@@ -236,6 +336,9 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         "Link",
         "VerbPolicy",
         "CollectionPolicy",
+        "Operation",
+        "ProposalChange",
+        "Proposal",
     ];
     let mut seen_names: HashSet<String> = reserved.iter().map(|s| (*s).to_string()).collect();
 
@@ -403,6 +506,9 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                             }
                         }
                     },
+                    "x-aep-long-running-operation": {
+                        "response": { "$ref": schema_ref }
+                    },
                     "responses": {
                         "200": {
                             "description": format!("Created {singular}."),
@@ -413,6 +519,7 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                                 "application/json": { "schema": { "$ref": schema_ref } }
                             }
                         },
+                        "202": accepted_operation_response(),
                         "400": problem_response("Validation error"),
                         "409": problem_response("Resource ID already exists")
                     }
@@ -512,12 +619,16 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                             "application/merge-patch+json": { "schema": { "$ref": input_ref } }
                         }
                     },
+                    "x-aep-long-running-operation": {
+                        "response": { "$ref": schema_ref }
+                    },
                     "responses": {
                         "200": {
                             "description": format!("Updated {singular}."),
                             "headers": { "ETag": { "schema": { "type": "string" } } },
                             "content": { "application/json": { "schema": { "$ref": schema_ref } } }
                         },
+                        "202": accepted_operation_response(),
                         "412": problem_response("ETag precondition failed")
                     }
                 },
@@ -528,11 +639,15 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                     "parameters": [
                         { "name": "If-Match", "in": "header", "description": "Optional ETag precondition (AEP-154).", "schema": { "type": "string" } }
                     ],
+                    "x-aep-long-running-operation": {
+                        "response": { "$ref": schema_ref }
+                    },
                     "responses": {
                         "200": {
                             "description": format!("Soft-deleted {singular}."),
                             "content": { "application/json": { "schema": { "$ref": schema_ref } } }
                         },
+                        "202": accepted_operation_response(),
                         "404": problem_response("Not found"),
                         "412": problem_response("ETag precondition failed")
                     }
@@ -551,11 +666,15 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                     "operationId": format!("undelete_{singular}"),
                     "summary": format!("Restore a soft-deleted {singular}"),
                     "tags": [coll.name],
+                    "x-aep-long-running-operation": {
+                        "response": { "$ref": schema_ref }
+                    },
                     "responses": {
                         "200": {
                             "description": format!("Restored {singular}."),
                             "content": { "application/json": { "schema": { "$ref": schema_ref } } }
                         },
+                        "202": accepted_operation_response(),
                         "404": problem_response("Not found")
                     }
                 }
@@ -640,6 +759,224 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                 ],
                 "responses": {
                     "200": { "description": "Change events and next_cursor." }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/operations".into(),
+        json!({
+            "get": {
+                "operationId": "list_operations",
+                "summary": "List AEP-151 Long-Running Operations visible to the caller",
+                "tags": ["operations"],
+                "parameters": [
+                    { "name": "done", "in": "query", "schema": { "type": "boolean" } },
+                    { "name": "max_page_size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Operations list.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/Operation" } }
+                                    },
+                                    "required": ["results"]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/operations/{operation_id}".into(),
+        json!({
+            "parameters": [
+                { "name": "operation_id", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "get": {
+                "operationId": "get_operation",
+                "summary": "Get an AEP-151 Operation",
+                "tags": ["operations"],
+                "responses": {
+                    "200": {
+                        "description": "Operation state.",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Operation" } } }
+                    },
+                    "404": problem_response("Not found")
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/operations/{operation_id}:cancel".into(),
+        json!({
+            "parameters": [
+                { "name": "operation_id", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "post": {
+                "operationId": "cancel_operation",
+                "summary": "Cancel an in-progress Operation and its linked Proposal",
+                "tags": ["operations"],
+                "responses": {
+                    "200": {
+                        "description": "Cancelled operation.",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Operation" } } }
+                    },
+                    "404": problem_response("Not found"),
+                    "412": problem_response("Operation is already done")
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/proposals".into(),
+        json!({
+            "get": {
+                "operationId": "list_proposals",
+                "summary": "List Proposals visible to the caller",
+                "tags": ["proposals"],
+                "parameters": [
+                    { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled", "expired"] } },
+                    { "name": "max_page_size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Proposals list.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/Proposal" } }
+                                    },
+                                    "required": ["results"]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "operationId": "create_proposal",
+                "summary": "Submit an explicit multi-op atomic Proposal",
+                "tags": ["proposals"],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string" },
+                                    "reason": { "type": "string" },
+                                    "derived_from": { "type": "array", "items": { "type": "string" } },
+                                    "changes": { "type": "array", "items": { "$ref": "#/components/schemas/ProposalChange" }, "minItems": 1, "maxItems": 100 }
+                                },
+                                "required": ["changes"]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "202": accepted_operation_response(),
+                    "400": problem_response("Invalid proposal or mixed owners"),
+                    "403": problem_response("Permission denied"),
+                    "429": problem_response("Pending proposal limit reached (50)")
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/proposals/{proposal_id}".into(),
+        json!({
+            "parameters": [
+                { "name": "proposal_id", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "get": {
+                "operationId": "get_proposal",
+                "summary": "Get a Proposal with live current snapshots of targeted records",
+                "tags": ["proposals"],
+                "responses": {
+                    "200": {
+                        "description": "Proposal detail.",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Proposal" } } }
+                    },
+                    "404": problem_response("Not found")
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/proposals/{proposal_id}:approve".into(),
+        json!({
+            "parameters": [
+                { "name": "proposal_id", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "post": {
+                "operationId": "approve_proposal",
+                "summary": "Approve a pending Proposal and apply all changes atomically (human only)",
+                "tags": ["proposals"],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "edits": { "type": "array", "items": { "$ref": "#/components/schemas/ProposalChange" } },
+                                    "note": { "type": "string" },
+                                    "force": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Approved proposal and completed Operation." },
+                    "403": problem_response("Only authorized signed-in people can approve proposals"),
+                    "412": problem_response("Proposal is not pending or base_etag conflict")
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/proposals/{proposal_id}:reject".into(),
+        json!({
+            "parameters": [
+                { "name": "proposal_id", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "post": {
+                "operationId": "reject_proposal",
+                "summary": "Reject a pending Proposal and complete its linked Operation with an error (human only)",
+                "tags": ["proposals"],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "reason": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Rejected proposal and completed Operation." },
+                    "403": problem_response("Only authorized signed-in people can reject proposals"),
+                    "412": problem_response("Proposal is not pending")
                 }
             }
         }),

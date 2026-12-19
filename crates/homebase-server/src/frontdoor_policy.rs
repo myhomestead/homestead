@@ -555,6 +555,8 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 | "/v1/changes"
                 | "/v1/blobs"
                 | "/v1/links"
+                | "/v1/operations"
+                | "/v1/proposals"
                 | "/v1/ai/capabilities"
                 | "/v1/agent-connections"
                 | "/v1/homestead:connectCode"
@@ -564,6 +566,25 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
     }
     if matches!(*method, Method::POST | Method::DELETE) && path == "/v1/links" {
         return true;
+    }
+    if *method == Method::POST && path == "/v1/proposals" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/v1/operations/") {
+        if !rest.is_empty() && !rest.contains('/') {
+            if *method == Method::GET && !rest.contains(':') {
+                return true;
+            }
+            if *method == Method::POST && rest.ends_with(":cancel") {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/v1/proposals/") {
+        if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') && *method == Method::GET
+        {
+            return true;
+        }
     }
     if *method == Method::POST && matches!(path, "/v1/blobs" | "/v1/ai:generate") {
         return true;

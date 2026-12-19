@@ -3,11 +3,12 @@
 
 use homestead_core::access::{app_allows_record_verb, RecordVerb, VisibilityFilter};
 use homestead_core::{
-    Access, ActorContext, Decision, Error, ListParams, ListResult, Principal, Resource, Result,
-    Revision, Role,
+    Access, ActorContext, CreateProposalInput, Decision, Error, ListParams, ListResult, Principal,
+    ProposalChange, Resource, Result, Revision, Role,
 };
 use serde_json::{Map, Value};
 
+use crate::proposals::MutationOutcome;
 use crate::Hub;
 
 fn check_app_scope(who: &Principal, collection: &str, verb: RecordVerb) -> Result<()> {
@@ -114,7 +115,7 @@ fn visible_raw(
     visible_raw_with_actor(hub, who, None, collection, id, verb, None)
 }
 
-fn visible_raw_with_actor(
+fn visible_raw_decision(
     hub: &Hub,
     who: &Principal,
     actor_override: Option<&ActorContext>,
@@ -122,7 +123,7 @@ fn visible_raw_with_actor(
     id: &str,
     verb: RecordVerb,
     input: Option<&Value>,
-) -> Result<Resource> {
+) -> Result<(Resource, Decision)> {
     check_app_scope(who, collection, RecordVerb::Read)?;
     check_people_write_guard(who, collection, verb)?;
     let res = hub.store.get(collection, id)?;
@@ -141,18 +142,33 @@ fn visible_raw_with_actor(
     if !read_decision.is_allow() {
         return Err(Error::NotFound(format!("{collection}/{id} not found")));
     }
-    if verb != RecordVerb::Read {
-        let verb_decision = hub.store.evaluate_record_policy(
-            who,
-            actor_override,
-            collection,
-            collection,
-            &res,
-            verb,
-            input,
-        )?;
-        decision_to_result(who, collection, verb_decision)?;
+    if verb == RecordVerb::Read {
+        return Ok((res, Decision::Allow));
     }
+    let verb_decision = hub.store.evaluate_record_policy(
+        who,
+        actor_override,
+        collection,
+        collection,
+        &res,
+        verb,
+        input,
+    )?;
+    Ok((res, verb_decision))
+}
+
+fn visible_raw_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: &str,
+    verb: RecordVerb,
+    input: Option<&Value>,
+) -> Result<Resource> {
+    let (res, decision) =
+        visible_raw_decision(hub, who, actor_override, collection, id, verb, input)?;
+    decision_to_result(who, collection, decision)?;
     Ok(res)
 }
 
@@ -361,6 +377,81 @@ pub fn create_with_actor(
     create_inner(hub, who, Some(actor), collection, id, body, None, 0)
 }
 
+pub fn create_or_propose(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: Option<&str>,
+    body: Value,
+) -> Result<MutationOutcome<Resource>> {
+    let owner = body
+        .get("owner")
+        .and_then(Value::as_str)
+        .unwrap_or("household")
+        .to_string();
+    check_people_write_guard(who, collection, RecordVerb::Create)?;
+    if !who.can_see_owner(&owner) {
+        return Err(Error::PermissionDenied(format!(
+            "{} can't write records owned by \"{owner}\"",
+            who.path()
+        )));
+    }
+    who.check_ext(&body)?;
+    let decision = hub.store.evaluate_create_policy(
+        who,
+        actor_override,
+        collection,
+        collection,
+        &owner,
+        &body,
+    )?;
+    match decision {
+        Decision::Allow => {
+            let res = hub.store.create_as(
+                collection,
+                id,
+                body,
+                &who.path(),
+                who.acting_person().as_deref(),
+            )?;
+            note(hub, who, collection, true);
+            maybe_index_embedding(hub, who, &res);
+            #[cfg(feature = "apps")]
+            hub.runtime
+                .record_changed_at_depth(hub, "create", &res, who, 0);
+            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+        }
+        Decision::RequireProposal { reason } => {
+            let actor = match actor_override {
+                Some(a) => a.clone(),
+                None => hub.store.actor_context(who)?,
+            };
+            let (_, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![ProposalChange::RecordCreate {
+                        collection: collection.to_string(),
+                        id: id.map(str::to_string),
+                        body,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(MutationOutcome::Pending(op))
+        }
+        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+            "{} can't access {collection}: {reason}",
+            who.path()
+        ))),
+    }
+}
+
 pub fn create_with_version_and_depth(
     hub: &Hub,
     who: &Principal,
@@ -457,6 +548,10 @@ fn embedding_text_for(res: &Resource) -> String {
     }
 }
 
+pub(crate) fn maybe_index_embedding_pub(hub: &Hub, who: &Principal, res: &Resource) {
+    maybe_index_embedding(hub, who, res);
+}
+
 fn maybe_index_embedding(hub: &Hub, who: &Principal, res: &Resource) {
     let text = embedding_text_for(res);
     if text.is_empty() {
@@ -510,6 +605,91 @@ pub fn update_with_actor(
     if_match: Option<&str>,
 ) -> Result<Resource> {
     update_inner(hub, who, Some(actor), collection, id, patch, if_match, None, 0)
+}
+
+pub fn update_or_propose(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: &str,
+    patch: Value,
+    if_match: Option<&str>,
+) -> Result<MutationOutcome<Resource>> {
+    let only_ext = patch
+        .as_object()
+        .is_some_and(|o| o.keys().all(|k| k == "ext"));
+    let verb = if only_ext {
+        RecordVerb::Extend
+    } else {
+        RecordVerb::Update
+    };
+    let (existing, decision) = visible_raw_decision(
+        hub,
+        who,
+        actor_override,
+        collection,
+        id,
+        verb,
+        Some(&patch),
+    )?;
+    who.check_ext(&patch)?;
+    if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
+        if !who.can_see_owner(owner) {
+            return Err(Error::PermissionDenied(format!(
+                "{} can't assign owner \"{owner}\"",
+                who.path()
+            )));
+        }
+    }
+    match decision {
+        Decision::Allow => {
+            let res = hub.store.update_as(
+                collection,
+                id,
+                patch,
+                if_match,
+                &who.path(),
+                who.acting_person().as_deref(),
+            )?;
+            note(hub, who, collection, true);
+            maybe_index_embedding(hub, who, &res);
+            #[cfg(feature = "apps")]
+            hub.runtime
+                .record_changed_at_depth(hub, "update", &res, who, 0);
+            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+        }
+        Decision::RequireProposal { reason } => {
+            let actor = match actor_override {
+                Some(a) => a.clone(),
+                None => hub.store.actor_context(who)?,
+            };
+            let base_etag = if_match
+                .map(str::to_string)
+                .or_else(|| Some(existing.etag()));
+            let (_, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![ProposalChange::RecordUpdate {
+                        path: existing.path(),
+                        patch,
+                        base_etag,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(MutationOutcome::Pending(op))
+        }
+        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+            "{} can't access {collection}: {reason}",
+            who.path()
+        ))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -615,6 +795,134 @@ pub fn delete_with_actor(
     if_match: Option<&str>,
 ) -> Result<Resource> {
     delete_inner(hub, who, Some(actor), collection, id, if_match, None, 0)
+}
+
+pub fn delete_or_propose(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> Result<MutationOutcome<Resource>> {
+    let (existing, decision) = visible_raw_decision(
+        hub,
+        who,
+        actor_override,
+        collection,
+        id,
+        RecordVerb::Delete,
+        None,
+    )?;
+    match decision {
+        Decision::Allow => {
+            let res = hub.store.delete_as(
+                collection,
+                id,
+                if_match,
+                &who.path(),
+                who.acting_person().as_deref(),
+            )?;
+            note(hub, who, collection, true);
+            #[cfg(feature = "apps")]
+            hub.runtime
+                .record_changed_at_depth(hub, "delete", &res, who, 0);
+            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+        }
+        Decision::RequireProposal { reason } => {
+            let actor = match actor_override {
+                Some(a) => a.clone(),
+                None => hub.store.actor_context(who)?,
+            };
+            let base_etag = if_match
+                .map(str::to_string)
+                .or_else(|| Some(existing.etag()));
+            let (_, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![ProposalChange::RecordDelete {
+                        path: existing.path(),
+                        base_etag,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(MutationOutcome::Pending(op))
+        }
+        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+            "{} can't access {collection}: {reason}",
+            who.path()
+        ))),
+    }
+}
+
+pub fn undelete_or_propose(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> Result<MutationOutcome<Resource>> {
+    let (existing, decision) = visible_raw_decision(
+        hub,
+        who,
+        actor_override,
+        collection,
+        id,
+        RecordVerb::Delete,
+        None,
+    )?;
+    match decision {
+        Decision::Allow => {
+            let res = hub.store.undelete_as(
+                collection,
+                id,
+                if_match,
+                &who.path(),
+                who.acting_person().as_deref(),
+            )?;
+            note(hub, who, collection, true);
+            #[cfg(feature = "apps")]
+            hub.runtime
+                .record_changed_at_depth(hub, "create", &res, who, 0);
+            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+        }
+        Decision::RequireProposal { reason } => {
+            let actor = match actor_override {
+                Some(a) => a.clone(),
+                None => hub.store.actor_context(who)?,
+            };
+            let base_etag = if_match
+                .map(str::to_string)
+                .or_else(|| Some(existing.etag()));
+            let (_, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![ProposalChange::RecordUndelete {
+                        path: existing.path(),
+                        base_etag,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(MutationOutcome::Pending(op))
+        }
+        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+            "{} can't access {collection}: {reason}",
+            who.path()
+        ))),
+    }
 }
 
 pub fn delete_with_version_and_depth(
@@ -737,6 +1045,226 @@ pub fn revisions_with_version(
         }
     }
     Ok(revisions)
+}
+
+fn link_record_decision(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    record: Option<&Resource>,
+) -> Result<Decision> {
+    if check_people_write_guard(who, collection, RecordVerb::Update).is_err() {
+        return Ok(Decision::deny("cannot change people"));
+    }
+    match record {
+        Some(rec) => {
+            let upd = hub.store.evaluate_record_policy(
+                who,
+                actor_override,
+                collection,
+                collection,
+                rec,
+                RecordVerb::Update,
+                None,
+            )?;
+            let ext = hub.store.evaluate_record_policy(
+                who,
+                actor_override,
+                collection,
+                collection,
+                rec,
+                RecordVerb::Extend,
+                None,
+            )?;
+            Ok(match (&upd, &ext) {
+                (Decision::Allow, _) | (_, Decision::Allow) => Decision::Allow,
+                (Decision::RequireProposal { .. }, _) => upd,
+                (_, Decision::RequireProposal { .. }) => ext,
+                _ => upd,
+            })
+        }
+        None => {
+            let ok = who.is_admin()
+                || matches!(
+                    who,
+                    Principal::App {
+                        scopes,
+                        person: None,
+                        ..
+                    } if app_allows_record_verb(scopes, collection, RecordVerb::Update)
+                        || app_allows_record_verb(scopes, collection, RecordVerb::Extend)
+                );
+            if ok {
+                Ok(Decision::Allow)
+            } else {
+                Ok(Decision::deny("missing link write permission"))
+            }
+        }
+    }
+}
+
+/// Creates a cross-record link immediately or stages a proposal (`202 Accepted`)
+/// when scopes or collection rules require proposal approval.
+pub fn link_create_or_propose(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    from_path: &str,
+    relation: &str,
+    to_path: &str,
+) -> Result<MutationOutcome<Value>> {
+    if relation.trim().is_empty() {
+        return Err(Error::invalid("relation must not be empty"));
+    }
+    let (from_coll, from_id) = split_path(from_path)?;
+    let (to_coll, to_id) = split_path(to_path)?;
+
+    let from_rec = visible_raw(hub, who, from_coll, from_id, RecordVerb::Read)?;
+    let to_rec = visible_raw(hub, who, to_coll, to_id, RecordVerb::Read)?;
+    let d_from = link_record_decision(hub, who, actor_override, from_coll, Some(&from_rec))?;
+    let d_to = link_record_decision(hub, who, actor_override, to_coll, Some(&to_rec))?;
+    let best = match (&d_from, &d_to) {
+        (Decision::Allow, _) | (_, Decision::Allow) => Decision::Allow,
+        (Decision::RequireProposal { .. }, _) => d_from,
+        (_, Decision::RequireProposal { .. }) => d_to,
+        _ => d_from,
+    };
+
+    let canonical_from = format!("{from_coll}/{from_id}");
+    let canonical_to = format!("{to_coll}/{to_id}");
+    match best {
+        Decision::Allow => {
+            hub.store
+                .link(&canonical_from, relation, &canonical_to, &who.path())?;
+            note(hub, who, from_coll, true);
+            Ok(MutationOutcome::Immediate(serde_json::json!({
+                "from_path": canonical_from,
+                "relation": relation,
+                "to_path": canonical_to,
+            })))
+        }
+        Decision::RequireProposal { reason } => {
+            let actor = match actor_override {
+                Some(a) => a.clone(),
+                None => hub.store.actor_context(who)?,
+            };
+            let (_, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![ProposalChange::LinkCreate {
+                        from_path: canonical_from,
+                        relation: relation.to_string(),
+                        to_path: canonical_to,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(MutationOutcome::Pending(op))
+        }
+        Decision::Deny { .. } => Err(Error::PermissionDenied(format!(
+            "{} needs write or extend permission on \"{from_coll}\" or \"{to_coll}\" to create links",
+            who.path()
+        ))),
+    }
+}
+
+/// Deletes a cross-record link immediately or stages a proposal (`202 Accepted`).
+pub fn link_delete_or_propose(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    from_path: &str,
+    relation: &str,
+    to_path: &str,
+) -> Result<MutationOutcome<Value>> {
+    if relation.trim().is_empty() {
+        return Err(Error::invalid("relation must not be empty"));
+    }
+    let (from_coll, from_id) = split_path(from_path)?;
+    let (to_coll, to_id) = split_path(to_path)?;
+
+    check_app_scope(who, from_coll, RecordVerb::Read)?;
+    check_app_scope(who, to_coll, RecordVerb::Read)?;
+    let mut from_rec_opt = None;
+    let mut to_rec_opt = None;
+    for (idx, (coll, id)) in [(from_coll, from_id), (to_coll, to_id)]
+        .into_iter()
+        .enumerate()
+    {
+        if let Ok(rec) = hub.store.get(coll, id) {
+            if !who.can_see_owner(&rec.owner) {
+                return Err(Error::NotFound(format!("{coll}/{id} not found")));
+            }
+            if !hub
+                .store
+                .authorize_record(who, coll, coll, &rec, RecordVerb::Read)?
+            {
+                return Err(Error::NotFound(format!("{coll}/{id} not found")));
+            }
+            if idx == 0 {
+                from_rec_opt = Some(rec);
+            } else {
+                to_rec_opt = Some(rec);
+            }
+        }
+    }
+    let d_from = link_record_decision(hub, who, actor_override, from_coll, from_rec_opt.as_ref())?;
+    let d_to = link_record_decision(hub, who, actor_override, to_coll, to_rec_opt.as_ref())?;
+    let best = match (&d_from, &d_to) {
+        (Decision::Allow, _) | (_, Decision::Allow) => Decision::Allow,
+        (Decision::RequireProposal { .. }, _) => d_from,
+        (_, Decision::RequireProposal { .. }) => d_to,
+        _ => d_from,
+    };
+
+    let canonical_from = format!("{from_coll}/{from_id}");
+    let canonical_to = format!("{to_coll}/{to_id}");
+    match best {
+        Decision::Allow => {
+            hub.store
+                .unlink(&canonical_from, relation, &canonical_to)?;
+            note(hub, who, from_coll, true);
+            Ok(MutationOutcome::Immediate(serde_json::json!({
+                "deleted": true,
+                "from_path": canonical_from,
+                "relation": relation,
+                "to_path": canonical_to,
+            })))
+        }
+        Decision::RequireProposal { reason } => {
+            let actor = match actor_override {
+                Some(a) => a.clone(),
+                None => hub.store.actor_context(who)?,
+            };
+            let (_, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![ProposalChange::LinkDelete {
+                        from_path: canonical_from,
+                        relation: relation.to_string(),
+                        to_path: canonical_to,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(MutationOutcome::Pending(op))
+        }
+        Decision::Deny { .. } => Err(Error::PermissionDenied(format!(
+            "{} needs write or extend permission on \"{from_coll}\" or \"{to_coll}\" to delete links",
+            who.path()
+        ))),
+    }
 }
 
 fn can_mutate_link_record(

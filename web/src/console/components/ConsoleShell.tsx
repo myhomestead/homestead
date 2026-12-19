@@ -5,6 +5,7 @@ import {
   Database,
   DoorOpen,
   Home,
+  Inbox,
   KeyRound,
   LayoutDashboard,
   LayoutGrid,
@@ -68,6 +69,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         ]
       : []),
     { href: "#/data", label: "Data", icon: Database },
+    { href: "#/inbox", label: "Review Inbox", icon: Inbox, badge: badges.proposals },
     ...(!hasApps ? [{ href: "#/tokens", label: "API Tokens", icon: KeyRound }] : []),
     { href: "#/people", label: hasApps ? "People & Invites" : "People & Access", icon: Users },
     { href: "#/ai", label: "AI & MCP", icon: Bot },
@@ -136,7 +138,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
 
       <ScrollArea className="flex-1 px-3">
         <nav aria-label="Admin navigation" className="space-y-0.5 pb-4">
-          {navItems.map(({ href, label, icon: Icon }) => {
+          {navItems.map(({ href, label, icon: Icon, badge }: any) => {
             const active = isActive(href);
             return (
               <a
@@ -152,6 +154,11 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
               >
                 <Icon className="size-4 shrink-0" />
                 <span className="truncate">{label}</span>
+                {typeof badge === "number" && badge > 0 && (
+                  <Badge variant="default" className="ml-auto h-5 min-w-5 justify-center px-1.5 text-[11px]">
+                    {badge}
+                  </Badge>
+                )}
               </a>
             );
           })}

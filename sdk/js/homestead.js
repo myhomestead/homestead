@@ -30,6 +30,20 @@ export class HomesteadError extends Error {
   }
 }
 
+/**
+ * Type guard for AEP-151 Long-Running Operations returned on `202 Accepted`
+ * when a mutation requires human approval through Proposals.
+ */
+export function isOperation(val) {
+  return Boolean(
+    val &&
+      typeof val === "object" &&
+      typeof val.path === "string" &&
+      val.path.startsWith("operations/") &&
+      typeof val.done === "boolean",
+  );
+}
+
 // Nested: chores.apps.localhost:8787, chores--sb1.apps.localhost:8787.
 // Flat (behind Cloudflare): chores--ellis.example.com, chores--sb1--ellis.example.com.
 function parseHost(loc) {
@@ -2124,6 +2138,13 @@ function buildClientCore({
     const idParam = opts.id ? `?id=${encodeURIComponent(opts.id)}` : "";
     try {
       const created = await request("POST", `${collection}${idParam}`, body);
+      if (isOperation(created)) {
+        const finalRes = await maybeWaitOperation(created, opts);
+        if (!isOperation(finalRes) && offlineEnabled && offlineStore && finalRes && finalRes.path) {
+          await offlineStore.putRecord(collection, finalRes);
+        }
+        return finalRes;
+      }
       if (offlineEnabled && offlineStore && created && created.path) {
         await offlineStore.putRecord(collection, created);
       }
@@ -2146,6 +2167,13 @@ function buildClientCore({
     }
     try {
       const updated = await request("PATCH", path, patch, opts.etag ? { "if-match": opts.etag } : {});
+      if (isOperation(updated)) {
+        const finalRes = await maybeWaitOperation(updated, opts);
+        if (!isOperation(finalRes) && offlineEnabled && offlineStore && finalRes && finalRes.path) {
+          await offlineStore.putRecord(collectionFromPath(finalRes.path), finalRes);
+        }
+        return finalRes;
+      }
       if (offlineEnabled && offlineStore && updated && updated.path) {
         await offlineStore.putRecord(collectionFromPath(updated.path), updated);
       }
@@ -2166,6 +2194,13 @@ function buildClientCore({
     try {
       const hdrs = opts && opts.etag ? { "if-match": opts.etag } : {};
       const res = await request("DELETE", path, undefined, hdrs);
+      if (isOperation(res)) {
+        const finalRes = await maybeWaitOperation(res, opts);
+        if (!isOperation(finalRes) && offlineEnabled && offlineStore) {
+          await offlineStore.deleteRecord(path);
+        }
+        return finalRes;
+      }
       if (offlineEnabled && offlineStore) {
         await offlineStore.deleteRecord(path);
       }
@@ -2182,6 +2217,13 @@ function buildClientCore({
     try {
       const hdrs = opts && opts.etag ? { "if-match": opts.etag } : {};
       const restored = await request("POST", `${path}:undelete`, undefined, hdrs);
+      if (isOperation(restored)) {
+        const finalRes = await maybeWaitOperation(restored, opts);
+        if (!isOperation(finalRes) && offlineEnabled && offlineStore && finalRes && finalRes.path) {
+          await offlineStore.putRecord(collectionFromPath(finalRes.path), finalRes);
+        }
+        return finalRes;
+      }
       if (offlineEnabled && offlineStore && restored && restored.path) {
         await offlineStore.putRecord(collectionFromPath(restored.path), restored);
       }
@@ -2546,6 +2588,88 @@ function buildClientCore({
 
   const blobPath = (path) => (path.startsWith("blobs/") ? path : `blobs/${path}`);
   const sharePath = (share) => (share.startsWith("shares/") ? share : `shares/${share}`);
+  const operationPath = (pathOrOp) => {
+    const raw = typeof pathOrOp === "string" ? pathOrOp : pathOrOp && pathOrOp.path;
+    if (!raw || typeof raw !== "string") {
+      throw new HomesteadError(400, "Invalid argument", "operation path is required");
+    }
+    return raw.startsWith("operations/") ? raw : `operations/${raw}`;
+  };
+  const proposalPath = (pathOrProp) => {
+    const raw = typeof pathOrProp === "string" ? pathOrProp : pathOrProp && pathOrProp.path;
+    if (!raw || typeof raw !== "string") {
+      throw new HomesteadError(400, "Invalid argument", "proposal path is required");
+    }
+    return raw.startsWith("proposals/") ? raw : `proposals/${raw}`;
+  };
+
+  async function waitOperation(pathOrOp, opts = {}) {
+    const path = operationPath(pathOrOp);
+    const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : 5 * 60 * 1000;
+    const pollIntervalMs = typeof opts.pollIntervalMs === "number" && opts.pollIntervalMs >= 10 ? opts.pollIntervalMs : 500;
+    const signal = opts.signal;
+    const deadline = Date.now() + timeoutMs;
+
+    const checkAbort = () => {
+      if (signal && signal.aborted) {
+        const err = signal.reason instanceof Error ? signal.reason : Object.assign(new Error("Aborted"), { name: "AbortError" });
+        throw err;
+      }
+    };
+
+    checkAbort();
+    let current = await request("GET", path);
+    if (current && current.done) {
+      return current;
+    }
+
+    while (Date.now() < deadline) {
+      checkAbort();
+      const remaining = deadline - Date.now();
+      const sleepMs = Math.min(pollIntervalMs, Math.max(remaining, 1));
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, sleepMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(signal.reason instanceof Error ? signal.reason : Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        };
+        if (signal) {
+          if (signal.aborted) {
+            clearTimeout(timer);
+            onAbort();
+          } else {
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }
+      });
+      checkAbort();
+      current = await request("GET", path);
+      if (current && current.done) {
+        return current;
+      }
+    }
+    throw new HomesteadError(408, "Operation timed out", `${path} did not complete within ${timeoutMs}ms`);
+  }
+
+  async function maybeWaitOperation(res, opts = {}) {
+    if (!isOperation(res) || !opts || !opts.wait) {
+      return res;
+    }
+    const doneOp = await waitOperation(res.path, opts);
+    if (doneOp && doneOp.error) {
+      throw new HomesteadError(
+        doneOp.error.status || 403,
+        doneOp.error.title || "Operation failed",
+        doneOp.error.detail || "operation failed",
+        doneOp.error.code,
+      );
+    }
+    return doneOp.response;
+  }
+
   const runHandler = (handler, input) => request("POST", `apps/${app}:runHandler`, { handler, input });
 
   const offline = {
@@ -2660,10 +2784,45 @@ function buildClientCore({
     schemas: {
       list: () => cachedMetaRequest("types", "types"),
       get: (name) => request("GET", `types/${encodeURIComponent(name)}`),
-      create: (spec) => request("POST", "types", spec),
-      update: (name, patch) => request("PATCH", `types/${encodeURIComponent(name)}`, patch),
-      delete: (name, opts = {}) =>
-        request("DELETE", `types/${encodeURIComponent(name)}${opts && opts.force ? "?force=true" : ""}`),
+      create: async (spec, opts = {}) => maybeWaitOperation(await request("POST", "types", spec), opts),
+      update: async (name, patch, opts = {}) =>
+        maybeWaitOperation(await request("PATCH", `types/${encodeURIComponent(name)}`, patch), opts),
+      delete: async (name, opts = {}) =>
+        maybeWaitOperation(
+          await request("DELETE", `types/${encodeURIComponent(name)}${opts && opts.force ? "?force=true" : ""}`),
+          opts,
+        ),
+    },
+    isOperation,
+    operations: {
+      list: async (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts && typeof opts.done === "boolean") q.set("done", String(opts.done));
+        if (opts && typeof opts.max_page_size === "number") q.set("max_page_size", String(opts.max_page_size));
+        else if (opts && typeof opts.maxPageSize === "number") q.set("max_page_size", String(opts.maxPageSize));
+        const qs = q.toString();
+        const res = await request("GET", `operations${qs ? `?${qs}` : ""}`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      get: (path) => request("GET", operationPath(path)),
+      wait: waitOperation,
+      cancel: (path) => request("POST", `${operationPath(path)}:cancel`, {}),
+    },
+    proposals: {
+      list: async (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts && opts.status) q.set("status", String(opts.status));
+        if (opts && typeof opts.max_page_size === "number") q.set("max_page_size", String(opts.max_page_size));
+        else if (opts && typeof opts.maxPageSize === "number") q.set("max_page_size", String(opts.maxPageSize));
+        const qs = q.toString();
+        const res = await request("GET", `proposals${qs ? `?${qs}` : ""}`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      get: (path) => request("GET", proposalPath(path)),
+      create: async (input, opts = {}) =>
+        maybeWaitOperation(await request("POST", "proposals", input), opts),
+      approve: (path, opts = {}) => request("POST", `${proposalPath(path)}:approve`, opts || {}),
+      reject: (path, opts = {}) => request("POST", `${proposalPath(path)}:reject`, opts || {}),
     },
     openapi: () => request("GET", "openapi.json"),
     search: searchRecords,
@@ -2708,11 +2867,14 @@ function buildClientCore({
         const res = await request("GET", `links?${q.toString()}`);
         return res && Array.isArray(res.results) ? res.results : [];
       },
-      create: (fromPath, relation, toPath) =>
-        request("POST", "links", { from_path: fromPath, relation, to_path: toPath }),
-      delete: (fromPath, relation, toPath) => {
+      create: async (fromPath, relation, toPath, opts = {}) =>
+        maybeWaitOperation(
+          await request("POST", "links", { from_path: fromPath, relation, to_path: toPath }),
+          opts,
+        ),
+      delete: async (fromPath, relation, toPath, opts = {}) => {
         const q = new URLSearchParams({ from_path: fromPath, relation, to_path: toPath });
-        return request("DELETE", `links?${q.toString()}`);
+        return maybeWaitOperation(await request("DELETE", `links?${q.toString()}`), opts);
       },
     },
     blobs: {
@@ -2728,7 +2890,8 @@ function buildClientCore({
       downloadText: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).text(),
       inspect: (path) => request("GET", `${blobPath(path)}:inspect`),
       reprocess: (path) => request("POST", `${blobPath(path)}:reprocess`),
-      delete: (path) => request("DELETE", blobPath(path)),
+      delete: async (path, opts = {}) =>
+        maybeWaitOperation(await request("DELETE", blobPath(path)), opts),
     },
     surfaces: {
       publish: (surface, opts = {}) => {

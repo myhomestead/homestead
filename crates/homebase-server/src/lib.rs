@@ -36,6 +36,7 @@ pub mod ops;
 pub mod pages;
 pub mod pairing;
 pub mod preprocess;
+pub mod proposals;
 #[cfg(feature = "apps")]
 pub mod registry;
 #[cfg(feature = "apps")]
@@ -174,6 +175,19 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
         .route("/v1/ai:generate", post(ai::post_generate))
         .route("/v1/search", get(search_records))
+        .route("/v1/operations", get(proposals::list_operations))
+        .route(
+            "/v1/operations/{id}",
+            get(proposals::get_operation).post(proposals::operation_method),
+        )
+        .route(
+            "/v1/proposals",
+            get(proposals::list_proposals).post(proposals::create_proposal),
+        )
+        .route(
+            "/v1/proposals/{id}",
+            get(proposals::get_proposal).post(proposals::proposal_method),
+        )
         .route(
             "/v1/links",
             get(list_links).post(create_link).delete(delete_link),
@@ -376,7 +390,7 @@ async fn capabilities(State(hub): State<AppState>) -> ApiResult {
 const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS: &str =
     "Authorization, Content-Type, If-Match, X-Homestead-Schema-Version";
-const CORS_EXPOSE_HEADERS: &str = "ETag";
+const CORS_EXPOSE_HEADERS: &str = "ETag, Location";
 
 fn cors_allowed_origin(hub: &Hub, path: &str, origin: &str) -> Option<HeaderValue> {
     let norm = homestead_core::oauth::normalize_origin(origin)?;
@@ -980,17 +994,40 @@ async fn create_type(
     Auth(who): Auth,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    who.require_admin()?;
+    let decision = hub.store.evaluate_schema_policy(&who, true);
     let body = parse_json(&body)?;
     let spec: Collection = serde_json::from_value(body)
         .map_err(|e| ApiError(Error::invalid(format!("collection spec isn't valid: {e}"))))?;
-    let created = hub.store.register_collection(&spec, &who.path())?;
-    hub.store
-        .log_auth(&who.path(), "type.create", &format!("types/{}", created.name))?;
-    if hub.edition().has_apps() {
-        crate::pages::refresh_all_app_ide_files(&hub);
+    match decision {
+        homestead_core::Decision::Allow => {
+            let created = hub.store.register_collection(&spec, &who.path())?;
+            hub.store
+                .log_auth(&who.path(), "type.create", &format!("types/{}", created.name))?;
+            if hub.edition().has_apps() {
+                crate::pages::refresh_all_app_ide_files(&hub);
+            }
+            ok_json(created)
+        }
+        homestead_core::Decision::RequireProposal { reason } => {
+            let actor = hub.store.actor_context(&who)?;
+            let (_, op) = hub.store.create_proposal(
+                &who,
+                &actor,
+                homestead_core::CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![homestead_core::ProposalChange::SchemaCreate {
+                        spec: Box::new(spec),
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(proposals::accepted_operation(&op))
+        }
+        homestead_core::Decision::Deny { reason } => Err(ApiError(Error::PermissionDenied(reason))),
     }
-    ok_json(created)
 }
 
 async fn get_type(
@@ -1007,7 +1044,7 @@ async fn update_type(
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    who.require_admin()?;
+    let decision = hub.store.evaluate_schema_policy(&who, true);
     let body = parse_json(&body)?;
     let Some(obj) = body.as_object() else {
         return Err(ApiError(Error::invalid("update body must be a JSON object")));
@@ -1042,13 +1079,37 @@ async fn update_type(
             })?)
         };
     }
-    let updated = hub.store.update_collection(&merged, &who.path())?;
-    hub.store
-        .log_auth(&who.path(), "type.update", &format!("types/{}", updated.name))?;
-    if hub.edition().has_apps() {
-        crate::pages::refresh_all_app_ide_files(&hub);
+    match decision {
+        homestead_core::Decision::Allow => {
+            let updated = hub.store.update_collection(&merged, &who.path())?;
+            hub.store
+                .log_auth(&who.path(), "type.update", &format!("types/{}", updated.name))?;
+            if hub.edition().has_apps() {
+                crate::pages::refresh_all_app_ide_files(&hub);
+            }
+            ok_json(updated)
+        }
+        homestead_core::Decision::RequireProposal { reason } => {
+            let actor = hub.store.actor_context(&who)?;
+            let (_, op) = hub.store.create_proposal(
+                &who,
+                &actor,
+                homestead_core::CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![homestead_core::ProposalChange::SchemaUpdate {
+                        name,
+                        patch: body,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(proposals::accepted_operation(&op))
+        }
+        homestead_core::Decision::Deny { reason } => Err(ApiError(Error::PermissionDenied(reason))),
     }
-    ok_json(updated)
 }
 
 #[derive(Deserialize, Default)]
@@ -1063,14 +1124,38 @@ async fn delete_type(
     Path(name): Path<String>,
     Query(q): Query<DeleteTypeQuery>,
 ) -> ApiResult {
-    who.require_admin()?;
-    hub.store.delete_collection_force(&name, q.force)?;
-    hub.store
-        .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
-    if hub.edition().has_apps() {
-        crate::pages::refresh_all_app_ide_files(&hub);
+    let decision = hub.store.evaluate_schema_policy(&who, true);
+    match decision {
+        homestead_core::Decision::Allow => {
+            hub.store.delete_collection_force(&name, q.force)?;
+            hub.store
+                .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
+            if hub.edition().has_apps() {
+                crate::pages::refresh_all_app_ide_files(&hub);
+            }
+            ok_json(json!({ "deleted": true, "name": name }))
+        }
+        homestead_core::Decision::RequireProposal { reason } => {
+            let actor = hub.store.actor_context(&who)?;
+            let (_, op) = hub.store.create_proposal(
+                &who,
+                &actor,
+                homestead_core::CreateProposalInput {
+                    title: String::new(),
+                    reason: String::new(),
+                    policy_reason: reason,
+                    derived_from: Vec::new(),
+                    changes: vec![homestead_core::ProposalChange::SchemaDelete {
+                        name,
+                        force: q.force,
+                    }],
+                    unwrap_single: true,
+                },
+            )?;
+            Ok(proposals::accepted_operation(&op))
+        }
+        homestead_core::Decision::Deny { reason } => Err(ApiError(Error::PermissionDenied(reason))),
     }
-    ok_json(json!({ "deleted": true, "name": name }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1153,9 +1238,11 @@ async fn create(
         return auth::collection_method(&hub, &headers, coll, method, body);
     }
     let who = auth::require(&hub, &headers)?;
-    let schema_ver = schema_version(&headers)?;
-    let res = ops::create_with_version(&hub, &who, &collection, q.id.as_deref(), body, schema_ver)?;
-    Ok(resource_response(&res))
+    let _schema_ver = schema_version(&headers)?;
+    match ops::create_or_propose(&hub, &who, None, &collection, q.id.as_deref(), body)? {
+        proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+    }
 }
 
 const MAX_BATCH_GET: usize = 100;
@@ -1269,7 +1356,7 @@ async fn create_link(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    let schema_ver = schema_version(&headers)?;
+    let _schema_ver = schema_version(&headers)?;
     let body = parse_json(&body)?;
     let from_path = body
         .get("from_path")
@@ -1290,9 +1377,10 @@ async fn create_link(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError(Error::invalid("to_path is required")))?;
-    let created =
-        ops::link_create_with_version(&hub, &who, from_path, relation, to_path, schema_ver)?;
-    ok_json(created)
+    match ops::link_create_or_propose(&hub, &who, None, from_path, relation, to_path)? {
+        proposals::MutationOutcome::Immediate(created) => ok_json(created),
+        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1309,7 +1397,7 @@ async fn delete_link(
     Query(q): Query<DeleteLinkQuery>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let schema_ver = schema_version(&headers)?;
+    let _schema_ver = schema_version(&headers)?;
     let from_path = q
         .from_path
         .as_deref()
@@ -1329,9 +1417,10 @@ async fn delete_link(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError(Error::invalid("to_path query parameter is required")))?;
-    let deleted =
-        ops::link_delete_with_version(&hub, &who, from_path, relation, to_path, schema_ver)?;
-    ok_json(deleted)
+    match ops::link_delete_or_propose(&hub, &who, None, from_path, relation, to_path)? {
+        proposals::MutationOutcome::Immediate(deleted) => ok_json(deleted),
+        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+    }
 }
 
 async fn get_one(
@@ -1358,18 +1447,20 @@ async fn update(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    let schema_ver = schema_version(&headers)?;
+    let _schema_ver = schema_version(&headers)?;
     let patch = parse_json(&body)?;
-    let res = ops::update_with_version(
+    match ops::update_or_propose(
         &hub,
         &who,
+        None,
         &collection,
         &id,
         patch,
         if_match(&headers).as_deref(),
-        schema_ver,
-    )?;
-    Ok(resource_response(&res))
+    )? {
+        proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+    }
 }
 
 async fn delete_one(
@@ -1378,16 +1469,18 @@ async fn delete_one(
     Path((collection, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let schema_ver = schema_version(&headers)?;
-    let res = ops::delete_with_version(
+    let _schema_ver = schema_version(&headers)?;
+    match ops::delete_or_propose(
         &hub,
         &who,
+        None,
         &collection,
         &id,
         if_match(&headers).as_deref(),
-        schema_ver,
-    )?;
-    Ok(resource_response(&res))
+    )? {
+        proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+    }
 }
 
 /// Custom methods (AEP-136) arrive as `POST /v1/{collection}/{id}:{method}`.
@@ -1406,16 +1499,18 @@ async fn custom_method(
     let body = parse_json(&body)?;
     match (collection.as_str(), method) {
         (_, "undelete") => {
-            let schema_ver = schema_version(&headers)?;
-            let res = ops::undelete_with_version(
+            let _schema_ver = schema_version(&headers)?;
+            match ops::undelete_or_propose(
                 &hub,
                 &who,
+                None,
                 &collection,
                 id,
                 if_match(&headers).as_deref(),
-                schema_ver,
-            )?;
-            Ok(resource_response(&res))
+            )? {
+                proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+                proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+            }
         }
         ("people", m) => auth::person_method(&hub, &who, id, m, body),
         (_, other) => Err(ApiError(Error::NotFound(format!(

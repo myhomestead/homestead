@@ -428,3 +428,146 @@ test("hs.links CRUD and hs.blobs.url variant/format options", async () => {
     "http://localhost:8787/v1/blobs/bl-1:download?access_token=tok_123&variant=thumb&format=webp",
   );
 });
+
+test("AEP-151 operations, proposals, Option B 202 return, isOperation, and { wait: true }", async () => {
+  let pollCount = 0;
+  let rejectPollCount = 0;
+  const seen = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = (init.method || "GET").toUpperCase();
+    const body = init.body ? JSON.parse(init.body) : null;
+    seen.push({ method, path: u.pathname + u.search, body });
+
+    if (method === "POST" && u.pathname === "/v1/tasks") {
+      return new Response(
+        JSON.stringify({
+          path: "operations/op-1",
+          id: "op-1",
+          done: false,
+          metadata: { kind: "proposal_approval", proposal: "proposals/pr-1" },
+        }),
+        { status: 202, headers: { "content-type": "application/json", location: "/v1/operations/op-1" } },
+      );
+    }
+    if (method === "GET" && u.pathname === "/v1/operations/op-1") {
+      pollCount += 1;
+      const done = pollCount >= 2;
+      return new Response(
+        JSON.stringify({
+          path: "operations/op-1",
+          id: "op-1",
+          done,
+          metadata: { kind: "proposal_approval", proposal: "proposals/pr-1" },
+          ...(done ? { response: { path: "tasks/tk-1", id: "tk-1", title: "Approved Task" } } : {}),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "DELETE" && u.pathname === "/v1/tasks/tk-1") {
+      return new Response(
+        JSON.stringify({
+          path: "operations/op-rej",
+          id: "op-rej",
+          done: false,
+          metadata: { kind: "proposal_approval", proposal: "proposals/pr-rej" },
+        }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "GET" && u.pathname === "/v1/operations/op-rej") {
+      rejectPollCount += 1;
+      return new Response(
+        JSON.stringify({
+          path: "operations/op-rej",
+          id: "op-rej",
+          done: true,
+          metadata: { kind: "proposal_approval", proposal: "proposals/pr-rej" },
+          error: { status: 403, title: "Proposal rejected", detail: "Keep this task" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "GET" && u.pathname === "/v1/operations") {
+      return new Response(
+        JSON.stringify({ results: [{ path: "operations/op-1", id: "op-1", done: false, metadata: {} }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && u.pathname === "/v1/operations/op-1:cancel") {
+      return new Response(
+        JSON.stringify({ path: "operations/op-1", id: "op-1", done: true, metadata: {}, error: { status: 499, title: "Cancelled" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && u.pathname === "/v1/proposals") {
+      return new Response(
+        JSON.stringify({ path: "operations/op-batch", id: "op-batch", done: false, metadata: { proposal: "proposals/pr-batch" } }),
+        { status: 202, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "GET" && u.pathname === "/v1/proposals") {
+      return new Response(
+        JSON.stringify({ results: [{ path: "proposals/pr-batch", id: "pr-batch", status: "pending" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && u.pathname === "/v1/proposals/pr-batch:approve") {
+      return new Response(
+        JSON.stringify({ proposal: { path: "proposals/pr-batch", status: "approved" }, operation: { path: "operations/op-batch", done: true } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (method === "POST" && u.pathname === "/v1/proposals/pr-batch:reject") {
+      return new Response(
+        JSON.stringify({ proposal: { path: "proposals/pr-batch", status: "rejected" }, operation: { path: "operations/op-batch", done: true } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ title: "Not found", status: 404 }), { status: 404 });
+  };
+
+  const hs = createClient({ url: "http://localhost:8787", token: "tok_123", fetch: mockFetch });
+
+  // Option B: 202 Accepted returns the Operation directly (no error thrown)
+  const pending = await hs.collection("tasks").create({ title: "Needs approval" });
+  assert.equal(hs.isOperation(pending), true);
+  assert.equal(pending.path, "operations/op-1");
+  assert.equal(pending.done, false);
+
+  // { wait: true } polls until done and unwraps response
+  pollCount = 0;
+  const approvedTask = await hs.collection("tasks").create(
+    { title: "Needs approval" },
+    { wait: true, pollIntervalMs: 10 },
+  );
+  assert.equal(hs.isOperation(approvedTask), false);
+  assert.equal(approvedTask.title, "Approved Task");
+  assert.equal(pollCount, 2);
+
+  // { wait: true } throws HomesteadError when proposal is rejected
+  await assert.rejects(
+    () => hs.collection("tasks").delete("tk-1", { wait: true, pollIntervalMs: 10 }),
+    (err) => err instanceof HomesteadError && err.status === 403 && err.message.includes("Keep this task"),
+  );
+  assert.equal(rejectPollCount, 1);
+
+  // hs.operations.* & hs.proposals.*
+  const ops = await hs.operations.list({ done: false });
+  assert.equal(ops.length, 1);
+  const cancelled = await hs.operations.cancel("operations/op-1");
+  assert.equal(cancelled.done, true);
+
+  const batchOp = await hs.proposals.create({
+    title: "Batch",
+    changes: [{ op: "record_create", collection: "tasks", body: { title: "One" } }],
+  });
+  assert.equal(hs.isOperation(batchOp), true);
+  const props = await hs.proposals.list({ status: "pending" });
+  assert.equal(props.length, 1);
+  const approved = await hs.proposals.approve("proposals/pr-batch", { note: "LGTM" });
+  assert.equal(approved.proposal.status, "approved");
+  const rejected = await hs.proposals.reject("pr-batch", { reason: "No" });
+  assert.equal(rejected.proposal.status, "rejected");
+});

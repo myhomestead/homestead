@@ -121,17 +121,42 @@ pub(crate) fn homebase_tools() -> Value {
             "rel": {"type": "string"},
             "direction": {"type": "string", "enum": ["both", "from", "to"]}}}},
         {"name": "create_record",
-         "description": "Create a record in a collection granted Write permission.",
-         "inputSchema": {"type": "object", "required": ["collection", "record"], "properties": {
+         "description": "Create a record in a collection (returns the record or an AEP-151 Operation if human approval is required).",
+         "inputSchema": {"type": "object", "required": ["collection", "body"], "properties": {
             "collection": {"type": "string"},
             "id": {"type": "string"},
-            "record": {"type": "object"}}}},
+            "body": {"type": "object"}}}},
         {"name": "update_record",
-         "description": "Update a record via RFC 7396 JSON Merge Patch (with optional AEP-154 if_match ETag).",
+         "description": "Update a record via RFC 7396 JSON Merge Patch (returns the record or an AEP-151 Operation if human approval is required).",
          "inputSchema": {"type": "object", "required": ["path", "patch"], "properties": {
             "path": {"type": "string"},
             "patch": {"type": "object"},
-            "if_match": {"type": "string"}}}}
+            "if_match": {"type": "string"}}}},
+        {"name": "delete_record",
+         "description": "Soft-delete a record (returns the record or an AEP-151 Operation if human approval is required).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"},
+            "if_match": {"type": "string"}}}},
+        {"name": "propose_changes",
+         "description": "Submit an atomic multi-op Proposal (1..=100 record, link, schema, or blob changes; supports $ref:N intra-batch links). Returns an AEP-151 Operation (done: false) awaiting human review.",
+         "inputSchema": {"type": "object", "required": ["changes"], "properties": {
+            "title": {"type": "string"},
+            "reason": {"type": "string"},
+            "derived_from": {"type": "array", "items": {"type": "string"}},
+            "changes": {"type": "array", "items": {"type": "object"}}}}},
+        {"name": "list_operations",
+         "description": "List your AEP-151 Long-Running Operations (optionally filtered by done=false|true).",
+         "inputSchema": {"type": "object", "properties": {
+            "done": {"type": "boolean"},
+            "max_page_size": {"type": "integer"}}}},
+        {"name": "get_operation",
+         "description": "Inspect the current state of an AEP-151 Operation (done, response, or error).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}},
+        {"name": "cancel_operation",
+         "description": "Cancel an in-progress Operation and withdraw its linked Proposal.",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}}
     ]);
     if let Some(items) = list.as_array_mut() {
         for item in items {
@@ -145,6 +170,8 @@ pub(crate) fn homebase_tools() -> Value {
                     | "get_record"
                     | "read_blob"
                     | "list_links"
+                    | "list_operations"
+                    | "get_operation"
             );
             item["annotations"] = if is_read_only {
                 read_only.clone()
@@ -221,11 +248,36 @@ pub(crate) fn tools() -> Value {
             "id": {"type": "string", "description": "Optional lowercase record id"},
             "body": {"type": "object", "description": "Record fields matching the collection schema"}}}},
         {"name": "update_record",
-         "description": "Update a real household record via JSON Merge Patch in a collection where you have direct write permission.",
+         "description": "Update a real household record via JSON Merge Patch (returns the updated record or an AEP-151 Operation if human approval is required).",
          "inputSchema": {"type": "object", "required": ["path", "patch"], "properties": {
             "path": {"type": "string", "description": "Record path, e.g. grocery_items/gr123"},
             "patch": {"type": "object", "description": "Fields to merge or null to clear"},
             "if_match": {"type": "string", "description": "Optional ETag for optimistic concurrency"}}}},
+        {"name": "delete_record",
+         "description": "Soft-delete a record (returns the record or an AEP-151 Operation if human approval is required).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Record path, e.g. grocery_items/gr123"},
+            "if_match": {"type": "string", "description": "Optional ETag for optimistic concurrency"}}}},
+        {"name": "propose_changes",
+         "description": "Submit an atomic multi-op Proposal (1..=100 record, link, schema, or blob changes; supports $ref:N intra-batch links). Returns an AEP-151 Operation (done: false) awaiting human review.",
+         "inputSchema": {"type": "object", "required": ["changes"], "properties": {
+            "title": {"type": "string"},
+            "reason": {"type": "string"},
+            "derived_from": {"type": "array", "items": {"type": "string"}},
+            "changes": {"type": "array", "items": {"type": "object"}}}}},
+        {"name": "list_operations",
+         "description": "List your AEP-151 Long-Running Operations (optionally filtered by done=false|true).",
+         "inputSchema": {"type": "object", "properties": {
+            "done": {"type": "boolean"},
+            "max_page_size": {"type": "integer"}}}},
+        {"name": "get_operation",
+         "description": "Inspect the current state of an AEP-151 Operation (done, response, or error).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}},
+        {"name": "cancel_operation",
+         "description": "Cancel an in-progress Operation and withdraw its linked Proposal.",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}},
         {"name": "list_records",
          "description": "List real records in a collection you have permission to read (supports CEL filter and order_by).",
          "inputSchema": {"type": "object", "required": ["collection"], "properties": {
@@ -310,6 +362,8 @@ pub(crate) fn tools() -> Value {
                     | "read_blob"
                     | "list_links"
                     | "list_records"
+                    | "list_operations"
+                    | "get_operation"
                     | "validate_app"
                     | "get_app_files"
                     | "list_registry_apps"
@@ -338,6 +392,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "list_links",
     "create_record",
     "update_record",
+    "delete_record",
+    "propose_changes",
+    "list_operations",
+    "get_operation",
+    "cancel_operation",
     "list_records",
     "validate_app",
     "get_app_files",
@@ -799,22 +858,45 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }))
         }
         "create_schema" => {
-            who.require_admin()?;
+            let decision = hub.store.evaluate_schema_policy(who, true);
             let spec: homestead_core::Collection = serde_json::from_value(args.clone())
                 .map_err(|e| Error::invalid(format!("collection spec isn't valid: {e}")))?;
-            let created = hub.store.register_collection(&spec, &who.path())?;
-            hub.store.log_auth(
-                &who.path(),
-                "type.create",
-                &format!("types/{}", created.name),
-            )?;
-            if hub.edition().has_apps() {
-                crate::pages::refresh_all_app_ide_files(hub);
+            match decision {
+                homestead_core::Decision::Allow => {
+                    let created = hub.store.register_collection(&spec, &who.path())?;
+                    hub.store.log_auth(
+                        &who.path(),
+                        "type.create",
+                        &format!("types/{}", created.name),
+                    )?;
+                    if hub.edition().has_apps() {
+                        crate::pages::refresh_all_app_ide_files(hub);
+                    }
+                    serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
+                }
+                homestead_core::Decision::RequireProposal { reason } => {
+                    let actor = hub.store.actor_context(who)?.as_agent_channel();
+                    let (_, op) = hub.store.create_proposal(
+                        who,
+                        &actor,
+                        homestead_core::CreateProposalInput {
+                            title: String::new(),
+                            reason: String::new(),
+                            policy_reason: reason,
+                            derived_from: Vec::new(),
+                            changes: vec![homestead_core::ProposalChange::SchemaCreate {
+                                spec: Box::new(spec),
+                            }],
+                            unwrap_single: true,
+                        },
+                    )?;
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+                homestead_core::Decision::Deny { reason } => Err(Error::PermissionDenied(reason)),
             }
-            serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
         }
         "update_schema" => {
-            who.require_admin()?;
+            let decision = hub.store.evaluate_schema_policy(who, true);
             let name = s(args, "name")?;
             let mut merged = hub.store.collection(name)?;
             if let Some(v) = args.get("type_name").and_then(Value::as_str) {
@@ -840,28 +922,76 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     )
                 };
             }
-            let updated = hub.store.update_collection(&merged, &who.path())?;
-            hub.store.log_auth(
-                &who.path(),
-                "type.update",
-                &format!("types/{}", updated.name),
-            )?;
-            if hub.edition().has_apps() {
-                crate::pages::refresh_all_app_ide_files(hub);
+            match decision {
+                homestead_core::Decision::Allow => {
+                    let updated = hub.store.update_collection(&merged, &who.path())?;
+                    hub.store.log_auth(
+                        &who.path(),
+                        "type.update",
+                        &format!("types/{}", updated.name),
+                    )?;
+                    if hub.edition().has_apps() {
+                        crate::pages::refresh_all_app_ide_files(hub);
+                    }
+                    serde_json::to_value(updated).map_err(|e| Error::Internal(e.to_string()))
+                }
+                homestead_core::Decision::RequireProposal { reason } => {
+                    let actor = hub.store.actor_context(who)?.as_agent_channel();
+                    let (_, op) = hub.store.create_proposal(
+                        who,
+                        &actor,
+                        homestead_core::CreateProposalInput {
+                            title: String::new(),
+                            reason: String::new(),
+                            policy_reason: reason,
+                            derived_from: Vec::new(),
+                            changes: vec![homestead_core::ProposalChange::SchemaUpdate {
+                                name: name.to_string(),
+                                patch: args.clone(),
+                            }],
+                            unwrap_single: true,
+                        },
+                    )?;
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+                homestead_core::Decision::Deny { reason } => Err(Error::PermissionDenied(reason)),
             }
-            serde_json::to_value(updated).map_err(|e| Error::Internal(e.to_string()))
         }
         "delete_schema" => {
-            who.require_admin()?;
+            let decision = hub.store.evaluate_schema_policy(who, true);
             let name = s(args, "name")?;
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            hub.store.delete_collection_force(name, force)?;
-            hub.store
-                .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
-            if hub.edition().has_apps() {
-                crate::pages::refresh_all_app_ide_files(hub);
+            match decision {
+                homestead_core::Decision::Allow => {
+                    hub.store.delete_collection_force(name, force)?;
+                    hub.store
+                        .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
+                    if hub.edition().has_apps() {
+                        crate::pages::refresh_all_app_ide_files(hub);
+                    }
+                    Ok(json!({ "deleted": true, "name": name }))
+                }
+                homestead_core::Decision::RequireProposal { reason } => {
+                    let actor = hub.store.actor_context(who)?.as_agent_channel();
+                    let (_, op) = hub.store.create_proposal(
+                        who,
+                        &actor,
+                        homestead_core::CreateProposalInput {
+                            title: String::new(),
+                            reason: String::new(),
+                            policy_reason: reason,
+                            derived_from: Vec::new(),
+                            changes: vec![homestead_core::ProposalChange::SchemaDelete {
+                                name: name.to_string(),
+                                force,
+                            }],
+                            unwrap_single: true,
+                        },
+                    )?;
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+                homestead_core::Decision::Deny { reason } => Err(Error::PermissionDenied(reason)),
             }
-            Ok(json!({ "deleted": true, "name": name }))
         }
         "list_schemas" => {
             require_scope(who, "schema:read")?;
@@ -981,12 +1111,17 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .filter(|v| !v.is_empty());
             let body = args
                 .get("body")
+                .or_else(|| args.get("record"))
                 .cloned()
                 .filter(Value::is_object)
                 .ok_or_else(|| Error::invalid("body must be a JSON object"))?;
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            let res = ops::create_with_actor(hub, who, &actor, collection, id, body)?;
-            Ok(res.to_json())
+            match ops::create_or_propose(hub, who, Some(&actor), collection, id, body)? {
+                crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
+                crate::proposals::MutationOutcome::Pending(op) => {
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+            }
         }
         "update_record" => {
             let path = s(args, "path")?;
@@ -1014,8 +1149,107 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty());
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            let res = ops::update_with_actor(hub, who, &actor, collection, id, patch, if_match)?;
-            Ok(res.to_json())
+            match ops::update_or_propose(hub, who, Some(&actor), collection, id, patch, if_match)? {
+                crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
+                crate::proposals::MutationOutcome::Pending(op) => {
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+            }
+        }
+        "delete_record" => {
+            let path = s(args, "path")?;
+            let (collection, id) = ops::split_path(path)?;
+            if let Principal::App { scopes, .. } = who {
+                if homestead_core::policy::scope_decision_for_record(
+                    scopes,
+                    collection,
+                    homestead_core::access::RecordVerb::Delete,
+                )
+                .is_deny()
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "direct write is not enabled for `{collection}`; enable write access for this assistant in Settings"
+                    )));
+                }
+            }
+            let if_match = args
+                .get("if_match")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty());
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            match ops::delete_or_propose(hub, who, Some(&actor), collection, id, if_match)? {
+                crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
+                crate::proposals::MutationOutcome::Pending(op) => {
+                    serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                }
+            }
+        }
+        "propose_changes" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let derived_from: Vec<String> = args
+                .get("derived_from")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let changes_val = args
+                .get("changes")
+                .cloned()
+                .ok_or_else(|| Error::invalid("changes is required"))?;
+            let changes: Vec<homestead_core::ProposalChange> = serde_json::from_value(changes_val)
+                .map_err(|e| Error::invalid(format!("changes aren't valid: {e}")))?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let (prop, op) = hub.store.create_proposal(
+                who,
+                &actor,
+                homestead_core::CreateProposalInput {
+                    title,
+                    reason,
+                    policy_reason: String::new(),
+                    derived_from,
+                    changes,
+                    unwrap_single: false,
+                },
+            )?;
+            let _ = hub
+                .store
+                .log_auth(&who.path(), "proposal.create", &prop.path);
+            serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "list_operations" => {
+            let done = args.get("done").and_then(Value::as_bool);
+            let limit = args
+                .get("max_page_size")
+                .and_then(Value::as_i64)
+                .unwrap_or(50);
+            let results = hub.store.list_operations(who, done, limit)?;
+            Ok(json!({ "results": results }))
+        }
+        "get_operation" => {
+            let path = s(args, "path")?;
+            let op = hub.store.get_operation(who, path)?;
+            serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "cancel_operation" => {
+            let path = s(args, "path")?;
+            let op = hub.store.cancel_operation(who, path)?;
+            let _ = hub
+                .store
+                .log_auth(&who.path(), "operation.cancel", &op.path);
+            serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
         }
         "list_records" => {
             let page = ops::list(

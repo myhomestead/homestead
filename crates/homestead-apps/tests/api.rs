@@ -1746,7 +1746,7 @@ async fn a_builder_agent_builds_and_validates_in_a_sandbox_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 27);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));
@@ -9713,7 +9713,7 @@ async fn aep_client_openapi_batch_get_and_cors() {
             .headers()
             .get("access-control-expose-headers")
             .unwrap(),
-        "ETag"
+        "ETag, Location"
     );
 
     let untrusted = raw(
