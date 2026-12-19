@@ -225,6 +225,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("agent_connections", "blobs_read", "INTEGER NOT NULL DEFAULT 0"),
         ("agent_connections", "include_builder", "INTEGER NOT NULL DEFAULT 1"),
         ("tokens", "connection", "TEXT"),
+        ("collections", "policy", "TEXT"),
+        ("apps", "client_kind", "TEXT NOT NULL DEFAULT 'app'"),
     ] {
         add_column(conn, table, column, decl)?;
     }
@@ -451,7 +453,7 @@ impl Store {
         let mut out = vec![schema::people_collection()];
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT name, type_name, id_prefix, description, fields
+            "SELECT name, type_name, id_prefix, description, fields, policy
              FROM collections WHERE name != 'people' ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], row_to_collection)?;
@@ -525,15 +527,22 @@ impl Store {
         for coll in &normalized {
             let fields_json = serde_json::to_string(&coll.fields)
                 .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+            let policy_json = coll
+                .policy
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| Error::Internal(format!("can't serialize policy: {e}")))?;
             tx.execute(
-                "INSERT INTO collections (name, type_name, id_prefix, description, fields, created_by, create_time, update_time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO collections (name, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     coll.name,
                     coll.type_name,
                     coll.id_prefix,
                     coll.description,
                     fields_json,
+                    policy_json,
                     actor,
                     now,
                     now
@@ -576,10 +585,16 @@ impl Store {
         }
         let fields_json = serde_json::to_string(&updated.fields)
             .map_err(|e| Error::Internal(format!("can't serialize fields: {e}")))?;
+        let policy_json = updated
+            .policy
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| Error::Internal(format!("can't serialize policy: {e}")))?;
         let now = timefmt::now();
         tx.execute(
             "UPDATE collections
-             SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, update_time = ?6
+             SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, policy = ?6, update_time = ?7
              WHERE name = ?1",
             params![
                 updated.name,
@@ -587,6 +602,7 @@ impl Store {
                 updated.id_prefix,
                 updated.description,
                 fields_json,
+                policy_json,
                 now
             ],
         )?;
@@ -615,7 +631,7 @@ impl Store {
         }
         let others: Vec<Collection> = {
             let mut stmt = tx.prepare(
-                "SELECT name, type_name, id_prefix, description, fields
+                "SELECT name, type_name, id_prefix, description, fields, policy
                  FROM collections WHERE name != ?1 ORDER BY name ASC",
             )?;
             let rows = stmt.query_map(params![name], row_to_collection)?;
@@ -766,7 +782,7 @@ impl Store {
     }
 
     pub fn list(&self, collection: &str, params: &ListParams) -> Result<ListResult> {
-        self.collection(collection)?;
+        let coll_spec = self.collection(collection)?;
         let page_size = match params.max_page_size {
             None | Some(0) => DEFAULT_PAGE_SIZE,
             Some(n) if n < 0 => return Err(Error::invalid("max_page_size must not be negative")),
@@ -789,6 +805,16 @@ impl Store {
         if !params.show_deleted {
             sql.push_str(" AND delete_time IS NULL");
         }
+        let policy_actor = match &params.visibility {
+            crate::access::VisibilityFilter::All => None,
+            crate::access::VisibilityFilter::None => {
+                return Ok(ListResult {
+                    results: Vec::new(),
+                    next_page_token: None,
+                });
+            }
+            crate::access::VisibilityFilter::FilterPolicy(actor) => Some(actor),
+        };
         if let Some(owners) = &params.owners {
             if owners.is_empty() {
                 return Ok(ListResult {
@@ -799,15 +825,6 @@ impl Store {
             let marks = vec!["?"; owners.len()].join(", ");
             sql.push_str(&format!(" AND owner IN ({marks})"));
             values.extend(owners.iter().cloned().map(SqlValue::Text));
-        }
-        match &params.visibility {
-            crate::access::VisibilityFilter::All => {}
-            crate::access::VisibilityFilter::None => {
-                return Ok(ListResult {
-                    results: Vec::new(),
-                    next_page_token: None,
-                });
-            }
         }
         if let Some(f) = params.filter.as_deref().filter(|f| !f.trim().is_empty()) {
             let cond = filter::compile(f, &cols)?;
@@ -832,6 +849,46 @@ impl Store {
             " ORDER BY {}",
             order_clause(params.order_by.as_deref(), &cols)?
         ));
+
+        if let Some(actor) = policy_actor {
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt.query_map(params_from_iter(values), row_to_resource)?;
+            let mut results = Vec::with_capacity((page_size + 1) as usize);
+            let mut skipped: i64 = 0;
+            let mut has_more = false;
+            for item in mapped {
+                let rec = item??;
+                let rec_json = rec.to_json();
+                let decision = crate::policy::evaluate_verb_policy(
+                    coll_spec.policy.as_ref(),
+                    crate::access::RecordVerb::Read,
+                    &crate::policy::PolicyEvalContext {
+                        actor,
+                        record: Some(&rec_json),
+                        input: None,
+                        changed_fields: &[],
+                    },
+                )?;
+                if !decision.is_allow() {
+                    continue;
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                if results.len() as i64 >= page_size {
+                    has_more = true;
+                    break;
+                }
+                results.push(rec);
+            }
+            let next_page_token = has_more.then(|| encode_token(offset + page_size));
+            return Ok(ListResult {
+                results,
+                next_page_token,
+            });
+        }
+
         sql.push_str(" LIMIT ? OFFSET ?");
         values.push(SqlValue::Integer(page_size + 1));
         values.push(SqlValue::Integer(offset));
@@ -1485,12 +1542,25 @@ fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collectio
             ))))
         }
     };
+    let policy_raw: Option<String> = r.get(5)?;
+    let policy = match policy_raw {
+        Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return Ok(Err(Error::Internal(format!(
+                    "stored collection policy is invalid JSON: {e}"
+                ))))
+            }
+        },
+        _ => None,
+    };
     Ok(Ok(Collection {
         name: r.get(0)?,
         type_name: r.get(1)?,
         id_prefix: r.get(2)?,
         description: r.get(3)?,
         fields,
+        policy,
     }))
 }
 
@@ -1507,7 +1577,7 @@ pub(crate) fn collection_exists_conn(conn: &Connection, name: &str) -> Result<bo
 
 pub(crate) fn get_collection_conn(conn: &Connection, name: &str) -> Result<Collection> {
     conn.query_row(
-        "SELECT name, type_name, id_prefix, description, fields
+        "SELECT name, type_name, id_prefix, description, fields, policy
          FROM collections WHERE name = ?1",
         params![name],
         row_to_collection,

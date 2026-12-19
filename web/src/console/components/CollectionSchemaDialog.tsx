@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import type { CollectionType } from "../context/HomesteadContext";
@@ -68,6 +68,61 @@ function parseInitialFields(coll?: CollectionType | null): DraftField[] {
   });
 }
 
+interface PolicyDraft {
+  readAllow: string;
+  createAllow: string;
+  createRequireProposal: string;
+  updateAllow: string;
+  updateRequireProposal: string;
+  deleteAllow: string;
+  deleteRequireProposal: string;
+}
+
+const EMPTY_POLICY: PolicyDraft = {
+  readAllow: "",
+  createAllow: "",
+  createRequireProposal: "",
+  updateAllow: "",
+  updateRequireProposal: "",
+  deleteAllow: "",
+  deleteRequireProposal: "",
+};
+
+function parseInitialPolicy(coll?: CollectionType | null): PolicyDraft {
+  const p = coll?.policy;
+  if (!p || typeof p !== "object") return { ...EMPTY_POLICY };
+  return {
+    readAllow: String(p.read?.allow || ""),
+    createAllow: String(p.create?.allow || ""),
+    createRequireProposal: String(p.create?.require_proposal || ""),
+    updateAllow: String(p.update?.allow || ""),
+    updateRequireProposal: String(p.update?.require_proposal || ""),
+    deleteAllow: String(p.delete?.allow || ""),
+    deleteRequireProposal: String(p.delete?.require_proposal || ""),
+  };
+}
+
+function buildPolicyPayload(draft: PolicyDraft): Record<string, Record<string, string>> | null {
+  const out: Record<string, Record<string, string>> = {};
+  if (draft.readAllow.trim()) {
+    out.read = { allow: draft.readAllow.trim() };
+  }
+  const addVerb = (verb: "create" | "update" | "delete", allow: string, reqProp: string) => {
+    const v: Record<string, string> = {};
+    if (allow.trim()) v.allow = allow.trim();
+    if (reqProp.trim()) v.require_proposal = reqProp.trim();
+    if (Object.keys(v).length > 0) out[verb] = v;
+  };
+  addVerb("create", draft.createAllow, draft.createRequireProposal);
+  addVerb("update", draft.updateAllow, draft.updateRequireProposal);
+  addVerb("delete", draft.deleteAllow, draft.deleteRequireProposal);
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function hasAnyPolicy(draft: PolicyDraft): boolean {
+  return buildPolicyPayload(draft) !== null;
+}
+
 interface CollectionSchemaDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -88,6 +143,8 @@ export function CollectionSchemaDialog({
   const [typeName, setTypeName] = useState("");
   const [description, setDescription] = useState("");
   const [fields, setFields] = useState<DraftField[]>(() => parseInitialFields(initial));
+  const [policy, setPolicy] = useState<PolicyDraft>(() => parseInitialPolicy(initial));
+  const [policyOpen, setPolicyOpen] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -96,11 +153,16 @@ export function CollectionSchemaDialog({
       setTypeName(String(initial.type_name || ""));
       setDescription(initial.description || "");
       setFields(parseInitialFields(initial));
+      const parsedPolicy = parseInitialPolicy(initial);
+      setPolicy(parsedPolicy);
+      setPolicyOpen(hasAnyPolicy(parsedPolicy));
     } else {
       setName("");
       setTypeName("");
       setDescription("");
       setFields([{ name: "title", kind: "string", required: true, extra: "", description: "" }]);
+      setPolicy({ ...EMPTY_POLICY });
+      setPolicyOpen(false);
     }
   }, [open, initial]);
 
@@ -139,20 +201,24 @@ export function CollectionSchemaDialog({
       const singular =
         typeName.trim().toLowerCase() ||
         (cleanName.endsWith("s") && cleanName.length > 2 ? cleanName.slice(0, -1) : cleanName);
+      const policyPayload = buildPolicyPayload(policy);
       if (isEdit) {
         await api("PATCH", `types/${encodeURIComponent(cleanName)}`, {
           type_name: singular,
           description: description.trim(),
           fields: payloadFields,
+          policy: policyPayload,
         });
         toast.success(`Updated collection "${cleanName}"`);
       } else {
-        await api("POST", "types", {
+        const body: Record<string, unknown> = {
           name: cleanName,
           type_name: singular,
           description: description.trim(),
           fields: payloadFields,
-        });
+        };
+        if (policyPayload) body.policy = policyPayload;
+        await api("POST", "types", body);
         toast.success(`Created collection "${cleanName}"`);
       }
       await onSaved(cleanName);
@@ -166,7 +232,7 @@ export function CollectionSchemaDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{isEdit ? `Edit "${name}" schema` : "New AEP Collection"}</DialogTitle>
           <DialogDescription>
@@ -321,6 +387,168 @@ export function CollectionSchemaDialog({
                 ),
               )}
             </div>
+          </div>
+
+          <div className="rounded-lg border border-border">
+            <button
+              type="button"
+              onClick={() => setPolicyOpen((prev) => !prev)}
+              className="flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted/40"
+            >
+              <span className="flex items-center gap-1.5">
+                {policyOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                <ShieldCheck className="size-3.5 text-primary" />
+                Access &amp; Proposal Policy (CEL)
+              </span>
+              <span className="text-[11px] font-normal text-muted-foreground">
+                {hasAnyPolicy(policy) ? "Custom rules active" : "Default"}
+              </span>
+            </button>
+            {policyOpen && (
+              <div className="space-y-3 border-t border-border p-3 text-xs">
+                <div className="flex flex-wrap gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px]"
+                    onClick={() =>
+                      setPolicy((prev) => ({
+                        ...prev,
+                        deleteRequireProposal: "actor.is_agent",
+                      }))
+                    }
+                  >
+                    Agent-safe deletes
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-[11px]"
+                    onClick={() =>
+                      setPolicy((prev) => ({
+                        ...prev,
+                        createRequireProposal: "actor.is_agent",
+                        updateRequireProposal: "actor.is_agent",
+                        deleteRequireProposal: "actor.is_agent",
+                      }))
+                    }
+                  >
+                    Agents propose all writes
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-[11px]"
+                    onClick={() => setPolicy({ ...EMPTY_POLICY })}
+                  >
+                    Clear policy
+                  </Button>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  Variables: <code className="font-mono">actor.kind</code>, <code className="font-mono">actor.role</code>,{" "}
+                  <code className="font-mono">actor.is_agent</code>, <code className="font-mono">record.*</code>,{" "}
+                  <code className="font-mono">input.*</code>, <code className="font-mono">changed_fields</code>.
+                </p>
+
+                <div className="space-y-1">
+                  <Label htmlFor="pol-read-allow" className="text-[11px]">
+                    read.allow
+                  </Label>
+                  <Input
+                    id="pol-read-allow"
+                    placeholder='e.g. record.owner == "household" || record.owner == actor.path'
+                    value={policy.readAllow}
+                    onChange={(e) => setPolicy((p) => ({ ...p, readAllow: e.target.value }))}
+                    className="h-8 font-mono text-[11px]"
+                  />
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-create-allow" className="text-[11px]">
+                      create.allow
+                    </Label>
+                    <Input
+                      id="pol-create-allow"
+                      placeholder="optional CEL"
+                      value={policy.createAllow}
+                      onChange={(e) => setPolicy((p) => ({ ...p, createAllow: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-create-prop" className="text-[11px]">
+                      create.require_proposal
+                    </Label>
+                    <Input
+                      id="pol-create-prop"
+                      placeholder="e.g. actor.is_agent"
+                      value={policy.createRequireProposal}
+                      onChange={(e) => setPolicy((p) => ({ ...p, createRequireProposal: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-update-allow" className="text-[11px]">
+                      update.allow
+                    </Label>
+                    <Input
+                      id="pol-update-allow"
+                      placeholder="optional CEL"
+                      value={policy.updateAllow}
+                      onChange={(e) => setPolicy((p) => ({ ...p, updateAllow: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-update-prop" className="text-[11px]">
+                      update.require_proposal
+                    </Label>
+                    <Input
+                      id="pol-update-prop"
+                      placeholder='e.g. actor.is_agent && changed_fields.contains("status")'
+                      value={policy.updateRequireProposal}
+                      onChange={(e) => setPolicy((p) => ({ ...p, updateRequireProposal: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-delete-allow" className="text-[11px]">
+                      delete.allow
+                    </Label>
+                    <Input
+                      id="pol-delete-allow"
+                      placeholder="optional CEL"
+                      value={policy.deleteAllow}
+                      onChange={(e) => setPolicy((p) => ({ ...p, deleteAllow: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-delete-prop" className="text-[11px]">
+                      delete.require_proposal
+                    </Label>
+                    <Input
+                      id="pol-delete-prop"
+                      placeholder="e.g. actor.is_agent"
+                      value={policy.deleteRequireProposal}
+                      onChange={(e) => setPolicy((p) => ({ ...p, deleteRequireProposal: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
         <DialogFooter>

@@ -37,6 +37,8 @@ pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
     "sessions",
     "shares",
     "proposals",
+    "operations",
+    "links",
     "sandboxes",
     "schema",
     "backups",
@@ -128,6 +130,9 @@ pub struct Collection {
     pub description: String,
     #[serde(default)]
     pub fields: Vec<Field>,
+    /// Optional per-collection CEL access & proposal policy rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::policy::CollectionPolicy>,
 }
 
 /// The sole built-in record collection (platform primitive for identity,
@@ -166,6 +171,7 @@ pub fn people_collection() -> Collection {
                 description: String::new(),
             },
         ],
+        policy: None,
     }
 }
 
@@ -233,7 +239,11 @@ pub fn validate_collection_spec(spec: &Collection) -> Result<()> {
             spec.id_prefix
         )));
     }
-    validate_fields(&spec.fields, true, 0)
+    validate_fields(&spec.fields, true, 0)?;
+    if let Some(policy) = &spec.policy {
+        policy.validate()?;
+    }
+    Ok(())
 }
 
 /// Validates a collection spec and fills in derived defaults (`id_prefix`, `type_name`).
@@ -245,6 +255,13 @@ pub fn normalize_collection_spec(spec: &Collection) -> Result<Collection> {
     }
     if out.id_prefix.is_empty() {
         out.id_prefix = derive_id_prefix(&out.name);
+    }
+    if out
+        .policy
+        .as_ref()
+        .is_some_and(crate::policy::CollectionPolicy::is_empty)
+    {
+        out.policy = None;
     }
     Ok(out)
 }
@@ -527,6 +544,7 @@ pub(crate) mod test_schemas {
                 f("latitude", Kind::Number, false),
                 f("longitude", Kind::Number, false),
             ],
+            policy: None,
         }
     }
 
@@ -555,6 +573,7 @@ pub(crate) mod test_schemas {
                     false,
                 ),
             ],
+            policy: None,
         }
     }
 
@@ -577,6 +596,7 @@ pub(crate) mod test_schemas {
                 ),
                 f("attendees", ref_array("people"), false),
             ],
+            policy: None,
         }
     }
 
@@ -600,6 +620,7 @@ pub(crate) mod test_schemas {
                     false,
                 ),
             ],
+            policy: None,
         }
     }
 
@@ -615,6 +636,7 @@ pub(crate) mod test_schemas {
                 f("amount", Kind::Money, true),
                 f("account", Kind::String, false),
             ],
+            policy: None,
         }
     }
 
@@ -633,6 +655,7 @@ pub(crate) mod test_schemas {
                 f("assignees", ref_array("people"), false),
                 f("notes", Kind::String, false),
             ],
+            policy: None,
         }
     }
 
@@ -653,6 +676,7 @@ pub(crate) mod test_schemas {
                 ),
                 f("kind", Kind::String, false),
             ],
+            policy: None,
         }
     }
 
@@ -787,6 +811,7 @@ mod tests {
                 id_prefix: "it".into(),
                 description: String::new(),
                 fields: vec![],
+                policy: None,
             };
             assert!(
                 matches!(validate_collection_spec(&spec), Err(Error::InvalidArgument(_))),
@@ -804,6 +829,7 @@ mod tests {
                 id_prefix: "it".into(),
                 description: String::new(),
                 fields: vec![],
+                policy: None,
             };
             assert!(
                 matches!(validate_collection_spec(&spec), Err(Error::InvalidArgument(_))),
@@ -838,6 +864,7 @@ mod tests {
                     required: false,
                     description: String::new(),
                 }],
+                policy: None,
             };
             assert!(
                 matches!(validate_collection_spec(&spec), Err(Error::InvalidArgument(_))),
@@ -859,6 +886,7 @@ mod tests {
                     required: false,
                     description: String::new(),
                 }],
+                policy: None,
             };
             validate_collection_spec(&spec).unwrap_or_else(|e| {
                 panic!("reference target {good_target} should be accepted, got {e}")
@@ -883,6 +911,7 @@ mod tests {
                 id_prefix: "it".into(),
                 description: String::new(),
                 fields: vec![],
+                policy: None,
             };
             assert!(
                 validate_collection_spec(&spec).is_err(),
@@ -903,6 +932,7 @@ mod tests {
             id_prefix: String::new(),
             description: String::new(),
             fields: vec![],
+            policy: None,
         })
         .unwrap();
         assert_eq!(normalized.id_prefix, "ai");
@@ -917,6 +947,7 @@ mod tests {
                 id_prefix: bad_prefix.into(),
                 description: String::new(),
                 fields: vec![],
+                policy: None,
             };
             assert!(
                 validate_collection_spec(&spec).is_err(),
@@ -937,6 +968,7 @@ mod tests {
                     required: false,
                     description: String::new(),
                 }],
+                policy: None,
             };
             assert!(
                 validate_collection_spec(&spec).is_err(),
@@ -964,6 +996,7 @@ mod tests {
                     description: String::new(),
                 },
             ],
+            policy: None,
         };
         assert!(validate_collection_spec(&dup_top).is_err());
 
@@ -994,6 +1027,7 @@ mod tests {
                 required: false,
                 description: String::new(),
             }],
+            policy: None,
         };
         assert!(validate_collection_spec(&dup_nested).is_err());
 
@@ -1009,6 +1043,7 @@ mod tests {
                 required: false,
                 description: String::new(),
             }],
+            policy: None,
         };
         assert!(validate_collection_spec(&empty_enum).is_err());
 
@@ -1023,6 +1058,7 @@ mod tests {
                 required: false,
                 description: String::new(),
             }],
+            policy: None,
         };
         assert!(validate_collection_spec(&empty_obj).is_err());
     }

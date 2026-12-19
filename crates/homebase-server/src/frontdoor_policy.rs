@@ -80,6 +80,7 @@ const RESERVED_V1_SEGMENTS: &[&str] = &[
     "agent-runs",
     "sandboxes",
     "proposals",
+    "operations",
     "ai",
     "groups",
     "grants",

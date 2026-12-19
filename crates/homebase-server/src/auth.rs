@@ -1683,9 +1683,16 @@ pub async fn create_app(
     let scopes: Vec<String> =
         serde_json::from_value(body.get("scopes").cloned().unwrap_or_default())
             .map_err(|_| ApiError(Error::invalid("scopes must be a list of strings")))?;
-    let app = hub
-        .store
-        .create_app(q.id.as_deref(), field(&body, "display_name")?, scopes)?;
+    let client_kind = match body.get("client_kind").and_then(Value::as_str) {
+        Some(raw) => homestead_core::ClientKind::parse(raw)?,
+        None => homestead_core::ClientKind::App,
+    };
+    let app = hub.store.create_app_with_kind(
+        q.id.as_deref(),
+        field(&body, "display_name")?,
+        scopes,
+        client_kind,
+    )?;
     hub.store.log_auth(&who.path(), "app.create", &app.path)?;
     ok_json(app)
 }

@@ -52,12 +52,27 @@ export interface FieldSchema {
   fields?: FieldSchema[];
 }
 
+export interface VerbPolicy {
+  /** CEL boolean expression: if false, the action is denied. */
+  allow?: string;
+  /** CEL boolean expression (mutating verbs): if true, downgrades Allow -> RequireProposal. */
+  require_proposal?: string;
+}
+
+export interface CollectionPolicy {
+  read?: VerbPolicy;
+  create?: VerbPolicy;
+  update?: VerbPolicy;
+  delete?: VerbPolicy;
+}
+
 export interface CollectionSchema {
   name: string;
   type_name: string;
   id_prefix: string;
   description?: string;
   fields: FieldSchema[];
+  policy?: CollectionPolicy | null;
 }
 
 export interface CelTimestamp {

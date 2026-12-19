@@ -3,7 +3,8 @@
 
 use homestead_core::access::{app_allows_record_verb, RecordVerb, VisibilityFilter};
 use homestead_core::{
-    Access, Error, ListParams, ListResult, Principal, Resource, Result, Revision, Role,
+    Access, ActorContext, Decision, Error, ListParams, ListResult, Principal, Resource, Result,
+    Revision, Role,
 };
 use serde_json::{Map, Value};
 
@@ -90,6 +91,19 @@ fn access_to_verb(access: Access) -> RecordVerb {
     }
 }
 
+fn decision_to_result(who: &Principal, collection: &str, d: Decision) -> Result<()> {
+    match d {
+        Decision::Allow => Ok(()),
+        Decision::RequireProposal { reason } => {
+            Err(Error::PermissionDenied(format!("proposal required: {reason}")))
+        }
+        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+            "{} can't access {collection}: {reason}",
+            who.path()
+        ))),
+    }
+}
+
 fn visible_raw(
     hub: &Hub,
     who: &Principal,
@@ -97,28 +111,47 @@ fn visible_raw(
     id: &str,
     verb: RecordVerb,
 ) -> Result<Resource> {
-    check_app_scope(who, collection, verb)?;
+    visible_raw_with_actor(hub, who, None, collection, id, verb, None)
+}
+
+fn visible_raw_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: &str,
+    verb: RecordVerb,
+    input: Option<&Value>,
+) -> Result<Resource> {
+    check_app_scope(who, collection, RecordVerb::Read)?;
     check_people_write_guard(who, collection, verb)?;
     let res = hub.store.get(collection, id)?;
     if !who.can_see_owner(&res.owner) {
         return Err(Error::NotFound(format!("{collection}/{id} not found")));
     }
-    let can_read = hub
-        .store
-        .authorize_record(who, collection, collection, &res, RecordVerb::Read)?;
-    if !can_read {
+    let read_decision = hub.store.evaluate_record_policy(
+        who,
+        actor_override,
+        collection,
+        collection,
+        &res,
+        RecordVerb::Read,
+        None,
+    )?;
+    if !read_decision.is_allow() {
         return Err(Error::NotFound(format!("{collection}/{id} not found")));
     }
     if verb != RecordVerb::Read {
-        let can_verb = hub
-            .store
-            .authorize_record(who, collection, collection, &res, verb)?;
-        if !can_verb {
-            return Err(Error::PermissionDenied(format!(
-                "{} doesn't have permission for that action on {collection}/{id}",
-                who.path()
-            )));
-        }
+        let verb_decision = hub.store.evaluate_record_policy(
+            who,
+            actor_override,
+            collection,
+            collection,
+            &res,
+            verb,
+            input,
+        )?;
+        decision_to_result(who, collection, verb_decision)?;
     }
     Ok(res)
 }
@@ -317,9 +350,34 @@ pub fn create_with_version(
     create_with_version_and_depth(hub, who, collection, id, body, schema_version, 0)
 }
 
+pub fn create_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor: &ActorContext,
+    collection: &str,
+    id: Option<&str>,
+    body: Value,
+) -> Result<Resource> {
+    create_inner(hub, who, Some(actor), collection, id, body, None, 0)
+}
+
 pub fn create_with_version_and_depth(
     hub: &Hub,
     who: &Principal,
+    collection: &str,
+    id: Option<&str>,
+    body: Value,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
+) -> Result<Resource> {
+    create_inner(hub, who, None, collection, id, body, schema_version, trigger_depth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_inner(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
     collection: &str,
     id: Option<&str>,
     body: Value,
@@ -331,7 +389,6 @@ pub fn create_with_version_and_depth(
         .and_then(Value::as_str)
         .unwrap_or("household")
         .to_string();
-    check_app_scope(who, collection, RecordVerb::Create)?;
     check_people_write_guard(who, collection, RecordVerb::Create)?;
     if !who.can_see_owner(&owner) {
         return Err(Error::PermissionDenied(format!(
@@ -340,15 +397,15 @@ pub fn create_with_version_and_depth(
         )));
     }
     who.check_ext(&body)?;
-    if !hub
-        .store
-        .authorize_create(who, collection, collection, &owner)?
-    {
-        return Err(Error::PermissionDenied(format!(
-            "{} doesn't have permission to create in \"{collection}\"",
-            who.path()
-        )));
-    }
+    let decision = hub.store.evaluate_create_policy(
+        who,
+        actor_override,
+        collection,
+        collection,
+        &owner,
+        &body,
+    )?;
+    decision_to_result(who, collection, decision)?;
     let res = hub.store.create_as(
         collection,
         id,
@@ -443,10 +500,47 @@ pub fn update_with_version(
     update_with_version_and_depth(hub, who, collection, id, patch, if_match, schema_version, 0)
 }
 
+pub fn update_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor: &ActorContext,
+    collection: &str,
+    id: &str,
+    patch: Value,
+    if_match: Option<&str>,
+) -> Result<Resource> {
+    update_inner(hub, who, Some(actor), collection, id, patch, if_match, None, 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn update_with_version_and_depth(
     hub: &Hub,
     who: &Principal,
+    collection: &str,
+    id: &str,
+    patch: Value,
+    if_match: Option<&str>,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
+) -> Result<Resource> {
+    update_inner(
+        hub,
+        who,
+        None,
+        collection,
+        id,
+        patch,
+        if_match,
+        schema_version,
+        trigger_depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_inner(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
     collection: &str,
     id: &str,
     patch: Value,
@@ -463,7 +557,7 @@ pub fn update_with_version_and_depth(
     } else {
         RecordVerb::Update
     };
-    visible_raw(hub, who, collection, id, verb)?;
+    visible_raw_with_actor(hub, who, actor_override, collection, id, verb, Some(&patch))?;
     who.check_ext(&patch)?;
     if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
         if !who.can_see_owner(owner) {
@@ -512,16 +606,58 @@ pub fn delete_with_version(
     delete_with_version_and_depth(hub, who, collection, id, if_match, schema_version, 0)
 }
 
+pub fn delete_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor: &ActorContext,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> Result<Resource> {
+    delete_inner(hub, who, Some(actor), collection, id, if_match, None, 0)
+}
+
 pub fn delete_with_version_and_depth(
     hub: &Hub,
     who: &Principal,
     collection: &str,
     id: &str,
     if_match: Option<&str>,
+    schema_version: Option<u32>,
+    trigger_depth: u8,
+) -> Result<Resource> {
+    delete_inner(
+        hub,
+        who,
+        None,
+        collection,
+        id,
+        if_match,
+        schema_version,
+        trigger_depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_inner(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: &str,
+    if_match: Option<&str>,
     _schema_version: Option<u32>,
     trigger_depth: u8,
 ) -> Result<Resource> {
-    visible_raw(hub, who, collection, id, RecordVerb::Delete)?;
+    visible_raw_with_actor(
+        hub,
+        who,
+        actor_override,
+        collection,
+        id,
+        RecordVerb::Delete,
+        None,
+    )?;
     let res = hub.store.delete_as(
         collection,
         id,

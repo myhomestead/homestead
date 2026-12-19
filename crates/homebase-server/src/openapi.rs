@@ -195,7 +195,48 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         }),
     );
 
-    let reserved = ["ProblemDetails", "Money", "Blob", "Revision", "SearchHit", "Link"];
+    schemas.insert(
+        "VerbPolicy".into(),
+        json!({
+            "type": "object",
+            "description": "Per-verb CEL access and proposal rules for a collection.",
+            "properties": {
+                "allow": {
+                    "type": "string",
+                    "description": "CEL predicate that must evaluate to true for the request to proceed."
+                },
+                "require_proposal": {
+                    "type": "string",
+                    "description": "CEL predicate that routes matching mutations to the proposal workflow (invalid on read)."
+                }
+            }
+        }),
+    );
+
+    schemas.insert(
+        "CollectionPolicy".into(),
+        json!({
+            "type": "object",
+            "description": "Per-collection CEL access and proposal policy evaluated alongside principal scopes.",
+            "properties": {
+                "read": { "$ref": "#/components/schemas/VerbPolicy" },
+                "create": { "$ref": "#/components/schemas/VerbPolicy" },
+                "update": { "$ref": "#/components/schemas/VerbPolicy" },
+                "delete": { "$ref": "#/components/schemas/VerbPolicy" }
+            }
+        }),
+    );
+
+    let reserved = [
+        "ProblemDetails",
+        "Money",
+        "Blob",
+        "Revision",
+        "SearchHit",
+        "Link",
+        "VerbPolicy",
+        "CollectionPolicy",
+    ];
     let mut seen_names: HashSet<String> = reserved.iter().map(|s| (*s).to_string()).collect();
 
     for coll in collections {
@@ -673,15 +714,37 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         json!({
             "get": {
                 "operationId": "list_types",
-                "summary": "List registered dynamic collections",
+                "summary": "List registered dynamic collections (including fields and optional CEL policy)",
                 "tags": ["platform"],
                 "responses": { "200": { "description": "Collection schemas." } }
             },
             "post": {
                 "operationId": "create_type",
-                "summary": "Register a new dynamic collection (admin)",
+                "summary": "Register a new dynamic collection with optional CEL policy (admin)",
                 "tags": ["platform"],
-                "responses": { "200": { "description": "Created collection." } }
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "type_name": { "type": "string" },
+                                    "id_prefix": { "type": "string" },
+                                    "description": { "type": "string" },
+                                    "fields": { "type": "array", "items": { "type": "object" } },
+                                    "policy": { "$ref": "#/components/schemas/CollectionPolicy" }
+                                },
+                                "required": ["name", "type_name", "id_prefix"]
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Created collection." },
+                    "400": problem_response("Invalid schema or CEL policy")
+                }
             }
         }),
     );
@@ -703,11 +766,31 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
             },
             "patch": {
                 "operationId": "update_type",
-                "summary": "Update a dynamic collection's metadata or fields (admin)",
+                "summary": "Update a dynamic collection's metadata, fields, or CEL policy (admin)",
                 "tags": ["platform"],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "description": { "type": "string" },
+                                    "fields": { "type": "array", "items": { "type": "object" } },
+                                    "policy": {
+                                        "oneOf": [
+                                            { "$ref": "#/components/schemas/CollectionPolicy" },
+                                            { "type": "null" }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
                 "responses": {
                     "200": { "description": "Updated collection schema." },
-                    "400": problem_response("Invalid schema"),
+                    "400": problem_response("Invalid schema or CEL policy"),
                     "404": problem_response("Not found")
                 }
             },
