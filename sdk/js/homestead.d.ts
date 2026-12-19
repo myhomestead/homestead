@@ -90,6 +90,26 @@ export type CelBuilder<T> = {
     : CelField<T[K]>;
 };
 
+export type ExpandOption = string | string[];
+
+export type IncludedMap = Record<string, Resource | Blob>;
+
+export interface ExpandOptions {
+  /** Reference field paths (depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`. */
+  expand: ExpandOption;
+}
+
+export interface ExpandedRecordResult<T = Resource> {
+  record: T;
+  included: IncludedMap;
+  links?: Record<string, Link[]>;
+}
+
+export interface BlobUrlOptions {
+  variant?: "thumb" | "view" | "poster" | "original";
+  format?: "jpeg" | "webp" | "png";
+}
+
 export interface ListOptions<T = Resource> {
   /** A CEL filter string or `cel` expression, e.g. `merchant == "Costco" && total.amount > 100`. */
   filter?: string | CelExpr;
@@ -105,6 +125,8 @@ export interface ListOptions<T = Resource> {
   pageToken?: string;
   show_deleted?: boolean;
   showDeleted?: boolean;
+  /** Reference fields (depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`. */
+  expand?: ExpandOption;
 }
 
 export interface ListAllOptions<T = Resource> extends ListOptions<T> {
@@ -131,6 +153,10 @@ export interface SearchOptions {
 export interface ListResult<T = Resource> {
   results: T[];
   next_page_token?: string;
+  /** Side-loaded referenced records and blobs keyed by canonical AEP-122 path when `expand` is requested. */
+  included?: IncludedMap;
+  /** Visible cross-record links grouped by record path when `links:<relation>` or `links:*` is expanded. */
+  links?: Record<string, Link[]>;
 }
 
 export interface ChangeEvent<T = Resource> {
@@ -365,7 +391,9 @@ export interface CollectionClient<T extends Resource = Resource, P extends strin
   listAll(options?: ListAllOptions<T>): Promise<T[]>;
   iterate(options?: ListAllOptions<T>): AsyncGenerator<T, void, unknown>;
   get(pathOrId: P | string): Promise<T>;
+  get(pathOrId: P | string, options: ExpandOptions): Promise<ExpandedRecordResult<T>>;
   batchGet(pathsOrIds: (P | string)[]): Promise<T[]>;
+  batchGet(pathsOrIds: (P | string)[], options: ExpandOptions): Promise<ListResult<T>>;
   create(body: Record<string, unknown>, options?: { id?: string }): Promise<T>;
   update(pathOrId: P | string, patch: Record<string, unknown>, options?: { etag?: string }): Promise<T>;
   mutate(
@@ -414,6 +442,7 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   collection<T extends Resource = Resource>(name: string): CollectionClient<T, string>;
   /** Polymorphic AEP-122 path shortcuts. */
   get<P extends string>(path: P): Promise<PathToRecord<Schema, P>>;
+  get<P extends string>(path: P, options: ExpandOptions): Promise<ExpandedRecordResult<PathToRecord<Schema, P>>>;
   update<P extends string>(path: P, patch: Record<string, unknown>, options?: { etag?: string }): Promise<PathToRecord<Schema, P>>;
   mutate<P extends string>(
     path: P,
@@ -438,7 +467,10 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   records: Records<Promise<unknown>> & {
     listAll<T = Resource>(collection: string, options?: ListAllOptions<T>): Promise<T[]>;
     iterate<T = Resource>(collection: string, options?: ListAllOptions<T>): AsyncGenerator<T, void, unknown>;
+    get<T = Resource>(path: string): Promise<T>;
+    get<T = Resource>(path: string, options: ExpandOptions): Promise<ExpandedRecordResult<T>>;
     batchGet<T = Resource>(collection: string, paths: string[]): Promise<T[]>;
+    batchGet<T = Resource>(collection: string, paths: string[], options: ExpandOptions): Promise<ListResult<T>>;
     mutate<T = Resource>(
       path: string,
       updater: (current: T) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
@@ -454,12 +486,18 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
       options?: WatchOptions,
     ): () => void;
   };
+  /** Cross-record links (`GET/POST/DELETE /v1/links`). */
+  links: {
+    list(path: string, options?: LinkListOptions): Promise<Link[]>;
+    create(fromPath: string, relation: string, toPath: string): Promise<Link>;
+    delete(fromPath: string, relation: string, toPath: string): Promise<{ deleted: boolean; from_path: string; relation: string; to_path: string }>;
+  };
   blobs: {
     get(path: BlobPath | string): Promise<Blob>;
-    /** A URL for <img src>, signed with this client's token. */
-    url(path: BlobPath | string): string;
+    /** A URL for <img src>, signed with this client's token. Supports `{ variant, format }`. */
+    url(path: BlobPath | string, options?: BlobUrlOptions): string;
     upload(file: File | globalThis.Blob, options?: { owner?: string }): Promise<Blob>;
-    download(path: BlobPath | string): Promise<globalThis.Blob>;
+    download(path: BlobPath | string, options?: BlobUrlOptions): Promise<globalThis.Blob>;
     downloadText(path: BlobPath | string): Promise<string>;
     /** Extracts safe PDF/text metadata and preview text for a stored blob. */
     inspect(path: BlobPath | string): Promise<Record<string, unknown>>;

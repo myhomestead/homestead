@@ -314,3 +314,117 @@ test("hs.schemas manages dynamic collections via /v1/types/{name}", async () => 
   assert.equal(fetch.calls[2].method, "DELETE");
   assert.equal(fetch.calls[2].url, "http://localhost:8787/v1/types/notes?force=true");
 });
+
+test("expand works online, warms offline cache, and hydrates included records offline", async () => {
+  let online = true;
+  const fetch = fakeFetch(async (url, init) => {
+    if (!online) throw new TypeError("Failed to fetch");
+    if (url.includes("/v1/notes?expand=")) {
+      return [
+        200,
+        {
+          results: [
+            { path: "notes/nt-1", id: "nt-1", title: "Deck", author: "people/alex", receipt: "receipts/rc-1" },
+          ],
+          included: {
+            "people/alex": { path: "people/alex", id: "alex", display_name: "Alex" },
+            "receipts/rc-1": { path: "receipts/rc-1", id: "rc-1", merchant: "Acme", document: "documents/doc-1" },
+            "documents/doc-1": { path: "documents/doc-1", id: "doc-1", title: "Invoice" },
+          },
+          links: {
+            "notes/nt-1": [{ from_path: "notes/nt-1", relation: "from_document", to_path: "documents/doc-1" }],
+          },
+        },
+      ];
+    }
+    if (url.endsWith("/v1/notes:batchGet")) {
+      const body = JSON.parse(init.body);
+      assert.deepEqual(body.paths, ["notes/nt-1"]);
+      assert.equal(body.expand, "author,links:from_document");
+      return [
+        200,
+        {
+          results: [{ path: "notes/nt-1", id: "nt-1", title: "Deck", author: "people/alex", receipt: "receipts/rc-1" }],
+          included: {
+            "people/alex": { path: "people/alex", id: "alex", display_name: "Alex" },
+          },
+          links: {
+            "notes/nt-1": [{ from_path: "notes/nt-1", relation: "from_document", to_path: "documents/doc-1" }],
+          },
+        },
+      ];
+    }
+    return [404, {}];
+  });
+
+  const store = createMemoryOfflineStore();
+  const hs = createClient({
+    url: "http://localhost:8787",
+    token: "t",
+    fetch,
+    offline: true,
+    offlineStore: store,
+  });
+
+  // Online list with expand
+  const page = await hs.collection("notes").list({ expand: ["author", "receipt.document", "links:from_document"] });
+  assert.equal(page.results[0].author, "people/alex");
+  assert.equal(page.included["people/alex"].display_name, "Alex");
+  assert.equal(page.included["documents/doc-1"].title, "Invoice");
+  assert.equal(page.links["notes/nt-1"][0].relation, "from_document");
+
+  // Online get with expand routes through :batchGet
+  const single = await hs.get("notes/nt-1", { expand: ["author", "links:from_document"] });
+  assert.equal(single.record.path, "notes/nt-1");
+  assert.equal(single.included["people/alex"].display_name, "Alex");
+  assert.equal(single.links["notes/nt-1"].length, 1);
+
+  // Drop offline: included records were auto-cached under their respective collections!
+  online = false;
+  const offlinePage = await hs.collection("notes").list({ expand: ["author", "receipt.document"] });
+  assert.equal(offlinePage.results.length, 1);
+  assert.equal(offlinePage.included["people/alex"].display_name, "Alex");
+  assert.equal(offlinePage.included["receipts/rc-1"].merchant, "Acme");
+  assert.equal(offlinePage.included["documents/doc-1"].title, "Invoice");
+
+  const offlineSingle = await hs.collection("notes").get("nt-1", { expand: ["author"] });
+  assert.equal(offlineSingle.record.path, "notes/nt-1");
+  assert.equal(offlineSingle.included["people/alex"].display_name, "Alex");
+
+  const offlineBatch = await hs.collection("notes").batchGet(["nt-1"], { expand: ["receipt.document"] });
+  assert.equal(offlineBatch.results.length, 1);
+  assert.equal(offlineBatch.included["documents/doc-1"].title, "Invoice");
+});
+
+test("hs.links CRUD and hs.blobs.url variant/format options", async () => {
+  const fetch = fakeFetch([
+    [200, { from_path: "notes/nt-1", relation: "from_document", to_path: "documents/doc-1" }],
+    [200, { results: [{ from_path: "notes/nt-1", relation: "from_document", to_path: "documents/doc-1" }] }],
+    [200, { deleted: true, from_path: "notes/nt-1", relation: "from_document", to_path: "documents/doc-1" }],
+  ]);
+  const hs = createClient({ url: "http://localhost:8787", token: "tok_123", fetch });
+
+  const created = await hs.links.create("notes/nt-1", "from_document", "documents/doc-1");
+  assert.equal(created.relation, "from_document");
+  const list = await hs.links.list("notes/nt-1", { relation: "from_document", direction: "from" });
+  assert.equal(list.length, 1);
+  const removed = await hs.links.delete("notes/nt-1", "from_document", "documents/doc-1");
+  assert.equal(removed.deleted, true);
+
+  assert.equal(fetch.calls[0].method, "POST");
+  assert.equal(fetch.calls[0].url, "http://localhost:8787/v1/links");
+  assert.equal(fetch.calls[1].method, "GET");
+  assert.match(fetch.calls[1].url, /\/v1\/links\?path=notes%2Fnt-1&relation=from_document&direction=from/);
+  assert.equal(fetch.calls[2].method, "DELETE");
+  assert.match(fetch.calls[2].url, /\/v1\/links\?from_path=notes%2Fnt-1&relation=from_document&to_path=documents%2Fdoc-1/);
+
+  // Blob thumbnail / variant URL options
+  assert.equal(
+    hs.blobs.url("blobs/bl-1"),
+    "http://localhost:8787/v1/blobs/bl-1:download?access_token=tok_123",
+  );
+  assert.equal(
+    hs.blobs.url("bl-1", { variant: "thumb", format: "webp" }),
+    "http://localhost:8787/v1/blobs/bl-1:download?access_token=tok_123&variant=thumb&format=webp",
+  );
+});

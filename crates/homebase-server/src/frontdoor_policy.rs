@@ -65,6 +65,7 @@ const RESERVED_V1_SEGMENTS: &[&str] = &[
     "access-log",
     "auth-events",
     "blobs",
+    "links",
     "shares",
     "types",
     "capabilities",
@@ -552,11 +553,15 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 | "/v1/shares"
                 | "/v1/changes"
                 | "/v1/blobs"
+                | "/v1/links"
                 | "/v1/ai/capabilities"
                 | "/v1/agent-connections"
                 | "/v1/homestead:connectCode"
         )
     {
+        return true;
+    }
+    if matches!(*method, Method::POST | Method::DELETE) && path == "/v1/links" {
         return true;
     }
     if *method == Method::POST && matches!(path, "/v1/blobs" | "/v1/ai:generate") {

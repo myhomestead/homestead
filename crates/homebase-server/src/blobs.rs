@@ -177,6 +177,12 @@ pub async fn list(
     ok_json(json!({"results": blobs}))
 }
 
+pub(crate) fn visible_blob(hub: &Hub, who: &Principal, id: &str) -> Option<homestead_core::Blob> {
+    authorize_read_download(hub, who, id)
+        .ok()
+        .map(|(blob, _)| blob)
+}
+
 fn authorize_read_download(
     hub: &Hub,
     who: &Principal,
