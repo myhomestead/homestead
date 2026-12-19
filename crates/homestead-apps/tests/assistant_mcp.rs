@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use base64::Engine;
 use homestead_core::Store;
-use homestead_hub::{router, Config, Hub};
+use homestead_apps::{router, Config, Hub};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

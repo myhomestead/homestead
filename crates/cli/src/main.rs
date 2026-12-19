@@ -6,9 +6,10 @@ use homestead_cli::ops;
 use homestead_cli::*;
 use serde_json::Value;
 
-const HELP: &str = "homestead: your personal backend & sandboxed household app CLI
+const HELP: &str = "homestead: your personal backend & sandboxed household app platform
 
 Server & household:
+  homestead serve [--dir <path>] [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>] [--port <n>] [--restore <path>] [--open]
   homestead up [--dir <path>] [--db <path>] [--apps-dir <dir>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
   homestead status [--json]
   homestead open [app-id]
@@ -101,6 +102,7 @@ fn main() {
                     | "--listen"
                     | "--origin"
                     | "--port"
+                    | "--restore"
                     | "--role"
                     | "--devices"
                     | "--since"
@@ -132,44 +134,53 @@ fn main() {
     }
 
     match positional.first().map(|s| s.as_str()) {
-        Some("up") => {
-            let hub_bin = ops::locate_hub_binary().unwrap_or_else(|e| fail(e));
+        Some("serve" | "up") => {
             let port: u16 = flag("--port")
                 .map(|p| p.parse::<u16>().unwrap_or_else(|_| fail("invalid --port")))
                 .unwrap_or(8787);
             let listen = flag("--listen").unwrap_or_else(|| format!("0.0.0.0:{port}"));
             let origin = flag("--origin").unwrap_or_else(|| format!("http://localhost:{port}"));
-            let workspace_dir = flag("--dir")
-                .map(PathBuf::from)
-                .unwrap_or_else(ops::default_workspace_dir);
+            let workspace_override = flag("--dir")
+                .or_else(|| flag("--apps-dir"))
+                .or_else(|| {
+                    std::env::var("HOMESTEAD_DIR")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .or_else(|| {
+                    std::env::var("HOMESTEAD_APPS_DIR")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .map(PathBuf::from);
+            let resolved_workspace = workspace_override
+                .or_else(homestead_core::app_disk::default_workspace_dir)
+                .or_else(|| Some(ops::default_workspace_dir()));
             let db_path = match flag("--db") {
                 Some(p) => PathBuf::from(p),
                 None => {
-                    let data_dir = workspace_dir.join("data");
+                    let ws = resolved_workspace
+                        .clone()
+                        .unwrap_or_else(ops::default_workspace_dir);
+                    let data_dir = ws.join("data");
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {
                         fail(format!("could not create {}: {e}", data_dir.display()));
                     }
                     data_dir.join("homestead.db")
                 }
             };
-            let mut cmd = std::process::Command::new(&hub_bin);
-            cmd.arg("--dir")
-                .arg(&workspace_dir)
-                .arg("--db")
-                .arg(&db_path)
-                .arg("--listen")
-                .arg(&listen)
-                .arg("--origin")
-                .arg(&origin);
-            if let Some(apps_dir) = flag("--apps-dir") {
-                cmd.arg("--apps-dir").arg(apps_dir);
+            if let Some(restore_path) = flag("--restore") {
+                if let Err(e) = homestead_apps::restore_backup(
+                    &db_path.to_string_lossy(),
+                    resolved_workspace,
+                    std::path::Path::new(&restore_path),
+                ) {
+                    fail(e);
+                }
+                return;
             }
-            let open_on_ready = has("--open");
-            let open_url = format!("{origin}/");
-            let mut child = cmd
-                .spawn()
-                .unwrap_or_else(|e| fail(format!("failed to start {}: {e}", hub_bin.display())));
-            if open_on_ready {
+            if has("--open") {
+                let open_url = format!("{}/", origin.trim_end_matches('/'));
                 std::thread::spawn(move || {
                     for _ in 0..30 {
                         std::thread::sleep(Duration::from_millis(200));
@@ -180,46 +191,44 @@ fn main() {
                     }
                 });
             }
-            let status = child
-                .wait()
-                .unwrap_or_else(|e| fail(format!("hub process error: {e}")));
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+            let rt = tokio::runtime::Runtime::new()
+                .unwrap_or_else(|e| fail(format!("could not start runtime: {e}")));
+            if let Err(e) = rt.block_on(homestead_apps::run_server(homestead_apps::ServeOptions {
+                db: db_path.to_string_lossy().into_owned(),
+                workspace_dir: resolved_workspace,
+                listen,
+                origin,
+            })) {
+                fail(e);
             }
         }
         Some("restore") => {
             let backup_path = positional
                 .get(1)
                 .unwrap_or_else(|| fail("restore needs <backup-path> (folder or .hsbackup file)"));
-            let hub_bin = ops::locate_hub_binary().unwrap_or_else(|e| fail(e));
-            let workspace_dir = flag("--dir")
+            let resolved_workspace = flag("--dir")
+                .or_else(|| flag("--apps-dir"))
                 .map(PathBuf::from)
-                .unwrap_or_else(ops::default_workspace_dir);
+                .or_else(|| Some(ops::default_workspace_dir()));
             let db_path = match flag("--db") {
                 Some(p) => PathBuf::from(p),
                 None => {
-                    let data_dir = workspace_dir.join("data");
+                    let ws = resolved_workspace
+                        .clone()
+                        .unwrap_or_else(ops::default_workspace_dir);
+                    let data_dir = ws.join("data");
                     if let Err(e) = std::fs::create_dir_all(&data_dir) {
                         fail(format!("could not create {}: {e}", data_dir.display()));
                     }
                     data_dir.join("homestead.db")
                 }
             };
-            let mut cmd = std::process::Command::new(&hub_bin);
-            cmd.arg("--dir")
-                .arg(&workspace_dir)
-                .arg("--db")
-                .arg(&db_path)
-                .arg("--restore")
-                .arg(backup_path);
-            if let Some(apps_dir) = flag("--apps-dir") {
-                cmd.arg("--apps-dir").arg(apps_dir);
-            }
-            let status = cmd
-                .status()
-                .unwrap_or_else(|e| fail(format!("failed to run {}: {e}", hub_bin.display())));
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
+            if let Err(e) = homestead_apps::restore_backup(
+                &db_path.to_string_lossy(),
+                resolved_workspace,
+                std::path::Path::new(backup_path),
+            ) {
+                fail(e);
             }
         }
         Some("status") => {

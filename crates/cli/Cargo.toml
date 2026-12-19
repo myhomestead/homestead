@@ -1,6 +1,6 @@
 [package]
 name = "homestead-cli"
-description = "homestead: make, try and ship Homestead apps"
+description = "homestead: single-binary personal backend & sandboxed household app platform CLI"
 version.workspace = true
 edition.workspace = true
 
@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 homestead-core = { path = "../core" }
+homestead-apps = { path = "../homestead-apps" }
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
@@ -17,8 +18,7 @@ ureq.workspace = true
 rand.workspace = true
 sha2.workspace = true
 qrcode.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 
 [dev-dependencies]
-homestead-hub = { path = "../hub" }
-tokio.workspace = true
 axum.workspace = true

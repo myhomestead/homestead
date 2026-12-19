@@ -1740,7 +1740,7 @@ describe('Task 09 Boundaries — Examples, Console & Docs', () => {
   });
 
   it('console user-facing copy in app.js and index.html never uses the word "hub"', () => {
-    const html = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/index.html'), 'utf8');
+    const html = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/index.html'), 'utf8');
     const visibleHtml = html
       .replace(/<script[\s\S]*?<\/script>/gi, '')
       .replace(/<style[\s\S]*?<\/style>/gi, '')
@@ -1748,7 +1748,7 @@ describe('Task 09 Boundaries — Examples, Console & Docs', () => {
       .replace(/<[^>]+>/g, ' ');
     assert.equal(/\bhub\b/i.test(visibleHtml), false, 'index.html visible text must not say "hub"');
 
-    const js = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+    const js = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
     const badStrings = findHubCopyViolations(js);
     assert.deepEqual(
       badStrings,
@@ -1758,7 +1758,7 @@ describe('Task 09 Boundaries — Examples, Console & Docs', () => {
   });
 
   it('console prettyValue handles null, empty objects/arrays, and deeply nested objects without [object Object]', () => {
-    const js = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+    const js = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
     const start = js.indexOf('function prettyValue(');
     assert.ok(start !== -1, 'prettyValue function not found in console/app.js');
 
@@ -1937,7 +1937,7 @@ ${minifiedLine}
   });
 
   it('NO trust, verified, or unverified badges exist anywhere in console app.js, index.html, or registry/**/*.json', () => {
-    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
     const badgeHits = findTrustBadgeViolations(appJs);
     assert.deepEqual(
       badgeHits,
@@ -1945,7 +1945,7 @@ ${minifiedLine}
       `console must have ZERO trust/verified/unverified badges: ${JSON.stringify(badgeHits)}`,
     );
 
-    const html = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/index.html'), 'utf8');
+    const html = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/index.html'), 'utf8');
     const visibleHtml = html
       .replace(/<script[\s\S]*?<\/script>/gi, '')
       .replace(/<style[\s\S]*?<\/style>/gi, '')

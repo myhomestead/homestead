@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/hub", "crates/cli", "crates/relay", "crates/homebase"]
+members = [
+    "crates/core",
+    "crates/homebase-server",
+    "crates/homestead-apps",
+    "crates/homebase",
+    "crates/cli",
+    "crates/relay",
+]
 
 [workspace.package]
 version = "0.1.0"

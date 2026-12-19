@@ -1,6 +1,8 @@
+mod client;
+
 use std::path::PathBuf;
 
-use homestead_cli::{load_config, ops, save_config, Client, Config};
+use client::{load_config, save_config, Client, Config};
 use serde_json::{json, Value};
 
 const HELP: &str = "homebase: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
@@ -142,7 +144,7 @@ async fn main() {
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
                 .unwrap_or_else(|e| fail(format!("could not listen on {listen}: {e}")));
-            let running = homestead_hub::serve::start_homebase(&db, listener, &origin)
+            let running = homebase_server::serve::start_homebase(&db, listener, &origin)
                 .await
                 .unwrap_or_else(|e| fail(e));
 
@@ -203,7 +205,7 @@ async fn main() {
             }
         }
         "collections" => {
-            let res = ops::list_collections(&client()).unwrap_or_else(|e| fail(e));
+            let res = client::list_collections(&client()).unwrap_or_else(|e| fail(e));
             if has("--json") {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
                 return;
@@ -293,7 +295,7 @@ async fn main() {
                 .get(1)
                 .unwrap_or_else(|| fail("usage: homebase query <collection> [--filter <cel>]"));
             let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(50);
-            let res = ops::query_collection(
+            let res = client::query_collection(
                 &client(),
                 coll,
                 flag("--filter").as_deref(),
@@ -308,7 +310,7 @@ async fn main() {
                 .get(1)
                 .unwrap_or_else(|| fail("usage: homebase search <query>"));
             let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(25);
-            let res = ops::search_records(&client(), q, flag("--collection").as_deref(), limit)
+            let res = client::search_records(&client(), q, flag("--collection").as_deref(), limit)
                 .unwrap_or_else(|e| fail(e));
             println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         }
@@ -380,7 +382,7 @@ async fn main() {
                     let id = positional
                         .get(2)
                         .unwrap_or_else(|| fail("usage: homebase token undo <id> [--since <iso>]"));
-                    let report = ops::undo_app_changes(&client(), id, flag("--since").as_deref())
+                    let report = client::undo_app_changes(&client(), id, flag("--since").as_deref())
                         .unwrap_or_else(|e| fail(e));
                     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
                 }

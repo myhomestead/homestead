@@ -18,17 +18,17 @@ private final class SetupCodeBox: @unchecked Sendable {
     }
 }
 
-/// End-to-end Rust↔Swift contract test against a real `homestead-hub` binary.
-/// Runs automatically when `target/debug/homestead-hub` (or `HOMESTEAD_HUB_BIN`) exists,
+/// End-to-end Rust↔Swift contract test against a real `homestead` binary.
+/// Runs automatically when `target/debug/homestead` (or `HOMESTEAD_BIN`) exists,
 /// or fails fast if `HOMESTEAD_LIVE_HUB_TEST=1` is set and the binary is missing.
 final class HubLiveIntegrationTests: XCTestCase {
     func testLiveHubSetupAndCoreEndpoints() async throws {
         let required = ProcessInfo.processInfo.environment["HOMESTEAD_LIVE_HUB_TEST"] == "1"
         guard let binary = HubProcess.locateHubBinary() else {
             if required {
-                XCTFail("HOMESTEAD_LIVE_HUB_TEST=1 but homestead-hub binary was not found.")
+                XCTFail("HOMESTEAD_LIVE_HUB_TEST=1 but homestead binary was not found.")
             }
-            throw XCTSkip("Build homestead-hub first (`cargo build -p homestead-hub`) to run live Rust↔Swift contract tests.")
+            throw XCTSkip("Build homestead first (`cargo build -p homestead-cli`) to run live Rust↔Swift contract tests.")
         }
 
         let port = try allocateFreeLoopbackPort()
@@ -43,6 +43,7 @@ final class HubLiveIntegrationTests: XCTestCase {
         let process = Process()
         process.executableURL = binary
         process.arguments = [
+            "serve",
             "--dir", tempDir.path,
             "--db", proc.dbFileURL.path,
             "--listen", "127.0.0.1:\(port)",
@@ -99,10 +100,10 @@ final class HubLiveIntegrationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(200))
         }
 
-        let info = try XCTUnwrap(initialInfo, "homestead-hub did not become ready on port \(port)")
+        let info = try XCTUnwrap(initialInfo, "homestead server did not become ready on port \(port)")
         XCTAssertFalse(info.setupComplete)
 
-        let code = try XCTUnwrap(setupCodeBox.get(), "Did not capture Setup code from homestead-hub stdout")
+        let code = try XCTUnwrap(setupCodeBox.get(), "Did not capture Setup code from homestead stdout")
 
         // Complete setup
         let issued = try await client.completeSetup(

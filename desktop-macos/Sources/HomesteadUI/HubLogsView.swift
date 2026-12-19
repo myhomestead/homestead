@@ -64,7 +64,7 @@ public struct HubLogsView: View {
                     systemImage: "terminal",
                     description: Text(
                         appState.hubLogs.isEmpty
-                            ? "Logs from homestead-hub will appear here as it runs."
+                            ? "Logs from Homestead will appear here as it runs."
                             : "Try clearing the search filter."
                     )
                 )

@@ -1,7 +1,7 @@
 # Homestead for macOS (Menu-Bar Tray Utility)
 
 Lightweight SwiftUI menu-bar companion and native Quick Start window for
-Homestead on macOS 14+, supervising `homestead-hub` in the background while
+Homestead on macOS 14+, supervising `homestead serve` in the background while
 keeping all household management in the Web Console and `homestead` CLI.
 
 ## What's included
@@ -21,7 +21,7 @@ keeping all household management in the Web Console and `homestead` CLI.
     `Keep Mac awake while plugged in`, `Start at login`, `Quick Start…`,
     `Hub Logs…`, Option-key (`⌥`) diagnostics, and `Quit Homestead` (`⌘Q`).
 - **Hub Supervision & Logs (`HubProcess.swift`, `HubLogsView.swift`):**
-  - Supervises `homestead-hub`, handles wake/network changes, and streams logs
+  - Supervises `homestead serve`, handles wake/network changes, and streams logs
     with live search and diagnostics copy.
 
 Your Homestead workspace lives in `~/homestead/` by default (apps in
@@ -32,8 +32,8 @@ shared with `homestead up`; override with `HOMESTEAD_DIR`,
 ## Development & Tests
 
 ```sh
-# Build homestead-hub (debug) once so live Rust↔Swift contract tests run
-cargo build -p homestead-hub
+# Build homestead (debug) once so live Rust↔Swift contract tests run
+cargo build -p homestead-cli --bin homestead
 
 # Run unit, snapshot render, and live Rust↔Swift integration tests
 swift test --package-path desktop-macos

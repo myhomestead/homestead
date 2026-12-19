@@ -44,11 +44,18 @@ data — with zero cloud databases, zero silos, and 1-click Undo.
 
 ### 1. Run Homestead via the CLI (macOS & Linux — recommended)
 
-Install the `homestead` CLI and `homestead-hub`, then start your Homestead:
+Install the single `homestead` binary, then start your Homestead:
 
 ```sh
-cargo install --path crates/hub --path crates/cli
+cargo install --path crates/cli
 homestead up --open
+```
+
+Or install the lean standalone `homebase` AEP backend (no app bundler/JS runtime):
+
+```sh
+cargo install --path crates/homebase
+homebase serve --open
 ```
 
 Your browser opens a single-screen setup with starter apps (**Documents**,
@@ -60,7 +67,7 @@ skills), and gitignored vault (`data/`) all live cleanly inside `~/homestead/`
 ### 2. Or use the macOS menu-bar tray companion
 
 Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
-[`desktop-macos/`](desktop-macos/README.md)). It supervises `homestead-hub` in
+[`desktop-macos/`](desktop-macos/README.md)). It supervises `homestead serve` in
 your menu bar with **Start at login**, **Keep Mac awake while plugged in**, and
 a native **Quick Start** window.
 
@@ -112,11 +119,12 @@ Read the **[Getting Started Guide](docs/getting-started.md)** and
 | Path | What it is |
 | --- | --- |
 | `crates/core` | SQLite store: dynamic collections, FTS5/hybrid search, revisions, CEL filters, encrypted deduplicated backups, static manifest/security review, and `Edition` (`Homebase` / `Homestead`) |
-| `crates/hub` | `homestead-hub`: AEP REST API, live `x-aep-resource` OpenAPI 3.1, `:batchGet`, bearer-only CORS, passkey & OAuth 2.1 auth, QuickJS + OXC TSX app runtime, preview sandboxes, `homestead.ai`, E2E Relay client, Cloudflare Tunnel & Tailscale, MCP server, and React console UI |
-| `crates/homebase` | `homebase`: standalone single-binary AI-native AEP backend & CLI (`serve`, `collections`, `token`, `typegen`, `openapi`, `mcp`, `backup`) without the app-hosting layer |
+| `crates/homebase-server` | Lean AEP server library (default build has zero `oxc`/`rquickjs`): AEP REST API, live `x-aep-resource` OpenAPI 3.1, `:batchGet`, bearer-only CORS, passkey & OAuth 2.1 auth, `homestead.ai`, E2E Relay client, Cloudflare Tunnel & Tailscale, Data MCP server, and Console UI |
+| `crates/homestead-apps` | Homestead private app platform library: enables `homebase-server/apps` (OXC TSX bundler, QuickJS zero-network handlers, preview sandboxes, App Registry, Guest Surfaces, and MCP App Builder tools) |
+| `crates/homebase` | `homebase`: standalone single-binary AI-native AEP backend & CLI (`serve`, `collections`, `token`, `typegen`, `openapi`, `mcp`, `backup`) built on lean `homebase-server` |
+| `crates/cli` | `homestead`: single-binary Homestead server (`serve`, `up`, `restore`) + developer CLI for React/vanilla scaffolding, sandbox dev loops, deployment, and registry publishing |
 | `crates/relay` | `homestead-remote-control` (alias `homestead-relay`): zero-knowledge SNI-splicing relay for end-to-end encrypted remote access |
-| `crates/cli` | `homestead`: developer CLI for React/vanilla scaffolding, sandbox dev loops, deployment, and registry publishing |
-| `desktop-macos` | Native SwiftUI macOS menu-bar app & Setup Assistant wrapping `homestead-hub` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
+| `desktop-macos` | Native SwiftUI macOS menu-bar app & Setup Assistant wrapping `homestead serve` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
 | `examples` | Five starter apps (`documents`, `grocery-list`, `people`, `receipts`, `recipes`) |
 | `registry` | GitHub-hosted app registry index and pinned manifests ([`registry/README.md`](registry/README.md)) |
 | `sdk/js` | Offline-first JavaScript SDK, service worker helper, shared UI kit (`/_homestead/ui.css`), and dynamic TypeScript definitions (`/_homestead/homestead.d.ts`) |

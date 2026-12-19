@@ -10,11 +10,11 @@ set -euo pipefail
 #   ./desktop-macos/dev.sh [options]
 #
 # Options:
-#   --with-hub             Force rebuilding `homestead-hub` (debug) even if present
+#   --with-hub             Force rebuilding `homestead` (debug) even if present
 #   --no-run               Build `build/Homestead-Dev.app` without launching it
 #   --isolated             Use `/tmp/homestead-dev` and port 18787 (don't touch real data)
 #   --fresh                Wipe `/tmp/homestead-dev-fresh`, use port 18787, and open Setup
-#   --mock                 Run against in-memory mock data (no `homestead-hub` required)
+#   --mock                 Run against in-memory mock data (no `homestead` server required)
 #   --mock-state=<state>   running|setup|error|starting|backingUp|phoneConnected|localOnly
 #   --step=<step>          Jump directly to Setup step: welcome|apps|phone|backups
 #   --open-setup           Open Setup Assistant window on launch
@@ -31,7 +31,7 @@ ICON_CACHE="$BUILD_DIR/AppIcon.icns"
 ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
 ICON_SCRIPT="$SCRIPT_DIR/scripts/generate-icon.swift"
 PLIST_SRC="$SCRIPT_DIR/Resources/Info.plist"
-HUB_DEBUG_BIN="$REPO_ROOT/target/debug/homestead-hub"
+HUB_DEBUG_BIN="$REPO_ROOT/target/debug/homestead"
 CODESIGN_IDENTITY="${HOMESTEAD_CODESIGN_IDENTITY:--}"
 
 BUILD_HUB=false
@@ -90,10 +90,10 @@ done
 
 mkdir -p "$BUILD_DIR"
 
-# 1. Build homestead-hub (debug) if needed (skipped in --mock mode unless --with-hub)
+# 1. Build homestead (debug) if needed (skipped in --mock mode unless --with-hub)
 if [[ "$BUILD_HUB" == true ]] || { [[ "$MOCK_MODE" == false ]] && [[ ! -x "$HUB_DEBUG_BIN" ]]; }; then
-  echo "▸ Building homestead-hub (debug)…"
-  cargo build -p homestead-hub --manifest-path "$REPO_ROOT/Cargo.toml"
+  echo "▸ Building homestead (debug)…"
+  cargo build -p homestead-cli --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
 fi
 
 # 2. Incremental Swift debug build
@@ -114,7 +114,7 @@ fi
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/Resources"
 cp "$SWIFT_BIN" "$APP_DIR/Contents/MacOS/Homestead"
 if [[ -x "$HUB_DEBUG_BIN" ]]; then
-  cp "$HUB_DEBUG_BIN" "$APP_DIR/Contents/Helpers/homestead-hub"
+  cp "$HUB_DEBUG_BIN" "$APP_DIR/Contents/Helpers/homestead"
 fi
 cp "$ICON_CACHE" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$PLIST_SRC" "$APP_DIR/Contents/Info.plist"

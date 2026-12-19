@@ -20,7 +20,9 @@ const __dirname = path.dirname(__filename);
 
 export const REPO_ROOT = path.resolve(__dirname, '..');
 export const HUB_BIN =
-  process.env.HOMESTEAD_HUB_BIN || path.join(REPO_ROOT, 'target/debug/homestead-hub');
+  process.env.HOMESTEAD_BIN ||
+  process.env.HOMESTEAD_HUB_BIN ||
+  path.join(REPO_ROOT, 'target/debug/homestead');
 export const CLI_BIN =
   process.env.HOMESTEAD_CLI_BIN || path.join(REPO_ROOT, 'target/debug/homestead');
 export const DEFAULT_TIMEOUT_MS = Number(process.env.HOMESTEAD_E2E_TIMEOUT_MS || 15000);
@@ -1247,6 +1249,7 @@ export async function startHub(opts = {}) {
 
   const bin = opts.bin || HUB_BIN;
   const args = opts.args || [
+    'serve',
     '--db',
     dbPath,
     '--apps-dir',

@@ -19,6 +19,7 @@ pub mod ai;
 pub mod auth;
 pub mod backups;
 pub mod blobs;
+#[cfg(feature = "apps")]
 pub mod bundler;
 pub mod cloudflare;
 pub mod frontdoor;
@@ -34,10 +35,14 @@ pub mod ops;
 pub mod pages;
 pub mod pairing;
 pub mod preprocess;
+#[cfg(feature = "apps")]
 pub mod registry;
+#[cfg(feature = "apps")]
 pub mod runtime;
+#[cfg(feature = "apps")]
 pub mod sandboxes;
 pub mod serve;
+#[cfg(feature = "apps")]
 pub mod surfaces;
 pub mod sync;
 pub mod tailscale;
@@ -71,8 +76,9 @@ pub fn router(hub: Hub) -> Router {
 /// Like [`router`], for a hub that's already shared.
 pub fn router_shared(hub: Arc<Hub>) -> Router {
     hub.set_shared();
-    let has_apps = hub.edition().has_apps();
+    let has_apps = hub.has_apps();
     if tokio::runtime::Handle::try_current().is_ok() {
+        #[cfg(feature = "apps")]
         if has_apps {
             runtime::start(hub.clone());
         }
@@ -252,6 +258,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             delete(auth::delete_passkey),
         );
 
+    #[cfg(feature = "apps")]
     if has_apps {
         r = r
             .route(
@@ -318,12 +325,15 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/{collection}/{id}/revisions", get(list_revisions))
         .fallback(pages::fallback);
 
+    #[cfg(feature = "apps")]
     if has_apps {
         r = r.layer(axum::middleware::from_fn_with_state(
             hub.clone(),
             sandboxes::route_preview_hosts,
         ));
     }
+    #[cfg(not(feature = "apps"))]
+    let _ = has_apps;
 
     r.layer(axum::middleware::from_fn_with_state(
         hub.clone(),
@@ -342,7 +352,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
 
 async fn capabilities(State(hub): State<AppState>) -> ApiResult {
     let edition = hub.edition();
-    let has_apps = edition.has_apps();
+    let has_apps = hub.has_apps();
     ok_json(json!({
         "edition": edition.as_str(),
         "features": {

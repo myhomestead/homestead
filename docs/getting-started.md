@@ -8,10 +8,10 @@ and turning on automatic encrypted backups.
 
 ### Full-featured CLI (macOS & Linux — recommended)
 
-Build or install `homestead-hub` and `homestead`, then start your Homestead:
+Build or install `homestead`, then start your Homestead:
 
 ```sh
-cargo install --path crates/hub --path crates/cli
+cargo install --path crates/cli
 homestead up --open
 ```
 

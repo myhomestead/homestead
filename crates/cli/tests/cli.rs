@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use homestead_cli::*;
 use homestead_core::Store;
-use homestead_hub::{Config, Hub};
+use homestead_apps::{Config, Hub};
 use serde_json::json;
 
 async fn start_hub() -> (String, String) {
@@ -51,7 +51,7 @@ async fn start_hub() -> (String, String) {
         },
     )
     .unwrap();
-    let router = homestead_hub::router(hub);
+    let router = homestead_apps::router(hub);
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (format!("http://127.0.0.1:{}", addr.port()), admin)
 }

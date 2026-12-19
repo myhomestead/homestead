@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds `homestead-hub` and the native SwiftUI macOS app and packages them
+# Builds `homestead` and the native SwiftUI macOS app and packages them
 # into `desktop-macos/build/Homestead.app`.
 #
 # Run on macOS 14+ with Xcode Command Line Tools and Rust installed:
@@ -21,8 +21,8 @@ CODESIGN_IDENTITY="${HOMESTEAD_CODESIGN_IDENTITY:--}"
 
 mkdir -p "$SCRIPT_DIR/build"
 
-echo "1/4 Building homestead-hub (release)…"
-cargo build --release -p homestead-hub --manifest-path "$REPO_ROOT/Cargo.toml"
+echo "1/4 Building homestead (release)…"
+cargo build --release -p homestead-cli --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
 
 echo "2/4 Building Homestead SwiftUI app (release)…"
 swift build -c release --package-path "$SCRIPT_DIR"
@@ -42,7 +42,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/Resources"
 
 cp "$SCRIPT_DIR/.build/release/Homestead" "$APP_DIR/Contents/MacOS/Homestead"
-cp "$REPO_ROOT/target/release/homestead-hub" "$APP_DIR/Contents/Helpers/homestead-hub"
+cp "$REPO_ROOT/target/release/homestead" "$APP_DIR/Contents/Helpers/homestead"
 cp "$ICON_CACHE" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$PLIST_SRC" "$APP_DIR/Contents/Info.plist"
 

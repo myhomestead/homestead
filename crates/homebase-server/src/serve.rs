@@ -140,7 +140,7 @@ async fn start_with_options(
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let local = format!("http://localhost:{}", addr.port());
     let hub = std::sync::Arc::new(hub);
-    if edition.has_apps() {
+    if hub.has_apps() {
         crate::pages::refresh_all_app_ide_files(&hub);
     }
     if !addr.ip().is_loopback() {

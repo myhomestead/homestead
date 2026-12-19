@@ -14,8 +14,8 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use base64::Engine;
 use homestead_core::Store;
-use homestead_hub::frontdoor::FrontDoorClient;
-use homestead_hub::{router_shared, Config, Hub};
+use homestead_apps::frontdoor::FrontDoorClient;
+use homestead_apps::{router_shared, Config, Hub};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -951,7 +951,7 @@ async fn encoded_path_delimiters_and_front_door_policy_gaps_are_closed() {
         "example.com/path",
         "user@example.com",
     ] {
-        let s = homestead_hub::frontdoor::Settings {
+        let s = homestead_apps::frontdoor::Settings {
             kind: "cloudflare".into(),
             relay: String::new(),
             name: "ellis".into(),
@@ -970,7 +970,7 @@ async fn encoded_path_delimiters_and_front_door_policy_gaps_are_closed() {
 
 #[tokio::test]
 async fn tailscale_proxy_never_gets_loopback_or_pairing_or_legacy_cookie() {
-    use homestead_hub::tailscale::TailscaleClient;
+    use homestead_apps::tailscale::TailscaleClient;
 
     let store = Store::open_in_memory().unwrap();
     let setup_tok = store
@@ -1212,7 +1212,7 @@ async fn guest_shares_cannot_inspect_blobs_or_use_mcp_and_scopes_are_enforced() 
     );
 
     let narrow_principal = t.hub.store.authenticate(&narrow_tok).unwrap();
-    let embed_err = homestead_hub::ai::AiService::embed_text(&t.hub, &narrow_principal, "milk")
+    let embed_err = homestead_apps::ai::AiService::embed_text(&t.hub, &narrow_principal, "milk")
         .expect_err("app without ai:use must not invoke embeddings");
     assert_eq!(embed_err.code(), "permission_denied");
 

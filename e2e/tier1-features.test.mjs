@@ -914,14 +914,14 @@ describe('Task 04 — Native Sign-In Schema Handshake & Overlaps', () => {
   });
 
   it('console UI wires overlap approval cards (Share vs Keep separate) and inline admin /v1/oauth-requests/:approve accepts collection_resolutions', async () => {
-    const appJsPath = path.join(REPO_ROOT, 'crates/hub/console/app.js');
+    const appJsPath = path.join(REPO_ROOT, 'crates/homebase-server/console/app.js');
     execFileSync(process.execPath, ['--check', appJsPath]);
     const appJs = fs.readFileSync(appJsPath, 'utf8');
 
     const connectBody = extractJsFunctionBody(appJs, 'connectAppView');
     const appsBody = extractJsFunctionBody(appJs, 'appsView');
-    assert.ok(connectBody, 'connectAppView function not found in crates/hub/console/app.js');
-    assert.ok(appsBody, 'appsView function not found in crates/hub/console/app.js');
+    assert.ok(connectBody, 'connectAppView function not found in crates/homebase-server/console/app.js');
+    assert.ok(appsBody, 'appsView function not found in crates/homebase-server/console/app.js');
 
     assert.ok(appJs.includes('overlap_suggestions'), 'console app.js must read overlap_suggestions');
     assert.ok(appJs.includes('collection_resolutions'), 'console app.js must submit collection_resolutions');
@@ -2025,7 +2025,7 @@ describe('Task 09 — Examples, Console & Docs', () => {
   });
 
   it('console app.js passes node --check and supports dynamic types, nested prettyValue, Data & connections, and schema/binding proposals', () => {
-    const appJsPath = path.join(REPO_ROOT, 'crates/hub/console/app.js');
+    const appJsPath = path.join(REPO_ROOT, 'crates/homebase-server/console/app.js');
     execFileSync(process.execPath, ['--check', appJsPath]);
     const src = fs.readFileSync(appJsPath, 'utf8');
     assert.match(src, /(?:\/v1\/|["'`])bindings\b/, 'console app.js should integrate bindings API');
@@ -2196,7 +2196,7 @@ describe('Task 10 — App Security Hardening & 1-Click Undo', () => {
     assert.equal(revs.data.results[0].actor, 'people/alex');
     assert.equal(revs.data.results[0].op, 'update');
 
-    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
     assert.ok(appJs.includes('undoChanges'), 'console should wire :undoChanges');
     assert.match(appJs, /Undo recent changes/i);
     assert.match(appJs, /Runs privately inside your Homestead/i);
@@ -2348,7 +2348,7 @@ describe('Task 11 — GitHub App Registry & CLI', () => {
   });
 
   it('console Browse apps catalog wires registry/updates/advisories/settings and GET /v1/registry surfaces updates & advisories without auto-deleting installed apps', async () => {
-    const appJsPath = path.join(REPO_ROOT, 'crates/hub/console/app.js');
+    const appJsPath = path.join(REPO_ROOT, 'crates/homebase-server/console/app.js');
     execFileSync(process.execPath, ['--check', appJsPath]);
     const appJs = fs.readFileSync(appJsPath, 'utf8');
     const literals = extractJsStringLiterals(appJs);
@@ -2716,7 +2716,7 @@ describe('Task 12 — Zero-API-Key Agents, Tasks & Local Models', () => {
       if (ollama) await ollama.close();
     }
 
-    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
     assert.match(appJs, /AI assistants/i);
     assert.match(appJs, /(?:steward|ai)-models/);
     assert.match(appJs, /agent-tasks/, 'console app.js must wire /v1/agent-tasks UI');
@@ -2838,7 +2838,7 @@ describe('Task 13 — Guided Setup Wizard & Cloud Backups', () => {
   });
 
   it('console welcomeView implements 4-step skippable stepper in localStorage, Test latest backup, and Cloudflare helper', () => {
-    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/app.js'), 'utf8');
+    const appJs = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/app.js'), 'utf8');
     assert.ok(appJs.includes('localStorage'));
     assert.match(appJs, /Skip to Home/i);
     assert.ok(appJs.includes('verifyBackup'));
@@ -3436,11 +3436,11 @@ describe('Task 15 — Homestead-Wide AI Service, Tiers, Policies & Console UX', 
   });
 
   it('T1-15.6: Console AI Models card, install privacy destination copy, app detail local-only toggle, and zero hub/badge violations', () => {
-    const appJsPath = path.join(REPO_ROOT, 'crates/hub/console/app.js');
+    const appJsPath = path.join(REPO_ROOT, 'crates/homebase-server/console/app.js');
     execFileSync(process.execPath, ['--check', appJsPath]);
 
     const appJs = fs.readFileSync(appJsPath, 'utf8');
-    const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'crates/hub/console/index.html'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'crates/homebase-server/console/index.html'), 'utf8');
     const combined = `${appJs}\n${indexHtml}`;
 
     // Settings AI Models card wiring

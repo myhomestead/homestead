@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Compact, pure-SwiftUI Quick Start & first-run Setup window.
-/// Zero `WKWebView` or JavaScript bridge — talks directly to `homestead-hub`
+/// Zero `WKWebView` or JavaScript bridge — talks directly to `homestead`
 /// and hands off cleanly to the Web Console, CLI, and menu bar tray.
 public struct QuickStartView: View {
     @EnvironmentObject private var appState: AppState
