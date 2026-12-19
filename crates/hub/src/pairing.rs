@@ -115,8 +115,13 @@ fn sanitize_device_name(raw: &str) -> String {
     }
 }
 
-fn is_via_front_door(headers: &HeaderMap) -> bool {
+fn is_remote_transport(headers: &HeaderMap) -> bool {
     headers.get("x-homestead-via-front-door").is_some()
+        || headers.get("x-homestead-via-tailscale").is_some()
+}
+
+fn is_via_front_door(headers: &HeaderMap) -> bool {
+    is_remote_transport(headers)
 }
 
 fn normalize_code_digits(raw: &str) -> String {

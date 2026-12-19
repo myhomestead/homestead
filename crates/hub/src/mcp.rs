@@ -410,6 +410,23 @@ pub async fn handle(
         Err(e) if e.0.is_unauthenticated() => return crate::oauth::challenge(&hub, &headers, e),
         Err(e) => return e.into_response(),
     };
+    if matches!(
+        who,
+        Principal::Share { .. }
+            | Principal::Person {
+                role: homestead_core::Role::Guest,
+                ..
+            }
+            | Principal::App {
+                person: Some((_, homestead_core::Role::Guest)),
+                ..
+            }
+    ) {
+        return crate::ApiError(Error::PermissionDenied(
+            "guests cannot use the MCP endpoint".into(),
+        ))
+        .into_response();
+    }
     let mut proto = requested_protocol_version(&headers);
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
         return with_mcp_headers(rpc_err(Value::Null, -32700, "parse error"), proto);
@@ -932,6 +949,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             )
         }
         "validate_app" => {
+            require_scope(who, "schema:read")?;
             let files = homestead_core::app::decode_files(&bundle_body(args)?)?;
             serde_json::to_value(hub.store.preview_install(&files)?)
                 .map_err(|e| Error::Internal(e.to_string()))

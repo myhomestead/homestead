@@ -208,6 +208,30 @@ fn authorize_read_download(
     Ok((blob, path))
 }
 
+fn authorize_inspect(
+    hub: &Hub,
+    who: &Principal,
+    id: &str,
+) -> Result<(homestead_core::Blob, std::path::PathBuf), ApiError> {
+    if matches!(
+        who,
+        Principal::Share { .. }
+            | Principal::Person {
+                role: Role::Guest,
+                ..
+            }
+            | Principal::App {
+                person: Some((_, Role::Guest)),
+                ..
+            }
+    ) {
+        return Err(ApiError(Error::PermissionDenied(
+            "guests cannot inspect or preprocess files".into(),
+        )));
+    }
+    authorize_read_download(hub, who, id)
+}
+
 fn authorize_delete(hub: &Hub, who: &Principal, id: &str) -> Result<(), ApiError> {
     match who {
         Principal::Share { .. } => {
@@ -450,7 +474,7 @@ pub async fn get(
         }
         Some((id, "download")) => serve_download(hub, who, id, q, headers, false).await,
         Some((id, "inspect")) => {
-            authorize_read_download(&hub, &who, id)?;
+            authorize_inspect(&hub, &who, id)?;
             let derived = crate::preprocess::inspect_blob(&hub.store, &format!("blobs/{id}"), false)?;
             ok_json(derived)
         }
@@ -486,7 +510,7 @@ pub async fn method(
         .ok_or_else(|| ApiError(Error::NotFound(format!("unknown blob route {id_method}"))))?;
     match method {
         "reprocess" => {
-            authorize_read_download(&hub, &who, id)?;
+            authorize_delete(&hub, &who, id)?;
             let derived = crate::preprocess::inspect_blob(&hub.store, &format!("blobs/{id}"), true)?;
             ok_json(derived)
         }

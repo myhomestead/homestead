@@ -420,6 +420,67 @@ pub fn is_valid_http_url(raw: &str) -> bool {
     host_ok && port_ok
 }
 
+/// Validates a cloud provider `base_url`:
+/// - Always requires valid URL syntax with no credentials or control characters.
+/// - Requires `https://` for any non-loopback host (never sends cloud API keys
+///   in cleartext over a network).
+/// - Rejects link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`) and
+///   unspecified (`0.0.0.0`, `::`) addresses.
+pub fn is_valid_cloud_base_url(raw: &str) -> bool {
+    if !is_valid_http_url(raw) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        after_open.split_once(']').map(|(h, _)| h).unwrap_or("")
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority)
+    };
+    let lower = host.to_ascii_lowercase();
+    let is_loopback = lower == "localhost"
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_https && !is_loopback {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let blocked = match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_unspecified() || (o[0] == 169 && o[1] == 254)
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                v6.is_unspecified()
+                    || (s[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        let o = v4.octets();
+                        v4.is_unspecified() || (o[0] == 169 && o[1] == 254)
+                    })
+            }
+        };
+        if blocked {
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_tier(name: &str, tier: &TierAssignment) -> Result<()> {
     if !matches!(tier.provider.as_str(), "off" | "local" | "cloud") {
         return Err(Error::invalid(format!(
@@ -477,9 +538,9 @@ impl AiSettings {
                 ));
             }
             if let Some(url) = cloud.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if !is_valid_http_url(url) {
+                if !is_valid_cloud_base_url(url) {
                     return Err(Error::invalid(
-                        "cloud_provider.base_url must be a valid http:// or https:// URL",
+                        "cloud_provider.base_url must be a valid https:// URL (http:// is only allowed for loopback testing)",
                     ));
                 }
             } else if cloud.kind == "openai_compat" {

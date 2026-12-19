@@ -90,8 +90,11 @@ impl Settings {
             ));
         }
         if self.kind == "cloudflare" {
-            if self.domain.is_empty() {
-                return Err(Error::invalid("the front door needs a domain"));
+            self.domain = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !crate::hosts::valid_dns_domain(&self.domain) {
+                return Err(Error::invalid(
+                    "the front door domain must be a valid DNS name like example.com",
+                ));
             }
             return Ok(self);
         }
@@ -136,6 +139,12 @@ impl Settings {
             .ok_or_else(|| Error::invalid("relay must look like front.example:7835"))?;
         if self.domain.is_empty() {
             self.domain = host;
+        }
+        self.domain = self.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !crate::hosts::valid_dns_domain(&self.domain) && self.domain != "localhost" {
+            return Err(Error::invalid(
+                "the front door domain must be a valid DNS name like front.example",
+            ));
         }
         if !matches!(
             self.certificates.as_str(),

@@ -574,10 +574,16 @@ impl Store {
                     timefmt::now()
                 ],
             )?;
-            conn.execute(
-                "UPDATE oauth_requests SET code_hash = ?2, code_expire = ?3, connection_id = ?4 WHERE id = ?1",
+            let changed = conn.execute(
+                "UPDATE oauth_requests SET code_hash = ?2, code_expire = ?3, connection_id = ?4
+                 WHERE id = ?1 AND code_hash IS NULL AND used = 0",
                 params![id, hash_secret(&code), timefmt::after(CODE_SECONDS), conn_id],
             )?;
+            if changed != 1 {
+                return Err(Error::FailedPrecondition(
+                    "this sign-in request was already decided".into(),
+                ));
+            }
         }
         self.log_auth(
             person,
@@ -731,8 +737,9 @@ impl Store {
         redirect_uri: &str,
         verifier: &str,
     ) -> std::result::Result<Tokens, OAuthError> {
-        let row: Option<CodeRow> = self
-            .conn()
+        let bad = || oauth("invalid_grant", "the code is wrong, used or too old");
+        let conn = self.conn();
+        let row: Option<CodeRow> = conn
             .query_row(
                 "SELECT id, client_id, redirect_uri, code_challenge, code_expire, connection_id, used
                  FROM oauth_requests WHERE code_hash = ?1",
@@ -740,17 +747,22 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?;
-        let bad = || oauth("invalid_grant", "the code is wrong, used or too old");
         let (id, cid, ruri, challenge, expire, connection, used) = row.ok_or_else(bad)?;
         let connection = connection.ok_or_else(bad)?;
         if used != 0 {
+            drop(conn);
             self.revoke_connection(&connection)?;
             return Err(bad());
         }
-        self.conn().execute(
-            "UPDATE oauth_requests SET used = 1 WHERE id = ?1",
+        let changed = conn.execute(
+            "UPDATE oauth_requests SET used = 1 WHERE id = ?1 AND used = 0",
             params![id],
         )?;
+        if changed != 1 {
+            drop(conn);
+            self.revoke_connection(&connection)?;
+            return Err(bad());
+        }
         if expire
             .as_deref()
             .is_none_or(|t| t <= timefmt::now().as_str())
@@ -762,18 +774,24 @@ impl Store {
         if s256(verifier) != challenge {
             return Err(oauth("invalid_grant", "code_verifier doesn't match"));
         }
-        self.issue_agent_tokens(&connection)
+        Self::issue_agent_tokens_conn(&conn, &connection, None)
     }
 
-    /// `grant_type=refresh_token`, rotating the refresh token.
+    /// `grant_type=refresh_token`, rotating the refresh token atomically.
     pub fn refresh_agent(
         &self,
         refresh: &str,
         client_id: &str,
     ) -> std::result::Result<Tokens, OAuthError> {
         let hash = hash_secret(refresh);
-        let row: Option<RefreshRow> = self
-            .conn()
+        let bad = || {
+            oauth(
+                "invalid_grant",
+                "this connection has ended; connect the agent again",
+            )
+        };
+        let conn = self.conn();
+        let row: Option<RefreshRow> = conn
             .query_row(
                 "SELECT id, client_id, refresh_hash, previous_hash, refresh_expire, revoke_time FROM agent_connections
                  WHERE refresh_hash = ?1 OR previous_hash = ?1",
@@ -781,12 +799,6 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
-        let bad = || {
-            oauth(
-                "invalid_grant",
-                "this connection has ended; connect the agent again",
-            )
-        };
         let (id, cid, current, _previous, expire, revoked) = row.ok_or_else(bad)?;
         if revoked.is_some()
             || cid != client_id
@@ -797,15 +809,19 @@ impl Store {
             return Err(bad());
         }
         if current.as_deref() != Some(hash.as_str()) {
+            drop(conn);
             self.revoke_connection(&id)?;
             return Err(bad());
         }
-        self.issue_agent_tokens(&id)
+        Self::issue_agent_tokens_conn(&conn, &id, Some(&hash))
     }
 
-    fn issue_agent_tokens(&self, connection: &str) -> std::result::Result<Tokens, OAuthError> {
-        let (app_id, scope): (String, String) = self
-            .conn()
+    fn issue_agent_tokens_conn(
+        conn: &rusqlite::Connection,
+        connection: &str,
+        expected_refresh_hash: Option<&str>,
+    ) -> std::result::Result<Tokens, OAuthError> {
+        let (app_id, scope): (String, String) = conn
             .query_row(
                 "SELECT app_id, scope FROM agent_connections WHERE id = ?1 AND revoke_time IS NULL",
                 params![connection],
@@ -813,18 +829,43 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| oauth("invalid_grant", "this connection has ended"))?;
+        let refresh = secret('r');
+        let rotated = match expected_refresh_hash {
+            Some(expected) => conn.execute(
+                "UPDATE agent_connections
+                 SET previous_hash = refresh_hash, refresh_hash = ?2, refresh_expire = ?3, last_used_time = ?4
+                 WHERE id = ?1 AND refresh_hash = ?5 AND revoke_time IS NULL",
+                params![
+                    connection,
+                    hash_secret(&refresh),
+                    timefmt::after(REFRESH_SECONDS),
+                    timefmt::now(),
+                    expected
+                ],
+            )?,
+            None => conn.execute(
+                "UPDATE agent_connections
+                 SET previous_hash = refresh_hash, refresh_hash = ?2, refresh_expire = ?3, last_used_time = ?4
+                 WHERE id = ?1 AND revoke_time IS NULL",
+                params![
+                    connection,
+                    hash_secret(&refresh),
+                    timefmt::after(REFRESH_SECONDS),
+                    timefmt::now()
+                ],
+            )?,
+        };
+        if rotated != 1 {
+            return Err(oauth(
+                "invalid_grant",
+                "this connection has ended; connect the agent again",
+            ));
+        }
         let principal = format!("apps/{app_id}");
-        let access =
-            crate::auth::issue_kind(&self.conn(), "agent", &principal, Some(ACCESS_SECONDS))?;
-        self.conn().execute(
+        let access = crate::auth::issue_kind(conn, "agent", &principal, Some(ACCESS_SECONDS))?;
+        conn.execute(
             "UPDATE tokens SET connection = ?2 WHERE hash = ?1",
             params![hash_secret(&access.token), connection],
-        )?;
-        let refresh = secret('r');
-        self.conn().execute(
-            "UPDATE agent_connections SET previous_hash = refresh_hash, refresh_hash = ?2, refresh_expire = ?3, last_used_time = ?4
-             WHERE id = ?1",
-            params![connection, hash_secret(&refresh), timefmt::after(REFRESH_SECONDS), timefmt::now()],
         )?;
         Ok(Tokens {
             access_token: access.token,
