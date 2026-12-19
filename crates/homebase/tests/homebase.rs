@@ -294,3 +294,271 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
     let (status, ref_people) = call(&router, "DELETE", "/v1/types/people?force=true", Some(&admin), None).await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{ref_people}");
 }
+
+#[tokio::test]
+async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
+    let store = Store::open_in_memory().unwrap();
+    let hub = Hub::new_with_edition(
+        store,
+        Config {
+            origin: "http://localhost:8787".into(),
+            setup_code: Some("setup-exp-123".into()),
+            sandbox: None,
+            local_key: None,
+        },
+        Edition::Homebase,
+    )
+    .unwrap();
+    let router = homebase_server::router(hub);
+
+    // 1. Setup admin
+    let (status, setup) = call(
+        &router,
+        "POST",
+        "/v1/homestead:setup",
+        None,
+        Some(json!({
+            "setup_code": "setup-exp-123",
+            "homestead_name": "Expand Homebase",
+            "admin_id": "alex",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    // 2. Register collections: documents -> receipts -> notes (with refs + array refs + blob ref)
+    for spec in [
+        json!({
+            "name": "documents",
+            "type_name": "document",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "file", "kind": "reference", "collection": "blobs" }
+            ]
+        }),
+        json!({
+            "name": "receipts",
+            "type_name": "receipt",
+            "fields": [
+                { "name": "merchant", "kind": "string", "required": true },
+                { "name": "document", "kind": "reference", "collection": "documents" }
+            ]
+        }),
+        json!({
+            "name": "notes",
+            "type_name": "note",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "author", "kind": "reference", "collection": "people" },
+                { "name": "receipt", "kind": "reference", "collection": "receipts" },
+                { "name": "watchers", "kind": "array", "of": { "kind": "reference", "collection": "people" } }
+            ]
+        }),
+    ] {
+        let (st, res) = call(&router, "POST", "/v1/types", Some(&admin), Some(spec)).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+    }
+
+    // 3. Upload a blob
+    let blob_req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "text/plain")
+        .body(Body::from("hello receipt pdf"))
+        .unwrap();
+    let blob_res = router.clone().oneshot(blob_req).await.unwrap();
+    assert_eq!(blob_res.status(), StatusCode::OK);
+    let blob_bytes = blob_res.into_body().collect().await.unwrap().to_bytes();
+    let blob_json: Value = serde_json::from_slice(&blob_bytes).unwrap();
+    let blob_path = blob_json["path"].as_str().unwrap().to_string();
+
+    // 4. Seed records & cross-record link via POST /v1/links
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/documents?id=doc-1",
+        Some(&admin),
+        Some(json!({ "title": "Hardware Invoice", "file": blob_path })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/receipts?id=rc-1",
+        Some(&admin),
+        Some(json!({ "merchant": "Acme Hardware", "document": "documents/doc-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/notes?id=nt-1",
+        Some(&admin),
+        Some(json!({
+            "title": "Deck repair",
+            "author": "people/alex",
+            "receipt": "receipts/rc-1",
+            "watchers": ["people/alex"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, link_created) = call(
+        &router,
+        "POST",
+        "/v1/links",
+        Some(&admin),
+        Some(json!({
+            "from_path": "notes/nt-1",
+            "relation": "from_document",
+            "to_path": "documents/doc-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{link_created}");
+    assert_eq!(link_created["relation"], "from_document");
+
+    // 5. GET /v1/notes?expand=author,receipt.document,links:from_document
+    let (st, listed) = call(
+        &router,
+        "GET",
+        "/v1/notes?expand=author,receipt.document,links:from_document",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    // Original record stays canonical AEP-122 string (unmutated)
+    assert_eq!(listed["results"][0]["author"], "people/alex");
+    assert_eq!(listed["results"][0]["receipt"], "receipts/rc-1");
+    // Side-loaded deduplicated included map has depth-1 + depth-2 + link targets
+    assert_eq!(listed["included"]["people/alex"]["display_name"], "Alex");
+    assert_eq!(listed["included"]["receipts/rc-1"]["merchant"], "Acme Hardware");
+    assert_eq!(listed["included"]["documents/doc-1"]["title"], "Hardware Invoice");
+    // Links map populated
+    assert_eq!(
+        listed["links"]["notes/nt-1"][0]["to_path"],
+        "documents/doc-1"
+    );
+
+    // 6. POST /v1/documents:batchGet with JSON body expand=["file"] expands blob metadata!
+    let (st, batch) = call(
+        &router,
+        "POST",
+        "/v1/documents:batchGet",
+        Some(&admin),
+        Some(json!({
+            "paths": ["documents/doc-1"],
+            "expand": ["file"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{batch}");
+    assert_eq!(batch["included"][&blob_path]["content_type"], "text/plain");
+    assert_eq!(batch["included"][&blob_path]["size_bytes"], 17);
+
+    // 7. Depth > 2 rejected with 400 InvalidArgument
+    let (st, err) = call(
+        &router,
+        "GET",
+        "/v1/notes?expand=receipt.document.file",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+
+    // 8. Permission omission: token with only `notes:read` and `receipts:read` cannot see `people` or `documents`
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=limited-reader",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Limited Reader",
+            "scopes": ["notes:read", "receipts:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, tok) = call(
+        &router,
+        "POST",
+        "/v1/apps/limited-reader:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let limited = tok["token"].as_str().unwrap();
+
+    let (st, scoped_list) = call(
+        &router,
+        "GET",
+        "/v1/notes?expand=author,receipt.document,links:*",
+        Some(limited),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scoped_list}");
+    assert_eq!(scoped_list["results"].as_array().unwrap().len(), 1);
+    // receipts/rc-1 IS included, while people/alex and documents/doc-1 are silently omitted!
+    assert!(scoped_list["included"].get("receipts/rc-1").is_some());
+    assert!(scoped_list["included"].get("people/alex").is_none());
+    assert!(scoped_list["included"].get("documents/doc-1").is_none());
+    assert!(scoped_list["links"]["notes/nt-1"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 9. GET /v1/links and DELETE /v1/links
+    let (st, links_res) = call(
+        &router,
+        "GET",
+        "/v1/links?path=notes/nt-1&relation=from_document",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{links_res}");
+    assert_eq!(links_res["results"].as_array().unwrap().len(), 1);
+
+    let (st, del_res) = call(
+        &router,
+        "DELETE",
+        "/v1/links?from_path=notes/nt-1&relation=from_document&to_path=documents/doc-1",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_res}");
+    assert_eq!(del_res["deleted"], true);
+
+    let (st, links_after) = call(
+        &router,
+        "GET",
+        "/v1/links?path=notes/nt-1",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(links_after["results"].as_array().unwrap().is_empty());
+
+    // 10. OpenAPI documents `/v1/links` and `expand` query parameter
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(spec["paths"].get("/v1/links").is_some());
+    let note_list_params = spec["paths"]["/v1/notes"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(note_list_params.iter().any(|p| p["name"] == "expand"));
+}

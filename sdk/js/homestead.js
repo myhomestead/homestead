@@ -1761,6 +1761,96 @@ function buildClientCore({
     return list.includes(collection);
   }
 
+  const normalizeExpand = (expand) => {
+    if (!expand) return undefined;
+    if (Array.isArray(expand)) {
+      const joined = expand.map((s) => String(s).trim()).filter(Boolean).join(",");
+      return joined || undefined;
+    }
+    if (typeof expand === "string") {
+      const trimmed = expand.trim();
+      return trimmed || undefined;
+    }
+    return undefined;
+  };
+
+  async function cacheIncluded(included) {
+    if (!offlineEnabled || !offlineStore || !included || typeof included !== "object") return;
+    for (const [key, val] of Object.entries(included)) {
+      if (!val || typeof val !== "object") continue;
+      const slash = key.indexOf("/");
+      if (slash <= 0) continue;
+      const coll = key.slice(0, slash);
+      if (coll === "blobs" || !val.path) continue;
+      await offlineStore.putRecord(coll, val);
+    }
+  }
+
+  async function hydrateIncludedFromCache(records, expand) {
+    const raw = normalizeExpand(expand);
+    if (!raw || !offlineStore || !Array.isArray(records) || records.length === 0) {
+      return {};
+    }
+    const clauses = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    const included = {};
+    const seen = new Set();
+    const resolveTarget = async (candidate) => {
+      if (typeof candidate !== "string") return null;
+      const slash = candidate.indexOf("/");
+      if (slash <= 0 || candidate.indexOf("/", slash + 1) !== -1) return null;
+      if (Object.prototype.hasOwnProperty.call(included, candidate)) {
+        return included[candidate];
+      }
+      if (seen.has(candidate)) return null;
+      seen.add(candidate);
+      if (candidate.startsWith("blobs/")) return null;
+      const coll = candidate.slice(0, slash);
+      let rec = await offlineStore.getRecord(candidate);
+      if (rec && cachedOutbox.some((m) => m.path === candidate)) {
+        const overlaid = applyOutboxToCollection(coll, [rec]);
+        rec = overlaid.length > 0 ? overlaid[0] : null;
+      } else if (!rec && cachedOutbox.some((m) => m.op === "create" && m.path === candidate)) {
+        const overlaid = applyOutboxToCollection(coll, []);
+        rec = overlaid.find((r) => r.path === candidate) || null;
+      }
+      if (rec) {
+        included[candidate] = rec;
+      }
+      return rec;
+    };
+    const walkVal = async (val, segments, nextIdx, hops) => {
+      if (typeof val === "string") {
+        if (hops >= 2) return;
+        const target = await resolveTarget(val);
+        if (target && nextIdx < segments.length) {
+          await walkObj(target, segments, nextIdx, hops + 1);
+        }
+      } else if (Array.isArray(val)) {
+        for (const item of val) {
+          await walkVal(item, segments, nextIdx, hops);
+        }
+      } else if (val && typeof val === "object" && nextIdx < segments.length) {
+        await walkObj(val, segments, nextIdx, hops);
+      }
+    };
+    const walkObj = async (obj, segments, segIdx, hops) => {
+      if (!obj || typeof obj !== "object" || segIdx >= segments.length) return;
+      const fieldVal = obj[segments[segIdx]];
+      if (fieldVal !== undefined && fieldVal !== null) {
+        await walkVal(fieldVal, segments, segIdx + 1, hops);
+      }
+    };
+    for (const clause of clauses) {
+      if (clause.startsWith("links:")) continue;
+      const segments = clause.split(".").filter(Boolean);
+      if (segments.length === 0) continue;
+      for (const rec of records) {
+        await walkObj(rec, segments, 0, 0);
+      }
+    }
+    return included;
+  }
+
   const query = (opts = {}) => {
     const q = new URLSearchParams();
     const pick = (snake, camel) => opts[snake] ?? opts[camel];
@@ -1773,6 +1863,7 @@ function buildClientCore({
     add("show_deleted", pick("show_deleted", "showDeleted"));
     add("search", opts.search);
     add("search_mode", pick("search_mode", "searchMode"));
+    add("expand", normalizeExpand(opts.expand));
     const s = q.toString();
     return s ? `?${s}` : "";
   };
@@ -1824,6 +1915,9 @@ function buildClientCore({
           isFullUnfiltered,
           pendingPathsForCollection(collection),
         );
+        if (page.included) {
+          await cacheIncluded(page.included);
+        }
         await markCollectionSynced(collection);
         if (resolvedFilter || opts.search) {
           await offlineStore.setMeta(`query:${collection}:${qs}`, page);
@@ -1842,7 +1936,11 @@ function buildClientCore({
       if (offlineEnabled && offlineStore && isNetworkError(err)) {
         const cached = await listFromCache(collection, opts);
         if (cached !== null) {
-          return { results: cached };
+          const out = { results: cached };
+          if (normalizeExpand(opts.expand)) {
+            out.included = await hydrateIncludedFromCache(cached, opts.expand);
+          }
+          return out;
         }
       }
       throw err;
@@ -1867,6 +1965,9 @@ function buildClientCore({
         }
         const page = await request("GET", `${collection}${query(pageOpts)}`);
         const batch = page && Array.isArray(page.results) ? page.results : [];
+        if (page && page.included) {
+          await cacheIncluded(page.included);
+        }
         results.push(...batch);
         if (results.length >= limit) {
           const trimmed = results.slice(0, limit);
@@ -1938,14 +2039,26 @@ function buildClientCore({
     }
   }
 
-  async function batchGetRecords(collection, paths) {
-    if (!Array.isArray(paths) || paths.length === 0) return [];
+  async function batchGetRecords(collection, paths, opts = {}) {
+    const expandStr = normalizeExpand(opts && opts.expand);
+    if (!Array.isArray(paths) || paths.length === 0) {
+      return expandStr ? { results: [], included: {} } : [];
+    }
     const normalized = paths.map((p) => (p.includes("/") ? p : `${collection}/${p}`));
+    const payload = expandStr ? { paths: normalized, expand: expandStr } : { paths: normalized };
     try {
-      const res = await request("POST", `${collection}:batchGet`, { paths: normalized });
+      const res = await request("POST", `${collection}:batchGet`, payload);
       const list = res && Array.isArray(res.results) ? res.results : [];
       if (offlineEnabled && offlineStore && list.length > 0) {
         await offlineStore.putRecords(collection, list, false);
+      }
+      if (res && res.included) {
+        await cacheIncluded(res.included);
+      }
+      if (expandStr) {
+        const out = { results: list, included: (res && res.included) || {} };
+        if (res && res.links) out.links = res.links;
+        return out;
       }
       return list;
     } catch (err) {
@@ -1957,13 +2070,31 @@ function buildClientCore({
           if (!cached) throw err;
           out.push(cached);
         }
+        if (expandStr) {
+          const included = await hydrateIncludedFromCache(out, expandStr);
+          return { results: out, included };
+        }
         return out;
       }
       throw err;
     }
   }
 
-  async function getRecord(path) {
+  async function getRecord(path, opts = {}) {
+    const expandStr = normalizeExpand(opts && opts.expand);
+    if (expandStr) {
+      const coll = collectionFromPath(path);
+      if (!coll) {
+        throw new HomesteadError(400, "Invalid argument", `invalid resource path "${path}"`);
+      }
+      const res = await batchGetRecords(coll, [path], { expand: expandStr });
+      if (!res.results || res.results.length === 0) {
+        throw new HomesteadError(404, "Not found", `${path} not found`);
+      }
+      const out = { record: res.results[0], included: res.included || {} };
+      if (res.links) out.links = res.links;
+      return out;
+    }
     try {
       const rec = await request("GET", path);
       if (offlineEnabled && offlineStore && rec && rec.path) {
@@ -2489,13 +2620,27 @@ function buildClientCore({
   const normalizeCollPath = (coll, pathOrId) =>
     pathOrId.includes("/") ? pathOrId : `${coll}/${pathOrId}`;
 
+  const blobQuery = (opts = {}, includeToken = false) => {
+    const parts = [];
+    if (includeToken) {
+      parts.push(`access_token=${encodeURIComponent(getTokenSync())}`);
+    }
+    if (opts && opts.variant) {
+      parts.push(`variant=${encodeURIComponent(String(opts.variant))}`);
+    }
+    if (opts && opts.format) {
+      parts.push(`format=${encodeURIComponent(String(opts.format))}`);
+    }
+    return parts.length > 0 ? `?${parts.join("&")}` : "";
+  };
+
   const collectionHandle = (name) => ({
     name,
     list: (opts) => listRecords(name, opts),
     listAll: (opts) => listAll(name, opts),
     iterate: (opts) => iterateRecords(name, opts),
-    get: (pathOrId) => getRecord(normalizeCollPath(name, pathOrId)),
-    batchGet: (paths) => batchGetRecords(name, paths),
+    get: (pathOrId, opts) => getRecord(normalizeCollPath(name, pathOrId), opts),
+    batchGet: (paths, opts) => batchGetRecords(name, paths, opts),
     create: (body, opts) => createRecord(name, body, opts),
     update: (pathOrId, patch, opts) => updateRecord(normalizeCollPath(name, pathOrId), patch, opts),
     mutate: (pathOrId, updater, opts) => mutateRecord(normalizeCollPath(name, pathOrId), updater, opts),
@@ -2554,15 +2699,32 @@ function buildClientCore({
       revisions: (path) => request("GET", `${path}/revisions`),
       watch,
     },
+    links: {
+      list: async (path, opts = {}) => {
+        const q = new URLSearchParams({ path });
+        const rel = opts.relation ?? opts.rel;
+        if (rel) q.set("relation", rel);
+        if (opts.direction) q.set("direction", opts.direction);
+        const res = await request("GET", `links?${q.toString()}`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      create: (fromPath, relation, toPath) =>
+        request("POST", "links", { from_path: fromPath, relation, to_path: toPath }),
+      delete: (fromPath, relation, toPath) => {
+        const q = new URLSearchParams({ from_path: fromPath, relation, to_path: toPath });
+        return request("DELETE", `links?${q.toString()}`);
+      },
+    },
     blobs: {
       get: (path) => request("GET", blobPath(path)),
-      /** A URL usable in <img src>, signed with this client's current token. */
-      url: (path) => `${apiUrl(`${blobPath(path)}:download`)}?access_token=${encodeURIComponent(getTokenSync())}`,
+      /** A URL usable in <img src>, signed with this client's current token. Supports `{ variant, format }`. */
+      url: (path, opts = {}) => `${apiUrl(`${blobPath(path)}:download`)}${blobQuery(opts, true)}`,
       upload: (file, opts = {}) =>
         request("POST", `blobs${opts.owner ? `?owner=${encodeURIComponent(opts.owner)}` : ""}`, file, {
           "content-type": file.type || "application/octet-stream",
         }),
-      download: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).blob(),
+      download: async (path, opts = {}) =>
+        (await requestRaw("GET", `${blobPath(path)}:download${blobQuery(opts, false)}`)).blob(),
       downloadText: async (path) => (await requestRaw("GET", `${blobPath(path)}:download`)).text(),
       inspect: (path) => request("GET", `${blobPath(path)}:inspect`),
       reprocess: (path) => request("POST", `${blobPath(path)}:reprocess`),

@@ -182,7 +182,20 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         }),
     );
 
-    let reserved = ["ProblemDetails", "Money", "Blob", "Revision", "SearchHit"];
+    schemas.insert(
+        "Link".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "from_path": { "type": "string" },
+                "relation": { "type": "string" },
+                "to_path": { "type": "string" }
+            },
+            "required": ["from_path", "relation", "to_path"]
+        }),
+    );
+
+    let reserved = ["ProblemDetails", "Money", "Blob", "Revision", "SearchHit", "Link"];
     let mut seen_names: HashSet<String> = reserved.iter().map(|s| (*s).to_string()).collect();
 
     for coll in collections {
@@ -308,7 +321,8 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                         { "name": "page_token", "in": "query", "schema": { "type": "string" } },
                         { "name": "filter", "in": "query", "description": "AEP-160 CEL filter expression.", "schema": { "type": "string" } },
                         { "name": "order_by", "in": "query", "schema": { "type": "string" } },
-                        { "name": "show_deleted", "in": "query", "schema": { "type": "boolean" } }
+                        { "name": "show_deleted", "in": "query", "schema": { "type": "boolean" } },
+                        { "name": "expand", "in": "query", "description": "Comma-separated reference fields (depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`.", "schema": { "type": "string" } }
                     ],
                     "responses": {
                         "200": {
@@ -319,7 +333,9 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                                         "type": "object",
                                         "properties": {
                                             "results": { "type": "array", "items": { "$ref": schema_ref } },
-                                            "next_page_token": { "type": "string" }
+                                            "next_page_token": { "type": "string" },
+                                            "included": { "type": "object", "additionalProperties": { "type": "object" } },
+                                            "links": { "type": "object", "additionalProperties": { "type": "array", "items": { "$ref": "#/components/schemas/Link" } } }
                                         },
                                         "required": ["results"]
                                     }
@@ -371,6 +387,9 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                     "operationId": format!("batch_get_{}", coll.name),
                     "summary": format!("Batch get {}", coll.name),
                     "tags": [coll.name],
+                    "parameters": [
+                        { "name": "expand", "in": "query", "description": "Comma-separated reference fields (depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`.", "schema": { "type": "string" } }
+                    ],
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -382,6 +401,12 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                                             "type": "array",
                                             "items": { "type": "string" },
                                             "maxItems": 100
+                                        },
+                                        "expand": {
+                                            "oneOf": [
+                                                { "type": "string" },
+                                                { "type": "array", "items": { "type": "string" } }
+                                            ]
                                         }
                                     },
                                     "required": ["paths"]
@@ -397,7 +422,9 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                                     "schema": {
                                         "type": "object",
                                         "properties": {
-                                            "results": { "type": "array", "items": { "$ref": schema_ref } }
+                                            "results": { "type": "array", "items": { "$ref": schema_ref } },
+                                            "included": { "type": "object", "additionalProperties": { "type": "object" } },
+                                            "links": { "type": "object", "additionalProperties": { "type": "array", "items": { "$ref": "#/components/schemas/Link" } } }
                                         },
                                         "required": ["results"]
                                     }
@@ -572,6 +599,70 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                 ],
                 "responses": {
                     "200": { "description": "Change events and next_cursor." }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/links".into(),
+        json!({
+            "get": {
+                "operationId": "list_links",
+                "summary": "List cross-record links touching a resource path",
+                "tags": ["platform"],
+                "parameters": [
+                    { "name": "path", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "relation", "in": "query", "schema": { "type": "string" } },
+                    { "name": "direction", "in": "query", "schema": { "type": "string", "enum": ["from", "to", "both"] } }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Visible links.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/Link" } }
+                                    },
+                                    "required": ["results"]
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "operationId": "create_link",
+                "summary": "Create a cross-record link",
+                "tags": ["platform"],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/Link" }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Created link.",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Link" } } }
+                    }
+                }
+            },
+            "delete": {
+                "operationId": "delete_link",
+                "summary": "Delete a cross-record link",
+                "tags": ["platform"],
+                "parameters": [
+                    { "name": "from_path", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "relation", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "to_path", "in": "query", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "Deleted link confirmation." }
                 }
             }
         }),

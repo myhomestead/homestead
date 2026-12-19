@@ -22,6 +22,7 @@ pub mod blobs;
 #[cfg(feature = "apps")]
 pub mod bundler;
 pub mod cloudflare;
+pub mod expand;
 pub mod frontdoor;
 pub use homestead_core::examples;
 pub mod frontdoor_api;
@@ -173,6 +174,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/ai/capabilities", get(ai::get_capabilities))
         .route("/v1/ai:generate", post(ai::post_generate))
         .route("/v1/search", get(search_records))
+        .route(
+            "/v1/links",
+            get(list_links).post(create_link).delete(delete_link),
+        )
         .route("/v1/types", get(list_types).post(create_type))
         .route(
             "/v1/types/{name}",
@@ -1069,6 +1074,7 @@ struct ListQuery {
     show_deleted: bool,
     search: Option<String>,
     search_mode: Option<String>,
+    expand: Option<String>,
 }
 
 async fn list(
@@ -1079,6 +1085,10 @@ async fn list(
     headers: HeaderMap,
 ) -> ApiResult {
     let schema_ver = schema_version(&headers)?;
+    let expand_specs = match q.expand.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => expand::parse_expand_str(raw)?,
+        _ => Vec::new(),
+    };
     let result = ops::list_with_version(
         &hub,
         &who,
@@ -1096,18 +1106,25 @@ async fn list(
         },
         schema_ver,
     )?;
+    let results_json: Vec<Value> = result.results.iter().map(Resource::to_json).collect();
     let mut body = json!({
-        "results": result.results.iter().map(Resource::to_json).collect::<Vec<_>>(),
+        "results": results_json,
     });
     if let Some(token) = result.next_page_token {
         body["next_page_token"] = token.into();
     }
+    if !expand_specs.is_empty() {
+        let roots = body["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let expanded = expand::resolve(&hub, &who, roots, &expand_specs, schema_ver);
+        expand::attach_to_envelope(&mut body, expanded);
+    }
     Ok(Json(body).into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CreateQuery {
     id: Option<String>,
+    expand: Option<String>,
 }
 
 /// `POST /v1/{collection}` creates a record, or runs a collection-level
@@ -1122,7 +1139,7 @@ async fn create(
     let body = parse_json(&body)?;
     if let Some((coll, method)) = collection.split_once(':') {
         if method == "batchGet" {
-            return batch_get(&hub, &headers, coll, body);
+            return batch_get(&hub, &headers, coll, q.expand.as_deref(), body);
         }
         return auth::collection_method(&hub, &headers, coll, method, body);
     }
@@ -1134,10 +1151,30 @@ async fn create(
 
 const MAX_BATCH_GET: usize = 100;
 
-/// AEP-231 batch get: `POST /v1/{collection}:batchGet` with `{"paths": [...]}`.
-fn batch_get(hub: &Hub, headers: &HeaderMap, collection: &str, body: Value) -> ApiResult {
+/// AEP-231 batch get: `POST /v1/{collection}:batchGet` with `{"paths": [...], "expand"?: ...}`.
+fn batch_get(
+    hub: &Hub,
+    headers: &HeaderMap,
+    collection: &str,
+    query_expand: Option<&str>,
+    body: Value,
+) -> ApiResult {
     let who = auth::require(hub, headers)?;
     let schema_ver = schema_version(headers)?;
+    let mut expand_specs = match query_expand {
+        Some(raw) if !raw.trim().is_empty() => expand::parse_expand_str(raw)?,
+        _ => Vec::new(),
+    };
+    if let Some(body_expand) = body.get("expand") {
+        let extra = expand::parse_expand_value(body_expand)?;
+        if expand_specs.len() + extra.len() > expand::MAX_EXPAND_CLAUSES {
+            return Err(ApiError(Error::invalid(format!(
+                "expand supports at most {} paths",
+                expand::MAX_EXPAND_CLAUSES
+            ))));
+        }
+        expand_specs.extend(extra);
+    }
     let Some(paths) = body.get("paths").and_then(Value::as_array) else {
         return Err(ApiError(Error::invalid(
             "paths must be an array of resource paths",
@@ -1169,7 +1206,123 @@ fn batch_get(hub: &Hub, headers: &HeaderMap, collection: &str, body: Value) -> A
         let rec = ops::visible_with_version(hub, &who, collection, id, Access::Read, schema_ver)?;
         results.push(rec.to_json());
     }
-    Ok(Json(json!({ "results": results })).into_response())
+    let mut envelope = json!({ "results": results });
+    if !expand_specs.is_empty() {
+        let roots = envelope["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let expanded = expand::resolve(hub, &who, roots, &expand_specs, schema_ver);
+        expand::attach_to_envelope(&mut envelope, expanded);
+    }
+    Ok(Json(envelope).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct ListLinksQuery {
+    path: Option<String>,
+    relation: Option<String>,
+    rel: Option<String>,
+    direction: Option<String>,
+}
+
+async fn list_links(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<ListLinksQuery>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let schema_ver = schema_version(&headers)?;
+    let path = q
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("path query parameter is required")))?;
+    let relation = q
+        .relation
+        .as_deref()
+        .or(q.rel.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let direction = q
+        .direction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let links = ops::link_list_with_version(&hub, &who, path, relation, direction, schema_ver)?;
+    ok_json(json!({ "results": links }))
+}
+
+async fn create_link(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let schema_ver = schema_version(&headers)?;
+    let body = parse_json(&body)?;
+    let from_path = body
+        .get("from_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("from_path is required")))?;
+    let relation = body
+        .get("relation")
+        .or_else(|| body.get("rel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("relation is required")))?;
+    let to_path = body
+        .get("to_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("to_path is required")))?;
+    let created =
+        ops::link_create_with_version(&hub, &who, from_path, relation, to_path, schema_ver)?;
+    ok_json(created)
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteLinkQuery {
+    from_path: Option<String>,
+    relation: Option<String>,
+    rel: Option<String>,
+    to_path: Option<String>,
+}
+
+async fn delete_link(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Query(q): Query<DeleteLinkQuery>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let schema_ver = schema_version(&headers)?;
+    let from_path = q
+        .from_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("from_path query parameter is required")))?;
+    let relation = q
+        .relation
+        .as_deref()
+        .or(q.rel.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("relation query parameter is required")))?;
+    let to_path = q
+        .to_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("to_path query parameter is required")))?;
+    let deleted =
+        ops::link_delete_with_version(&hub, &who, from_path, relation, to_path, schema_ver)?;
+    ok_json(deleted)
 }
 
 async fn get_one(

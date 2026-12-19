@@ -30,6 +30,15 @@ await hs.collection("recipes").mutate("recipes/rp8f3k2m9q", (r) => ({
   notes: null,
 }));
 
+// AEP-231 batch get, normalized side-loaded expand (depth <= 2 + links:*), links, & blob thumbnails
+const page = await hs.collection("notes").list({
+  expand: ["author", "receipt.document", "links:from_document"],
+});
+// page.results[0].author stays canonical "people/alex"; page.included["people/alex"] has the full record
+const single = await hs.get("notes/nt-1", { expand: ["author"] });
+await hs.links.create("notes/nt-1", "from_document", "documents/doc-1");
+const thumbUrl = hs.blobs.url("blobs/bl-1", { variant: "thumb", format: "webp" });
+
 // AEP-231 batch get, AEP-122 polymorphic path shortcuts, FTS5 search, and brokered AI
 const batch = await hs.collection("recipes").batchGet(["recipes/rp1", "recipes/rp2"]);
 await hs.delete("recipes/rp1");

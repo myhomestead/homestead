@@ -254,6 +254,44 @@ homestead openapi --out openapi.json         # GET /v1/openapi.json
 Both commands reuse the active CLI session from `homestead login` and work
 against local hubs or remote front doors.
 
+### 3.5 Normalized Side-Loaded `expand`, `/v1/links`, & Blob Variants
+
+To avoid N+1 round trips without mutating AEP-122 resource shapes or breaking
+`ETag` / JSON Merge Patch semantics, `GET /v1/{collection}` and
+`POST /v1/{collection}:batchGet` accept an `expand` parameter (up to depth 2,
+at most 16 clauses, and at most 200 deduplicated targets):
+
+```ts
+// Side-loads referenced records, blobs, and cross-record links into `included` / `links`
+const page = await hs.collection("notes").list({
+  expand: ["author", "receipt.document", "links:from_document"],
+});
+// `page.results[0].author` stays canonical `"people/alex"`
+const author = page.included?.["people/alex"];
+const doc = page.included?.["documents/doc-1"];
+
+// Single-record expand routes cleanly through `:batchGet`
+const { record, included, links } = await hs.get("notes/nt-1", {
+  expand: ["author", "links:*"],
+});
+
+// Cross-record links (`GET/POST/DELETE /v1/links`)
+await hs.links.create("notes/nt-1", "from_document", "documents/doc-1");
+const edges = await hs.links.list("notes/nt-1", { relation: "from_document" });
+await hs.links.delete("notes/nt-1", "from_document", "documents/doc-1");
+
+// Server-side blob media variants (`thumb`, `view`, `poster`, `original`)
+const thumb = hs.blobs.url("blobs/bl-1", { variant: "thumb", format: "webp" });
+```
+
+Security and offline behavior:
+- Every side-loaded record and blob is checked against the caller's scopes,
+  owner visibility, and ACL rules; unauthorized or missing targets are silently
+  omitted (never leaking existence).
+- When offline mode is enabled, returned `included` records are automatically
+  cached under their respective collections in IndexedDB, and offline `list` /
+  `get` / `batchGet` calls hydrate `included` directly from the local cache.
+
 ---
 
 ## 4. Future AEP Extensions
