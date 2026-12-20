@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Edit3, History, RotateCcw, Trash2 } from "lucide-react";
+import { BotOff, Edit3, History, Lock, Plus, RotateCcw, Share2, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { prettyValue, title, when, words } from "@/lib/format";
@@ -9,14 +9,20 @@ import { SchemaForm } from "../components/SchemaForm";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 
 export function RecordView({ name, id }: { name: string; id: string }) {
-  const { types, navigate } = useHomestead();
+  const { me, types, navigate } = useHomestead();
   const type = types.find((t) => t.name === name);
   const [record, setRecord] = useState<any>(null);
   const [revisions, setRevisions] = useState<any[]>([]);
+  const [grants, setGrants] = useState<any[]>([]);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareSubject, setShareSubject] = useState("");
+  const [shareVerbs, setShareVerbs] = useState("read");
   const [editing, setEditing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -25,12 +31,14 @@ export function RecordView({ name, id }: { name: string; id: string }) {
     setLoading(true);
     setError("");
     try {
-      const [rec, revs] = await Promise.all([
+      const [rec, revs, grs] = await Promise.all([
         api<any>("GET", `${name}/${id}`),
         api<any>("GET", `${name}/${id}/revisions`).catch(() => ({ results: [] })),
+        api<any>("GET", `${name}/${id}/grants`).catch(() => ({ results: [] })),
       ]);
       setRecord(rec);
       setRevisions(revs?.results || []);
+      setGrants(grs?.results || []);
     } catch (e: any) {
       setError(e?.message || String(e));
     } finally {
@@ -86,6 +94,73 @@ export function RecordView({ name, id }: { name: string; id: string }) {
       await load();
     } catch (e: any) {
       toast.error(e?.message || String(e));
+    }
+  };
+
+  const recordPath = `${name}/${id}`;
+  const owner = String(record.owner || "household");
+  const isHousehold = owner === "household" || owner === "groups/household";
+  const hideFromAiGrant = grants.find(
+    (g) => g.subject === "*" && g.effect === "deny" && String(g.condition || "").trim() === "actor.is_agent",
+  );
+
+  const toggleHideFromAi = async (checked: boolean) => {
+    try {
+      if (checked && !hideFromAiGrant) {
+        await api("POST", "grants", {
+          subject: "*",
+          resource: recordPath,
+          verbs: ["*"],
+          effect: "deny",
+          condition: "actor.is_agent",
+        });
+        toast.success("Hidden from AI assistants");
+      } else if (!checked && hideFromAiGrant) {
+        await api("DELETE", `grants/${encodeURIComponent(hideFromAiGrant.id)}`);
+        toast.success("Visible to AI assistants again");
+      }
+      await load();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not update AI visibility");
+    }
+  };
+
+  const toggleOwnerVisibility = async () => {
+    if (!me?.principal) return;
+    const nextOwner = isHousehold ? me.principal : "groups/household";
+    try {
+      const headers: Record<string, string> = {};
+      if (record.__etag) headers["If-Match"] = record.__etag;
+      await api("PATCH", recordPath, { owner: nextOwner }, headers);
+      toast.success(isHousehold ? "Changed to private" : "Shared with household");
+      await load();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not change visibility");
+    }
+  };
+
+  const handleQuickShare = async () => {
+    if (!shareSubject.trim()) {
+      toast.error("Enter a person, group, or app path (e.g. people/sam)");
+      return;
+    }
+    const verbs = shareVerbs
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      await api("POST", "grants", {
+        subject: shareSubject.trim(),
+        resource: recordPath,
+        verbs: verbs.length > 0 ? verbs : ["read"],
+        effect: "allow",
+      });
+      toast.success(`Shared with ${shareSubject.trim()}`);
+      setShareSubject("");
+      setShareOpen(false);
+      await load();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not share record");
     }
   };
 
@@ -170,6 +245,107 @@ export function RecordView({ name, id }: { name: string; id: string }) {
           </CardContent>
         </Card>
       )}
+
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Share2 className="size-4 text-primary" />
+            Sharing &amp; Access
+          </CardTitle>
+          <Button type="button" variant="outline" size="sm" onClick={() => setShareOpen((v) => !v)}>
+            <Plus className="mr-1 size-3.5" />
+            Share with…
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5">
+            <div className="flex items-center gap-2 text-sm">
+              {isHousehold ? <Users className="size-4 text-primary" /> : <Lock className="size-4 text-amber-600" />}
+              <span className="font-medium">
+                {isHousehold ? "Shared with Household" : `Private (${owner})`}
+              </span>
+              <Badge variant="outline" className="font-mono text-[11px]">
+                {owner}
+              </Badge>
+            </div>
+            {name !== "people" && me?.principal && (
+              <Button type="button" variant="ghost" size="sm" onClick={toggleOwnerVisibility}>
+                {isHousehold ? "Make private to me" : "Share with Household"}
+              </Button>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <BotOff className="size-4 text-muted-foreground" />
+              <div>
+                <div className="text-sm font-medium">Hide from AI assistants</div>
+                <div className="text-xs text-muted-foreground">
+                  Adds an explicit deny grant for any AI agent or MCP assistant on this record.
+                </div>
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(hideFromAiGrant)}
+              onCheckedChange={toggleHideFromAi}
+              aria-label="Hide from AI assistants"
+            />
+          </div>
+
+          {shareOpen && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 p-2.5">
+              <Input
+                placeholder="people/sam, groups/kids, or apps/helper"
+                value={shareSubject}
+                onChange={(e) => setShareSubject(e.target.value)}
+                className="h-8 flex-1 min-w-44 font-mono text-xs"
+              />
+              <Input
+                placeholder="read, update"
+                value={shareVerbs}
+                onChange={(e) => setShareVerbs(e.target.value)}
+                className="h-8 w-32 font-mono text-xs"
+              />
+              <Button type="button" size="sm" className="h-8" onClick={handleQuickShare}>
+                Share
+              </Button>
+            </div>
+          )}
+
+          {grants.length > 0 && (
+            <div className="divide-y divide-border rounded-lg border border-border">
+              {grants.map((gr) => (
+                <div key={gr.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge
+                      variant={gr.effect === "deny" ? "destructive" : "secondary"}
+                      className="text-[10px]"
+                    >
+                      {gr.effect}
+                    </Badge>
+                    <span className="font-mono font-medium">{gr.subject}</span>
+                    <span className="text-muted-foreground">({(gr.verbs || []).join(", ")})</span>
+                    {gr.condition && <code className="font-mono text-muted-foreground">if {gr.condition}</code>}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-xs text-muted-foreground hover:text-destructive"
+                    onClick={async () => {
+                      await api("DELETE", `grants/${encodeURIComponent(gr.id)}`);
+                      toast.success("Grant revoked");
+                      await load();
+                    }}
+                  >
+                    Revoke
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {revisions.length > 0 && (
         <Card>
