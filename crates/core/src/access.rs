@@ -1070,18 +1070,29 @@ impl Store {
         collection: &str,
         snapshot: &mut Value,
     ) -> Result<Vec<String>> {
+        let actor = self.actor_context(who)?;
+        self.redact_snapshot_with_actor(&actor, collection, snapshot)
+    }
+
+    /// Applies field-level read redaction to a serialized JSON snapshot using a pre-built
+    /// [`ActorContext`] (e.g., with `is_agent = true` on the MCP channel).
+    pub fn redact_snapshot_with_actor(
+        &self,
+        actor: &ActorContext,
+        collection: &str,
+        snapshot: &mut Value,
+    ) -> Result<Vec<String>> {
         let Some(compiled) = self.compiled_policy(collection)? else {
             return Ok(Vec::new());
         };
         if compiled.fields.is_empty() {
             return Ok(Vec::new());
         }
-        let actor = self.actor_context(who)?;
         let conn = self.conn();
         let ref_resolver = make_ref_resolver(&conn);
         let snap_clone = snapshot.clone();
         let ctx = PolicyEvalContext {
-            actor: &actor,
+            actor,
             record: Some(&snap_clone),
             next: None,
             input: None,
@@ -1249,6 +1260,26 @@ impl Store {
         app_scope_collection: &str,
         snapshot: &Value,
     ) -> Result<bool> {
+        let actor = self.actor_context(who)?;
+        self.can_read_snapshot_with_actor(
+            who,
+            &actor,
+            target_collection,
+            app_scope_collection,
+            snapshot,
+        )
+    }
+
+    /// Checks whether `who` (evaluated with `actor`, e.g. `as_agent_channel()`) can read a
+    /// change-feed snapshot in `target_collection`.
+    pub fn can_read_snapshot_with_actor(
+        &self,
+        who: &Principal,
+        actor: &ActorContext,
+        target_collection: &str,
+        app_scope_collection: &str,
+        snapshot: &Value,
+    ) -> Result<bool> {
         let coarse = coarse_capability_decision(who, app_scope_collection, RecordVerb::Read);
         if coarse.is_deny() {
             return Ok(false);
@@ -1267,12 +1298,11 @@ impl Store {
             .map(str::to_string)
             .unwrap_or_else(|| format!("{target_collection}/{id}"));
 
-        let actor = self.actor_context(who)?;
         let compiled = self.compiled_policy(target_collection)?;
         let conn = self.conn();
         let ref_resolver = make_ref_resolver(&conn);
         let base_ctx = PolicyEvalContext {
-            actor: &actor,
+            actor,
             record: Some(snapshot),
             next: None,
             input: None,
@@ -1289,7 +1319,7 @@ impl Store {
 
         let grant_eval = evaluate_grants_for_resource_conn(
             &conn,
-            &actor,
+            actor,
             &path,
             target_collection,
             RecordVerb::Read,
@@ -1306,10 +1336,10 @@ impl Store {
                 return false;
             };
             let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
-            has_allow_grant_for_conn(&conn, &actor, res_path, c, v, &base_ctx)
+            has_allow_grant_for_conn(&conn, actor, res_path, c, v, &base_ctx)
         };
         let full_ctx = PolicyEvalContext {
-            actor: &actor,
+            actor,
             record: Some(snapshot),
             next: None,
             input: None,
@@ -1329,7 +1359,7 @@ impl Store {
         }
         if !has_explicit_row_gate {
             let role_ok = baseline_role_allows(who, target_collection, RecordVerb::Read);
-            let owner_ok = baseline_owner_visible(who, &actor, owner);
+            let owner_ok = baseline_owner_visible(who, actor, owner);
             if !(role_ok && owner_ok) && !has_grant_read {
                 return Ok(false);
             }

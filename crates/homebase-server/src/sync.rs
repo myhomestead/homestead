@@ -310,8 +310,8 @@ pub async fn stream(
     Ok(resp)
 }
 
-struct MpscEventStream {
-    rx: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
+pub(crate) struct MpscEventStream {
+    pub(crate) rx: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
 }
 
 impl Stream for MpscEventStream {

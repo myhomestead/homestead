@@ -1,32 +1,39 @@
-//! An MCP server for household assistants and app builder agents, at `POST /mcp`
-//! (Streamable HTTP, JSON responses). Agents authenticate with an OAuth token
-//! scoped to the collections and builder tools (`schema:read`, `sandboxes:write`)
-//! the person granted.
+//! An MCP server for household assistants and app builder agents, at `/mcp`
+//! (Streamable HTTP: JSON-RPC on `POST /mcp`, server-push SSE on `GET /mcp`,
+//! and session teardown on `DELETE /mcp`). Agents authenticate with an OAuth
+//! token scoped to the collections and builder tools (`schema:read`,
+//! `sandboxes:write`) the person granted.
 //!
 //! The build loop: read the docs and the Homestead's shape, make a sandbox,
 //! install and run an app there against sample data, preview its pages, and
 //! verify it with `validate_app` before deploying with `homestead deploy` or
 //! installing in the console.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "apps")]
 use axum::body::{to_bytes, Body};
 use axum::extract::State;
 #[cfg(feature = "apps")]
 use axum::http::Request;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
-use homestead_core::{Access, Error, ListParams, Principal, Resource, Result};
+use homestead_core::access::{app_allows_record_verb, RecordVerb};
+use homestead_core::{ids, Access, Error, ListParams, Principal, Resource, Result};
 use serde_json::{json, Value};
 #[cfg(feature = "apps")]
 use tower::ServiceExt;
 
-use crate::auth::require;
+use crate::auth::{raw_token, require};
 #[cfg(feature = "apps")]
 use crate::sandboxes;
+use crate::sync::MpscEventStream;
 use crate::{ops, AppState, Hub};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -482,16 +489,258 @@ pub const TOOL_NAMES: &[&str] = &[
     "sandbox_preview",
 ];
 
-fn with_mcp_headers(mut res: Response, protocol_version: &str) -> Response {
-    if let Ok(v) = header::HeaderValue::from_str(protocol_version) {
+const MCP_SESSION_HEADER: &str = "mcp-session-id";
+const MCP_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MCP_MAX_SESSIONS: usize = 2_000;
+const MCP_MAX_SUBSCRIPTIONS_PER_SESSION: usize = 512;
+
+struct McpSession {
+    principal_path: String,
+    subscriptions: HashSet<String>,
+    last_active: Instant,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+/// Lightweight in-memory registry of active MCP Streamable HTTP sessions.
+///
+/// Tracks per-session resource subscriptions (explicit via `resources/subscribe`
+/// and auto-subscribed pending AEP-151 operations) plus a shutdown trigger for
+/// `DELETE /mcp`.
+#[derive(Default)]
+pub(crate) struct McpSessions {
+    inner: Mutex<HashMap<String, McpSession>>,
+}
+
+impl McpSessions {
+    fn prune_locked(map: &mut HashMap<String, McpSession>) {
+        let now = Instant::now();
+        map.retain(|_, s| now.duration_since(s.last_active) < MCP_SESSION_TTL);
+        while map.len() >= MCP_MAX_SESSIONS {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, s)| s.last_active)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(removed) = map.remove(&oldest) {
+                    let _ = removed.shutdown_tx.send(true);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn create(&self, principal_path: &str) -> String {
+        let id = format!("mcps_{}", ids::random(24));
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        Self::prune_locked(&mut map);
+        map.insert(
+            id.clone(),
+            McpSession {
+                principal_path: principal_path.to_string(),
+                subscriptions: HashSet::new(),
+                last_active: Instant::now(),
+                shutdown_tx,
+            },
+        );
+        id
+    }
+
+    pub(crate) fn touch_and_verify(&self, session_id: &str, principal_path: &str) -> bool {
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        let Some(s) = map.get_mut(session_id) else {
+            return false;
+        };
+        if s.principal_path != principal_path || s.last_active.elapsed() >= MCP_SESSION_TTL {
+            return false;
+        }
+        s.last_active = Instant::now();
+        true
+    }
+
+    pub(crate) fn subscribe(&self, session_id: &str, principal_path: &str, uri: String) -> bool {
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        let Some(s) = map.get_mut(session_id) else {
+            return false;
+        };
+        if s.principal_path != principal_path || s.last_active.elapsed() >= MCP_SESSION_TTL {
+            return false;
+        }
+        s.last_active = Instant::now();
+        if s.subscriptions.len() < MCP_MAX_SUBSCRIPTIONS_PER_SESSION {
+            s.subscriptions.insert(uri);
+        }
+        true
+    }
+
+    pub(crate) fn unsubscribe(&self, session_id: &str, principal_path: &str, uri: &str) -> bool {
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        let Some(s) = map.get_mut(session_id) else {
+            return false;
+        };
+        if s.principal_path != principal_path || s.last_active.elapsed() >= MCP_SESSION_TTL {
+            return false;
+        }
+        s.last_active = Instant::now();
+        s.subscriptions.remove(uri);
+        true
+    }
+
+    pub(crate) fn snapshot_subscriptions(
+        &self,
+        session_id: &str,
+        principal_path: &str,
+    ) -> Option<HashSet<String>> {
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        let s = map.get_mut(session_id)?;
+        if s.principal_path != principal_path || s.last_active.elapsed() >= MCP_SESSION_TTL {
+            return None;
+        }
+        s.last_active = Instant::now();
+        Some(s.subscriptions.clone())
+    }
+
+    pub(crate) fn subscribe_shutdown(
+        &self,
+        session_id: &str,
+        principal_path: &str,
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        let s = map.get_mut(session_id)?;
+        if s.principal_path != principal_path || s.last_active.elapsed() >= MCP_SESSION_TTL {
+            return None;
+        }
+        s.last_active = Instant::now();
+        Some(s.shutdown_tx.subscribe())
+    }
+
+    pub(crate) fn remove(&self, session_id: &str, principal_path: &str) -> bool {
+        let mut map = self.inner.lock().expect("mcp_sessions lock");
+        let owned = map
+            .get(session_id)
+            .is_some_and(|s| s.principal_path == principal_path);
+        if !owned {
+            return false;
+        }
+        if let Some(removed) = map.remove(session_id) {
+            let _ = removed.shutdown_tx.send(true);
+            return true;
+        }
+        false
+    }
+}
+
+/// Live data/operation URIs addressable via `resources/read`, `resources/subscribe`,
+/// and `notifications/resources/updated`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum McpResourceUri {
+    Collection(String),
+    Record(String, String),
+    Operation(String),
+}
+
+impl McpResourceUri {
+    fn parse(raw: &str) -> Option<Self> {
+        let rest = raw.strip_prefix("homebase://")?;
+        if rest.contains("..") || rest.contains('\\') {
+            return None;
+        }
+        if let Some(coll) = rest.strip_prefix("collections/") {
+            if coll.is_empty() || coll.contains('/') {
+                return None;
+            }
+            return Some(Self::Collection(coll.to_string()));
+        }
+        if let Some(rec) = rest.strip_prefix("records/") {
+            let (coll, id) = rec.split_once('/')?;
+            if coll.is_empty() || id.is_empty() || id.contains('/') {
+                return None;
+            }
+            return Some(Self::Record(coll.to_string(), id.to_string()));
+        }
+        if let Some(op_id) = rest.strip_prefix("operations/") {
+            if op_id.is_empty() || op_id.contains('/') {
+                return None;
+            }
+            return Some(Self::Operation(op_id.to_string()));
+        }
+        None
+    }
+
+    fn canonical(&self) -> String {
+        match self {
+            Self::Collection(c) => format!("homebase://collections/{c}"),
+            Self::Record(c, id) => format!("homebase://records/{c}/{id}"),
+            Self::Operation(id) => format!("homebase://operations/{id}"),
+        }
+    }
+}
+
+fn with_mcp_headers(mut res: Response, protocol_version: &str, session_id: Option<&str>) -> Response {
+    if let Ok(v) = HeaderValue::from_str(protocol_version) {
         res.headers_mut()
             .insert(header::HeaderName::from_static("mcp-protocol-version"), v);
     }
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
+    if let Some(sid) = session_id {
+        if let Ok(v) = HeaderValue::from_str(sid) {
+            res.headers_mut()
+                .insert(header::HeaderName::from_static(MCP_SESSION_HEADER), v);
+        }
+    }
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
+}
+
+fn session_id_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn authenticate_mcp(
+    hub: &Hub,
+    headers: &HeaderMap,
+) -> std::result::Result<Principal, Box<Response>> {
+    let who = match require(hub, headers) {
+        Ok(w) => w,
+        // Points MCP clients at how to sign in.
+        Err(e) if e.0.is_unauthenticated() => {
+            return Err(Box::new(crate::oauth::challenge(hub, headers, e)))
+        }
+        Err(e) => return Err(Box::new(e.into_response())),
+    };
+    if matches!(
+        who,
+        Principal::Share { .. }
+            | Principal::Person {
+                role: homestead_core::Role::Guest,
+                ..
+            }
+            | Principal::App {
+                person: Some((_, homestead_core::Role::Guest)),
+                ..
+            }
+    ) {
+        return Err(Box::new(
+            crate::ApiError(Error::PermissionDenied(
+                "guests cannot use the MCP endpoint".into(),
+            ))
+            .into_response(),
+        ));
+    }
+    Ok(who)
+}
+
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("text/event-stream") || lower.contains("*/*")
 }
 
 fn rpc_ok(id: Value, result: Value) -> Response {
@@ -515,30 +764,412 @@ fn requested_protocol_version(headers: &HeaderMap) -> &'static str {
         .unwrap_or(PROTOCOL_VERSIONS[0])
 }
 
-/// `GET /mcp`: Unauthenticated callers receive the RFC 9728 OAuth challenge;
-/// authenticated callers receive `405 Method Not Allowed` per MCP Streamable
-/// HTTP §2.1 because this server responds with JSON on `POST /mcp` rather than
-/// server-initiated SSE streams.
+/// `GET /mcp`: MCP Streamable HTTP server-initiated SSE stream.
+///
+/// - Unauthenticated callers receive the RFC 9728 OAuth challenge.
+/// - Authenticated callers open an SSE stream pushing JSON-RPC 2.0 notifications:
+///   - `notifications/resources/updated` for subscribed `homebase://collections/*`,
+///     `homebase://records/*`, and `homebase://operations/*` (including auto-subscribed
+///     pending AEP-151 operations created inside the session).
+///   - `notifications/resources/list_changed` when collection schemas change.
+/// - Supports `Last-Event-ID` lossless resumption, live Permissions v2 (`is_agent = true`)
+///   filtering, instant session teardown via `DELETE /mcp`, and immediate stream closure
+///   if the bearer token is revoked.
 pub async fn handle_get(State(hub): State<AppState>, headers: HeaderMap) -> Response {
-    match require(&hub, &headers) {
-        Ok(_) => {
-            let mut res = (StatusCode::METHOD_NOT_ALLOWED, "use POST /mcp").into_response();
-            res.headers_mut()
-                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-            with_mcp_headers(res, requested_protocol_version(&headers))
-        }
-        Err(e) if e.0.is_unauthenticated() => crate::oauth::challenge(&hub, &headers, e),
-        Err(e) => e.into_response(),
+    let proto = requested_protocol_version(&headers);
+    let who = match authenticate_mcp(&hub, &headers) {
+        Ok(w) => w,
+        Err(resp) => return *resp,
+    };
+    if !accepts_event_stream(&headers) {
+        let res = (
+            StatusCode::NOT_ACCEPTABLE,
+            "GET /mcp requires Accept: text/event-stream",
+        )
+            .into_response();
+        return with_mcp_headers(res, proto, None);
     }
+    let Some(token_str) = raw_token(&headers).map(str::to_string) else {
+        return crate::oauth::challenge(
+            &hub,
+            &headers,
+            crate::ApiError(Error::Unauthenticated("sign in first".into())),
+        );
+    };
+
+    let session_id = session_id_header(&headers).map(str::to_string);
+    let mut shutdown_rx = match session_id.as_deref() {
+        Some(sid) => match hub.mcp_sessions.subscribe_shutdown(sid, &who.path()) {
+            Some(rx) => Some(rx),
+            None => {
+                let res = (StatusCode::NOT_FOUND, "unknown or expired MCP session").into_response();
+                return with_mcp_headers(res, proto, None);
+            }
+        },
+        None => None,
+    };
+
+    let resume_cursor: Option<i64> = match headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(c) => Some(c),
+            Err(_) => {
+                let res = (
+                    StatusCode::BAD_REQUEST,
+                    "Last-Event-ID must be an integer cursor",
+                )
+                    .into_response();
+                return with_mcp_headers(res, proto, session_id.as_deref());
+            }
+        },
+        None => None,
+    };
+
+    // Subscribe to both buses BEFORE reading `latest_change()` so zero commits slip through.
+    let mut changes_rx = hub.subscribe_changes();
+    let mut schema_rx = hub.subscribe_schema_changes();
+    let initial_cursor = match resume_cursor {
+        Some(c) => c,
+        None => match hub.store.latest_change() {
+            Ok(c) => c,
+            Err(e) => return crate::ApiError(e).into_response(),
+        },
+    };
+
+    let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<std::result::Result<Event, Infallible>>(64);
+    let hub_bg = hub.clone();
+    let session_id_bg = session_id.clone();
+
+    tokio::spawn(async move {
+        // Flush response headers immediately with a spec-safe SSE comment frame.
+        if tx.send(Ok(Event::default().comment("ready"))).await.is_err() {
+            return;
+        }
+
+        let mut cursor = initial_cursor;
+        let mut active_principal = who;
+        let mut drain_immediately = resume_cursor.is_some();
+
+        let mut auth_tick = tokio::time::interval(Duration::from_secs(20));
+        auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        auth_tick.tick().await;
+
+        loop {
+            let mut schema_bumped = false;
+            if !drain_immediately {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = async {
+                        if let Some(ref mut srx) = shutdown_rx {
+                            while !*srx.borrow() {
+                                if srx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => return,
+                    changed = changes_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    changed = schema_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        schema_bumped = true;
+                    }
+                    _ = auth_tick.tick() => {
+                        match hub_bg.store.authenticate(&token_str) {
+                            Ok(fresh) => active_principal = fresh,
+                            Err(_) => return,
+                        }
+                        if let Some(ref sid) = session_id_bg {
+                            if !hub_bg.mcp_sessions.touch_and_verify(sid, &active_principal.path()) {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // Re-authenticate on every wakeup so revoked/expired tokens stop receiving immediately.
+                match hub_bg.store.authenticate(&token_str) {
+                    Ok(fresh) => active_principal = fresh,
+                    Err(_) => return,
+                }
+            }
+            drain_immediately = false;
+
+            if schema_bumped {
+                let msg = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/resources/list_changed"
+                });
+                let ev = Event::default().event("message").data(msg.to_string());
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+            }
+
+            // Drain any new change rows since `cursor`.
+            loop {
+                let subs = match session_id_bg.as_deref() {
+                    Some(sid) => match hub_bg
+                        .mcp_sessions
+                        .snapshot_subscriptions(sid, &active_principal.path())
+                    {
+                        Some(set) => Some(set),
+                        None => return,
+                    },
+                    None => None,
+                };
+
+                let rows = match hub_bg.store.changes_after(cursor, 200) {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                let scanned_all = rows.len() < 200;
+                let actor = match hub_bg.store.actor_context(&active_principal) {
+                    Ok(a) => a.as_agent_channel(),
+                    Err(_) => return,
+                };
+
+                for row in rows {
+                    cursor = row.seq;
+                    let notifications = match mcp_notifications_for_row(
+                        &hub_bg,
+                        &active_principal,
+                        &actor,
+                        subs.as_ref(),
+                        &row,
+                    ) {
+                        Ok(list) => list,
+                        Err(_) => continue,
+                    };
+                    for msg in notifications {
+                        let ev = Event::default()
+                            .id(row.seq.to_string())
+                            .event("message")
+                            .data(msg.to_string());
+                        if tx.send(Ok(ev)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if scanned_all {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut resp = Sse::new(MpscEventStream { rx: mpsc_rx })
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("keepalive"),
+        )
+        .into_response();
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(proto) {
+        h.insert(header::HeaderName::from_static("mcp-protocol-version"), v);
+    }
+    if let Some(ref sid) = session_id {
+        if let Ok(v) = HeaderValue::from_str(sid) {
+            h.insert(header::HeaderName::from_static(MCP_SESSION_HEADER), v);
+        }
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
 }
 
-/// `DELETE /mcp`: Stateless Streamable HTTP server has no server-side session
-/// to terminate.
-pub async fn handle_delete(headers: HeaderMap) -> Response {
-    let mut res = (StatusCode::METHOD_NOT_ALLOWED, "stateless MCP endpoint").into_response();
-    res.headers_mut()
-        .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-    with_mcp_headers(res, requested_protocol_version(&headers))
+fn mcp_notifications_for_row(
+    hub: &Hub,
+    who: &Principal,
+    actor: &homestead_core::ActorContext,
+    subs: Option<&HashSet<String>>,
+    row: &homestead_core::feed::ChangeRow,
+) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    if row.collection == "operations" {
+        // Callers receive newly created operations (`done: false`) synchronously from
+        // `tools/call`; notify asynchronously when the operation updates (e.g. approved,
+        // rejected, or cancelled).
+        if row.op == "create" {
+            return Ok(out);
+        }
+        let op_actor = row
+            .snapshot
+            .get("metadata")
+            .and_then(|m| m.get("actor"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_admin = matches!(
+            who,
+            Principal::Person {
+                role: homestead_core::Role::Admin,
+                ..
+            }
+        );
+        if !is_admin && who.path() != op_actor {
+            return Ok(out);
+        }
+        let uri = format!("homebase://operations/{}", row.id);
+        let should_notify = match subs {
+            Some(set) => set.contains(&uri),
+            None => who.path() == op_actor,
+        };
+        if should_notify {
+            let done = row
+                .snapshot
+                .get("done")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            out.push(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/resources/updated",
+                "params": {
+                    "uri": uri,
+                    "_meta": {
+                        "seq": row.seq,
+                        "op": row.op,
+                        "done": done,
+                    }
+                }
+            }));
+        }
+        return Ok(out);
+    }
+
+    let Some(set) = subs else {
+        return Ok(out);
+    };
+    let record_uri = format!("homebase://records/{}/{}", row.collection, row.id);
+    let coll_uri = format!("homebase://collections/{}", row.collection);
+    let sub_rec = set.contains(&record_uri);
+    let sub_coll = set.contains(&coll_uri);
+    if !sub_rec && !sub_coll {
+        return Ok(out);
+    }
+
+    if let Principal::App { scopes, .. } = who {
+        if !app_allows_record_verb(scopes, &row.collection, RecordVerb::Read) {
+            return Ok(out);
+        }
+    }
+
+    let visible_now = if row.op != "delete" {
+        hub.store.can_read_snapshot_with_actor(
+            who,
+            actor,
+            &row.collection,
+            &row.collection,
+            &row.snapshot,
+        )?
+    } else {
+        false
+    };
+
+    let event_op = if visible_now {
+        row.op.as_str()
+    } else {
+        let was_visible = if row.op == "delete" {
+            hub.store.can_read_snapshot_with_actor(
+                who,
+                actor,
+                &row.collection,
+                &row.collection,
+                &row.snapshot,
+            )?
+        } else {
+            let before = hub.store.snapshot_at_before(
+                &row.collection,
+                &row.id,
+                row.revision - 1,
+                row.seq,
+            )?;
+            match before.as_ref() {
+                Some(prev) if prev.get("delete_time").is_none() => hub
+                    .store
+                    .can_read_snapshot_with_actor(who, actor, &row.collection, &row.collection, prev)?,
+                _ => false,
+            }
+        };
+        if !was_visible {
+            return Ok(out);
+        }
+        "remove"
+    };
+
+    let record_path = format!("{}/{}", row.collection, row.id);
+    if sub_rec {
+        out.push(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": {
+                "uri": record_uri,
+                "_meta": {
+                    "seq": row.seq,
+                    "op": event_op,
+                    "record": record_path,
+                }
+            }
+        }));
+    }
+    if sub_coll {
+        out.push(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": {
+                "uri": coll_uri,
+                "_meta": {
+                    "seq": row.seq,
+                    "op": event_op,
+                    "record": record_path,
+                }
+            }
+        }));
+    }
+    Ok(out)
+}
+
+/// `DELETE /mcp`: Terminates an MCP Streamable HTTP session (`Mcp-Session-Id`)
+/// and closes any open `GET /mcp` SSE stream bound to it.
+pub async fn handle_delete(State(hub): State<AppState>, headers: HeaderMap) -> Response {
+    let proto = requested_protocol_version(&headers);
+    let who = match authenticate_mcp(&hub, &headers) {
+        Ok(w) => w,
+        Err(resp) => return *resp,
+    };
+    let Some(sid) = session_id_header(&headers) else {
+        let res = (
+            StatusCode::BAD_REQUEST,
+            "Mcp-Session-Id header is required",
+        )
+            .into_response();
+        return with_mcp_headers(res, proto, None);
+    };
+    if hub.mcp_sessions.remove(sid, &who.path()) {
+        with_mcp_headers(StatusCode::NO_CONTENT.into_response(), proto, None)
+    } else {
+        let res = (StatusCode::NOT_FOUND, "unknown or expired MCP session").into_response();
+        with_mcp_headers(res, proto, None)
+    }
 }
 
 /// `POST /mcp`
@@ -547,40 +1178,41 @@ pub async fn handle(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let who = match require(&hub, &headers) {
+    let who = match authenticate_mcp(&hub, &headers) {
         Ok(w) => w,
-        // Points MCP clients at how to sign in.
-        Err(e) if e.0.is_unauthenticated() => return crate::oauth::challenge(&hub, &headers, e),
-        Err(e) => return e.into_response(),
+        Err(resp) => return *resp,
     };
-    if matches!(
-        who,
-        Principal::Share { .. }
-            | Principal::Person {
-                role: homestead_core::Role::Guest,
-                ..
-            }
-            | Principal::App {
-                person: Some((_, homestead_core::Role::Guest)),
-                ..
-            }
-    ) {
-        return crate::ApiError(Error::PermissionDenied(
-            "guests cannot use the MCP endpoint".into(),
-        ))
-        .into_response();
-    }
     let mut proto = requested_protocol_version(&headers);
+    let req_session = session_id_header(&headers).map(str::to_string);
     let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
-        return with_mcp_headers(rpc_err(Value::Null, -32700, "parse error"), proto);
+        return with_mcp_headers(
+            rpc_err(Value::Null, -32700, "parse error"),
+            proto,
+            req_session.as_deref(),
+        );
     };
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(json!({}));
+
+    if method != "initialize" {
+        if let Some(ref sid) = req_session {
+            if !hub.mcp_sessions.touch_and_verify(sid, &who.path()) {
+                let res = (StatusCode::NOT_FOUND, "unknown or expired MCP session").into_response();
+                return with_mcp_headers(res, proto, None);
+            }
+        }
+    }
+
     let Some(id) = id else {
         // A notification, such as notifications/initialized.
-        return with_mcp_headers(StatusCode::ACCEPTED.into_response(), proto);
+        return with_mcp_headers(
+            StatusCode::ACCEPTED.into_response(),
+            proto,
+            req_session.as_deref(),
+        );
     };
+    let mut out_session = req_session;
     let res = match method {
         "initialize" => {
             let asked = params
@@ -593,6 +1225,8 @@ pub async fn handle(
                 .find(|v| *v == asked)
                 .unwrap_or(PROTOCOL_VERSIONS[0]);
             proto = version;
+            let sid = hub.mcp_sessions.create(&who.path());
+            out_session = Some(sid);
             let (server_info, instructions) = if hub.has_apps() {
                 (
                     json!({"name": "homestead", "title": "Homestead", "version": env!("CARGO_PKG_VERSION")}),
@@ -610,7 +1244,7 @@ pub async fn handle(
                     "protocolVersion": version,
                     "capabilities": {
                         "tools": {"listChanged": false},
-                        "resources": {"listChanged": false},
+                        "resources": {"subscribe": true, "listChanged": true},
                         "prompts": {"listChanged": false},
                     },
                     "serverInfo": server_info,
@@ -627,15 +1261,50 @@ pub async fn handle(
             };
             rpc_ok(id, json!({"tools": tools_list}))
         }
-        "resources/list" => rpc_ok(id, json!({"resources": resources()})),
+        "resources/list" => rpc_ok(id, json!({"resources": list_resources(&hub, &who)})),
+        "resources/templates/list" => rpc_ok(id, json!({"resourceTemplates": resource_templates()})),
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            match read_resource(uri) {
-                Some((mime, text)) => rpc_ok(
+            match read_resource_dynamic(&hub, &who, uri) {
+                Ok((mime, text)) => rpc_ok(
                     id,
                     json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}),
                 ),
-                None => rpc_err(id, -32002, &format!("no resource {uri}")),
+                Err(msg) => rpc_err(id, -32002, &msg),
+            }
+        }
+        "resources/subscribe" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match out_session.as_deref() {
+                None => rpc_err(
+                    id,
+                    -32602,
+                    "resources/subscribe requires an active Mcp-Session-Id from initialize",
+                ),
+                Some(sid) => match validate_subscribe_uri(&hub, &who, uri) {
+                    Ok(canonical) => {
+                        hub.mcp_sessions.subscribe(sid, &who.path(), canonical);
+                        rpc_ok(id, json!({}))
+                    }
+                    Err(e) => rpc_err(id, -32002, &e.to_string()),
+                },
+            }
+        }
+        "resources/unsubscribe" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match out_session.as_deref() {
+                None => rpc_err(
+                    id,
+                    -32602,
+                    "resources/unsubscribe requires an active Mcp-Session-Id from initialize",
+                ),
+                Some(sid) => {
+                    let key = McpResourceUri::parse(uri)
+                        .map(|u| u.canonical())
+                        .unwrap_or_else(|| uri.to_string());
+                    hub.mcp_sessions.unsubscribe(sid, &who.path(), &key);
+                    rpc_ok(id, json!({}))
+                }
             }
         }
         "prompts/list" => rpc_ok(id, json!({"prompts": prompts()})),
@@ -656,7 +1325,26 @@ pub async fn handle(
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let result = call_tool(&hub, &who, &name, &args).await;
             let (text, is_error) = match result {
-                Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+                Ok(v) => {
+                    // Auto-subscribe the active MCP session to any pending AEP-151 Operation
+                    // so approval/rejection wakes up the agent on `GET /mcp` with zero polling.
+                    if let Some(sid) = out_session.as_deref() {
+                        if v.get("done") == Some(&Value::Bool(false)) {
+                            if let Some(op_id) = v
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .and_then(|p| p.strip_prefix("operations/"))
+                            {
+                                hub.mcp_sessions.subscribe(
+                                    sid,
+                                    &who.path(),
+                                    format!("homebase://operations/{op_id}"),
+                                );
+                            }
+                        }
+                    }
+                    (serde_json::to_string_pretty(&v).unwrap_or_default(), false)
+                }
                 Err(e) => (e.to_string(), true),
             };
             rpc_ok(
@@ -666,7 +1354,7 @@ pub async fn handle(
         }
         _ => rpc_err(id, -32601, &format!("no method {method}")),
     };
-    with_mcp_headers(res, proto)
+    with_mcp_headers(res, proto, out_session.as_deref())
 }
 
 fn s<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
@@ -1848,20 +2536,98 @@ fn example_names() -> Vec<&'static str> {
     names
 }
 
-/// The guide, the reference and every example file, for clients that read
-/// MCP resources (Claude Code lets people @-mention them).
-fn resources() -> Vec<Value> {
-    let mut out = vec![
-        json!({"uri": "homestead://docs/guide", "name": "Building guide", "mimeType": "text/markdown",
-               "description": "How to build a Homestead app: the loop, rules, patterns and a checklist"}),
-        json!({"uri": "homestead://docs/reference", "name": "App reference", "mimeType": "text/markdown",
-               "description": "Manifest, handlers, page SDK, sharing and the API"}),
-    ];
-    for (app, path, _) in crate::examples::EXAMPLES {
-        out.push(json!({"uri": format!("homestead://examples/{app}/{path}"), "name": format!("{app}/{path}"),
-                        "mimeType": mime_for(path)}));
+/// Lists static docs/examples (in Homestead edition) plus every collection
+/// readable by `who` as a live `homebase://collections/{name}` resource.
+fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
+    let mut out = Vec::new();
+    if hub.has_apps() {
+        out.push(json!({
+            "uri": "homestead://docs/guide",
+            "name": "Building guide",
+            "mimeType": "text/markdown",
+            "description": "How to build a Homestead app: the loop, rules, patterns and a checklist"
+        }));
+        out.push(json!({
+            "uri": "homestead://docs/reference",
+            "name": "App reference",
+            "mimeType": "text/markdown",
+            "description": "Manifest, handlers, page SDK, sharing and the API"
+        }));
+        for (app, path, _) in crate::examples::EXAMPLES {
+            out.push(json!({
+                "uri": format!("homestead://examples/{app}/{path}"),
+                "name": format!("{app}/{path}"),
+                "mimeType": mime_for(path)
+            }));
+        }
+    }
+    let has_schema_read = require_scope(who, "schema:read").is_ok();
+    if let Ok(colls) = hub.store.collections() {
+        for c in colls {
+            if has_schema_read || who.can(Access::Read, &c.name) {
+                out.push(json!({
+                    "uri": format!("homebase://collections/{}", c.name),
+                    "name": c.name,
+                    "mimeType": "application/json",
+                    "description": if c.description.is_empty() {
+                        format!("Live collection schema & change notifications for {}", c.name)
+                    } else {
+                        c.description
+                    }
+                }));
+            }
+        }
     }
     out
+}
+
+fn resource_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "uriTemplate": "homebase://collections/{collection}",
+            "name": "Collection",
+            "mimeType": "application/json",
+            "description": "Collection schema and real-time change notifications for visible records in {collection}"
+        }),
+        json!({
+            "uriTemplate": "homebase://records/{collection}/{id}",
+            "name": "Record",
+            "mimeType": "application/json",
+            "description": "Live record snapshot (Permissions v2 redacted for agents) and update notifications"
+        }),
+        json!({
+            "uriTemplate": "homebase://operations/{id}",
+            "name": "Operation",
+            "mimeType": "application/json",
+            "description": "Live AEP-151 Operation / proposal status and completion notifications"
+        }),
+    ]
+}
+
+fn validate_subscribe_uri(hub: &Hub, who: &Principal, uri: &str) -> Result<String> {
+    let parsed = McpResourceUri::parse(uri).ok_or_else(|| {
+        Error::invalid(format!(
+            "unsupported subscription URI \"{uri}\"; expected homebase://collections/{{collection}}, homebase://records/{{collection}}/{{id}}, or homebase://operations/{{id}}"
+        ))
+    })?;
+    match &parsed {
+        McpResourceUri::Collection(coll) | McpResourceUri::Record(coll, _) => {
+            if coll != "people" {
+                hub.store.collection(coll)?;
+            }
+            if let Principal::App { scopes, .. } = who {
+                if !app_allows_record_verb(scopes, coll, RecordVerb::Read) {
+                    return Err(Error::PermissionDenied(format!(
+                        "read access is not granted for `{coll}`"
+                    )));
+                }
+            }
+        }
+        McpResourceUri::Operation(op_id) => {
+            hub.store.get_operation(who, &format!("operations/{op_id}"))?;
+        }
+    }
+    Ok(parsed.canonical())
 }
 
 fn mime_for(path: &str) -> &'static str {
@@ -1874,7 +2640,7 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
-fn read_resource(uri: &str) -> Option<(&'static str, &'static str)> {
+fn read_static_resource(uri: &str) -> Option<(&'static str, &'static str)> {
     match uri {
         "homestead://docs/guide" => Some(("text/markdown", GUIDE)),
         "homestead://docs/reference" => Some(("text/markdown", DOCS)),
@@ -1885,6 +2651,78 @@ fn read_resource(uri: &str) -> Option<(&'static str, &'static str)> {
                 .iter()
                 .find(|(a, p, _)| *a == app && *p == path)
                 .map(|(_, p, text)| (mime_for(p), *text))
+        }
+    }
+}
+
+fn read_resource_dynamic(
+    hub: &Hub,
+    who: &Principal,
+    uri: &str,
+) -> std::result::Result<(&'static str, String), String> {
+    if hub.has_apps() {
+        if let Some((mime, text)) = read_static_resource(uri) {
+            return Ok((mime, text.to_string()));
+        }
+    }
+    let Some(parsed) = McpResourceUri::parse(uri) else {
+        return Err(format!("no resource {uri}"));
+    };
+    match parsed {
+        McpResourceUri::Collection(coll) => {
+            let has_schema_read = require_scope(who, "schema:read").is_ok();
+            if !has_schema_read && !who.can(Access::Read, &coll) {
+                return Err(format!("no resource {uri}"));
+            }
+            let spec = hub
+                .store
+                .collection(&coll)
+                .map_err(|_| format!("no resource {uri}"))?;
+            let text = serde_json::to_string_pretty(&spec)
+                .map_err(|e| format!("failed to serialize collection: {e}"))?;
+            Ok(("application/json", text))
+        }
+        McpResourceUri::Record(coll, id) => {
+            let rec = hub
+                .store
+                .get(&coll, &id)
+                .map_err(|_| format!("no resource {uri}"))?;
+            if rec.delete_time.is_some() {
+                return Err(format!("no resource {uri}"));
+            }
+            let actor = hub
+                .store
+                .actor_context(who)
+                .map_err(|e| e.to_string())?
+                .as_agent_channel();
+            let raw = rec.to_json();
+            let readable = hub
+                .store
+                .can_read_snapshot_with_actor(who, &actor, &coll, &coll, &raw)
+                .map_err(|e| e.to_string())?;
+            if !readable {
+                return Err(format!("no resource {uri}"));
+            }
+            let mut out = if coll == "people" {
+                ops::project_guest_person_snapshot(who, raw)
+            } else {
+                raw
+            };
+            hub.store
+                .redact_snapshot_with_actor(&actor, &coll, &mut out)
+                .map_err(|e| e.to_string())?;
+            let text = serde_json::to_string_pretty(&out)
+                .map_err(|e| format!("failed to serialize record: {e}"))?;
+            Ok(("application/json", text))
+        }
+        McpResourceUri::Operation(op_id) => {
+            let op = hub
+                .store
+                .get_operation(who, &format!("operations/{op_id}"))
+                .map_err(|_| format!("no resource {uri}"))?;
+            let text = serde_json::to_string_pretty(&op)
+                .map_err(|e| format!("failed to serialize operation: {e}"))?;
+            Ok(("application/json", text))
         }
     }
 }

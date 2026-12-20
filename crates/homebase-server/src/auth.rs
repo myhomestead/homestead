@@ -151,6 +151,8 @@ pub struct Hub {
     flat_hosts: std::sync::atomic::AtomicBool,
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
     changes_tx: tokio::sync::watch::Sender<i64>,
+    schema_tx: tokio::sync::watch::Sender<u64>,
+    pub(crate) mcp_sessions: crate::mcp::McpSessions,
 }
 
 impl Hub {
@@ -188,6 +190,13 @@ impl Hub {
                 });
             }));
         }
+        let (schema_tx, _) = tokio::sync::watch::channel(0u64);
+        {
+            let tx = schema_tx.clone();
+            store.set_schema_observer(std::sync::Arc::new(move || {
+                tx.send_modify(|v| *v = v.wrapping_add(1));
+            }));
+        }
         let hub = Hub {
             edition,
             store,
@@ -214,6 +223,8 @@ impl Hub {
             flat_hosts: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
             changes_tx,
+            schema_tx,
+            mcp_sessions: crate::mcp::McpSessions::default(),
         };
         if hub.has_apps() {
             crate::pages::refresh_all_app_ide_files(&hub);
@@ -224,6 +235,12 @@ impl Hub {
     /// Subscribes to real-time `changes.seq` notifications emitted on every committed write.
     pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<i64> {
         self.changes_tx.subscribe()
+    }
+
+    /// Subscribes to real-time notifications emitted whenever a collection schema is created,
+    /// updated, or deleted.
+    pub fn subscribe_schema_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.schema_tx.subscribe()
     }
 
     pub fn edition(&self) -> homestead_core::Edition {

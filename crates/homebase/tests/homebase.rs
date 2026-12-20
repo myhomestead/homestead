@@ -2125,3 +2125,614 @@ async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revoke
     assert_eq!(st, StatusCode::OK);
     assert!(spec["paths"].get("/v1/changes:stream").is_some());
 }
+
+struct SseReader {
+    body: axum::body::Body,
+    buf: String,
+}
+
+impl SseReader {
+    fn new(body: axum::body::Body) -> Self {
+        Self {
+            body,
+            buf: String::new(),
+        }
+    }
+
+    async fn next_frame(&mut self, timeout_ms: u64) -> Option<(String, String, Value)> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            if let Some(pos) = self.buf.find("\n\n") {
+                let block = self.buf[..pos].to_string();
+                self.buf.drain(..pos + 2);
+                let mut ev_name = String::new();
+                let mut ev_id = String::new();
+                let mut data_lines = Vec::new();
+                for line in block.lines() {
+                    if let Some(v) = line.strip_prefix("event:") {
+                        ev_name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("id:") {
+                        ev_id = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        data_lines.push(v.trim());
+                    }
+                }
+                if !data_lines.is_empty() {
+                    let raw = data_lines.join("\n");
+                    let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
+                    return Some((ev_name, ev_id, parsed));
+                }
+                continue;
+            }
+            let next = tokio::time::timeout_at(deadline, self.body.frame())
+                .await
+                .ok()?;
+            match next {
+                Some(Ok(frame)) => {
+                    if let Ok(bytes) = frame.into_data() {
+                        self.buf.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+async fn mcp_post_with_session(
+    router: &axum::Router,
+    token: &str,
+    session_id: Option<&str>,
+    body: Value,
+) -> (StatusCode, Option<String>, Value) {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json");
+    if let Some(sid) = session_id {
+        b = b.header("mcp-session-id", sid);
+    }
+    let req = b.body(Body::from(body.to_string())).unwrap();
+    let res = router.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let out_sid = res
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, out_sid, json)
+}
+
+#[tokio::test]
+async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_security() {
+    let hub = std::sync::Arc::new(
+        Hub::new_with_edition(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("setup-mcp-sse".into()),
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/homestead:setup",
+        None,
+        Some(json!({
+            "setup_code": "setup-mcp-sse",
+            "homestead_name": "MCP SSE Lab",
+            "admin_id": "alex",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/people?id=sam",
+        Some(&admin),
+        Some(json!({ "display_name": "Sam", "role": "member" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sam = hub.store.start_session("people/sam", None).unwrap().token;
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/people?id=june",
+        Some(&admin),
+        Some(json!({ "display_name": "June", "role": "guest" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let june = hub.store.start_session("people/june", None).unwrap().token;
+
+    // Collection `tasks` with:
+    // - field `human_note` hidden from AI agents (`!actor.is_agent`)
+    // - `delete` requiring a proposal whenever `actor.is_agent` is true
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "tasks",
+            "id_prefix": "tk",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "human_note", "kind": "string", "required": false }
+            ],
+            "policy": {
+                "delete": { "require_proposal": "actor.is_agent" },
+                "fields": {
+                    "human_note": { "read": "!actor.is_agent" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Unauthenticated GET /mcp -> 401 RFC 9728 OAuth challenge; Guest -> 403; wrong Accept -> 406.
+    let unauth_resp = router
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/mcp").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(unauth_resp.headers().contains_key("www-authenticate"));
+
+    let guest_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {june}"))
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(guest_resp.status(), StatusCode::FORBIDDEN);
+
+    let bad_accept = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_accept.status(), StatusCode::NOT_ACCEPTABLE);
+
+    // 2. Initialize returns `Mcp-Session-Id` and advertises `resources.subscribe` + `listChanged`.
+    let (st, sid_opt, init) = mcp_post_with_session(
+        &router,
+        &admin,
+        None,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{init}");
+    let sid = sid_opt.expect("Mcp-Session-Id returned on initialize");
+    assert!(sid.starts_with("mcps_"));
+    assert_eq!(init["result"]["capabilities"]["resources"]["subscribe"], true);
+    assert_eq!(init["result"]["capabilities"]["resources"]["listChanged"], true);
+
+    // Stateless POST /mcp without Mcp-Session-Id still works for existing clients.
+    let (st, _, ping) = mcp_post_with_session(
+        &router,
+        &admin,
+        None,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ping["result"].is_object());
+
+    // Another principal (Sam) cannot hijack Alex's Mcp-Session-Id (404).
+    let (st, _, _) = mcp_post_with_session(
+        &router,
+        &sam,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 3. Dynamic resources: templates, list, and agent-redacted `resources/read`.
+    let (st, _, tmpl) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "resources/templates/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let templates = tmpl["result"]["resourceTemplates"].as_array().unwrap();
+    assert_eq!(templates.len(), 3);
+
+    let (st, _, rlist) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "resources/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uris: Vec<&str> = rlist["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&"homebase://collections/tasks"));
+    assert!(
+        !uris.iter().any(|u| u.starts_with("homestead://")),
+        "Homebase edition should not advertise Homestead app docs: {uris:?}"
+    );
+
+    // Create task with `human_note` and verify MCP `resources/read` redacts it (`is_agent = true`!).
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/tasks?id=tk-1",
+        Some(&admin),
+        Some(json!({ "title": "Pay rent", "human_note": "PIN 4321" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, rread) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "homebase://records/tasks/tk-1"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rread}");
+    let rec_json: Value =
+        serde_json::from_str(rread["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec_json["title"], "Pay rent");
+    assert!(
+        rec_json.get("human_note").is_none(),
+        "human_note must be redacted on MCP resources/read: {rec_json}"
+    );
+
+    // 4. Open GET /mcp SSE stream bound to `sid` and subscribe to `tasks` collection & `tk-1`.
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("accept", "text/event-stream")
+                .header("mcp-session-id", &sid)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok()),
+        Some(sid.as_str())
+    );
+    let mut sse = SseReader::new(sse_resp.into_body());
+
+    let (st, _, sub_res) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "resources/subscribe", "params": {"uri": "homebase://collections/tasks"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sub_res}");
+    assert!(sub_res["result"].is_object());
+
+    // Update `tasks/tk-1` -> SSE immediately emits `notifications/resources/updated` for `homebase://collections/tasks`!
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/tasks/tk-1",
+        Some(&admin),
+        Some(json!({ "title": "Pay rent today" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (ev, seq1, msg1) = sse.next_frame(3000).await.expect("collection update notification");
+    assert_eq!(ev, "message");
+    assert!(!seq1.is_empty());
+    assert_eq!(msg1["method"], "notifications/resources/updated");
+    assert_eq!(msg1["params"]["uri"], "homebase://collections/tasks");
+    assert_eq!(msg1["params"]["_meta"]["record"], "tasks/tk-1");
+
+    // 5. Hide `tasks/tk-secret` from AI assistants (`deny read` when `actor.is_agent == true`):
+    //    MCP SSE must NEVER push a notification for a hidden record, and `resources/read` returns error!
+    let (st, grant_res) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&admin),
+        Some(json!({
+            "subject": "*",
+            "resource": "tasks/tk-secret",
+            "verbs": ["read"],
+            "effect": "deny",
+            "condition": "actor.is_agent == true"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{grant_res}");
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/tasks?id=tk-secret",
+        Some(&admin),
+        Some(json!({ "title": "Surprise party" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    assert!(
+        sse.next_frame(250).await.is_none(),
+        "agent-hidden record must not emit notification on GET /mcp"
+    );
+
+    let (st, _, hidden_read) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "resources/read", "params": {"uri": "homebase://records/tasks/tk-secret"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hidden_read["error"].is_object(),
+        "agent-hidden record must fail resources/read: {hidden_read}"
+    );
+
+    // 6. Unsubscribe from `homebase://collections/tasks` -> writes no longer trigger notifications.
+    let (st, _, _) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 9, "method": "resources/unsubscribe", "params": {"uri": "homebase://collections/tasks"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/tasks/tk-1",
+        Some(&admin),
+        Some(json!({ "title": "Quiet update" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        sse.next_frame(250).await.is_none(),
+        "unsubscribed collection must not emit notifications"
+    );
+
+    // 7. Zero-polling Proposal / Operation auto-subscribe wakeup!
+    //    `delete_record` triggers `RequireProposal` because `actor.is_agent == true` -> returns pending Operation.
+    let (st, _, del_res) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "delete_record",
+                "arguments": { "path": "tasks/tk-1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_res}");
+    assert_eq!(del_res["result"]["isError"], false, "{del_res}");
+    let op_json: Value =
+        serde_json::from_str(del_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(op_json["done"], false, "{op_json}");
+    let op_id = op_json["id"].as_str().unwrap().to_string();
+    let proposal_path = op_json["metadata"]["proposal"].as_str().unwrap().to_string();
+    let expected_op_uri = format!("homebase://operations/{op_id}");
+
+    // Human approves the proposal -> GET /mcp wakes up IMMEDIATELY with `notifications/resources/updated`!
+    let (st, approved) = call(
+        &router,
+        "POST",
+        &format!("/v1/{proposal_path}:approve"),
+        Some(&admin),
+        Some(json!({ "note": "Looks good" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let (ev, op_seq, op_msg) = sse
+        .next_frame(3000)
+        .await
+        .expect("auto-subscribed operation completion notification");
+    assert_eq!(ev, "message");
+    assert_eq!(op_msg["method"], "notifications/resources/updated");
+    assert_eq!(op_msg["params"]["uri"], expected_op_uri);
+    assert_eq!(op_msg["params"]["_meta"]["done"], true);
+
+    // Agent can read the completed Operation via `resources/read`.
+    let (st, _, op_read) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 11, "method": "resources/read", "params": {"uri": expected_op_uri}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{op_read}");
+    let op_snap: Value =
+        serde_json::from_str(op_read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(op_snap["done"], true);
+
+    // 8. Schema change immediately emits `notifications/resources/list_changed`.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "notes",
+            "id_prefix": "nt",
+            "fields": [{ "name": "body", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (ev, _, list_changed) = sse
+        .next_frame(3000)
+        .await
+        .expect("resources/list_changed notification");
+    assert_eq!(ev, "message");
+    assert_eq!(list_changed["method"], "notifications/resources/list_changed");
+
+    // 9. `Last-Event-ID` resumption replays missed operation completion cleanly.
+    let resume_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("accept", "text/event-stream")
+                .header("mcp-session-id", &sid)
+                .header("last-event-id", seq1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let mut resume_sse = SseReader::new(resume_resp.into_body());
+    let (ev, replayed_seq, replayed) = resume_sse
+        .next_frame(3000)
+        .await
+        .expect("replayed operation update");
+    assert_eq!(ev, "message");
+    assert_eq!(replayed_seq, op_seq);
+    assert_eq!(replayed["params"]["uri"], expected_op_uri);
+    drop(resume_sse);
+
+    // 10. `DELETE /mcp` terminates the session and immediately closes the live SSE stream.
+    let del_session = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("mcp-session-id", &sid)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_session.status(), StatusCode::NO_CONTENT);
+
+    assert!(
+        sse.next_frame(1000).await.is_none(),
+        "GET /mcp stream should close immediately on DELETE /mcp"
+    );
+
+    // Subsequent POST /mcp with terminated session ID returns 404.
+    let (st, _, _) = mcp_post_with_session(
+        &router,
+        &admin,
+        Some(&sid),
+        json!({"jsonrpc": "2.0", "id": 12, "method": "ping", "params": {}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 11. Sessionless GET /mcp + live token revocation: revoking Sam's token closes his stream cleanly.
+    let sam_sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {sam}"))
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sam_sse_resp.status(), StatusCode::OK);
+    let mut sam_sse = SseReader::new(sam_sse_resp.into_body());
+
+    // Schema change wakes Sam's sessionless stream with `notifications/resources/list_changed`.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "bookmarks",
+            "id_prefix": "bm",
+            "fields": [{ "name": "url", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (ev, _, bm_changed) = sam_sse
+        .next_frame(3000)
+        .await
+        .expect("sessionless list_changed");
+    assert_eq!(ev, "message");
+    assert_eq!(bm_changed["method"], "notifications/resources/list_changed");
+
+    // Revoke Sam's token -> next schema change wakes Sam's stream and closes it cleanly without pushing!
+    hub.store.revoke_token(&sam).unwrap();
+    let (st, _) = call(
+        &router,
+        "DELETE",
+        "/v1/types/bookmarks",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        sam_sse.next_frame(1000).await.is_none(),
+        "revoked token must close GET /mcp without pushing post-revocation events"
+    );
+}
