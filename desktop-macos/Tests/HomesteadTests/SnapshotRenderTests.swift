@@ -29,7 +29,6 @@ final class SnapshotRenderTests: XCTestCase {
         runningState.homestead = HomesteadInfo(
             displayName: "Ellis Homestead",
             origin: "http://localhost:8787",
-            lanOrigin: "http://ellis.local:8787",
             setupComplete: true
         )
 

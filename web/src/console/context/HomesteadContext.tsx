@@ -32,28 +32,24 @@ export interface ActivityItem {
 export interface ServerCapabilities {
   edition: "homestead" | string;
   features: {
-    apps: boolean;
-    registry: boolean;
-    surfaces: boolean;
-    sandboxes: boolean;
     openapi: boolean;
     mcp: boolean;
     ai: boolean;
-    remote_control: boolean;
+    realtime: boolean;
+    hooks: boolean;
+    actions: boolean;
   };
 }
 
 const DEFAULT_CAPABILITIES: ServerCapabilities = {
   edition: "homestead",
   features: {
-    apps: true,
-    registry: true,
-    surfaces: true,
-    sandboxes: true,
     openapi: true,
     mcp: true,
     ai: true,
-    remote_control: true,
+    realtime: true,
+    hooks: true,
+    actions: true,
   },
 };
 

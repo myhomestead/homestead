@@ -66,11 +66,6 @@ enum Ceremony {
     DiscoverableSignIn {
         state: DiscoverableAuthentication,
     },
-    StepUp {
-        person: String,
-        token_hash: String,
-        state: PasskeyAuthentication,
-    },
 }
 
 /// Counts attempts per key in a sliding window.
@@ -127,20 +122,14 @@ pub struct Hub {
     local_key: Option<String>,
     /// Set once the hub is shared, for background work that outlives a request.
     me: std::sync::OnceLock<std::sync::Weak<Hub>>,
-    /// Set by `serve::start` so front-door setup/removal can start and stop live.
-    runtime_handle: std::sync::OnceLock<(axum::Router, std::path::PathBuf)>,
     pub store: Store,
     /// Serializes backup writes + pruning/GC on this hub.
     pub(crate) backup_lock: Mutex<()>,
     limiter: Limiter,
     local_origin: Mutex<String>,
-    lan_info: Mutex<Option<(std::net::Ipv4Addr, u16)>>,
     origin_state: std::sync::RwLock<OriginState>,
     setup_code: Mutex<Option<String>>,
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
-    pub front_door: crate::frontdoor::FrontDoor,
-    pub front_door_policy: crate::frontdoor_policy::PolicyState,
-    flat_hosts: std::sync::atomic::AtomicBool,
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
     changes_tx: tokio::sync::watch::Sender<i64>,
     schema_tx: tokio::sync::watch::Sender<u64>,
@@ -196,19 +185,14 @@ impl Hub {
         let hub = Hub {
             store,
             local_origin: Mutex::new(local_origin),
-            lan_info: Mutex::new(None),
             origin_state: std::sync::RwLock::new(origin_state),
             setup_code: Mutex::new(config.setup_code),
             limiter: Limiter::default(),
             sandbox: config.sandbox,
             local_key: config.local_key,
             me: std::sync::OnceLock::new(),
-            runtime_handle: std::sync::OnceLock::new(),
             backup_lock: Mutex::new(()),
             ceremonies: Mutex::new(HashMap::new()),
-            front_door: Default::default(),
-            front_door_policy: Default::default(),
-            flat_hosts: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
             changes_tx,
             schema_tx,
@@ -349,16 +333,7 @@ fn find_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 /// The session cookie's value, if the request carries one.
-///
-/// Over HTTPS remote transports (the public front door or Tailscale Serve),
-/// only `__Host-hs_session` is accepted so sibling subdomains cannot perform
-/// `Domain=.example` cookie tossing. Locally/LAN HTTP falls back to `hs_session`.
 pub fn cookie(headers: &HeaderMap) -> Option<&str> {
-    if headers.get("x-homestead-via-front-door").is_some()
-        || headers.get("x-homestead-via-tailscale").is_some()
-    {
-        return find_cookie(headers, HOST_COOKIE);
-    }
     find_cookie(headers, HOST_COOKIE).or_else(|| find_cookie(headers, COOKIE))
 }
 
@@ -446,64 +421,8 @@ impl Hub {
         Ok(())
     }
 
-    pub(crate) fn configure_front_door_runtime(
-        &self,
-        router: axum::Router,
-        cert_dir: std::path::PathBuf,
-        local_origin: String,
-    ) {
-        *self.local_origin.lock().expect("local origin lock") =
-            local_origin.trim_end_matches('/').to_string();
-        let _ = self.runtime_handle.set((router, cert_dir));
-    }
-
-    pub(crate) fn has_front_door_runtime(&self) -> bool {
-        self.runtime_handle.get().is_some()
-    }
-
-    pub(crate) fn cert_dir(&self) -> Option<std::path::PathBuf> {
-        self.runtime_handle.get().map(|(_, dir)| dir.clone())
-    }
-
-    pub fn set_lan_info(&self, ip: std::net::Ipv4Addr, port: u16) {
-        *self.lan_info.lock().expect("lan info lock") = Some((ip, port));
-    }
-
-    pub fn lan_ip(&self) -> Option<String> {
-        self.lan_info
-            .lock()
-            .expect("lan info lock")
-            .map(|(ip, _)| ip.to_string())
-    }
-
-    /// Home Wi-Fi `.local` origin (e.g. `http://ellis-homestead.local:8787`),
-    /// set when the hub is listening on the local network.
-    pub fn lan_origin(&self) -> Option<String> {
-        let (_, port) = (*self.lan_info.lock().expect("lan info lock"))?;
-        let host = crate::lan::mdns_host(self);
-        if port == 80 {
-            Some(format!("http://{host}"))
-        } else {
-            Some(format!("http://{host}:{port}"))
-        }
-    }
-
-    /// Home Wi-Fi direct IP origin (e.g. `http://192.168.1.42:8787`), which works
-    /// on phones without relying on mDNS `.local` resolution.
-    pub fn lan_ip_origin(&self) -> Option<String> {
-        let (ip, port) = (*self.lan_info.lock().expect("lan info lock"))?;
-        if port == 80 {
-            Some(format!("http://{ip}"))
-        } else {
-            Some(format!("http://{ip}:{port}"))
-        }
-    }
-
     /// The local HTTP port the hub is listening on, if known.
     pub fn local_port(&self) -> Option<u16> {
-        if let Some((_, port)) = *self.lan_info.lock().expect("lan info lock") {
-            return Some(port);
-        }
         let local = self.local_origin.lock().expect("local origin lock").clone();
         Url::parse(&local).ok().and_then(|u| u.port())
     }
@@ -513,139 +432,20 @@ impl Hub {
         self.local_origin.lock().expect("local origin lock").clone()
     }
 
-    /// Updates the loopback origin used by local agent harnesses (e.g. once an
+    /// Updates the loopback origin used by local harnesses (e.g. once an
     /// ephemeral test port is bound).
     pub fn set_local_origin(&self, origin: &str) {
         *self.local_origin.lock().expect("local origin lock") =
             origin.trim_end_matches('/').to_string();
     }
 
-    /// Loopback HTTP MCP endpoint for local harness subprocesses on this
-    /// computer, bypassing any remote front door or TLS layer.
+    /// Loopback HTTP MCP endpoint for local processes on this computer.
     pub fn local_mcp_url(&self) -> String {
         if let Some(port) = self.local_port() {
             return format!("http://127.0.0.1:{port}/mcp");
         }
         let local = self.local_origin.lock().expect("local origin lock").clone();
         format!("{}/mcp", local.trim_end_matches('/'))
-    }
-
-    /// Applies the currently saved `remote_access` and `front_door` settings live,
-    /// updating the hub's origin/WebAuthn and starting or stopping the front door
-    /// without needing a restart.
-    pub(crate) fn apply_front_door(self: &std::sync::Arc<Self>) -> Result<(), String> {
-        let remote_access = self
-            .store
-            .setting("remote_access")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| "local".into());
-        let front_door = if remote_access == "relay" {
-            crate::frontdoor::Settings::load(self).map_err(|e| e.to_string())?
-        } else {
-            None
-        };
-        if let Some(settings) = front_door {
-            self.set_origin(&settings.origin())?;
-            self.set_flat_app_hosts(settings.kind == "cloudflare");
-            if let Some((router, cert_dir)) = self.runtime_handle.get() {
-                if settings.kind == "cloudflare" {
-                    crate::cloudflare::start(self.clone(), router.clone());
-                } else {
-                    crate::frontdoor::start(
-                        self.clone(),
-                        router.clone(),
-                        settings,
-                        cert_dir.clone(),
-                    );
-                }
-            }
-        } else {
-            self.front_door.stop();
-            self.front_door.set(json!({"state": "off"}));
-            self.set_flat_app_hosts(false);
-            let ts = if remote_access == "tailscale" {
-                self.store
-                    .setting("tailscale_origin")
-                    .map_err(|e| e.to_string())?
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            };
-            let target = ts
-                .clone()
-                .unwrap_or_else(|| self.local_origin.lock().expect("local origin lock").clone());
-            self.set_origin(&target)?;
-            if ts.is_some() {
-                if let Some((router, _)) = self.runtime_handle.get() {
-                    crate::tailscale::start(self.clone(), router.clone());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The origin an app's pages are served from. In a sandbox, the app
-    /// label carries the sandbox ID: `chores--sb1.apps.localhost:8787`.
-    pub fn app_origin(&self, app_id: &str) -> String {
-        let origin = self.origin();
-        crate::hosts::app_origin(
-            &origin,
-            app_id,
-            self.sandbox.as_deref(),
-            self.flat_app_hosts(),
-        )
-    }
-
-    /// Like [`app_origin`], but when a browser reaches the hub over this
-    /// Homestead's own Home Wi-Fi `.local` mDNS hostname or the active LAN
-    /// HTTPS hostname, returns the matching isolated app origin.
-    pub fn app_origin_for_host(&self, app_id: &str, request_host: Option<&str>) -> String {
-        if let Some(raw_host) = request_host {
-            let (host_only, validated_port) = match raw_host.split_once(':') {
-                Some((h, p)) => match p.parse::<u16>() {
-                    Ok(port) => (h, Some(port)),
-                    Err(_) => return self.app_origin(app_id),
-                },
-                None => (raw_host, None),
-            };
-            let canonical_host = match validated_port {
-                Some(port) => format!("{host_only}:{port}"),
-                None => host_only.to_string(),
-            };
-            let expected_mdns = crate::lan::mdns_host(self);
-            if host_only.eq_ignore_ascii_case(&expected_mdns)
-                && matches!(crate::hosts::classify(&canonical_host), crate::hosts::Host::Hub)
-            {
-                return crate::hosts::app_origin(
-                    &format!("http://{canonical_host}"),
-                    app_id,
-                    self.sandbox.as_deref(),
-                    true,
-                );
-            }
-        }
-        self.app_origin(app_id)
-    }
-
-    /// Like [`app_origin_for_host`], but never rewrites to a `.local` or LAN
-    /// origin when the request arrived through the remote front door.
-    pub fn app_origin_for_headers(&self, app_id: &str, headers: &HeaderMap) -> String {
-        if headers.get("x-homestead-via-front-door").is_some() {
-            return self.app_origin(app_id);
-        }
-        let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-        self.app_origin_for_host(app_id, req_host)
-    }
-
-    /// Whether app pages use flat names (`chores--ellis.example.com`), as
-    /// they do behind Cloudflare.
-    pub fn flat_app_hosts(&self) -> bool {
-        self.flat_hosts.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn set_flat_app_hosts(&self, flat: bool) {
-        self.flat_hosts
-            .store(flat, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `Set-Cookie` for a session token, or to clear it.
@@ -789,99 +589,32 @@ fn stored_passkeys(hub: &Hub, person: &str) -> Result<Vec<(String, WebauthnPassk
         .collect()
 }
 
-pub async fn get_homestead(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let via_front_door = headers.get("x-homestead-via-front-door").is_some();
-    let is_admin = require_read(&hub, &headers)
-        .ok()
-        .is_some_and(|w| w.is_admin());
-    let mut v = homestead_json(&hub)?;
-    if via_front_door && !is_admin {
-        // Strip internal LAN/Tailscale/relay topology details from anonymous Internet callers.
-        v["local_sign_in"] = false.into();
-        if let Some(obj) = v.as_object_mut() {
-            obj.remove("lan_ip");
-            obj.remove("lan_origin");
-            obj.remove("lan_ip_origin");
-            obj.remove("tailscale_origin");
-            if let Some(fd) = obj.get_mut("front_door").and_then(Value::as_object_mut) {
-                let origin = fd.get("origin").cloned().unwrap_or(Value::Null);
-                let state = fd
-                    .get("status")
-                    .and_then(|s| s.get("state"))
-                    .cloned()
-                    .unwrap_or_else(|| json!("off"));
-                *fd = serde_json::Map::new();
-                fd.insert("origin".into(), origin);
-                fd.insert("status".into(), json!({ "state": state }));
-            }
-        }
-    }
-    ok_json(v)
+pub async fn get_homestead(State(hub): State<AppState>) -> ApiResult {
+    ok_json(homestead_json(&hub)?)
 }
-
-/// Who can reach this Homestead: `local` (home network only), `tailscale`,
-/// or `relay` (the front door — E2E relay or Cloudflare Tunnel).
-pub const REMOTE_ACCESS: &[&str] = &["local", "tailscale", "relay"];
 
 fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
     let has_superuser = hub.store.has_superuser()?;
-    let mut v = json!({
+    Ok(json!({
         "path": "homestead",
         "display_name": hub.store.setting("homestead_name")?,
         "emblem": hub.store.homestead_emblem()?,
         "accent_color": hub.store.homestead_accent_color()?,
+        "origin": hub.origin(),
         "setup_complete": !hub.store.needs_setup()? || has_superuser,
         "has_superuser": has_superuser,
-        "remote_access": hub.store.setting("remote_access")?.unwrap_or_else(|| "local".into()),
         "local_sign_in": hub.local_key.is_some(),
-        "front_door": match crate::frontdoor::Settings::load(hub)? {
-            Some(s) => {
-                let mut v = json!({"relay": s.relay, "name": s.name, "domain": s.domain, "certificates": s.certificates, "fingerprint": s.fingerprint, "origin": s.origin()});
-                if let Some(caa) = crate::frontdoor::caa_record_for(hub) {
-                    v["caa_record"] = caa.into();
-                }
-                let status = hub.front_door.status();
-                v["status"] = if status.is_null() { json!({"state": "off"}) } else { status };
-                v
-            }
-            None => Value::Null,
-        },
-    });
-    if let Some(lan_origin) = hub.lan_origin() {
-        v["lan_origin"] = lan_origin.into();
-    }
-    if let Some(lan_ip_origin) = hub.lan_ip_origin() {
-        v["lan_ip_origin"] = lan_ip_origin.into();
-    }
-    if let Some(lan_ip) = hub.lan_ip() {
-        v["lan_ip"] = lan_ip.into();
-    }
-    if let Some(ts) = hub
-        .store
-        .setting("tailscale_origin")?
-        .filter(|s| !s.is_empty())
-    {
-        v["tailscale_origin"] = ts.into();
-    }
-    Ok(v)
+    }))
 }
 
-/// `PATCH /v1/homestead`: rename it, personalize emblem/accent color, or change who can reach it (admins).
+/// `PATCH /v1/homestead`: rename it or personalize emblem/accent color (admins).
 pub async fn update_homestead(
     State(hub): State<AppState>,
     Auth(who): Auth,
-    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
-    if headers.get("x-homestead-via-front-door").is_some()
-        && (body.get("front_door").is_some() || body.get("remote_access").is_some())
-    {
-        return Err(ApiError(Error::PermissionDenied(
-            "front-door and remote-access settings can only be changed on your home network or this computer".into(),
-        )));
-    }
 
     // Validate all supplied fields before writing so invalid requests never partially mutate settings.
     let next_name = match body.get("display_name") {
@@ -935,46 +668,6 @@ pub async fn update_homestead(
             "homestead.appearance.update",
             &format!("{emblem} {accent}"),
         )?;
-    }
-
-    if let Some(fd) = body.get("front_door") {
-        if fd.is_null() {
-            hub.store.put_setting("front_door", "")?;
-        } else {
-            let s: crate::frontdoor::Settings = serde_json::from_value(fd.clone())
-                .map_err(|e| ApiError(Error::invalid(format!("front_door: {e}"))))?;
-            let s = s.validate()?;
-            hub.store.put_setting(
-                "front_door",
-                &serde_json::to_string(&s).map_err(|e| ApiError(Error::Internal(e.to_string())))?,
-            )?;
-            hub.store
-                .log_auth(&who.path(), "front_door.update", &s.origin())?;
-        }
-    }
-    if let Some(access) = body.get("remote_access").and_then(Value::as_str) {
-        if !REMOTE_ACCESS.contains(&access) {
-            return Err(ApiError(Error::invalid(
-                "remote_access must be local, tailscale or relay",
-            )));
-        }
-        if access == "relay"
-            && body.get("front_door").is_none()
-            && crate::frontdoor::Settings::load(&hub)?.is_none()
-        {
-            return Err(ApiError(Error::invalid(
-                "set up the front door first: front_door needs relay and name",
-            )));
-        }
-        hub.store.put_setting("remote_access", access)?;
-        hub.store
-            .log_auth(&who.path(), "remote_access.update", access)?;
-    }
-    if (body.get("front_door").is_some() || body.get("remote_access").is_some())
-        && hub.has_front_door_runtime()
-    {
-        hub.apply_front_door()
-            .map_err(|e| ApiError(Error::Internal(e)))?;
     }
     ok_json(homestead_json(&hub)?)
 }
@@ -1082,15 +775,9 @@ pub async fn get_session(
                 "role": "admin",
                 "email": email,
                 "groups": actor.groups,
-                "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
             });
             if let Ok(su) = hub.store.get_superuser(id) {
                 v["display_name"] = su.display_name.into();
-            }
-            if let Some(until) =
-                raw_token(&headers).and_then(|t| hub.front_door_policy.step_up_until(t))
-            {
-                v["step_up_until"] = until.into();
             }
             v
         }
@@ -1102,17 +789,11 @@ pub async fn get_session(
                 "role": "user",
                 "email": email,
                 "groups": actor.groups,
-                "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
             });
             if let Ok(rec) = hub.store.get("users", id) {
                 if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
                     v["display_name"] = name.into();
                 }
-            }
-            if let Some(until) =
-                raw_token(&headers).and_then(|t| hub.front_door_policy.step_up_until(t))
-            {
-                v["step_up_until"] = until.into();
             }
             v
         }
@@ -1149,7 +830,6 @@ pub(crate) fn collection_method(
     body: Value,
 ) -> ApiResult {
     let ip = client_ip(headers);
-    let via_front_door = headers.get("x-homestead-via-front-door").is_some();
     match (collection, method) {
         ("sessions", "startPasskeySignIn") => {
             let person = body
@@ -1165,23 +845,11 @@ pub(crate) fn collection_method(
                     .check(&format!("signin:{ip}:{person}"), 10, TEN_MINUTES)?;
                 hub.limiter
                     .check(&format!("signin-global:{person}"), 200, TEN_MINUTES)?;
-                let passkeys: Vec<_> = match stored_passkeys(hub, &person) {
-                    Ok(list) => list.into_iter().map(|(_, pk)| pk).collect(),
-                    Err(_) if via_front_door => {
-                        return Err(ApiError(Error::FailedPrecondition(
-                            "couldn't start passkey sign-in; tap Sign in with a passkey instead"
-                                .into(),
-                        )));
-                    }
-                    Err(e) => return Err(e),
-                };
+                let passkeys: Vec<_> = stored_passkeys(hub, &person)?
+                    .into_iter()
+                    .map(|(_, pk)| pk)
+                    .collect();
                 if passkeys.is_empty() {
-                    if via_front_door {
-                        return Err(ApiError(Error::FailedPrecondition(
-                            "couldn't start passkey sign-in; tap Sign in with a passkey instead"
-                                .into(),
-                        )));
-                    }
                     return Err(ApiError(Error::FailedPrecondition(format!(
                         "{person} has no passkey yet"
                     ))));
@@ -1264,7 +932,7 @@ pub(crate) fn collection_method(
                     };
                     (person, result)
                 }
-                Ceremony::Register { .. } | Ceremony::StepUp { .. } => {
+                Ceremony::Register { .. } => {
                     return Err(ApiError(Error::invalid("that request wasn't a sign-in")));
                 }
             };
@@ -1277,7 +945,6 @@ pub(crate) fn collection_method(
             }
             let device = body.get("device_name").and_then(Value::as_str);
             let session = hub.store.start_session(&person, device)?;
-            hub.front_door_policy.grant_step_up(&session.token);
             hub.store.log_auth(&person, "session.start", &person)?;
             if wants_cookie(&body) {
                 let token = session.token.clone();
@@ -1290,78 +957,7 @@ pub(crate) fn collection_method(
             }
             ok_json(session)
         }
-        ("sessions", "startStepUp") => {
-            let who = require(hub, headers)?;
-            if !matches!(who, Principal::Superuser { .. } | Principal::User { .. }) {
-                return Err(ApiError(Error::PermissionDenied(
-                    "only signed-in humans can confirm with a passkey".into(),
-                )));
-            }
-            let raw = raw_token(headers)
-                .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
-            let person = who.path();
-            hub.limiter
-                .check(&format!("stepup:{ip}:{person}"), 15, TEN_MINUTES)?;
-            let passkeys: Vec<_> = stored_passkeys(hub, &person)?
-                .into_iter()
-                .map(|(_, pk)| pk)
-                .collect();
-            if passkeys.is_empty() {
-                return Err(ApiError(Error::FailedPrecondition(
-                    "register a passkey first to confirm sensitive actions remotely".into(),
-                )));
-            }
-            let (options, state) = hub
-                .webauthn()
-                .start_passkey_authentication(&passkeys)
-                .map_err(passkey_failed)?;
-            let ceremony_id = hub.start_ceremony(Ceremony::StepUp {
-                person,
-                token_hash: hash_secret(raw),
-                state,
-            });
-            ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
-        }
-        ("sessions", "finishStepUp") => {
-            let who = require(hub, headers)?;
-            let raw = raw_token(headers)
-                .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
-            let ceremony = hub.take_ceremony(field(&body, "ceremony_id")?)?;
-            let Ceremony::StepUp {
-                person,
-                token_hash,
-                state,
-            } = ceremony
-            else {
-                return Err(ApiError(Error::invalid(
-                    "that request wasn't a passkey confirmation",
-                )));
-            };
-            if person != who.path() || token_hash != hash_secret(raw) {
-                return Err(ApiError(Error::PermissionDenied(
-                    "passkey confirmation does not match this session".into(),
-                )));
-            }
-            let cred: PublicKeyCredential = credential(&body)?;
-            let result = match hub.webauthn().finish_passkey_authentication(&cred, &state) {
-                Ok(r) => r,
-                Err(e) => {
-                    hub.store.log_auth(&person, "session.step_up_fail", &person)?;
-                    return Err(passkey_failed(e));
-                }
-            };
-            for (id, mut pk) in stored_passkeys(hub, &person)? {
-                if pk.update_credential(&result).is_some() {
-                    let data = serde_json::to_string(&pk)
-                        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-                    hub.store.touch_passkey(&person, &id, &data)?;
-                }
-            }
-            let until = hub.front_door_policy.grant_step_up(raw);
-            hub.store.log_auth(&person, "session.step_up", &person)?;
-            ok_json(json!({ "ok": true, "step_up_until": until }))
-        }
-        ("sessions", "recover") => crate::backups::recover(hub, ip, via_front_door, &body),
+        ("sessions", "recover") => crate::backups::recover(hub, ip, &body),
         ("sessions", "localSignIn") => {
             let loopback = headers
                 .get("x-homestead-peer")
@@ -1377,7 +973,6 @@ pub(crate) fn collection_method(
                 .or_else(|| cookie(headers))
                 .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
             let who = hub.store.authenticate(token)?;
-            hub.front_door_policy.clear_step_up(token);
             hub.store.revoke_token(token)?;
             hub.store
                 .log_auth(&who.path(), "session.end", &who.path())?;
@@ -1863,31 +1458,4 @@ pub fn sign_in_redirect(hub: &Hub, next_path: &str) -> ApiResult {
     ))
 }
 
-/// Builds the app-origin redirect URL for `:authorizePage` and `shares/{id}:open`.
-/// Over the public front door, routes through `/_homestead/enter?ticket=...&next=...`
-/// so the app origin mints an `HttpOnly; Secure` `__Host-hs_app` gate cookie while
-/// preserving `#homestead_token=...` across the 302 redirect.
-pub fn app_entry_url(
-    hub: &Hub,
-    headers: &HeaderMap,
-    app_id: &str,
-    path_with_query: &str,
-    token: &str,
-    ttl_secs: u64,
-) -> String {
-    let origin = hub.app_origin_for_headers(app_id, headers);
-    let normalized = if path_with_query.starts_with('/') {
-        path_with_query.to_string()
-    } else {
-        format!("/{path_with_query}")
-    };
-    if headers.get("x-homestead-via-front-door").is_some() {
-        let ticket = hub.front_door_policy.issue_app_ticket(app_id, ttl_secs);
-        format!(
-            "{origin}/_homestead/enter?ticket={ticket}&next={}#homestead_token={token}",
-            percent_encode(&normalized)
-        )
-    } else {
-        format!("{origin}{normalized}#homestead_token={token}")
-    }
-}
+

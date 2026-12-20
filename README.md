@@ -2,7 +2,7 @@
 
 **An AI-native, single-binary Backend-as-a-Service (BaaS) built on SQLite and AEP.**
 
-Homestead gives you a complete backend in a single Rust binary backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, real-time SSE change streams, Auth v2 (isolated superusers, built-in `users`, passkeys, external OAuth2/OIDC, RFC 8628 device flow), granular CEL permissions with Proposals & Long-Running Operations, language-agnostic Lifecycle Hooks & Custom Actions (Pull Workers + HTTP), an embedded Data UI Console, an OAuth 2.1 MCP server for AI agents, local-first brokered AI, encrypted deduplicated backups, and an optional zero-knowledge E2E-encrypted Remote Control relay.
+Homestead gives you a complete backend in a single Rust binary backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, real-time SSE change streams, Auth v2 (isolated superusers, built-in `users`, passkeys, external OAuth2/OIDC, RFC 8628 device flow), granular CEL permissions with Proposals & Long-Running Operations, language-agnostic Lifecycle Hooks & Custom Actions (Pull Workers + HTTP), an embedded Data UI Console, an OAuth 2.1 MCP server for AI agents, local-first brokered AI, and encrypted deduplicated backups.
 
 ## Key Capabilities
 
@@ -11,7 +11,7 @@ Homestead gives you a complete backend in a single Rust binary backed by one SQL
 - **Auth v2 & Granular Permissions v2:** Isolated `superusers` table, built-in `users` auth collection, email+password, WebAuthn passkeys, external OAuth2/OIDC providers, RFC 8628 device authorization for CLI/agents, nested `groups`, `grants`, per-field redaction, token attenuation, and `POST /v1/policies:explain`.
 - **Language-agnostic Hooks & Custom Actions:** Run `before_*` / `after_*` lifecycle hooks and sync/async typed Custom Actions in any language via outbound Pull Workers (zero public ports needed) or signed HTTP webhooks, backed by a transactional outbox and dead-letter replay.
 - **Embeddable Rust Library + TypeScript/JS SDK:** Embed Homestead directly inside a Rust server via `homestead-server`'s `Homestead::builder` / `HomesteadHandle` API, or use `@homestead2/sdk` (`createClient`, offline sync, SSE `watch()`, Pull Worker runner, and live `homestead typegen`).
-- **Thin macOS runner & E2E Remote Control:** Run `homestead serve` from the CLI or via the lightweight SwiftUI macOS menu-bar app ([`desktop-macos/`](desktop-macos/README.md)), and optionally expose your server over HTTPS with `homestead-remote-control` ([`crates/relay/`](crates/relay/README.md)), Tailscale, or Cloudflare Tunnel.
+- **Thin macOS runner & standard HTTP deployment:** Run `homestead serve` from the CLI or via the lightweight SwiftUI macOS menu-bar app ([`desktop-macos/`](desktop-macos/README.md)), and put it behind any reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) with `--origin https://your-domain`.
 
 ---
 
@@ -59,7 +59,6 @@ homestead backup                               # create an encrypted deduplicate
 | [Hooks & Custom Actions](docs/hooks-and-actions.md) | `before_*` / `after_*` lifecycle hooks, Pull Workers, HTTP webhooks, transactional outbox, and typed actions |
 | [AI Agents & MCP](docs/agents.md) | Streamable HTTP + SSE MCP server, resource subscriptions, agent detection, and scoped OAuth grants |
 | [Brokered AI Service](docs/app-ai-service.md) | Local-first Ollama / LM Studio and optional cloud model routing with privacy locks and quotas |
-| [Remote Access & Relay](docs/frontdoor.md) | LAN mDNS, `homestead-remote-control` E2E TLS SNI-splicing relay, Cloudflare Tunnel, and Tailscale |
 | [Backups & Recovery](docs/backups.md) | Encrypted deduplicated snapshots, verification, emergency recovery keys, and restore |
 | [Troubleshooting & FAQ](docs/troubleshooting.md) | Ports, passkeys, recovery keys, remote access, and local AI setup |
 
@@ -72,7 +71,6 @@ homestead backup                               # create an encrypted deduplicate
 | `crates/core` | `homestead-core`: SQLite store, dynamic schemas, FTS5 + semantic search, CEL filter & policy engine, Auth v2, Permissions v2, Proposals/LROs, Hooks/Actions/Workers queue, and encrypted backups |
 | `crates/server` | `homestead-server`: embeddable Rust server library — AEP REST API, live OpenAPI 3.1, SSE real-time streams, Streamable HTTP MCP server, brokered AI, Remote Control client, and embedded Console UI |
 | `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `token`, `worker`, `hook`, `action`, `invocation`, `mcp`, `backup`) |
-| `crates/relay` | `homestead-remote-control` (`homestead-relay`): zero-knowledge E2E-encrypted TLS SNI-splicing proxy |
 | `desktop-macos` | Thin SwiftUI macOS menu-bar runner supervising `homestead serve` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
 | `sdk/js` | `@homestead2/sdk`: JavaScript/TypeScript AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
 | `web` | React + Vite + Tailwind v4 source for the embedded Console UI (`crates/server/console/`) |

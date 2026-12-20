@@ -359,5 +359,5 @@ CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, stat
 
 ### PR 2: AEP-151 Operations + Proposals Engine + SDK + MCP + Review Inbox UI
 - Add `crates/core/src/operations.rs` and `crates/core/src/proposals.rs` (SQLite tables, atomic multi-op apply with `$ref:N` resolution, `base_etag` conflict detection, edit-before-approve, 50-pending cap, 14-day TTL, expiration sweep).
-- Wire `Decision::RequireProposal` → `202 Accepted` AEP-151 `Operation` across records, links, schemas, and blob deletes, plus `/v1/operations*` and `/v1/proposals*` routes, front-door policy rules, and OpenAPI 3.1 `200`/`202` schemas.
+- Wire `Decision::RequireProposal` → `202 Accepted` AEP-151 `Operation` across records, links, schemas, and blob deletes, plus `/v1/operations*` and `/v1/proposals*` routes and OpenAPI 3.1 `200`/`202` schemas.
 - Add SDK (`hs.operations.*`, `hs.proposals.*`, `hs.isOperation`, `{ wait: true }`), MCP tools (`propose_changes`, `delete_record`, `list_operations`, `get_operation`, `cancel_operation`), and Console UI (`InboxView`, Collection Policy presets/CEL editor, 4-level scope selector).

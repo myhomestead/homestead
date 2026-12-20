@@ -7,18 +7,14 @@ final class ModelsTests: XCTestCase {
         let json = """
         {
           "display_name": "Ellis Homestead",
-          "setup_complete": true,
-          "remote_access": "tailscale",
-          "lan_origin": "http://ellis.local:8787",
-          "tailscale_origin": "https://ellis.tail123.ts.net"
+          "origin": "https://api.example.com",
+          "setup_complete": true
         }
         """
         let info = try JSONDecoder().decode(HomesteadInfo.self, from: Data(json.utf8))
         XCTAssertEqual(info.displayName, "Ellis Homestead")
+        XCTAssertEqual(info.origin, "https://api.example.com")
         XCTAssertTrue(info.setupComplete)
-        XCTAssertEqual(info.remoteAccess, "tailscale")
-        XCTAssertEqual(info.lanOrigin, "http://ellis.local:8787")
-        XCTAssertEqual(info.tailscaleOrigin, "https://ellis.tail123.ts.net")
     }
 
     func testBackupAndStatsDecoding() throws {

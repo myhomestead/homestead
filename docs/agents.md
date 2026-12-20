@@ -11,7 +11,7 @@ claude mcp add --transport http homestead http://localhost:8787/mcp
 ```
 
 **Claude Desktop / Cursor / ChatGPT / Gemini:**
-Add `{homestead_url}/mcp` as a Streamable HTTP MCP server. *(Cloud web assistants like `claude.ai` and `chatgpt.com` need a public HTTPS address — enable **Cloudflare Tunnel** or the **E2E Encrypted Relay** under **Settings → Remote Access**.)*
+Add `{homestead_url}/mcp` as a Streamable HTTP MCP server. *(Cloud web assistants like `claude.ai` and `chatgpt.com` need a public HTTPS address — run Homestead behind a reverse proxy or tunnel and start it with `--origin https://your-domain`.)*
 
 When authorizing an OAuth connection, you grant explicit per-collection scopes (`read`, `propose`, `write`), optional `blobs:read`/`blobs:write`, and optional TTL or CEL attenuation constraints. Grants can be edited or revoked anytime under **AI & MCP** or **Tokens** in the Data UI.
 

@@ -13,7 +13,6 @@ actor FakeHubAPI: HubAPI {
         homestead: HomesteadInfo = HomesteadInfo(
             displayName: "Ellis Homestead",
             origin: "http://localhost:8787",
-            lanOrigin: "http://ellis.local:8787",
             setupComplete: true
         ),
         backupSettings: BackupSettings = BackupSettings(enabled: false, folder: "/tmp/backups", recoveryKeySet: false)
@@ -35,7 +34,6 @@ actor FakeHubAPI: HubAPI {
         homestead = HomesteadInfo(
             displayName: homesteadName ?? "Homestead",
             origin: "http://localhost:8787",
-            lanOrigin: "http://ellis.local:8787",
             setupComplete: true
         )
         return IssuedToken(
@@ -97,10 +95,10 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(state.needsSetup)
         XCTAssertEqual(state.homestead?.displayName, "Ellis Homestead")
         XCTAssertEqual(state.stats?.collections?.count, 2)
-        XCTAssertEqual(state.reachabilityLabel, "LAN")
-        XCTAssertEqual(state.bestReachableURLString, "http://ellis.local:8787")
-        XCTAssertEqual(state.apiURLString, "http://ellis.local:8787/v1/")
-        XCTAssertEqual(state.mcpURLString, "http://ellis.local:8787/mcp")
+        XCTAssertEqual(state.reachabilityLabel, "Local")
+        XCTAssertEqual(state.bestReachableURLString, "http://localhost:8787")
+        XCTAssertEqual(state.apiURLString, "http://localhost:8787/v1/")
+        XCTAssertEqual(state.mcpURLString, "http://localhost:8787/mcp")
     }
 
     func testCompleteQuickSetupBootstrapsSuperuser() async throws {

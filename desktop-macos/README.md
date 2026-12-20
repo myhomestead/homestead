@@ -2,7 +2,7 @@
 
 Lightweight SwiftUI menu-bar runner and native Quick Start window for Homestead
 on macOS 14+, supervising `homestead serve` in the background while keeping all
-data, auth, permissions, hooks, actions, and remote-access management in the
+data, auth, permissions, hooks, actions, and backup management in the
 Web Console and `homestead` CLI.
 
 ## What's included

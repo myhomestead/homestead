@@ -24,15 +24,11 @@ Homestead is a **single-binary, AI-native Backend-as-a-Service (BaaS)** built in
    - Brokered local-first AI service (`/v1/ai/*`) supporting Ollama, LM Studio, OpenAI-compatible, and Anthropic endpoints with privacy locks and quotas.
    - Embedded React + Tailwind v4 Console UI (`crates/server/console/`, built from `web/`).
    - Public Rust library API (`Homestead`, `HomesteadBuilder`, `HomesteadConfig`, `HomesteadHandle`, `LocalBeforeHook`, `LocalAfterChangeHook`, `LocalActionHandler`, `McpExtension`).
-   - Remote Access client supporting LAN mDNS, `homestead-remote-control` E2E TLS relay, Cloudflare Tunnel, and Tailscale.
 
 3. **`crates/homestead` (`homestead` binary)**: Single-binary server and CLI.
    - Runs `homestead serve` and manages superusers, login, collections, queries, search, TypeScript/OpenAPI codegen, tokens, workers, hooks, custom actions, invocations, MCP config, and backups.
 
-4. **`crates/relay` (`homestead-remote-control` / `homestead-relay`)**: Zero-knowledge E2E-encrypted TLS SNI-splicing proxy.
-   - Lets a private Homestead server be reached over public HTTPS without opening router ports; TLS terminates on the Homestead host so the relay only forwards ciphertext.
-
-5. **`desktop-macos/`**: Thin SwiftUI macOS menu-bar runner.
+4. **`desktop-macos/`**: Thin SwiftUI macOS menu-bar runner.
    - Supervises `homestead serve`, provides native first-run superuser bootstrap or backup restore, 1-click Copy API/MCP URLs, Keep Mac Awake, Start at Login, and live server logs.
 
 ## Request & Mutation Pipeline
@@ -67,5 +63,4 @@ Homestead follows [AEP](https://aep.dev):
 - [Access & Proposals](access-and-proposals.md)
 - [Hooks & Custom Actions](hooks-and-actions.md)
 - [AI Agents & MCP](agents.md)
-- [Remote Access & Relay](frontdoor.md)
 - [Backups & Recovery](backups.md)

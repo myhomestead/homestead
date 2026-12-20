@@ -191,27 +191,6 @@ pub fn allowed_local_host(hub: &crate::Hub, raw_host: &str) -> bool {
             return true;
         }
     }
-    if let Some(lan_ip) = hub.lan_ip() {
-        if bare == lan_ip.to_ascii_lowercase() {
-            return true;
-        }
-    }
-    let mdns = crate::lan::mdns_host(hub);
-    if matches_origin_host(&bare, &mdns) {
-        return true;
-    }
-    if let Ok(Some(fd)) = crate::frontdoor::Settings::load(hub) {
-        if matches_origin_host(&bare, &fd.host()) {
-            return true;
-        }
-    }
-    if let Ok(Some(ts)) = hub.store.setting("tailscale_origin") {
-        if let Some(ts_host) = host_from_origin(&ts) {
-            if matches_origin_host(&bare, &ts_host) {
-                return true;
-            }
-        }
-    }
     false
 }
 

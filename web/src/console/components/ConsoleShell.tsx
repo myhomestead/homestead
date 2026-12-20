@@ -2,7 +2,6 @@ import { useState, type ReactNode } from "react";
 import {
   Bot,
   Database,
-  DoorOpen,
   Inbox,
   KeyRound,
   LogOut,
@@ -65,7 +64,6 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     { href: "#/tokens", label: "API Tokens", icon: KeyRound },
     { href: "#/users", label: "Users & Auth", icon: Users },
     { href: "#/ai", label: "AI & MCP", icon: Bot },
-    { href: "#/front-door", label: "Remote Access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];
 

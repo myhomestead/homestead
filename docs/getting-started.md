@@ -86,7 +86,7 @@ claude mcp add --transport http homestead http://localhost:8787/mcp
 
 See [AI Agents & MCP](agents.md) for scoped grants, Proposals/LRO approval, and real-time MCP SSE subscriptions.
 
-## 5. Backups & Remote Access
+## 5. Backups & Deployment
 
 - **Encrypted backups:** Open **Settings → Backups** in the Data UI (or run `homestead backup`), create an emergency recovery key, and choose a backup destination folder. See [Backups & Recovery](backups.md).
-- **Remote access:** Keep Homestead local-only by default, or enable **Tailscale**, **Cloudflare Tunnel**, or the **E2E Encrypted Relay** (`homestead-remote-control`) under **Settings → Remote Access**. See [Remote Access & Relay](frontdoor.md).
+- **HTTPS / remote access:** Homestead serves standard HTTP on `--listen` (default `127.0.0.1:8787`). Put it behind your preferred reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) and pass `--origin https://your-domain` so passkeys, cookies, and OAuth metadata advertise your public HTTPS URL.

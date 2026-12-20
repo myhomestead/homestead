@@ -21,16 +21,11 @@ pub mod auth;
 pub mod auth_v2;
 pub mod backups;
 pub mod blobs;
-pub mod cloudflare;
 pub mod console;
 pub mod expand;
-pub mod frontdoor;
-pub mod frontdoor_api;
-pub mod frontdoor_policy;
 pub mod hooks_api;
 pub mod hooks_runtime;
 pub mod hosts;
-pub mod lan;
 pub mod library;
 pub mod mcp;
 pub mod oauth;
@@ -41,7 +36,6 @@ pub mod preprocess;
 pub mod proposals;
 pub mod serve;
 pub mod sync;
-pub mod tailscale;
 
 use std::sync::Arc;
 
@@ -94,43 +88,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(auth::get_homestead).patch(auth::update_homestead),
         )
         .route("/v1/homestead/stats", get(auth::stats))
-        .route(
-            "/v1/homestead/front-door",
-            get(frontdoor_api::get).patch(frontdoor_api::update_policy),
-        )
-        .route(
-            "/v1/homestead/front-door:unlockRemoteAdmin",
-            post(frontdoor_api::unlock_remote_admin),
-        )
-        .route(
-            "/v1/homestead/front-door:setUp",
-            post(frontdoor_api::set_up),
-        )
-        .route(
-            "/v1/homestead/front-door:checkToken",
-            post(frontdoor_api::check_token),
-        )
-        .route(
-            "/v1/homestead/front-door:listZones",
-            post(frontdoor_api::check_token),
-        )
-        .route(
-            "/v1/homestead/front-door:test",
-            post(frontdoor_api::test_connection),
-        )
-        .route(
-            "/v1/homestead/front-door:remove",
-            post(frontdoor_api::remove),
-        )
-        .route("/v1/homestead/tailscale", get(tailscale::get))
-        .route(
-            "/v1/homestead/tailscale:enable",
-            post(tailscale::enable),
-        )
-        .route(
-            "/v1/homestead/tailscale:disable",
-            post(tailscale::disable),
-        )
         .route(
             "/v1/homestead:createRecoveryKey",
             post(backups::create_recovery_key),
@@ -450,10 +407,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
 
     app.layer(axum::middleware::from_fn_with_state(
         hub.clone(),
-        frontdoor_policy::enforce,
-    ))
-    .layer(axum::middleware::from_fn_with_state(
-        hub.clone(),
         cors_middleware,
     ))
     .layer(axum::middleware::from_fn_with_state(
@@ -488,7 +441,6 @@ async fn capabilities(State(hub): State<AppState>) -> ApiResult {
         "realtime": true,
         "hooks": true,
         "actions": true,
-        "remote_control": true,
     });
     if let Some(map) = features.as_object_mut() {
         for (k, v) in hub.extensions.capabilities_snapshot() {
@@ -616,9 +568,8 @@ fn client_ip_bucket(raw: &str) -> Option<String> {
 }
 
 /// Normalizes `Host` / HTTP/2 `:authority`, rejects encoded path delimiters,
-/// enforces TLS SNI and local/LAN `Host` allowlisting, and replaces spoofable
-/// provenance headers (`X-Homestead-Peer`, `X-Homestead-Client-Ip`,
-/// `X-Homestead-Via-Front-Door`, `X-Homestead-Via-Tailscale`) with server truth.
+/// enforces `Host` allowlisting against DNS rebinding, and replaces spoofable
+/// provenance headers (`X-Homestead-Peer`, `X-Homestead-Client-Ip`) with server truth.
 async fn mark_peer(
     State(hub): State<AppState>,
     mut req: axum::extract::Request,
@@ -626,8 +577,6 @@ async fn mark_peer(
 ) -> Response {
     req.headers_mut().remove("x-homestead-peer");
     req.headers_mut().remove("x-homestead-client-ip");
-    req.headers_mut().remove("x-homestead-via-front-door");
-    req.headers_mut().remove("x-homestead-via-tailscale");
 
     // 1. Canonicalize HTTP/2 `:authority` and HTTP/1.1 `Host` into a single `Host` header.
     let host_headers: Vec<&HeaderValue> = req.headers().get_all(header::HOST).iter().collect();
@@ -665,7 +614,7 @@ async fn mark_peer(
     };
 
     // 2. Reject percent-encoded path/method delimiters (`%3A`, `%2F`, `%5C`, `%2E`, `%00`)
-    //    before any policy or Axum route matching runs.
+    //    before any Axum route matching runs.
     if crate::hosts::has_encoded_path_delimiter(req.uri().path()) {
         return (
             StatusCode::BAD_REQUEST,
@@ -674,93 +623,32 @@ async fn mark_peer(
             .into_response();
     }
 
-    // 3. Enforce TLS SNI == HTTP Host on front-door TLS connections (RFC 9110 §15.5.21).
-    if let Some(expected_sni) = req
-        .extensions()
-        .get::<frontdoor::FrontDoorSni>()
-        .map(|s| s.0.clone())
-    {
-        let req_host = canonical_host
-            .as_deref()
-            .and_then(crate::hosts::strip_port)
-            .unwrap_or_default();
-        if req_host.is_empty() || req_host != expected_sni {
-            return (
-                StatusCode::MISDIRECTED_REQUEST,
-                "Host header does not match TLS server name",
-            )
-                .into_response();
-        }
-    }
-
-    // 4. Stamp trusted transport provenance. Through the front door or Tailscale
-    //    proxy is never "this computer" (`loopback`).
-    let front_door_ip = req
-        .extensions()
-        .get::<frontdoor::FrontDoorClient>()
-        .map(|c| c.0.clone());
-    let via_front_door = front_door_ip.is_some();
-    if via_front_door {
-        req.headers_mut()
-            .insert("x-homestead-via-front-door", HeaderValue::from_static("1"));
-    }
-    let tailscale_client = req
-        .extensions()
-        .get::<tailscale::TailscaleClient>()
-        .map(|c| c.0.clone());
-    let via_tailscale = !via_front_door && tailscale_client.is_some();
-    if via_tailscale {
-        req.headers_mut()
-            .insert("x-homestead-via-tailscale", HeaderValue::from_static("1"));
-    }
-
     let connect_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
 
-    // 5. Enforce strict local/LAN `Host` allowlisting against DNS rebinding attacks.
-    //    (Real TCP HTTP/1.1 requests missing `Host` are already rejected by hyper.)
-    if !via_front_door && !via_tailscale {
-        if let Some(h) = canonical_host.as_deref() {
-            if !crate::hosts::allowed_local_host(&hub, h) {
-                return (
-                    StatusCode::MISDIRECTED_REQUEST,
-                    "Host header is not allowed for this Homestead",
-                )
-                    .into_response();
-            }
+    // 3. Enforce `Host` allowlisting against DNS rebinding attacks.
+    if let Some(h) = canonical_host.as_deref() {
+        if !crate::hosts::allowed_local_host(&hub, h) {
+            return (
+                StatusCode::MISDIRECTED_REQUEST,
+                "Host header is not allowed for this Homestead",
+            )
+                .into_response();
         }
     }
 
-    let loopback =
-        !via_front_door && !via_tailscale && connect_ip.is_some_and(|c| c.ip().is_loopback());
-    if loopback {
+    if connect_ip.is_some_and(|c| c.ip().is_loopback()) {
         req.headers_mut()
             .insert("x-homestead-peer", HeaderValue::from_static("loopback"));
     }
-    let ip_bucket = front_door_ip
-        .as_deref()
-        .and_then(client_ip_bucket)
-        .or_else(|| {
-            tailscale_client.as_deref().map(|raw| {
-                client_ip_bucket(raw).unwrap_or_else(|| raw.to_string())
-            })
-        })
-        .or_else(|| connect_ip.and_then(|c| client_ip_bucket(&c.to_string())));
-    if let Some(bucket) = ip_bucket {
+    if let Some(bucket) = connect_ip.and_then(|c| client_ip_bucket(&c.to_string())) {
         if let Ok(val) = HeaderValue::from_str(&bucket) {
             req.headers_mut().insert("x-homestead-client-ip", val);
         }
     }
-    let mut res = next.run(req).await;
-    if via_front_door || via_tailscale {
-        res.headers_mut().insert(
-            header::STRICT_TRANSPORT_SECURITY,
-            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
-        );
-    }
-    res
+    next.run(req).await
 }
 
 /// Errors as RFC 9457 problem details.

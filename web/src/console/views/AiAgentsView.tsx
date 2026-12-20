@@ -432,11 +432,9 @@ export function AiAgentsView({ query }: { query?: string }) {
               {mcpUrl.startsWith("http://localhost") && (
                 <p className="text-xs text-muted-foreground">
                   Local clients (Claude Code, Claude Desktop, Cursor) work right away on localhost.
-                  For cloud web assistants like claude.ai or chatgpt.com, turn on{" "}
-                  <a href="#/front-door" className="text-primary underline">
-                    Cloudflare Tunnel
-                  </a>{" "}
-                  under Remote Access.
+                  For cloud web assistants like claude.ai or chatgpt.com, expose this server behind
+                  an HTTPS reverse proxy or tunnel and pass{" "}
+                  <code className="font-mono">--origin https://your-domain</code>.
                 </p>
               )}
             </CardContent>
