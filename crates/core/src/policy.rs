@@ -1628,7 +1628,7 @@ fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value)
             cur = next_val.clone();
             continue;
         }
-        // Bounded PocketBase-style reference traversal: if `cur` is a resource path string
+        // Bounded reference traversal: if `cur` is a resource path string
         // (e.g., `record.project` == `"projects/p1"`), dereference it and continue!
         if let (Value::String(ref_path), Some(resolver)) = (&cur, ctx.ref_resolver) {
             if ref_hops < MAX_REF_TRAVERSAL_DEPTH && looks_like_resource_path(ref_path) {

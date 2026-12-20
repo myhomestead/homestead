@@ -4,7 +4,7 @@ Status: Active design & implementation.
 
 ## 1. Motivation: Why AEP Enables a Better Client SDK
 
-Most single-binary personal backends (such as PocketBase) expose a bespoke REST
+Most single-binary personal backends expose a bespoke REST
 API: opaque unprefixed IDs, a custom filter string grammar, no ETags, ad-hoc
 partial updates, no standard revision or soft-delete model, and no
 resource-annotated OpenAPI spec. That forces every language SDK to be
@@ -30,8 +30,8 @@ standard from the ground up:
 Combined with Homestead's **OAuth 2.1 + PKCE**, **offline-first IndexedDB
 sync**, **FTS5 global search**, **MCP server**, and **brokered local-first AI
 (`homestead.ai`)**, this lets external web apps, mobile apps, scripts, and
-bundled zero-network apps all share one cohesive backend without PocketBase's
-global privileged hook model.
+bundled zero-network apps all share one cohesive backend without a global
+privileged hook model.
 
 ---
 
