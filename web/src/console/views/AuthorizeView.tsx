@@ -40,7 +40,7 @@ function ConnectAgentFlow({ id, req }: { id: string; req: any }) {
       .catch(() => {});
   }, [ctxTypes]);
 
-  const selectableTypes = types.filter((t) => t.name !== "people" || me?.role === "admin");
+  const selectableTypes = types.filter((t) => t.name !== "users" || me?.role === "admin");
 
   const decide = async (what: "approve" | "deny") => {
     setBusy(true);

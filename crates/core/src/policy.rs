@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::access::RecordVerb;
-use crate::auth::{Access, Principal, Role};
+use crate::auth::{Access, Principal};
 use crate::groups::canonical_group_path;
 use crate::schema::owners_match;
 use crate::{timefmt, Error, Result};
@@ -133,7 +133,11 @@ impl ActorContext {
                     principal: p.clone(),
                     person: Some(p),
                     role: Some("admin".into()),
-                    groups: vec!["groups/admins".into()],
+                    groups: vec![
+                        "groups/admins".into(),
+                        "groups/members".into(),
+                        "groups/household".into(),
+                    ],
                     client_groups: Vec::new(),
                     scopes: Vec::new(),
                     token_constraint: None,
@@ -166,33 +170,10 @@ impl ActorContext {
                     trigger_depth: 0,
                 }
             }
-            Principal::Person { id, role } => {
-                let p = format!("people/{id}");
-                let default_groups = default_role_groups(*role);
-                Self {
-                    kind: ActorKind::Person,
-                    id: id.clone(),
-                    path: p.clone(),
-                    user: Some(p.clone()),
-                    client: None,
-                    principal: p.clone(),
-                    person: Some(p),
-                    role: Some(role_str(*role).into()),
-                    groups: default_groups,
-                    client_groups: Vec::new(),
-                    scopes: Vec::new(),
-                    token_constraint: None,
-                    is_human: true,
-                    is_agent: false,
-                    is_superuser: false,
-                    origin_hook: None,
-                    trigger_depth: 0,
-                }
-            }
             Principal::App {
                 id,
                 scopes,
-                person,
+                user,
                 cel_constraint,
                 ..
             } => {
@@ -202,12 +183,19 @@ impl ActorContext {
                     ActorKind::App
                 };
                 let app_path = format!("apps/{id}");
-                let user_path = person.as_ref().map(|(p, _)| format!("people/{p}"));
+                let user_path = user.as_ref().map(|u| u.path.clone());
                 let principal = user_path.clone().unwrap_or_else(|| app_path.clone());
-                let default_groups = person
-                    .as_ref()
-                    .map(|(_, r)| default_role_groups(*r))
-                    .unwrap_or_else(|| vec!["groups/household".into()]);
+                let default_groups = match user {
+                    Some(u) if u.is_superuser => vec!["groups/admins".into()],
+                    _ => Vec::new(),
+                };
+                let role = user.as_ref().map(|u| {
+                    if u.is_superuser {
+                        "admin".into()
+                    } else {
+                        "user".into()
+                    }
+                });
                 Self {
                     kind,
                     id: id.clone(),
@@ -216,35 +204,13 @@ impl ActorContext {
                     client: Some(app_path),
                     principal,
                     person: user_path,
-                    role: person.as_ref().map(|(_, r)| role_str(*r).into()),
+                    role,
                     groups: default_groups,
                     client_groups: Vec::new(),
                     scopes: scopes.clone(),
                     token_constraint: cel_constraint.clone(),
                     is_human: false,
                     is_agent: client_is_agent,
-                    is_superuser: false,
-                    origin_hook: None,
-                    trigger_depth: 0,
-                }
-            }
-            Principal::Share { share, person } => {
-                let p = format!("people/{person}");
-                Self {
-                    kind: ActorKind::Share,
-                    id: share.clone(),
-                    path: p.clone(),
-                    user: Some(p.clone()),
-                    client: None,
-                    principal: p.clone(),
-                    person: Some(p),
-                    role: Some("guest".into()),
-                    groups: vec!["groups/guests".into()],
-                    client_groups: Vec::new(),
-                    scopes: Vec::new(),
-                    token_constraint: None,
-                    is_human: false,
-                    is_agent: false,
                     is_superuser: false,
                     origin_hook: None,
                     trigger_depth: 0,
@@ -353,26 +319,6 @@ impl ActorContext {
             "origin_hook": self.origin_hook,
             "trigger_depth": self.trigger_depth,
         })
-    }
-}
-
-fn default_role_groups(role: Role) -> Vec<String> {
-    match role {
-        Role::Admin => vec![
-            "groups/admins".into(),
-            "groups/members".into(),
-            "groups/household".into(),
-        ],
-        Role::Member => vec!["groups/members".into(), "groups/household".into()],
-        Role::Guest => vec!["groups/guests".into()],
-    }
-}
-
-fn role_str(r: Role) -> &'static str {
-    match r {
-        Role::Admin => "admin",
-        Role::Member => "member",
-        Role::Guest => "guest",
     }
 }
 

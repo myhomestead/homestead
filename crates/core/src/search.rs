@@ -346,7 +346,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::Role;
     use serde_json::json;
 
     #[test]
@@ -371,9 +370,9 @@ mod tests {
             )
             .unwrap();
 
-        let admin = Principal::Person {
+        let admin = Principal::Superuser {
             id: "alex".into(),
-            role: Role::Admin,
+            email: "alex@example.com".into(),
         };
         let hits = store.search(&admin, "dent", None, 20).unwrap();
         assert_eq!(hits.len(), 2);
@@ -392,7 +391,7 @@ mod tests {
             id: "helper".into(),
             scopes: vec!["tasks:read".into()],
             extensions: vec![],
-            person: None,
+            user: None,
             granted: vec![],
             cel_constraint: None,
         };

@@ -22,7 +22,7 @@ use crate::store::{
     register_collection_on_tx, set_deleted_on_tx, unlink_on_tx, update_collection_on_tx,
     update_on_tx, Resource, Store,
 };
-use crate::{ids, timefmt, Access, Error, Principal, Result, Role};
+use crate::{ids, timefmt, Access, Error, Principal, Result};
 
 pub const MAX_PENDING_PER_ACTOR: i64 = 50;
 pub const MAX_CHANGES_PER_PROPOSAL: usize = 100;
@@ -326,40 +326,31 @@ fn auto_title(changes: &[ProposalChange]) -> String {
 
 fn can_view_proposal(who: &Principal, p: &Proposal) -> bool {
     match who {
-        Principal::Superuser { .. } => true,
+        Principal::Superuser { id, .. } => {
+            let my_path = format!("superusers/{id}");
+            !p.target_owner.starts_with("users/")
+                || p.target_owner == my_path
+                || p.proposed_by == my_path
+        }
         Principal::User { id, .. } => {
             let my_path = format!("users/{id}");
             p.target_owner == my_path || p.proposed_by == my_path
         }
-        Principal::Person {
-            id,
-            role: Role::Admin,
-        } => {
-            let my_path = format!("people/{id}");
-            p.target_owner == "household"
-                || p.target_owner == "system"
-                || p.target_owner == my_path
-                || p.proposed_by == my_path
-        }
-        Principal::Person {
-            id,
-            role: Role::Member,
-        } => {
-            let my_path = format!("people/{id}");
-            p.target_owner == my_path || p.proposed_by == my_path
-        }
-        Principal::Person {
-            id,
-            role: Role::Guest,
-        } => p.proposed_by == format!("people/{id}"),
         Principal::App { .. } => p.proposed_by == who.path(),
-        Principal::Share { .. } => false,
     }
 }
 
 fn require_approval_authority(who: &Principal, target_owner: &str) -> Result<String> {
     match who {
-        Principal::Superuser { id, .. } => Ok(format!("superusers/{id}")),
+        Principal::Superuser { id, .. } => {
+            let my_path = format!("superusers/{id}");
+            if target_owner.starts_with("users/") {
+                return Err(Error::PermissionDenied(format!(
+                    "only {target_owner} can decide proposals for their private records"
+                )));
+            }
+            Ok(my_path)
+        }
         Principal::User { id, .. } => {
             let my_path = format!("users/{id}");
             if target_owner == my_path {
@@ -370,38 +361,9 @@ fn require_approval_authority(who: &Principal, target_owner: &str) -> Result<Str
                 ))
             }
         }
-        Principal::App { .. } | Principal::Share { .. } => Err(Error::PermissionDenied(
-            "only signed-in people can approve or reject proposals".into(),
+        Principal::App { .. } => Err(Error::PermissionDenied(
+            "only signed-in humans can approve or reject proposals".into(),
         )),
-        Principal::Person { id, role } => {
-            let person_path = format!("people/{id}");
-            match target_owner {
-                "system" | "household" => {
-                    if *role != Role::Admin {
-                        return Err(Error::PermissionDenied(format!(
-                            "only an admin can decide {target_owner} proposals"
-                        )));
-                    }
-                    Ok(person_path)
-                }
-                owner if owner.starts_with("people/") => {
-                    if owner != person_path {
-                        return Err(Error::PermissionDenied(format!(
-                            "only {owner} can decide proposals for their private records"
-                        )));
-                    }
-                    Ok(person_path)
-                }
-                _ => {
-                    if *role != Role::Admin {
-                        return Err(Error::PermissionDenied(
-                            "only an admin can decide this proposal".into(),
-                        ));
-                    }
-                    Ok(person_path)
-                }
-            }
-        }
     }
 }
 
@@ -533,11 +495,6 @@ impl Store {
         actor: &ActorContext,
         input: CreateProposalInput,
     ) -> Result<(Proposal, Operation)> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages can't submit proposals".into(),
-            ));
-        }
         if input.changes.is_empty() {
             return Err(Error::invalid("proposal must contain at least one change"));
         }
@@ -598,15 +555,21 @@ impl Store {
                         .and_then(Value::as_str)
                         .unwrap_or("household")
                         .to_string();
-                    if !who.can_see_owner(&owner) {
-                        return Err(Error::PermissionDenied(format!(
-                            "{} can't write records owned by \"{owner}\"",
-                            who.path()
-                        )));
-                    }
                     who.check_ext(&body)?;
                     // Allow targeting a collection being created earlier in the same batch.
                     let decision = if pending_schema_creates.contains(&collection) {
+                        if !who.can_see_owner(&owner)
+                            && !crate::schema::owners_match(
+                                &owner,
+                                &actor.principal,
+                                &actor.groups,
+                            )
+                        {
+                            return Err(Error::PermissionDenied(format!(
+                                "{} can't write records owned by \"{owner}\"",
+                                who.path()
+                            )));
+                        }
                         crate::policy::scope_decision_for_record(
                             &actor.scopes,
                             &collection,
@@ -653,9 +616,6 @@ impl Store {
                     check_ref_syntax_in_value(&patch, idx, &created_owners)?;
                     let (coll, id) = split_record_path(&path)?;
                     let rec = self.get(coll, id)?;
-                    if !who.can_see_owner(&rec.owner) {
-                        return Err(Error::NotFound(format!("{path} not found")));
-                    }
                     who.check_ext(&patch)?;
                     let read_d = self.evaluate_record_policy(
                         who,
@@ -709,9 +669,6 @@ impl Store {
                 ProposalChange::RecordDelete { path, base_etag } => {
                     let (coll, id) = split_record_path(&path)?;
                     let rec = self.get(coll, id)?;
-                    if !who.can_see_owner(&rec.owner) {
-                        return Err(Error::NotFound(format!("{path} not found")));
-                    }
                     let read_d = self.evaluate_record_policy(
                         who,
                         Some(actor),
@@ -755,7 +712,16 @@ impl Store {
                 ProposalChange::RecordUndelete { path, base_etag } => {
                     let (coll, id) = split_record_path(&path)?;
                     let rec = self.get(coll, id)?;
-                    if !who.can_see_owner(&rec.owner) {
+                    let read_d = self.evaluate_record_policy(
+                        who,
+                        Some(actor),
+                        coll,
+                        coll,
+                        &rec,
+                        RecordVerb::Read,
+                        None,
+                    )?;
+                    if !read_d.is_allow() {
                         return Err(Error::NotFound(format!("{path} not found")));
                     }
                     let d = self.evaluate_record_policy(
@@ -1082,9 +1048,6 @@ impl Store {
         }
         let (coll, id) = split_record_path(raw_path)?;
         let rec = self.get(coll, id)?;
-        if !who.can_see_owner(&rec.owner) {
-            return Err(Error::NotFound(format!("{raw_path} not found")));
-        }
         let read_d = self.evaluate_record_policy(
             who,
             Some(actor),
@@ -1144,11 +1107,6 @@ impl Store {
         status: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Proposal>> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages can't list proposals".into(),
-            ));
-        }
         let _ = self.sweep_expired_proposals();
         let limit = limit.clamp(1, 200);
         let conn = self.conn();
@@ -1185,11 +1143,6 @@ impl Store {
 
     /// Fetches a single proposal plus live current snapshots of any targeted existing records.
     pub fn get_proposal_detail(&self, who: &Principal, raw_id: &str) -> Result<ProposalDetail> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages can't view proposals".into(),
-            ));
-        }
         let _ = self.sweep_expired_proposals();
         let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
         let conn = self.conn();
@@ -1608,19 +1561,20 @@ mod tests {
     fn setup_store() -> (Store, Principal, Principal, Principal) {
         let store = Store::open_in_memory().unwrap();
         store
-            .create(
-                "people",
+            .create_superuser_with_id(
                 Some("alex"),
-                json!({ "display_name": "Alex", "role": "admin" }),
-                "people/alex",
+                "alex@example.com",
+                Some("password123"),
+                Some("Alex"),
+                "setup",
             )
             .unwrap();
         store
             .create(
-                "people",
+                "users",
                 Some("sam"),
-                json!({ "display_name": "Sam", "role": "member" }),
-                "people/alex",
+                json!({ "display_name": "Sam" }),
+                "superusers/alex",
             )
             .unwrap();
         store
@@ -1646,7 +1600,7 @@ mod tests {
                     ],
                     policy: Some(CollectionPolicy::agent_safe_default()),
                 },
-                "people/alex",
+                "superusers/alex",
             )
             .unwrap();
         store
@@ -1658,20 +1612,20 @@ mod tests {
             )
             .unwrap();
 
-        let admin = Principal::Person {
+        let admin = Principal::Superuser {
             id: "alex".into(),
-            role: Role::Admin,
+            email: "alex@example.com".into(),
         };
-        let member = Principal::Person {
+        let member = Principal::User {
             id: "sam".into(),
-            role: Role::Member,
+            email: None,
         };
         let agent = Principal::App {
             id: "bot".into(),
             scopes: vec!["tasks:propose".into(), "schema:propose".into()],
             extensions: vec![],
             granted: vec![],
-            person: None,
+            user: None,
             cel_constraint: None,
         };
         (store, admin, member, agent)
@@ -1735,7 +1689,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(approved.status, "approved");
-        assert_eq!(approved.decided_by.as_deref(), Some("people/alex"));
+        assert_eq!(approved.decided_by.as_deref(), Some("superusers/alex"));
         assert!(done_op.done);
         assert_eq!(applied.len(), 3);
         let results = done_op.response.unwrap()["results"].as_array().unwrap().clone();
@@ -1817,7 +1771,7 @@ mod tests {
         store
             .conn()
             .execute(
-                "UPDATE records SET owner = 'people/sam' WHERE collection = 'tasks' AND id = 'tk-sam'",
+                "UPDATE records SET owner = 'users/sam' WHERE collection = 'tasks' AND id = 'tk-sam'",
                 [],
             )
             .unwrap();
@@ -1827,7 +1781,10 @@ mod tests {
             scopes: vec!["tasks:propose".into()],
             extensions: vec![],
             granted: vec![],
-            person: Some(("sam".into(), Role::Member)),
+            user: Some(crate::auth::ActingUser {
+                path: "users/sam".into(),
+                is_superuser: false,
+            }),
             cel_constraint: None,
         };
         let actor_sam = store.actor_context(&agent_for_sam).unwrap();
@@ -1926,7 +1883,10 @@ mod tests {
             scopes: vec!["tasks:propose".into()],
             extensions: vec![],
             granted: vec![],
-            person: Some(("sam".into(), Role::Member)),
+            user: Some(crate::auth::ActingUser {
+                path: "users/sam".into(),
+                is_superuser: false,
+            }),
             cel_constraint: None,
         };
         let actor_sam = store.actor_context(&agent_for_sam).unwrap();
@@ -1948,7 +1908,7 @@ mod tests {
                         ProposalChange::RecordCreate {
                             collection: "tasks".into(),
                             id: None,
-                            body: json!({ "title": "B", "owner": "people/sam" }),
+                            body: json!({ "title": "B", "owner": "users/sam" }),
                         },
                     ],
                     unwrap_single: false,

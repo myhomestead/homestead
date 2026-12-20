@@ -166,22 +166,7 @@ pub fn spawn_mdns_responder(hub: Arc<Hub>, ip: Ipv4Addr) {
                 continue;
             }
             let info = ServiceInfo::from_hub(&hub, ip);
-            let host = info.host();
-            let apps = hub.store.apps().unwrap_or_default();
-            let app_hosts: Vec<String> = apps
-                .into_iter()
-                .filter_map(|a| {
-                    let has_pages = hub
-                        .store
-                        .manifest(&a.id)
-                        .ok()
-                        .flatten()
-                        .and_then(|m| m.pages)
-                        .is_some();
-                    has_pages.then(|| format!("{}--{host}", a.id))
-                })
-                .collect();
-            let responses = handle_questions(&questions, &info, &app_hosts);
+            let responses = handle_questions(&questions, &info, &[]);
             let legacy_unicast = peer.port() != MDNS_PORT;
             let requested_qu = questions.iter().any(|q| q.unicast_response);
             for resp in responses {

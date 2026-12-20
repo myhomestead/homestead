@@ -2382,9 +2382,9 @@ impl Store {
                 let principal = match caller {
                     Principal::App {
                         id,
-                        person: Some((p, _)),
+                        user: Some(u),
                         ..
-                    } => format!("apps/{id}@{p}"),
+                    } => format!("apps/{id}@{}", u.path),
                     other => other.path(),
                 };
                 (

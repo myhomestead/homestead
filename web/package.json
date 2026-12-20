@@ -6,8 +6,7 @@
   "scripts": {
     "dev:console": "vite --config vite.console.config.ts",
     "build:console": "vite build --config vite.console.config.ts",
-    "build:runtime": "RUNTIME_TARGET=react vite build --config vite.runtime.config.ts && RUNTIME_TARGET=ui vite build --config vite.runtime.config.ts && RUNTIME_TARGET=icons vite build --config vite.runtime.config.ts",
-    "build": "npm run build:console && npm run build:runtime",
+    "build": "npm run build:console",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

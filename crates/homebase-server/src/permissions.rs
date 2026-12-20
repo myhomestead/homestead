@@ -18,18 +18,8 @@ use crate::{ok_json, ops, parse_json, ApiError, ApiResult, AppState};
 
 fn require_groups_read(who: &Principal) -> Result<(), ApiError> {
     match who {
-        Principal::Superuser { .. }
-        | Principal::User { .. }
-        | Principal::Person {
-            role: homestead_core::Role::Admin | homestead_core::Role::Member,
-            ..
-        } => Ok(()),
-        Principal::App { scopes, person, .. } => {
-            if matches!(person, Some((_, homestead_core::Role::Guest))) {
-                return Err(ApiError(Error::PermissionDenied(
-                    "guests cannot list groups".into(),
-                )));
-            }
+        Principal::Superuser { .. } | Principal::User { .. } => Ok(()),
+        Principal::App { scopes, .. } => {
             if scopes
                 .iter()
                 .any(|s| matches!(s.as_str(), "groups:read" | "groups:write" | "*:read" | "*:write"))
@@ -42,9 +32,6 @@ fn require_groups_read(who: &Principal) -> Result<(), ApiError> {
                 ))))
             }
         }
-        _ => Err(ApiError(Error::PermissionDenied(
-            "only household members or apps with groups:read can view groups".into(),
-        ))),
     }
 }
 
@@ -59,11 +46,6 @@ fn require_groups_write_scope(who: &Principal) -> Result<(), ApiError> {
                 who.path()
             ))));
         }
-    }
-    if matches!(who, Principal::Share { .. }) {
-        return Err(ApiError(Error::PermissionDenied(
-            "shared pages cannot modify groups".into(),
-        )));
     }
     Ok(())
 }

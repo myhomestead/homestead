@@ -398,10 +398,7 @@ fn is_permanently_local_only(method: &Method, path: &str, host: &str) -> bool {
 }
 
 /// Returns `true` for routes allowed in `shares_only` mode.
-fn allowed_in_shares_only(method: &Method, path: &str, host: &str) -> bool {
-    if crate::pages::app_from_host(host).is_some() {
-        return *method == Method::GET;
-    }
+fn allowed_in_shares_only(method: &Method, path: &str, _host: &str) -> bool {
     if *method == Method::GET {
         if path.starts_with("/i/")
             || matches!(
@@ -468,7 +465,7 @@ fn is_record_collection_route(hub: Option<&Hub>, method: &Method, path: &str) ->
     if coll.is_empty() || RESERVED_V1_SEGMENTS.contains(&coll) {
         return false;
     }
-    if coll != "people" {
+    if coll != "users" {
         if let Some(h) = hub {
             if h.store.collection(coll).is_err() {
                 return false;
@@ -492,9 +489,9 @@ fn is_record_collection_route(hub: Option<&Hub>, method: &Method, path: &str) ->
                 if custom == "undelete" {
                     return true;
                 }
-                // People may register passkeys on their own phones remotely,
+                // Users may register passkeys on their own phones remotely,
                 // while `:revokeAllAccess` stays in the admin control plane.
-                coll == "people"
+                coll == "users"
                     && matches!(
                         custom,
                         "startPasskeyRegistration" | "finishPasskeyRegistration"
@@ -508,8 +505,8 @@ fn is_record_collection_route(hub: Option<&Hub>, method: &Method, path: &str) ->
         }
         // `/v1/{collection}/{id}/revisions` or `/v1/{collection}/{id}/grants`
         (Some(id), Some("revisions" | "grants"), None) if !id.is_empty() => *method == Method::GET,
-        // `/v1/people/{id}/devices` or `/v1/people/{id}/passkeys` (read-only self view)
-        (Some(id), Some("devices" | "passkeys"), None) if !id.is_empty() && coll == "people" => {
+        // `/v1/users/{id}/devices` or `/v1/users/{id}/passkeys` (read-only self view)
+        (Some(id), Some("devices" | "passkeys"), None) if !id.is_empty() && coll == "users" => {
             *method == Method::GET
         }
         _ => false,
@@ -742,13 +739,15 @@ fn requires_step_up_over_front_door(method: &Method, path: &str) -> bool {
         return true;
     }
     if *method == Method::POST
-        && path.starts_with("/v1/people/")
+        && (path.starts_with("/v1/users/") || path.starts_with("/v1/superusers/"))
         && path.ends_with(":revokeAllAccess")
     {
         return true;
     }
     if *method == Method::DELETE
-        && path.starts_with("/v1/people/")
+        && (path.starts_with("/v1/users/")
+            || path.starts_with("/v1/superusers/")
+            || path.starts_with("/v1/auth/passkeys/"))
         && path.contains("/passkeys/")
     {
         return true;
@@ -894,7 +893,7 @@ mod tests {
             (Method::POST, "/v1/oauth-requests/req1:approve"),
             (Method::PATCH, "/v1/homestead/ai-settings"),
             (Method::GET, "/v1/auth-events"),
-            (Method::POST, "/v1/people/alex:revokeAllAccess"),
+            (Method::POST, "/v1/users/alex:revokeAllAccess"),
             (Method::POST, "/v1/future-unlisted-admin-route"),
         ] {
             assert!(

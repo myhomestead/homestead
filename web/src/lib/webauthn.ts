@@ -40,9 +40,10 @@ export function deviceName(): string {
   return `${browser} on ${os}`;
 }
 
-export async function registerPasskey(person: string) {
+export async function registerPasskey(principal?: string) {
   if (!window.PublicKeyCredential) throw new Error("This browser can't make passkeys.");
-  const start = await api<any>("POST", `people/${person}:startPasskeyRegistration`, {});
+  const startBody = principal ? { principal } : {};
+  const start = await api<any>("POST", "auth/passkeys:startRegistration", startBody);
   const pk = start.options.publicKey;
   pk.challenge = b64.decode(pk.challenge);
   pk.user.id = b64.decode(pk.user.id);
@@ -50,7 +51,8 @@ export async function registerPasskey(person: string) {
   const cred = (await navigator.credentials.create({ publicKey: pk })) as PublicKeyCredential | null;
   if (!cred) throw new Error("Passkey creation was cancelled.");
   const resp = cred.response as AuthenticatorAttestationResponse;
-  return api<any>("POST", `people/${person}:finishPasskeyRegistration`, {
+  return api<any>("POST", "auth/passkeys:finishRegistration", {
+    ...(principal ? { principal } : {}),
     ceremony_id: start.ceremony_id,
     display_name: deviceName(),
     credential: {
@@ -66,9 +68,14 @@ export async function registerPasskey(person: string) {
   });
 }
 
-export async function passkeySignIn(person?: string) {
+export async function passkeySignIn(principal?: string) {
   if (!window.PublicKeyCredential) throw new Error("This browser can't use passkeys.");
-  const startBody = person ? { person: `people/${person}` } : {};
+  const normalized = principal?.trim()
+    ? principal.includes("/")
+      ? principal.trim()
+      : `users/${principal.trim()}`
+    : undefined;
+  const startBody = normalized ? { principal: normalized } : {};
   const start = await api<any>("POST", "sessions:startPasskeySignIn", startBody);
   const pk = start.options.publicKey;
   pk.challenge = b64.decode(pk.challenge);

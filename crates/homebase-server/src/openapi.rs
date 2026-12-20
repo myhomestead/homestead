@@ -13,7 +13,7 @@ use homestead_core::{Action, ActionScope, Collection, ExecutionMode, Hook, Kind,
 use serde_json::{json, Map, Value};
 
 use crate::auth::Auth;
-use crate::{oauth, pages, ApiResult, AppState};
+use crate::{oauth, ApiResult, AppState};
 
 fn to_pascal_case(raw: &str) -> String {
     let mut out = String::new();
@@ -1432,7 +1432,7 @@ pub fn build_openapi_with_automation(
             },
             "post": {
                 "operationId": "add_group_member",
-                "summary": "Add a subject (people/*, apps/*, or nested groups/*) to a group",
+                "summary": "Add a subject (users/*, superusers/*, apps/*, or nested groups/*) to a group",
                 "tags": ["permissions"],
                 "responses": { "200": { "description": "Added group member." } }
             }
@@ -1756,7 +1756,11 @@ pub async fn get_spec(
     headers: HeaderMap,
 ) -> ApiResult {
     let collections = match &who {
-        Principal::App { id, .. } => pages::app_typescript_collections(&hub, id)?,
+        Principal::App { .. } => hub
+            .collections()?
+            .into_iter()
+            .filter(|c| who.can(homestead_core::Access::Read, &c.name))
+            .collect(),
         _ => hub.collections()?,
     };
     let name = hub

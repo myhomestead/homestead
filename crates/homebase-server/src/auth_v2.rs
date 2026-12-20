@@ -57,7 +57,7 @@ fn require_human_superuser(hub: &Hub, who: &Principal) -> Result<(), ApiError> {
 
 fn require_human_not_agent(hub: &Hub, who: &Principal) -> Result<(), ApiError> {
     let actor = hub.store.actor_context(who)?;
-    if actor.is_agent || matches!(who, Principal::App { .. } | Principal::Share { .. }) {
+    if actor.is_agent || matches!(who, Principal::App { .. }) {
         return Err(ApiError(Error::PermissionDenied(
             "agents and apps cannot perform this auth operation".into(),
         )));
@@ -130,27 +130,18 @@ pub async fn me(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
             body["user"] = user.to_json();
             body["has_password"] = json!(hub.store.has_password(&user.path())?);
         }
-        Principal::Person { id, role } => {
-            body["role"] = json!(role);
-            if let Ok(rec) = hub.store.get("people", id) {
-                body["person"] = rec.to_json();
-            }
-        }
         Principal::App {
             scopes,
             extensions,
-            person,
+            user,
             ..
         } => {
             body["scopes"] = json!(scopes);
             body["extensions"] = json!(extensions);
-            if let Some((pid, role)) = person {
-                body["acting_for"] = json!(format!("people/{pid}"));
-                body["acting_for_role"] = json!(role);
+            if let Some(u) = user {
+                body["acting_for"] = json!(u.path);
+                body["acting_for_role"] = json!(if u.is_superuser { "admin" } else { "user" });
             }
-        }
-        Principal::Share { share, .. } => {
-            body["share"] = json!(format!("shares/{share}"));
         }
     }
     ok_json(body)
@@ -318,9 +309,41 @@ pub async fn bootstrap_superuser(
     let email = req_str(&body, "email")?;
     let password = req_secret(&body, "password")?;
     let display_name = body.get("display_name").and_then(Value::as_str);
+    let homestead_name = body
+        .get("homestead_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let next_emblem = match body.get("emblem") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("emblem must be a string")))?;
+            Some(homestead_core::validate_emblem(raw)?)
+        }
+    };
+    let next_accent = match body.get("accent_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| ApiError(Error::invalid("accent_color must be a string")))?;
+            Some(homestead_core::validate_accent_color(raw)?)
+        }
+    };
     let (su, issued) = hub
         .store
         .bootstrap_superuser(email, password, display_name)?;
+    if let Some(name) = homestead_name {
+        hub.store.put_setting("homestead_name", name)?;
+    }
+    if let Some(emblem) = next_emblem {
+        hub.store.put_setting("homestead_emblem", emblem)?;
+    }
+    if let Some(accent) = next_accent {
+        hub.store.put_setting("homestead_accent_color", accent)?;
+    }
     hub.finish_setup();
     let payload = json!({
         "token": issued.token,
@@ -400,6 +423,26 @@ pub async fn delete_superuser(
     ok_json(json!({ "deleted": true, "path": format!("superusers/{id}") }))
 }
 
+/// `POST /v1/superusers/{id}:{method}` — Passkey & access-revocation methods for superusers.
+pub async fn superuser_method(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id_method): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let Some((id, method)) = id_method.split_once(':') else {
+        return Err(ApiError(Error::invalid(format!(
+            "POST superusers/{id_method} needs a method, such as {id_method}:startPasskeyRegistration"
+        ))));
+    };
+    let body = if body.is_empty() {
+        json!({})
+    } else {
+        crate::parse_json(&body)?
+    };
+    crate::auth::account_method(&hub, &who, &format!("superusers/{id}"), method, &body)
+}
+
 /// Dispatches custom methods on `/v1/users/{id}:{method}` (called from `resource_method` in `lib.rs`).
 pub(crate) fn user_custom_method(
     hub: &Hub,
@@ -410,6 +453,15 @@ pub(crate) fn user_custom_method(
 ) -> Option<ApiResult> {
     let target_path = format!("users/{id}");
     match method {
+        "startPasskeyRegistration" | "finishPasskeyRegistration" | "revokeAllAccess" => {
+            Some(crate::auth::account_method(
+                hub,
+                who,
+                &target_path,
+                method,
+                body,
+            ))
+        }
         "setPassword" => Some((|| {
             require_human_superuser(hub, who)?;
             let password = req_secret(body, "password")?;

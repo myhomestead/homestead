@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use homestead_core::auth::Role;
 use homestead_core::{
     CreateHookInput, CreateWorkerInput, Error, ExecutionMode, HookEvent, Invocation,
     InvocationStatus, ListInvocationsParams, Principal, UpdateHookInput, UpdateWorkerInput, Worker,
@@ -34,16 +33,7 @@ pub(crate) fn require_hook_admin(hub: &Hub, who: &Principal) -> Result<(), ApiEr
             "agents cannot manage workers, hooks, or actions".into(),
         )));
     }
-    let allowed = who.is_superuser()
-        || (hub.has_apps()
-            && matches!(
-                who,
-                Principal::Person {
-                    role: Role::Admin,
-                    ..
-                }
-            ));
-    if !allowed {
+    if !who.is_superuser() {
         return Err(ApiError(Error::PermissionDenied(
             "only superusers can manage workers, hooks, and actions".into(),
         )));

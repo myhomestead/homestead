@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::access::RecordVerb;
-use crate::auth::{hash_secret, issue_with_constraints, scope_is_covered_by, validate_scopes, Principal, Role};
+use crate::auth::{hash_secret, issue_with_constraints, scope_is_covered_by, validate_scopes, Principal};
 use crate::auth_v2::log_event_conn;
 use crate::oauth::OAuthError;
 use crate::policy::validate_policy_expr;
@@ -135,10 +135,7 @@ pub fn parse_scope_list(raw: Option<&str>) -> Vec<String> {
 
 fn approver_scope_ceiling(who: &Principal) -> Result<Vec<String>> {
     match who {
-        Principal::Superuser { .. }
-        | Principal::Person {
-            role: Role::Admin, ..
-        } => Ok(vec![
+        Principal::Superuser { .. } => Ok(vec![
             "*:write".into(),
             "blobs:write".into(),
             "schema:write".into(),
@@ -148,10 +145,7 @@ fn approver_scope_ceiling(who: &Principal) -> Result<Vec<String>> {
             "ai:use".into(),
             "ai:vision".into(),
         ]),
-        Principal::User { .. }
-        | Principal::Person {
-            role: Role::Member, ..
-        } => Ok(vec![
+        Principal::User { .. } => Ok(vec![
             "*:write".into(),
             "blobs:write".into(),
             "schema:read".into(),
@@ -410,10 +404,7 @@ impl Store {
             (_, custom) => custom,
         };
 
-        let token_principal = match who {
-            Principal::Person { id: pid, .. } => format!("apps/{app_id}@{pid}"),
-            _ => format!("apps/{app_id}"),
-        };
+        let token_principal = format!("apps/{app_id}");
         let issued = issue_with_constraints(
             &tx,
             "agent",

@@ -339,6 +339,50 @@ pub(crate) fn log_event_conn(conn: &Connection, actor: &str, action: &str, targe
     Ok(())
 }
 
+/// Returns true if `account_path` (`superusers/{id}` or `users/{id}`) refers to an active,
+/// non-deleted, non-disabled account.
+pub(crate) fn account_active_conn(conn: &Connection, account_path: &str) -> Result<bool> {
+    if let Some(su_id) = account_path.strip_prefix("superusers/") {
+        return Ok(superuser_email_conn(conn, su_id)?.is_some());
+    }
+    if let Some(uid) = account_path.strip_prefix("users/") {
+        return Ok(active_user_email_conn(conn, uid)?.is_some());
+    }
+    Ok(false)
+}
+
+/// Returns the display name for `superusers/{id}` or `users/{id}`, if present.
+pub fn account_display_name_conn(
+    conn: &Connection,
+    account_path: &str,
+) -> Result<Option<String>> {
+    if let Some(su_id) = account_path.strip_prefix("superusers/") {
+        return Ok(conn
+            .query_row(
+                "SELECT display_name FROM superusers WHERE id = ?1",
+                params![su_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|s| !s.is_empty()));
+    }
+    if let Some(uid) = account_path.strip_prefix("users/") {
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM records WHERE collection = 'users' AND id = ?1 AND delete_time IS NULL",
+                params![uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return Ok(data.and_then(|raw| {
+            serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("display_name").and_then(Value::as_str).map(String::from))
+        }));
+    }
+    Ok(None)
+}
+
 fn revoke_sessions_conn(
     conn: &Connection,
     principal: &str,
@@ -361,6 +405,16 @@ fn revoke_sessions_conn(
 }
 
 impl Store {
+    /// Returns true if `account_path` (`superusers/{id}` or `users/{id}`) exists and is active.
+    pub fn account_active(&self, account_path: &str) -> Result<bool> {
+        account_active_conn(&self.conn(), account_path)
+    }
+
+    /// Returns the display name for `superusers/{id}` or `users/{id}`, if present.
+    pub fn account_display_name(&self, account_path: &str) -> Result<Option<String>> {
+        account_display_name_conn(&self.conn(), account_path)
+    }
+
     /// Reads instance authentication settings (initializing defaults on first access).
     pub fn auth_settings(&self) -> Result<AuthSettings> {
         ensure_auth_settings_conn(&self.conn())
@@ -514,23 +568,46 @@ impl Store {
         display_name: Option<&str>,
         actor: &str,
     ) -> Result<Superuser> {
+        self.create_superuser_with_id(None, email, Some(password), display_name, actor)
+    }
+
+    /// Creates a new isolated superuser with an optional caller-chosen ID and optional password.
+    pub fn create_superuser_with_id(
+        &self,
+        id: Option<&str>,
+        email: &str,
+        password: Option<&str>,
+        display_name: Option<&str>,
+        actor: &str,
+    ) -> Result<Superuser> {
         let norm = normalize_email(email)?;
-        let min_len = self.auth_settings()?.password_min_length;
-        validate_password_length(password, min_len)?;
-        let hash = hash_password(password)?;
+        let hash = match password {
+            Some(pw) => {
+                let min_len = self.auth_settings()?.password_min_length;
+                validate_password_length(pw, min_len)?;
+                Some(hash_password(pw)?)
+            }
+            None => None,
+        };
+        let id = match id {
+            Some(raw) => {
+                ids::validate(raw)?;
+                raw.to_string()
+            }
+            None => ids::generate("su"),
+        };
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM superusers WHERE email = ?1 COLLATE NOCASE)",
-            params![norm],
+            "SELECT EXISTS(SELECT 1 FROM superusers WHERE email = ?1 COLLATE NOCASE OR id = ?2)",
+            params![norm, id],
             |r| r.get(0),
         )?;
         if exists {
             return Err(Error::AlreadyExists(format!(
-                "superuser with email \"{norm}\" already exists"
+                "superuser \"{norm}\" already exists"
             )));
         }
-        let id = ids::generate("su");
         let now = timefmt::now();
         let name = display_name
             .map(str::trim)
@@ -543,9 +620,19 @@ impl Store {
             params![id, norm, name, now],
         )?;
         let path = format!("superusers/{id}");
-        set_password_conn(&tx, &path, &hash)?;
+        if let Some(h) = &hash {
+            set_password_conn(&tx, &path, h)?;
+        }
+        crate::groups::ensure_builtin_groups_conn(&tx)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO group_members (group_id, member, role, expire_time, create_time)
+             VALUES ('admins', ?1, 'manager', NULL, ?2)",
+            params![path, now],
+        )?;
         log_event_conn(&tx, actor, "superuser.create", &path)?;
         tx.commit()?;
+        drop(conn);
+        self.invalidate_group_cache();
         Ok(Superuser {
             path,
             id,
@@ -669,6 +756,10 @@ impl Store {
         }
         let su = self.create_superuser(email, password, display_name, "bootstrap")?;
         let conn = self.conn();
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('setup_time', ?1)",
+            params![timefmt::now()],
+        )?;
         let token = issue_kind(&conn, "superuser_session", &su.path, Some(SESSION_SECONDS))?;
         log_event_conn(&conn, &su.path, "superuser.bootstrap", &su.path)?;
         Ok((su, token))

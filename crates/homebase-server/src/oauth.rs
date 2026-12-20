@@ -206,7 +206,7 @@ pub async fn authorize(
     if via_front_door {
         let signed_in = matches!(
             crate::auth::require_read(&hub, &headers),
-            Ok(Principal::Person { .. })
+            Ok(Principal::Superuser { .. } | Principal::User { .. })
         );
         if !signed_in {
             let next = match raw_query {
@@ -420,7 +420,7 @@ pub async fn get_device_authorization(
     Path(code): Path<String>,
 ) -> ApiResult {
     let actor = hub.store.actor_context(&who)?;
-    if actor.is_agent || matches!(who, Principal::App { .. } | Principal::Share { .. }) {
+    if actor.is_agent || matches!(who, Principal::App { .. }) {
         return Err(ApiError(Error::PermissionDenied(
             "agents cannot inspect or approve device authorizations".into(),
         )));
@@ -436,7 +436,7 @@ pub async fn decide_device_authorization(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let actor = hub.store.actor_context(&who)?;
-    if actor.is_agent || matches!(who, Principal::App { .. } | Principal::Share { .. }) {
+    if actor.is_agent || matches!(who, Principal::App { .. }) {
         return Err(ApiError(Error::PermissionDenied(
             "agents cannot approve or deny device authorizations".into(),
         )));
@@ -505,9 +505,10 @@ fn form_urlencoded(body: &[u8]) -> HashMap<String, String> {
         .collect()
 }
 
-fn signed_in_person(who: &Principal) -> Result<(String, homestead_core::Role), ApiError> {
+fn signed_in_person(who: &Principal) -> Result<(String, bool), ApiError> {
     match who {
-        Principal::Person { id, role } => Ok((format!("people/{id}"), *role)),
+        Principal::Superuser { id, .. } => Ok((format!("superusers/{id}"), true)),
+        Principal::User { id, .. } => Ok((format!("users/{id}"), false)),
         _ => Err(ApiError(Error::PermissionDenied(
             "sign in as yourself to connect an agent".into(),
         ))),
@@ -538,7 +539,7 @@ pub async fn decide(
     Path(id_method): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    let (person, role) = signed_in_person(&who)?;
+    let (person, is_superuser) = signed_in_person(&who)?;
     let body: Value = if body.is_empty() {
         json!({})
     } else {
@@ -572,7 +573,7 @@ pub async fn decide(
                 read_seconds,
             };
             hub.store
-                .approve_authorization_with_grants(id, &person, role, &grants, &issuer)?
+                .approve_authorization_with_grants(id, &person, is_superuser, &grants, &issuer)?
         }
         Some((id, "deny")) => hub.store.deny_authorization(id, &issuer)?,
         _ => return Err(ApiError(Error::NotFound("use :approve or :deny".into()))),
@@ -582,8 +583,8 @@ pub async fn decide(
 
 /// `GET /v1/agent-connections`: admins see everyone's, others their own.
 pub async fn list_connections(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    let (person, role) = signed_in_person(&who)?;
-    let filter = (role != homestead_core::Role::Admin).then_some(person.as_str());
+    let (person, is_superuser) = signed_in_person(&who)?;
+    let filter = (!is_superuser).then_some(person.as_str());
     ok_json(json!({"results": hub.store.agent_connections(filter)?}))
 }
 
@@ -595,9 +596,9 @@ pub async fn patch_connection(
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    let (person, role) = signed_in_person(&who)?;
+    let (person, is_superuser) = signed_in_person(&who)?;
     let owner = hub.store.agent_connection_owner(&id)?;
-    if owner != person && role != homestead_core::Role::Admin {
+    if owner != person && !is_superuser {
         return Err(ApiError(Error::PermissionDenied(
             "only the person who connected it, or an admin, can update its permissions".into(),
         )));
@@ -606,7 +607,7 @@ pub async fn patch_connection(
         .map_err(|e| ApiError(Error::invalid(format!("invalid permissions payload: {e}"))))?;
     let updated = hub
         .store
-        .update_agent_connection_grants(&id, &person, role, &grants)?;
+        .update_agent_connection_grants(&id, &person, is_superuser, &grants)?;
     ok_json(
         serde_json::to_value(updated)
             .map_err(|e| ApiError(Error::Internal(e.to_string())))?,
@@ -619,9 +620,9 @@ pub async fn delete_connection(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let (person, role) = signed_in_person(&who)?;
+    let (person, is_superuser) = signed_in_person(&who)?;
     let owner = hub.store.agent_connection_owner(&id)?;
-    if owner != person && role != homestead_core::Role::Admin {
+    if owner != person && !is_superuser {
         return Err(ApiError(Error::PermissionDenied(
             "only the person who connected it, or an admin, can disconnect it".into(),
         )));

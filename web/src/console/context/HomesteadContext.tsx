@@ -256,7 +256,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
               const rawActor = rec?.updated_by || rec?.created_by || "";
               const actor =
                 typeof rawActor === "string" && rawActor
-                  ? rawActor.replace(/^(?:people|apps)\//, "")
+                  ? rawActor.replace(/^(?:users|superusers|apps)\//, "")
                   : undefined;
               return {
                 collection,

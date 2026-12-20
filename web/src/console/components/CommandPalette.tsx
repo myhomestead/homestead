@@ -4,13 +4,14 @@ import {
   Database,
   DoorOpen,
   FileText,
-  Home,
-  LayoutDashboard,
-  LayoutGrid,
+  Inbox,
+  KeyRound,
   Moon,
   Settings,
+  Shield,
   Sun,
   Users,
+  Workflow,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
@@ -33,11 +34,9 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
-  const { homestead, me, types, navigate } = useHomestead();
-  const [cmdApps, setCmdApps] = useState<any[]>([]);
+  const { homestead, types, navigate } = useHomestead();
   const [cmdQuery, setCmdQuery] = useState("");
   const [searchHits, setSearchHits] = useState<any[]>([]);
-  const isAdmin = me?.role === "admin";
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -56,13 +55,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       setSearchHits([]);
       return;
     }
-    api<{ results?: any[] }>("GET", "apps")
-      .then((res) => setCmdApps((res.results || []).filter((a) => a.has_pages && a.url)))
-      .catch(() => setCmdApps([]));
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
     const q = cmdQuery.trim();
     if (q.length < 2) {
       setSearchHits([]);
@@ -84,21 +76,17 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     };
   }, [open, cmdQuery]);
 
-  const dataCollections = types.filter((t) => t.name !== "people");
+  const dataCollections = types.filter((t) => t.name !== "users");
 
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange}>
       <CommandInput
         value={cmdQuery}
         onValueChange={setCmdQuery}
-        placeholder={
-          isAdmin
-            ? "Search household records, apps, or collections…"
-            : "Search household records or jump to an app…"
-        }
+        placeholder="Search records, collections, or jump to a section…"
       />
       <CommandList>
-        <CommandEmpty>No matching records, apps, or actions.</CommandEmpty>
+        <CommandEmpty>No matching records or sections.</CommandEmpty>
         {searchHits.length > 0 && (
           <>
             <CommandGroup heading="Matching records">
@@ -125,109 +113,36 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             <CommandSeparator />
           </>
         )}
-        {cmdApps.length > 0 && (
-          <>
-            <CommandGroup heading="Apps">
-              {cmdApps.map((a) => (
-                <CommandItem
-                  key={a.id}
-                  onSelect={() => {
-                    onOpenChange(false);
-                    window.location.assign(a.url);
-                  }}
-                >
-                  <LayoutGrid className="mr-2 size-4" />
-                  <span>{a.display_name || a.id}</span>
-                </CommandItem>
-              ))}
-            </CommandGroup>
-            <CommandSeparator />
-          </>
-        )}
 
         <CommandGroup heading="Navigate">
-          <CommandItem
-            onSelect={() => {
-              onOpenChange(false);
-              navigate("#/");
-            }}
-          >
-            <Home className="mr-2 size-4" />
-            Home Screen (Apps)
-          </CommandItem>
-          {isAdmin && (
-            <>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/admin");
-                }}
-              >
-                <LayoutDashboard className="mr-2 size-4" />
-                Home
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/apps");
-                }}
-              >
-                <LayoutGrid className="mr-2 size-4" />
-                Apps &amp; Registry
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/data");
-                }}
-              >
-                <Database className="mr-2 size-4" />
-                Data
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/people");
-                }}
-              >
-                <Users className="mr-2 size-4" />
-                People &amp; Invites
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/ai");
-                }}
-              >
-                <Bot className="mr-2 size-4" />
-                AI &amp; MCP
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/front-door");
-                }}
-              >
-                <DoorOpen className="mr-2 size-4" />
-                Remote Access
-              </CommandItem>
-              <CommandItem
-                onSelect={() => {
-                  onOpenChange(false);
-                  navigate("#/settings");
-                }}
-              >
-                <Settings className="mr-2 size-4" />
-                Settings
-              </CommandItem>
-            </>
-          )}
+          {[
+            { href: "#/data", label: "Data", icon: Database },
+            { href: "#/automation", label: "Hooks & Actions", icon: Workflow },
+            { href: "#/inbox", label: "Review Inbox", icon: Inbox },
+            { href: "#/access", label: "Access & Policy", icon: Shield },
+            { href: "#/tokens", label: "API Tokens", icon: KeyRound },
+            { href: "#/users", label: "Users & Auth", icon: Users },
+            { href: "#/ai", label: "AI & MCP", icon: Bot },
+            { href: "#/front-door", label: "Remote Access", icon: DoorOpen },
+            { href: "#/settings", label: "Settings", icon: Settings },
+          ].map(({ href, label, icon: Icon }) => (
+            <CommandItem
+              key={href}
+              onSelect={() => {
+                onOpenChange(false);
+                navigate(href);
+              }}
+            >
+              <Icon className="mr-2 size-4" />
+              {label}
+            </CommandItem>
+          ))}
         </CommandGroup>
 
-        {isAdmin && dataCollections.length > 0 && (
+        {dataCollections.length > 0 && (
           <>
             <CommandSeparator />
-            <CommandGroup heading="Your data">
+            <CommandGroup heading="Collections">
               {dataCollections.map((t) => (
                 <CommandItem
                   key={t.name}

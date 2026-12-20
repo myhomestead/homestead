@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap};
-use homestead_core::auth::{hash_secret, App, Role};
+use homestead_core::auth::{hash_secret, App};
 use homestead_core::{ids, Error, Principal, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -140,7 +140,6 @@ pub struct Hub {
     ceremonies: Mutex<HashMap<String, (Instant, Ceremony)>>,
     pub front_door: crate::frontdoor::FrontDoor,
     pub front_door_policy: crate::frontdoor_policy::PolicyState,
-    pub pairings: crate::pairing::DevicePairings,
     flat_hosts: std::sync::atomic::AtomicBool,
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
     changes_tx: tokio::sync::watch::Sender<i64>,
@@ -209,7 +208,6 @@ impl Hub {
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
             front_door_policy: Default::default(),
-            pairings: Default::default(),
             flat_hosts: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
             changes_tx,
@@ -262,14 +260,9 @@ impl Hub {
         }
     }
 
-    /// Lists collections visible on this instance (`people` + custom when the app platform
-    /// is active; `users` + custom for standalone Homebase).
+    /// Lists collections visible on this instance (`users` + custom collections).
     pub fn collections(&self) -> homestead_core::Result<Vec<homestead_core::Collection>> {
-        if self.has_apps() {
-            self.store.collections()
-        } else {
-            self.store.collections_for_homebase()
-        }
+        self.store.collections()
     }
 
     pub(crate) fn limiter_check(
@@ -748,14 +741,14 @@ impl FromRequestParts<AppState> for Auth {
     }
 }
 
-/// The person themself, or an admin.
-fn self_or_admin(who: &Principal, person_id: &str) -> Result<(), ApiError> {
-    match who {
-        Principal::Person { id, .. } if id == person_id => Ok(()),
-        _ if who.is_admin() => Ok(()),
-        _ => Err(ApiError(Error::PermissionDenied(
-            "only that person or an admin can do this".into(),
-        ))),
+/// The account itself (`users/{id}` or `superusers/{id}`), or an admin (superuser).
+fn self_or_admin(who: &Principal, account_path: &str) -> Result<(), ApiError> {
+    if who.is_admin() || who.path() == account_path {
+        Ok(())
+    } else {
+        Err(ApiError(Error::PermissionDenied(
+            "only that user or an admin can do this".into(),
+        )))
     }
 }
 
@@ -849,7 +842,6 @@ fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
         "setup_complete": !hub.store.needs_setup()? || has_superuser,
         "has_superuser": has_superuser,
         "remote_access": hub.store.setting("remote_access")?.unwrap_or_else(|| "local".into()),
-        "bundle_public_key": hub.store.bundle_public_key()?,
         "local_sign_in": hub.local_key.is_some(),
         "front_door": match crate::frontdoor::Settings::load(hub)? {
             Some(s) => {
@@ -996,65 +988,6 @@ pub async fn update_homestead(
     ok_json(homestead_json(&hub)?)
 }
 
-/// `GET /v1/homestead/onboarding-events`: active sessions & invite claim status (admins).
-pub async fn onboarding_events(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    ok_json(hub.store.onboarding_events()?)
-}
-
-/// `GET /v1/homestead/nav`: lightweight household branding, caller role, and
-/// launchable apps for the in-app navigation bar (`sdk/js/homestead.js`).
-/// Accepts both person sessions and app page tokens (which act for a person).
-pub async fn nav(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    headers: HeaderMap,
-) -> ApiResult {
-    let role = match &who {
-        Principal::Superuser { .. } => Role::Admin,
-        Principal::User { .. } => Role::Member,
-        Principal::Person { role, .. } => *role,
-        Principal::App {
-            person: Some((_, role)),
-            ..
-        } => *role,
-        Principal::Share { .. } => Role::Guest,
-        Principal::App { person: None, .. } => {
-            return Err(ApiError(Error::PermissionDenied(
-                "app tokens without a signed-in person cannot read household nav".into(),
-            )));
-        }
-    };
-    let mut apps = Vec::new();
-    if role != Role::Guest {
-        for a in hub.store.apps()? {
-            if a.version.is_some() {
-                let v = app_json(&hub, &a, false, &headers)?;
-                if v["has_pages"].as_bool().unwrap_or(false) {
-                    apps.push(json!({
-                        "id": a.id,
-                        "display_name": a.display_name,
-                        "url": v["url"],
-                        "description": v.get("description").cloned().unwrap_or(Value::Null),
-                    }));
-                }
-            }
-        }
-    }
-    let role_str = match role {
-        Role::Admin => "admin",
-        Role::Member => "member",
-        Role::Guest => "guest",
-    };
-    ok_json(json!({
-        "display_name": hub.store.setting("homestead_name")?,
-        "emblem": hub.store.homestead_emblem()?,
-        "accent_color": hub.store.homestead_accent_color()?,
-        "role": role_str,
-        "apps": apps,
-    }))
-}
-
 /// `GET /v1/homestead/stats`: counts for the overview (admins).
 pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     who.require_admin()?;
@@ -1066,71 +999,8 @@ pub async fn stats(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
         "collections": collections,
         "apps": hub.store.apps()?.len(),
         "open_proposals": hub.store.count_pending_proposals(&who).unwrap_or(0),
-        "pending_app_approvals": 0,
         "files": hub.store.blobs(None, 1000)?.len(),
-        "sample_data_count": homestead_core::seed::sample_data_count(&hub.store).unwrap_or(0),
     }))
-}
-
-/// `POST /v1/homestead:seedSampleData`: seeds sample items for installed starter apps (admins).
-pub async fn seed_sample_data(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    let created = homestead_core::seed::seed_starter_samples(&hub.store, &who.path())?;
-    ok_json(json!({
-        "created": created,
-        "count": created.len(),
-    }))
-}
-
-/// `POST /v1/homestead:clearSampleData`: removes tracked starter sample items (admins).
-pub async fn clear_sample_data(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    let cleared = homestead_core::seed::clear_starter_samples(&hub.store, &who.path())?;
-    ok_json(json!({
-        "cleared": cleared,
-    }))
-}
-
-/// `GET /v1/homestead:connectCode`: QR code for opening this Homestead on a phone.
-pub async fn connect_code(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    if !matches!(who, Principal::Person { .. }) {
-        return Err(ApiError(Error::PermissionDenied(
-            "sign in to your Homestead first".into(),
-        )));
-    }
-    let url = hub.origin().to_string();
-    let reachable = url.starts_with("https://");
-    let code = qrcode::QrCode::new(url.as_bytes())
-        .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-    let svg = code
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(220, 220)
-        .quiet_zone(true)
-        .build();
-    let mut out = json!({"url": url, "phones_can_reach": reachable, "svg": svg});
-    if let Some(lan_url) = hub.lan_origin() {
-        out["lan_url"] = lan_url.clone().into();
-        if let Ok(lan_code) = qrcode::QrCode::new(lan_url.as_bytes()) {
-            let lan_svg = lan_code
-                .render::<qrcode::render::svg::Color>()
-                .min_dimensions(220, 220)
-                .quiet_zone(true)
-                .build();
-            out["lan_svg"] = lan_svg.into();
-        }
-    }
-    if let Some(lan_ip_url) = hub.lan_ip_origin() {
-        out["lan_ip_url"] = lan_ip_url.clone().into();
-        if let Ok(lan_code) = qrcode::QrCode::new(lan_ip_url.as_bytes()) {
-            let lan_svg = lan_code
-                .render::<qrcode::render::svg::Color>()
-                .min_dimensions(220, 220)
-                .quiet_zone(true)
-                .build();
-            out["lan_ip_svg"] = lan_svg.into();
-        }
-    }
-    ok_json(out)
 }
 
 /// `POST /v1/sessions:localSignIn {key, person}`: the desktop app, on the
@@ -1153,46 +1023,44 @@ fn local_sign_in(hub: &Hub, peer_is_loopback: bool, body: &Value) -> ApiResult {
             "that key isn't right".into(),
         )));
     }
-    // Without a person, the first admin.
-    let person = match body.get("person").and_then(Value::as_str) {
-        Some(p) => p.to_string(),
+    // Without a requested account, sign in the first superuser.
+    let account = match body
+        .get("user")
+        .or_else(|| body.get("person"))
+        .and_then(Value::as_str)
+    {
+        Some(p) => {
+            if p.starts_with("superusers/") {
+                p.to_string()
+            } else {
+                format!("superusers/{}", p.strip_prefix("people/").unwrap_or(p))
+            }
+        }
         None => hub
             .store
-            .list(
-                "people",
-                &homestead_core::ListParams {
-                    filter: Some(r#"role == "admin""#.into()),
-                    order_by: Some("create_time".into()),
-                    max_page_size: Some(1),
-                    ..Default::default()
-                },
-            )?
-            .results
-            .first()
-            .map(|r| r.id.clone())
+            .list_superusers()?
+            .into_iter()
+            .next()
+            .map(|su| su.path)
             .ok_or_else(|| {
                 ApiError(Error::FailedPrecondition(
                     "set up your Homestead first".into(),
                 ))
             })?,
     };
-    let pid = person.strip_prefix("people/").unwrap_or(&person);
-    let record = hub.store.get("people", pid)?;
-    if record.data.get("role").and_then(Value::as_str) != Some("admin")
-        || record.delete_time.is_some()
-    {
+    let Some(su_id) = account.strip_prefix("superusers/") else {
         return Err(ApiError(Error::PermissionDenied(
             "local sign-in is for admins".into(),
         )));
-    }
-    let session = hub
-        .store
-        .start_session(&format!("people/{pid}"), Some("This computer"))?;
-    hub.store.log_auth(
-        &format!("people/{pid}"),
-        "session.start_local",
-        &format!("people/{pid}"),
-    )?;
+    };
+    hub.store.get_superuser(su_id).map_err(|_| {
+        ApiError(Error::PermissionDenied(
+            "local sign-in is for admins".into(),
+        ))
+    })?;
+    let session = hub.store.start_session(&account, Some("This computer"))?;
+    hub.store
+        .log_auth(&account, "session.start_local", &account)?;
     let token = session.token.clone();
     with_cookie(
         hub,
@@ -1213,6 +1081,7 @@ pub async fn get_session(
         )));
     }
     let who = require(&hub, &headers)?;
+    let actor = hub.store.actor_context(&who)?;
     let body = match &who {
         Principal::Superuser { id, email } => {
             let mut v = json!({
@@ -1221,10 +1090,16 @@ pub async fn get_session(
                 "is_superuser": true,
                 "role": "admin",
                 "email": email,
+                "groups": actor.groups,
                 "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
             });
             if let Ok(su) = hub.store.get_superuser(id) {
                 v["display_name"] = su.display_name.into();
+            }
+            if let Some(until) =
+                raw_token(&headers).and_then(|t| hub.front_door_policy.step_up_until(t))
+            {
+                v["step_up_until"] = until.into();
             }
             v
         }
@@ -1233,23 +1108,12 @@ pub async fn get_session(
                 "principal": who.path(),
                 "kind": "user",
                 "is_superuser": false,
+                "role": "user",
                 "email": email,
+                "groups": actor.groups,
                 "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
             });
             if let Ok(rec) = hub.store.get("users", id) {
-                if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
-                    v["display_name"] = name.into();
-                }
-            }
-            v
-        }
-        Principal::Person { id, role } => {
-            let mut v = json!({
-                "principal": who.path(),
-                "role": role,
-                "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
-            });
-            if let Ok(rec) = hub.store.get("people", id) {
                 if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
                     v["display_name"] = name.into();
                 }
@@ -1264,33 +1128,28 @@ pub async fn get_session(
         Principal::App {
             scopes,
             extensions,
-            person,
+            user,
             ..
         } => {
             let mut v = json!({
                 "principal": who.path(),
                 "scopes": scopes,
                 "extensions": extensions,
-                "acting_for": person.as_ref().map(|(p, _)| format!("people/{p}")),
+                "acting_for": user.as_ref().map(|u| u.path.clone()),
             });
-            if let Some((pid, role)) = person {
-                v["acting_for_role"] = json!(role);
-                if let Ok(rec) = hub.store.get("people", pid) {
-                    if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
-                        v["acting_for_display_name"] = name.into();
-                    }
+            if let Some(u) = user {
+                v["acting_for_role"] = json!(if u.is_superuser { "admin" } else { "user" });
+                if let Ok(Some(name)) = hub.store.account_display_name(&u.path) {
+                    v["acting_for_display_name"] = name.into();
                 }
             }
             v
-        }
-        Principal::Share { share, .. } => {
-            json!({"principal": who.path(), "share": format!("shares/{share}")})
         }
     };
     ok_json(body)
 }
 
-/// Collection-level custom methods: `homestead:setup` and `sessions:*`.
+/// Collection-level custom methods: `sessions:*`.
 pub(crate) fn collection_method(
     hub: &Hub,
     headers: &HeaderMap,
@@ -1301,10 +1160,11 @@ pub(crate) fn collection_method(
     let ip = client_ip(headers);
     let via_front_door = headers.get("x-homestead-via-front-door").is_some();
     match (collection, method) {
-        ("homestead", "setup") => setup(hub, ip, &body),
         ("sessions", "startPasskeySignIn") => {
             let person = body
-                .get("person")
+                .get("principal")
+                .or_else(|| body.get("user"))
+                .or_else(|| body.get("person"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1441,11 +1301,11 @@ pub(crate) fn collection_method(
         }
         ("sessions", "startStepUp") => {
             let who = require(hub, headers)?;
-            let Principal::Person { .. } = who else {
+            if !matches!(who, Principal::Superuser { .. } | Principal::User { .. }) {
                 return Err(ApiError(Error::PermissionDenied(
-                    "only signed-in people can confirm with a passkey".into(),
+                    "only signed-in humans can confirm with a passkey".into(),
                 )));
-            };
+            }
             let raw = raw_token(headers)
                 .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?;
             let person = who.path();
@@ -1538,95 +1398,34 @@ pub(crate) fn collection_method(
     }
 }
 
-fn setup(hub: &Hub, client_ip: &str, body: &Value) -> ApiResult {
-    hub.limiter
-        .check(&format!("setup:{client_ip}"), 10, TEN_MINUTES)?;
-    hub.limiter.check("setup-global", 100, TEN_MINUTES)?;
-    let code = field(body, "setup_code")?;
-    {
-        let guard = hub.setup_code.lock().expect("setup lock");
-        match guard.as_deref() {
-            Some(expected) if hash_secret(expected) == hash_secret(code) => {}
-            _ => {
-                return Err(ApiError(Error::PermissionDenied(
-                    "that setup code isn't right".into(),
-                )))
-            }
-        }
-    }
-    let homestead_name = body
-        .get("homestead_name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Homestead");
-    let next_emblem = match body.get("emblem") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let raw = v
-                .as_str()
-                .ok_or_else(|| ApiError(Error::invalid("emblem must be a string")))?;
-            Some(homestead_core::validate_emblem(raw)?)
-        }
-    };
-    let next_accent = match body.get("accent_color") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let raw = v
-                .as_str()
-                .ok_or_else(|| ApiError(Error::invalid("accent_color must be a string")))?;
-            Some(homestead_core::validate_accent_color(raw)?)
-        }
-    };
-    let token = hub.store.complete_setup(
-        homestead_name,
-        field(body, "admin_id")?,
-        field(body, "display_name")?,
-    )?;
-    if let Some(emblem) = next_emblem {
-        hub.store.put_setting("homestead_emblem", emblem)?;
-    }
-    if let Some(accent) = next_accent {
-        hub.store.put_setting("homestead_accent_color", accent)?;
-    }
-    *hub.setup_code.lock().expect("setup lock") = None;
-    hub.store
-        .log_auth("setup", "homestead.setup", &token.principal)?;
-    if wants_cookie(body) {
-        let t = token.token.clone();
-        return with_cookie(hub, &token, Some(&t), homestead_core::auth::SESSION_SECONDS);
-    }
-    ok_json(token)
-}
-
-/// `people/{id}:{method}`.
-pub(crate) fn person_method(
+/// `{users|superusers}/{id}:{method}` passkey and access-revocation methods.
+pub(crate) fn account_method(
     hub: &Hub,
     who: &Principal,
-    id: &str,
+    account_path: &str,
     method: &str,
-    body: Value,
+    body: &Value,
 ) -> ApiResult {
-    let person = format!("people/{id}");
+    let (_, id) = homestead_core::auth::validate_account_path(account_path)?;
     match method {
         "startPasskeyRegistration" => {
-            self_or_admin(who, id)?;
-            let record = hub.store.get("people", id)?;
-            let shown = record
-                .data
-                .get("display_name")
-                .and_then(Value::as_str)
-                .unwrap_or(id)
-                .to_string();
-            let exclude: Vec<_> = stored_passkeys(hub, &person)?
+            self_or_admin(who, account_path)?;
+            if !hub.store.account_active(account_path)? {
+                return Err(ApiError(Error::NotFound(format!("{account_path} not found"))));
+            }
+            let shown = hub
+                .store
+                .account_display_name(account_path)?
+                .unwrap_or_else(|| id.to_string());
+            let exclude: Vec<_> = stored_passkeys(hub, account_path)?
                 .iter()
                 .map(|(_, pk)| pk.cred_id().clone())
                 .collect();
             let (options, state) = hub
                 .webauthn()
                 .start_passkey_registration(
-                    user_uuid(hub, &person)?,
-                    id,
+                    user_uuid(hub, account_path)?,
+                    account_path,
                     &shown,
                     Some(exclude).filter(|e| !e.is_empty()),
                 )
@@ -1637,47 +1436,49 @@ pub(crate) fn person_method(
                 .unwrap_or("Passkey")
                 .to_string();
             let ceremony_id = hub.start_ceremony(Ceremony::Register {
-                person,
+                person: account_path.to_string(),
                 display_name,
                 state,
             });
             ok_json(json!({"ceremony_id": ceremony_id, "options": options}))
         }
         "finishPasskeyRegistration" => {
-            self_or_admin(who, id)?;
+            self_or_admin(who, account_path)?;
             let Ceremony::Register {
                 person: started_for,
                 display_name,
                 state,
-            } = hub.take_ceremony(field(&body, "ceremony_id")?)?
+            } = hub.take_ceremony(field(body, "ceremony_id")?)?
             else {
                 return Err(ApiError(Error::invalid(
                     "that request wasn't a passkey registration",
                 )));
             };
-            if started_for != person {
+            if started_for != account_path {
                 return Err(ApiError(Error::invalid(
                     "that request was for someone else",
                 )));
             }
-            let cred: RegisterPublicKeyCredential = credential(&body)?;
+            let cred: RegisterPublicKeyCredential = credential(body)?;
             let passkey = hub
                 .webauthn()
                 .finish_passkey_registration(&cred, &state)
                 .map_err(passkey_failed)?;
             let data = serde_json::to_string(&passkey)
                 .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            let added = hub.store.add_passkey(&person, &display_name, &data)?;
+            let added = hub.store.add_passkey(account_path, &display_name, &data)?;
             hub.store
                 .log_auth(&who.path(), "passkey.add", &added.path)?;
             ok_json(added)
         }
         "revokeAllAccess" => {
             who.require_admin()?;
-            hub.store.get("people", id)?;
-            hub.store.revoke_all_access(&person)?;
+            if !hub.store.account_active(account_path)? {
+                return Err(ApiError(Error::NotFound(format!("{account_path} not found"))));
+            }
+            hub.store.revoke_all_access(account_path)?;
             hub.store
-                .log_auth(&who.path(), "access.revoke_all", &person)?;
+                .log_auth(&who.path(), "access.revoke_all", account_path)?;
             ok_json(json!({}))
         }
         other => Err(ApiError(Error::NotFound(format!(
@@ -1686,104 +1487,21 @@ pub(crate) fn person_method(
     }
 }
 
-// Apps
+// API Clients & Scoped Tokens (`apps`)
 
-fn app_json(
-    hub: &Hub,
-    app: &App,
-    admin: bool,
-    headers: &HeaderMap,
-) -> Result<Value, ApiError> {
-    let manifest = hub.store.manifest(&app.id)?;
-    let has_pages = manifest.as_ref().and_then(|m| m.pages.as_ref()).is_some();
-    let description = manifest
-        .as_ref()
-        .map(|m| m.description.as_str())
-        .unwrap_or("");
-    let url = has_pages.then(|| format!("{}/", hub.app_origin_for_headers(&app.id, headers)));
-    if admin {
-        let mut out =
-            serde_json::to_value(app).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-        out["has_pages"] = has_pages.into();
-        if !description.is_empty() {
-            out["description"] = description.into();
-        }
-        if let Some(u) = url {
-            out["url"] = u.into();
-        }
-        if let Some(ref m) = manifest {
-            if !m.collections.is_empty() {
-                out["schema_version"] = m.schema_version.into();
-                out["collections"] = serde_json::to_value(&m.collections)
-                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            }
-        }
-        if let Some(ref m) = manifest {
-            if let Some(ref rf) = m.remixed_from {
-                out["remixed_from"] = serde_json::to_value(rf)
-                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            }
-        }
-        if app.version.is_some() {
-            if let Ok(status) = hub.store.app_disk_status(&app.id) {
-                out["disk_path"] = status.disk_path.clone().into();
-                out["disk_status"] = serde_json::to_value(&status)
-                    .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            }
-        }
-        Ok(out)
-    } else {
-        let mut out = json!({
-            "path": app.path,
-            "id": app.id,
-            "display_name": app.display_name,
-            "has_pages": has_pages,
-        });
-        if !description.is_empty() {
-            out["description"] = description.into();
-        }
-        if let Some(u) = url {
-            out["url"] = u.into();
-        }
-        Ok(out)
-    }
+fn app_json(app: &App) -> Result<Value, ApiError> {
+    serde_json::to_value(app).map_err(|e| ApiError(Error::Internal(e.to_string())))
 }
 
-pub async fn list_apps(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    headers: HeaderMap,
-) -> ApiResult {
-    if who.is_admin() {
-        let results: Vec<Value> = hub
-            .store
-            .apps()?
-            .iter()
-            .map(|a| app_json(&hub, a, true, &headers))
-            .collect::<Result<_, _>>()?;
-        return ok_json(json!({"results": results}));
-    }
-    if matches!(
-        who,
-        Principal::Person {
-            role: Role::Member,
-            ..
-        }
-    ) {
-        let mut results = Vec::new();
-        for a in hub.store.apps()? {
-            if a.version.is_some() {
-                let v = app_json(&hub, &a, false, &headers)?;
-                if v["has_pages"].as_bool().unwrap_or(false) {
-                    results.push(v);
-                }
-            }
-        }
-        return ok_json(json!({"results": results}));
-    }
-    Err(ApiError(Error::PermissionDenied(
-        "only household members can list apps".into(),
-    )))
+pub async fn list_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    who.require_admin()?;
+    let results: Vec<Value> = hub
+        .store
+        .apps()?
+        .iter()
+        .map(app_json)
+        .collect::<Result<_, _>>()?;
+    ok_json(json!({"results": results}))
 }
 
 #[derive(Deserialize)]
@@ -1816,102 +1534,13 @@ pub async fn create_app(
     ok_json(app)
 }
 
-#[derive(Deserialize)]
-pub struct AuthorizeQuery {
-    return_to: Option<String>,
-}
-
 pub async fn get_app(
     State(hub): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(q): Query<AuthorizeQuery>,
-) -> ApiResult {
-    if let Some((app_id, "authorizePage")) = id.split_once(':') {
-        let who = match require_read(&hub, &headers) {
-            Ok(who) => who,
-            Err(ApiError(Error::Unauthenticated(_))) if prefers_html_redirect(&headers) => {
-                ids::validate(app_id)?;
-                let return_path = safe_return_path(q.return_to.as_deref())?;
-                let next = format!(
-                    "/v1/apps/{app_id}:authorizePage?return_to={}",
-                    percent_encode(&return_path)
-                );
-                return sign_in_redirect(&hub, &next);
-            }
-            Err(e) => return Err(e),
-        };
-        return authorize_page(&hub, &who, app_id, q.return_to.as_deref(), &headers);
-    }
-    let who = require_read(&hub, &headers)?;
-    who.require_admin()?;
-    match id.split_once(':') {
-        None => ok_json(app_json(&hub, &hub.store.app(&id)?, true, &headers)?),
-        Some((id, "exportData")) => ok_json(hub.store.export_app_data(id)?),
-        Some((id, "bundle")) => {
-            use base64::Engine;
-            let app = hub.store.app(id)?;
-            let bundle = hub.store.app_bundle(id)?;
-            let mut files = serde_json::Map::new();
-            for (path, bytes) in bundle {
-                files.insert(
-                    path,
-                    base64::engine::general_purpose::STANDARD
-                        .encode(bytes)
-                        .into(),
-                );
-            }
-            ok_json(json!({
-                "id": app.id,
-                "display_name": app.display_name,
-                "version": app.version,
-                "files": files,
-            }))
-        }
-        Some((_, other)) => Err(ApiError(Error::NotFound(format!(
-            "no method named \"{other}\""
-        )))),
-    }
-}
-
-pub async fn list_app_versions(
-    State(hub): State<AppState>,
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
     who.require_admin()?;
-    ok_json(json!({"results": hub.store.app_versions(&id)?}))
-}
-
-/// `apps:previewInstall`: what an install would do, without doing it.
-pub async fn preview_install(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let files = homestead_core::app::decode_files(&crate::parse_json(&body)?)?;
-    ok_json(hub.store.preview_install(&files)?)
-}
-
-/// `apps:install`: installs or upgrades an app from a bundle (admins only).
-pub async fn install(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let body = crate::parse_json(&body)?;
-    let files = homestead_core::app::decode_files(&body)?;
-    let app = hub.store.install_app(&files, &who.path())?;
-    crate::pages::refresh_app_ide_files(&hub, &app.id);
-    hub.front_door.names_changed.notify_one();
-    hub.store.log_auth(
-        &who.path(),
-        "app.install",
-        &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
-    )?;
-    ok_json(app)
+    ok_json(app_json(&hub.store.app(&id)?)?)
 }
 
 pub async fn delete_app(
@@ -1924,42 +1553,6 @@ pub async fn delete_app(
     hub.store
         .log_auth(&who.path(), "app.delete", &format!("apps/{id}"))?;
     ok_json(json!({}))
-}
-
-pub fn authorize_page_action(
-    hub: &Hub,
-    who: &Principal,
-    id: &str,
-    method: &str,
-) -> std::result::Result<(), ApiError> {
-    let Principal::App {
-        id: app,
-        person: Some((_, role)),
-        ..
-    } = who
-    else {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "only an app's own page may call apps/{id}:{method}"
-        ))));
-    };
-    if app != id {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "{} can't call apps/{id}:{method}",
-            who.path()
-        ))));
-    }
-    if *role == Role::Guest {
-        return Err(ApiError(Error::PermissionDenied(
-            "guests can't use app pages".into(),
-        )));
-    }
-    hub.store.app(id)?;
-    if hub.store.manifest(id)?.is_none() {
-        return Err(ApiError(Error::PermissionDenied(format!(
-            "apps/{id} isn't an installed bundled app"
-        ))));
-    }
-    Ok(())
 }
 
 pub async fn app_method(
@@ -1980,75 +1573,6 @@ pub async fn app_method(
     who.require_admin()?;
     let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
-        Some((id, "previewSyncFromDisk")) => ok_json(hub.store.preview_sync_from_disk(id)?),
-        Some((id, "syncFromDisk")) => {
-            let app = hub.store.sync_from_disk(id, &who.path())?;
-            crate::pages::refresh_app_ide_files(&hub, &app.id);
-            hub.front_door.names_changed.notify_one();
-            hub.store.log_auth(
-                &who.path(),
-                "app.sync_from_disk",
-                &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
-            )?;
-            ok_json(app)
-        }
-        Some((id, "rollback")) => {
-            let app = hub.store.rollback_app(id, field(&body, "version")?)?;
-            crate::pages::refresh_app_ide_files(&hub, &app.id);
-            hub.store.log_auth(&who.path(), "app.rollback", &app.path)?;
-            ok_json(app)
-        }
-        Some((id, "previewLocal")) => {
-            homestead_core::ids::validate(id)?;
-            let dir = hub.store.app_dir(id);
-            if !dir.is_dir() || !dir.join("manifest.json").is_file() {
-                return Err(ApiError(Error::NotFound(format!(
-                    "no local app folder at {}",
-                    dir.display()
-                ))));
-            }
-            let files = homestead_core::app_disk::read_bundle_from_dir(&dir)?;
-            let preview = hub.store.preview_install(&files)?;
-            let mut val = serde_json::to_value(preview)
-                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            val["local_app_id"] = id.into();
-            val["disk_path"] = dir.to_string_lossy().as_ref().into();
-            ok_json(val)
-        }
-        Some((id, "installLocal")) => {
-            homestead_core::ids::validate(id)?;
-            let dir = hub.store.app_dir(id);
-            if !dir.is_dir() || !dir.join("manifest.json").is_file() {
-                return Err(ApiError(Error::NotFound(format!(
-                    "no local app folder at {}",
-                    dir.display()
-                ))));
-            }
-            let files = homestead_core::app_disk::read_bundle_from_dir(&dir)?;
-            let app = hub.store.install_app(&files, &who.path())?;
-            crate::pages::refresh_app_ide_files(&hub, &app.id);
-            hub.front_door.names_changed.notify_one();
-            hub.store
-                .log_auth(&who.path(), "app.install_local", &app.path)?;
-            ok_json(app)
-        }
-        Some((id, "uninstall")) => {
-            let delete_data = match body.get("data").and_then(Value::as_str).unwrap_or("keep") {
-                "keep" => false,
-                "delete" => true,
-                _ => {
-                    return Err(ApiError(Error::invalid(
-                        "data must be \"keep\" or \"delete\"",
-                    )))
-                }
-            };
-            let stripped = hub.store.uninstall_app(id, delete_data, &who.path())?;
-            crate::pages::refresh_workspace_metadata(&hub);
-            hub.front_door.names_changed.notify_one();
-            hub.store
-                .log_auth(&who.path(), "app.uninstall", &format!("apps/{id}"))?;
-            ok_json(json!({"records_cleaned": stripped}))
-        }
         Some((id, "issueToken")) => {
             let opts = crate::permissions::parse_issue_token_options(&body)?;
             let token = hub.store.issue_app_token_with_options(id, opts)?;
@@ -2094,316 +1618,181 @@ pub async fn app_method(
     }
 }
 
-fn invite_response_json(
-    hub: &Hub,
-    invite: &homestead_core::auth::Invite,
-    secret: &str,
-) -> Result<Value, ApiError> {
-    let mut out =
-        serde_json::to_value(invite).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-    let origin = hub.origin();
-    let link = format!("{origin}/i/{}#{}", invite.id, secret);
-    if let Ok(code) = qrcode::QrCode::new(link.as_bytes()) {
-        let svg = code
-            .render::<qrcode::render::svg::Color>()
-            .min_dimensions(200, 200)
-            .quiet_zone(true)
-            .build();
-        out["qr_svg"] = svg.into();
-    }
-    out["phones_can_reach"] = origin.starts_with("https://").into();
-    out["invite_link"] = link.into();
-    if let Some(lan_origin) = hub.lan_origin() {
-        let lan_link = format!("{lan_origin}/i/{}#{}", invite.id, secret);
-        out["lan_origin"] = lan_origin.into();
-        out["lan_invite_link"] = lan_link.clone().into();
-        if let Ok(code) = qrcode::QrCode::new(lan_link.as_bytes()) {
-            let svg = code
-                .render::<qrcode::render::svg::Color>()
-                .min_dimensions(200, 200)
-                .quiet_zone(true)
-                .build();
-            out["lan_qr_svg"] = svg.into();
-        }
-    }
-    if let Some(lan_ip_origin) = hub.lan_ip_origin() {
-        let lan_ip_link = format!("{lan_ip_origin}/i/{}#{}", invite.id, secret);
-        out["lan_ip_origin"] = lan_ip_origin.into();
-        out["lan_ip_invite_link"] = lan_ip_link.clone().into();
-        if let Ok(code) = qrcode::QrCode::new(lan_ip_link.as_bytes()) {
-            let svg = code
-                .render::<qrcode::render::svg::Color>()
-                .min_dimensions(200, 200)
-                .quiet_zone(true)
-                .build();
-            out["lan_ip_qr_svg"] = svg.into();
-        }
-    }
-    out["secret"] = secret.into();
-    Ok(out)
-}
+// Devices and passkeys (unified for `users/{id}` and `superusers/{id}`)
 
-// Invites
-
-pub async fn list_invites(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    ok_json(json!({"results": hub.store.invites()?}))
-}
-
-/// Makes an invite and returns its link. The link holds the secret after
-/// `#`, which browsers never send to a server, and it's shown only once.
-pub async fn create_invite(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let body = crate::parse_json(&body)?;
-    let person = field(&body, "person")?;
-    let max_devices = body.get("max_devices").and_then(Value::as_i64);
-    let (invite, secret) = hub.store.create_invite(person, max_devices)?;
-    if let Some(share) = body.get("share").and_then(Value::as_str) {
-        let sid = share
-            .strip_prefix("shares/")
-            .ok_or_else(|| ApiError(Error::invalid("share must look like shares/<id>")))?;
-        let s = hub.store.share(sid)?;
-        if !s.people.contains(&invite.person) {
-            return Err(ApiError(Error::invalid(format!(
-                "{share} isn't shared with {}",
-                invite.person
-            ))));
-        }
-        hub.store.set_invite_share(&invite.id, share)?;
-    }
-    hub.store
-        .log_auth(&who.path(), "invite.create", &invite.person)?;
-    ok_json(invite_response_json(&hub, &invite, &secret)?)
-}
-
-/// `GET /v1/examples`: lists the built-in starter apps embedded in the hub.
-pub async fn list_examples(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    if !matches!(who, Principal::Person { .. }) {
-        return Err(ApiError(Error::PermissionDenied(
-            "sign in to your Homestead first".into(),
-        )));
-    }
-    let installed: std::collections::HashSet<String> = hub
-        .store
-        .apps()?
-        .into_iter()
-        .filter(|a| a.version.is_some())
-        .map(|a| a.id)
-        .collect();
-    let mut results = Vec::new();
-    for &(app_id, file, content) in crate::examples::EXAMPLES {
-        if file != "manifest.json" {
-            continue;
-        }
-        let Ok(m) = serde_json::from_str::<Value>(content) else {
-            continue;
-        };
-        results.push(json!({
-            "id": app_id,
-            "display_name": m["display_name"],
-            "description": m["description"],
-            "version": m["version"],
-            "permissions": m["permissions"],
-            "installed": installed.contains(app_id),
-        }));
-    }
-    ok_json(json!({"results": results}))
-}
-
-/// `POST /v1/apps:installExample` `{"id": "grocery-list"}`: one-click install
-/// of a built-in starter app (admins only).
-pub async fn install_example(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let body = crate::parse_json(&body)?;
-    let id = field(&body, "id")?;
-    let mut files = std::collections::BTreeMap::new();
-    for &(app_id, file, content) in crate::examples::EXAMPLES {
-        if app_id == id {
-            files.insert(file.to_string(), content.as_bytes().to_vec());
-        }
-    }
-    if files.is_empty() {
-        return Err(ApiError(Error::NotFound(format!(
-            "no starter app named {id}"
-        ))));
-    }
-    let app = hub.store.install_app(&files, &who.path())?;
-    crate::pages::refresh_app_ide_files(&hub, &app.id);
-    hub.front_door.names_changed.notify_one();
-    hub.store.log_auth(
-        &who.path(),
-        "app.install",
-        &format!("{}@{}", app.path, app.version.clone().unwrap_or_default()),
-    )?;
-    ok_json(app)
-}
-
-/// `GET /v1/apps/local-discovered`: lists unregistered app folders in `<workspace>/apps/`.
-pub async fn list_local_discovered_apps(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    let results = hub.store.discover_local_apps()?;
-    ok_json(json!({ "results": results }))
-}
-
-/// `GET /v1/homestead/app-storage-settings`: active Homestead workspace folder and provisioned Agent Skills.
-pub async fn get_app_storage_settings(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    app_storage_settings_json(&hub)
-}
-
-fn app_storage_settings_json(hub: &Hub) -> ApiResult {
-    let workspace = hub.store.workspace_dir();
-    let apps = hub.store.apps_dir();
-    let default = hub.store.default_workspace_dir();
-    let saved = hub
-        .store
-        .setting(homestead_core::app_disk::APPS_DIR_SETTING)?
-        .filter(|s| !s.trim().is_empty());
-    let skills: Vec<&str> = homestead_core::skills::SKILLS.iter().map(|s| s.id).collect();
-    ok_json(json!({
-        "path": "homestead/app-storage-settings",
-        "folder": workspace.to_string_lossy(),
-        "workspace_dir": workspace.to_string_lossy(),
-        "apps_dir": apps.to_string_lossy(),
-        "default_folder": default.to_string_lossy(),
-        "is_custom": saved.is_some(),
-        "skills": skills,
-    }))
-}
-
-/// `PATCH /v1/homestead/app-storage-settings`: changes the live Apps folder (local admin only).
-pub async fn set_app_storage_settings(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    who.require_admin()?;
-    let body = crate::parse_json(&body)?;
-    if let Some(v) = body.get("folder") {
-        let raw = if v.is_null() {
-            ""
-        } else {
-            v.as_str()
-                .ok_or_else(|| ApiError(Error::invalid("folder must be a string")))?
-        };
-        hub.store.set_apps_dir(Some(raw))?;
-        crate::pages::refresh_all_app_ide_files(&hub);
-        hub.store.log_auth(
-            &who.path(),
-            "app_storage_settings.update",
-            "homestead/app-storage-settings",
-        )?;
-    }
-    app_storage_settings_json(&hub)
-}
-
-pub async fn revoke_invite(
+pub async fn list_user_devices(
     State(hub): State<AppState>,
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    who.require_admin()?;
-    hub.store.revoke_invite(&id)?;
+    let account = format!("users/{id}");
+    self_or_admin(&who, &account)?;
+    ok_json(json!({"results": hub.store.devices(&account)?}))
+}
+
+pub async fn remove_user_device(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path((uid, id)): Path<(String, String)>,
+) -> ApiResult {
+    let account = format!("users/{uid}");
+    self_or_admin(&who, &account)?;
+    hub.store.remove_device(&account, &id)?;
     hub.store
-        .log_auth(&who.path(), "invite.revoke", &format!("invites/{id}"))?;
+        .log_auth(&who.path(), "device.remove", &format!("{account}/devices/{id}"))?;
     ok_json(json!({}))
 }
 
-/// `invites/{id}:claim`, called by the guest's device with no sign-in.
-pub async fn invite_method(
-    State(hub): State<AppState>,
-    Path(id_method): Path<String>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    let body = crate::parse_json(&body)?;
-    match id_method.split_once(':') {
-        Some((id, "claim")) => {
-            let ip = client_ip(&headers);
-            hub.limiter
-                .check(&format!("claim:{ip}:{id}"), 10, TEN_MINUTES)?;
-            hub.limiter
-                .check(&format!("claim-global:{id}"), 100, TEN_MINUTES)?;
-            let token = hub.store.claim_invite(
-                id,
-                field(&body, "secret")?,
-                body.get("device_name").and_then(Value::as_str),
-            )?;
-            hub.store
-                .log_auth(&token.principal, "invite.claim", &format!("invites/{id}"))?;
-            let mut out = serde_json::to_value(&token)
-                .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
-            if let Some(share) = hub.store.invite_share(id)? {
-                out["share"] = share.into();
-            }
-            if wants_cookie(&body) {
-                let t = token.token.clone();
-                return with_cookie(&hub, &out, Some(&t), homestead_core::auth::DEVICE_SECONDS);
-            }
-            ok_json(out)
-        }
-        _ => Err(ApiError(Error::NotFound(format!(
-            "no method at invites/{id_method}"
-        )))),
-    }
-}
-
-// Devices and passkeys
-
-pub async fn list_devices(
+pub async fn list_superuser_devices(
     State(hub): State<AppState>,
     Auth(who): Auth,
-    Path(person): Path<String>,
+    Path(id): Path<String>,
 ) -> ApiResult {
-    self_or_admin(&who, &person)?;
-    ok_json(json!({"results": hub.store.devices(&format!("people/{person}"))?}))
+    let account = format!("superusers/{id}");
+    self_or_admin(&who, &account)?;
+    ok_json(json!({"results": hub.store.devices(&account)?}))
 }
 
-pub async fn remove_device(
+pub async fn remove_superuser_device(
     State(hub): State<AppState>,
     Auth(who): Auth,
-    Path((person, id)): Path<(String, String)>,
+    Path((su_id, id)): Path<(String, String)>,
 ) -> ApiResult {
-    self_or_admin(&who, &person)?;
-    hub.store.remove_device(&format!("people/{person}"), &id)?;
-    hub.store.log_auth(
-        &who.path(),
-        "device.remove",
-        &format!("people/{person}/devices/{id}"),
-    )?;
+    let account = format!("superusers/{su_id}");
+    self_or_admin(&who, &account)?;
+    hub.store.remove_device(&account, &id)?;
+    hub.store
+        .log_auth(&who.path(), "device.remove", &format!("{account}/devices/{id}"))?;
     ok_json(json!({}))
 }
 
-pub async fn list_passkeys(
+pub async fn list_user_passkeys(
     State(hub): State<AppState>,
     Auth(who): Auth,
-    Path(person): Path<String>,
+    Path(id): Path<String>,
 ) -> ApiResult {
-    self_or_admin(&who, &person)?;
-    ok_json(json!({"results": hub.store.passkeys(&format!("people/{person}"))?}))
+    let account = format!("users/{id}");
+    self_or_admin(&who, &account)?;
+    ok_json(json!({"results": hub.store.passkeys(&account)?}))
 }
 
-pub async fn delete_passkey(
+pub async fn delete_user_passkey(
     State(hub): State<AppState>,
     Auth(who): Auth,
-    Path((person, id)): Path<(String, String)>,
+    Path((uid, id)): Path<(String, String)>,
 ) -> ApiResult {
-    self_or_admin(&who, &person)?;
-    hub.store.delete_passkey(&format!("people/{person}"), &id)?;
+    let account = format!("users/{uid}");
+    self_or_admin(&who, &account)?;
+    hub.store.delete_passkey(&account, &id)?;
     hub.store.log_auth(
         &who.path(),
         "passkey.remove",
-        &format!("people/{person}/passkeys/{id}"),
+        &format!("{account}/passkeys/{id}"),
     )?;
     ok_json(json!({}))
+}
+
+pub async fn list_superuser_passkeys(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let account = format!("superusers/{id}");
+    self_or_admin(&who, &account)?;
+    ok_json(json!({"results": hub.store.passkeys(&account)?}))
+}
+
+pub async fn delete_superuser_passkey(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path((su_id, id)): Path<(String, String)>,
+) -> ApiResult {
+    let account = format!("superusers/{su_id}");
+    self_or_admin(&who, &account)?;
+    hub.store.delete_passkey(&account, &id)?;
+    hub.store.log_auth(
+        &who.path(),
+        "passkey.remove",
+        &format!("{account}/passkeys/{id}"),
+    )?;
+    ok_json(json!({}))
+}
+
+/// `GET /v1/auth/passkeys` — lists passkeys for the currently signed-in account.
+pub async fn list_my_passkeys(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    if !matches!(who, Principal::Superuser { .. } | Principal::User { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "sign in as a user or superuser to manage passkeys".into(),
+        )));
+    }
+    ok_json(json!({"results": hub.store.passkeys(&who.path())?}))
+}
+
+/// `DELETE /v1/auth/passkeys/{id}` — removes a passkey for the currently signed-in account.
+pub async fn delete_my_passkey(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    if !matches!(who, Principal::Superuser { .. } | Principal::User { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "sign in as a user or superuser to manage passkeys".into(),
+        )));
+    }
+    let account = who.path();
+    hub.store.delete_passkey(&account, &id)?;
+    hub.store.log_auth(
+        &account,
+        "passkey.remove",
+        &format!("{account}/passkeys/{id}"),
+    )?;
+    ok_json(json!({}))
+}
+
+/// `POST /v1/auth/passkeys:startRegistration`
+pub async fn start_my_passkey_registration(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    if !matches!(who, Principal::Superuser { .. } | Principal::User { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "sign in as a user or superuser to register a passkey".into(),
+        )));
+    }
+    let body = if body.is_empty() {
+        json!({})
+    } else {
+        crate::parse_json(&body)?
+    };
+    let target = body
+        .get("principal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| who.path());
+    account_method(&hub, &who, &target, "startPasskeyRegistration", &body)
+}
+
+/// `POST /v1/auth/passkeys:finishRegistration`
+pub async fn finish_my_passkey_registration(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    if !matches!(who, Principal::Superuser { .. } | Principal::User { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "sign in as a user or superuser to register a passkey".into(),
+        )));
+    }
+    let body = crate::parse_json(&body)?;
+    let target = body
+        .get("principal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| who.path());
+    account_method(&hub, &who, &target, "finishPasskeyRegistration", &body)
 }
 
 #[derive(Deserialize)]
@@ -2423,23 +1812,6 @@ pub async fn list_auth_events(
         .store
         .auth_events(q.target.as_deref(), q.max_page_size.unwrap_or(100))?;
     ok_json(json!({"results": events}))
-}
-
-/// Only paths on the same origin, like `/index.html?x=1`.
-pub(crate) fn safe_return_path(path: Option<&str>) -> Result<String, ApiError> {
-    let path = path.unwrap_or("/");
-    let ok = path.starts_with('/')
-        && !path.starts_with("//")
-        && !path.contains('\\')
-        && !path.contains('#')
-        && path.chars().all(|c| c.is_ascii_graphic());
-    if ok {
-        Ok(path.to_string())
-    } else {
-        Err(ApiError(Error::invalid(
-            "return_to must be a path like /index.html",
-        )))
-    }
 }
 
 pub fn redirect(location: &str) -> ApiResult {
@@ -2527,84 +1899,4 @@ pub fn app_entry_url(
     } else {
         format!("{origin}{normalized}#homestead_token={token}")
     }
-}
-
-/// `GET /v1/apps/{id}:authorizePage?return_to=/path`: an app page sends a
-/// signed-in household member here; the hub sends them back to the app's
-/// origin with a page token after `#`, acting as the app for that person.
-fn authorize_page(
-    hub: &Hub,
-    who: &Principal,
-    app_id: &str,
-    return_to: Option<&str>,
-    headers: &HeaderMap,
-) -> ApiResult {
-    let Principal::Person { id, role } = who else {
-        return Err(ApiError(Error::PermissionDenied(
-            "sign in to your Homestead first".into(),
-        )));
-    };
-    if *role == Role::Guest {
-        return Err(ApiError(Error::PermissionDenied(
-            "guests can only open shared pages".into(),
-        )));
-    }
-    let path = safe_return_path(return_to)?;
-    if hub.store.manifest(app_id)?.and_then(|m| m.pages).is_none() {
-        return Err(ApiError(Error::NotFound(format!(
-            "apps/{app_id} has no pages"
-        ))));
-    }
-    let token = hub
-        .store
-        .issue_page_token(app_id, &format!("people/{id}"))?;
-    redirect(&app_entry_url(
-        hub,
-        headers,
-        app_id,
-        &path,
-        &token.token,
-        homestead_core::Store::PAGE_SECONDS as u64,
-    ))
-}
-
-/// The app itself (its token or a page acting for a non-guest person) or an admin.
-fn require_app_or_admin(_hub: &Hub, who: &Principal, app_id: &str) -> Result<(), ApiError> {
-    if who.is_admin() {
-        return Ok(());
-    }
-    match who {
-        Principal::App { id, person, .. } if id == app_id => {
-            if matches!(person, Some((_, homestead_core::Role::Guest))) {
-                return Err(ApiError(Error::PermissionDenied(
-                    "guests can't access app state".into(),
-                )));
-            }
-            Ok(())
-        }
-        _ => Ok(who.require_admin()?),
-    }
-}
-
-/// `GET /v1/apps/{id}/state`: the app's own small JSON state.
-pub async fn get_app_state(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path(id): Path<String>,
-) -> ApiResult {
-    require_app_or_admin(&hub, &who, &id)?;
-    ok_json(hub.store.app_state(&id)?)
-}
-
-/// `PATCH /v1/apps/{id}/state`: JSON Merge Patch on `values`.
-pub async fn patch_app_state(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path(id): Path<String>,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    require_app_or_admin(&hub, &who, &id)?;
-    let body = crate::parse_json(&body)?;
-    let patch = body.get("values").cloned().unwrap_or(Value::Null);
-    ok_json(hub.store.patch_app_state(&id, &patch)?)
 }

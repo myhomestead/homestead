@@ -3,6 +3,7 @@ import {
   Ban,
   Check,
   Copy,
+  Fingerprint,
   KeyRound,
   LogOut,
   Plus,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { registerPasskey } from "@/lib/webauthn";
 import { useHomestead } from "../context/HomesteadContext";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -78,14 +80,26 @@ interface OAuthProviderRecord {
   enabled: boolean;
 }
 
+interface PasskeyRecord {
+  id: string;
+  display_name?: string;
+  create_time?: string;
+  last_used_time?: string;
+}
+
 export function UsersAuthView() {
   const { me } = useHomestead();
   const isSuperuser = Boolean(me?.is_superuser);
+  const passkeysOk = Boolean(
+    typeof window !== "undefined" && window.isSecureContext && window.PublicKeyCredential,
+  );
 
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [superusers, setSuperusers] = useState<SuperuserRecord[]>([]);
   const [oauthProviders, setOauthProviders] = useState<OAuthProviderRecord[]>([]);
   const [settings, setSettings] = useState<AuthSettings | null>(null);
+  const [myPasskeys, setMyPasskeys] = useState<PasskeyRecord[]>([]);
+  const [addingPasskey, setAddingPasskey] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -135,8 +149,12 @@ export function UsersAuthView() {
     setLoading(true);
     setError("");
     try {
-      const usersRes = await api<{ results?: UserRecord[] }>("GET", "users?max_page_size=200");
+      const [usersRes, pkRes] = await Promise.all([
+        api<{ results?: UserRecord[] }>("GET", "users?max_page_size=200"),
+        api<{ results?: PasskeyRecord[] }>("GET", "auth/passkeys").catch(() => ({ results: [] })),
+      ]);
       setUsers(usersRes.results || []);
+      setMyPasskeys(pkRes.results || []);
       if (isSuperuser) {
         const [suRes, cfgRes, opRes] = await Promise.all([
           api<{ results?: SuperuserRecord[] }>("GET", "superusers"),
@@ -177,7 +195,7 @@ export function UsersAuthView() {
       };
       if (newUserEmail.trim()) body.email = newUserEmail.trim();
       if (newUserPassword) body.password = newUserPassword;
-      await api("POST", "users", body);
+      await api<UserRecord>("POST", "users", body);
       toast.success("User created");
       setCreateUserOpen(false);
       setNewUserEmail("");
@@ -188,6 +206,29 @@ export function UsersAuthView() {
       toast.error(err?.message || "Could not create user");
     } finally {
       setCreatingUser(false);
+    }
+  };
+
+  const handleAddPasskey = async () => {
+    setAddingPasskey(true);
+    try {
+      await registerPasskey();
+      toast.success("Passkey saved on this device");
+      await loadAll();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not register passkey");
+    } finally {
+      setAddingPasskey(false);
+    }
+  };
+
+  const handleDeletePasskey = async (id: string) => {
+    try {
+      await api("DELETE", `auth/passkeys/${encodeURIComponent(id)}`);
+      toast.success("Passkey removed");
+      await loadAll();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not remove passkey");
     }
   };
 
@@ -433,7 +474,7 @@ export function UsersAuthView() {
                 <Card key={u.id}>
                   <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4">
                     <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium">{u.display_name}</span>
                         <code className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
                           {u.path}
@@ -809,6 +850,66 @@ export function UsersAuthView() {
                     </Button>
                   </div>
                 </form>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <Fingerprint className="size-4 text-primary" />
+                    Your Passkeys
+                  </CardTitle>
+                  <CardDescription>
+                    Optional Face ID, Touch ID, or hardware security keys for {me?.principal}.
+                  </CardDescription>
+                </div>
+                {passkeysOk && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={addingPasskey}
+                    onClick={handleAddPasskey}
+                  >
+                    <Plus className="mr-1.5 size-3.5" />
+                    {addingPasskey ? "Saving…" : "Add passkey"}
+                  </Button>
+                )}
+              </CardHeader>
+              <CardContent>
+                {myPasskeys.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    No passkeys registered for this account yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {myPasskeys.map((pk) => (
+                      <div
+                        key={pk.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm"
+                      >
+                        <div>
+                          <div className="font-medium">{pk.display_name || "Passkey"}</div>
+                          <div className="text-xs text-muted-foreground">
+                            {pk.last_used_time
+                              ? `Last used ${pk.last_used_time}`
+                              : pk.create_time
+                                ? `Added ${pk.create_time}`
+                                : pk.id}
+                          </div>
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleDeletePasskey(pk.id)}
+                        >
+                          <Trash2 className="mr-1 size-3.5" />
+                          Remove
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </CardContent>
             </Card>
           </TabsContent>

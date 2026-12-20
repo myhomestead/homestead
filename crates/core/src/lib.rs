@@ -11,15 +11,12 @@
 
 pub mod access;
 pub mod ai;
-pub mod app;
-pub mod app_disk;
 pub mod auth;
 pub mod auth_v2;
 pub mod backup;
 pub mod blob;
 pub mod device_flow;
 pub mod error;
-pub mod examples;
 pub mod feed;
 pub mod filter;
 pub mod grants;
@@ -32,13 +29,8 @@ pub mod oauth_providers;
 pub mod operations;
 pub mod policy;
 pub mod proposals;
-pub mod registry;
 pub mod schema;
 pub mod search;
-pub mod seed;
-pub mod share;
-pub mod skills;
-pub mod steward;
 pub mod store;
 pub mod timefmt;
 
@@ -47,11 +39,9 @@ pub use ai::{
     AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,
     CloudProviderConfig, LocalProviderConfig, TierAssignment, TierMap,
 };
-pub use app_disk::AppDiskStatus;
 pub use auth::{
-    validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,
-    IssueTokenOptions, IssuedToken, OnboardingEvents, OnboardingInvite, OnboardingSession,
-    Passkey, Principal, Role, ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR,
+    validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, IssueTokenOptions,
+    IssuedToken, Passkey, Principal, ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR,
     DEFAULT_EMBLEM,
 };
 pub use auth_v2::{
@@ -85,9 +75,7 @@ pub use proposals::{
     AppliedChange, ApproveProposalOptions, CreateProposalInput, Proposal, ProposalChange,
     ProposalDetail,
 };
-pub use schema::{
-    people_collection, users_collection, validate_collection_spec, Collection, Field, Kind,
-};
+pub use schema::{users_collection, validate_collection_spec, Collection, Field, Kind};
 pub use search::SearchHit;
 pub use store::{ListParams, ListResult, OutboxObserver, Resource, Revision, Store, UndoReport};
 

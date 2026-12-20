@@ -1,14 +1,10 @@
 import { useState, type ReactNode } from "react";
 import {
-  ArrowLeft,
   Bot,
   Database,
   DoorOpen,
-  Home,
   Inbox,
   KeyRound,
-  LayoutDashboard,
-  LayoutGrid,
   LogOut,
   Menu,
   Search,
@@ -21,7 +17,6 @@ import { homesteadEmblem } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { useHomestead } from "../context/HomesteadContext";
 import { CommandPalette } from "./CommandPalette";
-import { DevicePairingBar } from "./DevicePairingBar";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -34,19 +29,17 @@ interface ConsoleShellProps {
 }
 
 export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps) {
-  const { homestead, capabilities, badges, online, hash, signOut } = useHomestead();
+  const { homestead, badges, online, hash, signOut } = useHomestead();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
 
-  const hasApps = capabilities.features.apps;
   const path = (hash.startsWith("#") ? hash.slice(1) : hash).split("?")[0] || "/";
   const emblem = homesteadEmblem(homestead);
-  const homeName = (homestead?.display_name as string) || (hasApps ? "Your Homestead" : "Homebase");
+  const homeName = (homestead?.display_name as string) || "Homestead";
 
   if (hideChrome) {
     return (
       <div className="min-h-dvh bg-background">
-        <DevicePairingBar />
         <main>{children}</main>
       </div>
     );
@@ -54,7 +47,8 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
 
   const isDataRoute =
     path === "/data" ||
-    (!hasApps && (path === "/" || path === "/admin")) ||
+    path === "/" ||
+    path === "/admin" ||
     path.startsWith("/c/") ||
     path.startsWith("/r/");
   const isActive = (href: string) => {
@@ -64,20 +58,12 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
   };
 
   const navItems = [
-    ...(hasApps
-      ? [
-          { href: "#/admin", label: "Home", icon: LayoutDashboard },
-          { href: "#/apps", label: "Apps & Registry", icon: LayoutGrid },
-        ]
-      : []),
     { href: "#/data", label: "Data", icon: Database },
     { href: "#/automation", label: "Hooks & Actions", icon: Workflow },
     { href: "#/inbox", label: "Review Inbox", icon: Inbox, badge: badges.proposals },
     { href: "#/access", label: "Access & Policy", icon: Shield },
-    ...(!hasApps ? [{ href: "#/tokens", label: "API Tokens", icon: KeyRound }] : []),
-    ...(hasApps
-      ? [{ href: "#/people", label: "People & Invites", icon: Users }]
-      : [{ href: "#/users", label: "Users & Auth", icon: Users }]),
+    { href: "#/tokens", label: "API Tokens", icon: KeyRound },
+    { href: "#/users", label: "Users & Auth", icon: Users },
     { href: "#/ai", label: "AI & MCP", icon: Bot },
     { href: "#/front-door", label: "Remote Access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
@@ -87,7 +73,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     <div className="flex h-full flex-col">
       <div className="px-4 pt-5 pb-3">
         <a
-          href={hasApps ? "#/admin" : "#/data"}
+          href="#/data"
           onClick={() => setMobileOpen(false)}
           className="flex items-center gap-2.5 rounded-xl transition-opacity duration-150 hover:opacity-85"
         >
@@ -101,28 +87,12 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             <div className="truncate text-[15px] font-semibold tracking-tight text-sidebar-foreground">
               {homeName}
             </div>
-            <div className="text-[13px] text-muted-foreground">
-              {hasApps ? "Admin console" : "Homebase AEP backend"}
-            </div>
+            <div className="text-[13px] text-muted-foreground">AEP Backend Console</div>
           </div>
         </a>
       </div>
 
       <div className="space-y-2 px-3 pb-3">
-        {hasApps && (
-          <Button
-            asChild
-            variant="secondary"
-            size="sm"
-            className="h-9 w-full justify-start gap-2 bg-card/90 px-2.5 text-[13px] font-medium text-foreground shadow-2xs hover:bg-accent"
-          >
-            <a href="#/" onClick={() => setMobileOpen(false)}>
-              <ArrowLeft className="size-3.5 text-primary" />
-              <span>Back to Home Screen</span>
-            </a>
-          </Button>
-        )}
-
         <Button
           type="button"
           variant="outline"
@@ -199,8 +169,6 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
 
   return (
     <div className="min-h-dvh bg-background">
-      <DevicePairingBar />
-
       {/* Mobile Header */}
       <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-border bg-card/90 px-3 backdrop-blur-md md:hidden">
         <Button
@@ -212,22 +180,12 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         >
           <Menu className="size-5" />
         </Button>
-        <a href="#/admin" className="flex items-center gap-1.5 truncate text-sm font-semibold text-foreground">
+        <a href="#/data" className="flex items-center gap-1.5 truncate text-sm font-semibold text-foreground">
           <span aria-hidden="true">{emblem}</span>
           <span className="truncate">{homeName}</span>
-          <span className="text-[13px] font-normal text-muted-foreground">Admin</span>
+          <span className="text-[13px] font-normal text-muted-foreground">Console</span>
         </a>
         <div className="flex items-center gap-1">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            aria-label="Home Screen"
-          >
-            <a href="#/">
-              <Home className="size-5" />
-            </a>
-          </Button>
           <Button
             type="button"
             variant="ghost"

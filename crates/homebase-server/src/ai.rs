@@ -2127,23 +2127,13 @@ impl AiService {
         text: &str,
     ) -> std::result::Result<(String, Vec<f32>), AiError> {
         let started = Instant::now();
-        match principal {
-            Principal::Share { .. }
-            | Principal::Person {
-                role: homestead_core::Role::Guest,
-                ..
-            } => {
-                return Err(AiError::PermissionDenied(
-                    "guests cannot invoke Homestead AI embeddings".into(),
-                ));
-            }
-            Principal::App { .. } if !principal.has_exact_scope("ai:use") => {
+        if let Principal::App { .. } = principal {
+            if !principal.has_exact_scope("ai:use") {
                 return Err(AiError::PermissionDenied(format!(
                     "{} needs the ai:use scope for AI embeddings",
                     principal.path()
                 )));
             }
-            _ => {}
         }
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -2890,9 +2880,9 @@ pub async fn post_generate(
 /// Best-effort helper used by the Steward (`crates/hub/src/steward.rs`) to word
 /// merge proposals on the `fast` tier via the shared `AiService`.
 pub fn generate_for_steward(hub: &Hub, prompt: &str, max_tokens: u32) -> Option<String> {
-    let admin = Principal::Person {
+    let admin = Principal::Superuser {
         id: "steward".into(),
-        role: homestead_core::Role::Admin,
+        email: "steward@homestead.local".into(),
     };
     let ctx = AiContext {
         principal: &admin,
@@ -3699,7 +3689,7 @@ mod tests {
             scopes: vec!["ai:use".into()],
             extensions: vec![],
             granted: vec![],
-            person: None,
+            user: None,
             cel_constraint: None,
         };
         let ctx = AiContext::for_principal(&app, false);
@@ -3760,7 +3750,7 @@ mod tests {
             scopes: vec!["ai:use".into()],
             extensions: vec![],
             granted: vec![],
-            person: None,
+            user: None,
             cel_constraint: None,
         };
         let caps = AiService::capabilities_for(&store, &app, false).unwrap();

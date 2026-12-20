@@ -642,20 +642,6 @@ impl Store {
                 bytes += entry(&mut w, &format!("files/{rel}"), &path)?;
                 files += 1;
             }
-            for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
-                let app_dir = self.app_dir(&app.id);
-                if app_dir.is_dir() {
-                    for rel in crate::app_disk::list_file_paths_in_dir(&app_dir)? {
-                        if let Ok(full) = crate::app_disk::safe_resolve_app_file(&app_dir, &rel) {
-                            if full.is_file() {
-                                bytes +=
-                                    entry(&mut w, &format!("apps/{}/{rel}", app.id), &full)?;
-                                files += 1;
-                            }
-                        }
-                    }
-                }
-            }
             w.write(&[0])?;
             w.finish()?;
             Ok(BackupInfo {
@@ -766,23 +752,7 @@ impl Store {
                 // Place manifest.json first so GC can read referenced blobs from the
                 // very first chunk without decrypting the full SQLite database.
                 entry_bytes(&mut w, "manifest.json", &manifest_bytes)?;
-                let mut snap_payload_bytes = entry(&mut w, "homestead.db", &snapshot_db)?;
-                for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
-                    let app_dir = self.app_dir(&app.id);
-                    if app_dir.is_dir() {
-                        for rel in crate::app_disk::list_file_paths_in_dir(&app_dir)? {
-                            if let Ok(full) = crate::app_disk::safe_resolve_app_file(&app_dir, &rel) {
-                                if full.is_file() {
-                                    snap_payload_bytes = snap_payload_bytes.saturating_add(entry(
-                                        &mut w,
-                                        &format!("apps/{}/{rel}", app.id),
-                                        &full,
-                                    )?);
-                                }
-                            }
-                        }
-                    }
-                }
+                let snap_payload_bytes = entry(&mut w, "homestead.db", &snapshot_db)?;
                 w.write(&[0])?;
                 w.finish()?;
                 let inner = out
@@ -1104,7 +1074,7 @@ impl Store {
         if !db.exists() {
             return Err(Error::invalid("this backup has no database"));
         }
-        self.apply_restored_dir(&db, &tmp.0.join("files"), &tmp.0.join("apps"))?;
+        self.apply_restored_dir(&db, &tmp.0.join("files"))?;
         let restored_files = if header.format == 2 { 0 } else { files };
         Ok(BackupInfo {
             create_time: header.create_time,
@@ -1179,7 +1149,7 @@ impl Store {
             }
         }
 
-        self.apply_restored_dir(&db, &files_stage, &tmp.0.join("apps"))?;
+        self.apply_restored_dir(&db, &files_stage)?;
         Ok(BackupInfo {
             create_time: snap_header.create_time,
             homestead: snap_header.homestead,
@@ -1188,7 +1158,7 @@ impl Store {
         })
     }
 
-    fn apply_restored_dir(&self, db: &Path, files_dir: &Path, apps_dir: &Path) -> Result<()> {
+    fn apply_restored_dir(&self, db: &Path, files_dir: &Path) -> Result<()> {
         {
             let mut conn = self.conn();
             conn.restore(
@@ -1199,7 +1169,6 @@ impl Store {
             crate::store::ensure_schema(&conn)?;
         }
         self.clear_ai_secret_after_restore();
-        let _ = self.put_setting(crate::app_disk::APPS_DIR_SETTING, "");
         if files_dir.is_dir() {
             for (rel, path) in walk(files_dir)? {
                 let dest = self.blob_dir.join(&rel);
@@ -1209,17 +1178,6 @@ impl Store {
                 std::fs::copy(&path, &dest).map_err(io)?;
             }
         }
-        if apps_dir.is_dir() {
-            let restored_apps_dir = self.apps_dir();
-            for (rel, path) in walk(apps_dir)? {
-                let dest = restored_apps_dir.join(&rel);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(io)?;
-                }
-                std::fs::copy(&path, &dest).map_err(io)?;
-            }
-        }
-        self.ensure_apps_on_disk()?;
         Ok(())
     }
 }
@@ -1810,15 +1768,16 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         crate::schema::test_schemas::register(&store, &["receipts"]);
         store
-            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .bootstrap_superuser("alex@example.com", "password123", Some("Alex"))
             .unwrap();
-        store.create("receipts", Some("r1"), json!({"merchant": "Costco", "purchase_time": "2026-11-12T18:00:00Z", "total": {"amount": 1.0, "currency_code": "USD"}}), "people/alex").unwrap();
+        store.put_setting("homestead_name", "Ellis Homestead").unwrap();
+        store.create("receipts", Some("r1"), json!({"merchant": "Costco", "purchase_time": "2026-11-12T18:00:00Z", "total": {"amount": 1.0, "currency_code": "USD"}}), "superusers/alex").unwrap();
         let blob = store
             .put_blob(
                 b"a photo of the kids",
                 "image/jpeg",
                 "household",
-                "people/alex",
+                "superusers/alex",
             )
             .unwrap();
 
@@ -1877,8 +1836,9 @@ mod tests {
     fn dynamic_collection_survives_backup_and_restore() {
         let store = Store::open_in_memory().unwrap();
         store
-            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .bootstrap_superuser("alex@example.com", "password123", Some("Alex"))
             .unwrap();
+        store.put_setting("homestead_name", "Ellis Homestead").unwrap();
         let recipes_spec: crate::Collection = serde_json::from_value(json!({
             "name": "recipes",
             "type_name": "recipe",
@@ -1900,7 +1860,7 @@ mod tests {
         }))
         .unwrap();
         let registered = store
-            .register_collection(&recipes_spec, "people/alex")
+            .register_collection(&recipes_spec, "superusers/alex")
             .unwrap();
         store
             .create(
@@ -1910,7 +1870,7 @@ mod tests {
                     "title": "Chili",
                     "ingredients": [{"item": "beans", "qty": "2 cans"}]
                 }),
-                "people/alex",
+                "superusers/alex",
             )
             .unwrap();
 
@@ -1927,21 +1887,22 @@ mod tests {
             "Chili"
         );
         assert!(fresh
-            .create("recipes", None, json!({"title": "Soup", "bad_field": 1}), "people/alex")
+            .create("recipes", None, json!({"title": "Soup", "bad_field": 1}), "superusers/alex")
             .is_err());
         fresh
             .create(
                 "recipes",
                 Some("soup"),
                 json!({"title": "Soup", "ingredients": [{"item": "broth"}]}),
-                "people/alex",
+                "superusers/alex",
             )
             .unwrap();
 
         let legacy = Store::open_in_memory().unwrap();
         legacy
-            .complete_setup("Legacy Homestead", "alex", "Alex")
+            .bootstrap_superuser("alex@example.com", "password123", Some("Alex"))
             .unwrap();
+        legacy.put_setting("homestead_name", "Legacy Homestead").unwrap();
         legacy
             .conn()
             .execute_batch("DROP TABLE collections;")
@@ -1956,15 +1917,16 @@ mod tests {
             .unwrap();
         let colls = restored_legacy.collections().unwrap();
         assert_eq!(colls.len(), 1);
-        assert_eq!(colls[0].name, "people");
+        assert_eq!(colls[0].name, "users");
     }
 
     #[test]
     fn verify_backup_checks_decryption_and_integrity() {
         let store = Store::open_in_memory().unwrap();
         store
-            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .bootstrap_superuser("alex@example.com", "password123", Some("Alex"))
             .unwrap();
+        store.put_setting("homestead_name", "Ellis Homestead").unwrap();
         let key = store.create_recovery_key().unwrap();
         let mut out = Vec::new();
         store.write_backup(&mut out).unwrap();
@@ -1993,18 +1955,19 @@ mod tests {
 
         let store = Store::open_in_memory().unwrap();
         store
-            .complete_setup("Ellis Homestead", "alex", "Alex")
+            .bootstrap_superuser("alex@example.com", "password123", Some("Alex"))
             .unwrap();
+        store.put_setting("homestead_name", "Ellis Homestead").unwrap();
         let key = store.create_recovery_key().unwrap();
 
         // Store two large blobs (~2.5 MB total) + a cached thumbnail variant (must be excluded from backup!)
         let photo1_bytes = vec![0xABu8; 2 * 1024 * 1024];
         let photo2_bytes = vec![0xCDu8; 512 * 1024];
         let b1 = store
-            .put_blob(&photo1_bytes, "image/jpeg", "household", "people/alex")
+            .put_blob(&photo1_bytes, "image/jpeg", "household", "superusers/alex")
             .unwrap();
         let b2 = store
-            .put_blob(&photo2_bytes, "image/jpeg", "household", "people/alex")
+            .put_blob(&photo2_bytes, "image/jpeg", "household", "superusers/alex")
             .unwrap();
         let fake_variant_dir = store.blob_dir.join(".variants").join("ab");
         std::fs::create_dir_all(&fake_variant_dir).unwrap();

@@ -964,10 +964,9 @@ impl HomebaseBuilder {
 
     /// Constructs the [`Homebase`] instance, applying all presets and wiring extensions.
     pub fn build(self) -> std::result::Result<Homebase, String> {
-        let store = match (&self.config.db, &self.config.workspace_dir) {
-            (DbSource::InMemory, _) => Store::open_in_memory(),
-            (DbSource::File(p), Some(ws)) => Store::open_with_apps_dir(p, ws.clone()),
-            (DbSource::File(p), None) => Store::open(p),
+        let store = match &self.config.db {
+            DbSource::InMemory => Store::open_in_memory(),
+            DbSource::File(p) => Store::open(p),
         }
         .map_err(|e| format!("could not open Homebase store: {e}"))?;
 
@@ -1386,10 +1385,6 @@ impl<'a> ConfigApi<'a> {
 
     pub fn local_origin(&self) -> String {
         self.hub.local_origin()
-    }
-
-    pub fn workspace_dir(&self) -> PathBuf {
-        self.hub.store.workspace_dir()
     }
 
     pub fn has_capability(&self, name: &str) -> bool {

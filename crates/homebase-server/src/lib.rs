@@ -22,9 +22,9 @@ pub mod auth_v2;
 pub mod backups;
 pub mod blobs;
 pub mod cloudflare;
+pub mod console;
 pub mod expand;
 pub mod frontdoor;
-pub use homestead_core::examples;
 pub mod frontdoor_api;
 pub mod frontdoor_policy;
 pub mod hooks_api;
@@ -36,8 +36,6 @@ pub mod mcp;
 pub mod oauth;
 pub mod openapi;
 pub mod ops;
-pub mod pages;
-pub mod pairing;
 pub mod permissions;
 pub mod preprocess;
 pub mod proposals;
@@ -67,8 +65,8 @@ pub use library::{
 
 pub type AppState = Arc<Hub>;
 
-/// Bundles arrive as base64 JSON, about a third bigger than their files.
-pub const BUNDLE_BODY_LIMIT: usize = homestead_core::app::MAX_BUNDLE_BYTES * 3 / 2;
+/// Maximum MCP JSON-RPC request body size (16 MiB).
+pub const MCP_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Builds the API router and starts background workers when inside a Tokio runtime.
 pub fn router(hub: Hub) -> Router {
@@ -95,16 +93,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead",
             get(auth::get_homestead).patch(auth::update_homestead),
         )
-        .route(
-            "/v1/homestead/onboarding-events",
-            get(auth::onboarding_events),
-        )
-        .route("/v1/homestead/nav", get(auth::nav))
         .route("/v1/homestead/stats", get(auth::stats))
-        .route("/v1/homestead:seedSampleData", post(auth::seed_sample_data))
-        .route("/v1/homestead:clearSampleData", post(auth::clear_sample_data))
-        .route("/v1/homestead/mesh", get(homestead_mesh))
-        .route("/v1/homestead/backend-prompt", get(homestead_backend_prompt))
         .route(
             "/v1/homestead/front-door",
             get(frontdoor_api::get).patch(frontdoor_api::update_policy),
@@ -142,11 +131,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/homestead/tailscale:disable",
             post(tailscale::disable),
         )
-        .route(
-            "/v1/device-pairings",
-            get(pairing::list).post(pairing::create),
-        )
-        .route("/v1/device-pairings/{id}", post(pairing::method))
         .route(
             "/v1/homestead:createRecoveryKey",
             post(backups::create_recovery_key),
@@ -304,7 +288,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/oauth-requests/{id}",
             get(oauth::get_request).post(oauth::decide),
         )
-        .route("/v1/homestead:connectCode", get(auth::connect_code))
         .route("/v1/agent-connections", get(oauth::list_connections))
         .route(
             "/v1/agent-connections/{id}",
@@ -315,7 +298,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             post(mcp::handle)
                 .get(mcp::handle_get)
                 .delete(mcp::handle_delete)
-                .layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
+                .layer(DefaultBodyLimit::max(MCP_BODY_LIMIT)),
         )
         .route("/v1/sessions/{id}", get(auth::get_session))
         .route("/v1/auth/config", get(auth_v2::public_config))
@@ -362,6 +345,22 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             delete(auth_v2::unlink_identity),
         )
         .route(
+            "/v1/auth/passkeys",
+            get(auth::list_my_passkeys),
+        )
+        .route(
+            "/v1/auth/passkeys/{id}",
+            delete(auth::delete_my_passkey),
+        )
+        .route(
+            "/v1/auth/passkeys:startRegistration",
+            post(auth::start_my_passkey_registration),
+        )
+        .route(
+            "/v1/auth/passkeys:finishRegistration",
+            post(auth::finish_my_passkey_registration),
+        )
+        .route(
             "/v1/superusers:bootstrap",
             post(auth_v2::bootstrap_superuser),
         )
@@ -373,7 +372,26 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/superusers",
             get(auth_v2::list_superusers).post(auth_v2::create_superuser),
         )
-        .route("/v1/superusers/{id}", delete(auth_v2::delete_superuser))
+        .route(
+            "/v1/superusers/{id}",
+            delete(auth_v2::delete_superuser).post(auth_v2::superuser_method),
+        )
+        .route(
+            "/v1/superusers/{id}/devices",
+            get(auth::list_superuser_devices),
+        )
+        .route(
+            "/v1/superusers/{id}/devices/{tok}",
+            delete(auth::remove_superuser_device),
+        )
+        .route(
+            "/v1/superusers/{id}/passkeys",
+            get(auth::list_superuser_passkeys),
+        )
+        .route(
+            "/v1/superusers/{id}/passkeys/{pk}",
+            delete(auth::delete_superuser_passkey),
+        )
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
         .route(
             "/v1/apps/{id}/ai-policy",
@@ -385,23 +403,15 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .delete(auth::delete_app)
                 .post(auth::app_method),
         )
+        .route("/v1/users/{id}/devices", get(auth::list_user_devices))
         .route(
-            "/v1/invites",
-            get(auth::list_invites).post(auth::create_invite),
+            "/v1/users/{id}/devices/{tok}",
+            delete(auth::remove_user_device),
         )
+        .route("/v1/users/{id}/passkeys", get(auth::list_user_passkeys))
         .route(
-            "/v1/invites/{id}",
-            delete(auth::revoke_invite).post(auth::invite_method),
-        )
-        .route("/v1/people/{person}/devices", get(auth::list_devices))
-        .route(
-            "/v1/people/{person}/devices/{id}",
-            delete(auth::remove_device),
-        )
-        .route("/v1/people/{person}/passkeys", get(auth::list_passkeys))
-        .route(
-            "/v1/people/{person}/passkeys/{id}",
-            delete(auth::delete_passkey),
+            "/v1/users/{id}/passkeys/{pk}",
+            delete(auth::delete_user_passkey),
         )
         .route("/v1/{collection}", get(list).post(create))
         .route(
@@ -416,7 +426,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/{collection}/{id}/grants",
             get(permissions::list_record_grants),
         )
-        .fallback(pages::fallback);
+        .fallback(console::fallback);
 
     let mut app = r.with_state(hub.clone());
     let ext_factories = hub.extensions.take_router_factories();
@@ -931,184 +941,20 @@ async fn search_records(
     ok_json(json!({ "results": results }))
 }
 
-async fn homestead_mesh(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    let collections = hub.store.collections()?;
-    let manifests = hub.store.installed_manifests()?;
-    let connections = hub.store.agent_connections(None)?;
-
-    let mut coll_nodes = Vec::with_capacity(collections.len());
-    for c in &collections {
-        let count = hub.store.count(&c.name).unwrap_or(0);
-        let readers_writers: Vec<Value> = manifests
-            .iter()
-            .filter_map(|m| {
-                let matching: Vec<&str> = m
-                    .permissions
-                    .iter()
-                    .filter_map(|p| {
-                        let (scope_coll, mode) = p.split_once(':')?;
-                        if scope_coll == "*" || scope_coll == c.name {
-                            Some(mode)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if matching.is_empty() {
-                    return None;
-                }
-                Some(json!({
-                    "app_id": m.id,
-                    "display_name": m.display_name,
-                    "modes": matching,
-                }))
-            })
-            .collect();
-        let agents: Vec<Value> = connections
-            .iter()
-            .filter(|conn| conn.kind == "agent")
-            .filter_map(|conn| {
-                let write_key = format!("{}:write", c.name);
-                let read_key = format!("{}:read", c.name);
-                let level = if conn.write_scopes.iter().any(|s| s == &write_key) {
-                    "write"
-                } else if conn.read_scopes.iter().any(|s| s == &read_key) {
-                    "read"
-                } else {
-                    return None;
-                };
-                Some(json!({
-                    "id": conn.id,
-                    "client_name": conn.client_name,
-                    "level": level,
-                }))
-            })
-            .collect();
-        coll_nodes.push(json!({
-            "name": c.name,
-            "type_name": c.type_name,
-            "description": c.description,
-            "field_count": c.fields.len(),
-            "record_count": count,
-            "apps": readers_writers,
-            "agents": agents,
-        }));
-    }
-
-    let app_nodes: Vec<Value> = manifests
-        .iter()
-        .map(|m| {
-            let triggers: Vec<Value> = m
-                .hooks
-                .iter()
-                .map(|h| {
-                    json!({
-                        "hook": h.id,
-                        "collection": h.collection,
-                        "event": h.event.as_str(),
-                    })
-                })
-                .collect();
-            json!({
-                "id": m.id,
-                "display_name": m.display_name,
-                "version": m.version,
-                "permissions": m.permissions,
-                "triggers": triggers,
-                "hooks": m.hooks,
-                "actions": m.actions,
-            })
-        })
-        .collect();
-
-    ok_json(json!({
-        "collections": coll_nodes,
-        "apps": app_nodes,
-        "agent_connections": connections,
-    }))
-}
-
-async fn homestead_backend_prompt(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
-    who.require_admin()?;
-    let name = hub
-        .store
-        .setting("homestead_name")?
-        .unwrap_or_else(|| "My Homestead".into());
-    let origin = hub.origin();
-    let collections = hub.store.collections()?;
-    let manifests = hub.store.installed_manifests()?;
-
-    let mut md = format!(
-        "# Homestead Personal Backend Context ({name})\n\n\
-         Build against my private Homestead server instead of spinning up a separate database, auth system, or cloud hosting.\n\n\
-         - **Homestead URL:** `{origin}`\n\
-         - **MCP Server:** `{origin}/mcp`\n\
-         - **Web SDK:** `/_homestead/sdk.js` (TypeScript types at `{origin}/_homestead/homestead.d.ts`, shared UI kit at `/_homestead/ui.css`)\n\
-         - **Deploy CLI:** `homestead new <app-id> --template react` (or default vanilla JS), `homestead dev`, `homestead deploy`\n\n\
-         ## Existing Household Collections\n"
-    );
-    for c in &collections {
-        let fields: Vec<String> = c
-            .fields
-            .iter()
-            .map(|f| {
-                let req = if f.required { "*" } else { "" };
-                format!("{}{req}", f.name)
-            })
-            .collect();
-        md.push_str(&format!(
-            "- **`{}`** (`{}`): {} — fields: {}\n",
-            c.name,
-            c.type_name,
-            if c.description.is_empty() {
-                "Household collection"
-            } else {
-                &c.description
-            },
-            fields.join(", ")
-        ));
-    }
-    if !manifests.is_empty() {
-        md.push_str("\n## Installed Apps\n");
-        for m in &manifests {
-            md.push_str(&format!(
-                "- **{}** (`{}` v{}): scopes [{}]\n",
-                m.display_name,
-                m.id,
-                m.version,
-                m.permissions.join(", ")
-            ));
-        }
-    }
-    md.push_str(
-        "\n## Key Conventions\n\
-         1. Reuse existing collections above when possible, or declare new `collections` in `manifest.json` (never hardcode external API keys or cloud databases).\n\
-         2. Bundled apps run on isolated zero-network origins and use `homestead.ai` for vision/classification/extraction.\n\
-         3. Connect via MCP (`describe_homestead`, `create_sandbox`, `sandbox_install`, `validate_app`) or deploy with `homestead deploy`.\n",
-    );
-
-    ok_json(json!({
-        "homestead": name,
-        "origin": origin,
-        "mcp_url": format!("{origin}/mcp"),
-        "typescript_url": format!("{origin}/_homestead/homestead.d.ts"),
-        "prompt": md,
-    }))
-}
-
 async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {
     ok_json(json!({ "results": hub.collections()? }))
 }
 
 async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     let collections = match &who {
-        homestead_core::Principal::App { id, .. } => {
-            pages::app_typescript_collections(&hub, id)?
-        }
+        homestead_core::Principal::App { .. } => hub
+            .collections()?
+            .into_iter()
+            .filter(|c| who.can(Access::Read, &c.name))
+            .collect(),
         _ => hub.collections()?,
     };
-    let mut res = (StatusCode::OK, pages::sdk_typescript(&collections)).into_response();
+    let mut res = (StatusCode::OK, console::sdk_typescript(&collections)).into_response();
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -1744,7 +1590,6 @@ async fn custom_method(
                 proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
             }
         }
-        ("people", m) => auth::person_method(&hub, &who, id, m, body),
         ("users", m) => match auth_v2::user_custom_method(&hub, &who, id, m, &body) {
             Some(res) => res,
             None => Err(ApiError(Error::NotFound(format!(
