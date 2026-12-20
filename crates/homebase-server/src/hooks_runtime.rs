@@ -601,10 +601,11 @@ pub async fn run_before_hooks(
     initial_next: Value,
     changed_fields: &[String],
 ) -> Result<BeforeHooksOutcome> {
+    let local_hooks = hub.extensions.matching_before_hooks(collection, event);
     let hooks =
         hub.store
             .matching_before_hooks(collection, event, actor.origin_hook.as_deref())?;
-    if hooks.is_empty() {
+    if local_hooks.is_empty() && hooks.is_empty() {
         return Ok(BeforeHooksOutcome {
             mutated: false,
             next: initial_next,
@@ -629,6 +630,83 @@ pub async fn run_before_hooks(
     let mut mutated = false;
     let mut require_proposal: Option<(Option<String>, String)> = None;
     let actor_json = actor.to_cel_value();
+
+    // 1. Run in-process library `LocalBeforeHook`s first.
+    if !local_hooks.is_empty() {
+        if let Some(shared_hub) = hub.shared_arc() {
+            let hb = crate::library::HomebaseHandle { hub: shared_hub };
+            for lh in local_hooks {
+                let ctx = crate::library::LocalHookContext {
+                    collection: collection.to_string(),
+                    event,
+                    record_id: record_id.map(str::to_string),
+                    actor: actor.clone(),
+                    before: before_snapshot.cloned(),
+                    next: current_next.clone(),
+                    changed_fields: changed_fields.to_vec(),
+                };
+                let decision = lh.handler.handle(hb.clone(), ctx).await?;
+                match decision {
+                    BeforeHookDecision::Allow => {}
+                    BeforeHookDecision::Mutate { patch } => {
+                        if !patch.is_object() {
+                            return Err(Error::Problem {
+                                status: 500,
+                                title: "Invalid hook mutation".into(),
+                                detail: format!("local hook {} mutate patch must be a JSON object", lh.id),
+                                field_errors: None,
+                            });
+                        }
+                        homestead_core::merge::apply(&mut current_next, &patch);
+                        match &mut combined_patch {
+                            Some(existing) => homestead_core::merge::apply(existing, &patch),
+                            None => combined_patch = Some(patch),
+                        }
+                        mutated = true;
+                    }
+                    BeforeHookDecision::Reject {
+                        status,
+                        title,
+                        detail,
+                        field_errors,
+                    } => {
+                        let code = if (400..600).contains(&status) { status } else { 422 };
+                        return Err(Error::Problem {
+                            status: code,
+                            title: title.unwrap_or_else(|| "Rejected by hook".into()),
+                            detail,
+                            field_errors,
+                        });
+                    }
+                    BeforeHookDecision::RequireProposal {
+                        title,
+                        reason,
+                        patch,
+                    } => {
+                        if let Some(p) = patch {
+                            if !p.is_object() {
+                                return Err(Error::Problem {
+                                    status: 500,
+                                    title: "Invalid hook mutation".into(),
+                                    detail: format!("local hook {} patch must be a JSON object", lh.id),
+                                    field_errors: None,
+                                });
+                            }
+                            homestead_core::merge::apply(&mut current_next, &p);
+                            match &mut combined_patch {
+                                Some(existing) => homestead_core::merge::apply(existing, &p),
+                                None => combined_patch = Some(p),
+                            }
+                            mutated = true;
+                        }
+                        if require_proposal.is_none() {
+                            require_proposal = Some((title, reason));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     for hook in hooks {
         if let Some(ref cel) = hook.filter_cel {

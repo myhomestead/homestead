@@ -4743,3 +4743,322 @@ async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
     worker_handle.abort();
     mock_handle.abort();
 }
+
+#[tokio::test]
+async fn homebase_public_rust_library_builder_extensions_and_handle() {
+    use homebase_server::{
+        Homebase, HomebaseConfig, HomebaseHandle, LocalActionContext, LocalActionHandler,
+        LocalActionSpec, LocalAfterChangeHook, LocalBeforeHook, LocalHookContext, McpExtension,
+        RecordEvent,
+    };
+    use homestead_core::{
+        ActionScope, BeforeHookDecision, Collection, Field, HookEvent, Kind, ListParams, Principal,
+        SignupMode,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    struct OrderTotalHook;
+    impl LocalBeforeHook for OrderTotalHook {
+        fn handle<'a>(
+            &'a self,
+            _hb: HomebaseHandle,
+            ctx: LocalHookContext,
+        ) -> Pin<Box<dyn Future<Output = homestead_core::Result<BeforeHookDecision>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let qty = ctx.next["qty"].as_i64().unwrap_or(0);
+                if qty <= 0 {
+                    return Ok(BeforeHookDecision::Reject {
+                        status: 422,
+                        title: Some("Invalid quantity".into()),
+                        detail: "qty must be positive".into(),
+                        field_errors: None,
+                    });
+                }
+                Ok(BeforeHookDecision::Mutate {
+                    patch: json!({ "total_cents": qty * 500 }),
+                })
+            })
+        }
+    }
+
+    struct AfterSpy(Arc<StdMutex<Vec<String>>>);
+    impl LocalAfterChangeHook for AfterSpy {
+        fn on_record_change<'a>(
+            &'a self,
+            _hb: HomebaseHandle,
+            event: RecordEvent,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}/{}", event.op, event.collection, event.record.id));
+            })
+        }
+    }
+
+    struct ShipAction;
+    impl LocalActionHandler for ShipAction {
+        fn invoke<'a>(
+            &'a self,
+            _hb: HomebaseHandle,
+            ctx: LocalActionContext,
+        ) -> Pin<Box<dyn Future<Output = homestead_core::Result<Value>> + Send + 'a>> {
+            Box::pin(async move {
+                Ok(json!({
+                    "shipped": true,
+                    "order_id": ctx.record_id,
+                    "carrier": ctx.input["carrier"],
+                }))
+            })
+        }
+    }
+
+    struct CustomMcp;
+    impl McpExtension for CustomMcp {
+        fn instructions_append(&self) -> Option<&str> {
+            Some("Custom embedder instructions loaded.")
+        }
+
+        fn tools(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+            vec![json!({
+                "name": "custom_ping",
+                "description": "Custom embedder tool",
+                "inputSchema": { "type": "object", "properties": {} }
+            })]
+        }
+
+        fn call_tool<'a>(
+            &'a self,
+            _hb: &'a HomebaseHandle,
+            _who: &'a Principal,
+            name: &'a str,
+            _args: &'a Value,
+        ) -> Pin<Box<dyn Future<Output = Option<homestead_core::Result<Value>>> + Send + 'a>>
+        {
+            let matched = name == "custom_ping";
+            Box::pin(async move {
+                if matched {
+                    Some(Ok(json!({ "pong": true })))
+                } else {
+                    None
+                }
+            })
+        }
+
+        fn resources(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+            vec![json!({
+                "uri": "custom://guide",
+                "name": "Embedder Guide",
+                "mimeType": "text/markdown"
+            })]
+        }
+
+        fn read_resource(
+            &self,
+            _hb: &HomebaseHandle,
+            _who: &Principal,
+            uri: &str,
+        ) -> Option<Result<(String, String), String>> {
+            if uri == "custom://guide" {
+                Some(Ok(("text/markdown".into(), "# Custom Guide".into())))
+            } else {
+                None
+            }
+        }
+    }
+
+    let spy_log = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+    let server = Homebase::builder(HomebaseConfig::in_memory("http://localhost:8080"))
+        .with_default_signup_mode(SignupMode::InviteOnly)
+        .with_collection_preset(Collection {
+            name: "orders".into(),
+            type_name: "order".into(),
+            id_prefix: "or".into(),
+            description: "Orders".into(),
+            fields: vec![
+                Field {
+                    name: "qty".into(),
+                    kind: Kind::Number,
+                    required: true,
+                    description: String::new(),
+                },
+                Field {
+                    name: "total_cents".into(),
+                    kind: Kind::Number,
+                    required: true,
+                    description: String::new(),
+                },
+            ],
+            policy: None,
+        })
+        .with_group_preset("operators", "Operators", "Ops team")
+        .with_capability("custom_embedder", true)
+        .on_before_hook("order-total", "orders", HookEvent::BeforeCreate, Arc::new(OrderTotalHook))
+        .on_after_change(Arc::new(AfterSpy(spy_log.clone())))
+        .with_local_action(
+            LocalActionSpec::new("ship", ActionScope::Record)
+                .collection("orders")
+                .description("Ships an order")
+                .input_schema(json!({
+                    "type": "object",
+                    "required": ["carrier"],
+                    "properties": { "carrier": { "type": "string" } }
+                })),
+            Arc::new(ShipAction),
+        )
+        .with_router(|hb: HomebaseHandle| {
+            axum::Router::new().route(
+                "/v1/custom/summary",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let hb = hb.clone();
+                    async move {
+                        let who = hb.auth().authenticate_headers(&headers).unwrap();
+                        let listed = hb.records().list(&who, "orders", ListParams::default()).unwrap();
+                        axum::Json(json!({ "order_count": listed.results.len() }))
+                    }
+                }),
+            )
+        })
+        .with_mcp_extension(Arc::new(CustomMcp))
+        .build()
+        .unwrap();
+
+    let router = server.router();
+
+    // 1. Capabilities + InviteOnly signup mode + preset collection & group.
+    let (st, caps) = call(&router, "GET", "/v1/capabilities", None, None).await;
+    assert_eq!(st, StatusCode::OK, "{caps}");
+    assert_eq!(caps["features"]["custom_embedder"], true);
+
+    let (st, auth_cfg) = call(&router, "GET", "/v1/auth/config", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(auth_cfg["signup_mode"], "invite_only");
+
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "email": "op@example.com",
+            "password": "operator-password-123",
+            "display_name": "Operator"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let su_tok = boot["token"].as_str().unwrap().to_string();
+
+    let (st, grp) = call(&router, "GET", "/v1/groups/operators", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{grp}");
+
+    // 2. In-process `LocalBeforeHook` mutates & rejects, and `LocalAfterChangeHook` fires.
+    let (st, bad) = call(
+        &router,
+        "POST",
+        "/v1/orders",
+        Some(&su_tok),
+        Some(json!({ "qty": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+
+    let (st, created) = call(
+        &router,
+        "POST",
+        "/v1/orders?id=or1",
+        Some(&su_tok),
+        Some(json!({ "qty": 3 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    assert_eq!(created["total_cents"], 1500);
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(spy_log.lock().unwrap().as_slice(), &["create:orders/or1"]);
+
+    // 3. Custom router using public `HomebaseHandle` works end-to-end.
+    let (st, summary) = call(&router, "GET", "/v1/custom/summary", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{summary}");
+    assert_eq!(summary["order_count"], 1);
+
+    // 4. In-process `LocalActionHandler` works over REST, OpenAPI 3.1, and MCP.
+    let (st, shipped) = call(
+        &router,
+        "POST",
+        "/v1/orders/or1:ship",
+        Some(&su_tok),
+        Some(json!({ "carrier": "UPS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{shipped}");
+    assert_eq!(shipped["shipped"], true);
+    assert_eq!(shipped["carrier"], "UPS");
+
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(spec["paths"]["/v1/orders/{id}:ship"]["post"].is_object());
+
+    // 5. `McpExtension` contributes custom tool, resource, and instructions.
+    let (st, init) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&su_tok),
+        Some(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("Custom embedder instructions loaded."));
+
+    let (st, tools) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&su_tok),
+        Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"custom_ping"), "{names:?}");
+    assert!(names.contains(&"action_orders_ship"), "{names:?}");
+
+    let (st, ping) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&su_tok),
+        Some(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"custom_ping","arguments":{}}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ping}");
+    assert!(ping["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"pong\": true"));
+
+    let (st, res_read) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&su_tok),
+        Some(json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"custom://guide"}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{res_read}");
+    assert_eq!(res_read["result"]["contents"][0]["text"], "# Custom Guide");
+}

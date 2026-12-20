@@ -33,6 +33,7 @@ pub mod hooks_api;
 pub mod hooks_runtime;
 pub mod hosts;
 pub mod lan;
+pub mod library;
 pub mod mcp;
 pub mod oauth;
 pub mod openapi;
@@ -68,6 +69,11 @@ use serde_json::{json, Value};
 
 use auth::Auth;
 pub use auth::{Config, Hub};
+pub use library::{
+    Homebase, HomebaseBuilder, HomebaseConfig, HomebaseHandle, LocalActionContext,
+    LocalActionHandler, LocalActionSpec, LocalAfterChangeHook, LocalBeforeHook, LocalHookContext,
+    McpExtension, RecordEvent,
+};
 
 pub type AppState = Arc<Hub>;
 
@@ -91,6 +97,13 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         }
         backups::start(hub.clone());
         hooks_runtime::start(hub.clone());
+        let startup_hooks = hub.extensions.take_startup_hooks();
+        if !startup_hooks.is_empty() {
+            let hb = HomebaseHandle { hub: hub.clone() };
+            for sh in startup_hooks {
+                tokio::spawn(sh(hb.clone()));
+            }
+        }
     }
     let mut r = Router::new()
         .route("/v1/capabilities", get(capabilities))
@@ -488,7 +501,20 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
     #[cfg(not(feature = "apps"))]
     let _ = has_apps;
 
-    r.layer(axum::middleware::from_fn_with_state(
+    let mut app = r.with_state(hub.clone());
+    let ext_factories = hub.extensions.take_router_factories();
+    if !ext_factories.is_empty() {
+        let hb = HomebaseHandle { hub: hub.clone() };
+        for rf in ext_factories {
+            app = app.merge(rf(hb.clone()));
+        }
+    }
+    if let Some(hf) = hub.extensions.host_fallback() {
+        let hb = HomebaseHandle { hub: hub.clone() };
+        app = app.fallback_service(hf(hb));
+    }
+
+    app.layer(axum::middleware::from_fn_with_state(
         hub.clone(),
         frontdoor_policy::enforce,
     ))
@@ -500,24 +526,29 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         hub.clone(),
         mark_peer,
     ))
-    .with_state(hub)
 }
 
 async fn capabilities(State(hub): State<AppState>) -> ApiResult {
     let edition = hub.edition();
     let has_apps = hub.has_apps();
+    let mut features = json!({
+        "apps": has_apps,
+        "registry": has_apps,
+        "surfaces": has_apps,
+        "sandboxes": has_apps,
+        "openapi": true,
+        "mcp": true,
+        "ai": true,
+        "remote_control": true,
+    });
+    if let Some(map) = features.as_object_mut() {
+        for (k, v) in hub.extensions.capabilities_snapshot() {
+            map.insert(k, json!(v));
+        }
+    }
     ok_json(json!({
         "edition": edition.as_str(),
-        "features": {
-            "apps": has_apps,
-            "registry": has_apps,
-            "surfaces": has_apps,
-            "sandboxes": has_apps,
-            "openapi": true,
-            "mcp": true,
-            "ai": true,
-            "remote_control": true,
-        }
+        "features": features,
     }))
 }
 
@@ -1405,6 +1436,20 @@ async fn create(
         if method == "batchGet" {
             return batch_get(&hub, &headers, coll, q.expand.as_deref(), body);
         }
+        if let Some(local) = hub.extensions.find_local_action(
+            homestead_core::ActionScope::Collection,
+            Some(coll),
+            method,
+        ) {
+            let who = auth::require(&hub, &headers)?;
+            let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+            return match library::invoke_local_action(&hub, &who, &actor, &local, None, body)
+                .await?
+            {
+                proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+            };
+        }
         if let Ok(action) =
             hub.store
                 .find_action(homestead_core::ActionScope::Collection, Some(coll), method)
@@ -1772,6 +1817,28 @@ async fn custom_method(
             )))),
         },
         (_, other) => {
+            if let Some(local) = hub.extensions.find_local_action(
+                homestead_core::ActionScope::Record,
+                Some(&collection),
+                other,
+            ) {
+                let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+                return match library::invoke_local_action(
+                    &hub,
+                    &who,
+                    &actor,
+                    &local,
+                    Some(id),
+                    body,
+                )
+                .await?
+                {
+                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                    proposals::MutationOutcome::Pending(op) => {
+                        Ok(proposals::accepted_operation(&op))
+                    }
+                };
+            }
             if let Ok(action) = hub.store.find_action(
                 homestead_core::ActionScope::Record,
                 Some(&collection),

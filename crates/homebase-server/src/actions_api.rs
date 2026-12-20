@@ -115,12 +115,34 @@ pub async fn action_method(
     }
     let who = require(&hub, &headers)?;
     let actor = actor_from_headers(&hub, &headers, &who)?;
-    let action = hub.store.get_action(id)?;
     let mut input = if body.is_empty() {
         json!({})
     } else {
         parse_json(&body)?
     };
+    if let Some(local) = hub.extensions.find_local_action_by_id(id) {
+        let record_id = if local.spec.scope == ActionScope::Record {
+            input
+                .as_object_mut()
+                .and_then(|o| o.remove("record_id"))
+                .and_then(|v| v.as_str().map(str::to_string))
+                .ok_or_else(|| {
+                    ApiError(Error::invalid(
+                        "record_id is required when invoking a record-scoped action via :invoke",
+                    ))
+                })?
+        } else {
+            String::new()
+        };
+        let rec_opt = (!record_id.is_empty()).then_some(record_id.as_str());
+        return match crate::library::invoke_local_action(&hub, &who, &actor, &local, rec_opt, input)
+            .await?
+        {
+            MutationOutcome::Immediate(val) => ok_json(val),
+            MutationOutcome::Pending(op) => Ok(accepted_operation(&op)),
+        };
+    }
+    let action = hub.store.get_action(id)?;
     let record_id = if action.scope == ActionScope::Record {
         input
             .as_object_mut()

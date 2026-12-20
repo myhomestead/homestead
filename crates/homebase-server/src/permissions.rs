@@ -18,7 +18,9 @@ use crate::{ok_json, ops, parse_json, ApiError, ApiResult, AppState};
 
 fn require_groups_read(who: &Principal) -> Result<(), ApiError> {
     match who {
-        Principal::Person {
+        Principal::Superuser { .. }
+        | Principal::User { .. }
+        | Principal::Person {
             role: homestead_core::Role::Admin | homestead_core::Role::Member,
             ..
         } => Ok(()),
