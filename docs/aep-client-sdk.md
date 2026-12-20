@@ -16,7 +16,7 @@ standard from the ground up:
 
 | AEP / RFC | What Homestead Already Implements | What It Unlocks in the Client SDK |
 | --- | --- | --- |
-| **AEP-122** | Canonical resource paths (`recipes/rp8f3k2m9q`, `blobs/bl…`, `people/sam`) | Branded TypeScript path types, compile-time reference safety, and polymorphic `hs.get(path)` / `hs.update(path)` |
+| **AEP-122** | Canonical resource paths (`recipes/rp8f3k2m9q`, `blobs/bl…`, `users/sam`) | Branded TypeScript path types, compile-time reference safety, and polymorphic `hs.get(path)` / `hs.update(path)` |
 | **AEP-131–135** | Standard `Get`, `List`, `Create` (with caller-chosen `id`), `Update` (RFC 7396 JSON Merge Patch), `Delete` | Predictable typed `collection(name)` handles and idempotent offline creates |
 | **AEP-136** | Custom methods (`:undelete`, `:inspect`, `:runHandler`, `:generate`, `:batchGet`) | Uniform, discoverable action methods without ad-hoc custom routes |
 | **AEP-154** | `ETag` (`"r3"`) + `If-Match` preconditions | Built-in `mutate(path, fn)` CAS retry loop (zero silent lost updates) |
@@ -88,11 +88,11 @@ N+1 requests:
 ### 2.3 Branded AEP-122 TypeScript Generation (`GET /v1/types:typescript`)
 
 Generated TypeScript definitions include branded resource path types for every
-collection (plus `BlobPath` and `PersonPath`):
+collection (plus `BlobPath` and `UserPath`):
 
 ```ts
 export type BlobPath = `blobs/${string}`;
-export type PersonPath = `people/${string}`;
+export type UserPath = `users/${string}`;
 export type RecipePath = `recipes/${string}`;
 
 export interface Recipe extends Resource {
@@ -101,16 +101,16 @@ export interface Recipe extends Resource {
   servings?: number;
   meal_type?: "breakfast" | "lunch" | "dinner" | "dessert";
   photo?: BlobPath;
-  author?: PersonPath;
+  author?: UserPath;
 }
 
 export interface CollectionRecordMap {
-  people: Person;
+  users: User;
   recipes: Recipe;
 }
 
 export interface CollectionPathMap {
-  people: PersonPath;
+  users: UserPath;
   recipes: RecipePath;
 }
 ```
@@ -145,16 +145,8 @@ and `/.well-known/*`:
 ## 3. Client SDK Architecture (`sdk/js`)
 
 One zero-dependency ES module (`sdk/js/homestead.js` + `sdk/js/homestead.d.ts`)
-serves **both** environments cleanly:
-
-1. **Bundled app pages (`connect()`):** Unchanged zero-config entry point served
-   at `/_homestead/sdk.js`. Infers the hub from `*.apps.<host>`, redirects for
-   page tokens, registers `/sw.js`, mounts the Homestead bar, and enables
-   IndexedDB offline caching by default.
-2. **External apps, scripts, and servers (`createClient()`):** Explicit `url`
-   configuration for Node 20+, Bun, Deno, Vite, Next.js, Electron, and mobile
-   apps—no assumption of `*.apps.<host>`, no forced `/sw.js`, and no injected
-   nav bar.
+serves Node 22+, Bun, Deno, Vite, Next.js, Electron, CLIs, and Pull Workers via
+`createClient({ url, ... })`.
 
 ### 3.1 Authentication Modes (`createClient`)
 
@@ -266,8 +258,8 @@ at most 16 clauses, and at most 200 deduplicated targets):
 const page = await hs.collection("notes").list({
   expand: ["author", "receipt.document", "links:from_document"],
 });
-// `page.results[0].author` stays canonical `"people/alex"`
-const author = page.included?.["people/alex"];
+// `page.results[0].author` stays canonical `"users/alex"`
+const author = page.included?.["users/alex"];
 const doc = page.included?.["documents/doc-1"];
 
 // Single-record expand routes cleanly through `:batchGet`

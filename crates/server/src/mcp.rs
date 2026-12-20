@@ -72,7 +72,7 @@ pub(crate) fn homestead_tools() -> Value {
             "fields": {"type": "array", "items": {"type": "object"}},
             "policy": {"type": ["object", "null"]}}}},
         {"name": "delete_schema",
-         "description": "Delete a custom dynamic AEP collection (admin only). Refuses 'people' or referenced collections; pass force: true to delete even with live records.",
+         "description": "Delete a custom dynamic AEP collection (admin only). Refuses built-in 'users' or referenced collections; pass force: true to delete even with live records.",
          "inputSchema": {"type": "object", "required": ["name"], "properties": {
             "name": {"type": "string"},
             "force": {"type": "boolean"}}}},
@@ -168,7 +168,7 @@ pub(crate) fn homestead_tools() -> Value {
         {"name": "explain_policy",
          "description": "Dry-run policy simulator (admin only) returning effective decision, redacted_fields, sql_pushdown, and rule trace.",
          "inputSchema": {"type": "object", "required": ["actor", "verb", "resource"], "properties": {
-            "actor": {"type": "string", "description": "Actor path, e.g. people/sam or apps/claude"},
+            "actor": {"type": "string", "description": "Actor path, e.g. users/sam or apps/claude"},
             "verb": {"type": "string", "enum": ["read", "create", "update", "extend", "delete"]},
             "resource": {"type": "string", "description": "Record path (notes/n1) or collection (notes)"},
             "input": {"type": "object"}}}}

@@ -3409,6 +3409,7 @@ function buildClientCore({
           : null;
         const ctx = {
           ...inv,
+          hs: hb,
           hb,
           heartbeat: (extendSeconds = 30) =>
             workerCall("POST", `invocations/${encodeURIComponent(invId)}:heartbeat`, {
@@ -3477,10 +3478,33 @@ function buildClientCore({
           if (running) return;
           running = true;
           stopRequested = false;
+          const maxConcurrency = Math.max(1, typeof opts.concurrency === "number" ? opts.concurrency : 4);
+          const defaultMaxItems = opts.maxItems ?? 4;
+          const inFlight = new Set();
           try {
             while (!stopRequested) {
               try {
-                await api.pollOnce();
+                if (inFlight.size >= maxConcurrency) {
+                  await Promise.race(inFlight);
+                  continue;
+                }
+                const capacity = Math.max(1, Math.min(defaultMaxItems, maxConcurrency - inFlight.size));
+                const body = {
+                  wait_ms: opts.waitMs ?? 25000,
+                  max_items: capacity,
+                  lease_seconds: opts.leaseSeconds ?? 30,
+                };
+                if (opts.metadata && typeof opts.metadata === "object") {
+                  body.metadata = opts.metadata;
+                }
+                const polled = await workerCall("POST", `workers/${encodeURIComponent(cleanWorkerId)}:poll`, body);
+                const invs = polled && Array.isArray(polled.invocations) ? polled.invocations : [];
+                for (const inv of invs) {
+                  const p = handleOne(inv).finally(() => {
+                    inFlight.delete(p);
+                  });
+                  inFlight.add(p);
+                }
               } catch (err) {
                 if (typeof opts.onError === "function") {
                   try { opts.onError(err); } catch (_) { /* ignore */ }
@@ -3489,6 +3513,9 @@ function buildClientCore({
                   await new Promise((r) => setTimeout(r, 1000));
                 }
               }
+            }
+            if (inFlight.size > 0) {
+              await Promise.allSettled([...inFlight]);
             }
           } finally {
             running = false;

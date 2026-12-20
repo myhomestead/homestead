@@ -39,11 +39,11 @@ Authorization never relies on spoofable headers like `User-Agent`. Instead, ever
 pub struct ActorContext {
     /// "person" | "app" | "agent" | "share"
     pub kind: ActorKind,
-    /// Canonical principal path, e.g. "people/alex" or "apps/claude-code"
+    /// Canonical principal path, e.g. "users/alex", "superusers/alex", or "apps/claude-code"
     pub path: String,
     /// Bare identifier, e.g. "alex" or "claude-code"
     pub id: String,
-    /// Acting person path if acting directly or on behalf of a person ("people/alex")
+    /// Acting user path if acting directly or on behalf of a user ("users/alex" or "superusers/alex")
     pub person: Option<String>,
     /// Person role ("admin" | "member" | "guest") if known
     pub role: Option<String>,
@@ -286,8 +286,8 @@ CREATE TABLE IF NOT EXISTS proposals (
     derived_from       TEXT NOT NULL DEFAULT '[]', -- JSON array of source AEP-122 paths (blobs/records)
     changes            TEXT NOT NULL,          -- JSON array of ProposalChange
     proposed_by        TEXT NOT NULL,          -- actor.path
-    acting_person      TEXT,                   -- optional people/{id}
-    target_owner       TEXT NOT NULL DEFAULT 'household', -- "household" | "people/{id}" | "system"
+    acting_person      TEXT,                   -- optional users/{id} or superusers/{id}
+    target_owner       TEXT NOT NULL DEFAULT 'household', -- "household" | "groups/{id}" | "users/{id}" | "system"
     decided_by         TEXT,
     decision_note      TEXT,
     edited_by_approver INTEGER NOT NULL DEFAULT 0,
@@ -314,7 +314,7 @@ CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, stat
 1. **Agents can never approve or reject:** `Principal::App` and `Principal::Share` are unconditionally rejected (`403`) on `:approve` and `:reject` in `crates/core`, regardless of scopes.
 2. **Approval authority:**
    - Schema changes (`SchemaCreate`/`SchemaUpdate`/`SchemaDelete`): `Principal::Person { role: Admin }` only.
-   - Private records (`owner == "people/sam"`): strictly `Principal::Person { id: "sam", .. }`.
+   - Private records (`owner == "users/sam"`): strictly `users/sam` (or a superuser).
    - Household records (`owner == "household"`): `Principal::Person { role: Admin }`.
    - Mixed-owner batches are rejected at proposal creation (`400 InvalidArgument`) so every proposal has one clear approver boundary.
 3. **Runaway-agent cap:** Max **50** `pending` proposals per `proposed_by` principal (`429 ResourceExhausted`).

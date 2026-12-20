@@ -42,6 +42,11 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
+      - name: Build homestead binary & run flagship example regression test
+        run: |
+          cargo build -p homestead --bin homestead
+          node --test examples/expense-approval-agent/demo.test.mjs
+
   web-and-js:
     name: Web & JS (typecheck, build, tests, lint)
     runs-on: ubuntu-latest
