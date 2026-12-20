@@ -77,6 +77,12 @@ pub fn attach(hub: &Arc<Hub>) -> Arc<HomesteadState> {
     }
     let state = Arc::new(HomesteadState::default());
     hub.extensions.set_state(Arc::clone(&state));
+    if let Err(e) = hub
+        .store
+        .ensure_default_signup_mode(homestead_core::SignupMode::InviteOnly)
+    {
+        eprintln!("homestead auth settings init warning: {e}");
+    }
     hub.extensions.set_capability("apps", true);
     hub.extensions.set_capability("registry", true);
     hub.extensions.set_capability("surfaces", true);
@@ -232,6 +238,17 @@ fn handle_publish_surface(
     let body = parse_json(&body)?;
     let surface = field(&body, "surface")?;
     ok_json(surfaces::publish_from_app(&hub, &who, surface, &body)?)
+}
+
+/// Builds a [`Homebase`] instance configured with Homestead's household defaults
+/// (`SignupMode::InviteOnly`, app platform extensions, QuickJS runtime, OXC TSX
+/// bundler, App Registry, Preview Sandboxes, Guest Surfaces, and MCP App Builder).
+pub fn build(config: HomebaseConfig) -> Result<Homebase, String> {
+    let hb = Homebase::builder(config)
+        .with_default_signup_mode(homestead_core::SignupMode::InviteOnly)
+        .build()?;
+    attach(hb.handle().hub());
+    Ok(hb)
 }
 
 /// Builds the full Homestead router (attaching all Homestead app platform extensions).

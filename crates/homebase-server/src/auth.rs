@@ -123,7 +123,6 @@ fn build_origin_state(raw: &str) -> Result<OriginState, String> {
 }
 
 pub struct Hub {
-    edition: homestead_core::Edition,
     sandbox: Option<String>,
     local_key: Option<String>,
     /// Set once the hub is shared, for background work that outlives a request.
@@ -154,14 +153,6 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(store: Store, config: Config) -> Result<Hub, String> {
-        Self::new_with_edition(store, config, homestead_core::Edition::Homestead)
-    }
-
-    pub fn new_with_edition(
-        store: Store,
-        config: Config,
-        edition: homestead_core::Edition,
-    ) -> Result<Hub, String> {
         let origin_state = build_origin_state(&config.origin)?;
         let local_origin = origin_state.origin.clone();
         if let Err(e) = store.migrate_legacy_steward_ai() {
@@ -172,14 +163,6 @@ impl Hub {
         } else {
             crate::ai::SandboxAiMode::None
         };
-        let default_mode = if edition.has_apps() {
-            homestead_core::SignupMode::InviteOnly
-        } else {
-            homestead_core::SignupMode::Open
-        };
-        if let Err(e) = store.ensure_default_signup_mode(default_mode) {
-            eprintln!("auth settings init warning: {e}");
-        }
         let initial_seq = store.latest_change().unwrap_or(0);
         let (changes_tx, _) = tokio::sync::watch::channel(initial_seq);
         {
@@ -212,7 +195,6 @@ impl Hub {
             }));
         }
         let hub = Hub {
-            edition,
             store,
             local_origin: Mutex::new(local_origin),
             lan_info: Mutex::new(None),
@@ -266,13 +248,28 @@ impl Hub {
         self.me.get().and_then(|w| w.upgrade())
     }
 
-    pub fn edition(&self) -> homestead_core::Edition {
-        self.edition
-    }
-
     /// True when the Homestead app platform capability is enabled on this instance.
     pub fn has_apps(&self) -> bool {
         self.extensions.has_capability("apps")
+    }
+
+    /// Advertised platform label (`"homestead"` when the app platform is attached, else `"homebase"`).
+    pub fn edition_name(&self) -> &'static str {
+        if self.has_apps() {
+            "homestead"
+        } else {
+            "homebase"
+        }
+    }
+
+    /// Lists collections visible on this instance (`people` + custom when the app platform
+    /// is active; `users` + custom for standalone Homebase).
+    pub fn collections(&self) -> homestead_core::Result<Vec<homestead_core::Collection>> {
+        if self.has_apps() {
+            self.store.collections()
+        } else {
+            self.store.collections_for_homebase()
+        }
     }
 
     pub(crate) fn limiter_check(

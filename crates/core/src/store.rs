@@ -587,21 +587,25 @@ impl Store {
         }
     }
 
-    /// Lists all collections: built-in `people` first, followed by registered
-    /// custom collections in alphabetical order.
+    /// Lists collections for household deployments: built-in `people` first,
+    /// followed by registered custom collections in alphabetical order.
     pub fn collections(&self) -> Result<Vec<Collection>> {
-        self.collections_for_edition(crate::Edition::Homestead)
+        self.collections_with_builtin(schema::people_collection())
     }
 
-    /// Lists collections for the active server [`crate::Edition`]:
-    /// - `Edition::Homebase`: built-in `users` followed by registered custom collections (no `people`).
-    /// - `Edition::Homestead`: built-in `people` followed by registered custom collections.
-    pub fn collections_for_edition(&self, edition: crate::Edition) -> Result<Vec<Collection>> {
-        let conn = self.conn();
-        let mut out = match edition {
-            crate::Edition::Homebase => vec![users_collection_conn(&conn)?],
-            crate::Edition::Homestead => vec![schema::people_collection()],
+    /// Lists collections for standalone Homebase deployments: built-in `users`
+    /// first, followed by registered custom collections in alphabetical order.
+    pub fn collections_for_homebase(&self) -> Result<Vec<Collection>> {
+        let users = {
+            let conn = self.conn();
+            users_collection_conn(&conn)?
         };
+        self.collections_with_builtin(users)
+    }
+
+    fn collections_with_builtin(&self, builtin: Collection) -> Result<Vec<Collection>> {
+        let conn = self.conn();
+        let mut out = vec![builtin];
         let mut stmt = conn.prepare(
             "SELECT name, type_name, id_prefix, description, fields, policy
              FROM collections WHERE name NOT IN ('people', 'users') ORDER BY name ASC",

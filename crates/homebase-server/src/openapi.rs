@@ -1757,7 +1757,7 @@ pub async fn get_spec(
 ) -> ApiResult {
     let collections = match &who {
         Principal::App { id, .. } => pages::app_typescript_collections(&hub, id)?,
-        _ => hub.store.collections_for_edition(hub.edition())?,
+        _ => hub.collections()?,
     };
     let name = hub
         .store

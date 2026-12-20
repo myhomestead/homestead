@@ -471,7 +471,6 @@ async fn run_request_interceptors(
 }
 
 async fn capabilities(State(hub): State<AppState>) -> ApiResult {
-    let edition = hub.edition();
     let has_apps = hub.has_apps();
     let mut features = json!({
         "apps": has_apps,
@@ -489,7 +488,7 @@ async fn capabilities(State(hub): State<AppState>) -> ApiResult {
         }
     }
     ok_json(json!({
-        "edition": edition.as_str(),
+        "edition": hub.edition_name(),
         "features": features,
     }))
 }
@@ -1099,7 +1098,7 @@ async fn homestead_backend_prompt(State(hub): State<AppState>, Auth(who): Auth) 
 }
 
 async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {
-    ok_json(json!({ "results": hub.store.collections_for_edition(hub.edition())? }))
+    ok_json(json!({ "results": hub.collections()? }))
 }
 
 async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
@@ -1107,7 +1106,7 @@ async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> 
         homestead_core::Principal::App { id, .. } => {
             pages::app_typescript_collections(&hub, id)?
         }
-        _ => hub.store.collections_for_edition(hub.edition())?,
+        _ => hub.collections()?,
     };
     let mut res = (StatusCode::OK, pages::sdk_typescript(&collections)).into_response();
     let h = res.headers_mut();
@@ -1137,9 +1136,7 @@ async fn create_type(
             let created = hub.store.register_collection(&spec, &who.path())?;
             hub.store
                 .log_auth(&who.path(), "type.create", &format!("types/{}", created.name))?;
-            if hub.edition().has_apps() {
-                crate::pages::refresh_all_app_ide_files(&hub);
-            }
+            hub.extensions.notify_schema_observers(&hub);
             ok_json(created)
         }
         homestead_core::Decision::RequireProposal { reason } => {
@@ -1227,9 +1224,7 @@ async fn update_type(
             let updated = hub.store.update_collection(&merged, &who.path())?;
             hub.store
                 .log_auth(&who.path(), "type.update", &format!("types/{}", updated.name))?;
-            if hub.edition().has_apps() {
-                crate::pages::refresh_all_app_ide_files(&hub);
-            }
+            hub.extensions.notify_schema_observers(&hub);
             ok_json(updated)
         }
         homestead_core::Decision::RequireProposal { reason } => {
@@ -1273,9 +1268,7 @@ async fn delete_type(
             hub.store.delete_collection_force(&name, q.force)?;
             hub.store
                 .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
-            if hub.edition().has_apps() {
-                crate::pages::refresh_all_app_ide_files(&hub);
-            }
+            hub.extensions.notify_schema_observers(&hub);
             ok_json(json!({ "deleted": true, "name": name }))
         }
         homestead_core::Decision::RequireProposal { reason } => {

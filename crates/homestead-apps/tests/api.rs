@@ -9760,5 +9760,57 @@ async fn aep_client_openapi_batch_get_and_cors() {
         .is_none());
 }
 
+#[tokio::test]
+async fn homestead_builds_cleanly_via_homebase_library_api_without_edition() {
+    let hb = homestead_apps::build(
+        homestead_apps::HomebaseConfig::in_memory("http://localhost:8787")
+            .with_setup_code("builder-setup-123"),
+    )
+    .unwrap();
+    let app = TestHub(hb.router());
+
+    // Capabilities reflect Homestead platform capabilities without any Edition enum.
+    let caps = app.call("GET", "/v1/capabilities", None, &[], None).await;
+    assert_eq!(caps.status, StatusCode::OK);
+    assert_eq!(caps.body["edition"], "homestead");
+    assert_eq!(caps.body["features"]["apps"], true);
+    assert_eq!(caps.body["features"]["registry"], true);
+    assert_eq!(caps.body["features"]["surfaces"], true);
+    assert_eq!(caps.body["features"]["sandboxes"], true);
+
+    // Household default signup mode is invite_only (while standalone Homebase defaults to open).
+    let auth_cfg = app.call("GET", "/v1/auth/config", None, &[], None).await;
+    assert_eq!(auth_cfg.status, StatusCode::OK);
+    assert_eq!(auth_cfg.body["signup_mode"], "invite_only");
+
+    // Completing setup and listing types exposes Homestead's built-in `people` collection.
+    let setup = app
+        .call(
+            "POST",
+            "/v1/homestead:setup",
+            None,
+            &[],
+            Some(json!({
+                "setup_code": "builder-setup-123",
+                "homestead_name": "Builder Home",
+                "admin_id": "alex",
+                "display_name": "Alex"
+            })),
+        )
+        .await;
+    assert_eq!(setup.status, StatusCode::OK, "{}", setup.body);
+    let admin = setup.body["token"].as_str().unwrap().to_string();
+
+    let types = app.call("GET", "/v1/types", Some(&admin), &[], None).await;
+    assert_eq!(types.status, StatusCode::OK);
+    let names: Vec<&str> = types.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["people"]);
+}
+
 
 

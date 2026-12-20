@@ -22,10 +22,9 @@ use homestead_core::policy::{eval_policy_condition, PolicyEvalContext};
 use homestead_core::{
     Access, Action, ActionScope, ActorContext, BeforeHookDecision, Blob, Collection,
     CreateActionInput, CreateGroupInput, CreateHookInput, CreateProposalInput, CreateWorkerInput,
-    CreatedWorker, Edition, Error, Hook, HookEvent, Invocation, IssueTokenOptions,
-    IssuedToken, ListInvocationsParams, ListParams, ListResult, Principal, ProposalChange,
-    Resource, Result, SearchHit, SignupMode, Store, UpdateActionInput, UpdateHookInput,
-    UpdateWorkerInput, Worker,
+    CreatedWorker, Error, Hook, HookEvent, Invocation, IssueTokenOptions, IssuedToken,
+    ListInvocationsParams, ListParams, ListResult, Principal, ProposalChange, Resource, Result,
+    SearchHit, SignupMode, Store, UpdateActionInput, UpdateHookInput, UpdateWorkerInput, Worker,
 };
 use serde_json::{json, Value};
 
@@ -759,7 +758,6 @@ pub struct HomebaseConfig {
     local_key: Option<String>,
     sandbox: Option<String>,
     allow_local_hook_urls: Option<bool>,
-    edition: Edition,
 }
 
 impl HomebaseConfig {
@@ -773,7 +771,6 @@ impl HomebaseConfig {
             local_key: None,
             sandbox: None,
             allow_local_hook_urls: None,
-            edition: Edition::Homebase,
         }
     }
 
@@ -787,7 +784,6 @@ impl HomebaseConfig {
             local_key: None,
             sandbox: None,
             allow_local_hook_urls: Some(true),
-            edition: Edition::Homebase,
         }
     }
 
@@ -813,13 +809,6 @@ impl HomebaseConfig {
 
     pub fn with_allow_local_hook_urls(mut self, allow: bool) -> Self {
         self.allow_local_hook_urls = Some(allow);
-        self
-    }
-
-    /// Internal bridge while Homestead transitions off `Edition`.
-    #[doc(hidden)]
-    pub fn with_edition(mut self, edition: Edition) -> Self {
-        self.edition = edition;
         self
     }
 }
@@ -1002,7 +991,7 @@ impl HomebaseBuilder {
             }
         }
 
-        let hub = Hub::new_with_edition(
+        let hub = Hub::new(
             store,
             Config {
                 origin: self.config.origin,
@@ -1010,7 +999,6 @@ impl HomebaseBuilder {
                 sandbox: self.config.sandbox,
                 local_key: self.config.local_key,
             },
-            self.config.edition,
         )?;
         if let Some(allow) = self.config.allow_local_hook_urls {
             hub.hooks.set_allow_local_http_urls(allow);
@@ -1237,7 +1225,7 @@ pub struct CollectionsApi<'a> {
 
 impl<'a> CollectionsApi<'a> {
     pub fn list(&self) -> Result<Vec<Collection>> {
-        self.hub.store.collections_for_edition(self.hub.edition())
+        self.hub.collections()
     }
 
     pub fn get(&self, name: &str) -> Result<Collection> {

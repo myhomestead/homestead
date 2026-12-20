@@ -232,8 +232,5 @@ fn run_post_approve_effects(hub: &Hub, approver: &Principal, applied: &[AppliedC
     }
     if schema_changed {
         hub.extensions.notify_schema_observers(hub);
-        if hub.edition().has_apps() {
-            crate::pages::refresh_all_app_ide_files(hub);
-        }
     }
 }
