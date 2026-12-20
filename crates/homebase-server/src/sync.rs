@@ -386,10 +386,11 @@ fn page(
                 .unwrap_or("");
             let can_see_op = matches!(
                 who,
-                Principal::Person {
-                    role: homestead_core::Role::Admin,
-                    ..
-                }
+                Principal::Superuser { .. }
+                    | Principal::Person {
+                        role: homestead_core::Role::Admin,
+                        ..
+                    }
             ) || who.path() == op_actor;
             if !can_see_op {
                 continue;

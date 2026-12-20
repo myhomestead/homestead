@@ -127,7 +127,9 @@ fn coarse_capability_decision(
     verb: RecordVerb,
 ) -> Decision {
     match who {
-        Principal::Person { .. } => Decision::Allow,
+        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {
+            Decision::Allow
+        }
         Principal::App { scopes, .. } => {
             scope_decision_for_record(scopes, app_scope_collection, verb)
         }
@@ -140,6 +142,8 @@ fn coarse_capability_decision(
 /// Default household role check (for when no explicit `allow` policy or grant overrides it).
 fn baseline_role_allows(who: &Principal, target_collection: &str, verb: RecordVerb) -> bool {
     match who {
+        Principal::Superuser { .. } => true,
+        Principal::User { .. } => target_collection != "people" || verb == RecordVerb::Read,
         Principal::Person { role, .. } => role_allows_record(*role, target_collection, verb),
         Principal::App { person: Some((_, role)), .. } => {
             role_allows_record(*role, target_collection, verb)
@@ -156,6 +160,7 @@ fn baseline_owner_visible(who: &Principal, actor: &ActorContext, owner: &str) ->
 
 fn principal_blob_decision(who: &Principal, access: Access) -> Decision {
     match who {
+        Principal::Superuser { .. } | Principal::User { .. } => Decision::Allow,
         Principal::Person { role, .. } => {
             if matches!(role, Role::Admin | Role::Member) {
                 Decision::Allow
@@ -178,10 +183,11 @@ fn principal_blob_decision(who: &Principal, access: Access) -> Decision {
 fn pushdown_owner_list(who: &Principal, actor: &ActorContext) -> Option<Vec<String>> {
     if matches!(
         who,
-        Principal::Person {
-            role: Role::Admin,
-            ..
-        }
+        Principal::Superuser { .. }
+            | Principal::Person {
+                role: Role::Admin,
+                ..
+            }
     ) {
         return None;
     }
@@ -507,6 +513,19 @@ impl Store {
             }
         };
 
+        // Direct human superusers bypass collection/record policies & grants.
+        if actor.is_superuser && !actor.is_agent {
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "superuser".into(),
+                    rule: "isolated operator superuser bypass".into(),
+                    result: "allow".into(),
+                    field: None,
+                });
+            }
+            return Ok((Decision::Allow, None));
+        }
+
         let compiled = self.compiled_policy(target_collection)?;
         let rec_json = record.to_json();
         let next_json = if matches!(verb, RecordVerb::Update | RecordVerb::Extend) {
@@ -754,6 +773,18 @@ impl Store {
             }
         };
 
+        if actor.is_superuser && !actor.is_agent {
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "superuser".into(),
+                    rule: "isolated operator superuser bypass".into(),
+                    result: "allow".into(),
+                    field: None,
+                });
+            }
+            return Ok(Decision::Allow);
+        }
+
         let mut next_obj = input.clone();
         if let Some(map) = next_obj.as_object_mut() {
             map.entry("owner".to_string())
@@ -891,10 +922,12 @@ impl Store {
     /// Evaluates the tri-state policy for schema reads or mutations (`schema:read|propose|write`).
     pub fn evaluate_schema_policy(&self, who: &Principal, write: bool) -> Decision {
         match who {
-            Principal::Person {
+            Principal::Superuser { .. }
+            | Principal::Person {
                 role: Role::Admin, ..
             } => Decision::Allow,
-            Principal::Person {
+            Principal::User { .. }
+            | Principal::Person {
                 role: Role::Member, ..
             } => {
                 if write {
@@ -1082,6 +1115,9 @@ impl Store {
         collection: &str,
         snapshot: &mut Value,
     ) -> Result<Vec<String>> {
+        if actor.is_superuser && !actor.is_agent {
+            return Ok(Vec::new());
+        }
         let Some(compiled) = self.compiled_policy(collection)? else {
             return Ok(Vec::new());
         };
@@ -1205,11 +1241,15 @@ impl Store {
 
         let admin_unrestricted = matches!(
             who,
-            Principal::Person {
-                role: Role::Admin,
-                ..
-            }
+            Principal::Superuser { .. }
+                | Principal::Person {
+                    role: Role::Admin,
+                    ..
+                }
         );
+        if actor.is_superuser && !actor.is_agent {
+            return Ok(VisibilityFilter::All);
+        }
 
         // Determine SQL pushdown eligibility:
         // Safe to push down `owner IN (...) OR EXISTS(grant)` when:
@@ -1280,6 +1320,9 @@ impl Store {
         app_scope_collection: &str,
         snapshot: &Value,
     ) -> Result<bool> {
+        if actor.is_superuser && !actor.is_agent {
+            return Ok(true);
+        }
         let coarse = coarse_capability_decision(who, app_scope_collection, RecordVerb::Read);
         if coarse.is_deny() {
             return Ok(false);
@@ -1494,6 +1537,22 @@ impl Store {
     }
 
     fn resolve_simulated_principal(&self, actor_path: &str) -> Result<Principal> {
+        if let Some(su_id) = actor_path.strip_prefix("superusers/") {
+            let su = self.get_superuser(su_id)?;
+            return Ok(Principal::Superuser {
+                id: su.id,
+                email: su.email,
+            });
+        }
+        if let Some(uid) = actor_path.strip_prefix("users/") {
+            let conn = self.conn();
+            let email = crate::auth_v2::active_user_email_conn(&conn, uid)?
+                .ok_or_else(|| Error::NotFound(format!("{actor_path} not found")))?;
+            return Ok(Principal::User {
+                id: uid.to_string(),
+                email,
+            });
+        }
         if let Some(pid) = actor_path.strip_prefix("people/") {
             let conn = self.conn();
             let role = crate::auth::person_role(&conn, pid)?

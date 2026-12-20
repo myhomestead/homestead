@@ -31,6 +31,9 @@ const MAX_KIND_DEPTH: usize = 16;
 /// System/API route prefixes that cannot be registered as custom collections.
 pub const RESERVED_COLLECTION_NAMES: &[&str] = &[
     "people",
+    "users",
+    "superusers",
+    "auth",
     "blobs",
     "apps",
     "invites",
@@ -135,8 +138,101 @@ pub struct Collection {
     pub policy: Option<crate::policy::CollectionPolicy>,
 }
 
-/// The sole built-in record collection (platform primitive for identity,
-/// roles, passkeys, invites, and sharing).
+/// Built-in Homebase Auth v2 `users` collection (`users/{id}`).
+///
+/// Stores application end-user profiles; credentials (`auth_passwords`,
+/// `passkeys`, `auth_verification_tokens`) live in separate private auth tables
+/// and never appear in record JSON or change feeds.
+pub fn users_collection() -> Collection {
+    let mut fields_policy = std::collections::BTreeMap::new();
+    fields_policy.insert(
+        "email_verified".into(),
+        crate::policy::FieldPolicy {
+            read: None,
+            write: Some("actor.is_superuser".into()),
+            require_proposal: None,
+        },
+    );
+    fields_policy.insert(
+        "disabled".into(),
+        crate::policy::FieldPolicy {
+            read: None,
+            write: Some("actor.is_superuser".into()),
+            require_proposal: None,
+        },
+    );
+    Collection {
+        name: "users".into(),
+        type_name: "user".into(),
+        id_prefix: "us".into(),
+        description: "Application user accounts".into(),
+        fields: vec![
+            Field {
+                name: "email".into(),
+                kind: Kind::String,
+                required: false,
+                description: "Unique case-insensitive email address".into(),
+            },
+            Field {
+                name: "email_verified".into(),
+                kind: Kind::Bool,
+                required: false,
+                description: "Whether the user's email address has been verified".into(),
+            },
+            Field {
+                name: "display_name".into(),
+                kind: Kind::String,
+                required: true,
+                description: "Display name".into(),
+            },
+            Field {
+                name: "avatar".into(),
+                kind: Kind::String,
+                required: false,
+                description: "Avatar URL or blobs/{id} reference".into(),
+            },
+            Field {
+                name: "disabled".into(),
+                kind: Kind::Bool,
+                required: false,
+                description: "When true, the user cannot sign in and active sessions are invalid"
+                    .into(),
+            },
+        ],
+        policy: Some(crate::policy::CollectionPolicy {
+            default_posture: Some(crate::policy::DefaultPosture::OwnerAndGrants),
+            read: Some(crate::policy::VerbPolicy {
+                allow: Some("actor.path == record.path || actor.is_superuser".into()),
+                ..Default::default()
+            }),
+            create: Some(crate::policy::VerbPolicy {
+                allow: Some("actor.is_superuser".into()),
+                ..Default::default()
+            }),
+            update: Some(crate::policy::VerbPolicy {
+                allow: Some("actor.path == record.path || actor.is_superuser".into()),
+                ..Default::default()
+            }),
+            delete: Some(crate::policy::VerbPolicy {
+                allow: Some("actor.is_superuser".into()),
+                ..Default::default()
+            }),
+            fields: fields_policy,
+        }),
+    }
+}
+
+/// Core field names on `users` that cannot be removed when extending the `users` schema.
+pub const USERS_CORE_FIELDS: &[&str] = &[
+    "email",
+    "email_verified",
+    "display_name",
+    "avatar",
+    "disabled",
+];
+
+/// The Homestead household profile collection (identity, roles, passkeys,
+/// invites, and sharing).
 pub fn people_collection() -> Collection {
     Collection {
         name: "people".into(),
@@ -410,19 +506,21 @@ pub fn reference_targets(coll: &Collection) -> Vec<&str> {
 
 /// Validates a record or blob `owner` value.
 ///
-/// Accepts `"household"` (alias for `"groups/household"`), `"people/{id}"`,
-/// `"groups/{id}"`, or `"apps/{id}"`.
+/// Accepts `"household"` (alias for `"groups/household"`), `"users/{id}"`,
+/// `"superusers/{id}"`, `"people/{id}"`, `"groups/{id}"`, or `"apps/{id}"`.
 pub fn validate_owner(owner: &str) -> Result<()> {
     if owner == "household" {
         return Ok(());
     }
     if let Some((prefix, id)) = owner.split_once('/') {
-        if matches!(prefix, "people" | "groups" | "apps") && ids::validate(id).is_ok() {
+        if matches!(prefix, "users" | "superusers" | "people" | "groups" | "apps")
+            && ids::validate(id).is_ok()
+        {
             return Ok(());
         }
     }
     Err(Error::invalid(format!(
-        "owner \"{owner}\" must be \"household\", \"people/{{id}}\", \"groups/{{id}}\", or \"apps/{{id}}\""
+        "owner \"{owner}\" must be \"household\", \"users/{{id}}\", \"people/{{id}}\", \"groups/{{id}}\", or \"apps/{{id}}\""
     )))
 }
 

@@ -1532,6 +1532,55 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         }),
     );
 
+    // Auth v2 (isolated superusers + built-in users email/password + settings)
+    for (p, summary, method) in [
+        ("/v1/auth/config", "Public authentication configuration (signup mode, password policy, OAuth providers)", "get"),
+        ("/v1/auth/me", "Current authenticated principal, groups, and account snapshot", "get"),
+        ("/v1/auth:signUp", "Self-service user registration (subject to signup_mode)", "post"),
+        ("/v1/auth:signInWithPassword", "End-user email + password sign-in", "post"),
+        ("/v1/auth:signOut", "Revoke current session token and clear cookie", "post"),
+        ("/v1/auth:changePassword", "Change password for the signed-in user or superuser (blocked for agents)", "post"),
+        ("/v1/auth:requestPasswordReset", "Request a one-time password reset token (no account enumeration)", "post"),
+        ("/v1/auth:confirmPasswordReset", "Consume a password reset token and set a new password", "post"),
+        ("/v1/auth:createInvite", "Create an invite_only registration token (superuser only)", "post"),
+        ("/v1/superusers:bootstrap", "First-run creation of the initial isolated superuser", "post"),
+        ("/v1/superusers:signInWithPassword", "Operator superuser email + password sign-in", "post"),
+        ("/v1/users/{id}:setPassword", "Set or rotate a user's password (superuser only)", "post"),
+        ("/v1/users/{id}:createPasswordResetToken", "Mint a one-time password reset token for a user (superuser only)", "post"),
+        ("/v1/users/{id}:revokeSessions", "Revoke all active sessions and close live SSE/MCP streams for a user", "post"),
+        ("/v1/users/{id}:impersonate", "Mint a short-lived, audited impersonation session token for a user (superuser only)", "post"),
+    ] {
+        paths.insert(
+            p.into(),
+            json!({
+                method: {
+                    "summary": summary,
+                    "responses": { "200": { "description": "Success" } }
+                }
+            }),
+        );
+    }
+    paths.insert(
+        "/v1/auth/settings".into(),
+        json!({
+            "get": { "summary": "Read instance auth settings (superuser only)", "responses": { "200": { "description": "AuthSettings" } } },
+            "patch": { "summary": "Update instance auth settings (superuser only)", "responses": { "200": { "description": "AuthSettings" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/superusers".into(),
+        json!({
+            "get": { "summary": "List isolated superuser operators (superuser only)", "responses": { "200": { "description": "Superuser list" } } },
+            "post": { "summary": "Create a superuser operator (superuser only)", "responses": { "200": { "description": "Created superuser" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/superusers/{id}".into(),
+        json!({
+            "delete": { "summary": "Delete a superuser operator (refuses deleting last superuser)", "responses": { "200": { "description": "Deleted" } } }
+        }),
+    );
+
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -1561,7 +1610,7 @@ pub async fn get_spec(
 ) -> ApiResult {
     let collections = match &who {
         Principal::App { id, .. } => pages::app_typescript_collections(&hub, id)?,
-        _ => hub.store.collections()?,
+        _ => hub.store.collections_for_edition(hub.edition())?,
     };
     let name = hub
         .store

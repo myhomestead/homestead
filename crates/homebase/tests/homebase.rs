@@ -2736,3 +2736,497 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         "revoked token must close GET /mcp without pushing post-revocation events"
     );
 }
+
+#[tokio::test]
+async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_agent_guardrails() {
+    let hub = std::sync::Arc::new(
+        Hub::new_with_edition(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("boot-code-42".into()),
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    // 1. Public config starts with no superuser and standalone Homebase default `signup_mode: "open"`.
+    let (st, cfg) = call(&router, "GET", "/v1/auth/config", None, None).await;
+    assert_eq!(st, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["has_superuser"], false);
+    assert_eq!(cfg["signup_mode"], "open");
+
+    // Wrong setup code rejected on bootstrap.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "wrong",
+            "email": "ops@example.com",
+            "password": "super-secret-password"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Valid first-run superuser bootstrap succeeds and returns operator token.
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "boot-code-42",
+            "email": "Ops@Example.com",
+            "password": "super-secret-password",
+            "display_name": "Alex Ops"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let su_tok = boot["token"].as_str().unwrap().to_string();
+    let su_id = boot["superuser"]["id"].as_str().unwrap().to_string();
+    assert_eq!(boot["superuser"]["email"], "ops@example.com");
+
+    // Second bootstrap is refused.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "boot-code-42",
+            "email": "ops2@example.com",
+            "password": "super-secret-password"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+
+    // Superuser sign-in with email + password works; wrong password -> 401.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/superusers:signInWithPassword",
+        None,
+        Some(json!({ "email": "ops@example.com", "password": "wrong-password" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, su_signin) = call(
+        &router,
+        "POST",
+        "/v1/superusers:signInWithPassword",
+        None,
+        Some(json!({ "email": "OPS@example.com", "password": "super-secret-password" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{su_signin}");
+    assert_eq!(su_signin["superuser"]["id"], su_id);
+
+    // Superuser cannot be deleted when it is the last one; adding a 2nd allows deleting the 2nd.
+    let (st, _) = call(
+        &router,
+        "DELETE",
+        &format!("/v1/superusers/{su_id}"),
+        Some(&su_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+
+    let (st, su2) = call(
+        &router,
+        "POST",
+        "/v1/superusers",
+        Some(&su_tok),
+        Some(json!({ "email": "ops2@example.com", "password": "second-password-123" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{su2}");
+    let su2_id = su2["id"].as_str().unwrap().to_string();
+    let (st, _) = call(
+        &router,
+        "DELETE",
+        &format!("/v1/superusers/{su2_id}"),
+        Some(&su_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Standalone Homebase `/v1/types` exposes `users` (NO `people`) and allows extending `users`.
+    let (st, types) = call(&router, "GET", "/v1/types", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{types}");
+    let type_names: Vec<&str> = types["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(type_names.contains(&"users"), "{type_names:?}");
+    assert!(!type_names.contains(&"people"), "Homebase should not list people: {type_names:?}");
+
+    // Superusers are strictly isolated from `/v1/users`.
+    let (st, users_empty) = call(&router, "GET", "/v1/users", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{users_empty}");
+    assert_eq!(users_empty["results"].as_array().unwrap().len(), 0);
+
+    // Extending `users` with a custom `bio` field succeeds; removing core `email` fails; deleting `users` fails.
+    let mut extended_fields = types["results"][0]["fields"].as_array().unwrap().clone();
+    extended_fields.push(json!({ "name": "bio", "kind": "string", "required": false }));
+    let (st, upd_users) = call(
+        &router,
+        "PATCH",
+        "/v1/types/users",
+        Some(&su_tok),
+        Some(json!({ "fields": extended_fields })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{upd_users}");
+
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/types/users",
+        Some(&su_tok),
+        Some(json!({ "fields": [{ "name": "display_name", "kind": "string", "required": true }] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = call(&router, "DELETE", "/v1/types/users", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+
+    // 3. Self-service `POST /v1/auth:signUp` in `open` mode.
+    let (st, alice_signup) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({
+            "email": "Alice@Example.com",
+            "password": "alice-password-123",
+            "display_name": "Alice"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{alice_signup}");
+    let alice_tok = alice_signup["token"].as_str().unwrap().to_string();
+    let alice_id = alice_signup["user"]["id"].as_str().unwrap().to_string();
+    let alice_path = format!("users/{alice_id}");
+    assert_eq!(alice_signup["user"]["email"], "alice@example.com");
+    assert!(alice_signup["user"].get("password").is_none());
+    assert!(alice_signup["user"].get("password_hash").is_none());
+
+    // Duplicate email (case-insensitive) -> 409; short password -> 400.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({ "email": "alice@example.com", "password": "another-password" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({ "email": "short@example.com", "password": "123" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // `GET /v1/auth/me` reports accurate user & superuser context.
+    let (st, alice_me) = call(&router, "GET", "/v1/auth/me", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{alice_me}");
+    assert_eq!(alice_me["kind"], "user");
+    assert_eq!(alice_me["principal"], alice_path);
+    assert_eq!(alice_me["is_superuser"], false);
+    assert_eq!(alice_me["has_password"], true);
+
+    let (st, su_me) = call(&router, "GET", "/v1/auth/me", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{su_me}");
+    assert_eq!(su_me["kind"], "superuser");
+    assert_eq!(su_me["is_superuser"], true);
+
+    // 4. `signup_mode: "closed"` blocks signup; `"invite_only"` enforces one-time email-bound invite token.
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/auth/settings",
+        Some(&su_tok),
+        Some(json!({ "signup_mode": "closed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({ "email": "bob@example.com", "password": "bob-password-123" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/auth/settings",
+        Some(&su_tok),
+        Some(json!({ "signup_mode": "invite_only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, inv) = call(
+        &router,
+        "POST",
+        "/v1/auth:createInvite",
+        Some(&su_tok),
+        Some(json!({ "email": "bob@example.com" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inv}");
+    let inv_tok = inv["token"].as_str().unwrap().to_string();
+
+    // Wrong email for invite -> 403.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({ "email": "eve@example.com", "password": "eve-password-123", "invite_token": inv_tok })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Matching email -> 200; replay of invite -> 403.
+    let (st, bob_signup) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({
+            "email": "bob@example.com",
+            "password": "bob-password-123",
+            "display_name": "Bob",
+            "invite_token": inv_tok
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bob_signup}");
+    let bob_id = bob_signup["user"]["id"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({ "email": "bob2@example.com", "password": "bob-password-123", "invite_token": inv_tok })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Permissions v2 default `users` isolation: Alice can read/update her own `bio`,
+    //    cannot set `email_verified: true`, and cannot see Bob!
+    let (st, alice_upd) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/users/{alice_id}"),
+        Some(&alice_tok),
+        Some(json!({ "bio": "Builds with Homebase" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{alice_upd}");
+    assert_eq!(alice_upd["bio"], "Builds with Homebase");
+
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/users/{alice_id}"),
+        Some(&alice_tok),
+        Some(json!({ "email_verified": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = call(
+        &router,
+        "GET",
+        &format!("/v1/users/{bob_id}"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 6. Password change, password reset, impersonation, and instant revocation.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth:changePassword",
+        Some(&alice_tok),
+        Some(json!({
+            "current_password": "alice-password-123",
+            "new_password": "alice-new-password-456"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, alice_login2) = call(
+        &router,
+        "POST",
+        "/v1/auth:signInWithPassword",
+        None,
+        Some(json!({ "email": "alice@example.com", "password": "alice-new-password-456" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{alice_login2}");
+
+    // Superuser mints password reset token -> confirm resets password and revokes Alice's sessions.
+    let (st, rst) = call(
+        &router,
+        "POST",
+        &format!("/v1/users/{alice_id}:createPasswordResetToken"),
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rst}");
+    let reset_tok = rst["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth:confirmPasswordReset",
+        None,
+        Some(json!({ "token": reset_tok, "new_password": "alice-reset-password-789" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Old session token was revoked by password reset!
+    let (st, _) = call(&router, "GET", "/v1/auth/me", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Superuser impersonation mints short-lived user session acting strictly as Bob.
+    let (st, imp) = call(
+        &router,
+        "POST",
+        &format!("/v1/users/{bob_id}:impersonate"),
+        Some(&su_tok),
+        Some(json!({ "ttl_seconds": 300 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{imp}");
+    let imp_tok = imp["token"].as_str().unwrap().to_string();
+    let (st, imp_me) = call(&router, "GET", "/v1/auth/me", Some(&imp_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imp_me["principal"], format!("users/{bob_id}"));
+    assert_eq!(imp_me["is_superuser"], false);
+    // Impersonated Bob cannot access superuser routes.
+    let (st, _) = call(&router, "GET", "/v1/superusers", Some(&imp_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Disabling Bob immediately invalidates Bob's impersonation token too!
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        &format!("/v1/users/{bob_id}"),
+        Some(&su_tok),
+        Some(json!({ "disabled": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&router, "GET", "/v1/auth/me", Some(&imp_tok), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 7. Agentic anti-escalation guardrails:
+    //    - Attenuated token minted from superuser loses `is_superuser` and cannot call `/v1/superusers` or `/v1/auth/settings`.
+    let (st, atten) = call(
+        &router,
+        "POST",
+        "/v1/tokens:attenuate",
+        Some(&su_tok),
+        Some(json!({ "scopes": ["*:read"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{atten}");
+    let atten_tok = atten["token"].as_str().unwrap().to_string();
+    let (st, atten_me) = call(&router, "GET", "/v1/auth/me", Some(&atten_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(atten_me["is_superuser"], false);
+    let (st, _) = call(&router, "GET", "/v1/superusers", Some(&atten_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = call(&router, "GET", "/v1/auth/settings", Some(&atten_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    //    - Dedicated agent client (`client_kind: "agent"`) is hard-blocked on all privileged auth routes.
+    let (st, bot) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=triage-bot",
+        Some(&su_tok),
+        Some(json!({
+            "display_name": "Triage Bot",
+            "client_kind": "agent",
+            "scopes": ["*:write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bot}");
+    let (st, bot_issued) = call(
+        &router,
+        "POST",
+        "/v1/apps/triage-bot:issueToken",
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bot_issued}");
+    let bot_tok = bot_issued["token"].as_str().unwrap().to_string();
+    for (m, p, b) in [
+        ("GET", "/v1/superusers", None),
+        ("GET", "/v1/auth/settings", None),
+        (
+            "POST",
+            &format!("/v1/users/{alice_id}:impersonate"),
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            &format!("/v1/users/{alice_id}:setPassword"),
+            Some(json!({ "password": "hacked-password-123" })),
+        ),
+    ] {
+        let (st, _) = call(&router, m, p, Some(&bot_tok), b).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "agent must be blocked on {m} {p}");
+    }
+
+    // 8. OpenAPI 3.1 documents Auth v2 paths.
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    for p in [
+        "/v1/auth/config",
+        "/v1/auth/settings",
+        "/v1/auth/me",
+        "/v1/auth:signUp",
+        "/v1/auth:signInWithPassword",
+        "/v1/superusers:bootstrap",
+        "/v1/superusers:signInWithPassword",
+        "/v1/users/{id}:impersonate",
+    ] {
+        assert!(spec["paths"].get(p).is_some(), "missing OpenAPI path {p}");
+    }
+}

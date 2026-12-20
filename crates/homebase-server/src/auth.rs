@@ -175,6 +175,14 @@ impl Hub {
         } else {
             crate::ai::SandboxAiMode::None
         };
+        let default_mode = if edition.has_apps() {
+            homestead_core::SignupMode::InviteOnly
+        } else {
+            homestead_core::SignupMode::Open
+        };
+        if let Err(e) = store.ensure_default_signup_mode(default_mode) {
+            eprintln!("auth settings init warning: {e}");
+        }
         let initial_seq = store.latest_change().unwrap_or(0);
         let (changes_tx, _) = tokio::sync::watch::channel(initial_seq);
         {
@@ -273,6 +281,10 @@ impl Hub {
                 "this Homestead is already set up".into(),
             ))),
         }
+    }
+
+    pub(crate) fn has_setup_code(&self) -> bool {
+        self.setup_code.lock().expect("setup lock").is_some()
     }
 
     pub(crate) fn finish_setup(&self) {
@@ -962,6 +974,8 @@ pub async fn nav(
     headers: HeaderMap,
 ) -> ApiResult {
     let role = match &who {
+        Principal::Superuser { .. } => Role::Admin,
+        Principal::User { .. } => Role::Member,
         Principal::Person { role, .. } => *role,
         Principal::App {
             person: Some((_, role)),
@@ -1163,6 +1177,35 @@ pub async fn get_session(
     }
     let who = require(&hub, &headers)?;
     let body = match &who {
+        Principal::Superuser { id, email } => {
+            let mut v = json!({
+                "principal": who.path(),
+                "kind": "superuser",
+                "is_superuser": true,
+                "role": "admin",
+                "email": email,
+                "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
+            });
+            if let Ok(su) = hub.store.get_superuser(id) {
+                v["display_name"] = su.display_name.into();
+            }
+            v
+        }
+        Principal::User { id, email } => {
+            let mut v = json!({
+                "principal": who.path(),
+                "kind": "user",
+                "is_superuser": false,
+                "email": email,
+                "via_front_door": headers.get("x-homestead-via-front-door").is_some(),
+            });
+            if let Ok(rec) = hub.store.get("users", id) {
+                if let Some(name) = rec.data.get("display_name").and_then(Value::as_str) {
+                    v["display_name"] = name.into();
+                }
+            }
+            v
+        }
         Principal::Person { id, role } => {
             let mut v = json!({
                 "principal": who.path(),
