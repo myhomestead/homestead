@@ -131,11 +131,6 @@ export interface HomesteadClient {
     list(opts?: { from?: string; to?: string; kind?: string }): Promise<{ results: any[] }>;
     delete(id: string): Promise<void>;
   };
-  runHandler?<T = any>(handlerId: string, input?: Record<string, any>): Promise<T>;
-  handlers: {
-    run<T = any>(handlerId: string, input?: Record<string, any>): Promise<T>;
-    invoke?<T = any>(handlerId: string, input?: Record<string, any>): Promise<T>;
-  };
   surfaces: {
     publish(surface: any, opts?: Record<string, any>): Promise<any>;
     get?(share: string): Promise<any>;

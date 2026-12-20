@@ -1,14 +1,14 @@
 //! Homestead private software app platform.
 //!
 //! Embeds [`homebase_server`] via its public extension hooks, layering OXC
-//! zero-build TSX compilation, QuickJS zero-network handlers, preview sandboxes,
-//! GitHub App Registry, Guest Surfaces, and MCP App Builder tools on top.
+//! zero-build TSX compilation, preview sandboxes, GitHub App Registry, Guest
+//! Surfaces, and MCP App Builder tools on top of Homebase's native AEP API,
+//! Permissions v2, and Hooks & Actions engine.
 
 pub mod app_pages;
 pub mod bundler;
 pub mod mcp_ext;
 pub mod registry;
-pub mod runtime;
 pub mod sandboxes;
 pub mod serve;
 pub mod surfaces;
@@ -21,9 +21,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{any, delete, get, post};
 use axum::Router;
 use homebase_server::auth::{authorize_page_action, field};
-use homebase_server::library::BoxFuture;
-use homestead_core::{Error, Principal};
-use serde_json::{json, Value};
+use homestead_core::Principal;
 
 pub use homebase_server::*;
 pub use mcp_ext::TOOL_NAMES;
@@ -31,7 +29,6 @@ pub use mcp_ext::TOOL_NAMES;
 /// Per-instance Homestead app platform state stored inside `Hub::extensions`.
 #[derive(Default)]
 pub struct HomesteadState {
-    pub runtime: runtime::Runtime,
     pub sandboxes: sandboxes::Sandboxes,
     pub(crate) registry_cache: Mutex<Option<registry::CachedRegistry>>,
 }
@@ -46,31 +43,9 @@ pub fn homestead_state(hub: &Hub) -> Arc<HomesteadState> {
     state
 }
 
-struct RuntimeTriggerHook;
-
-impl LocalAfterChangeHook for RuntimeTriggerHook {
-    fn on_record_change<'a>(
-        &'a self,
-        hb: HomebaseHandle,
-        event: RecordEvent,
-    ) -> BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let hub = hb.hub();
-            let state = homestead_state(hub);
-            state.runtime.record_changed_at_depth(
-                hub,
-                event.op,
-                &event.record,
-                &event.principal,
-                event.trigger_depth,
-            );
-        })
-    }
-}
-
 /// Idempotently attaches all Homestead app platform extensions (routes, host fallback,
-/// preview-host routing, QuickJS runtime triggers/scheduler, Guest Surfaces blob access,
-/// `:runHandler` / `:publishSurface` app methods, and MCP builder tools) to `hub`.
+/// preview-host routing, Guest Surfaces blob access, `:publishSurface` app method,
+/// and MCP builder tools) to `hub`.
 pub fn attach(hub: &Arc<Hub>) -> Arc<HomesteadState> {
     if let Some(existing) = hub.extensions.get_state::<HomesteadState>() {
         return existing;
@@ -134,7 +109,6 @@ pub fn attach(hub: &Arc<Hub>) -> Arc<HomesteadState> {
                 post(auth::preview_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
             )
             .route("/v1/apps/{id}/versions", get(auth::list_app_versions))
-            .route("/v1/apps/{id}/runs", get(auth::list_app_runs))
             .route(
                 "/v1/apps/{id}/state",
                 get(auth::get_app_state).patch(auth::patch_app_state),
@@ -160,21 +134,17 @@ pub fn attach(hub: &Arc<Hub>) -> Arc<HomesteadState> {
             surfaces::share_allows_file(hb.hub(), who, blob_path)
         }));
 
-    // Custom app methods: `:runHandler` and `:publishSurface`.
+    // Custom app method: `:publishSurface`.
     hub.extensions
         .add_app_method_handler(Arc::new(|hb, who, id, method, body| {
             Box::pin(async move {
                 let hub = Arc::clone(hb.hub());
                 match method.as_str() {
-                    "runHandler" => Some(handle_run_handler(hub, who, id, body).await),
                     "publishSurface" => Some(handle_publish_surface(hub, who, id, body)),
                     _ => None,
                 }
             })
         }));
-
-    // QuickJS reactive trigger dispatch after committed record changes.
-    hub.extensions.add_after_hook(Arc::new(RuntimeTriggerHook));
 
     // MCP App Builder tools, docs, examples, and prompts.
     hub.extensions
@@ -185,47 +155,8 @@ pub fn attach(hub: &Arc<Hub>) -> Arc<HomesteadState> {
         homebase_server::pages::refresh_all_app_ide_files(hb.hub());
     }));
 
-    // Start the QuickJS background worker pool and cron scheduler on router initialization.
-    hub.extensions.add_startup_hook(Arc::new(|hb| {
-        Box::pin(async move {
-            runtime::start(Arc::clone(hb.hub()));
-        })
-    }));
-
     homebase_server::pages::refresh_all_app_ide_files(hub);
     state
-}
-
-async fn handle_run_handler(
-    hub: Arc<Hub>,
-    who: Principal,
-    id: String,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    let page_person = match &who {
-        Principal::App {
-            id: app,
-            person: Some(p),
-            ..
-        } if app == &id => Some(p.clone()),
-        _ => {
-            who.require_admin()?;
-            None
-        }
-    };
-    let body = parse_json(&body)?;
-    let handler = field(&body, "handler")?.to_string();
-    let input = body.get("input").cloned().unwrap_or(Value::Null);
-    let mut event = json!({"type": "call", "input": input});
-    if let Some((p, _)) = &page_person {
-        event["person"] = format!("people/{p}").into();
-    }
-    let run = tokio::task::spawn_blocking(move || {
-        runtime::run_handler_as(&hub, &id, &handler, event, page_person)
-    })
-    .await
-    .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
-    ok_json(run)
 }
 
 fn handle_publish_surface(

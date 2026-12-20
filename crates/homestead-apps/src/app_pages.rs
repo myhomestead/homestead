@@ -99,8 +99,7 @@ pub fn serve(hub: &Hub, app_id: &str, path: &str) -> Result<Response, ApiError> 
     } else {
         path.to_string()
     };
-    // Handler code stays on the hub.
-    if manifest.handlers.iter().any(|h| h.file == path) || path == "manifest.json" {
+    if path == "manifest.json" {
         return Err(ApiError(Error::NotFound(format!("{path} isn't a page"))));
     }
     let bytes = match hub.store.app_file(app_id, &path) {

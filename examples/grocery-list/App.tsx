@@ -469,6 +469,30 @@ export function App() {
       setAisleValue(AUTO_SECTION_VALUE);
       setNotesText("");
       itemInputRef.current?.focus();
+
+      // Best-effort client-side AI aisle classification when no aisle was chosen.
+      if (!aisle && hs.ai) {
+        void hs.ai
+          .classify({
+            text: item,
+            labels: AISLES,
+            context: "Choose the most likely grocery store section for this shopping list item.",
+            tier: "fast",
+          })
+          .then(async (res: any) => {
+            if (res?.label && typeof res.label === "string") {
+              const updated = await hs.records.update<GroceryItemData>(created.path, {
+                aisle: res.label,
+              });
+              setItemsMap((cur) => {
+                const next = new Map(cur);
+                next.set(updated.path, updated);
+                return next;
+              });
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err: any) {
       setError(err?.message || "Could not add item.");
     } finally {

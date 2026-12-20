@@ -359,7 +359,7 @@ export function AiAgentsView({ query }: { query?: string }) {
         routeSource === "registry"
           ? `1. Call get_registry_app_files(id: "${routeApp}") and read_docs(topic: "guide").`
           : `1. Call get_app_files(id: "${routeApp}") and read_docs(topic: "guide").`,
-        "2. Create an isolated sandbox with create_sandbox(), install your changes with sandbox_install() / sandbox_patch_files(), and verify every handler with sandbox_run_handler() and page with sandbox_preview().",
+        "2. Create an isolated sandbox with create_sandbox(), install your changes with sandbox_install() / sandbox_patch_files(), and verify every page with sandbox_preview() and API/hook flow with sandbox_call().",
         "3. Run validate_app() and make sure there are zero security warnings before I deploy.",
         targetApp?.disk_path
           ? `4. Or edit files directly in ${targetApp.disk_path} — Homestead compiles .tsx/.ts live on refresh.`

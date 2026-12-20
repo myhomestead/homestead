@@ -2425,16 +2425,6 @@ pub async fn list_auth_events(
     ok_json(json!({"results": events}))
 }
 
-pub async fn list_app_runs(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path(id): Path<String>,
-) -> ApiResult {
-    who.require_admin()?;
-    hub.store.app(&id)?;
-    ok_json(json!({"results": hub.store.runs(&id, 100)?}))
-}
-
 /// Only paths on the same origin, like `/index.html?x=1`.
 pub(crate) fn safe_return_path(path: Option<&str>) -> Result<String, ApiError> {
     let path = path.unwrap_or("/");

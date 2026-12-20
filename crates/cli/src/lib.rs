@@ -414,8 +414,7 @@ pub fn new_app(dir: &Path, id: &str) -> Result<PathBuf> {
             }
         ],
         "permissions": ["items:write"],
-        "pages": {"entry": "index.html"},
-        "handlers": [{"id": "hello", "file": "handlers/hello.js"}]
+        "pages": {"entry": "index.html"}
     });
     let files: BTreeMap<&str, String> = BTreeMap::from([
         ("manifest.json", serde_json::to_string_pretty(&manifest).expect("json") + "\n"),
@@ -483,21 +482,6 @@ await render();
             "style.css",
             "main { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }\n#add-form { display: flex; gap: 0.5rem; margin-bottom: 1rem; }\n#add-form input { flex: 1; }\n".to_string(),
         ),
-        (
-            "handlers/hello.js",
-            r#"// Runs in the hub's sandbox. Try: homestead run hello
-function run(event) {
-  let { results } = homestead.records.list("items", { max_page_size: 20 });
-  if (results.length === 0) {
-    const created = homestead.records.create("items", { title: "Hello from Homestead", done: false });
-    results = [created];
-  }
-  homestead.log(`found ${results.length} item(s)`);
-  return { event: event.type, items: results.map((item) => item.title) };
-}
-"#
-            .to_string(),
-        ),
         (".gitignore", ".homestead-dev.json\n".to_string()),
     ]);
     for (path, content) in files {
@@ -547,8 +531,7 @@ pub fn new_react_app(dir: &Path, id: &str) -> Result<PathBuf> {
             }
         ],
         "permissions": ["items:write"],
-        "pages": {"entry": "index.html"},
-        "handlers": [{"id": "hello", "file": "handlers/hello.js"}]
+        "pages": {"entry": "index.html"}
     });
     let files: BTreeMap<&str, String> = BTreeMap::from([
         (
@@ -673,15 +656,6 @@ export function App() {{
 "#
             ),
         ),
-        (
-            "handlers/hello.js",
-            r#"function run(event) {
-  const { results } = homestead.records.list("items", { max_page_size: 20 });
-  return { event: event.type, count: results.length };
-}
-"#
-            .to_string(),
-        ),
         (".gitignore", ".homestead-dev.json\n".to_string()),
     ]);
     for (path, content) in files {
@@ -759,18 +733,6 @@ pub fn dev_install(client: &Client, dir: &Path) -> Result<(DevState, Value)> {
     Ok((state, installed))
 }
 
-/// Runs a handler in the folder's dev sandbox.
-pub fn dev_run(client: &Client, dir: &Path, handler: &str, input: Value) -> Result<Value> {
-    let state = load_dev(dir).ok_or("no dev sandbox yet; run `homestead dev` first")?;
-    client
-        .with_base(state.api_base.clone(), state.token.clone())
-        .call(
-            "POST",
-            &format!("apps/{}:runHandler", state.app),
-            Some(&json!({"handler": handler, "input": input})),
-        )
-}
-
 /// The newest modification time under a folder, to notice saves.
 pub fn newest_change(dir: &Path) -> SystemTime {
     fn walk(dir: &Path, newest: &mut SystemTime) {
@@ -829,7 +791,6 @@ mod tests {
         let perms = validate(&files).unwrap();
         assert!(!perms.is_empty());
         assert!(files.contains_key("App.tsx"));
-        assert!(files.contains_key("handlers/hello.js"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -594,19 +594,11 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
     }
     if let Some(rest) = path.strip_prefix("/v1/apps/") {
         if let Some((id, sub)) = rest.split_once('/') {
-            if !id.is_empty() {
-                if sub == "state" && matches!(*method, Method::GET | Method::PATCH) {
-                    return true;
-                }
-                if sub == "runs" && *method == Method::GET {
-                    return true;
-                }
+            if !id.is_empty() && sub == "state" && matches!(*method, Method::GET | Method::PATCH) {
+                return true;
             }
         } else if !rest.is_empty() {
             if rest.ends_with(":authorizePage") && *method == Method::GET {
-                return true;
-            }
-            if rest.ends_with(":runHandler") && *method == Method::POST {
                 return true;
             }
             if !rest.contains(':') && *method == Method::GET {

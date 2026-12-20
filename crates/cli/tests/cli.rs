@@ -77,7 +77,7 @@ async fn new_dev_run_and_deploy() {
         assert_eq!(std::fs::read_to_string(app.join("CLAUDE.md")).unwrap(), "@AGENTS.md\n");
 
         let files = read_bundle(&app).unwrap();
-        assert!(files.contains_key("handlers/hello.js"));
+        assert!(files.contains_key("app.js"));
         assert!(app.join(".gitignore").exists());
         assert!(!files.contains_key(".gitignore"), "dotfiles stay out of the bundle");
         assert!(!files.contains_key("AGENTS.md") && !files.contains_key("CLAUDE.md"), "agent notes stay out of the bundle");
@@ -98,10 +98,6 @@ async fn new_dev_run_and_deploy() {
         let (again, installed) = dev_install(&client, &app).unwrap();
         assert_eq!(again.sandbox, state.sandbox, "reuses the sandbox");
         assert_eq!(installed["version"], "0.1.1002");
-
-        let run = dev_run(&client, &app, "hello", json!(null)).unwrap();
-        assert_eq!(run["status"], "succeeded", "{run}");
-        assert!(!run["result"]["items"].as_array().unwrap().is_empty(), "starter items: {run}");
 
         let preview = deploy_preview(&client, &app).unwrap();
         assert_eq!(preview["version"], "0.1.0");

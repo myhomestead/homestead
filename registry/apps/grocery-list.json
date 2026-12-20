@@ -15,7 +15,7 @@
     "github": "myhomestead/homestead",
     "path": "examples/grocery-list"
   },
-  "bundle_sha256": "3fa837c8f24f4f27806d9a87230388cdce4dd768a1672fbea610faa331081310",
+  "bundle_sha256": "ece83ae777fe5f8fe798359cdd3394c737a002de4ea8f2bba5172e508bd301f4",
   "permissions": [
     "grocery_items:write",
     "stores:write",

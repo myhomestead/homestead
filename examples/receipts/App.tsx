@@ -474,8 +474,53 @@ export function App() {
     setSyncingDocs(true);
     setError("");
     try {
-      const res = await hs.handlers.run("sync-documents", {});
-      const imported = Number(res?.result?.imported) || 0;
+      let imported = 0;
+      const docs = await hs.records.listAll<any>("documents", { max_page_size: 100 }).catch(() => []);
+      for (const doc of docs) {
+        if (doc.ext?.receipts?.linked_resource) continue;
+        const fallbackDate = doc.create_time || doc.update_time || new Date().toISOString();
+        if (doc.doc_type === "medical-receipt") {
+          const body: Record<string, any> = {
+            merchant: doc.merchant_or_org || doc.title || "Unknown provider",
+            service_date: doc.document_date || fallbackDate,
+            amount: typeof doc.amount === "number" && doc.amount > 0 ? doc.amount : 0,
+            category: ["Medical", "Dental", "Vision", "Rx"].includes(doc.category) ? doc.category : "Medical",
+            status: "Stored",
+            source_document: doc.path,
+          };
+          if (doc.file) body.receipt_file = doc.file;
+          if (doc.person_name) body.patient = doc.person_name;
+          if (Array.isArray(doc.people) && doc.people[0]) body.person = doc.people[0];
+          if (doc.notes || doc.summary) body.notes = doc.notes || doc.summary;
+          const created = await hs.records.create("hsa_receipts", body);
+          await hs.records.update(doc.path, {
+            ext: { receipts: { linked_resource: created.path, label: "Saved as an HSA receipt" } },
+          });
+          imported += 1;
+        } else if (doc.doc_type === "charitable-donation-receipt") {
+          const amount = typeof doc.amount === "number" && doc.amount > 0 ? doc.amount : null;
+          const body: Record<string, any> = {
+            organization: doc.merchant_or_org || doc.title || "Unknown organization",
+            donation_date: doc.document_date || fallbackDate,
+            gift_type: amount ? "Cash" : doc.description_of_property ? "Goods" : "Other",
+            source: doc.donor_advised_fund ? "DAF" : "Self",
+            status: "Unclaimed",
+            source_document: doc.path,
+          };
+          if (doc.file) body.receipt_file = doc.file;
+          if (amount) body.amount = amount;
+          if (doc.organization_ein) body.organization_ein = doc.organization_ein;
+          if (doc.tax_year) body.tax_year = doc.tax_year;
+          if (doc.person_name) body.donor = doc.person_name;
+          if (Array.isArray(doc.people) && doc.people[0]) body.person = doc.people[0];
+          if (doc.notes || doc.summary) body.notes = doc.notes || doc.summary;
+          const created = await hs.records.create("charitable_receipts", body);
+          await hs.records.update(doc.path, {
+            ext: { receipts: { linked_resource: created.path, label: "Saved as a charitable receipt" } },
+          });
+          imported += 1;
+        }
+      }
       await loadReceipts(hs);
       toast.success(
         imported > 0

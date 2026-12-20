@@ -27,8 +27,8 @@ It adds:
   folder under `.agents/skills/` and `.claude/skills/`):
   - `homestead-build-app` — creating and remixing apps with the zero-build React + TSX + `@homestead/ui` runtime and offline-first SDK;
   - `homestead-edit-app` — editing live on-disk apps under `~/homestead/apps/`, syncing manifest updates, and discovering new local apps;
-  - `homestead-handlers-and-ai` — QuickJS handlers, schedules, triggers, guest surfaces, and Homestead AI (`homestead.ai`).
+  - `homestead-handlers-and-ai` — Homebase hooks & actions, guest surfaces, and Homestead AI (`hs.ai`).
 
 For terminal workflows, install the `homestead` CLI too: `homestead up`,
-`homestead pull <app-id>`, `homestead dev`, `homestead run <handler>`,
-`homestead validate`, and `homestead deploy`.
+`homestead pull <app-id>`, `homestead dev`, `homestead validate`, and
+`homestead deploy`.

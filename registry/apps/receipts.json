@@ -17,7 +17,7 @@
     "github": "myhomestead/homestead",
     "path": "examples/receipts"
   },
-  "bundle_sha256": "fa2ffc677f12a82103b6af31adabbcd61f965ad950349941e091350882673ff2",
+  "bundle_sha256": "a3c5c54edd21c3a28d059ca20930fdb23a5acbcbd82ce7300f34d8eb825e43d6",
   "permissions": [
     "hsa_receipts:write",
     "charitable_receipts:write",

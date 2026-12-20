@@ -46,14 +46,5 @@
     "reason": "Sorts grocery items into store sections and reads handwritten or printed grocery lists from photos."
   },
   "extensions": [],
-  "pages": { "entry": "index.html" },
-  "handlers": [
-    {
-      "id": "categorize",
-      "file": "handlers/categorize.js",
-      "triggers": [
-        { "collection": "grocery_items", "on": ["create"] }
-      ]
-    }
-  ]
+  "pages": { "entry": "index.html" }
 }

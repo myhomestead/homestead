@@ -15,8 +15,8 @@ const DOCS: &str = include_str!("../../../docs/apps.md");
 const GUIDE: &str = include_str!("../../../docs/building.md");
 
 pub const INSTRUCTIONS: &str = "This is a Homestead: a private household data server and personal backend kept at home. \
-Homestead has only `people` and `blobs` built in — apps declare their own schemas (`collections`) and \
-can collaborate across shared collections, `ext.<app>` namespaces, and reactive triggers (`triggers` + `homestead.links`). \
+Homestead apps declare their own schemas (`collections`) and can collaborate across shared collections, `ext.<app>` namespaces, \
+typed links (`homestead.links`), and Homebase native Hooks & Custom Actions (`manifest.hooks` / `manifest.actions`). \
 You can act in two modes depending on the permissions granted to your connection: \
 (1) **Household Assistant**: use `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
 to answer questions from the household's real records; use `create_record` / `update_record` on collections \
@@ -24,7 +24,7 @@ where direct write was granted. \
 (2) **App Builder**: call `read_docs`, `describe_homestead`, and `list_schemas`; start from the closest `get_example` \
 (or inspect existing/registry apps with `get_app_files`, `list_registry_apps`, and `get_registry_app_files`). \
 The build loop: `create_sandbox`, `sandbox_install`, iterate with `sandbox_patch_files`, prove it works with \
-`sandbox_run_handler`, `sandbox_call`, `sandbox_preview`, and `sandbox_open_share`, and run \
+`sandbox_call`, `sandbox_preview`, and `sandbox_open_share`, and run \
 `validate_app` until there are no unexpected warnings. Ask for the fewest permissions that work.";
 
 /// Canonical list of MCP tool names served by Homestead.
@@ -61,7 +61,6 @@ pub const TOOL_NAMES: &[&str] = &[
     "create_sandbox",
     "sandbox_install",
     "sandbox_patch_files",
-    "sandbox_run_handler",
     "sandbox_call",
     "sandbox_open_share",
     "sandbox_preview",
@@ -316,7 +315,7 @@ impl McpExtension for HomesteadMcpExtension {
              "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "enum": ["documents", "grocery-list", "people", "receipts", "recipes"]}}}}),
             json!({"name": "describe_homestead",
-             "description": "This Homestead's registered collections (people plus app-defined schemas) and installed apps with their permissions, extension namespaces, handlers and surfaces.",
+             "description": "This Homestead's registered collections and installed apps with their permissions, extension namespaces, hooks, actions and surfaces.",
              "inputSchema": {"type": "object", "properties": {}}}),
             json!({"name": "validate_app",
              "description": "Check a bundle against the real Homestead without changing anything. Returns the plain-language permission list, collection impact, and steward notes an admin would see.",
@@ -352,13 +351,8 @@ impl McpExtension for HomesteadMcpExtension {
                 "binary_files": binary,
                 "delete": {"type": "array", "items": {"type": "string"}, "description": "File paths to remove from the bundle."},
                 "bump_version": {"type": "boolean", "description": "Automatically bump the semver patch version in manifest.json if not already raised (default true)."}}}}),
-            json!({"name": "sandbox_run_handler",
-             "description": "Run one of an installed app's handlers in a sandbox and get its result, logs or error.",
-             "inputSchema": {"type": "object", "required": ["sandbox", "app", "handler"], "properties": {
-                "sandbox": {"type": "string"}, "app": {"type": "string"}, "handler": {"type": "string"},
-                "input": {"description": "Passed as event.input."}}}}),
             json!({"name": "sandbox_call",
-             "description": "Call the sandbox's HTTP API as its admin, e.g. GET types, GET people, GET apps/{id}/runs, GET shares.",
+             "description": "Call the sandbox's HTTP API as its admin, e.g. GET types, GET people, GET hooks, GET shares.",
              "inputSchema": {"type": "object", "required": ["sandbox", "method", "path"], "properties": {
                 "sandbox": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "DELETE"]},
                 "path": {"type": "string", "description": "After /v1/, e.g. types or people?order_by=display_name"},
@@ -469,7 +463,8 @@ impl McpExtension for HomesteadMcpExtension {
                                     "collections": m.collections,
                                     "permissions": m.permissions,
                                     "extensions": m.namespaces(),
-                                    "handlers": m.handlers,
+                                    "hooks": m.hooks,
+                                    "actions": m.actions,
                                     "surfaces": m.surfaces,
                                     "disk_path": disk.as_ref().map(|d| d.disk_path.clone()),
                                     "modified_on_disk": disk.as_ref().map(|d| d.modified_on_disk).unwrap_or(false),
@@ -730,24 +725,6 @@ impl McpExtension for HomesteadMcpExtension {
                         out["preview_url"] = url.into();
                     }
                     Ok(out)
-                }
-                .await,
-                "sandbox_run_handler" => async {
-                    let sandbox = s(args, "sandbox")?;
-                    let body = json!({
-                        "handler": s(args, "handler")?,
-                        "input": args.get("input").cloned().unwrap_or(Value::Null)
-                    });
-                    let (_, run) = sandbox_request(
-                        hub,
-                        who,
-                        sandbox,
-                        "POST",
-                        &format!("apps/{}:runHandler", s(args, "app")?),
-                        Some(body),
-                    )
-                    .await?;
-                    Ok(run)
                 }
                 .await,
                 "sandbox_call" => async {

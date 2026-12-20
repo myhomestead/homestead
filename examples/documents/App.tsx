@@ -705,20 +705,71 @@ export function App() {
     setDetailClassifying(true);
     setDetailStatus("Classifying with AI…");
     try {
-      const forced = detailType && detailType !== "unknown" ? detailType : undefined;
-      const res = await hs.handlers.run("classify", { path: activeDoc.path, doc_type: forced });
-      if (res?.result?.skipped === "ai_unavailable") {
+      const caps = await hs.ai.capabilities().catch(() => null);
+      if (!caps?.available || caps.tiers?.vision === false) {
         setDetailStatus("Vision AI is not enabled in Homestead Settings.");
-      } else {
-        const fresh = await hs.records.get(activeDoc.path);
-        setDocsMap((cur) => {
-          const next = new Map(cur);
-          next.set(fresh.path, fresh);
-          return next;
-        });
-        populateDetailFields(fresh);
-        toast.success("Document classified");
+        return;
       }
+      const forced = detailType && detailType !== "unknown" ? detailType : undefined;
+      const docTypes = [
+        "medical-receipt",
+        "charitable-donation-receipt",
+        "tax-form",
+        "insurance",
+        "medical-bill",
+        "lab-result",
+        "prescription",
+        "warranty",
+        "property-tax",
+        "other",
+      ];
+      const extracted = await hs.ai.extract({
+        tier: "vision",
+        blobs: activeDoc.file ? [activeDoc.file] : undefined,
+        system:
+          "You read household documents (receipts, charity donation letters, tax forms, medical bills, insurance policies, warranties, lab results). Extract structured metadata accurately without inventing numbers.",
+        prompt: forced
+          ? `Treat this document as doc_type "${forced}". Extract title, summary, and matching fields.`
+          : `Choose the best doc_type from: ${docTypes.join(", ")}. Extract title, summary, and matching fields.`,
+        schema: {
+          type: "object",
+          required: ["doc_type", "confidence"],
+          properties: {
+            doc_type: { type: "string", enum: docTypes },
+            confidence: { type: "number" },
+            title: { type: "string" },
+            summary: { type: "string" },
+            merchant_or_org: { type: "string" },
+            document_date: { type: "string" },
+            amount: { type: "number" },
+            tax_year: { type: "number" },
+            category: { type: "string" },
+          },
+        },
+        max_tokens: 1000,
+      });
+      const data = extracted?.data || {};
+      const matchedType = forced || (docTypes.includes(data.doc_type) ? data.doc_type : "other");
+      const confidence = typeof data.confidence === "number" ? Math.max(0, Math.min(1, data.confidence)) : 0.7;
+      const patch: Record<string, any> = {
+        doc_type: matchedType,
+        parse_status: matchedType === "other" ? "unmatched" : "parsed",
+        confidence,
+      };
+      if (!activeDoc.title_edited && typeof data.title === "string" && data.title.trim()) patch.title = data.title.trim();
+      if (typeof data.summary === "string" && data.summary.trim()) patch.summary = data.summary.trim();
+      if (typeof data.merchant_or_org === "string" && data.merchant_or_org.trim()) patch.merchant_or_org = data.merchant_or_org.trim();
+      if (typeof data.amount === "number" && data.amount > 0) patch.amount = data.amount;
+      if (typeof data.tax_year === "number") patch.tax_year = data.tax_year;
+      if (typeof data.category === "string" && data.category.trim()) patch.category = data.category.trim();
+      const fresh = await hs.records.update(activeDoc.path, patch);
+      setDocsMap((cur) => {
+        const next = new Map(cur);
+        next.set(fresh.path, fresh);
+        return next;
+      });
+      populateDetailFields(fresh);
+      toast.success("Document classified");
     } catch (err: any) {
       setDetailStatus(err?.message || "Could not classify document.");
     } finally {

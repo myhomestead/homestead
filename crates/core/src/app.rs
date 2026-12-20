@@ -10,7 +10,7 @@
 //!   "version": "1.0.0",
 //!   "permissions": ["photos:read", "blobs:read"],
 //!   "pages": {"entry": "index.html"},
-//!   "handlers": [{"id": "send", "file": "send.js", "schedule": "0 9 * * SUN"}],
+//!   "hooks": [{"id": "on-photo", "collection": "photos", "event": "after_create", "worker": "photo-worker"}],
 //!   "surfaces": [{"id": "weekly", "display_name": "This week's photos", "page": "weekly.html"}]
 //! }
 //! ```
@@ -19,8 +19,9 @@
 //! - `extensions` are the `ext.<namespace>` keys the app may write. It
 //!   defaults to the app's ID with hyphens as underscores (`photo_digest`).
 //!   An app can never change another app's extension fields.
-//! - `handlers` are JavaScript files run in the hub's sandbox, on a cron
-//!   `schedule`, on `triggers` (record changes), or when called.
+//! - `hooks` and `actions` declare native Homebase lifecycle hooks and custom
+//!   actions provisioned automatically on install (backed by a Pull Worker or
+//!   Direct HTTP webhook).
 //! - `surfaces` are pages the app can share with people by invite.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -32,6 +33,14 @@ use crate::{ids, schema, Error, Result};
 
 fn default_schema_version() -> u32 {
     1
+}
+
+fn default_hook_priority() -> i64 {
+    100
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -129,8 +138,12 @@ pub struct Manifest {
     pub extensions: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<Pages>,
+    /// Native Homebase lifecycle hooks provisioned when this app is installed.
     #[serde(default)]
-    pub handlers: Vec<Handler>,
+    pub hooks: Vec<ManifestHook>,
+    /// Native Homebase custom actions provisioned when this app is installed.
+    #[serde(default)]
+    pub actions: Vec<ManifestAction>,
     #[serde(default)]
     pub surfaces: Vec<Surface>,
 }
@@ -141,27 +154,68 @@ pub struct Pages {
     pub entry: String,
 }
 
+/// Declarative Homebase lifecycle hook bundled in an app `manifest.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Handler {
+pub struct ManifestHook {
     pub id: String,
-    pub file: String,
-    /// Five-field cron schedule, in the hub's local time.
+    pub collection: String,
+    pub event: crate::hooks::HookEvent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schedule: Option<String>,
+    pub description: Option<String>,
+    /// Pull worker id (defaults to the app's id when `http_url` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    /// Direct HTTP webhook URL (mutually exclusive with `worker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_cel: Option<String>,
+    #[serde(default = "default_hook_priority")]
+    pub priority: i64,
     #[serde(default)]
-    pub triggers: Vec<Trigger>,
-    /// Whether the app's pages may run it for the signed-in person.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub from_pages: bool,
+    pub failure_policy: crate::hooks::FailurePolicy,
+    #[serde(default)]
+    pub token_mode: crate::hooks::TokenMode,
+    #[serde(default)]
+    pub token_scopes: Vec<String>,
 }
 
+/// Declarative Homebase custom action bundled in an app `manifest.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Trigger {
-    pub collection: String,
-    /// Any of `create`, `update`, `delete`.
-    pub on: Vec<String>,
+pub struct ManifestAction {
+    pub id: String,
+    pub name: String,
+    pub scope: crate::hooks::ActionScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub execution_mode: crate::hooks::ExecutionMode,
+    /// Pull worker id (defaults to the app's id when `http_url` is omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    /// Direct HTTP webhook URL (mutually exclusive with `worker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_cel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_proposal_cel: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub expose_mcp: bool,
+    #[serde(default)]
+    pub token_mode: crate::hooks::TokenMode,
+    #[serde(default)]
+    pub token_scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -224,14 +278,6 @@ pub fn version_key(v: &str) -> (u64, u64, u64) {
         it.next().unwrap_or(0),
         it.next().unwrap_or(0),
     )
-}
-
-pub fn parse_schedule(expr: &str) -> Result<croner::Cron> {
-    croner::Cron::new(expr).parse().map_err(|e| {
-        Error::invalid(format!(
-            "schedule \"{expr}\" isn't a valid cron expression: {e}"
-        ))
-    })
 }
 
 impl Manifest {
@@ -306,51 +352,66 @@ impl Manifest {
             need(&pages.entry, "pages.entry")?;
         }
         let mut seen = BTreeSet::new();
-        for h in &self.handlers {
+        for h in &self.hooks {
             ids::validate(&h.id)?;
-            if !seen.insert(format!("h:{}", h.id)) {
+            if !seen.insert(format!("hk:{}", h.id)) {
                 return Err(Error::invalid(format!(
-                    "two handlers are named \"{}\"",
+                    "two hooks are named \"{}\"",
                     h.id
                 )));
             }
-            if !h.file.ends_with(".js") {
+            if h.collection != "*" && !schema::is_valid_collection_ref(&h.collection) {
                 return Err(Error::invalid(format!(
-                    "handler {} must be a .js file",
+                    "hook {} collection \"{}\" isn't a valid collection name",
+                    h.id, h.collection
+                )));
+            }
+            if h.worker.is_some() && h.http_url.is_some() {
+                return Err(Error::invalid(format!(
+                    "hook {} cannot specify both worker and http_url",
                     h.id
                 )));
             }
-            need(&h.file, "handler file")?;
-            if let Some(s) = &h.schedule {
-                parse_schedule(s)?;
+            if let Some(w) = &h.worker {
+                ids::validate(w)?;
             }
-            for t in &h.triggers {
-                if !schema::is_valid_collection_ref(&t.collection) {
-                    return Err(Error::invalid(format!(
-                        "handler {} trigger collection \"{}\" isn't a valid collection name",
-                        h.id, t.collection
-                    )));
-                }
-                if t.on.is_empty()
-                    || t.on
-                        .iter()
-                        .any(|o| !matches!(o.as_str(), "create" | "update" | "delete"))
-                {
-                    return Err(Error::invalid(format!(
-                        "handler {} triggers need \"on\": create, update and/or delete",
-                        h.id
-                    )));
-                }
-                let scope_ok = self.permissions.iter().any(|p| {
+            if !h.token_scopes.is_empty() {
+                validate_scopes(&h.token_scopes)?;
+            }
+            let scope_ok = h.collection == "*"
+                || self.permissions.iter().any(|p| {
                     p.split_once(':')
-                        .is_some_and(|(c, _)| c == "*" || c == t.collection)
+                        .is_some_and(|(c, _)| c == "*" || c == h.collection)
                 });
-                if !scope_ok {
-                    return Err(Error::invalid(format!(
-                        "handler {} triggers on {} but the app has no permission for it",
-                        h.id, t.collection
-                    )));
-                }
+            if !scope_ok {
+                return Err(Error::invalid(format!(
+                    "hook {} triggers on {} but the app has no permission for it",
+                    h.id, h.collection
+                )));
+            }
+        }
+        for a in &self.actions {
+            ids::validate(&a.id)?;
+            if !seen.insert(format!("ac:{}", a.id)) {
+                return Err(Error::invalid(format!(
+                    "two actions are named \"{}\"",
+                    a.id
+                )));
+            }
+            if a.name.trim().is_empty() {
+                return Err(Error::invalid(format!("action {} needs a name", a.id)));
+            }
+            if a.worker.is_some() && a.http_url.is_some() {
+                return Err(Error::invalid(format!(
+                    "action {} cannot specify both worker and http_url",
+                    a.id
+                )));
+            }
+            if let Some(w) = &a.worker {
+                ids::validate(w)?;
+            }
+            if !a.token_scopes.is_empty() {
+                validate_scopes(&a.token_scopes)?;
             }
         }
         for s in &self.surfaces {
@@ -448,24 +509,25 @@ impl Manifest {
                 ns.join(", ")
             ));
         }
-        for h in &self.handlers {
-            if h.from_pages {
-                out.push(format!("Let people run \"{}\" from its pages", h.id));
-            }
-            if let Some(s) = &h.schedule {
-                out.push(format!("Run \"{}\" on a schedule ({s})", h.id));
-            }
-            for t in &h.triggers {
-                out.push(format!(
-                    "Run \"{}\" when {} are {}",
-                    h.id,
-                    t.collection,
-                    t.on.iter()
-                        .map(|o| format!("{o}d"))
-                        .collect::<Vec<_>>()
-                        .join(" or ")
-                ));
-            }
+        for h in &self.hooks {
+            let target = match (&h.http_url, &h.worker) {
+                (Some(url), _) => format!("webhook {url}"),
+                (_, Some(w)) => format!("worker {w}"),
+                (None, None) => format!("worker {}", self.id),
+            };
+            out.push(format!(
+                "Run hook \"{}\" on {} ({}) via {target}",
+                h.id,
+                h.collection,
+                h.event.as_str()
+            ));
+        }
+        for a in &self.actions {
+            out.push(format!(
+                "Expose custom action \"{}\" ({})",
+                a.name,
+                a.scope.as_str()
+            ));
         }
         for s in &self.surfaces {
             out.push(format!(
@@ -490,14 +552,16 @@ mod tests {
             "version": "1.0.0",
             "permissions": ["photos:read", "blobs:read"],
             "pages": {"entry": "index.html"},
-            "handlers": [
-                {"id": "send", "file": "send.js", "schedule": "0 9 * * SUN"},
-                {"id": "tag", "file": "tag.js", "triggers": [{"collection": "photos", "on": ["create"]}]}
+            "hooks": [
+                {"id": "tag", "collection": "photos", "event": "after_create", "worker": "photo-worker"}
+            ],
+            "actions": [
+                {"id": "summarize", "name": "summarize", "scope": "collection", "collection": "photos", "worker": "photo-worker"}
             ],
             "surfaces": [{"id": "weekly", "display_name": "This week's photos", "page": "weekly.html"}]
         }))
         .unwrap();
-        let files: Files = ["index.html", "send.js", "tag.js", "weekly.html"]
+        let files: Files = ["index.html", "weekly.html"]
             .into_iter()
             .map(|p| (p.to_string(), b"x".to_vec()))
             .collect();
@@ -513,7 +577,10 @@ mod tests {
         assert!(summary.contains(&"Read photos".to_string()));
         assert!(summary
             .iter()
-            .any(|s| s.contains("when photos are created")));
+            .any(|s| s.contains("Run hook \"tag\" on photos (after_create)")));
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("Expose custom action \"summarize\"")));
         assert!(summary.iter().any(|s| s.contains("This week's photos")));
     }
 
@@ -521,7 +588,7 @@ mod tests {
     fn rejects_problems() {
         let (m, files) = bundle();
         let mut missing = files.clone();
-        missing.remove("send.js");
+        missing.remove("index.html");
         assert!(m.validate(&missing).is_err());
 
         let mut bad_path = files.clone();
@@ -533,12 +600,15 @@ mod tests {
         assert!(bad.validate(&files).is_err());
 
         let mut bad = m.clone();
-        bad.handlers[0].schedule = Some("every sunday".into());
-        assert!(bad.validate(&files).is_err());
+        bad.hooks[0].http_url = Some("https://example.com/hook".into());
+        assert!(
+            bad.validate(&files).is_err(),
+            "hook cannot set both worker and http_url"
+        );
 
         let mut bad = m.clone();
-        bad.handlers[1].triggers[0].collection = "receipts".into();
-        assert!(bad.validate(&files).is_err(), "trigger needs a permission");
+        bad.hooks[0].collection = "receipts".into();
+        assert!(bad.validate(&files).is_err(), "hook needs a permission");
 
         assert!(Manifest::parse(br#"{"manifest_version":1,"surprise":true}"#).is_err());
     }
@@ -963,6 +1033,7 @@ impl Store {
     pub fn install_app(&self, files: &Files, installer: &str) -> Result<crate::App> {
         let _preview = self.preview_install(files)?;
         let manifest = manifest_of(files)?;
+        let prev_manifest = self.manifest(&manifest.id).ok().flatten();
         let digest = bundle_digest(files);
         let signature = b64(&self.signing_key()?.sign(digest.as_bytes()).to_bytes());
         let now = timefmt::now();
@@ -1059,11 +1130,127 @@ impl Store {
         }
         tx.commit()?;
         drop(conn);
+        self.sync_manifest_automation(&manifest, prev_manifest.as_ref())?;
         if !self.ephemeral_apps {
             crate::app_disk::provision_workspace(&self.apps_dir())?;
         }
         crate::app_disk::write_bundle_to_dir(&self.app_dir(&manifest.id), files)?;
         self.app(&manifest.id)
+    }
+
+    fn sync_manifest_automation(
+        &self,
+        manifest: &Manifest,
+        previous: Option<&Manifest>,
+    ) -> Result<()> {
+        if let Some(prev) = previous {
+            for old_h in &prev.hooks {
+                if !manifest.hooks.iter().any(|h| h.id == old_h.id) {
+                    let _ = self.delete_hook(&format!("{}-{}", manifest.id, old_h.id));
+                }
+            }
+            for old_a in &prev.actions {
+                if !manifest.actions.iter().any(|a| a.id == old_a.id) {
+                    let _ = self.delete_action(&format!("{}-{}", manifest.id, old_a.id));
+                }
+            }
+        }
+        let ensure_worker = |worker_id: &str| -> Result<()> {
+            if self.get_worker(worker_id).is_err() {
+                self.create_worker(crate::hooks::CreateWorkerInput {
+                    id: Some(worker_id.to_string()),
+                    display_name: format!("{} Worker", manifest.display_name),
+                    description: format!("Provisioned by apps/{}", manifest.id),
+                    metadata: None,
+                })?;
+            }
+            Ok(())
+        };
+        for h in &manifest.hooks {
+            let hook_id = format!("{}-{}", manifest.id, h.id);
+            let (transport, worker_id, http_url) = if let Some(url) = &h.http_url {
+                (crate::hooks::TransportKind::Http, None, Some(url.clone()))
+            } else {
+                let wid = h.worker.clone().unwrap_or_else(|| manifest.id.clone());
+                ensure_worker(&wid)?;
+                (crate::hooks::TransportKind::Pull, Some(wid), None)
+            };
+            let _ = self.delete_hook(&hook_id);
+            self.create_hook(crate::hooks::CreateHookInput {
+                id: Some(hook_id),
+                display_name: format!("{} / {}", manifest.display_name, h.id),
+                description: h.description.clone().unwrap_or_default(),
+                collection: h.collection.clone(),
+                event: h.event,
+                priority: h.priority,
+                enabled: true,
+                filter_cel: h.filter_cel.clone(),
+                transport,
+                worker_id,
+                http_url,
+                http_secret: None,
+                http_headers: Default::default(),
+                timeout_ms: None,
+                failure_policy: h.failure_policy,
+                max_attempts: 5,
+                recheck_on_approval: false,
+                token_mode: h.token_mode,
+                token_scopes: if h.token_scopes.is_empty() {
+                    manifest.permissions.clone()
+                } else {
+                    h.token_scopes.clone()
+                },
+                allow_self_trigger: false,
+                mutates_fields: Vec::new(),
+                can_require_proposal: false,
+            })?;
+        }
+        for a in &manifest.actions {
+            let action_id = format!("{}-{}", manifest.id, a.id);
+            let (transport, worker_id, http_url) = if let Some(url) = &a.http_url {
+                (crate::hooks::TransportKind::Http, None, Some(url.clone()))
+            } else {
+                let wid = a.worker.clone().unwrap_or_else(|| manifest.id.clone());
+                ensure_worker(&wid)?;
+                (crate::hooks::TransportKind::Pull, Some(wid), None)
+            };
+            let _ = self.delete_action(&action_id);
+            self.create_action(crate::hooks::CreateActionInput {
+                id: Some(action_id),
+                name: a.name.clone(),
+                scope: a.scope,
+                collection: a.collection.clone(),
+                display_name: a
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{} / {}", manifest.display_name, a.name)),
+                description: a.description.clone().unwrap_or_default(),
+                enabled: true,
+                execution_mode: a.execution_mode,
+                input_schema: a.input_schema.clone(),
+                output_schema: a.output_schema.clone(),
+                transport,
+                worker_id,
+                http_url,
+                http_secret: None,
+                http_headers: Default::default(),
+                timeout_ms: None,
+                max_attempts: 3,
+                allow_cel: a
+                    .allow_cel
+                    .clone()
+                    .unwrap_or_else(|| "actor.is_authenticated == true".into()),
+                require_proposal_cel: a.require_proposal_cel.clone(),
+                expose_mcp: a.expose_mcp,
+                token_mode: a.token_mode,
+                token_scopes: if a.token_scopes.is_empty() {
+                    manifest.permissions.clone()
+                } else {
+                    a.token_scopes.clone()
+                },
+            })?;
+        }
+        Ok(())
     }
 
     /// The installed manifest of an app, if it has one.
@@ -1476,14 +1663,14 @@ mod install_tests {
                             ]
                         }
                     ],
-                    "handlers": [
-                        {"id": "on-recipe", "file": "h.js", "triggers": [{"collection": "recipes", "on": ["create"]}]}
+                    "hooks": [
+                        {"id": "on-recipe", "collection": "recipes", "event": "after_create", "worker": "recipe-worker"}
                     ]
                 })
                 .to_string()
                 .into_bytes(),
             ),
-            ("h.js".into(), b"export default () => {};".to_vec()),
+            ("index.html".into(), b"<h1>Recipes</h1>".to_vec()),
         ]);
 
         let p1 = store.preview_install(&app1).unwrap();
@@ -1537,165 +1724,15 @@ mod install_tests {
     }
 }
 
-// Runs
+// Per-app key/value state
 
 pub(crate) const RUNS_SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS app_runs (
-    id          TEXT PRIMARY KEY,
-    app_id      TEXT NOT NULL,
-    handler     TEXT NOT NULL,
-    event_type  TEXT NOT NULL,
-    status      TEXT NOT NULL,
-    start_time  TEXT NOT NULL,
-    end_time    TEXT NOT NULL,
-    logs        TEXT NOT NULL,
-    result      TEXT,
-    error       TEXT
-);
-CREATE INDEX IF NOT EXISTS app_runs_by_app ON app_runs (app_id, start_time);
 CREATE TABLE IF NOT EXISTS app_state (
     app_id      TEXT PRIMARY KEY,
     data        TEXT NOT NULL,
     update_time TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS app_schedules (
-    app_id          TEXT NOT NULL,
-    handler         TEXT NOT NULL,
-    last_check_time TEXT NOT NULL,
-    PRIMARY KEY (app_id, handler)
-);
 "#;
-
-/// One run of a handler, kept for the app's run history.
-#[derive(Debug, Clone, Serialize)]
-pub struct Run {
-    pub path: String,
-    pub id: String,
-    pub handler: String,
-    pub event_type: String,
-    /// `succeeded` or `failed`.
-    pub status: String,
-    pub start_time: String,
-    pub end_time: String,
-    pub logs: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl Store {
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_run(
-        &self,
-        app_id: &str,
-        handler: &str,
-        event_type: &str,
-        start_time: &str,
-        logs: &[String],
-        result: std::result::Result<Option<Value>, String>,
-    ) -> Result<Run> {
-        let id = ids::generate("rn");
-        let end_time = timefmt::now();
-        let (status, result, error) = match result {
-            Ok(v) => ("succeeded", v, None),
-            Err(e) => ("failed", None, Some(e)),
-        };
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO app_runs (id, app_id, handler, event_type, status, start_time, end_time, logs, result, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                id,
-                app_id,
-                handler,
-                event_type,
-                status,
-                start_time,
-                end_time,
-                serde_json::to_string(logs).expect("json"),
-                result.as_ref().map(Value::to_string),
-                error
-            ],
-        )?;
-        // Keep the latest 200 runs per app.
-        conn.execute(
-            "DELETE FROM app_runs WHERE app_id = ?1 AND id NOT IN
-               (SELECT id FROM app_runs WHERE app_id = ?1 ORDER BY start_time DESC, rowid DESC LIMIT 200)",
-            params![app_id],
-        )?;
-        Ok(Run {
-            path: format!("apps/{app_id}/runs/{id}"),
-            id,
-            handler: handler.into(),
-            event_type: event_type.into(),
-            status: status.into(),
-            start_time: start_time.into(),
-            end_time,
-            logs: logs.to_vec(),
-            result,
-            error,
-        })
-    }
-
-    pub fn runs(&self, app_id: &str, limit: i64) -> Result<Vec<Run>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, handler, event_type, status, start_time, end_time, logs, result, error
-             FROM app_runs WHERE app_id = ?1 ORDER BY start_time DESC, rowid DESC LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![app_id, limit.clamp(1, 200)], |r| {
-            let id: String = r.get(0)?;
-            let logs: String = r.get(6)?;
-            let result: Option<String> = r.get(7)?;
-            Ok(Run {
-                path: format!("apps/{app_id}/runs/{id}"),
-                id,
-                handler: r.get(1)?,
-                event_type: r.get(2)?,
-                status: r.get(3)?,
-                start_time: r.get(4)?,
-                end_time: r.get(5)?,
-                logs: serde_json::from_str(&logs).unwrap_or_default(),
-                result: result.and_then(|s| serde_json::from_str(&s).ok()),
-                error: r.get(8)?,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
-    }
-
-    /// When the scheduler last looked at a handler. Starts at now.
-    pub fn schedule_checked(&self, app_id: &str, handler: &str) -> Result<String> {
-        let conn = self.conn();
-        let t: Option<String> = conn
-            .query_row(
-                "SELECT last_check_time FROM app_schedules WHERE app_id = ?1 AND handler = ?2",
-                params![app_id, handler],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match t {
-            Some(t) => Ok(t),
-            None => {
-                let now = timefmt::now();
-                conn.execute(
-                    "INSERT INTO app_schedules (app_id, handler, last_check_time) VALUES (?1, ?2, ?3)",
-                    params![app_id, handler, now],
-                )?;
-                Ok(now)
-            }
-        }
-    }
-
-    pub fn set_schedule_checked(&self, app_id: &str, handler: &str, time: &str) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO app_schedules (app_id, handler, last_check_time) VALUES (?1, ?2, ?3)
-             ON CONFLICT (app_id, handler) DO UPDATE SET last_check_time = excluded.last_check_time",
-            params![app_id, handler, time],
-        )?;
-        Ok(())
-    }
-}
 
 impl Store {
     /// Every file of an app's last installed/signed snapshot in SQLite.

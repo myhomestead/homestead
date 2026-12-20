@@ -32,7 +32,6 @@ Building & remixing apps:
   homestead pull <app-id> [dir] [--from-registry]
   homestead validate [dir]
   homestead dev [dir] [--once]
-  homestead run <handler> [dir] [--input <json>]
   homestead deploy [dir] [--yes]
   homestead publish [dir] --github <owner/repo> --commit <sha> [--category <cat>] [--author <author>] [--summary <summary>] [--path <rel_path>] [--out <file>]
   homestead registry validate [--registry <dir>]
@@ -705,28 +704,6 @@ fn main() {
                         break;
                     }
                 }
-            }
-        }
-        Some("run") => {
-            let handler = positional
-                .get(1)
-                .unwrap_or_else(|| fail("run needs a handler id"));
-            let input: Value = flag("--input")
-                .map(|s| {
-                    serde_json::from_str(&s)
-                        .unwrap_or_else(|e| fail(format!("--input isn't JSON: {e}")))
-                })
-                .unwrap_or(Value::Null);
-            let run = dev_run(&client(), &dir(2), handler, input).unwrap_or_else(|e| fail(e));
-            for line in run["logs"].as_array().into_iter().flatten() {
-                println!("log: {}", line.as_str().unwrap_or(""));
-            }
-            match run["status"].as_str() {
-                Some("succeeded") => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&run["result"]).unwrap_or_default()
-                ),
-                _ => fail(run["error"].as_str().unwrap_or("the run failed")),
             }
         }
         Some("deploy") => {

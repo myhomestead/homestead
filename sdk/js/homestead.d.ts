@@ -1,4 +1,4 @@
-// Types for the Homestead SDK (standalone clients, app pages, shared pages, and handlers).
+// Types for the Homestead / Homebase SDK (standalone clients, app pages, and shared pages).
 
 /** Branded AEP-122 canonical resource path, e.g. `recipes/rp8f3k2m9q`. */
 export type ResourcePath<C extends string = string> = `${C}/${string}`;
@@ -498,14 +498,6 @@ export interface PageAiClient {
   extract<T = Record<string, unknown>>(req: AiExtractRequest): Promise<AiExtractResponse<T>>;
 }
 
-export interface HandlerAiAPI {
-  available(): boolean;
-  capabilities(): AiCapabilities;
-  generate<T = Record<string, unknown>>(req: AiGenerateRequest): AiGenerateResponse<T>;
-  classify(req: AiClassifyRequest): AiClassifyResponse;
-  extract<T = Record<string, unknown>>(req: AiExtractRequest): AiExtractResponse<T>;
-}
-
 // ---- Pages -----------------------------------------------------------------
 
 export class HomesteadError extends Error {
@@ -914,11 +906,7 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   /** Offline cache & queued-mutation sync state. */
   offline: OfflineController;
   /** Runs a handler marked "from_pages" for the signed-in person. */
-  runHandler(handler: string, input?: unknown): Promise<{ status: string; result?: unknown; error?: string }>;
-  handlers: {
-    run(handler: string, input?: unknown): Promise<{ status: string; result?: unknown; error?: string }>;
-  };
-  /** The app's own small JSON state (up to 256 KB), shared by its pages and handlers. */
+  /** The app's own small JSON state (up to 256 KB), shared across its pages. */
   state: {
     get(): Promise<Record<string, unknown>>;
     update(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -988,7 +976,7 @@ export interface CreateClientOptions {
   token?: string | (() => string | null | Promise<string | null>);
   /** Optional OAuth 2.1 + PKCE S256 browser/mobile sign-in controller. */
   auth?: OAuthOptions;
-  /** Optional app ID when calling `handlers.run` / `state` / `surfaces`. */
+  /** Optional app ID when calling `state` / `surfaces`. */
   app?: string;
   fetch?: typeof fetch;
   /** Enable offline cache & mutation queue (default false for standalone clients). */
@@ -1034,12 +1022,7 @@ export function isOperation<T = unknown>(val: unknown): val is Operation<T>;
 
 export function hubOrigin(location?: Location): string;
 
-// ---- Handlers --------------------------------------------------------------
-
-export type HandlerEvent =
-  | { type: "schedule"; schedule: string; time: string }
-  | { type: "record.create" | "record.update" | "record.delete"; path: string; record: Resource; actor: string }
-  | { type: "call"; input: unknown; /** Set when one of the app's pages ran it. */ person?: string };
+// ---- Shares ----------------------------------------------------------------
 
 export interface Share {
   path: string;
@@ -1051,31 +1034,4 @@ export interface Share {
   files: string[];
   open_link?: string;
   responses?: { person: string; response: unknown; update_time: string }[];
-}
-
-/** The global `homestead` object inside a handler. Calls are synchronous. */
-export interface HandlerAPI {
-  records: Records<unknown>;
-  links: {
-    create(fromPath: string, relation: string, toPath: string): Link;
-    list(path: string, options?: LinkListOptions): Link[];
-    delete(fromPath: string, relation: string, toPath: string): { deleted: boolean; from_path: string; relation: string; to_path: string };
-  };
-  blobs: { get(path: string): Blob; readText(path: string): string };
-  surfaces: {
-    publish(surface: string, options: PublishSurfaceOptions): Share;
-    get(share: string): Share;
-  };
-  state: {
-    get(): Record<string, unknown>;
-    update(patch: Record<string, unknown>): Record<string, unknown>;
-  };
-  /** Homestead-brokered AI helpers (requires `ai:use`, plus `ai:vision` & `blobs:read` for blobs). */
-  ai: HandlerAiAPI;
-  log(...args: unknown[]): void;
-}
-
-declare global {
-  // Available in handler files.
-  const homestead: HandlerAPI;
 }

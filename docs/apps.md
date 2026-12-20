@@ -33,9 +33,11 @@ zero-network sandbox.
   "permissions": ["grocery_items:write"],
   "extensions": [],
   "pages": {"entry": "index.html"},
-  "handlers": [
-    {"id": "send", "file": "send.js", "schedule": "0 9 * * SUN"},
-    {"id": "tag", "file": "tag.js", "triggers": [{"collection": "grocery_items", "on": ["create"]}]}
+  "hooks": [
+    {"id": "on-item-created", "collection": "grocery_items", "phase": "after", "event": "create"}
+  ],
+  "actions": [
+    {"id": "send-weekly-list", "description": "Send the weekly grocery summary"}
   ],
   "surfaces": [
     {"id": "weekly", "display_name": "This week's list", "page": "weekly.html"}
@@ -54,7 +56,8 @@ zero-network sandbox.
 | `ai` | Optional AI metadata: `{ "required": false, "tiers": ["fast", "smart", "vision"], "default_local_only": false, "reason": "..." }` (see [App AI Service](./app-ai-service.md)) |
 | `extensions` | The `ext.<namespace>` keys the app may write. Left out, it's the ID with `_` for `-`; `[]` means none |
 | `pages.entry` | The app's main page, for household members |
-| `handlers` | JavaScript files run in the hub's sandbox: on a five-field cron `schedule`, on `triggers` when records are created, updated or deleted, or when called. `"from_pages": true` lets the app's pages run it |
+| `hooks` | Optional declarative Homebase lifecycle hooks (`before`/`after` `create`/`update`/`delete`, delivered to a Homebase worker or optional `http_url`) automatically provisioned on install and cleaned up on uninstall |
+| `actions` | Optional declarative Homebase custom actions (`POST /v1/actions/{app_id}-{id}:invoke`), automatically exposed across REST, CLI, SDK, and MCP and cleaned up on uninstall |
 | `surfaces` | Pages the app can share with guests by invite |
 
 Unknown fields are rejected, so typos fail loudly.
@@ -96,10 +99,9 @@ When an app is installed or upgraded (`POST /v1/apps:install`), the hub provisio
 
 Ask for the least that works: an app that only annotates receipts wants
 `receipts:extend`, not `receipts:write`. For AI features, prefer
-`ai: { "required": false }` and check `homestead.ai.available()` /
-`hs.ai.available()` so your app degrades gracefully when AI is turned off. See
-[App AI Service](./app-ai-service.md) for capability tiers, local-only privacy
-locks, and daily quotas.
+`ai: { "required": false }` and check `hs.ai.available()` so your app degrades
+gracefully when AI is turned off. See [App AI Service](./app-ai-service.md) for
+capability tiers, local-only privacy locks, and daily quotas.
 
 ## Rules the hub enforces
 
@@ -109,7 +111,6 @@ locks, and daily quotas.
   `ext` namespaces. Trying to change or remove another's is refused.
 - **Apps see the collections their permissions name.** Every record currently
   belongs to the household (`owner` is `"household"`).
-- **A trigger needs a permission** for the collection it watches.
 - **File paths** in a bundle are relative and limited to letters, digits,
   `-`, `_` and `.`, so a bundle can't write outside itself.
 
@@ -122,7 +123,8 @@ The hub turns a manifest into the plain-language list an admin reviews
 - Read and change documents
 - Read and save files
 - Use your Homestead's AI model
-- Run "classify" when documents are added
+- Register hook "on-item-created" (after create on grocery_items)
+- Register custom action "send-weekly-list"
 - Share a page with people you invite: "Document Packet"
 
 ## Installing
@@ -159,7 +161,7 @@ Bundles are sent as JSON, with every file base64-encoded:
   under `apps/<id>/` inside your Homestead workspace folder (`~/homestead` by
   default, configurable via `--dir`, `HOMESTEAD_DIR`, `--apps-dir`,
   `HOMESTEAD_APPS_DIR`, or `PATCH /v1/homestead/app-storage-settings`). Code
-  edits (`.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.html`, and `handlers/*.js`)
+  edits (`.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.html`)
   take effect immediately, while changes to `manifest.json` wait for admin
   review via `:previewSyncFromDisk` / `:syncFromDisk`. Unregistered folders
   with a `manifest.json` placed in `~/homestead/apps/<new-id>/` are discovered
@@ -169,66 +171,45 @@ Bundles are sent as JSON, with every file base64-encoded:
   `.homestead/{schema.json,homestead.d.ts,modules.d.ts}`, `AGENTS.md`,
   `CLAUDE.md`, and Agent Skills under `.agents/skills/` and `.claude/skills/`.
 
-## Handlers and Bridges
+## Hooks & Actions (Homebase Automation)
 
-A handler file defines `run(event)`, which may be `async`. The return value
-is saved with the run.
+Apps can declare native Homebase **lifecycle hooks** and **custom actions** in
+`manifest.json` instead of shipping embedded server runtimes. On `install` or
+`syncFromDisk`, Homestead provisions each entry under `<app_id>-<id>` in
+Homebase's Hooks & Actions engine (auto-creating a Pull Worker if needed), and
+cleans them up automatically on `uninstall`:
 
-```js
-async function run(event) {
-  const { results } = homestead.records.list("documents", {
-    filter: 'category == "tax"',
-    order_by: "-create_time",
-  });
-  homestead.log(`found ${results.length} tax documents`);
-  return { count: results.length };
+```json
+{
+  "hooks": [
+    {
+      "id": "notify-new-item",
+      "collection": "grocery_items",
+      "phase": "after",
+      "event": "create",
+      "filter_cel": "record.checked == false"
+    }
+  ],
+  "actions": [
+    {
+      "id": "summarize",
+      "description": "Summarize the active grocery list",
+      "allow_cel": "actor.is_authenticated == true"
+    }
+  ]
 }
 ```
 
-| Event `type` | When |
-| --- | --- |
-| `schedule` | The handler's cron `schedule` came due. A schedule missed while the hub was off runs once |
-| `record.create`, `record.update`, `record.delete` | A trigger matched. `event.path`, `event.record`, and `event.actor` hold the record and who wrote it. An app never sees its own writes, and chained triggers stop at depth 4 to prevent loops |
-| `call` | An admin or agent called `POST /v1/apps/{id}:runHandler` `{"handler": "...", "input": {...}}`, or a page did for a `from_pages` handler. `event.input` holds the input; `event.person` is set when a page asked, and the run then sees only what that person may |
-
-The `homestead` object inside handlers:
-
-| Call | Does |
-| --- | --- |
-| `records.list(collection, {filter, order_by, max_page_size, page_token})` | Lists records |
-| `records.get(path)` | One record |
-| `records.create(collection, body, {id})` | Creates a record |
-| `records.update(path, patch, {etag})` | JSON Merge Patch |
-| `records.delete(path)` | Soft delete |
-| `links.create(from, kind, to)` | Creates a typed link between two records (e.g. `recipes/rp1`, `added_item`, `grocery_items/gr1`) |
-| `links.list(path, {kind, direction})` | Lists links attached to a record |
-| `links.delete(from, kind, to)` | Removes a typed link |
-| `blobs.get(path)`, `blobs.readText(path)` | File metadata, or a text file's content (up to 5 MB) |
-| `surfaces.publish(surface, opts)`, `surfaces.get(share)` | Publishes or inspects a guest share |
-| `state.get()`, `state.update(patch)` | The app's own JSON object (up to 256 KB) for settings and bookkeeping. JSON Merge Patch; also at `GET/PATCH /v1/apps/{id}/state` |
-| `ai.available()`, `ai.capabilities()` | Checks whether at least one usable AI tier is configured and within quota under this app's `local_only` policy |
-| `ai.generate({ prompt, system?, tier?, schema?, blobs?, max_tokens? })` | Generates text or schema-validated JSON via the Homestead AI service (`blobs` passed by `"blobs/..."` path reference) |
-| `ai.classify({ text, labels, context?, tier? })` | Classifies `text` into one of `labels`, returning `{ label, confidence }` |
-| `ai.extract({ prompt?, text?, blobs?, schema, tier? })` | Extracts structured JSON conforming to `schema`, returning `{ data, tier, provider_kind, usage }` |
-| `log(...)` | Adds a line to the run's log (`console.log` works too) |
-
-**Bridges:** Combine `triggers` + `homestead.links` to wire cross-collection
-workflows cleanly (for example, watching `recipes` and creating linked
-`grocery_items`). Because every trigger event includes `event.actor`, apps skip
-their own writes, and chained trigger depth is capped at `4`, multi-app trigger
-graphs cannot spin into infinite loops.
-
-**Sandbox:** each run gets a fresh QuickJS engine with no file system or
-network, 64 MB of memory, and a 10-second JS execution guard. Blocking
-`homestead.ai.*` calls have their own bounded I/O timeout (45s for local
-`vision`/`smart`, 20s for `fast`/cloud) excluded from JS CPU time, and each run
-is capped at 3 AI generation calls (`available`/`capabilities` do not count),
-5,000 total `homestead` calls, and 500 log lines. Background triggers run in a
-bounded concurrent worker pool (4 workers, max 2 concurrent background runs per
-app) while interactive `from_pages` runs execute directly without queueing
-behind background triggers. Runs are listed at `GET /v1/apps/{id}/runs` (the
-latest 200 per app). A trigger or schedule run that fails is tried once more
-(`event.attempt` is 2).
+- **Any language works:** External workers (TypeScript, Python, Go, Rust, or
+  webhooks) connect over Homebase's Pull Worker queue or HTTP callback and
+  receive the same lifecycle events and action invocations across REST, CLI,
+  SDK, and MCP.
+- **Interactive UI flows:** App pages can also call `hs.records.*`,
+  `hs.links.*`, `hs.blobs.*`, `hs.ai.*`, `hs.surfaces.*`, and `hs.state.*`
+  directly from TSX without needing a server-side handler.
+- Inspect and manage provisioned hooks, actions, workers, and delivery logs in
+  the Web Console under **Automation** (`#/automation`). See
+  [Hooks & Actions](./hooks-and-actions.md) for the full specification.
 
 ## The offline-first page SDK and UI kit
 
@@ -259,8 +240,7 @@ img.src = hs.blobs.url(blob.path);           // signed, so it works in <img>
 | `registerServiceWorker()` | Registers `/_homestead/sw.js` so the app opens offline |
 | `offline.{status, onStatus, syncNow, pendingCount}` | Inspect online/offline/syncing state and flush queued offline edits |
 | `me()`, `info()`, `types()` | Current principal, Homestead info, and live collection schemas |
-| `handlers.run(id, input)` (alias `runHandler`) | Runs a `from_pages` handler for this person |
-| `state.get()`, `state.update(patch)` | The app's state, shared with its handlers |
+| `state.get()`, `state.update(patch)` | The app's per-app JSON state (up to 256 KB) |
 | `records.list(collection, opts)` | One page of records |
 | `records.listAll(collection, opts)` | Auto-paginates all records (up to `limit`, default 10,000) |
 | `records.get/create/update/delete/undelete/revisions` | Record CRUD, soft-delete restore, and revision history |
@@ -283,10 +263,10 @@ to that sandbox.
 Each app gets its own browser origin: `<app>.apps.<hub host>`, such as
 `grocery-list.apps.localhost:8787` (`*.localhost` points at this computer in
 current browsers). Separate origins keep one app's page from reading
-another's storage or using the hub's sign-in. Handler files and
-`manifest.json` are never served. Pages get a strict Content-Security-Policy,
-and every file carries the bundle's digest and signature in
-`X-Homestead-Bundle-Digest` and `X-Homestead-Bundle-Signature`.
+another's storage or using the hub's sign-in. `manifest.json` is never
+served. Pages get a strict Content-Security-Policy, and every file carries the
+bundle's digest and signature in `X-Homestead-Bundle-Digest` and
+`X-Homestead-Bundle-Signature`.
 
 ## Page tokens
 
@@ -305,11 +285,11 @@ the app *for that person*, and can never do more than either of them.
 
 ## Sharing pages with guests
 
-A handler (or page via `hs.surfaces.publish`) publishes a share of one of the
-app's surfaces (for example, the `packet` surface in the `documents` app):
+A page publishes a share of one of the app's surfaces via `hs.surfaces.publish`
+(for example, the `packet` surface in the `documents` app):
 
 ```js
-const share = homestead.surfaces.publish("packet", {
+const share = await hs.surfaces.publish("packet", {
   people: ["people/june", "people/lou"],
   data: { title: "2026 Tax Packet", documents }, // what the page shows, up to 256 KB
   files: documentBlobs,                          // blobs the page may load (requires blobs:read)
@@ -317,7 +297,7 @@ const share = homestead.surfaces.publish("packet", {
   share: "shares/sh…",                           // optional: update an existing share
 });
 // share.open_link → {hub}/v1/shares/sh…:open
-const { responses } = homestead.surfaces.get(share.path);
+const { responses } = await hs.surfaces.get(share.path);
 ```
 
 Guests never read records. They see the share's `data` snapshot and its
@@ -412,8 +392,8 @@ subset of CEL), and `order_by`. Errors are RFC 9457 problem details.
 
 PATCH bodies that only touch `ext` need `extend`; anything else needs `write`.
 
-**The app itself** (its token or its pages): `GET/PATCH /v1/apps/{id}/state`,
-`POST /v1/apps/{id}:runHandler`, and `POST /v1/apps/{id}:publishSurface`.
+**The app itself** (its token or its pages): `GET/PATCH /v1/apps/{id}/state`
+and `POST /v1/apps/{id}:publishSurface`.
 
 **Files:** `POST /v1/blobs` (raw body; `blobs:write`), `GET /v1/blobs`,
 `GET /v1/blobs/{id}`, `GET /v1/blobs/{id}:inspect` (`blobs:read`),

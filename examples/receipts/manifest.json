@@ -95,19 +95,5 @@
     "reason": "Reads uploaded receipt photos to pre-fill merchant, date, and amount."
   },
   "extensions": ["receipts"],
-  "pages": { "entry": "index.html" },
-  "handlers": [
-    {
-      "id": "from-document",
-      "file": "handlers/from-document.js",
-      "triggers": [
-        { "collection": "documents", "on": ["create", "update"] }
-      ]
-    },
-    {
-      "id": "sync-documents",
-      "file": "handlers/sync-documents.js",
-      "from_pages": true
-    }
-  ]
+  "pages": { "entry": "index.html" }
 }
