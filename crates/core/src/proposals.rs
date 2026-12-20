@@ -483,6 +483,8 @@ impl Store {
             let _ = complete_operation_on_tx(&tx, op_id, None, Some(&err), &now)?;
         }
         tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
         Ok(expired.len())
     }
 
@@ -993,6 +995,8 @@ impl Store {
         )?;
         let prop = get_proposal_row(&tx, &prop_id)?;
         tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
         Ok((prop, op))
     }
 
@@ -1381,6 +1385,9 @@ impl Store {
         let updated_prop = get_proposal_row(&tx, id)?;
         tx.commit()?;
         drop(conn);
+        self.invalidate_group_cache();
+        self.invalidate_policy_cache(None);
+        self.notify_latest_change();
 
         for sha in blobs_to_unlink {
             self.remove_blob_file_if_unreferenced(&sha);
@@ -1425,6 +1432,8 @@ impl Store {
         let op = complete_operation_on_tx(&tx, &proposal.operation_id, None, Some(&err), &now)?;
         let updated_prop = get_proposal_row(&tx, id)?;
         tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
         Ok((updated_prop, op))
     }
 }

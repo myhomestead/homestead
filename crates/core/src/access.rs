@@ -1036,6 +1036,33 @@ impl Store {
         Ok(out)
     }
 
+    /// Rejects `filter_str` with `PermissionDenied` if it references a field in `collection`
+    /// that `who` cannot statically read under `CollectionPolicy.fields`.
+    pub fn check_filter_redaction(
+        &self,
+        who: &Principal,
+        collection: &str,
+        filter_str: &str,
+    ) -> Result<()> {
+        if filter_str.trim().is_empty() {
+            return Ok(());
+        }
+        let Some(compiled) = self.compiled_policy(collection)? else {
+            return Ok(());
+        };
+        if compiled.fields.is_empty() {
+            return Ok(());
+        }
+        let actor = self.actor_context(who)?;
+        let redacted = crate::policy::static_redacted_fields(&compiled, &actor);
+        if crate::policy::filter_references_any_field(filter_str, &redacted).is_some() {
+            return Err(Error::PermissionDenied(
+                "cannot filter on a field restricted by read policy".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Applies field-level read redaction to a serialized JSON snapshot (e.g., `/v1/changes` or `expand`).
     pub fn redact_snapshot_for_actor(
         &self,

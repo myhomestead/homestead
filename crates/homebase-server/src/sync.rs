@@ -1,26 +1,28 @@
-//! The change feed for native apps, and the access log.
+//! Real-time change feed (long-poll & Server-Sent Events) and access log.
 //!
-//! `GET /v1/changes?since=<cursor>&max_page_size=100&wait=30`
-//!
-//! A native app lists what it needs once, then follows the feed: each entry
-//! is a record the caller can see, after a change, or `remove` when it
-//! was deleted or the caller can no longer see it. `next_cursor` goes in
-//! the next call's `since`. Without `since`, it answers at once with the
-//! current cursor, to start from after a full list. With `wait` (up to 30
-//! seconds), it waits for something new instead of answering with nothing.
-//!
-//! `GET /v1/access-log?principal=&days=7` (admins): per day, what each app
-//! or guest read and changed, by collection.
+//! - `GET /v1/changes?since=<cursor>&max_page_size=100&wait=30` (long-poll with zero-latency wakeup)
+//! - `GET /v1/changes:stream?collections=tasks,receipts&filter=<CEL>&since=<cursor>` (SSE push)
+//!   Also supports the standard `Last-Event-ID` header for lossless reconnect resumption.
+//! - `GET /v1/access-log?principal=&days=7` (admins): per-day app/guest read & write counts.
 
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::Stream;
 use homestead_core::access::{app_allows_record_verb, RecordVerb};
+use homestead_core::filter::{self, Expr};
 use homestead_core::{Error, Principal};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::Auth;
+use crate::auth::{raw_token, require_read, Auth};
 use crate::{ok_json, ops, ApiError, ApiResult, AppState, Hub};
 
 #[derive(Deserialize)]
@@ -28,6 +30,13 @@ pub struct FeedQuery {
     since: Option<i64>,
     max_page_size: Option<i64>,
     wait: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct StreamQuery {
+    since: Option<i64>,
+    collections: Option<String>,
+    filter: Option<String>,
 }
 
 pub async fn changes(
@@ -46,23 +55,311 @@ pub async fn changes(
         );
     };
     let limit = q.max_page_size.unwrap_or(100).clamp(1, 500);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(30));
+    let wait_secs = q.wait.unwrap_or(0).min(30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+    let mut rx = hub.subscribe_changes();
+    let mut cursor = since;
+
     loop {
-        let (results, cursor, scanned_all) = page(&hub, &who, since, limit)?;
-        if !results.is_empty() || tokio::time::Instant::now() >= deadline || !scanned_all {
+        let (results, next_cursor, scanned_all) = page(&hub, &who, cursor, limit, None, None)?;
+        cursor = next_cursor;
+        if !results.is_empty() || wait_secs == 0 || !scanned_all {
             return ok_json(json!({"results": results, "next_cursor": cursor.to_string()}));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return ok_json(json!({"results": results, "next_cursor": cursor.to_string()}));
+        }
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return ok_json(json!({"results": results, "next_cursor": cursor.to_string()}));
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return ok_json(json!({"results": results, "next_cursor": cursor.to_string()}));
+            }
+        }
     }
 }
 
-/// One page of the feed. Changes the caller can't see are skipped, but
-/// the cursor still moves past them.
+/// Real-time Server-Sent Events stream (`GET /v1/changes:stream`).
+///
+/// Auth: Bearer token header or session cookie only (never query-string tokens).
+/// When `since` and `Last-Event-ID` are both omitted, emits an immediate `event: ready`
+/// with the current cursor and streams only new changes from that point forward.
+pub async fn stream(
+    State(hub): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<StreamQuery>,
+) -> Result<Response, ApiError> {
+    let who = require_read(&hub, &headers)?;
+    if matches!(who, Principal::Share { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "shared pages don't sync".into(),
+        )));
+    }
+    let token_str = raw_token(&headers)
+        .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?
+        .to_string();
+
+    // Parse optional `collections` CSV filter.
+    let collections: Option<HashSet<String>> = match q
+        .collections
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+    {
+        Some(raw) => {
+            let mut set = HashSet::new();
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if part == "*" {
+                    set.clear();
+                    break;
+                }
+                if part != "operations" && part != "people" {
+                    hub.store.collection(part)?;
+                }
+                set.insert(part.to_string());
+            }
+            if set.is_empty() {
+                None
+            } else {
+                Some(set)
+            }
+        }
+        None => None,
+    };
+
+    // Parse optional AEP-160 CEL `filter` upfront and enforce Permissions v2 redacted-field guard.
+    let filter_raw = q
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let parsed_filter: Option<Expr> = match filter_raw.as_deref() {
+        Some(raw) => {
+            let expr = filter::parse(raw)?;
+            let check_colls: Vec<String> = match &collections {
+                Some(set) => set
+                    .iter()
+                    .filter(|c| c.as_str() != "operations")
+                    .cloned()
+                    .collect(),
+                None => hub
+                    .store
+                    .collections()?
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect(),
+            };
+            for coll in &check_colls {
+                hub.store.check_filter_redaction(&who, coll, raw)?;
+            }
+            expr
+        }
+        None => None,
+    };
+
+    // Determine initial cursor: explicit `?since=` > `Last-Event-ID` header > tail from latest.
+    let resume_cursor: Option<i64> = match q.since {
+        Some(s) => Some(s),
+        None => match headers
+            .get("last-event-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(
+                raw.parse::<i64>()
+                    .map_err(|_| ApiError(Error::invalid("Last-Event-ID must be an integer cursor")))?,
+            ),
+            None => None,
+        },
+    };
+
+    // Subscribe BEFORE reading `latest_change()` so zero writes can slip between snapshot & listen.
+    let mut rx = hub.subscribe_changes();
+    let initial_cursor = match resume_cursor {
+        Some(c) => c,
+        None => hub.store.latest_change()?,
+    };
+
+    let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let hub_bg = hub.clone();
+
+    tokio::spawn(async move {
+        let mut cursor = initial_cursor;
+        let ready = Event::default()
+            .id(cursor.to_string())
+            .event("ready")
+            .data(json!({ "cursor": cursor.to_string() }).to_string());
+        if tx.send(Ok(ready)).await.is_err() {
+            return;
+        }
+
+        let mut auth_tick = tokio::time::interval(Duration::from_secs(20));
+        auth_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume initial immediate tick.
+        auth_tick.tick().await;
+
+        let mut active_principal = who;
+        let mut drain_immediately = resume_cursor.is_some();
+
+        loop {
+            if !drain_immediately {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = auth_tick.tick() => {
+                        match hub_bg.store.authenticate(&token_str) {
+                            Ok(fresh) => active_principal = fresh,
+                            Err(_) => {
+                                let err_ev = Event::default()
+                                    .event("error")
+                                    .data(json!({
+                                        "status": 401,
+                                        "code": "unauthenticated",
+                                        "detail": "token expired or revoked"
+                                    }).to_string());
+                                let _ = tx.send(Ok(err_ev)).await;
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                // Re-authenticate on wakeup so revoked/expired tokens never receive new events.
+                match hub_bg.store.authenticate(&token_str) {
+                    Ok(fresh) => active_principal = fresh,
+                    Err(_) => {
+                        let err_ev = Event::default()
+                            .event("error")
+                            .data(json!({
+                                "status": 401,
+                                "code": "unauthenticated",
+                                "detail": "token expired or revoked"
+                            }).to_string());
+                        let _ = tx.send(Ok(err_ev)).await;
+                        return;
+                    }
+                }
+            }
+            drain_immediately = false;
+
+            loop {
+                let page_res = page(
+                    &hub_bg,
+                    &active_principal,
+                    cursor,
+                    100,
+                    collections.as_ref(),
+                    parsed_filter.as_ref(),
+                );
+                let (events, next_cursor, scanned_all) = match page_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_ev = Event::default()
+                            .event("error")
+                            .data(json!({ "detail": e.0.to_string() }).to_string());
+                        let _ = tx.send(Ok(err_ev)).await;
+                        return;
+                    }
+                };
+                cursor = next_cursor;
+                for item in events {
+                    let op_name = item
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("upsert");
+                    let ev_id = item
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let ev = Event::default()
+                        .id(ev_id)
+                        .event(op_name)
+                        .data(item.to_string());
+                    if tx.send(Ok(ev)).await.is_err() {
+                        return;
+                    }
+                }
+                if scanned_all {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut resp = Sse::new(MpscEventStream { rx: mpsc_rx })
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)).text("keepalive"))
+        .into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(resp)
+}
+
+struct MpscEventStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for MpscEventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Evaluates whether a redacted snapshot is readable and matches an optional CEL filter.
+fn snapshot_matches(
+    hub: &Hub,
+    who: &Principal,
+    collection: &str,
+    raw_snapshot: &Value,
+    cel_filter: Option<&Expr>,
+) -> Result<Option<Value>, ApiError> {
+    if !hub
+        .store
+        .can_read_snapshot(who, collection, collection, raw_snapshot)?
+    {
+        return Ok(None);
+    }
+    let mut record = if collection == "people" {
+        ops::project_guest_person_snapshot(who, raw_snapshot.clone())
+    } else {
+        raw_snapshot.clone()
+    };
+    hub.store
+        .redact_snapshot_for_actor(who, collection, &mut record)?;
+    if let Some(expr) = cel_filter {
+        if !filter::eval(expr, &record) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(record))
+}
+
+/// One page of the feed. Changes the caller can't see (or filtered out) are skipped,
+/// while the cursor advances past them.
 fn page(
     hub: &Hub,
     who: &Principal,
     since: i64,
     limit: i64,
+    collections: Option<&HashSet<String>>,
+    cel_filter: Option<&Expr>,
 ) -> Result<(Vec<Value>, i64, bool), ApiError> {
     let rows = hub.store.changes_after(since, limit * 4)?;
     let scanned_all = (rows.len() as i64) < limit * 4;
@@ -73,6 +370,12 @@ fn page(
             return Ok((out, cursor, false));
         }
         cursor = row.seq;
+
+        if let Some(allowed) = collections {
+            if !allowed.contains(&row.collection) {
+                continue;
+            }
+        }
 
         if row.collection == "operations" {
             let op_actor = row
@@ -90,6 +393,11 @@ fn page(
             ) || who.path() == op_actor;
             if !can_see_op {
                 continue;
+            }
+            if let Some(expr) = cel_filter {
+                if !filter::eval(expr, &row.snapshot) {
+                    continue;
+                }
             }
             let path = format!("operations/{}", row.id);
             let mut entry = json!({
@@ -111,30 +419,23 @@ fn page(
             }
         }
         let path = format!("{}/{}", row.collection, row.id);
-        let now_visible = row.op != "delete"
-            && hub.store.can_read_snapshot(
-                who,
-                &row.collection,
-                &row.collection,
-                &row.snapshot,
-            )?;
-        let entry = if now_visible {
-            let mut record = if row.collection == "people" {
-                ops::project_guest_person_snapshot(who, row.snapshot.clone())
-            } else {
-                row.snapshot.clone()
-            };
-            hub.store
-                .redact_snapshot_for_actor(who, &row.collection, &mut record)?;
-            json!({"op": "upsert", "path": path, "time": row.time, "record": record})
+        let visible_record = if row.op != "delete" {
+            snapshot_matches(hub, who, &row.collection, &row.snapshot, cel_filter)?
+        } else {
+            None
+        };
+        let entry = if let Some(record) = visible_record {
+            json!({
+                "op": "upsert",
+                "path": path,
+                "collection": row.collection,
+                "id": row.id,
+                "time": row.time,
+                "record": record,
+            })
         } else {
             let was = if row.op == "delete" {
-                hub.store.can_read_snapshot(
-                    who,
-                    &row.collection,
-                    &row.collection,
-                    &row.snapshot,
-                )?
+                snapshot_matches(hub, who, &row.collection, &row.snapshot, cel_filter)?.is_some()
             } else {
                 let before = hub.store.snapshot_at_before(
                     &row.collection,
@@ -143,16 +444,22 @@ fn page(
                     row.seq,
                 )?;
                 match before.as_ref() {
-                    Some(prev) if prev.get("delete_time").is_none() => hub
-                        .store
-                        .can_read_snapshot(who, &row.collection, &row.collection, prev)?,
+                    Some(prev) if prev.get("delete_time").is_none() => {
+                        snapshot_matches(hub, who, &row.collection, prev, cel_filter)?.is_some()
+                    }
                     _ => false,
                 }
             };
             if !was {
                 continue;
             }
-            json!({"op": "remove", "path": path, "time": row.time})
+            json!({
+                "op": "remove",
+                "path": path,
+                "collection": row.collection,
+                "id": row.id,
+                "time": row.time,
+            })
         };
         let mut entry = entry;
         entry["cursor"] = row.seq.to_string().into();

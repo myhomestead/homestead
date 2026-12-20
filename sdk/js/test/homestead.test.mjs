@@ -211,7 +211,7 @@ test("records.watch fetches initial cursor, advances cursor, filters collection,
   const seen = [];
   const unsubscribe = hs.records.watch("grocery_items", (c) => {
     seen.push(c);
-  }, { wait: 25 });
+  }, { wait: 25, transport: "poll" });
 
   await thirdStarted;
   assert.equal(calls[0].url, "/v1/changes");
@@ -268,6 +268,7 @@ test("records.watch supports wildcard '*', explicit since, and retries transient
   const unsubscribe = hs.records.watch("*", (c) => seen.push(c.path), {
     since: "4",
     wait: 10,
+    transport: "poll",
     initialBackoffMs: 5,
     maxBackoffMs: 20,
     onError: (e) => errors.push(e),

@@ -369,15 +369,21 @@ export interface ChangeEvent<T = Resource> {
   local?: boolean;
 }
 
-export interface WatchOptions {
+export interface WatchOptions<T = Resource> {
   /** Start from a specific change cursor instead of the current tail. */
   since?: string | number;
-  /** Server long-poll wait seconds (default 25, max 30). */
+  /** Optional AEP-160 CEL filter string or `cel` builder evaluated server-side on SSE streams. */
+  filter?: string | CelExpr | ((b: CelBuilder<T>) => CelExpr);
+  /** Transport mode: `"auto"` (SSE with long-poll fallback, default), `"sse"`, or `"poll"`. */
+  transport?: "auto" | "sse" | "poll";
+  /** Server long-poll wait seconds when falling back to polling (default 25, max 30). */
   wait?: number;
   /** Initial retry backoff in milliseconds on transient errors (default 1000). */
   initialBackoffMs?: number;
   /** Maximum retry backoff in milliseconds (default 15000). */
   maxBackoffMs?: number;
+  /** Called once the stream emits its initial `ready` cursor. */
+  onReady?: (info: { cursor: string | null }) => void;
   /** Optional error observer called before retry backoff. */
   onError?: (error: unknown) => void;
 }
@@ -604,7 +610,7 @@ export interface CollectionClient<T extends Resource = Resource, P extends strin
   delete(pathOrId: P | string, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   undelete(pathOrId: P | string, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   revisions(pathOrId: P | string): Promise<ListResult<unknown>>;
-  watch(onChange: (change: ChangeEvent<T>) => void | Promise<void>, options?: WatchOptions): () => void;
+  watch(onChange: (change: ChangeEvent<T>) => void | Promise<void>, options?: WatchOptions<T>): () => void;
 }
 
 type PathToRecord<Schema extends Record<string, Resource>, P extends string> =
@@ -722,11 +728,11 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     delete(path: string, options?: { etag?: string }): Promise<Resource>;
     undelete(path: string, options?: { etag?: string }): Promise<Resource>;
     revisions(path: string): Promise<ListResult<unknown>>;
-    /** Long-polls `/v1/changes` for updates to `collection` (or `"*"` for all). Returns `unsubscribe()`. */
+    /** Streams `/v1/changes:stream` (SSE) with automatic long-poll fallback for `collection` (or `"*"` / array). Returns `unsubscribe()`. */
     watch<T = Resource>(
-      collection: string,
+      collection: string | string[],
       onChange: (change: ChangeEvent<T>) => void | Promise<void>,
-      options?: WatchOptions,
+      options?: WatchOptions<T>,
     ): () => void;
   };
   /** Cross-record links (`GET/POST/DELETE /v1/links`). */

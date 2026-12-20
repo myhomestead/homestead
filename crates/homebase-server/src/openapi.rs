@@ -1489,6 +1489,31 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
     );
 
     paths.insert(
+        "/v1/changes:stream".into(),
+        json!({
+            "get": {
+                "operationId": "stream_changes",
+                "summary": "Real-time Server-Sent Events (SSE) stream of permission-filtered and field-redacted changes",
+                "tags": ["realtime"],
+                "parameters": [
+                    { "name": "collections", "in": "query", "description": "Optional comma-separated collection names (e.g. tasks,receipts,operations).", "schema": { "type": "string" } },
+                    { "name": "filter", "in": "query", "description": "Optional AEP-160 CEL predicate evaluated against redacted snapshots.", "schema": { "type": "string" } },
+                    { "name": "since", "in": "query", "description": "Optional integer cursor to resume from (or pass Last-Event-ID header). Omit to tail from now.", "schema": { "type": "integer" } }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "text/event-stream emitting ready, upsert, remove, and error events.",
+                        "content": { "text/event-stream": { "schema": { "type": "string" } } }
+                    },
+                    "400": problem_response("Invalid filter or cursor"),
+                    "401": problem_response("Unauthenticated"),
+                    "403": problem_response("Permission denied (including filtering on redacted fields)")
+                }
+            }
+        }),
+    );
+
+    paths.insert(
         "/v1/policies:explain".into(),
         json!({
             "post": {

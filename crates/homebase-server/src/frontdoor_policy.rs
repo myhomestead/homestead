@@ -555,6 +555,7 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
                 | "/v1/apps"
                 | "/v1/shares"
                 | "/v1/changes"
+                | "/v1/changes:stream"
                 | "/v1/blobs"
                 | "/v1/links"
                 | "/v1/operations"
