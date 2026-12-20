@@ -1777,4 +1777,130 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
     for path in ["/v1/groups", "/v1/grants", "/v1/tokens:attenuate", "/v1/policies:explain"] {
         assert!(spec["paths"].get(path).is_some(), "missing OpenAPI path {path}");
     }
+
+    // 9. MCP tools: list_groups, create_grant, list_grants, revoke_grant, explain_policy + people preset redaction!
+    let (st, mcp_groups) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "list_groups", "arguments": {} }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_groups}");
+    assert_eq!(mcp_groups["result"]["isError"], false, "{mcp_groups}");
+    let grp_val: Value =
+        serde_json::from_str(mcp_groups["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(grp_val["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["id"] == "household"));
+
+    let (st, mcp_exp) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "explain_policy",
+                "arguments": {
+                    "actor": "people/sam",
+                    "verb": "read",
+                    "resource": "vault_notes/vn-1"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_exp}");
+    assert_eq!(mcp_exp["result"]["isError"], false, "{mcp_exp}");
+    let exp_val: Value =
+        serde_json::from_str(mcp_exp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exp_val["decision"], "allow");
+    assert_eq!(exp_val["redacted_fields"], json!(["secret_pin"]));
+
+    // Household `people` preset redacts email/phone/role for a guest even when granted read access!
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/people/alex",
+        Some(&admin),
+        Some(json!({ "email": "alex@home.test", "phone": "555-0100" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/people?id=cpa",
+        Some(&admin),
+        Some(json!({ "display_name": "Pat CPA", "role": "guest" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cpa = hub.store.start_session("people/cpa", None).unwrap().token;
+
+    // Grant Pat CPA read access to people/alex via MCP `create_grant`, verify redaction, then revoke via MCP `revoke_grant`!
+    let (st, mcp_grant) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {
+                "name": "create_grant",
+                "arguments": {
+                    "subject": "people/cpa",
+                    "resource": "people/alex",
+                    "verbs": ["read"],
+                    "effect": "allow"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_grant}");
+    assert_eq!(mcp_grant["result"]["isError"], false, "{mcp_grant}");
+    let gr_val: Value =
+        serde_json::from_str(mcp_grant["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let gr_path = gr_val["path"].as_str().unwrap().to_string();
+
+    let (st, cpa_view) = call(&router, "GET", "/v1/people/alex", Some(&cpa), None).await;
+    assert_eq!(st, StatusCode::OK, "{cpa_view}");
+    assert_eq!(cpa_view["display_name"], "Alex");
+    assert!(cpa_view.get("email").is_none());
+    assert!(cpa_view.get("phone").is_none());
+    assert!(cpa_view.get("role").is_none());
+
+    let (st, mcp_revoke) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&admin),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "revoke_grant",
+                "arguments": { "path": gr_path }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_revoke}");
+    assert_eq!(mcp_revoke["result"]["isError"], false, "{mcp_revoke}");
 }

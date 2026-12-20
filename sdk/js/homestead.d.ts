@@ -52,18 +52,117 @@ export interface FieldSchema {
   fields?: FieldSchema[];
 }
 
+export type DefaultPosture = "owner_and_grants" | "admin_only" | "authenticated_read" | "custom";
+
 export interface VerbPolicy {
   /** CEL boolean expression: if false, the action is denied. */
   allow?: string;
+  /** CEL explicit forbid expression: if true, always denies regardless of allow or allow grants. */
+  deny?: string;
   /** CEL boolean expression (mutating verbs): if true, downgrades Allow -> RequireProposal. */
   require_proposal?: string;
 }
 
+export interface FieldPolicy {
+  /** CEL boolean expression: if false, this field is redacted from read responses. */
+  read?: string;
+  /** CEL boolean expression: if false, setting/modifying this field is denied. */
+  write?: string;
+  /** CEL boolean expression: if true, modifying this field stages a Proposal. */
+  require_proposal?: string;
+}
+
 export interface CollectionPolicy {
+  default_posture?: DefaultPosture;
   read?: VerbPolicy;
   create?: VerbPolicy;
   update?: VerbPolicy;
   delete?: VerbPolicy;
+  fields?: Record<string, FieldPolicy>;
+}
+
+export interface Group {
+  path: `groups/${string}`;
+  id: string;
+  display_name: string;
+  description: string;
+  create_time: string;
+  update_time: string;
+}
+
+export interface GroupMember {
+  group: `groups/${string}`;
+  member: string;
+  role: "member" | "manager";
+  expire_time?: string;
+  create_time: string;
+}
+
+export interface GroupDetail extends Group {
+  members: GroupMember[];
+}
+
+export type GrantEffect = "allow" | "require_proposal" | "deny";
+
+export interface Grant {
+  path: `grants/${string}`;
+  id: string;
+  subject: string;
+  resource: string;
+  verbs: string[];
+  effect: GrantEffect;
+  fields?: string[];
+  condition?: string;
+  granted_by: string;
+  expire_time?: string;
+  create_time: string;
+}
+
+export interface CreateGrantInput {
+  subject: string;
+  resource: string;
+  verbs?: string[];
+  effect?: GrantEffect;
+  fields?: string[];
+  condition?: string;
+  expire_time?: string;
+}
+
+export interface AttenuateTokenOptions {
+  scopes?: string[];
+  ttl_seconds?: number;
+  expire_time?: string;
+  cel_constraint?: string;
+}
+
+export interface IssuedToken {
+  token: string;
+  expire_time?: string;
+  principal: string;
+  scopes?: string[];
+  cel_constraint?: string;
+}
+
+export interface ExplainPolicyInput {
+  actor: string;
+  verb: "read" | "create" | "update" | "extend" | "delete";
+  resource: string;
+  input?: Record<string, unknown>;
+}
+
+export interface PolicyExplainStep {
+  layer: string;
+  rule: string;
+  result: string;
+  field?: string;
+}
+
+export interface PolicyExplainResult {
+  decision: "allow" | "require_proposal" | "deny";
+  reason?: string;
+  sql_pushdown: boolean;
+  redacted_fields: string[];
+  trace: PolicyExplainStep[];
 }
 
 export interface CollectionSchema {
@@ -550,6 +649,32 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     create(input: CreateProposalRequest, options?: WaitOperationOptions): Promise<Operation | Record<string, unknown>>;
     approve(path: string | Proposal, options?: ApproveProposalOptions): Promise<{ proposal: Proposal; operation: Operation }>;
     reject(path: string | Proposal, options?: { reason?: string }): Promise<{ proposal: Proposal; operation: Operation }>;
+  };
+  /** Subject groups (`/v1/groups`). */
+  groups: {
+    list(): Promise<Group[]>;
+    get(idOrPath: string): Promise<GroupDetail>;
+    create(input: { id?: string; display_name: string; description?: string }): Promise<Group>;
+    update(idOrPath: string, patch: { display_name?: string; description?: string }): Promise<Group>;
+    delete(idOrPath: string): Promise<Record<string, unknown>>;
+    listMembers(idOrPath: string): Promise<GroupMember[]>;
+    addMember(idOrPath: string, input: { member: string; role?: "member" | "manager"; expire_time?: string }): Promise<GroupMember>;
+    removeMember(idOrPath: string, member: string): Promise<Record<string, unknown>>;
+  };
+  /** Per-record, collection, and blob grants (`/v1/grants`). */
+  grants: {
+    list(options?: { subject?: string; resource?: string; effect?: GrantEffect }): Promise<Grant[]>;
+    forRecord(recordPath: string): Promise<Grant[]>;
+    create(input: CreateGrantInput): Promise<Grant>;
+    delete(idOrPath: string): Promise<Record<string, unknown>>;
+  };
+  /** Token attenuation (`POST /v1/tokens:attenuate`). */
+  tokens: {
+    attenuate(options?: AttenuateTokenOptions): Promise<IssuedToken>;
+  };
+  /** Dry-run policy simulator (`POST /v1/policies:explain`). */
+  policies: {
+    explain(input: ExplainPolicyInput): Promise<PolicyExplainResult>;
   };
   /** Returns the live AEP-compliant OpenAPI 3.1 document (`GET /v1/openapi.json`). */
   openapi(): Promise<Record<string, unknown>>;

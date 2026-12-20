@@ -571,3 +571,62 @@ test("AEP-151 operations, proposals, Option B 202 return, isOperation, and { wai
   const rejected = await hs.proposals.reject("pr-batch", { reason: "No" });
   assert.equal(rejected.proposal.status, "rejected");
 });
+
+test("groups, grants, tokens.attenuate, and policies.explain SDK helpers", async () => {
+  const seen = [];
+  const mockFetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    const method = (init.method || "GET").toUpperCase();
+    seen.push({ method, path: u.pathname + u.search, body: init.body ? JSON.parse(init.body) : null });
+    if (method === "GET" && u.pathname === "/v1/groups") {
+      return new Response(JSON.stringify({ results: [{ path: "groups/admins", id: "admins", display_name: "Admins" }] }), { status: 200 });
+    }
+    if (method === "POST" && u.pathname === "/v1/groups") {
+      return new Response(JSON.stringify({ path: "groups/kids", id: "kids", display_name: "Kids" }), { status: 200 });
+    }
+    if (method === "POST" && u.pathname === "/v1/groups/kids/members") {
+      return new Response(JSON.stringify({ group: "groups/kids", member: "people/leo", role: "member" }), { status: 200 });
+    }
+    if (method === "DELETE" && u.pathname === "/v1/groups/kids/members/people/leo") {
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    if (method === "POST" && u.pathname === "/v1/grants") {
+      return new Response(JSON.stringify({ path: "grants/gr-1", id: "gr-1", subject: "*", resource: "notes/n1", verbs: ["*"], effect: "deny" }), { status: 200 });
+    }
+    if (method === "GET" && u.pathname === "/v1/notes/n1/grants") {
+      return new Response(JSON.stringify({ results: [{ path: "grants/gr-1", id: "gr-1", effect: "deny" }] }), { status: 200 });
+    }
+    if (method === "DELETE" && u.pathname === "/v1/grants/gr-1") {
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    if (method === "POST" && u.pathname === "/v1/tokens:attenuate") {
+      return new Response(JSON.stringify({ token: "hst_narrow", principal: "people/alex", scopes: ["notes:read"] }), { status: 200 });
+    }
+    if (method === "POST" && u.pathname === "/v1/policies:explain") {
+      return new Response(JSON.stringify({ decision: "allow", sql_pushdown: true, redacted_fields: ["email"], trace: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ status: 404, title: "Not found" }), { status: 404 });
+  };
+
+  const hs = createClient({ url: "http://localhost:8787", token: "tok_admin", fetch: mockFetch });
+  const groups = await hs.groups.list();
+  assert.equal(groups.length, 1);
+  const createdGroup = await hs.groups.create({ id: "kids", display_name: "Kids" });
+  assert.equal(createdGroup.path, "groups/kids");
+  await hs.groups.addMember("groups/kids", { member: "people/leo" });
+  await hs.groups.removeMember("kids", "people/leo");
+
+  const grant = await hs.grants.create({ subject: "*", resource: "notes/n1", verbs: ["*"], effect: "deny", condition: "actor.is_agent" });
+  assert.equal(grant.id, "gr-1");
+  const recGrants = await hs.grants.forRecord("notes/n1");
+  assert.equal(recGrants.length, 1);
+  await hs.grants.delete("grants/gr-1");
+
+  const att = await hs.tokens.attenuate({ scopes: ["notes:read"], ttl_seconds: 300 });
+  assert.equal(att.token, "hst_narrow");
+
+  const exp = await hs.policies.explain({ actor: "people/sam", verb: "read", resource: "people/alex" });
+  assert.equal(exp.decision, "allow");
+  assert.deepEqual(exp.redacted_fields, ["email"]);
+  assert.equal(seen.length, 9);
+});

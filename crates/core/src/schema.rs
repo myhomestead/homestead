@@ -171,7 +171,48 @@ pub fn people_collection() -> Collection {
                 description: String::new(),
             },
         ],
-        policy: None,
+        policy: Some(crate::policy::CollectionPolicy {
+            default_posture: None,
+            read: None,
+            create: None,
+            update: None,
+            delete: None,
+            fields: std::collections::BTreeMap::from([
+                (
+                    "email".into(),
+                    crate::policy::FieldPolicy {
+                        read: Some(
+                            "in_group(actor, \"groups/household\") || record.path == actor.user"
+                                .into(),
+                        ),
+                        write: None,
+                        require_proposal: None,
+                    },
+                ),
+                (
+                    "phone".into(),
+                    crate::policy::FieldPolicy {
+                        read: Some(
+                            "in_group(actor, \"groups/household\") || record.path == actor.user"
+                                .into(),
+                        ),
+                        write: None,
+                        require_proposal: None,
+                    },
+                ),
+                (
+                    "role".into(),
+                    crate::policy::FieldPolicy {
+                        read: Some(
+                            "in_group(actor, \"groups/household\") || record.path == actor.user"
+                                .into(),
+                        ),
+                        write: None,
+                        require_proposal: None,
+                    },
+                ),
+            ]),
+        }),
     }
 }
 

@@ -156,7 +156,37 @@ pub(crate) fn homebase_tools() -> Value {
         {"name": "cancel_operation",
          "description": "Cancel an in-progress Operation and withdraw its linked Proposal.",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}}
+            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}},
+        {"name": "list_groups",
+         "description": "List subject groups (people, apps/agents, and nested groups) used in ownership and CEL policies.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_grants",
+         "description": "List active per-record, per-collection, or per-blob grants visible to you.",
+         "inputSchema": {"type": "object", "properties": {
+            "subject": {"type": "string"},
+            "resource": {"type": "string"},
+            "effect": {"type": "string", "enum": ["allow", "require_proposal", "deny"]}}}},
+        {"name": "create_grant",
+         "description": "Create an allow, require_proposal, or deny grant on a record, collection, or blob (requires grants:manage for apps/agents and obeys anti-escalation).",
+         "inputSchema": {"type": "object", "required": ["subject", "resource"], "properties": {
+            "subject": {"type": "string"},
+            "resource": {"type": "string"},
+            "verbs": {"type": "array", "items": {"type": "string"}},
+            "effect": {"type": "string", "enum": ["allow", "require_proposal", "deny"]},
+            "fields": {"type": "array", "items": {"type": "string"}},
+            "condition": {"type": "string"},
+            "expire_time": {"type": "string"}}}},
+        {"name": "revoke_grant",
+         "description": "Revoke an existing grant by id or path (grants/<id>).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Grant path or id, e.g. grants/gr123"}}}},
+        {"name": "explain_policy",
+         "description": "Dry-run policy simulator (admin only) returning effective decision, redacted_fields, sql_pushdown, and rule trace.",
+         "inputSchema": {"type": "object", "required": ["actor", "verb", "resource"], "properties": {
+            "actor": {"type": "string", "description": "Actor path, e.g. people/sam or apps/claude"},
+            "verb": {"type": "string", "enum": ["read", "create", "update", "extend", "delete"]},
+            "resource": {"type": "string", "description": "Record path (notes/n1) or collection (notes)"},
+            "input": {"type": "object"}}}}
     ]);
     if let Some(items) = list.as_array_mut() {
         for item in items {
@@ -172,6 +202,9 @@ pub(crate) fn homebase_tools() -> Value {
                     | "list_links"
                     | "list_operations"
                     | "get_operation"
+                    | "list_groups"
+                    | "list_grants"
+                    | "explain_policy"
             );
             item["annotations"] = if is_read_only {
                 read_only.clone()
@@ -282,7 +315,37 @@ pub(crate) fn tools() -> Value {
          "description": "List real records in a collection you have permission to read (supports CEL filter and order_by).",
          "inputSchema": {"type": "object", "required": ["collection"], "properties": {
             "collection": {"type": "string"}, "filter": {"type": "string", "description": "CEL filter expression, e.g. title == \"Milk\""},
-            "order_by": {"type": "string"}, "max_page_size": {"type": "integer"}}}}
+            "order_by": {"type": "string"}, "max_page_size": {"type": "integer"}}}},
+        {"name": "list_groups",
+         "description": "List subject groups (people, apps/agents, and nested groups) used in ownership and CEL policies.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "list_grants",
+         "description": "List active per-record, per-collection, or per-blob grants visible to you.",
+         "inputSchema": {"type": "object", "properties": {
+            "subject": {"type": "string"},
+            "resource": {"type": "string"},
+            "effect": {"type": "string", "enum": ["allow", "require_proposal", "deny"]}}}},
+        {"name": "create_grant",
+         "description": "Create an allow, require_proposal, or deny grant on a record, collection, or blob (requires grants:manage for apps/agents and obeys anti-escalation).",
+         "inputSchema": {"type": "object", "required": ["subject", "resource"], "properties": {
+            "subject": {"type": "string"},
+            "resource": {"type": "string"},
+            "verbs": {"type": "array", "items": {"type": "string"}},
+            "effect": {"type": "string", "enum": ["allow", "require_proposal", "deny"]},
+            "fields": {"type": "array", "items": {"type": "string"}},
+            "condition": {"type": "string"},
+            "expire_time": {"type": "string"}}}},
+        {"name": "revoke_grant",
+         "description": "Revoke an existing grant by id or path (grants/<id>).",
+         "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "Grant path or id, e.g. grants/gr123"}}}},
+        {"name": "explain_policy",
+         "description": "Dry-run policy simulator (admin only) returning effective decision, redacted_fields, sql_pushdown, and rule trace.",
+         "inputSchema": {"type": "object", "required": ["actor", "verb", "resource"], "properties": {
+            "actor": {"type": "string", "description": "Actor path, e.g. people/sam or apps/claude"},
+            "verb": {"type": "string", "enum": ["read", "create", "update", "extend", "delete"]},
+            "resource": {"type": "string", "description": "Record path (notes/n1) or collection (notes)"},
+            "input": {"type": "object"}}}}
     ]);
     let builder_tools = json!([
         {"name": "validate_app",
@@ -364,6 +427,9 @@ pub(crate) fn tools() -> Value {
                     | "list_records"
                     | "list_operations"
                     | "get_operation"
+                    | "list_groups"
+                    | "list_grants"
+                    | "explain_policy"
                     | "validate_app"
                     | "get_app_files"
                     | "list_registry_apps"
@@ -398,6 +464,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "get_operation",
     "cancel_operation",
     "list_records",
+    "list_groups",
+    "list_grants",
+    "create_grant",
+    "revoke_grant",
+    "explain_policy",
     "validate_app",
     "get_app_files",
     "list_registry_apps",
@@ -1272,6 +1343,96 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             Ok(
                 json!({"results": page.results.iter().map(Resource::to_json).collect::<Vec<_>>(), "next_page_token": page.next_page_token}),
             )
+        }
+        "list_groups" => {
+            if let Principal::App { scopes, .. } = who {
+                if !scopes
+                    .iter()
+                    .any(|sc| matches!(sc.as_str(), "groups:read" | "groups:write" | "*:read" | "*:write"))
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "{} needs groups:read scope",
+                        who.path()
+                    )));
+                }
+            } else if matches!(who, Principal::Person { role: homestead_core::Role::Guest, .. } | Principal::Share { .. }) {
+                return Err(Error::PermissionDenied("guests cannot list groups".into()));
+            }
+            let results = hub.store.list_groups()?;
+            Ok(json!({ "results": results }))
+        }
+        "list_grants" => {
+            let actor = hub.store.actor_context(who)?;
+            let results = hub.store.list_grants(
+                who,
+                &actor,
+                args.get("subject").and_then(Value::as_str),
+                args.get("resource").and_then(Value::as_str),
+                args.get("effect").and_then(Value::as_str),
+            )?;
+            Ok(json!({ "results": results }))
+        }
+        "create_grant" => {
+            let subject = s(args, "subject")?.to_string();
+            let resource = s(args, "resource")?.to_string();
+            let verbs: Vec<String> = match args.get("verbs") {
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|_| Error::invalid("verbs must be an array of strings"))?,
+                None => vec!["read".into()],
+            };
+            let effect = match args.get("effect").and_then(Value::as_str) {
+                Some(raw) => homestead_core::GrantEffect::parse(raw)?,
+                None => homestead_core::GrantEffect::Allow,
+            };
+            let fields: Option<Vec<String>> = match args.get("fields") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|_| Error::invalid("fields must be an array of strings"))?,
+                ),
+            };
+            let condition = args
+                .get("condition")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let expire_time = args
+                .get("expire_time")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let grant = hub.store.create_grant(
+                who,
+                &actor,
+                homestead_core::CreateGrantInput {
+                    subject,
+                    resource,
+                    verbs,
+                    effect,
+                    fields,
+                    condition,
+                    expire_time,
+                },
+            )?;
+            let _ = hub.store.log_auth(&who.path(), "grant.create", &grant.path);
+            serde_json::to_value(grant).map_err(|e| Error::Internal(e.to_string()))
+        }
+        "revoke_grant" => {
+            let path = s(args, "path")?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            hub.store.delete_grant(who, &actor, path)?;
+            let _ = hub.store.log_auth(&who.path(), "grant.revoke", path);
+            Ok(json!({ "revoked": true, "path": path }))
+        }
+        "explain_policy" => {
+            who.require_admin()?;
+            let req = homestead_core::ExplainPolicyInput {
+                actor: s(args, "actor")?.to_string(),
+                verb: s(args, "verb")?.to_string(),
+                resource: s(args, "resource")?.to_string(),
+                input: args.get("input").cloned(),
+            };
+            let res = hub.store.explain_policy(&req)?;
+            serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))
         }
         #[cfg(feature = "apps")]
         "validate_app" => {

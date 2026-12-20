@@ -68,54 +68,107 @@ function parseInitialFields(coll?: CollectionType | null): DraftField[] {
   });
 }
 
+interface FieldPolicyDraft {
+  field: string;
+  read: string;
+  write: string;
+  require_proposal: string;
+}
+
 interface PolicyDraft {
+  defaultPosture: "" | "owner_and_grants" | "admin_only" | "authenticated_read" | "custom";
   readAllow: string;
+  readDeny: string;
   createAllow: string;
+  createDeny: string;
   createRequireProposal: string;
   updateAllow: string;
+  updateDeny: string;
   updateRequireProposal: string;
   deleteAllow: string;
+  deleteDeny: string;
   deleteRequireProposal: string;
+  fields: FieldPolicyDraft[];
 }
 
 const EMPTY_POLICY: PolicyDraft = {
+  defaultPosture: "",
   readAllow: "",
+  readDeny: "",
   createAllow: "",
+  createDeny: "",
   createRequireProposal: "",
   updateAllow: "",
+  updateDeny: "",
   updateRequireProposal: "",
   deleteAllow: "",
+  deleteDeny: "",
   deleteRequireProposal: "",
+  fields: [],
 };
 
 function parseInitialPolicy(coll?: CollectionType | null): PolicyDraft {
   const p = coll?.policy;
-  if (!p || typeof p !== "object") return { ...EMPTY_POLICY };
+  if (!p || typeof p !== "object") return { ...EMPTY_POLICY, fields: [] };
+  const fieldRows: FieldPolicyDraft[] = p.fields && typeof p.fields === "object"
+    ? Object.entries(p.fields).map(([field, fp]: [string, any]) => ({
+        field,
+        read: String(fp?.read || ""),
+        write: String(fp?.write || ""),
+        require_proposal: String(fp?.require_proposal || ""),
+      }))
+    : [];
   return {
+    defaultPosture: (p.default_posture || "") as PolicyDraft["defaultPosture"],
     readAllow: String(p.read?.allow || ""),
+    readDeny: String(p.read?.deny || ""),
     createAllow: String(p.create?.allow || ""),
+    createDeny: String(p.create?.deny || ""),
     createRequireProposal: String(p.create?.require_proposal || ""),
     updateAllow: String(p.update?.allow || ""),
+    updateDeny: String(p.update?.deny || ""),
     updateRequireProposal: String(p.update?.require_proposal || ""),
     deleteAllow: String(p.delete?.allow || ""),
+    deleteDeny: String(p.delete?.deny || ""),
     deleteRequireProposal: String(p.delete?.require_proposal || ""),
+    fields: fieldRows,
   };
 }
 
-function buildPolicyPayload(draft: PolicyDraft): Record<string, Record<string, string>> | null {
-  const out: Record<string, Record<string, string>> = {};
-  if (draft.readAllow.trim()) {
-    out.read = { allow: draft.readAllow.trim() };
+function buildPolicyPayload(draft: PolicyDraft): Record<string, unknown> | null {
+  const out: Record<string, unknown> = {};
+  if (draft.defaultPosture) {
+    out.default_posture = draft.defaultPosture;
   }
-  const addVerb = (verb: "create" | "update" | "delete", allow: string, reqProp: string) => {
+  const readObj: Record<string, string> = {};
+  if (draft.readAllow.trim()) readObj.allow = draft.readAllow.trim();
+  if (draft.readDeny.trim()) readObj.deny = draft.readDeny.trim();
+  if (Object.keys(readObj).length > 0) out.read = readObj;
+
+  const addVerb = (verb: "create" | "update" | "delete", allow: string, deny: string, reqProp: string) => {
     const v: Record<string, string> = {};
     if (allow.trim()) v.allow = allow.trim();
+    if (deny.trim()) v.deny = deny.trim();
     if (reqProp.trim()) v.require_proposal = reqProp.trim();
     if (Object.keys(v).length > 0) out[verb] = v;
   };
-  addVerb("create", draft.createAllow, draft.createRequireProposal);
-  addVerb("update", draft.updateAllow, draft.updateRequireProposal);
-  addVerb("delete", draft.deleteAllow, draft.deleteRequireProposal);
+  addVerb("create", draft.createAllow, draft.createDeny, draft.createRequireProposal);
+  addVerb("update", draft.updateAllow, draft.updateDeny, draft.updateRequireProposal);
+  addVerb("delete", draft.deleteAllow, draft.deleteDeny, draft.deleteRequireProposal);
+
+  const fieldsOut: Record<string, Record<string, string>> = {};
+  for (const fp of draft.fields) {
+    const fname = fp.field.trim();
+    if (!fname) continue;
+    const entry: Record<string, string> = {};
+    if (fp.read.trim()) entry.read = fp.read.trim();
+    if (fp.write.trim()) entry.write = fp.write.trim();
+    if (fp.require_proposal.trim()) entry.require_proposal = fp.require_proposal.trim();
+    if (Object.keys(entry).length > 0) fieldsOut[fname] = entry;
+  }
+  if (Object.keys(fieldsOut).length > 0) {
+    out.fields = fieldsOut;
+  }
   return Object.keys(out).length > 0 ? out : null;
 }
 
@@ -449,25 +502,64 @@ export function CollectionSchemaDialog({
                 </div>
 
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  Variables: <code className="font-mono">actor.kind</code>, <code className="font-mono">actor.role</code>,{" "}
-                  <code className="font-mono">actor.is_agent</code>, <code className="font-mono">record.*</code>,{" "}
-                  <code className="font-mono">input.*</code>, <code className="font-mono">changed_fields</code>.
+                  Helpers: <code className="font-mono">is_owner(actor, record)</code>,{" "}
+                  <code className="font-mono">in_group(actor, &quot;groups/admins&quot;)</code>,{" "}
+                  <code className="font-mono">has_grant(actor, record, &quot;read&quot;)</code>,{" "}
+                  <code className="font-mono">actor.is_agent</code>, <code className="font-mono">next.*</code>,{" "}
+                  <code className="font-mono">changed_fields</code>.
                 </p>
 
                 <div className="space-y-1">
-                  <Label htmlFor="pol-read-allow" className="text-[11px]">
-                    read.allow
+                  <Label htmlFor="pol-posture" className="text-[11px]">
+                    Default posture
                   </Label>
-                  <Input
-                    id="pol-read-allow"
-                    placeholder='e.g. record.owner == "household" || record.owner == actor.path'
-                    value={policy.readAllow}
-                    onChange={(e) => setPolicy((p) => ({ ...p, readAllow: e.target.value }))}
-                    className="h-8 font-mono text-[11px]"
-                  />
+                  <select
+                    id="pol-posture"
+                    value={policy.defaultPosture}
+                    onChange={(e) =>
+                      setPolicy((p) => ({
+                        ...p,
+                        defaultPosture: e.target.value as PolicyDraft["defaultPosture"],
+                      }))
+                    }
+                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="">Default (Household baseline)</option>
+                    <option value="owner_and_grants">owner_and_grants (owner + grants only)</option>
+                    <option value="admin_only">admin_only (admins + grants only)</option>
+                    <option value="authenticated_read">authenticated_read (anyone reads, owner writes)</option>
+                    <option value="custom">custom (explicit allow + grants only)</option>
+                  </select>
                 </div>
 
                 <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-read-allow" className="text-[11px]">
+                      read.allow
+                    </Label>
+                    <Input
+                      id="pol-read-allow"
+                      placeholder='e.g. is_owner(actor, record) || is_owner(actor, record.project)'
+                      value={policy.readAllow}
+                      onChange={(e) => setPolicy((p) => ({ ...p, readAllow: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-read-deny" className="text-[11px]">
+                      read.deny (explicit forbid)
+                    </Label>
+                    <Input
+                      id="pol-read-deny"
+                      placeholder="e.g. actor.is_agent && record.confidential == true"
+                      value={policy.readDeny}
+                      onChange={(e) => setPolicy((p) => ({ ...p, readDeny: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-3">
                   <div className="space-y-1">
                     <Label htmlFor="pol-create-allow" className="text-[11px]">
                       create.allow
@@ -477,6 +569,18 @@ export function CollectionSchemaDialog({
                       placeholder="optional CEL"
                       value={policy.createAllow}
                       onChange={(e) => setPolicy((p) => ({ ...p, createAllow: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-create-deny" className="text-[11px]">
+                      create.deny
+                    </Label>
+                    <Input
+                      id="pol-create-deny"
+                      placeholder="optional forbid"
+                      value={policy.createDeny}
+                      onChange={(e) => setPolicy((p) => ({ ...p, createDeny: e.target.value }))}
                       className="h-8 font-mono text-[11px]"
                     />
                   </div>
@@ -494,16 +598,28 @@ export function CollectionSchemaDialog({
                   </div>
                 </div>
 
-                <div className="grid gap-2 sm:grid-cols-2">
+                <div className="grid gap-2 sm:grid-cols-3">
                   <div className="space-y-1">
                     <Label htmlFor="pol-update-allow" className="text-[11px]">
                       update.allow
                     </Label>
                     <Input
                       id="pol-update-allow"
-                      placeholder="optional CEL"
+                      placeholder="e.g. next.owner == record.owner"
                       value={policy.updateAllow}
                       onChange={(e) => setPolicy((p) => ({ ...p, updateAllow: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-update-deny" className="text-[11px]">
+                      update.deny
+                    </Label>
+                    <Input
+                      id="pol-update-deny"
+                      placeholder="optional forbid"
+                      value={policy.updateDeny}
+                      onChange={(e) => setPolicy((p) => ({ ...p, updateDeny: e.target.value }))}
                       className="h-8 font-mono text-[11px]"
                     />
                   </div>
@@ -521,7 +637,7 @@ export function CollectionSchemaDialog({
                   </div>
                 </div>
 
-                <div className="grid gap-2 sm:grid-cols-2">
+                <div className="grid gap-2 sm:grid-cols-3">
                   <div className="space-y-1">
                     <Label htmlFor="pol-delete-allow" className="text-[11px]">
                       delete.allow
@@ -531,6 +647,18 @@ export function CollectionSchemaDialog({
                       placeholder="optional CEL"
                       value={policy.deleteAllow}
                       onChange={(e) => setPolicy((p) => ({ ...p, deleteAllow: e.target.value }))}
+                      className="h-8 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="pol-delete-deny" className="text-[11px]">
+                      delete.deny
+                    </Label>
+                    <Input
+                      id="pol-delete-deny"
+                      placeholder="optional forbid"
+                      value={policy.deleteDeny}
+                      onChange={(e) => setPolicy((p) => ({ ...p, deleteDeny: e.target.value }))}
                       className="h-8 font-mono text-[11px]"
                     />
                   </div>
@@ -546,6 +674,92 @@ export function CollectionSchemaDialog({
                       className="h-8 font-mono text-[11px]"
                     />
                   </div>
+                </div>
+
+                <div className="space-y-2 border-t border-border pt-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-foreground">Field-level Policies</span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-[11px]"
+                      onClick={() =>
+                        setPolicy((p) => ({
+                          ...p,
+                          fields: [...p.fields, { field: fields[0]?.name || "", read: "", write: "", require_proposal: "" }],
+                        }))
+                      }
+                    >
+                      <Plus className="mr-1 size-3" />
+                      Add field rule
+                    </Button>
+                  </div>
+                  {policy.fields.map((fp, idx) => (
+                    <div key={idx} className="space-y-1.5 rounded-md border border-border bg-muted/20 p-2">
+                      <div className="flex items-center gap-2">
+                        <Input
+                          placeholder="field name (e.g. secret_pin)"
+                          value={fp.field}
+                          onChange={(e) =>
+                            setPolicy((p) => ({
+                              ...p,
+                              fields: p.fields.map((row, i) => (i === idx ? { ...row, field: e.target.value } : row)),
+                            }))
+                          }
+                          className="h-7 font-mono text-[11px]"
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 shrink-0"
+                          onClick={() =>
+                            setPolicy((p) => ({ ...p, fields: p.fields.filter((_, i) => i !== idx) }))
+                          }
+                        >
+                          <Trash2 className="size-3 text-muted-foreground" />
+                        </Button>
+                      </div>
+                      <div className="grid gap-1.5 sm:grid-cols-3">
+                        <Input
+                          placeholder="read CEL (redacts if false)"
+                          value={fp.read}
+                          onChange={(e) =>
+                            setPolicy((p) => ({
+                              ...p,
+                              fields: p.fields.map((row, i) => (i === idx ? { ...row, read: e.target.value } : row)),
+                            }))
+                          }
+                          className="h-7 font-mono text-[11px]"
+                        />
+                        <Input
+                          placeholder="write CEL"
+                          value={fp.write}
+                          onChange={(e) =>
+                            setPolicy((p) => ({
+                              ...p,
+                              fields: p.fields.map((row, i) => (i === idx ? { ...row, write: e.target.value } : row)),
+                            }))
+                          }
+                          className="h-7 font-mono text-[11px]"
+                        />
+                        <Input
+                          placeholder="require_proposal CEL"
+                          value={fp.require_proposal}
+                          onChange={(e) =>
+                            setPolicy((p) => ({
+                              ...p,
+                              fields: p.fields.map((row, i) =>
+                                i === idx ? { ...row, require_proposal: e.target.value } : row,
+                              ),
+                            }))
+                          }
+                          className="h-7 font-mono text-[11px]"
+                        />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             )}

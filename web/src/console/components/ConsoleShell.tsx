@@ -13,6 +13,7 @@ import {
   Menu,
   Search,
   Settings,
+  Shield,
   Users,
 } from "lucide-react";
 import { homesteadEmblem } from "@/lib/theme";
@@ -70,6 +71,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
       : []),
     { href: "#/data", label: "Data", icon: Database },
     { href: "#/inbox", label: "Review Inbox", icon: Inbox, badge: badges.proposals },
+    { href: "#/access", label: "Access & Policy", icon: Shield },
     ...(!hasApps ? [{ href: "#/tokens", label: "API Tokens", icon: KeyRound }] : []),
     { href: "#/people", label: hasApps ? "People & Invites" : "People & Access", icon: Users },
     { href: "#/ai", label: "AI & MCP", icon: Bot },

@@ -1767,7 +1767,7 @@ async fn a_builder_agent_builds_and_validates_in_a_sandbox_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 27);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 32);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));

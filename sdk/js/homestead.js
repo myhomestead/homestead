@@ -2824,6 +2824,66 @@ function buildClientCore({
       approve: (path, opts = {}) => request("POST", `${proposalPath(path)}:approve`, opts || {}),
       reject: (path, opts = {}) => request("POST", `${proposalPath(path)}:reject`, opts || {}),
     },
+    groups: {
+      list: async () => {
+        const res = await request("GET", "groups");
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      get: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^groups\//, "");
+        return request("GET", `groups/${encodeURIComponent(id)}`);
+      },
+      create: (input) => request("POST", "groups", input || {}),
+      update: (idOrPath, patch) => {
+        const id = String(idOrPath || "").replace(/^groups\//, "");
+        return request("PATCH", `groups/${encodeURIComponent(id)}`, patch || {});
+      },
+      delete: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^groups\//, "");
+        return request("DELETE", `groups/${encodeURIComponent(id)}`);
+      },
+      listMembers: async (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^groups\//, "");
+        const res = await request("GET", `groups/${encodeURIComponent(id)}/members`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      addMember: (idOrPath, input) => {
+        const id = String(idOrPath || "").replace(/^groups\//, "");
+        return request("POST", `groups/${encodeURIComponent(id)}/members`, input || {});
+      },
+      removeMember: (idOrPath, member) => {
+        const id = String(idOrPath || "").replace(/^groups\//, "");
+        const cleaned = String(member || "").replace(/^\/+/, "");
+        return request("DELETE", `groups/${encodeURIComponent(id)}/members/${cleaned}`);
+      },
+    },
+    grants: {
+      list: async (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts && opts.subject) q.set("subject", String(opts.subject));
+        if (opts && opts.resource) q.set("resource", String(opts.resource));
+        if (opts && opts.effect) q.set("effect", String(opts.effect));
+        const qs = q.toString();
+        const res = await request("GET", `grants${qs ? `?${qs}` : ""}`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      forRecord: async (recordPath) => {
+        const cleaned = String(recordPath || "").replace(/^\/+/, "");
+        const res = await request("GET", `${cleaned}/grants`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      create: (input) => request("POST", "grants", input || {}),
+      delete: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^grants\//, "");
+        return request("DELETE", `grants/${encodeURIComponent(id)}`);
+      },
+    },
+    tokens: {
+      attenuate: (opts = {}) => request("POST", "tokens:attenuate", opts || {}),
+    },
+    policies: {
+      explain: (input) => request("POST", "policies:explain", input || {}),
+    },
     openapi: () => request("GET", "openapi.json"),
     search: searchRecords,
     collection: collectionHandle,
