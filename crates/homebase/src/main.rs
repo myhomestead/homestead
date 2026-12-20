@@ -31,6 +31,22 @@ Client SDK & OpenAPI:
   homebase token create <id> [--name <display_name>] [--kind app|agent] --scopes <s1,s2>
   homebase token undo <id> [--since <iso>]
 
+Lifecycle Hooks, Actions & Workers:
+  homebase worker create [<id>] [--name <display_name>] [--description <text>]
+  homebase worker list [--json]
+  homebase worker rotate-token <id>
+  homebase worker delete <id>
+  homebase hook create --collection <name> --event <ev> (--worker <id> | --url <url>) [--id <id>] [--priority <n>] [--secret <sec>] [--filter-cel <cel>] [--failure-policy fail_closed|fail_open] [--token-mode none|scoped|delegated_actor] [--scopes <s1,s2>]
+  homebase hook list [--collection <name>] [--event <ev>] [--json]
+  homebase hook enable <id> | disable <id> | delete <id>
+  homebase action create --name <name> --scope collection|record|global [--collection <name>] (--worker <id> | --url <url>) [--id <id>] [--mode sync|async] [--allow-cel <cel>] [--require-proposal-cel <cel>] [--input-schema <json>] [--description <text>]
+  homebase action list [--collection <name>] [--json]
+  homebase action invoke (<id> | <collection>:<name> | <collection>/<id>:<name>) [--input <json>]
+  homebase action delete <id>
+  homebase invocation list [--status <st>] [--worker <id>] [--collection <name>] [--limit <n>] [--json]
+  homebase invocation get <id>
+  homebase invocation replay <id>
+
 Backups:
   homebase backup [now | list | verify [--recovery-key <key>]]
 ";
@@ -116,6 +132,22 @@ async fn main() {
                     | "--ttl"
                     | "--since"
                     | "--recovery-key"
+                    | "--id"
+                    | "--event"
+                    | "--worker"
+                    | "--url"
+                    | "--secret"
+                    | "--priority"
+                    | "--filter-cel"
+                    | "--failure-policy"
+                    | "--token-mode"
+                    | "--scope"
+                    | "--mode"
+                    | "--allow-cel"
+                    | "--require-proposal-cel"
+                    | "--input-schema"
+                    | "--input"
+                    | "--status"
             ) {
                 skip = true;
                 continue;
@@ -598,6 +630,335 @@ async fn main() {
                 }))
                 .unwrap_or_default()
             );
+        }
+        "worker" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("create") => {
+                    let mut body = json!({});
+                    if let Some(id) = positional.get(2).map(|s| (*s).clone()).or_else(|| flag("--id")) {
+                        body["id"] = json!(id);
+                    }
+                    if let Some(name) = flag("--name") {
+                        body["display_name"] = json!(name);
+                    }
+                    if let Some(desc) = flag("--description") {
+                        body["description"] = json!(desc);
+                    }
+                    let res = c.call("POST", "v1/workers", Some(&body)).unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("list") | None => {
+                    let res = c.call("GET", "v1/workers", None).unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        for w in res["results"].as_array().cloned().unwrap_or_default() {
+                            let status = if w["disabled"].as_bool().unwrap_or(false) {
+                                "disabled"
+                            } else if w["online"].as_bool().unwrap_or(false) {
+                                "online"
+                            } else {
+                                "offline"
+                            };
+                            println!(
+                                "{}\t{}\t{}",
+                                w["id"].as_str().unwrap_or(""),
+                                status,
+                                w["display_name"].as_str().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+                Some("rotate-token") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase worker rotate-token <id>"));
+                    let res = c
+                        .call("POST", &format!("v1/workers/{id}:rotateToken"), Some(&json!({})))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("delete") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase worker delete <id>"));
+                    let res = c
+                        .call("DELETE", &format!("v1/workers/{id}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown worker subcommand \"{other}\"")),
+            }
+        }
+        "hook" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("create") => {
+                    let collection = flag("--collection")
+                        .unwrap_or_else(|| fail("--collection is required"));
+                    let event = flag("--event").unwrap_or_else(|| fail("--event is required"));
+                    let worker_id = flag("--worker");
+                    let http_url = flag("--url");
+                    let transport = if worker_id.is_some() {
+                        "pull"
+                    } else if http_url.is_some() {
+                        "http"
+                    } else {
+                        fail("either --worker <id> or --url <url> is required")
+                    };
+                    let mut body = json!({
+                        "collection": collection,
+                        "event": event,
+                        "transport": transport,
+                    });
+                    if let Some(id) = flag("--id") {
+                        body["id"] = json!(id);
+                    }
+                    if let Some(w) = worker_id {
+                        body["worker_id"] = json!(w);
+                    }
+                    if let Some(u) = http_url {
+                        body["http_url"] = json!(u);
+                    }
+                    if let Some(s) = flag("--secret") {
+                        body["http_secret"] = json!(s);
+                    }
+                    if let Some(p) = flag("--priority") {
+                        let prio: i64 = p.parse().unwrap_or_else(|_| fail("--priority must be an integer"));
+                        body["priority"] = json!(prio);
+                    }
+                    if let Some(f) = flag("--filter-cel") {
+                        body["filter_cel"] = json!(f);
+                    }
+                    if let Some(fp) = flag("--failure-policy") {
+                        body["failure_policy"] = json!(fp);
+                    }
+                    if let Some(tm) = flag("--token-mode") {
+                        body["token_mode"] = json!(tm);
+                    }
+                    if let Some(sc) = flag("--scopes") {
+                        let list: Vec<String> = sc
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        body["token_scopes"] = json!(list);
+                    }
+                    let res = c.call("POST", "v1/hooks", Some(&body)).unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("list") | None => {
+                    let mut q = Vec::new();
+                    if let Some(col) = flag("--collection") {
+                        q.push(format!("collection={}", client::encode_query_value(&col)));
+                    }
+                    if let Some(ev) = flag("--event") {
+                        q.push(format!("event={}", client::encode_query_value(&ev)));
+                    }
+                    let path = if q.is_empty() {
+                        "v1/hooks".to_string()
+                    } else {
+                        format!("v1/hooks?{}", q.join("&"))
+                    };
+                    let res = c.call("GET", &path, None).unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        for h in res["results"].as_array().cloned().unwrap_or_default() {
+                            println!(
+                                "{}\t{}\t{}\t{}\tenabled={}",
+                                h["id"].as_str().unwrap_or(""),
+                                h["collection"].as_str().unwrap_or(""),
+                                h["event"].as_str().unwrap_or(""),
+                                h["transport"].as_str().unwrap_or(""),
+                                h["enabled"].as_bool().unwrap_or(true)
+                            );
+                        }
+                    }
+                }
+                Some("enable") | Some("disable") => {
+                    let enabled = positional.get(1).map(|s| s.as_str()) == Some("enable");
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase hook <enable|disable> <id>"));
+                    let res = c
+                        .call("PATCH", &format!("v1/hooks/{id}"), Some(&json!({ "enabled": enabled })))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("delete") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase hook delete <id>"));
+                    let res = c
+                        .call("DELETE", &format!("v1/hooks/{id}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown hook subcommand \"{other}\"")),
+            }
+        }
+        "action" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("create") => {
+                    let name = flag("--name").unwrap_or_else(|| fail("--name is required"));
+                    let scope = flag("--scope").unwrap_or_else(|| "collection".into());
+                    let worker_id = flag("--worker");
+                    let http_url = flag("--url");
+                    let transport = if worker_id.is_some() {
+                        "pull"
+                    } else if http_url.is_some() {
+                        "http"
+                    } else {
+                        fail("either --worker <id> or --url <url> is required")
+                    };
+                    let mut body = json!({
+                        "name": name,
+                        "scope": scope,
+                        "transport": transport,
+                        "execution_mode": flag("--mode").unwrap_or_else(|| "sync".into()),
+                        "allow_cel": flag("--allow-cel").unwrap_or_else(|| "actor.is_authenticated == true".into()),
+                    });
+                    if let Some(id) = flag("--id") {
+                        body["id"] = json!(id);
+                    }
+                    if let Some(col) = flag("--collection") {
+                        body["collection"] = json!(col);
+                    }
+                    if let Some(w) = worker_id {
+                        body["worker_id"] = json!(w);
+                    }
+                    if let Some(u) = http_url {
+                        body["http_url"] = json!(u);
+                    }
+                    if let Some(s) = flag("--secret") {
+                        body["http_secret"] = json!(s);
+                    }
+                    if let Some(d) = flag("--description") {
+                        body["description"] = json!(d);
+                    }
+                    if let Some(rp) = flag("--require-proposal-cel") {
+                        body["require_proposal_cel"] = json!(rp);
+                    }
+                    if let Some(raw_schema) = flag("--input-schema") {
+                        let parsed: Value = serde_json::from_str(&raw_schema)
+                            .unwrap_or_else(|e| fail(format!("invalid --input-schema JSON: {e}")));
+                        body["input_schema"] = parsed;
+                    }
+                    let res = c.call("POST", "v1/actions", Some(&body)).unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("list") | None => {
+                    let path = match flag("--collection") {
+                        Some(col) => format!("v1/actions?collection={}", client::encode_query_value(&col)),
+                        None => "v1/actions".to_string(),
+                    };
+                    let res = c.call("GET", &path, None).unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        for a in res["results"].as_array().cloned().unwrap_or_default() {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                a["id"].as_str().unwrap_or(""),
+                                a["scope"].as_str().unwrap_or(""),
+                                a["execution_mode"].as_str().unwrap_or(""),
+                                a["collection"].as_str().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                Some("invoke") => {
+                    let target = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase action invoke (<id> | <collection>:<name> | <collection>/<id>:<name>) [--input <json>]"));
+                    let input: Value = match flag("--input") {
+                        Some(raw) => serde_json::from_str(&raw)
+                            .unwrap_or_else(|e| fail(format!("invalid --input JSON: {e}"))),
+                        None => json!({}),
+                    };
+                    let path = if target.contains(':') {
+                        format!("v1/{}", target.trim_start_matches('/'))
+                    } else {
+                        format!("v1/actions/{target}:invoke")
+                    };
+                    let res = c.call("POST", &path, Some(&input)).unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("delete") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase action delete <id>"));
+                    let res = c
+                        .call("DELETE", &format!("v1/actions/{id}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown action subcommand \"{other}\"")),
+            }
+        }
+        "invocation" => {
+            let c = client();
+            match positional.get(1).map(|s| s.as_str()) {
+                Some("list") | None => {
+                    let mut q = Vec::new();
+                    if let Some(st) = flag("--status") {
+                        q.push(format!("status={}", client::encode_query_value(&st)));
+                    }
+                    if let Some(w) = flag("--worker") {
+                        q.push(format!("worker_id={}", client::encode_query_value(&w)));
+                    }
+                    if let Some(col) = flag("--collection") {
+                        q.push(format!("collection={}", client::encode_query_value(&col)));
+                    }
+                    if let Some(lim) = flag("--limit") {
+                        q.push(format!("limit={}", client::encode_query_value(&lim)));
+                    }
+                    let path = if q.is_empty() {
+                        "v1/invocations".to_string()
+                    } else {
+                        format!("v1/invocations?{}", q.join("&"))
+                    };
+                    let res = c.call("GET", &path, None).unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        for inv in res["results"].as_array().cloned().unwrap_or_default() {
+                            println!(
+                                "{}\t{}\t{}\t{}/{}\tattempts={}/{}",
+                                inv["id"].as_str().unwrap_or(""),
+                                inv["status"].as_str().unwrap_or(""),
+                                inv["kind"].as_str().unwrap_or(""),
+                                inv["target_kind"].as_str().unwrap_or(""),
+                                inv["target_id"].as_str().unwrap_or(""),
+                                inv["attempt"].as_i64().unwrap_or(0),
+                                inv["max_attempts"].as_i64().unwrap_or(1)
+                            );
+                        }
+                    }
+                }
+                Some("get") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase invocation get <id>"));
+                    let res = c
+                        .call("GET", &format!("v1/invocations/{id}"), None)
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some("replay") => {
+                    let id = positional
+                        .get(2)
+                        .unwrap_or_else(|| fail("usage: homebase invocation replay <id>"));
+                    let res = c
+                        .call("POST", &format!("v1/invocations/{id}:replay"), Some(&json!({})))
+                        .unwrap_or_else(|e| fail(e));
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                Some(other) => fail(format!("unknown invocation subcommand \"{other}\"")),
+            }
         }
         "backup" => {
             let c = client();

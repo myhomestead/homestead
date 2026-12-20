@@ -22,6 +22,7 @@ import { TokensView } from "./views/TokensView";
 import { InboxView } from "./views/InboxView";
 import { AccessView } from "./views/AccessView";
 import { UsersAuthView } from "./views/UsersAuthView";
+import { AutomationView } from "./views/AutomationView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -236,6 +237,8 @@ function ConsoleRouter() {
     content = <InboxView />;
   } else if (path === "/access") {
     content = <AccessView />;
+  } else if (path === "/automation") {
+    content = <AutomationView />;
   } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
     content = <AppDetailView id={m[1]} />;
   } else if ((m = path.match(/^\/(?:ai|studio)(?:\?(.*))?$/))) {

@@ -15,6 +15,7 @@ import {
   Settings,
   Shield,
   Users,
+  Workflow,
 } from "lucide-react";
 import { homesteadEmblem } from "@/lib/theme";
 import { cn } from "@/lib/utils";
@@ -70,6 +71,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         ]
       : []),
     { href: "#/data", label: "Data", icon: Database },
+    { href: "#/automation", label: "Hooks & Actions", icon: Workflow },
     { href: "#/inbox", label: "Review Inbox", icon: Inbox, badge: badges.proposals },
     { href: "#/access", label: "Access & Policy", icon: Shield },
     ...(!hasApps ? [{ href: "#/tokens", label: "API Tokens", icon: KeyRound }] : []),
