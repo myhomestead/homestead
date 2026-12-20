@@ -5,48 +5,22 @@ import Foundation
 public struct HomesteadInfo: Decodable, Sendable, Equatable {
     public let displayName: String?
     public let origin: String?
-    public let lanOrigin: String?
-    public let tailscaleOrigin: String?
-    public let remoteAccess: String?
     public let setupComplete: Bool
-    public let frontDoor: FrontDoorSummary?
 
     enum CodingKeys: String, CodingKey {
         case displayName = "display_name"
         case origin
-        case lanOrigin = "lan_origin"
-        case tailscaleOrigin = "tailscale_origin"
-        case remoteAccess = "remote_access"
         case setupComplete = "setup_complete"
-        case frontDoor = "front_door"
     }
 
     public init(
         displayName: String? = nil,
         origin: String? = nil,
-        lanOrigin: String? = nil,
-        tailscaleOrigin: String? = nil,
-        remoteAccess: String? = nil,
-        setupComplete: Bool = false,
-        frontDoor: FrontDoorSummary? = nil
+        setupComplete: Bool = false
     ) {
         self.displayName = displayName
         self.origin = origin
-        self.lanOrigin = lanOrigin
-        self.tailscaleOrigin = tailscaleOrigin
-        self.remoteAccess = remoteAccess
         self.setupComplete = setupComplete
-        self.frontDoor = frontDoor
-    }
-}
-
-public struct FrontDoorSummary: Decodable, Sendable, Equatable {
-    public let origin: String?
-    public let status: String?
-
-    public init(origin: String? = nil, status: String? = nil) {
-        self.origin = origin
-        self.status = status
     }
 }
 

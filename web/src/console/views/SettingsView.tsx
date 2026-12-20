@@ -147,7 +147,7 @@ export function SettingsView({ query: _query }: { query?: string }) {
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        description="Configure encrypted backups, instance branding, and security audit log. AI & MCP live under AI & MCP; remote access lives under Remote Access."
+        description="Configure encrypted backups, instance branding, and security audit log. AI & MCP live under AI & MCP."
       />
 
       {/* 1. Encrypted Backups */}

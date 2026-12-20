@@ -183,7 +183,7 @@ fn page(status: StatusCode, title: &str, text: &str) -> Response {
 pub async fn authorize(
     State(hub): State<AppState>,
     headers: HeaderMap,
-    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    axum::extract::RawQuery(_raw_query): axum::extract::RawQuery,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let ip = crate::auth::client_ip(&headers);
@@ -202,21 +202,6 @@ pub async fn authorize(
             "The agent's sign-in link is missing parts. Try connecting again from the agent.",
         );
     };
-    let via_front_door = headers.get("x-homestead-via-front-door").is_some();
-    if via_front_door {
-        let signed_in = matches!(
-            crate::auth::require_read(&hub, &headers),
-            Ok(Principal::Superuser { .. } | Principal::User { .. })
-        );
-        if !signed_in {
-            let next = match raw_query {
-                Some(q) if !q.is_empty() => format!("/oauth/authorize?{q}"),
-                _ => "/oauth/authorize".to_string(),
-            };
-            return crate::auth::sign_in_redirect(&hub, &next)
-                .map_or_else(IntoResponse::into_response, IntoResponse::into_response);
-        }
-    }
     let client = match hub.store.check_redirect(client_id, redirect_uri) {
         Ok(c) => c,
         Err(e) => return page(StatusCode::BAD_REQUEST, "Can't connect", &e.to_string()),

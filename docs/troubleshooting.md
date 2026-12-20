@@ -24,12 +24,8 @@ Homestead.
 Browsers only allow passkeys on `http://localhost` or an **HTTPS** address —
 not on plain `http://192.168.x.x:8787` or `http://<name>.local:8787`.
 
-- **On home Wi-Fi right now:** You can still sign in with a one-tap invite QR
-  code or a 6-digit Home Wi-Fi pairing code without a passkey.
-- **To enable passkeys on phones:** Turn on **Tailscale**, **Cloudflare
-  Tunnel**, or **E2E Encrypted Relay** under **Remote Access** (`#/front-door`).
-- **Just turned on remote access?** Open your new `https://…` address in your
-  browser before adding a passkey — passkeys are bound to that exact address.
+- **To enable passkeys over the network:** Serve Homestead behind an HTTPS reverse proxy or tunnel (such as Caddy, nginx, Tailscale, or Cloudflare Tunnel) and pass `--origin https://your-domain`.
+- **Just switched to HTTPS?** Open your `https://…` address in your browser before adding a passkey — passkeys are bound to that exact origin.
 
 ### My Homestead stopped working when I closed the desktop window
 Closing the window keeps your Homestead running quietly in the menu bar. Click

@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import {
   Bot,
   Database,
-  DoorOpen,
   FileText,
   Inbox,
   KeyRound,
@@ -123,7 +122,6 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             { href: "#/tokens", label: "API Tokens", icon: KeyRound },
             { href: "#/users", label: "Users & Auth", icon: Users },
             { href: "#/ai", label: "AI & MCP", icon: Bot },
-            { href: "#/front-door", label: "Remote Access", icon: DoorOpen },
             { href: "#/settings", label: "Settings", icon: Settings },
           ].map(({ href, label, icon: Icon }) => (
             <CommandItem

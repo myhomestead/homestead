@@ -105,10 +105,8 @@ public final class AppState: ObservableObject {
     }
 
     public var bestReachableURLString: String? {
-        if let fd = homestead?.frontDoor?.origin, !fd.isEmpty { return fd }
-        if let ts = homestead?.tailscaleOrigin, !ts.isEmpty { return ts }
-        if let lan = homestead?.lanOrigin, !lan.isEmpty { return lan }
-        return homestead?.origin ?? "http://localhost:\(hubProcess.listenPort)"
+        if let origin = homestead?.origin, !origin.isEmpty { return origin }
+        return "http://localhost:\(hubProcess.listenPort)"
     }
 
     public var apiURLString: String {
@@ -124,16 +122,10 @@ public final class AppState: ObservableObject {
     }
 
     public var reachabilityLabel: String {
-        if homestead?.frontDoor?.origin != nil {
-            return "Remote Relay"
+        if let origin = homestead?.origin, origin.hasPrefix("https://") {
+            return "HTTPS"
         }
-        if homestead?.tailscaleOrigin != nil {
-            return "Tailscale"
-        }
-        if homestead?.lanOrigin != nil {
-            return "LAN"
-        }
-        return "This Mac"
+        return "Local"
     }
 
     public var healthSummaryLine: String {

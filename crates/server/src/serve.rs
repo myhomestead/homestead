@@ -11,12 +11,10 @@ use crate::{Config, Hub};
 #[derive(Debug, Clone)]
 pub struct Running {
     pub addr: SocketAddr,
-    /// The Homestead's address: through the front door when it's on.
+    /// The Homestead's configured origin (e.g. `http://localhost:<port>` or reverse-proxy URL).
     pub origin: String,
     /// The address on this computer, `http://localhost:<port>`.
     pub local: String,
-    /// Home Wi-Fi `.local` address, when listening on the local network.
-    pub lan_origin: Option<String>,
     /// Set until the first superuser is created.
     pub setup_code: Option<String>,
     /// Signs a superuser in from this computer (`POST /v1/sessions:localSignIn`).
@@ -97,35 +95,7 @@ async fn start_with_options(
     let local_key = crate::local_key_for(db)
         .map_err(|e| format!("could not write the local sign-in key: {e}"))?;
     let setup_code = needs_setup.then(|| ids::random(12));
-    let remote_access = store
-        .setting("remote_access")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "local".into());
-    // With the front door or Tailscale on, the Homestead's address is that origin.
-    let front_door = if remote_access == "relay" {
-        store
-            .setting("front_door")
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<crate::frontdoor::Settings>(&s).ok())
-    } else {
-        None
-    };
-    let tailscale_origin = if remote_access == "tailscale" {
-        store
-            .setting("tailscale_origin")
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let origin = front_door
-        .as_ref()
-        .map(|s| s.origin())
-        .or_else(|| tailscale_origin.clone())
-        .unwrap_or_else(|| origin.to_string());
+    let origin = origin.to_string();
     let hub = Hub::new(
         store,
         Config {
@@ -138,24 +108,13 @@ async fn start_with_options(
     .map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let local = format!("http://localhost:{}", addr.port());
+    hub.set_local_origin(&local);
     let hub = std::sync::Arc::new(hub);
     hub.set_shared();
     if let Some(init) = on_hub_init {
         init(&hub);
     }
-    if !addr.ip().is_loopback() {
-        if let Some(ip) = crate::lan::local_ipv4() {
-            hub.set_lan_info(ip, addr.port());
-            crate::lan::spawn_mdns_responder(hub.clone(), ip);
-        }
-    }
     let router = crate::router_shared(hub.clone());
-    let cert_dir: std::path::PathBuf = format!("{db}.certs").into();
-    hub.configure_front_door_runtime(router.clone(), cert_dir.clone(), local.clone());
-    if front_door.is_some() || tailscale_origin.is_some() {
-        hub.apply_front_door()?;
-    }
-    let lan_origin = hub.lan_origin();
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -165,7 +124,6 @@ async fn start_with_options(
     Ok(Running {
         addr,
         local,
-        lan_origin,
         origin,
         setup_code,
         local_key,

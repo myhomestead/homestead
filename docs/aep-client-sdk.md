@@ -252,7 +252,7 @@ homestead openapi --out openapi.json         # GET /v1/openapi.json
 ```
 
 Both commands reuse the active CLI session from `homestead login` and work
-against local hubs or remote front doors.
+against local or reverse-proxied Homestead servers.
 
 ### 3.5 Normalized Side-Loaded `expand`, `/v1/links`, & Blob Variants
 

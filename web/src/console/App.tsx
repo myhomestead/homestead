@@ -10,7 +10,6 @@ import { RecordView } from "./views/RecordView";
 import { AuthorizeView } from "./views/AuthorizeView";
 import { DeviceApproveView } from "./views/DeviceApproveView";
 import { SettingsView } from "./views/SettingsView";
-import { FrontDoorView } from "./views/FrontDoorView";
 import { AiAgentsView } from "./views/AiAgentsView";
 import { TokensView } from "./views/TokensView";
 import { InboxView } from "./views/InboxView";
@@ -213,8 +212,6 @@ function ConsoleRouter() {
     content = <AiAgentsView query={m[1]} />;
   } else if ((m = path.match(/^\/settings(?:\?(.*))?$/))) {
     content = <SettingsView query={m[1]} />;
-  } else if ((m = path.match(/^\/front-door(?:\?(.*))?$/))) {
-    content = <FrontDoorView query={m[1]} />;
   }
 
   return <ConsoleShell>{content}</ConsoleShell>;

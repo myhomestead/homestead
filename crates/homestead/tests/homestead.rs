@@ -56,7 +56,6 @@ async fn homestead_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pl
     assert_eq!(caps["features"]["realtime"], true);
     assert_eq!(caps["features"]["hooks"], true);
     assert_eq!(caps["features"]["actions"], true);
-    assert_eq!(caps["features"]["remote_control"], true);
 
     // 2. Setup admin and confirm app-platform routes are NOT mounted.
     let (status, setup) = call(

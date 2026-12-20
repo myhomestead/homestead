@@ -70,7 +70,7 @@ Without the desktop app:
 
 Passkeys are tied to the address they were made at. If the new computer
 serves the Homestead at a different address, sign in with the recovery key
-or local sign-in and add new passkeys. Through a front door, the address
+or local sign-in and add new passkeys. Behind a reverse proxy, the address
 stays the same.
 
 ## Change feed & offline sync

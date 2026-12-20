@@ -312,7 +312,7 @@ public struct QuickStartView: View {
             quickStartCard(
                 step: "1",
                 title: "Open the Data UI",
-                detail: "Manage collections, users, permissions, hooks, actions, and Remote Access in your browser."
+                detail: "Manage collections, users, permissions, hooks, actions, and backups in your browser."
             ) {
                 Button("Open Data UI") {
                     appState.openWebConsole()
