@@ -1876,7 +1876,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .filter(Value::is_object)
                 .ok_or_else(|| Error::invalid("body must be a JSON object"))?;
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            match ops::create_or_propose(hub, who, Some(&actor), collection, id, body)? {
+            match ops::create_or_propose(hub, who, Some(&actor), collection, id, body).await? {
                 crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
                 crate::proposals::MutationOutcome::Pending(op) => {
                     serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
@@ -1909,7 +1909,9 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty());
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            match ops::update_or_propose(hub, who, Some(&actor), collection, id, patch, if_match)? {
+            match ops::update_or_propose(hub, who, Some(&actor), collection, id, patch, if_match)
+                .await?
+            {
                 crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
                 crate::proposals::MutationOutcome::Pending(op) => {
                     serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
@@ -1937,7 +1939,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty());
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            match ops::delete_or_propose(hub, who, Some(&actor), collection, id, if_match)? {
+            match ops::delete_or_propose(hub, who, Some(&actor), collection, id, if_match).await? {
                 crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
                 crate::proposals::MutationOutcome::Pending(op) => {
                     serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))

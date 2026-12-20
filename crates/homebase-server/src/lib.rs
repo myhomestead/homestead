@@ -28,6 +28,8 @@ pub mod frontdoor;
 pub use homestead_core::examples;
 pub mod frontdoor_api;
 pub mod frontdoor_policy;
+pub mod hooks_api;
+pub mod hooks_runtime;
 pub mod hosts;
 pub mod lan;
 pub mod mcp;
@@ -87,6 +89,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             runtime::start(hub.clone());
         }
         backups::start(hub.clone());
+        hooks_runtime::start(hub.clone());
     }
     let mut r = Router::new()
         .route("/v1/capabilities", get(capabilities))
@@ -216,6 +219,32 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route("/v1/grants/{id}", delete(permissions::delete_grant))
         .route("/v1/tokens:attenuate", post(permissions::attenuate_token))
         .route("/v1/policies:explain", post(permissions::explain_policy))
+        .route(
+            "/v1/workers",
+            get(hooks_api::list_workers).post(hooks_api::create_worker),
+        )
+        .route(
+            "/v1/workers/{id}",
+            get(hooks_api::get_worker)
+                .patch(hooks_api::update_worker)
+                .delete(hooks_api::delete_worker)
+                .post(hooks_api::worker_method),
+        )
+        .route(
+            "/v1/hooks",
+            get(hooks_api::list_hooks).post(hooks_api::create_hook),
+        )
+        .route(
+            "/v1/hooks/{id}",
+            get(hooks_api::get_hook)
+                .patch(hooks_api::update_hook)
+                .delete(hooks_api::delete_hook),
+        )
+        .route("/v1/invocations", get(hooks_api::list_invocations))
+        .route(
+            "/v1/invocations/{id}",
+            get(hooks_api::get_invocation).post(hooks_api::invocation_method),
+        )
         .route(
             "/v1/links",
             get(list_links).post(create_link).delete(delete_link),
@@ -753,6 +782,32 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Error::Problem {
+            status,
+            title,
+            detail,
+            field_errors,
+        } = self.0
+        {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+            let mut body = json!({
+                "type": "about:blank",
+                "title": title,
+                "status": code.as_u16(),
+                "detail": detail,
+            });
+            if let Some(fe) = field_errors {
+                if !fe.is_empty() {
+                    body["field_errors"] = json!(fe);
+                }
+            }
+            let mut res = (code, Json(body)).into_response();
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            );
+            return res;
+        }
         let (status, title) = match &self.0 {
             Error::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "Invalid argument"),
             Error::Unauthenticated(_) => (StatusCode::UNAUTHORIZED, "Unauthenticated"),
@@ -763,6 +818,7 @@ impl IntoResponse for ApiError {
             Error::FailedPrecondition(_) => {
                 (StatusCode::PRECONDITION_FAILED, "Failed precondition")
             }
+            Error::Problem { .. } => unreachable!(),
             Error::Database(_) | Error::Internal(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
             }
@@ -1128,7 +1184,16 @@ async fn get_type(
     Auth(_): Auth,
     Path(name): Path<String>,
 ) -> ApiResult {
-    ok_json(hub.store.collection(&name)?)
+    let coll = hub.store.collection(&name)?;
+    let mut val =
+        serde_json::to_value(&coll).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+    let hooks = hub.store.hook_summaries_for_collection(&name)?;
+    let actions = hub.store.action_summaries_for_collection(&name)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("hooks".into(), json!(hooks));
+        obj.insert("actions".into(), json!(actions));
+    }
+    ok_json(val)
 }
 
 async fn update_type(
@@ -1373,7 +1438,10 @@ async fn create(
             }
         }
     }
-    match ops::create_or_propose(&hub, &who, None, &collection, q.id.as_deref(), body)? {
+    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+    match ops::create_or_propose(&hub, &who, Some(&actor), &collection, q.id.as_deref(), body)
+        .await?
+    {
         proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
         proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
     }
@@ -1583,15 +1651,18 @@ async fn update(
 ) -> ApiResult {
     let _schema_ver = schema_version(&headers)?;
     let patch = parse_json(&body)?;
+    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
     match ops::update_or_propose(
         &hub,
         &who,
-        None,
+        Some(&actor),
         &collection,
         &id,
         patch,
         if_match(&headers).as_deref(),
-    )? {
+    )
+    .await?
+    {
         proposals::MutationOutcome::Immediate(res) => {
             if collection == "users"
                 && res
@@ -1617,14 +1688,17 @@ async fn delete_one(
     headers: HeaderMap,
 ) -> ApiResult {
     let _schema_ver = schema_version(&headers)?;
+    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
     match ops::delete_or_propose(
         &hub,
         &who,
-        None,
+        Some(&actor),
         &collection,
         &id,
         if_match(&headers).as_deref(),
-    )? {
+    )
+    .await?
+    {
         proposals::MutationOutcome::Immediate(res) => {
             if collection == "users" {
                 let _ = hub

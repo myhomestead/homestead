@@ -3797,3 +3797,488 @@ async fn homebase_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let store = Store::open_in_memory().unwrap();
+    let hub = Arc::new(
+        Hub::new_with_edition(
+            store,
+            Config {
+                origin: "http://localhost:8080".into(),
+                setup_code: None,
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    // 1. Bootstrap superuser + register `invoices` collection.
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "email": "op@example.com",
+            "password": "operator-password-123",
+            "display_name": "Operator"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let su_tok = boot["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&su_tok),
+        Some(json!({
+            "name": "invoices",
+            "type_name": "invoice",
+            "id_prefix": "iv",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "subtotal", "kind": "number", "required": true },
+                { "name": "total_cents", "kind": "number", "required": true },
+                { "name": "status", "kind": "string" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Create Pull Worker + `before_create` & `after_create` hooks.
+    let (st, created_w) = call(
+        &router,
+        "POST",
+        "/v1/workers",
+        Some(&su_tok),
+        Some(json!({ "id": "billing", "display_name": "Billing Worker" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created_w}");
+    let worker_tok = created_w["token"].as_str().unwrap().to_string();
+    assert!(worker_tok.starts_with("hbw_"));
+
+    let (st, h_before) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&su_tok),
+        Some(json!({
+            "id": "invoice-guard",
+            "collection": "invoices",
+            "event": "before_create",
+            "priority": 10,
+            "transport": "pull",
+            "worker_id": "billing",
+            "timeout_ms": 5000,
+            "failure_policy": "fail_closed",
+            "mutates_fields": ["total_cents"],
+            "can_require_proposal": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h_before}");
+
+    let (st, h_after) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&su_tok),
+        Some(json!({
+            "id": "invoice-after",
+            "collection": "invoices",
+            "event": "after_create",
+            "priority": 20,
+            "transport": "pull",
+            "worker_id": "billing",
+            "token_mode": "scoped",
+            "token_scopes": ["invoices:write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h_after}");
+
+    // 3. Introspection: `/v1/types/invoices` and `/v1/policies:explain` surface hooks.
+    let (st, type_info) = call(&router, "GET", "/v1/types/invoices", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{type_info}");
+    assert_eq!(type_info["hooks"].as_array().unwrap().len(), 2);
+
+    let su_path = boot["superuser"]["path"].as_str().unwrap().to_string();
+    let (st, explained) = call(
+        &router,
+        "POST",
+        "/v1/policies:explain",
+        Some(&su_tok),
+        Some(json!({
+            "actor": su_path,
+            "verb": "create",
+            "resource": "invoices"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{explained}");
+    assert_eq!(explained["matched_hooks"][0]["id"], "invoice-guard");
+
+    // 4. Offline worker with `fail_closed` fails fast with 503.
+    let (st, offline_err) = call(
+        &router,
+        "POST",
+        "/v1/invoices",
+        Some(&su_tok),
+        Some(json!({ "title": "Offline test", "subtotal": 100 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{offline_err}");
+
+    // 5. Start live Pull Worker task handling both `before_create` and `after_create`.
+    type AfterHit = (String, Option<String>);
+    let after_seen: Arc<StdMutex<Vec<AfterHit>>> = Arc::new(StdMutex::new(Vec::new()));
+    let after_seen_bg = after_seen.clone();
+    let worker_router = router.clone();
+    let worker_tok_bg = worker_tok.clone();
+    let worker_handle = tokio::spawn(async move {
+        for _ in 0..30 {
+            let (st, polled) = call(
+                &worker_router,
+                "POST",
+                "/v1/workers/billing:poll",
+                Some(&worker_tok_bg),
+                Some(json!({ "wait_ms": 2000, "max_items": 4 })),
+            )
+            .await;
+            if st != StatusCode::OK {
+                break;
+            }
+            let invs = polled["invocations"].as_array().cloned().unwrap_or_default();
+            for inv in invs {
+                let inv_id = inv["invocation_id"].as_str().unwrap().to_string();
+                let lease = inv["lease_token"].as_str().unwrap().to_string();
+                let kind = inv["kind"].as_str().unwrap();
+                if kind == "before_create" {
+                    let sub = inv["next"]["subtotal"].as_f64().unwrap_or(0.0);
+                    let decision = if sub <= 0.0 {
+                        json!({
+                            "lease_token": lease,
+                            "decision": "reject",
+                            "status": 422,
+                            "title": "Invalid subtotal",
+                            "detail": "subtotal must be positive",
+                            "field_errors": { "subtotal": "must be > 0" }
+                        })
+                    } else if sub >= 500.0 {
+                        json!({
+                            "lease_token": lease,
+                            "decision": "require_proposal",
+                            "title": "Approve large invoice",
+                            "reason": "subtotal exceeds $500",
+                            "patch": { "total_cents": (sub * 1.1) as i64 }
+                        })
+                    } else {
+                        json!({
+                            "lease_token": lease,
+                            "decision": "mutate",
+                            "patch": { "total_cents": (sub * 1.1) as i64 }
+                        })
+                    };
+                    let _ = call(
+                        &worker_router,
+                        "POST",
+                        &format!("/v1/invocations/{inv_id}:complete"),
+                        Some(&worker_tok_bg),
+                        Some(decision),
+                    )
+                    .await;
+                } else if kind == "after_create" {
+                    let rec_id = inv["record_id"].as_str().unwrap_or("").to_string();
+                    let tok = inv["token"].as_str().map(str::to_string);
+                    after_seen_bg.lock().unwrap().push((rec_id, tok));
+                    let _ = call(
+                        &worker_router,
+                        "POST",
+                        &format!("/v1/invocations/{inv_id}:complete"),
+                        Some(&worker_tok_bg),
+                        Some(json!({ "lease_token": lease, "status": "ok" })),
+                    )
+                    .await;
+                }
+            }
+        }
+    });
+
+    // Wait briefly for poller to register.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 5a. Mutate: `before_create` populates required `total_cents` (200 -> 220).
+    let (st, created_inv) = call(
+        &router,
+        "POST",
+        "/v1/invoices?id=iv-ok",
+        Some(&su_tok),
+        Some(json!({ "title": "Widgets", "subtotal": 200 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created_inv}");
+    assert_eq!(created_inv["total_cents"], 220);
+
+    // 5b. Reject: `before_create` aborts with 422 Problem Details + `field_errors`.
+    let (st, rejected) = call(
+        &router,
+        "POST",
+        "/v1/invoices",
+        Some(&su_tok),
+        Some(json!({ "title": "Bad", "subtotal": -5 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+    assert_eq!(rejected["field_errors"]["subtotal"], "must be > 0");
+
+    // 5c. Dynamic `require_proposal`: escalates to 202 + Operation with enriched `total_cents: 990`.
+    let (st, pending_op) = call(
+        &router,
+        "POST",
+        "/v1/invoices?id=iv-big",
+        Some(&su_tok),
+        Some(json!({ "title": "Enterprise", "subtotal": 900 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{pending_op}");
+    assert_eq!(pending_op["done"], false);
+    let prop_id = pending_op["metadata"]["proposal"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("proposals/")
+        .unwrap()
+        .to_string();
+    let (st, prop_detail) = call(
+        &router,
+        "GET",
+        &format!("/v1/proposals/{prop_id}"),
+        Some(&su_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prop_detail}");
+    assert_eq!(prop_detail["changes"][0]["body"]["total_cents"], 990);
+
+    // Approving the proposal commits the enriched record and enqueues `after_create`.
+    let (st, approved) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{prop_id}:approve"),
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["operation"]["response"]["total_cents"], 990);
+
+    // 5d. MCP `create_record` hits the exact same `before_create` hook!
+    let (st, mcp_res) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&su_tok),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_record",
+                "arguments": {
+                    "collection": "invoices",
+                    "id": "iv-mcp",
+                    "body": { "title": "From MCP", "subtotal": 100 }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_res}");
+    let mcp_text = mcp_res["result"]["content"][0]["text"].as_str().unwrap();
+    let mcp_rec: Value = serde_json::from_str(mcp_text).unwrap();
+    assert_eq!(mcp_rec["total_cents"], 110);
+
+    // Wait for async `after_create` outbox deliveries (iv-ok, iv-big, iv-mcp) and check `hbi_` loop suppression.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let seen = after_seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|(id, _)| id == "iv-ok"), "seen={seen:?}");
+    assert!(seen.iter().any(|(id, _)| id == "iv-big"), "seen={seen:?}");
+    assert!(seen.iter().any(|(id, _)| id == "iv-mcp"), "seen={seen:?}");
+    let hbi_tok = seen
+        .iter()
+        .find_map(|(_, t)| t.clone())
+        .expect("after_create should carry scoped hbi_ token");
+    assert!(hbi_tok.starts_with("hbi_"));
+
+    // Writing with the `after_create` hook's `hbi_` token must NOT re-trigger `invoice-after` (self-trigger suppressed)!
+    let count_before_loop = after_seen.lock().unwrap().len();
+    let (st, loop_rec) = call(
+        &router,
+        "POST",
+        "/v1/invoices?id=iv-from-hook",
+        Some(&hbi_tok),
+        Some(json!({ "title": "Loop Test", "subtotal": 50 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{loop_rec}");
+    assert_eq!(loop_rec["total_cents"], 55); // `before_create` still ran (different hook!)
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        after_seen.lock().unwrap().len(),
+        count_before_loop,
+        "invoice-after must not self-trigger on writes made with its own hbi_ token"
+    );
+
+    worker_handle.abort();
+
+    // 6. Direct HTTP transport with HMAC-SHA256 signature verification (`before_update` + async `after_update`).
+    let secret = "whsec_test_hmac_key_123";
+    let http_after_hits: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let http_after_hits_srv = http_after_hits.clone();
+    let mock_app = axum::Router::new()
+        .route(
+            "/before-update",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                let ts: i64 = headers
+                    .get("x-homebase-timestamp")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap();
+                let sig = headers
+                    .get("x-homebase-signature")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap();
+                let expected = homebase_server::hooks_runtime::sign_hmac_sha256(secret, ts, &body);
+                assert_eq!(sig, expected, "HMAC-SHA256 signature mismatch");
+                axum::Json(json!({
+                    "decision": "mutate",
+                    "patch": { "status": "http_verified" }
+                }))
+            }),
+        )
+        .route(
+            "/after-update",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let hits = http_after_hits_srv.clone();
+                async move {
+                    let ts: i64 = headers
+                        .get("x-homebase-timestamp")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap();
+                    let sig = headers
+                        .get("x-homebase-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap();
+                    let expected =
+                        homebase_server::hooks_runtime::sign_hmac_sha256(secret, ts, &body);
+                    assert_eq!(sig, expected);
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    hits.lock()
+                        .unwrap()
+                        .push(v["record_id"].as_str().unwrap_or("").to_string());
+                    axum::Json(json!({ "status": "ok" }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&su_tok),
+        Some(json!({
+            "id": "http-before-upd",
+            "collection": "invoices",
+            "event": "before_update",
+            "transport": "http",
+            "http_url": format!("http://{addr}/before-update"),
+            "http_secret": secret,
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&su_tok),
+        Some(json!({
+            "id": "http-after-upd",
+            "collection": "invoices",
+            "event": "after_update",
+            "transport": "http",
+            "http_url": format!("http://{addr}/after-update"),
+            "http_secret": secret,
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, patched) = call(
+        &router,
+        "PATCH",
+        "/v1/invoices/iv-ok",
+        Some(&su_tok),
+        Some(json!({ "title": "Widgets v2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(patched["status"], "http_verified");
+
+    // Background HTTP outbox dispatcher delivers `after_update` with verified HMAC signature.
+    for _ in 0..20 {
+        if !http_after_hits.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(http_after_hits.lock().unwrap().as_slice(), &["iv-ok"]);
+    mock_handle.abort();
+
+    // 7. Agent guardrail: an agent token (`is_agent = true`) gets 403 on `/v1/workers` and `/v1/hooks`.
+    let (st, app_res) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=bot-one",
+        Some(&su_tok),
+        Some(json!({
+            "display_name": "Bot One",
+            "client_kind": "agent",
+            "scopes": ["invoices:write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{app_res}");
+    let (st, tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/bot-one:issueToken",
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tok_res}");
+    let bot_tok = tok_res["token"].as_str().unwrap().to_string();
+    let (st, _) = call(&router, "GET", "/v1/workers", Some(&bot_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = call(&router, "GET", "/v1/hooks", Some(&bot_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use thiserror::Error;
 
 /// Errors the store reports. Each maps to one HTTP status in the hub.
@@ -21,6 +23,14 @@ pub enum Error {
     /// Too many attempts; try again later.
     #[error("{0}")]
     ResourceExhausted(String),
+    /// Structured RFC 9457 Problem Details error (e.g., returned by a `before_*` hook or runtime timeout).
+    #[error("{detail}")]
+    Problem {
+        status: u16,
+        title: String,
+        detail: String,
+        field_errors: Option<BTreeMap<String, String>>,
+    },
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
     #[error("internal error: {0}")]

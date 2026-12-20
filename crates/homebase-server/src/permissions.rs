@@ -442,5 +442,30 @@ pub async fn explain_policy(
     let req: ExplainPolicyInput = serde_json::from_value(body)
         .map_err(|e| ApiError(Error::invalid(format!("invalid explain request: {e}"))))?;
     let res = hub.store.explain_policy(&req)?;
-    ok_json(res)
+    let mut val =
+        serde_json::to_value(&res).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
+    let before_event = match req.verb.trim().to_ascii_lowercase().as_str() {
+        "create" => Some(homestead_core::HookEvent::BeforeCreate),
+        "update" | "extend" => Some(homestead_core::HookEvent::BeforeUpdate),
+        "delete" => Some(homestead_core::HookEvent::BeforeDelete),
+        _ => None,
+    };
+    let collection = req
+        .resource
+        .split('/')
+        .next()
+        .unwrap_or(&req.resource);
+    let matched_hooks: Vec<homestead_core::HookSummary> = match before_event {
+        Some(ev) => hub
+            .store
+            .matching_before_hooks(collection, ev, None)?
+            .into_iter()
+            .map(|h| h.summary())
+            .collect(),
+        None => Vec::new(),
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("matched_hooks".into(), json!(matched_hooks));
+    }
+    ok_json(val)
 }

@@ -1216,6 +1216,8 @@ impl Store {
         let mut results_json: Vec<Value> = Vec::with_capacity(changes_to_apply.len());
         let mut applied: Vec<AppliedChange> = Vec::with_capacity(changes_to_apply.len());
         let mut blobs_to_unlink: Vec<String> = Vec::new();
+        let mut enqueued_outbox: Vec<crate::hooks::Invocation> = Vec::new();
+        let approver_actor = ActorContext::from_principal(who, false);
         let actor_str = proposal.proposed_by.as_str();
         let person_opt = Some(approver.as_str());
 
@@ -1227,6 +1229,10 @@ impl Store {
                     body,
                 } => {
                     let resolved_body = resolve_refs_in_value(body, &created_paths, idx)?;
+                    let changed_fields: Vec<String> = resolved_body
+                        .as_object()
+                        .map(|o| o.keys().cloned().collect())
+                        .unwrap_or_default();
                     let res = create_on_tx(
                         &tx,
                         collection,
@@ -1235,6 +1241,18 @@ impl Store {
                         actor_str,
                         person_opt,
                     )?;
+                    let outbox_ctx = crate::hooks::OutboxEventContext::from_actor(
+                        approver_actor.clone(),
+                        changed_fields,
+                    );
+                    enqueued_outbox.extend(crate::hooks::enqueue_after_hooks_on_tx(
+                        &tx,
+                        collection,
+                        crate::hooks::HookEvent::AfterCreate,
+                        &res,
+                        None,
+                        &outbox_ctx,
+                    )?);
                     created_paths[idx] = Some(res.path());
                     results_json.push(res.to_json());
                     applied.push(AppliedChange::Record {
@@ -1248,7 +1266,12 @@ impl Store {
                     base_etag,
                 } => {
                     let (coll, rec_id) = split_record_path(path)?;
+                    let before_snap = get_row(&tx, coll, rec_id).ok().map(|r| r.to_json());
                     let resolved_patch = resolve_refs_in_value(patch, &created_paths, idx)?;
+                    let changed_fields: Vec<String> = resolved_patch
+                        .as_object()
+                        .map(|o| o.keys().cloned().collect())
+                        .unwrap_or_default();
                     let if_match = if opts.force { None } else { base_etag.as_deref() };
                     let res = update_on_tx(
                         &tx,
@@ -1259,6 +1282,18 @@ impl Store {
                         actor_str,
                         person_opt,
                     )?;
+                    let outbox_ctx = crate::hooks::OutboxEventContext::from_actor(
+                        approver_actor.clone(),
+                        changed_fields,
+                    );
+                    enqueued_outbox.extend(crate::hooks::enqueue_after_hooks_on_tx(
+                        &tx,
+                        coll,
+                        crate::hooks::HookEvent::AfterUpdate,
+                        &res,
+                        before_snap.as_ref(),
+                        &outbox_ctx,
+                    )?);
                     results_json.push(res.to_json());
                     applied.push(AppliedChange::Record {
                         op: "update",
@@ -1267,10 +1302,23 @@ impl Store {
                 }
                 ProposalChange::RecordDelete { path, base_etag } => {
                     let (coll, rec_id) = split_record_path(path)?;
+                    let before_snap = get_row(&tx, coll, rec_id).ok().map(|r| r.to_json());
                     let if_match = if opts.force { None } else { base_etag.as_deref() };
                     let res = set_deleted_on_tx(
                         &tx, coll, rec_id, if_match, actor_str, person_opt, true,
                     )?;
+                    let outbox_ctx = crate::hooks::OutboxEventContext::from_actor(
+                        approver_actor.clone(),
+                        Vec::new(),
+                    );
+                    enqueued_outbox.extend(crate::hooks::enqueue_after_hooks_on_tx(
+                        &tx,
+                        coll,
+                        crate::hooks::HookEvent::AfterDelete,
+                        &res,
+                        before_snap.as_ref(),
+                        &outbox_ctx,
+                    )?);
                     results_json.push(res.to_json());
                     applied.push(AppliedChange::Record {
                         op: "delete",
@@ -1404,6 +1452,7 @@ impl Store {
         self.invalidate_group_cache();
         self.invalidate_policy_cache(None);
         self.notify_latest_change();
+        self.notify_outbox_invocations(&enqueued_outbox);
         if applied
             .iter()
             .any(|a| matches!(a, AppliedChange::SchemaChanged))

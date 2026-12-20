@@ -386,7 +386,7 @@ pub fn create_with_actor(
     create_inner(hub, who, Some(actor), collection, id, body, None, 0)
 }
 
-pub fn create_or_propose(
+pub async fn create_or_propose(
     hub: &Hub,
     who: &Principal,
     actor_override: Option<&ActorContext>,
@@ -409,50 +409,87 @@ pub fn create_or_propose(
         &owner,
         &body,
     )?;
-    match decision {
-        Decision::Allow => {
-            let res = hub.store.create_as(
-                collection,
-                id,
-                body,
-                &who.path(),
-                who.acting_person().as_deref(),
-            )?;
-            note(hub, who, collection, true);
-            maybe_index_embedding(hub, who, &res);
-            #[cfg(feature = "apps")]
-            hub.runtime
-                .record_changed_at_depth(hub, "create", &res, who, 0);
-            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
-        }
-        Decision::RequireProposal { reason } => {
-            let actor = match actor_override {
-                Some(a) => a.clone(),
-                None => hub.store.actor_context(who)?,
-            };
-            let (_, op) = hub.store.create_proposal(
-                who,
-                &actor,
-                CreateProposalInput {
-                    title: String::new(),
-                    reason: String::new(),
-                    policy_reason: reason,
-                    derived_from: Vec::new(),
-                    changes: vec![ProposalChange::RecordCreate {
-                        collection: collection.to_string(),
-                        id: id.map(str::to_string),
-                        body,
-                    }],
-                    unwrap_single: true,
-                },
-            )?;
-            Ok(MutationOutcome::Pending(op))
-        }
-        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+    if let Decision::Deny { reason } = decision {
+        return Err(Error::PermissionDenied(format!(
             "{} can't access {collection}: {reason}",
             who.path()
-        ))),
+        )));
     }
+    if !body.is_object() {
+        return Err(Error::invalid("create body must be a JSON object"));
+    }
+    hub.store.collection(collection)?;
+
+    let actor = match actor_override {
+        Some(a) => a.clone(),
+        None => hub.store.actor_context(who)?,
+    };
+    let initial_changed: Vec<String> = body
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    let hook_out = crate::hooks_runtime::run_before_hooks(
+        hub,
+        who,
+        &actor,
+        collection,
+        homestead_core::HookEvent::BeforeCreate,
+        id,
+        None,
+        body,
+        &initial_changed,
+    )
+    .await?;
+    let final_body = hook_out.next;
+    let changed_fields: Vec<String> = final_body
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let proposal_gate = match (decision, hook_out.require_proposal) {
+        (Decision::RequireProposal { reason }, _) => Some((String::new(), reason)),
+        (_, Some((title, reason))) => Some((title.unwrap_or_default(), reason)),
+        _ => None,
+    };
+
+    if let Some((title, policy_reason)) = proposal_gate {
+        // Validate the final (possibly hook-mutated) payload before staging the proposal.
+        hub.store
+            .validate_create_body(collection, final_body.clone())?;
+        let (_, op) = hub.store.create_proposal(
+            who,
+            &actor,
+            CreateProposalInput {
+                title,
+                reason: String::new(),
+                policy_reason,
+                derived_from: Vec::new(),
+                changes: vec![ProposalChange::RecordCreate {
+                    collection: collection.to_string(),
+                    id: id.map(str::to_string),
+                    body: final_body,
+                }],
+                unwrap_single: true,
+            },
+        )?;
+        return Ok(MutationOutcome::Pending(op));
+    }
+
+    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor, changed_fields);
+    let (res, _) = hub.store.create_as_with_outbox(
+        collection,
+        id,
+        final_body,
+        &who.path(),
+        who.acting_person().as_deref(),
+        Some(&outbox_ctx),
+    )?;
+    note(hub, who, collection, true);
+    maybe_index_embedding(hub, who, &res);
+    #[cfg(feature = "apps")]
+    hub.runtime
+        .record_changed_at_depth(hub, "create", &res, who, 0);
+    Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
 }
 
 pub fn create_with_version_and_depth(
@@ -604,7 +641,7 @@ pub fn update_with_actor(
     update_inner(hub, who, Some(actor), collection, id, patch, if_match, None, 0)
 }
 
-pub fn update_or_propose(
+pub async fn update_or_propose(
     hub: &Hub,
     who: &Principal,
     actor_override: Option<&ActorContext>,
@@ -631,54 +668,97 @@ pub fn update_or_propose(
         Some(&patch),
     )?;
     who.check_ext(&patch)?;
-    match decision {
-        Decision::Allow => {
-            let res = hub.store.update_as(
-                collection,
-                id,
-                patch,
-                if_match,
-                &who.path(),
-                who.acting_person().as_deref(),
-            )?;
-            note(hub, who, collection, true);
-            maybe_index_embedding(hub, who, &res);
-            #[cfg(feature = "apps")]
-            hub.runtime
-                .record_changed_at_depth(hub, "update", &res, who, 0);
-            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
-        }
-        Decision::RequireProposal { reason } => {
-            let actor = match actor_override {
-                Some(a) => a.clone(),
-                None => hub.store.actor_context(who)?,
-            };
-            let base_etag = if_match
-                .map(str::to_string)
-                .or_else(|| Some(existing.etag()));
-            let (_, op) = hub.store.create_proposal(
-                who,
-                &actor,
-                CreateProposalInput {
-                    title: String::new(),
-                    reason: String::new(),
-                    policy_reason: reason,
-                    derived_from: Vec::new(),
-                    changes: vec![ProposalChange::RecordUpdate {
-                        path: existing.path(),
-                        patch,
-                        base_etag,
-                    }],
-                    unwrap_single: true,
-                },
-            )?;
-            Ok(MutationOutcome::Pending(op))
-        }
-        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+    if let Decision::Deny { reason } = decision {
+        return Err(Error::PermissionDenied(format!(
             "{} can't access {collection}: {reason}",
             who.path()
-        ))),
+        )));
     }
+    if !patch.is_object() {
+        return Err(Error::invalid("an update must be a JSON object"));
+    }
+
+    let actor = match actor_override {
+        Some(a) => a.clone(),
+        None => hub.store.actor_context(who)?,
+    };
+    let before_snap = existing.to_json();
+    let mut candidate_next = before_snap.clone();
+    homestead_core::merge::apply(&mut candidate_next, &patch);
+    let initial_changed: Vec<String> = patch
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let hook_out = crate::hooks_runtime::run_before_hooks(
+        hub,
+        who,
+        &actor,
+        collection,
+        homestead_core::HookEvent::BeforeUpdate,
+        Some(id),
+        Some(&before_snap),
+        candidate_next,
+        &initial_changed,
+    )
+    .await?;
+
+    let mut final_patch = patch;
+    if let Some(extra_patch) = hook_out.combined_patch {
+        homestead_core::merge::apply(&mut final_patch, &extra_patch);
+    }
+    let changed_fields: Vec<String> = final_patch
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let proposal_gate = match (decision, hook_out.require_proposal) {
+        (Decision::RequireProposal { reason }, _) => Some((String::new(), reason)),
+        (_, Some((title, reason))) => Some((title.unwrap_or_default(), reason)),
+        _ => None,
+    };
+
+    if let Some((title, policy_reason)) = proposal_gate {
+        hub.store
+            .validate_update_patch(collection, &existing, &final_patch)?;
+        let base_etag = if_match
+            .map(str::to_string)
+            .or_else(|| Some(existing.etag()));
+        let (_, op) = hub.store.create_proposal(
+            who,
+            &actor,
+            CreateProposalInput {
+                title,
+                reason: String::new(),
+                policy_reason,
+                derived_from: Vec::new(),
+                changes: vec![ProposalChange::RecordUpdate {
+                    path: existing.path(),
+                    patch: final_patch,
+                    base_etag,
+                }],
+                unwrap_single: true,
+            },
+        )?;
+        return Ok(MutationOutcome::Pending(op));
+    }
+
+    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor, changed_fields);
+    let (res, _) = hub.store.update_as_with_outbox(
+        collection,
+        id,
+        final_patch,
+        if_match,
+        &who.path(),
+        who.acting_person().as_deref(),
+        Some(&outbox_ctx),
+    )?;
+    note(hub, who, collection, true);
+    maybe_index_embedding(hub, who, &res);
+    #[cfg(feature = "apps")]
+    hub.runtime
+        .record_changed_at_depth(hub, "update", &res, who, 0);
+    Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -778,7 +858,7 @@ pub fn delete_with_actor(
     delete_inner(hub, who, Some(actor), collection, id, if_match, None, 0)
 }
 
-pub fn delete_or_propose(
+pub async fn delete_or_propose(
     hub: &Hub,
     who: &Principal,
     actor_override: Option<&ActorContext>,
@@ -795,51 +875,72 @@ pub fn delete_or_propose(
         RecordVerb::Delete,
         None,
     )?;
-    match decision {
-        Decision::Allow => {
-            let res = hub.store.delete_as(
-                collection,
-                id,
-                if_match,
-                &who.path(),
-                who.acting_person().as_deref(),
-            )?;
-            note(hub, who, collection, true);
-            #[cfg(feature = "apps")]
-            hub.runtime
-                .record_changed_at_depth(hub, "delete", &res, who, 0);
-            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
-        }
-        Decision::RequireProposal { reason } => {
-            let actor = match actor_override {
-                Some(a) => a.clone(),
-                None => hub.store.actor_context(who)?,
-            };
-            let base_etag = if_match
-                .map(str::to_string)
-                .or_else(|| Some(existing.etag()));
-            let (_, op) = hub.store.create_proposal(
-                who,
-                &actor,
-                CreateProposalInput {
-                    title: String::new(),
-                    reason: String::new(),
-                    policy_reason: reason,
-                    derived_from: Vec::new(),
-                    changes: vec![ProposalChange::RecordDelete {
-                        path: existing.path(),
-                        base_etag,
-                    }],
-                    unwrap_single: true,
-                },
-            )?;
-            Ok(MutationOutcome::Pending(op))
-        }
-        Decision::Deny { reason } => Err(Error::PermissionDenied(format!(
+    if let Decision::Deny { reason } = decision {
+        return Err(Error::PermissionDenied(format!(
             "{} can't access {collection}: {reason}",
             who.path()
-        ))),
+        )));
     }
+    let actor = match actor_override {
+        Some(a) => a.clone(),
+        None => hub.store.actor_context(who)?,
+    };
+    let before_snap = existing.to_json();
+    let hook_out = crate::hooks_runtime::run_before_hooks(
+        hub,
+        who,
+        &actor,
+        collection,
+        homestead_core::HookEvent::BeforeDelete,
+        Some(id),
+        Some(&before_snap),
+        before_snap.clone(),
+        &[],
+    )
+    .await?;
+
+    let proposal_gate = match (decision, hook_out.require_proposal) {
+        (Decision::RequireProposal { reason }, _) => Some((String::new(), reason)),
+        (_, Some((title, reason))) => Some((title.unwrap_or_default(), reason)),
+        _ => None,
+    };
+
+    if let Some((title, policy_reason)) = proposal_gate {
+        let base_etag = if_match
+            .map(str::to_string)
+            .or_else(|| Some(existing.etag()));
+        let (_, op) = hub.store.create_proposal(
+            who,
+            &actor,
+            CreateProposalInput {
+                title,
+                reason: String::new(),
+                policy_reason,
+                derived_from: Vec::new(),
+                changes: vec![ProposalChange::RecordDelete {
+                    path: existing.path(),
+                    base_etag,
+                }],
+                unwrap_single: true,
+            },
+        )?;
+        return Ok(MutationOutcome::Pending(op));
+    }
+
+    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor, Vec::new());
+    let (res, _) = hub.store.delete_as_with_outbox(
+        collection,
+        id,
+        if_match,
+        &who.path(),
+        who.acting_person().as_deref(),
+        Some(&outbox_ctx),
+    )?;
+    note(hub, who, collection, true);
+    #[cfg(feature = "apps")]
+    hub.runtime
+        .record_changed_at_depth(hub, "delete", &res, who, 0);
+    Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
 }
 
 pub fn undelete_or_propose(
