@@ -2335,6 +2335,16 @@ function buildClientCore({
     const wait = opts.wait ?? 25;
     const initialBackoffMs = opts.initialBackoffMs ?? 1000;
     const maxBackoffMs = opts.maxBackoffMs ?? 15000;
+    const requestedTransport = opts.transport || "auto";
+    const filterStr =
+      opts.filter !== undefined && opts.filter !== null
+        ? exprText(typeof opts.filter === "function" ? opts.filter(cel.proxy()) : opts.filter).trim()
+        : "";
+    const collectionList = Array.isArray(collection)
+      ? collection.map((c) => String(c).trim()).filter(Boolean)
+      : collection && collection !== "*"
+        ? [String(collection).trim()]
+        : [];
     const observer = { collection, onChange };
     watchObservers.add(observer);
 
@@ -2352,11 +2362,39 @@ function buildClientCore({
     });
 
     const matches = (change) => {
-      if (collection === "*") return true;
-      if (change && typeof change.collection === "string") {
-        return change.collection === collection;
+      if (collectionList.length === 0) return true;
+      const coll =
+        change && typeof change.collection === "string"
+          ? change.collection
+          : change && typeof change.path === "string"
+            ? collectionFromPath(change.path)
+            : "";
+      return Boolean(coll && collectionList.includes(coll));
+    };
+
+    const deliverChange = async (change) => {
+      if (stopped || controller.signal.aborted) return;
+      if (offlineEnabled && offlineStore && change && change.path) {
+        if (!cachedOutbox.some((m) => m.path === change.path)) {
+          if (change.op === "remove") {
+            offlineStore.deleteRecord(change.path).catch(() => {});
+          } else if (change.record) {
+            const coll = change.collection || collectionFromPath(change.path);
+            if (coll && coll !== "operations") {
+              offlineStore.putRecord(coll, change.record).catch(() => {});
+            }
+          }
+        }
       }
-      return Boolean(change && typeof change.path === "string" && change.path.startsWith(`${collection}/`));
+      if (matches(change)) {
+        try {
+          await onChange(change);
+        } catch (cbErr) {
+          if (typeof opts.onError === "function") {
+            try { opts.onError(cbErr); } catch (_) { /* ignore */ }
+          }
+        }
+      }
     };
 
     const waitForVisible = () => new Promise((resolve) => {
@@ -2378,12 +2416,178 @@ function buildClientCore({
     (async () => {
       let cursor = opts.since !== undefined && opts.since !== null ? String(opts.since) : null;
       let backoff = initialBackoffMs;
+      let useSse = requestedTransport !== "poll";
+
       while (!stopped && !controller.signal.aborted) {
         if (typeof document !== "undefined" && document.hidden) {
           await waitForVisible();
           if (stopped || controller.signal.aborted) break;
         }
         try {
+          if (useSse) {
+            const q = new URLSearchParams();
+            if (collectionList.length > 0) q.set("collections", collectionList.join(","));
+            if (filterStr) q.set("filter", filterStr);
+            if (cursor !== null) q.set("since", cursor);
+            const qs = q.toString();
+            const hdrs = { accept: "text/event-stream" };
+            if (cursor !== null) hdrs["last-event-id"] = cursor;
+
+            let res;
+            try {
+              res = await requestRaw(
+                "GET",
+                `changes:stream${qs ? `?${qs}` : ""}`,
+                undefined,
+                hdrs,
+                { signal: controller.signal },
+              );
+            } catch (sseErr) {
+              if (
+                requestedTransport === "auto" &&
+                sseErr instanceof HomesteadError &&
+                (sseErr.status === 404 || sseErr.status === 405 || sseErr.status === 501)
+              ) {
+                useSse = false;
+                continue;
+              }
+              throw sseErr;
+            }
+            if (stopped || controller.signal.aborted) break;
+            const ct = (res.headers && res.headers.get("content-type")) || "";
+            if (!ct.toLowerCase().includes("text/event-stream") || !res.body || typeof res.body.getReader !== "function") {
+              if (requestedTransport === "auto") {
+                useSse = false;
+                continue;
+              }
+              throw new HomesteadError(500, "Invalid stream response", "Expected text/event-stream response", "invalid_stream");
+            }
+
+            let eventName = "";
+            let eventId = "";
+            let dataLines = [];
+            let lineBuf = "";
+            let pendingCr = false;
+
+            const dispatchFrame = async () => {
+              if (dataLines.length === 0 && !eventName && !eventId) return;
+              const evt = eventName || "message";
+              const idStr = eventId;
+              const rawData = dataLines.join("\n");
+              eventName = "";
+              eventId = "";
+              dataLines = [];
+              if (!rawData) return;
+              let parsed;
+              try {
+                parsed = JSON.parse(rawData);
+              } catch (_) {
+                return;
+              }
+              if (evt === "ready") {
+                const readyCursor = parsed && parsed.cursor !== undefined ? String(parsed.cursor) : idStr;
+                if (readyCursor) cursor = readyCursor;
+                backoff = initialBackoffMs;
+                if (offlineEnabled && cachedOutbox.length > 0) {
+                  syncOutbox().catch(() => {});
+                }
+                if (typeof opts.onReady === "function") {
+                  try { opts.onReady({ cursor }); } catch (_) { /* ignore */ }
+                }
+              } else if (evt === "upsert" || evt === "remove") {
+                const nextCur = idStr || (parsed && parsed.cursor !== undefined ? String(parsed.cursor) : "");
+                if (nextCur) cursor = nextCur;
+                backoff = initialBackoffMs;
+                await deliverChange(parsed);
+              } else if (evt === "error") {
+                const status = parsed && typeof parsed.status === "number" ? parsed.status : 500;
+                const code = (parsed && parsed.code) || "stream_error";
+                const detail = (parsed && (parsed.detail || parsed.message)) || "Stream error";
+                throw new HomesteadError(status, code, detail, code);
+              }
+            };
+
+            const processLine = async (line) => {
+              if (line === "") {
+                await dispatchFrame();
+                return;
+              }
+              if (line.startsWith(":")) return;
+              const colon = line.indexOf(":");
+              const field = colon === -1 ? line : line.slice(0, colon);
+              let val = colon === -1 ? "" : line.slice(colon + 1);
+              if (val.startsWith(" ")) val = val.slice(1);
+              if (field === "event") eventName = val;
+              else if (field === "id") eventId = val;
+              else if (field === "data") dataLines.push(val);
+            };
+
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder("utf-8");
+            try {
+              while (!stopped && !controller.signal.aborted) {
+                const { value, done } = await reader.read();
+                if (done) {
+                  const tail = decoder.decode();
+                  if (tail) lineBuf += tail;
+                  if (pendingCr) {
+                    await processLine(lineBuf);
+                    lineBuf = "";
+                    pendingCr = false;
+                  }
+                  if (lineBuf.length > 0) {
+                    await processLine(lineBuf);
+                    lineBuf = "";
+                  }
+                  await dispatchFrame();
+                  break;
+                }
+                let text = decoder.decode(value, { stream: true });
+                if (pendingCr) {
+                  pendingCr = false;
+                  if (text.startsWith("\n")) {
+                    text = text.slice(1);
+                  }
+                  await processLine(lineBuf);
+                  lineBuf = "";
+                }
+                let start = 0;
+                for (let i = 0; i < text.length; i += 1) {
+                  const ch = text[i];
+                  if (ch === "\n") {
+                    lineBuf += text.slice(start, i);
+                    await processLine(lineBuf);
+                    lineBuf = "";
+                    start = i + 1;
+                  } else if (ch === "\r") {
+                    lineBuf += text.slice(start, i);
+                    if (i + 1 < text.length) {
+                      if (text[i + 1] === "\n") i += 1;
+                      await processLine(lineBuf);
+                      lineBuf = "";
+                      start = i + 1;
+                    } else {
+                      pendingCr = true;
+                      start = i + 1;
+                    }
+                  }
+                }
+                if (start < text.length) {
+                  lineBuf += text.slice(start);
+                }
+              }
+            } finally {
+              try { reader.releaseLock(); } catch (_) { /* ignore */ }
+            }
+
+            if (stopped || controller.signal.aborted) break;
+            // Clean EOF (e.g., server restart or proxy timeout): reconnect with Last-Event-ID.
+            await sleep(backoff);
+            backoff = Math.min(backoff * 2, maxBackoffMs);
+            continue;
+          }
+
+          // Long-poll fallback (`GET /v1/changes`)
           if (cursor === null) {
             const initRes = await request("GET", "changes", undefined, {}, { signal: controller.signal });
             if (stopped || controller.signal.aborted) break;
@@ -2393,6 +2597,9 @@ function buildClientCore({
             backoff = initialBackoffMs;
             if (offlineEnabled && cachedOutbox.length > 0) {
               syncOutbox().catch(() => {});
+            }
+            if (typeof opts.onReady === "function") {
+              try { opts.onReady({ cursor }); } catch (_) { /* ignore */ }
             }
             continue;
           }
@@ -2409,27 +2616,7 @@ function buildClientCore({
           const entries = res && Array.isArray(res.results) ? res.results : [];
           for (const change of entries) {
             if (stopped || controller.signal.aborted) break;
-            if (offlineEnabled && offlineStore && change && change.path) {
-              if (!cachedOutbox.some((m) => m.path === change.path)) {
-                if (change.op === "remove") {
-                  offlineStore.deleteRecord(change.path).catch(() => {});
-                } else if (change.record) {
-                  const coll = change.collection || collectionFromPath(change.path);
-                  if (coll) {
-                    offlineStore.putRecord(coll, change.record).catch(() => {});
-                  }
-                }
-              }
-            }
-            if (matches(change)) {
-              try {
-                await onChange(change);
-              } catch (cbErr) {
-                if (typeof opts.onError === "function") {
-                  try { opts.onError(cbErr); } catch (_) { /* ignore */ }
-                }
-              }
-            }
+            await deliverChange(change);
           }
         } catch (err) {
           if (stopped || controller.signal.aborted || (err && err.name === "AbortError")) break;

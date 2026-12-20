@@ -165,6 +165,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/backups", get(backups::list))
         .route("/v1/changes", get(sync::changes))
+        .route("/v1/changes:stream", get(sync::stream))
         .route("/v1/access-log", get(sync::access_log))
         .route("/v1/backups/{name}", get(backups::download))
         .route(

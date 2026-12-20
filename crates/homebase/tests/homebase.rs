@@ -1904,3 +1904,224 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
     assert_eq!(st, StatusCode::OK, "{mcp_revoke}");
     assert_eq!(mcp_revoke["result"]["isError"], false, "{mcp_revoke}");
 }
+
+async fn next_sse_frame(body: &mut axum::body::Body) -> Option<(String, String, Value)> {
+    let mut buf = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Some(pos) = buf.find("\n\n") {
+            let block = buf[..pos].to_string();
+            let mut ev_name = String::new();
+            let mut ev_id = String::new();
+            let mut data_lines = Vec::new();
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    ev_name = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("id:") {
+                    ev_id = v.trim().to_string();
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data_lines.push(v.trim());
+                }
+            }
+            if !data_lines.is_empty() {
+                let raw = data_lines.join("\n");
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
+                return Some((ev_name, ev_id, parsed));
+            }
+            buf.drain(..pos + 2);
+            continue;
+        }
+        let next = tokio::time::timeout_at(deadline, body.frame()).await.ok()?;
+        match next {
+            Some(Ok(frame)) => {
+                if let Ok(bytes) = frame.into_data() {
+                    buf.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revokes() {
+    let hub = std::sync::Arc::new(
+        Hub::new_with_edition(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("setup-sse".into()),
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/homestead:setup",
+        None,
+        Some(json!({
+            "setup_code": "setup-sse",
+            "homestead_name": "Realtime Lab",
+            "admin_id": "alex",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/people?id=sam",
+        Some(&admin),
+        Some(json!({ "display_name": "Sam", "role": "member" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sam = hub.store.start_session("people/sam", None).unwrap().token;
+
+    // Register a collection with field-level redaction on `secret_pin`.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "tasks",
+            "id_prefix": "tk",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "done", "kind": "bool", "required": false },
+                { "name": "secret_pin", "kind": "string", "required": false }
+            ],
+            "policy": {
+                "fields": {
+                    "secret_pin": {
+                        "read": "in_group(actor, \"groups/admins\")"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Side-channel guard: Sam cannot open an SSE stream filtering on redacted `secret_pin` (403).
+    let (st, err_body) = call(
+        &router,
+        "GET",
+        "/v1/changes:stream?collections=tasks&filter=secret_pin%20%3D%3D%20%229942%22",
+        Some(&sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{err_body}");
+
+    // 2. Open SSE stream for Sam with `?collections=tasks&filter=done == false` (tailing from now).
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/changes:stream?collections=tasks&filter=done%20%3D%3D%20false")
+        .header("authorization", format!("Bearer {sam}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+    let mut sse_body = resp.into_body();
+
+    // Immediate `ready` frame with current cursor.
+    let (ev, ready_id, ready_data) = next_sse_frame(&mut sse_body).await.expect("ready frame");
+    assert_eq!(ev, "ready");
+    assert!(!ready_id.is_empty());
+    assert_eq!(ready_data["cursor"], ready_id);
+
+    // 3. Create a matching record -> immediate `upsert` with `secret_pin` redacted for Sam!
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/tasks?id=tk-1",
+        Some(&admin),
+        Some(json!({ "title": "Buy milk", "done": false, "secret_pin": "9942" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (ev, seq1, data1) = next_sse_frame(&mut sse_body).await.expect("upsert frame");
+    assert_eq!(ev, "upsert");
+    assert_eq!(data1["path"], "tasks/tk-1");
+    assert_eq!(data1["record"]["title"], "Buy milk");
+    assert!(
+        data1["record"].get("secret_pin").is_none(),
+        "secret_pin must be redacted on SSE stream: {data1}"
+    );
+
+    // 4. Update record to `done: true` -> no longer matches `done == false`, so SSE emits `remove`!
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/tasks/tk-1",
+        Some(&admin),
+        Some(json!({ "done": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (ev, seq2, data2) = next_sse_frame(&mut sse_body).await.expect("remove frame");
+    assert_eq!(ev, "remove");
+    assert_eq!(data2["path"], "tasks/tk-1");
+    assert!(data2.get("record").is_none());
+    assert!(seq2.parse::<i64>().unwrap() > seq1.parse::<i64>().unwrap());
+
+    // 5. Revoke Sam's token -> next write wakes stream and closes it with `error` (401)!
+    hub.store.revoke_token(&sam).unwrap();
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/tasks?id=tk-2",
+        Some(&admin),
+        Some(json!({ "title": "After revoke", "done": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (ev, _, err_ev) = next_sse_frame(&mut sse_body).await.expect("revoked error frame");
+    assert_eq!(ev, "error");
+    assert_eq!(err_ev["status"], 401);
+    drop(sse_body);
+
+    // 6. `Last-Event-ID` resume replays missed `tasks/tk-2` cleanly for Alex (with `secret_pin` visible to admin!).
+    let resume_req = Request::builder()
+        .method("GET")
+        .uri("/v1/changes:stream?collections=tasks")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("last-event-id", &seq2)
+        .body(Body::empty())
+        .unwrap();
+    let resume_resp = router.clone().oneshot(resume_req).await.unwrap();
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+    let mut resume_body = resume_resp.into_body();
+    let (ev, _, _) = next_sse_frame(&mut resume_body).await.expect("resume ready");
+    assert_eq!(ev, "ready");
+    let (ev, _, missed) = next_sse_frame(&mut resume_body).await.expect("replayed tk-2");
+    assert_eq!(ev, "upsert");
+    assert_eq!(missed["path"], "tasks/tk-2");
+    assert_eq!(missed["record"]["title"], "After revoke");
+
+    // 7. OpenAPI 3.1 documents `/v1/changes:stream`.
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(spec["paths"].get("/v1/changes:stream").is_some());
+}

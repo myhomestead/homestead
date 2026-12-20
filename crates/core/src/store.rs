@@ -171,6 +171,9 @@ pub struct UndoReport {
     pub records: Vec<String>,
 }
 
+/// Callback invoked with the committed `changes.seq` after every write to `changes`.
+pub type ChangeObserver = Arc<dyn Fn(i64) + Send + Sync>;
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// Folder holding uploaded files, by content hash.
@@ -191,6 +194,8 @@ pub struct Store {
     pub(crate) group_cache: Mutex<HashMap<String, Vec<String>>>,
     /// In-memory cache of compiled collection CEL policies (`collection` -> compiled AST).
     pub(crate) policy_cache: Mutex<HashMap<String, Arc<crate::policy::CompiledCollectionPolicy>>>,
+    /// Optional observer notified with the latest `changes.seq` immediately after commit.
+    change_observer: Mutex<Option<ChangeObserver>>,
 }
 
 
@@ -325,6 +330,7 @@ impl Store {
             ai_secrets: Mutex::new(initial_secrets),
             group_cache: Mutex::new(HashMap::new()),
             policy_cache: Mutex::new(HashMap::new()),
+            change_observer: Mutex::new(None),
         };
         if !ephemeral_apps {
             store.ensure_apps_on_disk()?;
@@ -490,6 +496,31 @@ impl Store {
             .expect("policy_cache lock")
             .insert(collection.to_string(), Arc::clone(&compiled));
         Ok(Some(compiled))
+    }
+
+    /// Registers a callback invoked immediately after any committed write to `changes`.
+    pub fn set_change_observer(&self, observer: ChangeObserver) {
+        *self.change_observer.lock().expect("change_observer lock") = Some(observer);
+    }
+
+    pub(crate) fn notify_change_seq(&self, seq: i64) {
+        if seq <= 0 {
+            return;
+        }
+        let obs = self
+            .change_observer
+            .lock()
+            .expect("change_observer lock")
+            .clone();
+        if let Some(cb) = obs {
+            cb(seq);
+        }
+    }
+
+    pub(crate) fn notify_latest_change(&self) {
+        if let Ok(seq) = self.latest_change() {
+            self.notify_change_seq(seq);
+        }
     }
 
     /// Invalidates cached compiled policy ASTs (one collection, or all if `None`).
@@ -709,6 +740,7 @@ impl Store {
                 )));
             }
         }
+        let mut last_seq = 0i64;
         if force {
             let live_rows: Vec<Resource> = {
                 let mut stmt = tx.prepare(
@@ -727,7 +759,7 @@ impl Store {
                 rec.revision += 1;
                 rec.update_time = now.clone();
                 rec.delete_time = Some(now.clone());
-                log_change(&tx, &rec, "delete", "system", None, None)?;
+                last_seq = log_change(&tx, &rec, "delete", "system", None, None)?;
             }
         } else {
             let live: i64 = tx.query_row(
@@ -752,7 +784,9 @@ impl Store {
         crate::search::remove_collection_conn(&tx, name)?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
         tx.commit()?;
+        drop(conn);
         self.invalidate_policy_cache(Some(name));
+        self.notify_change_seq(last_seq);
         Ok(())
     }
 
@@ -830,11 +864,13 @@ impl Store {
                 res.created_by
             ],
         )?;
-        log_change(&tx, &res, "create", actor, person, None)?;
+        let seq = log_change(&tx, &res, "create", actor, person, None)?;
         tx.commit()?;
+        drop(conn);
         if res.collection == "people" {
             self.invalidate_group_cache();
         }
+        self.notify_change_seq(seq);
         Ok(res)
     }
 
@@ -1128,11 +1164,13 @@ impl Store {
                 updated.update_time
             ],
         )?;
-        log_change(&tx, &updated, "update", actor, person, Some(&patch))?;
+        let seq = log_change(&tx, &updated, "update", actor, person, Some(&patch))?;
         tx.commit()?;
+        drop(conn);
         if updated.collection == "people" {
             self.invalidate_group_cache();
         }
+        self.notify_change_seq(seq);
         Ok(updated)
     }
 
@@ -1233,7 +1271,7 @@ impl Store {
                 updated.delete_time
             ],
         )?;
-        log_change(
+        let seq = log_change(
             &tx,
             &updated,
             if deleted { "delete" } else { "undelete" },
@@ -1242,9 +1280,11 @@ impl Store {
             None,
         )?;
         tx.commit()?;
+        drop(conn);
         if updated.collection == "people" {
             self.invalidate_group_cache();
         }
+        self.notify_change_seq(seq);
         Ok(updated)
     }
 
@@ -1787,7 +1827,7 @@ fn log_change(
     actor: &str,
     person: Option<&str>,
     patch: Option<&Value>,
-) -> Result<()> {
+) -> Result<i64> {
     conn.execute(
         "INSERT INTO changes (collection, id, revision, op, actor, person, patch, snapshot, time)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1803,6 +1843,7 @@ fn log_change(
             res.update_time
         ],
     )?;
+    let seq = conn.last_insert_rowid();
     sync_fts_conn(conn, res)?;
     crate::search::sync_record_conn(conn, res)?;
     if res.collection == "people" {
@@ -1813,7 +1854,7 @@ fn log_change(
         };
         crate::groups::sync_person_role_groups_conn(conn, &res.id, role)?;
     }
-    Ok(())
+    Ok(seq)
 }
 
 pub(crate) fn collection_for_conn(conn: &Connection, name: &str) -> Result<Collection> {

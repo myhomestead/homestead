@@ -630,3 +630,73 @@ test("groups, grants, tokens.attenuate, and policies.explain SDK helpers", async
   assert.deepEqual(exp.redacted_fields, ["email"]);
   assert.equal(seen.length, 9);
 });
+
+test("watch() streams SSE changes:stream, parses split frames, resumes with Last-Event-ID, and falls back to poll", async () => {
+  const requests = [];
+  let attempt = 0;
+  const enc = new TextEncoder();
+
+  const sseResponse = (chunks) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const ch of chunks) controller.enqueue(enc.encode(ch));
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+
+  const mockFetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    const headers = init.headers || {};
+    const lastId = headers["last-event-id"] || headers["Last-Event-ID"] || null;
+    requests.push({ path: u.pathname + u.search, lastId });
+    attempt += 1;
+    if (attempt === 1) {
+      // First connection: ready + chunk-split upsert frame + clean EOF to test reconnect resume!
+      return sseResponse([
+        'id: 10\nevent: ready\ndata: {"cursor":"10"}\n\n',
+        ': keepalive\n\nid: 11\nevent: up',
+        'sert\ndata: {"op":"upsert","path":"tasks/t1","collection":"tasks","id":"t1","cursor":"11","record":{"path":"tasks/t1","title":"Milk"}}\r\n\r\n',
+      ]);
+    }
+    // Second connection must carry Last-Event-ID: 11 and emits a remove event!
+    return sseResponse([
+      'id: 11\nevent: ready\ndata: {"cursor":"11"}\n\n',
+      'id: 12\nevent: remove\ndata: {"op":"remove","path":"tasks/t1","collection":"tasks","id":"t1","cursor":"12"}\n\n',
+    ]);
+  };
+
+  const hs = createClient({ url: "http://localhost:8787", token: "tok_sse", fetch: mockFetch });
+  const received = [];
+  const readyCursors = [];
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("SSE watch timed out")), 3000);
+    const stop = hs.collection("tasks").watch(
+      (ev) => {
+        received.push(ev);
+        if (received.length >= 2) {
+          clearTimeout(timer);
+          stop();
+          resolve();
+        }
+      },
+      {
+        filter: (t) => t.done.eq(false),
+        initialBackoffMs: 10,
+        onReady: ({ cursor }) => readyCursors.push(cursor),
+      },
+    );
+  });
+
+  assert.equal(readyCursors[0], "10");
+  assert.equal(received.length, 2);
+  assert.equal(received[0].op, "upsert");
+  assert.equal(received[0].record.title, "Milk");
+  assert.equal(received[1].op, "remove");
+  assert.equal(requests[0].path, "/v1/changes:stream?collections=tasks&filter=done+%3D%3D+false");
+  assert.equal(requests[1].lastId, "11");
+  assert.ok(requests[1].path.includes("since=11"));
+});

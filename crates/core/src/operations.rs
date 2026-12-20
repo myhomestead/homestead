@@ -302,6 +302,8 @@ impl Store {
         );
         let updated = complete_operation_on_tx(&tx, id, None, Some(&err), &now)?;
         tx.commit()?;
+        drop(conn);
+        self.notify_latest_change();
         Ok(updated)
     }
 }

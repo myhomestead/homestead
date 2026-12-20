@@ -150,6 +150,7 @@ pub struct Hub {
     pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
+    changes_tx: tokio::sync::watch::Sender<i64>,
 }
 
 impl Hub {
@@ -172,6 +173,21 @@ impl Hub {
         } else {
             crate::ai::SandboxAiMode::None
         };
+        let initial_seq = store.latest_change().unwrap_or(0);
+        let (changes_tx, _) = tokio::sync::watch::channel(initial_seq);
+        {
+            let tx = changes_tx.clone();
+            store.set_change_observer(std::sync::Arc::new(move |seq| {
+                tx.send_if_modified(|cur| {
+                    if seq > *cur {
+                        *cur = seq;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }));
+        }
         let hub = Hub {
             edition,
             store,
@@ -197,11 +213,17 @@ impl Hub {
             registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
+            changes_tx,
         };
         if hub.has_apps() {
             crate::pages::refresh_all_app_ide_files(&hub);
         }
         Ok(hub)
+    }
+
+    /// Subscribes to real-time `changes.seq` notifications emitted on every committed write.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<i64> {
+        self.changes_tx.subscribe()
     }
 
     pub fn edition(&self) -> homestead_core::Edition {
