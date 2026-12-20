@@ -1388,6 +1388,12 @@ impl Store {
         self.invalidate_group_cache();
         self.invalidate_policy_cache(None);
         self.notify_latest_change();
+        if applied
+            .iter()
+            .any(|a| matches!(a, AppliedChange::SchemaChanged))
+        {
+            self.notify_schema_changed();
+        }
 
         for sha in blobs_to_unlink {
             self.remove_blob_file_if_unreferenced(&sha);

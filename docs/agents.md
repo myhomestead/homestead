@@ -89,6 +89,18 @@ for admin review via `:syncFromDisk`.
 | `sandbox_preview` | Generates a signed preview URL for a sandbox app page |
 | `sandbox_open_share` | Opens a published guest share surface inside a sandbox as a guest |
 
+## Real-Time Push & MCP Resources (`GET /mcp`, `DELETE /mcp`)
+
+`/mcp` implements MCP Streamable HTTP (`2025-06-18` / `2025-03-26`) with real-time server-initiated Server-Sent Events:
+
+- **Sessions (`Mcp-Session-Id`):** `POST /mcp` (`initialize`) returns an `Mcp-Session-Id` header and advertises `resources: { subscribe: true, listChanged: true }`. Call `DELETE /mcp` with `Mcp-Session-Id` to terminate the session and close its SSE stream. Stateless `POST /mcp` calls without `Mcp-Session-Id` remain fully supported.
+- **Live Resource URIs (`resources/templates/list`, `resources/read`, `resources/subscribe`, `resources/unsubscribe`):**
+  - `homebase://collections/{collection}` — collection schema and change notifications for visible records.
+  - `homebase://records/{collection}/{id}` — live record snapshot (Permissions v2 redacted with `is_agent = true`) and update notifications.
+  - `homebase://operations/{id}` — live AEP-151 Operation / proposal status and completion notifications.
+- **Zero-Polling Proposal Wakeup:** Whenever a tool call inside an MCP session returns a pending AEP-151 Operation (`done: false`, waiting for human approval), the session is automatically subscribed to `homebase://operations/{id}`. The instant a human approves or rejects the proposal, `GET /mcp` pushes `notifications/resources/updated` over SSE.
+- **Resumption & Security:** `GET /mcp` supports `Last-Event-ID` cursor resumption, emits `notifications/resources/list_changed` on schema updates, enforces Permissions v2 (`is_agent = true`, including "Hide from AI assistants" grants and field redaction) on every event, and closes immediately if the OAuth/Bearer token is revoked.
+
 ## Building on Homestead as Your Personal Backend
 
 Open **AI & MCP → Personal Backend Kit** (`GET /v1/homestead/backend-prompt`)

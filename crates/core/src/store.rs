@@ -174,6 +174,9 @@ pub struct UndoReport {
 /// Callback invoked with the committed `changes.seq` after every write to `changes`.
 pub type ChangeObserver = Arc<dyn Fn(i64) + Send + Sync>;
 
+/// Callback invoked after any collection schema is created, updated, or deleted.
+pub type SchemaObserver = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// Folder holding uploaded files, by content hash.
@@ -196,6 +199,8 @@ pub struct Store {
     pub(crate) policy_cache: Mutex<HashMap<String, Arc<crate::policy::CompiledCollectionPolicy>>>,
     /// Optional observer notified with the latest `changes.seq` immediately after commit.
     change_observer: Mutex<Option<ChangeObserver>>,
+    /// Optional observer notified immediately after any collection schema mutation commits.
+    schema_observer: Mutex<Option<SchemaObserver>>,
 }
 
 
@@ -331,6 +336,7 @@ impl Store {
             group_cache: Mutex::new(HashMap::new()),
             policy_cache: Mutex::new(HashMap::new()),
             change_observer: Mutex::new(None),
+            schema_observer: Mutex::new(None),
         };
         if !ephemeral_apps {
             store.ensure_apps_on_disk()?;
@@ -503,6 +509,22 @@ impl Store {
         *self.change_observer.lock().expect("change_observer lock") = Some(observer);
     }
 
+    /// Registers a callback invoked immediately after any collection schema mutation commits.
+    pub fn set_schema_observer(&self, observer: SchemaObserver) {
+        *self.schema_observer.lock().expect("schema_observer lock") = Some(observer);
+    }
+
+    pub(crate) fn notify_schema_changed(&self) {
+        let obs = self
+            .schema_observer
+            .lock()
+            .expect("schema_observer lock")
+            .clone();
+        if let Some(cb) = obs {
+            cb();
+        }
+    }
+
     pub(crate) fn notify_change_seq(&self, seq: i64) {
         if seq <= 0 {
             return;
@@ -637,9 +659,11 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        drop(conn);
         for coll in &normalized {
             self.invalidate_policy_cache(Some(&coll.name));
         }
+        self.notify_schema_changed();
         Ok(normalized)
     }
 
@@ -697,7 +721,9 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        drop(conn);
         self.invalidate_policy_cache(Some(&updated.name));
+        self.notify_schema_changed();
         Ok(updated)
     }
 
@@ -787,6 +813,7 @@ impl Store {
         drop(conn);
         self.invalidate_policy_cache(Some(name));
         self.notify_change_seq(last_seq);
+        self.notify_schema_changed();
         Ok(())
     }
 
