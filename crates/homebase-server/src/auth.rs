@@ -126,15 +126,11 @@ pub struct Hub {
     edition: homestead_core::Edition,
     sandbox: Option<String>,
     local_key: Option<String>,
-    #[cfg(feature = "apps")]
-    pub sandboxes: crate::sandboxes::Sandboxes,
     /// Set once the hub is shared, for background work that outlives a request.
     me: std::sync::OnceLock<std::sync::Weak<Hub>>,
     /// Set by `serve::start` so front-door setup/removal can start and stop live.
     runtime_handle: std::sync::OnceLock<(axum::Router, std::path::PathBuf)>,
     pub store: Store,
-    #[cfg(feature = "apps")]
-    pub runtime: crate::runtime::Runtime,
     /// Serializes backup writes + pruning/GC on this hub.
     pub(crate) backup_lock: Mutex<()>,
     limiter: Limiter,
@@ -146,8 +142,6 @@ pub struct Hub {
     pub front_door: crate::frontdoor::FrontDoor,
     pub front_door_policy: crate::frontdoor_policy::PolicyState,
     pub pairings: crate::pairing::DevicePairings,
-    #[cfg(feature = "apps")]
-    pub(crate) registry_cache: Mutex<Option<crate::registry::CachedRegistry>>,
     flat_hosts: std::sync::atomic::AtomicBool,
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
     changes_tx: tokio::sync::watch::Sender<i64>,
@@ -155,7 +149,7 @@ pub struct Hub {
     tools_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) mcp_sessions: crate::mcp::McpSessions,
     pub hooks: std::sync::Arc<crate::hooks_runtime::HookRuntime>,
-    pub(crate) extensions: std::sync::Arc<crate::library::ExtensionRegistry>,
+    pub extensions: std::sync::Arc<crate::library::ExtensionRegistry>,
 }
 
 impl Hub {
@@ -227,19 +221,13 @@ impl Hub {
             limiter: Limiter::default(),
             sandbox: config.sandbox,
             local_key: config.local_key,
-            #[cfg(feature = "apps")]
-            sandboxes: Default::default(),
             me: std::sync::OnceLock::new(),
             runtime_handle: std::sync::OnceLock::new(),
-            #[cfg(feature = "apps")]
-            runtime: crate::runtime::Runtime::default(),
             backup_lock: Mutex::new(()),
             ceremonies: Mutex::new(HashMap::new()),
             front_door: Default::default(),
             front_door_policy: Default::default(),
             pairings: Default::default(),
-            #[cfg(feature = "apps")]
-            registry_cache: Mutex::new(None),
             flat_hosts: Default::default(),
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
             changes_tx,
@@ -249,9 +237,6 @@ impl Hub {
             hooks,
             extensions: std::sync::Arc::new(crate::library::ExtensionRegistry::default()),
         };
-        if hub.has_apps() {
-            crate::pages::refresh_all_app_ide_files(&hub);
-        }
         Ok(hub)
     }
 
@@ -285,9 +270,9 @@ impl Hub {
         self.edition
     }
 
-    /// True when the Homestead app platform is compiled in and active for this edition.
+    /// True when the Homestead app platform capability is enabled on this instance.
     pub fn has_apps(&self) -> bool {
-        cfg!(feature = "apps") && self.edition.has_apps()
+        self.extensions.has_capability("apps")
     }
 
     pub(crate) fn limiter_check(
@@ -397,14 +382,14 @@ pub fn cookie(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Raw bearer or session cookie token carried by `headers`, if any.
-pub(crate) fn raw_token(headers: &HeaderMap) -> Option<&str> {
+pub fn raw_token(headers: &HeaderMap) -> Option<&str> {
     bearer(headers).or_else(|| cookie(headers))
 }
 
 /// The caller of a request that changes something. A bearer token works as
 /// is. A cookie also needs the `X-Homestead-Request` header, which other
 /// sites can't send, so a cookie alone can't be used for cross-site writes.
-pub(crate) fn require(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
+pub fn require(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
     if let Some(token) = bearer(headers) {
         return Ok(hub.store.authenticate(token)?);
     }
@@ -421,7 +406,7 @@ pub(crate) fn require(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiEr
 
 /// The caller of a request that only reads, such as a page load or an image.
 /// The session cookie alone is enough.
-pub(crate) fn require_read(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
+pub fn require_read(hub: &Hub, headers: &HeaderMap) -> Result<Principal, ApiError> {
     if let Some(token) = bearer(headers).or_else(|| cookie(headers)) {
         return Ok(hub.store.authenticate(token)?);
     }
@@ -435,7 +420,7 @@ impl Hub {
     }
 
     /// Records the shared handle; called once by the router.
-    pub(crate) fn set_shared(self: &std::sync::Arc<Self>) {
+    pub fn set_shared(self: &std::sync::Arc<Self>) {
         let _ = self.me.set(std::sync::Arc::downgrade(self));
     }
 
@@ -777,7 +762,7 @@ fn self_or_admin(who: &Principal, person_id: &str) -> Result<(), ApiError> {
     }
 }
 
-fn field<'a>(body: &'a Value, name: &str) -> Result<&'a str, ApiError> {
+pub fn field<'a>(body: &'a Value, name: &str) -> Result<&'a str, ApiError> {
     body.get(name)
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -1944,7 +1929,7 @@ pub async fn delete_app(
     ok_json(json!({}))
 }
 
-fn authorize_page_action(
+pub fn authorize_page_action(
     hub: &Hub,
     who: &Principal,
     id: &str,
@@ -1986,51 +1971,18 @@ pub async fn app_method(
     Path(id_method): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    // An app's own page may run its `from_pages` handlers or publish declared
-    // surfaces for the person signed in; an app itself (or an admin) may sync
-    // its schema; everything else here is for admins.
-    #[cfg_attr(not(feature = "apps"), allow(unused_variables))]
-    let page_person = match (&who, id_method.split_once(':')) {
-        (
-            Principal::App {
-                id: app,
-                person: Some(p),
-                ..
-            },
-            Some((id, "runHandler")),
-        ) if app == id => Some(p.clone()),
-        (_, Some((id, "publishSurface"))) => {
-            authorize_page_action(&hub, &who, id, "publishSurface")?;
-            None
+    if let Some((id, method)) = id_method.split_once(':') {
+        if let Some(res) = hub
+            .extensions
+            .dispatch_app_method(&hub, &who, id, method, &body)
+            .await
+        {
+            return res;
         }
-        _ => {
-            who.require_admin()?;
-            None
-        }
-    };
+    }
+    who.require_admin()?;
     let body = crate::parse_json(&body)?;
     match id_method.split_once(':') {
-        #[cfg(feature = "apps")]
-        Some((id, "runHandler")) => {
-            let handler = field(&body, "handler")?.to_string();
-            let input = body.get("input").cloned().unwrap_or(Value::Null);
-            let (hub2, id2) = (hub.clone(), id.to_string());
-            let mut event = json!({"type": "call", "input": input});
-            if let Some((p, _)) = &page_person {
-                event["person"] = format!("people/{p}").into();
-            }
-            let run = tokio::task::spawn_blocking(move || {
-                crate::runtime::run_handler_as(&hub2, &id2, &handler, event, page_person)
-            })
-            .await
-            .map_err(|e| ApiError(Error::Internal(e.to_string())))??;
-            ok_json(run)
-        }
-        #[cfg(feature = "apps")]
-        Some((_, "publishSurface")) => {
-            let surface = field(&body, "surface")?;
-            ok_json(crate::surfaces::publish_from_app(&hub, &who, surface, &body)?)
-        }
         Some((id, "previewSyncFromDisk")) => ok_json(hub.store.preview_sync_from_disk(id)?),
         Some((id, "syncFromDisk")) => {
             let app = hub.store.sync_from_disk(id, &who.path())?;
@@ -2503,7 +2455,7 @@ pub(crate) fn safe_return_path(path: Option<&str>) -> Result<String, ApiError> {
     }
 }
 
-pub(crate) fn redirect(location: &str) -> ApiResult {
+pub fn redirect(location: &str) -> ApiResult {
     use axum::response::IntoResponse;
     let mut res = axum::http::StatusCode::FOUND.into_response();
     res.headers_mut().insert(
@@ -2522,7 +2474,7 @@ pub(crate) fn redirect(location: &str) -> ApiResult {
     Ok(res)
 }
 
-pub(crate) fn percent_encode(s: &str) -> String {
+pub fn percent_encode(s: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -2536,7 +2488,7 @@ pub(crate) fn percent_encode(s: &str) -> String {
 }
 
 /// True when a request looks like a browser page navigation rather than an API call.
-pub(crate) fn prefers_html_redirect(headers: &HeaderMap) -> bool {
+pub fn prefers_html_redirect(headers: &HeaderMap) -> bool {
     if headers.contains_key(header::AUTHORIZATION) {
         return false;
     }
@@ -2548,7 +2500,7 @@ pub(crate) fn prefers_html_redirect(headers: &HeaderMap) -> bool {
 
 /// Redirects an unauthenticated browser navigation to the Homestead sign-in screen,
 /// returning to `next_path` once the person signs in.
-pub(crate) fn sign_in_redirect(hub: &Hub, next_path: &str) -> ApiResult {
+pub fn sign_in_redirect(hub: &Hub, next_path: &str) -> ApiResult {
     let prefix = hub
         .sandbox
         .as_deref()
@@ -2565,7 +2517,7 @@ pub(crate) fn sign_in_redirect(hub: &Hub, next_path: &str) -> ApiResult {
 /// Over the public front door, routes through `/_homestead/enter?ticket=...&next=...`
 /// so the app origin mints an `HttpOnly; Secure` `__Host-hs_app` gate cookie while
 /// preserving `#homestead_token=...` across the 302 redirect.
-pub(crate) fn app_entry_url(
+pub fn app_entry_url(
     hub: &Hub,
     headers: &HeaderMap,
     app_id: &str,

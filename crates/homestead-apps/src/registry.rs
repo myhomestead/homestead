@@ -23,8 +23,8 @@ use homestead_core::{steward, Error};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::auth::Auth;
-use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
+use homebase_server::auth::Auth;
+use homebase_server::{ok_json, parse_json, ApiError, ApiResult, AppState, Hub};
 
 /// How long a fetched remote registry catalog stays cached in memory.
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -212,7 +212,8 @@ pub(crate) async fn load_catalog(hub: &Hub) -> Result<(Vec<String>, MergedCatalo
     }
 
     {
-        let guard = hub.registry_cache.lock().expect("registry cache lock");
+        let state = crate::homestead_state(hub);
+        let guard = state.registry_cache.lock().expect("registry cache lock");
         if let Some(cached) = guard.as_ref() {
             if cached.fetched_at.elapsed() < CACHE_TTL && cached.sources == sources {
                 return Ok((sources, cached.catalog.clone()));
@@ -240,7 +241,8 @@ pub(crate) async fn load_catalog(hub: &Hub) -> Result<(Vec<String>, MergedCatalo
     .map_err(|e| ApiError(Error::Internal(e.to_string())))?;
 
     if !catalog.offline {
-        let mut guard = hub.registry_cache.lock().expect("registry cache lock");
+        let state = crate::homestead_state(hub);
+        let mut guard = state.registry_cache.lock().expect("registry cache lock");
         *guard = Some(CachedRegistry {
             fetched_at: Instant::now(),
             sources: sources.clone(),
@@ -838,9 +840,9 @@ pub async fn method(
                     manifest.id, entry.id
                 ))));
             }
-            let _ = crate::parse_json(&body)?;
+            let _ = parse_json(&body)?;
             let app = hub.store.install_app(&files, &who.path())?;
-            crate::pages::refresh_app_ide_files(&hub, &app.id);
+            homebase_server::pages::refresh_app_ide_files(&hub, &app.id);
             hub.front_door.names_changed.notify_one();
             hub.store.log_auth(
                 &who.path(),
@@ -869,7 +871,7 @@ pub async fn set_settings(
     body: axum::body::Bytes,
 ) -> ApiResult {
     who.require_admin()?;
-    let val = crate::parse_json(&body)?;
+    let val = parse_json(&body)?;
     let payload: RegistrySettingsPayload = serde_json::from_value(val).map_err(|_| {
         ApiError(Error::invalid(
             "sources must be a list of GitHub owner/repo strings",
@@ -887,7 +889,8 @@ pub async fn set_settings(
     let json_text =
         serde_json::to_string(&cleaned).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
     hub.store.put_setting("registry_sources", &json_text)?;
-    *hub.registry_cache.lock().expect("registry cache lock") = None;
+    let state = crate::homestead_state(&hub);
+    *state.registry_cache.lock().expect("registry cache lock") = None;
     hub.store
         .log_auth(&who.path(), "registry.update_sources", &cleaned.join(","))?;
     ok_json(json!({ "sources": cleaned }))

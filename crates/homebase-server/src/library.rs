@@ -6,13 +6,17 @@
 //! [`LocalAfterChangeHook`], [`LocalActionHandler`], [`McpExtension`])—never
 //! touching private SQLite connections or internal `Hub` fields.
 
-use std::collections::BTreeMap;
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
+use axum::body::Bytes;
+use axum::extract::Request;
 use axum::http::HeaderMap;
+use axum::response::Response;
 use axum::Router;
 use homestead_core::policy::{eval_policy_condition, PolicyEvalContext};
 use homestead_core::{
@@ -28,10 +32,22 @@ use serde_json::{json, Value};
 use crate::proposals::MutationOutcome;
 use crate::{ops, Config, Hub};
 
+/// Return value of a [`RequestInterceptor`]: either short-circuit with a response
+/// or pass the request along to normal Homebase routing.
+pub enum InterceptOutcome {
+    Respond(Response),
+    Continue(Box<Request>),
+}
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type RouterFactory = Arc<dyn Fn(HomebaseHandle) -> Router + Send + Sync>;
 pub type StartupFactory = Arc<dyn Fn(HomebaseHandle) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type SchemaObserverFn = Arc<dyn Fn(HomebaseHandle) + Send + Sync>;
+pub type RequestInterceptor =
+    Arc<dyn Fn(HomebaseHandle, Request) -> BoxFuture<'static, InterceptOutcome> + Send + Sync>;
+pub type BlobAuthorizer = Arc<dyn Fn(&HomebaseHandle, &Principal, &str) -> bool + Send + Sync>;
+pub type AppMethodHandler =
+    Arc<dyn Fn(HomebaseHandle, Principal, String, String, Bytes) -> BoxFuture<'static, Option<crate::ApiResult>> + Send + Sync>;
 
 // ── Public Hook, Action & MCP Extension Traits ──────────────────────────────
 
@@ -63,6 +79,7 @@ pub struct RecordEvent {
     pub collection: String,
     pub record: Resource,
     pub actor: ActorContext,
+    pub principal: Principal,
     pub trigger_depth: u8,
 }
 
@@ -237,8 +254,16 @@ pub trait LocalActionHandler: Send + Sync {
     ) -> BoxFuture<'a, Result<Value>>;
 }
 
-/// Pluggable MCP extension contributing extra tools, resources, and instructions to `/mcp`.
+/// Pluggable MCP extension contributing extra tools, resources, prompts, and instructions to `/mcp`.
 pub trait McpExtension: Send + Sync {
+    fn server_info_override(&self) -> Option<Value> {
+        None
+    }
+
+    fn instructions_override(&self) -> Option<&str> {
+        None
+    }
+
     fn instructions_append(&self) -> Option<&str> {
         None
     }
@@ -269,6 +294,20 @@ pub trait McpExtension: Send + Sync {
     ) -> Option<std::result::Result<(String, String), String>> {
         None
     }
+
+    fn prompts(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn get_prompt(
+        &self,
+        _hb: &HomebaseHandle,
+        _who: &Principal,
+        _name: &str,
+        _args: &Value,
+    ) -> Option<Value> {
+        None
+    }
 }
 
 // ── Internal Extension Registry ─────────────────────────────────────────────
@@ -288,7 +327,7 @@ pub(crate) struct RegisteredLocalAction {
 }
 
 #[derive(Default)]
-pub(crate) struct ExtensionRegistry {
+pub struct ExtensionRegistry {
     capabilities: RwLock<BTreeMap<String, bool>>,
     before_hooks: RwLock<Vec<RegisteredLocalBeforeHook>>,
     after_hooks: RwLock<Vec<Arc<dyn LocalAfterChangeHook>>>,
@@ -296,26 +335,45 @@ pub(crate) struct ExtensionRegistry {
     mcp_extensions: RwLock<Vec<Arc<dyn McpExtension>>>,
     schema_observers: RwLock<Vec<SchemaObserverFn>>,
     router_factories: Mutex<Vec<RouterFactory>>,
+    request_interceptors: RwLock<Vec<RequestInterceptor>>,
+    blob_authorizers: RwLock<Vec<BlobAuthorizer>>,
+    app_method_handlers: RwLock<Vec<AppMethodHandler>>,
     host_fallback: Mutex<Option<RouterFactory>>,
     startup_hooks: Mutex<Vec<StartupFactory>>,
+    states: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
 impl ExtensionRegistry {
-    pub(crate) fn set_capability(&self, key: impl Into<String>, value: bool) {
+    pub fn set_state<T: Send + Sync + 'static>(&self, state: Arc<T>) {
+        self.states
+            .write()
+            .expect("extension states lock")
+            .insert(TypeId::of::<T>(), state);
+    }
+
+    pub fn get_state<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.states
+            .read()
+            .expect("extension states lock")
+            .get(&TypeId::of::<T>())
+            .and_then(|s| Arc::clone(s).downcast::<T>().ok())
+    }
+
+    pub fn set_capability(&self, key: impl Into<String>, value: bool) {
         self.capabilities
             .write()
             .expect("capabilities lock")
             .insert(key.into(), value);
     }
 
-    pub(crate) fn capabilities_snapshot(&self) -> BTreeMap<String, bool> {
+    pub fn capabilities_snapshot(&self) -> BTreeMap<String, bool> {
         self.capabilities
             .read()
             .expect("capabilities lock")
             .clone()
     }
 
-    pub(crate) fn has_capability(&self, key: &str) -> bool {
+    pub fn has_capability(&self, key: &str) -> bool {
         self.capabilities
             .read()
             .expect("capabilities lock")
@@ -345,7 +403,7 @@ impl ExtensionRegistry {
             .collect()
     }
 
-    pub(crate) fn add_after_hook(&self, hook: Arc<dyn LocalAfterChangeHook>) {
+    pub fn add_after_hook(&self, hook: Arc<dyn LocalAfterChangeHook>) {
         self.after_hooks
             .write()
             .expect("after_hooks lock")
@@ -431,7 +489,7 @@ impl ExtensionRegistry {
             .cloned()
     }
 
-    pub(crate) fn add_mcp_extension(&self, ext: Arc<dyn McpExtension>) {
+    pub fn add_mcp_extension(&self, ext: Arc<dyn McpExtension>) {
         self.mcp_extensions
             .write()
             .expect("mcp_extensions lock")
@@ -445,7 +503,7 @@ impl ExtensionRegistry {
             .clone()
     }
 
-    pub(crate) fn add_schema_observer(&self, cb: SchemaObserverFn) {
+    pub fn add_schema_observer(&self, cb: SchemaObserverFn) {
         self.schema_observers
             .write()
             .expect("schema_observers lock")
@@ -469,7 +527,7 @@ impl ExtensionRegistry {
         }
     }
 
-    pub(crate) fn add_router_factory(&self, f: RouterFactory) {
+    pub fn add_router_factory(&self, f: RouterFactory) {
         self.router_factories
             .lock()
             .expect("router_factories lock")
@@ -483,7 +541,86 @@ impl ExtensionRegistry {
             .clone()
     }
 
-    pub(crate) fn set_host_fallback(&self, f: RouterFactory) {
+    pub fn add_request_interceptor(&self, f: RequestInterceptor) {
+        self.request_interceptors
+            .write()
+            .expect("request_interceptors lock")
+            .push(f);
+    }
+
+    pub(crate) fn request_interceptors_snapshot(&self) -> Vec<RequestInterceptor> {
+        self.request_interceptors
+            .read()
+            .expect("request_interceptors lock")
+            .clone()
+    }
+
+    pub fn add_blob_authorizer(&self, f: BlobAuthorizer) {
+        self.blob_authorizers
+            .write()
+            .expect("blob_authorizers lock")
+            .push(f);
+    }
+
+    pub(crate) fn blob_allows_read(&self, hub: &Hub, who: &Principal, blob_path: &str) -> bool {
+        let auths = self
+            .blob_authorizers
+            .read()
+            .expect("blob_authorizers lock")
+            .clone();
+        if auths.is_empty() {
+            return false;
+        }
+        let Some(shared) = hub.shared_arc() else {
+            return false;
+        };
+        let hb = HomebaseHandle { hub: shared };
+        auths.iter().any(|f| f(&hb, who, blob_path))
+    }
+
+    pub fn add_app_method_handler(&self, f: AppMethodHandler) {
+        self.app_method_handlers
+            .write()
+            .expect("app_method_handlers lock")
+            .push(f);
+    }
+
+    pub(crate) async fn dispatch_app_method(
+        &self,
+        hub: &Arc<Hub>,
+        who: &Principal,
+        app_id: &str,
+        method: &str,
+        body: &Bytes,
+    ) -> Option<crate::ApiResult> {
+        let handlers = self
+            .app_method_handlers
+            .read()
+            .expect("app_method_handlers lock")
+            .clone();
+        if handlers.is_empty() {
+            return None;
+        }
+        let hb = HomebaseHandle {
+            hub: Arc::clone(hub),
+        };
+        for h in handlers {
+            if let Some(res) = h(
+                hb.clone(),
+                who.clone(),
+                app_id.to_string(),
+                method.to_string(),
+                body.clone(),
+            )
+            .await
+            {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    pub fn set_host_fallback(&self, f: RouterFactory) {
         *self.host_fallback.lock().expect("host_fallback lock") = Some(f);
     }
 
@@ -494,7 +631,7 @@ impl ExtensionRegistry {
             .clone()
     }
 
-    pub(crate) fn add_startup_hook(&self, f: StartupFactory) {
+    pub fn add_startup_hook(&self, f: StartupFactory) {
         self.startup_hooks
             .lock()
             .expect("startup_hooks lock")
@@ -700,6 +837,9 @@ pub struct HomebaseBuilder {
     mcp_extensions: Vec<Arc<dyn McpExtension>>,
     schema_observers: Vec<SchemaObserverFn>,
     router_factories: Vec<RouterFactory>,
+    request_interceptors: Vec<RequestInterceptor>,
+    blob_authorizers: Vec<BlobAuthorizer>,
+    app_method_handlers: Vec<AppMethodHandler>,
     host_fallback: Option<RouterFactory>,
     startup_hooks: Vec<StartupFactory>,
 }
@@ -786,6 +926,24 @@ impl HomebaseBuilder {
         F: Fn(HomebaseHandle) -> Router + Send + Sync + 'static,
     {
         self.host_fallback = Some(Arc::new(factory));
+        self
+    }
+
+    /// Registers a pre-routing request interceptor (e.g. for custom subdomain or preview host routing).
+    pub fn with_request_interceptor(mut self, interceptor: RequestInterceptor) -> Self {
+        self.request_interceptors.push(interceptor);
+        self
+    }
+
+    /// Registers an additional blob read authorizer (e.g. for published guest surfaces).
+    pub fn with_blob_authorizer(mut self, authorizer: BlobAuthorizer) -> Self {
+        self.blob_authorizers.push(authorizer);
+        self
+    }
+
+    /// Registers a custom `POST /v1/apps/{id}:{method}` extension handler.
+    pub fn with_app_method_handler(mut self, handler: AppMethodHandler) -> Self {
+        self.app_method_handlers.push(handler);
         self
     }
 
@@ -879,6 +1037,15 @@ impl HomebaseBuilder {
         for rf in self.router_factories {
             hub.extensions.add_router_factory(rf);
         }
+        for ri in self.request_interceptors {
+            hub.extensions.add_request_interceptor(ri);
+        }
+        for ba in self.blob_authorizers {
+            hub.extensions.add_blob_authorizer(ba);
+        }
+        for am in self.app_method_handlers {
+            hub.extensions.add_app_method_handler(am);
+        }
         if let Some(hf) = self.host_fallback {
             hub.extensions.set_host_fallback(hf);
         }
@@ -912,6 +1079,9 @@ impl Homebase {
             mcp_extensions: Vec::new(),
             schema_observers: Vec::new(),
             router_factories: Vec::new(),
+            request_interceptors: Vec::new(),
+            blob_authorizers: Vec::new(),
+            app_method_handlers: Vec::new(),
             host_fallback: None,
             startup_hooks: Vec::new(),
         }
@@ -955,6 +1125,11 @@ pub struct HomebaseHandle {
 }
 
 impl HomebaseHandle {
+    #[doc(hidden)]
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.hub
+    }
+
     /// Record CRUD, search, and links (through Permissions v2 + Hooks + Proposals).
     pub fn records(&self) -> RecordsApi<'_> {
         RecordsApi { hub: &self.hub }

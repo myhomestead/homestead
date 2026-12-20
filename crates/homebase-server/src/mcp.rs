@@ -14,11 +14,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "apps")]
-use axum::body::{to_bytes, Body};
 use axum::extract::State;
-#[cfg(feature = "apps")]
-use axum::http::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -27,31 +23,12 @@ use base64::Engine;
 use homestead_core::access::{app_allows_record_verb, RecordVerb};
 use homestead_core::{ids, Access, Error, ListParams, Principal, Resource, Result};
 use serde_json::{json, Value};
-#[cfg(feature = "apps")]
-use tower::ServiceExt;
 
 use crate::auth::{raw_token, require};
-#[cfg(feature = "apps")]
-use crate::sandboxes;
 use crate::sync::MpscEventStream;
 use crate::{ops, AppState, Hub};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
-const DOCS: &str = include_str!("../../../docs/apps.md");
-const GUIDE: &str = include_str!("../../../docs/building.md");
-
-pub(crate) const INSTRUCTIONS: &str = "This is a Homestead: a private household data server and personal backend kept at home. \
-Homestead has only `people` and `blobs` built in — apps declare their own schemas (`collections`) and \
-can collaborate across shared collections, `ext.<app>` namespaces, and reactive triggers (`triggers` + `homestead.links`). \
-You can act in two modes depending on the permissions granted to your connection: \
-(1) **Household Assistant**: use `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
-to answer questions from the household's real records; use `create_record` / `update_record` on collections \
-where direct write was granted. \
-(2) **App Builder**: call `read_docs`, `describe_homestead`, and `list_schemas`; start from the closest `get_example` \
-(or inspect existing/registry apps with `get_app_files`, `list_registry_apps`, and `get_registry_app_files`). \
-The build loop: `create_sandbox`, `sandbox_install`, iterate with `sandbox_patch_files`, prove it works with \
-`sandbox_run_handler`, `sandbox_call`, `sandbox_preview`, and `sandbox_open_share`, and run \
-`validate_app` until there are no unexpected warnings. Ask for the fewest permissions that work.";
 
 pub(crate) const HOMEBASE_INSTRUCTIONS: &str = "This is a Homebase: an AEP-compliant single-binary personal backend kept at home. \
 Use `describe_homebase`, `list_schemas`, `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
@@ -222,272 +199,6 @@ pub(crate) fn homebase_tools() -> Value {
     }
     list
 }
-
-pub(crate) fn tools() -> Value {
-    let files = json!({
-        "type": "object",
-        "description": "Bundle files by path, as UTF-8 text. Must include manifest.json.",
-        "additionalProperties": {"type": "string"}
-    });
-    let binary = json!({
-        "type": "object",
-        "description": "Optional binary files by path, base64-encoded (images, fonts).",
-        "additionalProperties": {"type": "string"}
-    });
-    let read_only = json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-    });
-    let local_write = json!({
-        "readOnlyHint": false,
-        "destructiveHint": false,
-        "openWorldHint": false
-    });
-    let mut list = json!([
-        {"name": "read_docs",
-         "description": "Read this first. topic \"guide\" (default): how to build a Homestead app, the rules that get proposals approved, common patterns and a checklist. topic \"reference\": the full manifest, handler, page SDK, sharing and API reference.",
-         "inputSchema": {"type": "object", "properties": {
-            "topic": {"type": "string", "enum": ["guide", "reference"]}}}},
-        {"name": "get_example",
-         "description": "A complete, working example app to start from: documents, grocery-list, people, receipts, or recipes. Without a name, lists them.",
-         "inputSchema": {"type": "object", "properties": {
-            "name": {"type": "string", "enum": ["documents", "grocery-list", "people", "receipts", "recipes"]}}}},
-        {"name": "describe_homestead",
-         "description": "This Homestead's registered collections (people plus app-defined schemas) and installed apps with their permissions, extension namespaces, handlers and surfaces.",
-         "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "list_schemas",
-         "description": "List all registered household collections and their field schemas.",
-         "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "search_records",
-         "description": "Full-text search (FTS5) across all household collections you have permission to read. Returns matching paths, titles, snippets, and update times.",
-         "inputSchema": {"type": "object", "required": ["query"], "properties": {
-            "query": {"type": "string", "description": "Search keywords or phrase"},
-            "collection": {"type": "string", "description": "Optional single collection (or comma-separated list) to narrow search"},
-            "limit": {"type": "integer", "description": "Maximum results to return (default 25, max 100)"}}}},
-        {"name": "get_record",
-         "description": "Fetch a single household record by path (e.g. recipes/rc123) along with its cross-collection links.",
-         "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Record path, e.g. recipes/rc123"}}}},
-        {"name": "read_blob",
-         "description": "Read a file blob (requires blobs:read). Returns UTF-8 text for text/JSON/markdown files, bounded base64 data for images, or metadata for binary files.",
-         "inputSchema": {"type": "object", "required": ["blob"], "properties": {
-            "blob": {"type": "string", "description": "Blob id or path, e.g. blobs/bl123"},
-            "max_chars": {"type": "integer", "description": "Max text characters to return (default 16000, max 64000)"}}}},
-        {"name": "list_links",
-         "description": "List typed cross-collection links touching a record path (filtered to records you may read).",
-         "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Record path, e.g. documents/dc123"},
-            "rel": {"type": "string", "description": "Optional relationship name filter"},
-            "direction": {"type": "string", "enum": ["both", "from", "to"]}}}},
-        {"name": "create_record",
-         "description": "Create a real household record directly in a collection where you have direct write permission (all writes are audited with 1-click Undo).",
-         "inputSchema": {"type": "object", "required": ["collection", "body"], "properties": {
-            "collection": {"type": "string"},
-            "id": {"type": "string", "description": "Optional lowercase record id"},
-            "body": {"type": "object", "description": "Record fields matching the collection schema"}}}},
-        {"name": "update_record",
-         "description": "Update a real household record via JSON Merge Patch (returns the updated record or an AEP-151 Operation if human approval is required).",
-         "inputSchema": {"type": "object", "required": ["path", "patch"], "properties": {
-            "path": {"type": "string", "description": "Record path, e.g. grocery_items/gr123"},
-            "patch": {"type": "object", "description": "Fields to merge or null to clear"},
-            "if_match": {"type": "string", "description": "Optional ETag for optimistic concurrency"}}}},
-        {"name": "delete_record",
-         "description": "Soft-delete a record (returns the record or an AEP-151 Operation if human approval is required).",
-         "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Record path, e.g. grocery_items/gr123"},
-            "if_match": {"type": "string", "description": "Optional ETag for optimistic concurrency"}}}},
-        {"name": "propose_changes",
-         "description": "Submit an atomic multi-op Proposal (1..=100 record, link, schema, or blob changes; supports $ref:N intra-batch links). Returns an AEP-151 Operation (done: false) awaiting human review.",
-         "inputSchema": {"type": "object", "required": ["changes"], "properties": {
-            "title": {"type": "string"},
-            "reason": {"type": "string"},
-            "derived_from": {"type": "array", "items": {"type": "string"}},
-            "changes": {"type": "array", "items": {"type": "object"}}}}},
-        {"name": "list_operations",
-         "description": "List your AEP-151 Long-Running Operations (optionally filtered by done=false|true).",
-         "inputSchema": {"type": "object", "properties": {
-            "done": {"type": "boolean"},
-            "max_page_size": {"type": "integer"}}}},
-        {"name": "get_operation",
-         "description": "Inspect the current state of an AEP-151 Operation (done, response, or error).",
-         "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}},
-        {"name": "cancel_operation",
-         "description": "Cancel an in-progress Operation and withdraw its linked Proposal.",
-         "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Operation path or id, e.g. operations/op123"}}}},
-        {"name": "list_records",
-         "description": "List real records in a collection you have permission to read (supports CEL filter and order_by).",
-         "inputSchema": {"type": "object", "required": ["collection"], "properties": {
-            "collection": {"type": "string"}, "filter": {"type": "string", "description": "CEL filter expression, e.g. title == \"Milk\""},
-            "order_by": {"type": "string"}, "max_page_size": {"type": "integer"}}}},
-        {"name": "list_groups",
-         "description": "List subject groups (people, apps/agents, and nested groups) used in ownership and CEL policies.",
-         "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "list_grants",
-         "description": "List active per-record, per-collection, or per-blob grants visible to you.",
-         "inputSchema": {"type": "object", "properties": {
-            "subject": {"type": "string"},
-            "resource": {"type": "string"},
-            "effect": {"type": "string", "enum": ["allow", "require_proposal", "deny"]}}}},
-        {"name": "create_grant",
-         "description": "Create an allow, require_proposal, or deny grant on a record, collection, or blob (requires grants:manage for apps/agents and obeys anti-escalation).",
-         "inputSchema": {"type": "object", "required": ["subject", "resource"], "properties": {
-            "subject": {"type": "string"},
-            "resource": {"type": "string"},
-            "verbs": {"type": "array", "items": {"type": "string"}},
-            "effect": {"type": "string", "enum": ["allow", "require_proposal", "deny"]},
-            "fields": {"type": "array", "items": {"type": "string"}},
-            "condition": {"type": "string"},
-            "expire_time": {"type": "string"}}}},
-        {"name": "revoke_grant",
-         "description": "Revoke an existing grant by id or path (grants/<id>).",
-         "inputSchema": {"type": "object", "required": ["path"], "properties": {
-            "path": {"type": "string", "description": "Grant path or id, e.g. grants/gr123"}}}},
-        {"name": "explain_policy",
-         "description": "Dry-run policy simulator (admin only) returning effective decision, redacted_fields, sql_pushdown, and rule trace.",
-         "inputSchema": {"type": "object", "required": ["actor", "verb", "resource"], "properties": {
-            "actor": {"type": "string", "description": "Actor path, e.g. people/sam or apps/claude"},
-            "verb": {"type": "string", "enum": ["read", "create", "update", "extend", "delete"]},
-            "resource": {"type": "string", "description": "Record path (notes/n1) or collection (notes)"},
-            "input": {"type": "object"}}}}
-    ]);
-    let builder_tools = json!([
-        {"name": "validate_app",
-         "description": "Check a bundle against the real Homestead without changing anything. Returns the plain-language permission list, collection impact, and steward notes an admin would see.",
-         "inputSchema": {"type": "object", "required": ["files"], "properties": {"files": files, "binary_files": binary}}},
-        {"name": "create_sandbox",
-         "description": "Make a throwaway Homestead with sample data for people and registered collections. Returns its id. Lasts 2 hours after last use.",
-         "inputSchema": {"type": "object", "properties": {
-            "copy_apps": {"type": "boolean", "description": "Install the real Homestead's apps (code only). Default true."},
-            "sample_data": {"type": "boolean", "description": "Default true."},
-            "ai_mode": {"type": "string", "enum": ["stub", "live"], "description": "AI mode inside the sandbox: \"stub\" (default, offline deterministic) or \"live\" (capped at 5 calls)."}}}},
-        {"name": "get_app_files",
-         "description": "Read an installed app's manifest and bundle files (UTF-8 text files and base64 binary files). Pass sandbox to read an app from a sandbox instead of the real Homestead.",
-         "inputSchema": {"type": "object", "required": ["app"], "properties": {
-            "app": {"type": "string", "description": "App id (e.g. grocery-list or apps/grocery-list)."},
-            "sandbox": {"type": "string", "description": "Optional sandbox id to read the app bundle from instead of the real Homestead."}}}},
-        {"name": "list_registry_apps",
-         "description": "List apps available in the configured GitHub App Registries (with offline built-in fallback), including id, display_name, summary, category, collections, and version.",
-         "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "get_registry_app_files",
-         "description": "Download and SHA-256 verify a web app bundle from the configured GitHub App Registry (or built-in fallback) so you can inspect or remix it.",
-         "inputSchema": {"type": "object", "required": ["id"], "properties": {
-            "id": {"type": "string", "description": "Registry app id."}}}},
-        {"name": "sandbox_install",
-         "description": "Install or upgrade an app in a sandbox. Bump the version for each new install.",
-         "inputSchema": {"type": "object", "required": ["sandbox", "files"], "properties": {
-            "sandbox": {"type": "string"}, "files": files, "binary_files": binary}}},
-        {"name": "sandbox_patch_files",
-         "description": "Incrementally update or delete specific files of an app already installed in a sandbox, auto-bumping the patch version in manifest.json when needed, and reinstall it.",
-         "inputSchema": {"type": "object", "required": ["sandbox", "app"], "properties": {
-            "sandbox": {"type": "string"},
-            "app": {"type": "string", "description": "Installed app id inside the sandbox."},
-            "files": {"type": "object", "description": "Text files to add or replace by path.", "additionalProperties": {"type": "string"}},
-            "binary_files": binary,
-            "delete": {"type": "array", "items": {"type": "string"}, "description": "File paths to remove from the bundle."},
-            "bump_version": {"type": "boolean", "description": "Automatically bump the semver patch version in manifest.json if not already raised (default true)."}}}},
-        {"name": "sandbox_run_handler",
-         "description": "Run one of an installed app's handlers in a sandbox and get its result, logs or error.",
-         "inputSchema": {"type": "object", "required": ["sandbox", "app", "handler"], "properties": {
-            "sandbox": {"type": "string"}, "app": {"type": "string"}, "handler": {"type": "string"},
-            "input": {"description": "Passed as event.input."}}}},
-        {"name": "sandbox_call",
-         "description": "Call the sandbox's HTTP API as its admin, e.g. GET types, GET people, GET apps/{id}/runs, GET shares.",
-         "inputSchema": {"type": "object", "required": ["sandbox", "method", "path"], "properties": {
-            "sandbox": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST", "PATCH", "DELETE"]},
-            "path": {"type": "string", "description": "After /v1/, e.g. types or people?order_by=display_name"},
-            "body": {},
-            "as": {"type": "string", "description": "Act as one of the sandbox's people, e.g. people/sam (a member) or people/june (a guest). Default: the sandbox admin."},
-            "headers": {"type": "object", "description": "Extra headers, such as If-Match or X-Homestead-Schema-Version", "additionalProperties": {"type": "string"}}}}},
-        {"name": "sandbox_open_share",
-         "description": "A link that opens a shared page in the sandbox as a guest would see it, signed in as that guest.",
-         "inputSchema": {"type": "object", "required": ["sandbox", "share", "person"], "properties": {
-            "sandbox": {"type": "string"}, "share": {"type": "string", "description": "shares/<id>"},
-            "person": {"type": "string", "description": "A person it's shared with, e.g. people/june"}}}},
-        {"name": "sandbox_preview",
-         "description": "Fetch one of an app's pages from the sandbox (raw, no JavaScript run), plus a link that opens it in a browser already signed in, with the page's API calls going to the sandbox.",
-         "inputSchema": {"type": "object", "required": ["sandbox", "app"], "properties": {
-            "sandbox": {"type": "string"}, "app": {"type": "string"}, "path": {"type": "string", "description": "Default: the entry page."},
-            "as": {"type": "string", "description": "Optional sandbox person for the signed preview link, e.g. people/sandbox-admin (default), people/sam (member), or people/june (guest)."}}}}
-    ]);
-    if let Some(items) = list.as_array_mut() {
-        if let Some(extra) = builder_tools.as_array() {
-            items.extend(extra.iter().cloned());
-        }
-    }
-    if let Some(items) = list.as_array_mut() {
-        for item in items {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let is_read_only = matches!(
-                name,
-                "read_docs"
-                    | "get_example"
-                    | "describe_homestead"
-                    | "list_schemas"
-                    | "search_records"
-                    | "get_record"
-                    | "read_blob"
-                    | "list_links"
-                    | "list_records"
-                    | "list_operations"
-                    | "get_operation"
-                    | "list_groups"
-                    | "list_grants"
-                    | "explain_policy"
-                    | "validate_app"
-                    | "get_app_files"
-                    | "list_registry_apps"
-                    | "get_registry_app_files"
-            );
-            item["annotations"] = if is_read_only {
-                read_only.clone()
-            } else {
-                local_write.clone()
-            };
-        }
-    }
-    list
-}
-
-/// Canonical list of MCP tool names served by Homestead, used by local harness
-/// runners to distinguish Homestead MCP tool calls from host FS/shell actions.
-pub const TOOL_NAMES: &[&str] = &[
-    "read_docs",
-    "get_example",
-    "describe_homestead",
-    "list_schemas",
-    "search_records",
-    "get_record",
-    "read_blob",
-    "list_links",
-    "create_record",
-    "update_record",
-    "delete_record",
-    "propose_changes",
-    "list_operations",
-    "get_operation",
-    "cancel_operation",
-    "list_records",
-    "list_groups",
-    "list_grants",
-    "create_grant",
-    "revoke_grant",
-    "explain_policy",
-    "validate_app",
-    "get_app_files",
-    "list_registry_apps",
-    "get_registry_app_files",
-    "create_sandbox",
-    "sandbox_install",
-    "sandbox_patch_files",
-    "sandbox_run_handler",
-    "sandbox_call",
-    "sandbox_open_share",
-    "sandbox_preview",
-];
 
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const MCP_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1247,19 +958,22 @@ pub async fn handle(
             proto = version;
             let sid = hub.mcp_sessions.create(&who.path());
             out_session = Some(sid);
-            let (server_info, instructions) = if hub.has_apps() {
-                (
-                    json!({"name": "homestead", "title": "Homestead", "version": env!("CARGO_PKG_VERSION")}),
-                    INSTRUCTIONS,
-                )
-            } else {
-                (
-                    json!({"name": "homebase", "title": "Homebase", "version": env!("CARGO_PKG_VERSION")}),
-                    HOMEBASE_INSTRUCTIONS,
-                )
-            };
-            let mut instructions = instructions.to_string();
-            for ext in hub.extensions.mcp_extensions_snapshot() {
+            let exts = hub.extensions.mcp_extensions_snapshot();
+            let mut server_info = json!({
+                "name": "homebase",
+                "title": "Homebase",
+                "version": env!("CARGO_PKG_VERSION")
+            });
+            let mut instructions = HOMEBASE_INSTRUCTIONS.to_string();
+            for ext in &exts {
+                if let Some(info) = ext.server_info_override() {
+                    server_info = info;
+                }
+                if let Some(ovr) = ext.instructions_override() {
+                    instructions = ovr.to_string();
+                }
+            }
+            for ext in &exts {
                 if let Some(extra) = ext.instructions_append() {
                     if !extra.trim().is_empty() {
                         instructions.push_str("\n\n");
@@ -1283,11 +997,7 @@ pub async fn handle(
         }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let mut tools_list = if hub.has_apps() {
-                tools()
-            } else {
-                homebase_tools()
-            };
+            let mut tools_list = homebase_tools();
             if let Some(arr) = tools_list.as_array_mut() {
                 if let Ok(actions) = hub.store.list_mcp_actions() {
                     for action in actions {
@@ -1376,11 +1086,24 @@ pub async fn handle(
                 }
             }
         }
-        "prompts/list" => rpc_ok(id, json!({"prompts": prompts()})),
+        "prompts/list" => {
+            let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+            let mut all_prompts = Vec::new();
+            for ext in hub.extensions.mcp_extensions_snapshot() {
+                all_prompts.extend(ext.prompts(&hb, &who));
+            }
+            rpc_ok(id, json!({"prompts": all_prompts}))
+        }
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match prompt(name, &args) {
+            let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+            let found = hub
+                .extensions
+                .mcp_extensions_snapshot()
+                .into_iter()
+                .find_map(|ext| ext.get_prompt(&hb, &who, name, &args));
+            match found {
                 Some(p) => rpc_ok(id, p),
                 None => rpc_err(id, -32602, &format!("no prompt {name}")),
             }
@@ -1433,30 +1156,7 @@ fn s<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::invalid(format!("{name} is required")))
 }
 
-/// Text files plus optional base64 files, as the API's bundle format.
-#[cfg(feature = "apps")]
-fn bundle_body(args: &Value) -> Result<Value> {
-    let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-    let mut files = serde_json::Map::new();
-    let text = args
-        .get("files")
-        .and_then(Value::as_object)
-        .ok_or_else(|| Error::invalid("files is required: {\"manifest.json\": \"...\"}"))?;
-    for (path, content) in text {
-        let c = content
-            .as_str()
-            .ok_or_else(|| Error::invalid(format!("{path} must be text")))?;
-        files.insert(path.clone(), enc(c.as_bytes()).into());
-    }
-    if let Some(bin) = args.get("binary_files").and_then(Value::as_object) {
-        for (path, content) in bin {
-            files.insert(path.clone(), content.clone());
-        }
-    }
-    Ok(json!({"files": files}))
-}
-
-fn require_scope(who: &Principal, scope: &str) -> Result<()> {
+pub fn require_scope(who: &Principal, scope: &str) -> Result<()> {
     let ok = who.is_admin()
         || matches!(who, Principal::App { scopes, .. } if scopes.iter().any(|s| s == scope));
     if ok {
@@ -1468,200 +1168,8 @@ fn require_scope(who: &Principal, scope: &str) -> Result<()> {
     }
 }
 
-/// Sends a request to a sandbox's API as its admin.
-#[cfg(feature = "apps")]
-async fn sandbox_request(
-    hub: &Hub,
-    who: &Principal,
-    sandbox: &str,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> Result<(u16, Value)> {
-    sandbox_request_as(
-        hub,
-        who,
-        sandbox,
-        method,
-        path,
-        body,
-        None,
-        &serde_json::Map::new(),
-    )
-    .await
-}
-
-/// Like `sandbox_request`, optionally as one of the sandbox's people
-/// (`people/sam`) and with extra headers such as `If-Match`.
-#[cfg(feature = "apps")]
-#[allow(clippy::too_many_arguments)]
-async fn sandbox_request_as(
-    hub: &Hub,
-    who: &Principal,
-    sandbox: &str,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-    person: Option<&str>,
-    extra: &serde_json::Map<String, Value>,
-) -> Result<(u16, Value)> {
-    let (router, admin_token) = hub.sandboxes.open_for(sandbox, who).map_err(|e| e.0)?;
-    let token = match person {
-        None | Some("admin") | Some("people/sandbox-admin") => admin_token,
-        Some(p) => {
-            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
-            child.store.start_session(p, Some("agent test"))?.token
-        }
-    };
-    let path = path.trim_start_matches('/').trim_start_matches("v1/");
-    let mut req = Request::builder()
-        .method(method)
-        .uri(format!("/v1/{path}"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"));
-    for (k, v) in extra {
-        if let Some(v) = v.as_str() {
-            let k = k.to_ascii_lowercase();
-            if k != "authorization" && k != "host" {
-                req = req.header(k, v);
-            }
-        }
-    }
-    let body = match body {
-        Some(b) if !b.is_null() => {
-            req = req.header(header::CONTENT_TYPE, "application/json");
-            Body::from(b.to_string())
-        }
-        _ => Body::empty(),
-    };
-    let req = req.body(body).map_err(|e| Error::invalid(e.to_string()))?;
-    let res = match router.oneshot(req).await {
-        Ok(r) => r,
-        Err(never) => match never {},
-    };
-    let status = res.status().as_u16();
-    let bytes = to_bytes(res.into_body(), 10 * 1024 * 1024)
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))?;
-    let value = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-    Ok((status, value))
-}
-
 pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
-    if !hub.has_apps()
-        && matches!(
-            name,
-            "read_docs"
-                | "get_example"
-                | "describe_homestead"
-                | "validate_app"
-                | "create_sandbox"
-                | "sandbox_install"
-                | "sandbox_patch_files"
-                | "sandbox_run_handler"
-                | "sandbox_call"
-                | "sandbox_open_share"
-                | "sandbox_preview"
-                | "get_app_files"
-                | "list_registry_apps"
-                | "get_registry_app_files"
-        )
-    {
-        return Err(Error::NotFound(format!(
-            "tool \"{name}\" is only available in Homestead app platform edition"
-        )));
-    }
     match name {
-        "read_docs" => Ok(Value::String(
-            match args.get("topic").and_then(Value::as_str) {
-                Some("reference") => DOCS,
-                _ => GUIDE,
-            }
-            .to_string(),
-        )),
-        "get_example" => match args.get("name").and_then(Value::as_str) {
-            None => Ok(json!({
-                "examples": example_names(),
-            })),
-            Some(name) => {
-                let files: serde_json::Map<String, Value> = crate::examples::EXAMPLES
-                    .iter()
-                    .filter(|(app, _, _)| *app == name)
-                    .map(|(_, path, text)| (path.to_string(), Value::String(text.to_string())))
-                    .collect();
-                if files.is_empty() {
-                    return Err(Error::NotFound(format!("no example called {name}")));
-                }
-                Ok(json!({"name": name, "files": files,
-                    "note": "Change the id, display_name and description before installing your own version."}))
-            }
-        },
-        "describe_homestead" => {
-            let has_schema_read = require_scope(who, "schema:read").is_ok();
-            let all_collections = hub.store.collections()?;
-            let collections: Vec<_> = if has_schema_read {
-                all_collections
-            } else {
-                let readable: Vec<_> = all_collections
-                    .into_iter()
-                    .filter(|c| who.can(Access::Read, &c.name))
-                    .collect();
-                if readable.is_empty() {
-                    return Err(Error::PermissionDenied(
-                        "this token needs schema:read or collection read access".into(),
-                    ));
-                }
-                readable
-            };
-            let apps: Vec<Value> = if has_schema_read {
-                hub.store
-                    .installed_manifests()?
-                    .into_iter()
-                    .map(|m| {
-                        let disk = hub.store.app_disk_status(&m.id).ok();
-                        json!({
-                            "id": m.id,
-                            "display_name": m.display_name,
-                            "version": m.version,
-                            "schema_version": m.schema_version,
-                            "collections": m.collections,
-                            "permissions": m.permissions,
-                            "extensions": m.namespaces(),
-                            "handlers": m.handlers,
-                            "surfaces": m.surfaces,
-                            "disk_path": disk.as_ref().map(|d| d.disk_path.clone()),
-                            "modified_on_disk": disk.as_ref().map(|d| d.modified_on_disk).unwrap_or(false),
-                            "manifest_changed": disk.as_ref().map(|d| d.manifest_changed).unwrap_or(false),
-                        })
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let permissions: Vec<Value> = collections
-                .iter()
-                .map(|c| {
-                    json!({
-                        "collection": c.name,
-                        "can_read": who.can(Access::Read, &c.name),
-                        "can_write": who.can(Access::Write, &c.name),
-                    })
-                })
-                .collect();
-            Ok(json!({
-                "homestead": hub.store.setting("homestead_name")?,
-                "workspace_dir": hub.store.workspace_dir().to_string_lossy(),
-                "apps_dir": hub.store.apps_dir().to_string_lossy(),
-                "collections": collections,
-                "core_types": collections,
-                "permissions": permissions,
-                "can_read_blobs": who.can(Access::Read, "blobs"),
-                "can_build": has_schema_read,
-                "service_scopes": homestead_core::auth::SERVICE_SCOPES,
-                "installed_apps": apps,
-                "you": who.path(),
-            }))
-        }
         "describe_homebase" => {
             let collections = hub.store.collections_for_edition(hub.edition())?;
             let permissions: Vec<Value> = collections
@@ -2193,340 +1701,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             let res = hub.store.explain_policy(&req)?;
             serde_json::to_value(res).map_err(|e| Error::Internal(e.to_string()))
         }
-        #[cfg(feature = "apps")]
-        "validate_app" => {
-            require_scope(who, "schema:read")?;
-            let files = homestead_core::app::decode_files(&bundle_body(args)?)?;
-            serde_json::to_value(hub.store.preview_install(&files)?)
-                .map_err(|e| Error::Internal(e.to_string()))
-        }
-        #[cfg(feature = "apps")]
-        "create_sandbox" => {
-            let copy = args
-                .get("copy_apps")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let sample = args
-                .get("sample_data")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let ai_mode = match args.get("ai_mode") {
-                None | Some(Value::Null) => "stub",
-                Some(v) => v
-                    .as_str()
-                    .ok_or_else(|| Error::invalid("ai_mode must be \"stub\" or \"live\""))?,
-            };
-            let mut out = sandboxes::make(hub, who, copy, sample, ai_mode).map_err(|e| e.0)?;
-            if let Some(o) = out.as_object_mut() {
-                // Tools act in the sandbox for you; the token stays here.
-                o.remove("token");
-            }
-            Ok(out)
-        }
-        #[cfg(feature = "apps")]
-        "sandbox_install" => {
-            let sandbox = s(args, "sandbox")?;
-            let (status, body) = sandbox_request(
-                hub,
-                who,
-                sandbox,
-                "POST",
-                "apps:install",
-                Some(bundle_body(args)?),
-            )
-            .await?;
-            if status != 200 {
-                return Err(Error::invalid(format!(
-                    "install failed: {}",
-                    body["detail"].as_str().unwrap_or(&body.to_string())
-                )));
-            }
-            let app = body["id"].as_str().unwrap_or_default().to_string();
-            let mut out = json!({"installed": body});
-            if let Ok(url) = signed_preview(hub, who, sandbox, &app, "/") {
-                out["preview_url"] = url.into();
-            }
-            Ok(out)
-        }
-        #[cfg(feature = "apps")]
-        "get_app_files" => {
-            require_scope(who, "schema:read")?;
-            let raw_app = s(args, "app")?;
-            let app_id = raw_app.strip_prefix("apps/").unwrap_or(raw_app).trim();
-            let (files, manifest) = if let Some(sb) = args
-                .get("sandbox")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
-                let child = hub.sandboxes.hub_for(sb, who).map_err(|e| e.0)?;
-                (child.store.app_bundle(app_id)?, child.store.manifest(app_id)?)
-            } else {
-                (hub.store.app_bundle(app_id)?, hub.store.manifest(app_id)?)
-            };
-            let (text_files, binary_files) = encode_bundle_files(&files);
-            let mut out = json!({
-                "id": app_id,
-                "version": manifest.as_ref().map(|m| m.version.clone()),
-                "manifest": manifest,
-                "files": text_files,
-            });
-            if !binary_files.is_empty() {
-                out["binary_files"] = Value::Object(binary_files);
-            }
-            Ok(out)
-        }
-        #[cfg(feature = "apps")]
-        "list_registry_apps" => {
-            require_scope(who, "schema:read")?;
-            let (sources, catalog) = crate::registry::load_catalog(hub)
-                .await
-                .map_err(|e| e.0)?;
-            let apps: Vec<Value> = catalog
-                .apps
-                .into_iter()
-                .map(|item| {
-                    let e = item.entry;
-                    json!({
-                        "id": e.id,
-                        "display_name": e.display_name,
-                        "kind": e.kind,
-                        "summary": e.summary,
-                        "category": e.category,
-                        "tags": e.tags,
-                        "collections": e.collections,
-                        "version": e.version,
-                        "author": e.author,
-                        "registry_source": item.registry_source,
-                    })
-                })
-                .collect();
-            Ok(json!({
-                "sources": sources,
-                "offline": catalog.offline,
-                "apps": apps,
-            }))
-        }
-        #[cfg(feature = "apps")]
-        "get_registry_app_files" => {
-            require_scope(who, "schema:read")?;
-            let id = s(args, "id")?;
-            let (entry, files, manifest) = crate::registry::load_verified_bundle(hub, id)
-                .await
-                .map_err(|e| e.0)?;
-            let (text_files, binary_files) = encode_bundle_files(&files);
-            let mut out = json!({
-                "entry": entry,
-                "manifest": manifest,
-                "files": text_files,
-            });
-            if !binary_files.is_empty() {
-                out["binary_files"] = Value::Object(binary_files);
-            }
-            Ok(out)
-        }
-        #[cfg(feature = "apps")]
-        "sandbox_patch_files" => {
-            let sandbox = s(args, "sandbox")?;
-            let raw_app = s(args, "app")?;
-            let app_id = raw_app.strip_prefix("apps/").unwrap_or(raw_app).trim();
-            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
-            let mut bundle = child.store.app_bundle(app_id)?;
-            let old_version = child
-                .store
-                .manifest(app_id)?
-                .map(|m| m.version)
-                .unwrap_or_else(|| "0.1.0".into());
-
-            if let Some(deletes) = args.get("delete").and_then(Value::as_array) {
-                for p in deletes {
-                    let path = p
-                        .as_str()
-                        .ok_or_else(|| Error::invalid("delete entries must be strings"))?;
-                    bundle.remove(path);
-                }
-            }
-            if let Some(map) = args.get("files").and_then(Value::as_object) {
-                for (k, v) in map {
-                    let text = v
-                        .as_str()
-                        .ok_or_else(|| Error::invalid(format!("files.{k} must be a string")))?;
-                    bundle.insert(k.clone(), text.as_bytes().to_vec());
-                }
-            }
-            if let Some(map) = args.get("binary_files").and_then(Value::as_object) {
-                for (k, v) in map {
-                    let b64 = v.as_str().ok_or_else(|| {
-                        Error::invalid(format!("binary_files.{k} must be base64"))
-                    })?;
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(b64)
-                        .map_err(|_| {
-                            Error::invalid(format!("binary_files.{k} isn't valid base64"))
-                        })?;
-                    bundle.insert(k.clone(), bytes);
-                }
-            }
-
-            let bump = args
-                .get("bump_version")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if bump {
-                if let Some(manifest_bytes) = bundle.get("manifest.json") {
-                    if let Ok(mut manifest_json) = serde_json::from_slice::<Value>(manifest_bytes) {
-                        let new_ver = manifest_json
-                            .get("version")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&old_version);
-                        if homestead_core::app::version_key(new_ver)
-                            <= homestead_core::app::version_key(&old_version)
-                        {
-                            manifest_json["version"] = json!(bump_semver_patch(&old_version));
-                            let pretty = serde_json::to_vec_pretty(&manifest_json)
-                                .map_err(|e| Error::Internal(e.to_string()))?;
-                            bundle.insert("manifest.json".into(), pretty);
-                        }
-                    }
-                }
-            }
-
-            let mut encoded = serde_json::Map::new();
-            for (k, bytes) in &bundle {
-                encoded.insert(
-                    k.clone(),
-                    json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
-                );
-            }
-            let body = json!({ "files": encoded });
-            let (_, mut out) = sandbox_request(
-                hub,
-                who,
-                sandbox,
-                "POST",
-                "apps:install",
-                Some(body),
-            )
-            .await?;
-            let installed_id = out
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or(app_id)
-                .to_string();
-            if let Ok(url) = signed_preview_as(hub, who, sandbox, &installed_id, "/", None) {
-                out["preview_url"] = url.into();
-            }
-            Ok(out)
-        }
-        #[cfg(feature = "apps")]
-        "sandbox_run_handler" => {
-            let sandbox = s(args, "sandbox")?;
-            let body = json!({"handler": s(args, "handler")?, "input": args.get("input").cloned().unwrap_or(Value::Null)});
-            let (_, run) = sandbox_request(
-                hub,
-                who,
-                sandbox,
-                "POST",
-                &format!("apps/{}:runHandler", s(args, "app")?),
-                Some(body),
-            )
-            .await?;
-            Ok(run)
-        }
-        #[cfg(feature = "apps")]
-        "sandbox_call" => {
-            let method = s(args, "method")?.to_ascii_uppercase();
-            if !matches!(method.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
-                return Err(Error::invalid("method must be GET, POST, PATCH or DELETE"));
-            }
-            let headers = args
-                .get("headers")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            let person = args.get("as").and_then(Value::as_str);
-            let (status, body) = sandbox_request_as(
-                hub,
-                who,
-                s(args, "sandbox")?,
-                &method,
-                s(args, "path")?,
-                args.get("body").cloned(),
-                person,
-                &headers,
-            )
-            .await?;
-            Ok(json!({"status": status, "body": body}))
-        }
-        #[cfg(feature = "apps")]
-        "sandbox_preview" => {
-            let sandbox = s(args, "sandbox")?;
-            let app = s(args, "app")?;
-            let as_person = args.get("as").and_then(Value::as_str);
-            let (router, _) = hub.sandboxes.open_for(sandbox, who).map_err(|e| e.0)?;
-            let path = args.get("path").and_then(Value::as_str).unwrap_or("/");
-            let path = if path.starts_with('/') {
-                path.to_string()
-            } else {
-                format!("/{path}")
-            };
-            let origin = hub.origin();
-            let (scheme, host) = origin.split_once("://").unwrap_or(("http", origin.as_str()));
-            let bare_host = host.split('/').next().unwrap_or(host);
-            let req = Request::builder()
-                .uri(&path)
-                .header(header::HOST, format!("{app}.apps.{bare_host}"))
-                .body(Body::empty())
-                .map_err(|e| Error::invalid(e.to_string()))?;
-            let res = match router.oneshot(req).await {
-                Ok(r) => r,
-                Err(never) => match never {},
-            };
-            let status = res.status().as_u16();
-            let content_type = res
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let bytes = to_bytes(res.into_body(), 2 * 1024 * 1024)
-                .await
-                .map_err(|e| Error::Internal(e.to_string()))?;
-            let _ = scheme;
-            Ok(json!({
-                "status": status,
-                "content_type": content_type,
-                "content": String::from_utf8_lossy(&bytes),
-                "url": signed_preview_as(hub, who, sandbox, app, &path, as_person)
-                    .unwrap_or_else(|_| format!("{}/", hub.origin())),
-            }))
-        }
-        #[cfg(feature = "apps")]
-        "sandbox_open_share" => {
-            let sandbox = s(args, "sandbox")?;
-            let share = s(args, "share")?;
-            let sid = share.strip_prefix("shares/").unwrap_or(share);
-            let person = s(args, "person")?;
-            let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
-            let sh = child.store.share(sid)?;
-            if !sh.open_to(person) {
-                return Err(Error::invalid(format!(
-                    "{share} isn't shared with {person}"
-                )));
-            }
-            let app = sh.app.strip_prefix("apps/").unwrap_or(&sh.app).to_string();
-            let page = child
-                .store
-                .manifest(&app)?
-                .and_then(|m| m.surfaces.into_iter().find(|x| x.id == sh.surface))
-                .map(|x| x.page)
-                .ok_or_else(|| Error::NotFound("that surface is gone".into()))?;
-            let token = child.store.issue_share_token(sid, person)?;
-            Ok(json!({
-                "url": format!("{}/{page}?share={sid}#homestead_token={}", child.app_origin(&app), token.token),
-                "note": "Opens the shared page as that guest would see it. The link works for 2 hours.",
-            }))
-        }
         other => {
             if other.starts_with("action_") {
                 if let Some(local) = hub.extensions.find_local_action_by_mcp_tool(other) {
@@ -2606,104 +1780,10 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
     }
 }
 
-#[cfg(feature = "apps")]
-fn encode_bundle_files(
-    files: &homestead_core::app::Files,
-) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
-    let mut text = serde_json::Map::new();
-    let mut bin = serde_json::Map::new();
-    for (path, bytes) in files {
-        match std::str::from_utf8(bytes) {
-            Ok(s) => {
-                text.insert(path.clone(), Value::String(s.to_string()));
-            }
-            Err(_) => {
-                bin.insert(
-                    path.clone(),
-                    Value::String(base64::engine::general_purpose::STANDARD.encode(bytes)),
-                );
-            }
-        }
-    }
-    (text, bin)
-}
-
-#[cfg(feature = "apps")]
-fn bump_semver_patch(v: &str) -> String {
-    let (maj, min, pat) = homestead_core::app::version_key(v);
-    format!("{maj}.{min}.{}", pat.saturating_add(1))
-}
-
-/// A preview link that signs the page in as the sandbox's admin (or a chosen
-/// sandbox person), so it works in a browser straight away.
-#[cfg(feature = "apps")]
-fn signed_preview(
-    hub: &Hub,
-    who: &Principal,
-    sandbox: &str,
-    app: &str,
-    path: &str,
-) -> Result<String> {
-    signed_preview_as(hub, who, sandbox, app, path, None)
-}
-
-#[cfg(feature = "apps")]
-pub(crate) fn signed_preview_as(
-    hub: &Hub,
-    who: &Principal,
-    sandbox: &str,
-    app: &str,
-    path: &str,
-    person: Option<&str>,
-) -> Result<String> {
-    let child = hub.sandboxes.hub_for(sandbox, who).map_err(|e| e.0)?;
-    let who_path = person
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("people/sandbox-admin");
-    let token = child.store.issue_page_token(app, who_path)?;
-    Ok(format!(
-        "{}{path}#homestead_token={}",
-        child.app_origin(app),
-        token.token
-    ))
-}
-
-fn example_names() -> Vec<&'static str> {
-    let mut names: Vec<&str> = crate::examples::EXAMPLES
-        .iter()
-        .map(|(app, _, _)| *app)
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
-/// Lists static docs/examples (in Homestead edition) plus every collection
-/// readable by `who` as a live `homebase://collections/{name}` resource.
+/// Lists every collection readable by `who` as a live `homebase://collections/{name}`
+/// resource plus any resources contributed by registered [`McpExtension`]s.
 fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
     let mut out = Vec::new();
-    if hub.has_apps() {
-        out.push(json!({
-            "uri": "homestead://docs/guide",
-            "name": "Building guide",
-            "mimeType": "text/markdown",
-            "description": "How to build a Homestead app: the loop, rules, patterns and a checklist"
-        }));
-        out.push(json!({
-            "uri": "homestead://docs/reference",
-            "name": "App reference",
-            "mimeType": "text/markdown",
-            "description": "Manifest, handlers, page SDK, sharing and the API"
-        }));
-        for (app, path, _) in crate::examples::EXAMPLES {
-            out.push(json!({
-                "uri": format!("homestead://examples/{app}/{path}"),
-                "name": format!("{app}/{path}"),
-                "mimeType": mime_for(path)
-            }));
-        }
-    }
     let has_schema_read = require_scope(who, "schema:read").is_ok();
     if let Ok(colls) = hub.store.collections_for_edition(hub.edition()) {
         for c in colls {
@@ -2779,31 +1859,6 @@ fn validate_subscribe_uri(hub: &Hub, who: &Principal, uri: &str) -> Result<Strin
     Ok(parsed.canonical())
 }
 
-fn mime_for(path: &str) -> &'static str {
-    match path.rsplit('.').next() {
-        Some("json") => "application/json",
-        Some("js") => "text/javascript",
-        Some("html") => "text/html",
-        Some("css") => "text/css",
-        _ => "text/plain",
-    }
-}
-
-fn read_static_resource(uri: &str) -> Option<(&'static str, &'static str)> {
-    match uri {
-        "homestead://docs/guide" => Some(("text/markdown", GUIDE)),
-        "homestead://docs/reference" => Some(("text/markdown", DOCS)),
-        _ => {
-            let rest = uri.strip_prefix("homestead://examples/")?;
-            let (app, path) = rest.split_once('/')?;
-            crate::examples::EXAMPLES
-                .iter()
-                .find(|(a, p, _)| *a == app && *p == path)
-                .map(|(_, p, text)| (mime_for(p), *text))
-        }
-    }
-}
-
 fn read_resource_dynamic(
     hub: &Hub,
     who: &Principal,
@@ -2815,11 +1870,6 @@ fn read_resource_dynamic(
             if let Some(res) = ext.read_resource(&hb, who, uri) {
                 return res;
             }
-        }
-    }
-    if hub.has_apps() {
-        if let Some((mime, text)) = read_static_resource(uri) {
-            return Ok((mime.to_string(), text.to_string()));
         }
     }
     let Some(parsed) = McpResourceUri::parse(uri) else {
@@ -2882,58 +1932,4 @@ fn read_resource_dynamic(
             Ok(("application/json".into(), text))
         }
     }
-}
-
-/// Prompts clients can offer as commands (in Claude Code,
-/// `/mcp__homestead__build_app`).
-fn prompts() -> Value {
-    json!([
-        {"name": "build_app", "title": "Build a Homestead app",
-         "description": "Build and verify a new app for this Homestead in a sandbox",
-         "arguments": [{"name": "idea", "description": "What the family wants, in their words", "required": true}]},
-        {"name": "change_app", "title": "Change a Homestead app",
-         "description": "Modify an installed app and verify it in a sandbox",
-         "arguments": [
-            {"name": "app", "description": "The app's id", "required": true},
-            {"name": "change", "description": "What should be different", "required": true}]},
-        {"name": "remix_app", "title": "Remix a Homestead or registry app",
-         "description": "Clone an installed or registry app and customize it for your family",
-         "arguments": [
-            {"name": "source_app", "description": "The installed or registry app id to remix", "required": true},
-            {"name": "idea", "description": "How you want to customize or reshape it", "required": true}]},
-    ])
-}
-
-fn prompt(name: &str, args: &Value) -> Option<Value> {
-    let arg = |k: &str| {
-        args.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    };
-    let text = match name {
-        "build_app" => format!(
-            "Build this for our Homestead: {}\n\nFollow the building guide (read_docs) step by step: inspect describe_homestead and list_schemas (apps declare their own collections in manifest.json; only people and blobs are built in), start from the closest example or registry app (get_example / list_registry_apps), build and test in a sandbox (as a member and a guest too), fix every review warning with validate_app, and share the sandbox preview link and permission list.",
-            arg("idea")
-        ),
-        "change_app" => format!(
-            "Change the installed app \"{}\": {}\n\nFirst call get_app_files for \"{}\" to inspect its actual manifest and source files, plus read_docs, describe_homestead, and list_schemas. Create a sandbox (copy_apps: true), iterate cleanly with sandbox_patch_files (which auto-bumps the patch version) and sandbox_preview, run validate_app until there are no unexpected warnings, and share the preview link and summary of changes.",
-            arg("app"),
-            arg("change"),
-            arg("app")
-        ),
-        "remix_app" => {
-            let source = arg("source_app");
-            let idea = arg("idea");
-            format!(
-                "Remix the app \"{source}\": {idea}\n\nFork this as a separate app with a fresh lowercase id and set manifest.remixed_from to record its origin. First load its source bundle with get_app_files (if installed) or get_registry_app_files (if from the registry), plus read_docs, describe_homestead, and list_schemas. Build and verify the remixed app in a sandbox (create_sandbox, sandbox_install / sandbox_patch_files, sandbox_preview as admin/member/guest), run validate_app, and share the preview link and permissions."
-            )
-        }
-        _ => return None,
-    };
-    Some(json!({
-        "description": prompts().as_array()?.iter().find(|p| p["name"] == name)?["description"],
-        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
-    }))
 }

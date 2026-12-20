@@ -493,12 +493,10 @@ pub async fn create_or_propose(
             collection: res.collection.clone(),
             record: res.clone(),
             actor,
+            principal: who.clone(),
             trigger_depth: 0,
         },
     );
-    #[cfg(feature = "apps")]
-    hub.runtime
-        .record_changed_at_depth(hub, "create", &res, who, 0);
     Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
 }
 
@@ -550,11 +548,24 @@ fn create_inner(
     )?;
     note(hub, who, collection, true);
     maybe_index_embedding(hub, who, &res);
-    #[cfg(feature = "apps")]
-    hub.runtime
-        .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
-    #[cfg(not(feature = "apps"))]
-    let _ = trigger_depth;
+    let actor = match actor_override {
+        Some(a) => a.clone(),
+        None => hub
+            .store
+            .actor_context(who)
+            .unwrap_or_else(|_| homestead_core::ActorContext::from_principal(who, false)),
+    };
+    hub.extensions.fire_after_change(
+        hub,
+        crate::library::RecordEvent {
+            op: "create",
+            collection: res.collection.clone(),
+            record: res.clone(),
+            actor,
+            principal: who.clone(),
+            trigger_depth,
+        },
+    );
     Ok(project_guest_person(who, res))
 }
 
@@ -772,12 +783,10 @@ pub async fn update_or_propose(
             collection: res.collection.clone(),
             record: res.clone(),
             actor,
+            principal: who.clone(),
             trigger_depth: 0,
         },
     );
-    #[cfg(feature = "apps")]
-    hub.runtime
-        .record_changed_at_depth(hub, "update", &res, who, 0);
     Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
 }
 
@@ -838,11 +847,24 @@ fn update_inner(
     )?;
     note(hub, who, collection, true);
     maybe_index_embedding(hub, who, &res);
-    #[cfg(feature = "apps")]
-    hub.runtime
-        .record_changed_at_depth(hub, "update", &res, who, trigger_depth);
-    #[cfg(not(feature = "apps"))]
-    let _ = trigger_depth;
+    let actor = match actor_override {
+        Some(a) => a.clone(),
+        None => hub
+            .store
+            .actor_context(who)
+            .unwrap_or_else(|_| homestead_core::ActorContext::from_principal(who, false)),
+    };
+    hub.extensions.fire_after_change(
+        hub,
+        crate::library::RecordEvent {
+            op: "update",
+            collection: res.collection.clone(),
+            record: res.clone(),
+            actor,
+            principal: who.clone(),
+            trigger_depth,
+        },
+    );
     Ok(project_guest_person(who, res))
 }
 
@@ -964,12 +986,10 @@ pub async fn delete_or_propose(
             collection: res.collection.clone(),
             record: res.clone(),
             actor,
+            principal: who.clone(),
             trigger_depth: 0,
         },
     );
-    #[cfg(feature = "apps")]
-    hub.runtime
-        .record_changed_at_depth(hub, "delete", &res, who, 0);
     Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
 }
 
@@ -1000,9 +1020,24 @@ pub fn undelete_or_propose(
                 who.acting_person().as_deref(),
             )?;
             note(hub, who, collection, true);
-            #[cfg(feature = "apps")]
-            hub.runtime
-                .record_changed_at_depth(hub, "create", &res, who, 0);
+            let actor = match actor_override {
+                Some(a) => a.clone(),
+                None => hub
+                    .store
+                    .actor_context(who)
+                    .unwrap_or_else(|_| homestead_core::ActorContext::from_principal(who, false)),
+            };
+            hub.extensions.fire_after_change(
+                hub,
+                crate::library::RecordEvent {
+                    op: "create",
+                    collection: res.collection.clone(),
+                    record: res.clone(),
+                    actor,
+                    principal: who.clone(),
+                    trigger_depth: 0,
+                },
+            );
             Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
         }
         Decision::RequireProposal { reason } => {
@@ -1086,11 +1121,24 @@ fn delete_inner(
         who.acting_person().as_deref(),
     )?;
     note(hub, who, collection, true);
-    #[cfg(feature = "apps")]
-    hub.runtime
-        .record_changed_at_depth(hub, "delete", &res, who, trigger_depth);
-    #[cfg(not(feature = "apps"))]
-    let _ = trigger_depth;
+    let actor = match actor_override {
+        Some(a) => a.clone(),
+        None => hub
+            .store
+            .actor_context(who)
+            .unwrap_or_else(|_| homestead_core::ActorContext::from_principal(who, false)),
+    };
+    hub.extensions.fire_after_change(
+        hub,
+        crate::library::RecordEvent {
+            op: "delete",
+            collection: res.collection.clone(),
+            record: res.clone(),
+            actor,
+            principal: who.clone(),
+            trigger_depth,
+        },
+    );
     Ok(project_guest_person(who, res))
 }
 
@@ -1133,11 +1181,21 @@ pub fn undelete_with_version_and_depth(
         who.acting_person().as_deref(),
     )?;
     note(hub, who, collection, true);
-    #[cfg(feature = "apps")]
-    hub.runtime
-        .record_changed_at_depth(hub, "create", &res, who, trigger_depth);
-    #[cfg(not(feature = "apps"))]
-    let _ = trigger_depth;
+    let actor = hub
+        .store
+        .actor_context(who)
+        .unwrap_or_else(|_| homestead_core::ActorContext::from_principal(who, false));
+    hub.extensions.fire_after_change(
+        hub,
+        crate::library::RecordEvent {
+            op: "create",
+            collection: res.collection.clone(),
+            record: res.clone(),
+            actor,
+            principal: who.clone(),
+            trigger_depth,
+        },
+    );
     Ok(project_guest_person(who, res))
 }
 

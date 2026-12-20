@@ -101,7 +101,7 @@ web-install: ## Install web frontend dependencies
 web-console: ## Build Console UI into crates/homebase-server/console/
 	npm --prefix web run build:console
 
-web-runtime: ## Build shared React + shadcn/ui + Lucide runtime into crates/homebase-server/runtime/
+web-runtime: ## Build shared React + shadcn/ui + Lucide runtime into crates/homestead-apps/runtime/
 	npm --prefix web run build:runtime
 
 web-build: ## Build console and shared hub UI runtime + typecheck

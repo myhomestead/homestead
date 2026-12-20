@@ -26,8 +26,8 @@ use homestead_core::{ids, seed, Error, Principal, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use crate::auth::Auth;
-use crate::{ok_json, ApiError, ApiResult, AppState, Config, Hub};
+use homebase_server::auth::Auth;
+use homebase_server::{ok_json, parse_json, ApiError, ApiResult, AppState, Config, Hub};
 
 const MAX_SANDBOXES: usize = 5;
 const IDLE_LIMIT: Duration = Duration::from_secs(2 * 3600);
@@ -110,7 +110,7 @@ pub async fn create(
     Auth(who): Auth,
     body: axum::body::Bytes,
 ) -> ApiResult {
-    let body = crate::parse_json(&body)?;
+    let body = parse_json(&body)?;
     let copy_apps = body
         .get("copy_apps")
         .and_then(Value::as_bool)
@@ -142,8 +142,9 @@ pub fn make(
             "ai_mode must be \"stub\" or \"live\" (got \"{ai_mode}\")"
         ))));
     }
+    let state = crate::homestead_state(hub);
     {
-        let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
+        let mut map = state.sandboxes.map.lock().expect("sandboxes lock");
         Sandboxes::prune(&mut map);
         if map.len() >= MAX_SANDBOXES {
             return Err(ApiError(Error::ResourceExhausted(format!(
@@ -209,19 +210,19 @@ pub fn make(
     .map_err(|e| ApiError(Error::Internal(e)))?;
     child.set_flat_app_hosts(hub.flat_app_hosts());
     if ai_mode == "live" {
-        child.set_sandbox_ai_mode(crate::ai::SandboxAiMode::Live {
+        child.set_sandbox_ai_mode(homebase_server::ai::SandboxAiMode::Live {
             parent: std::sync::Arc::downgrade(hub),
             remaining: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
-                crate::ai::SANDBOX_LIVE_CALL_LIMIT,
+                homebase_server::ai::SANDBOX_LIVE_CALL_LIMIT,
             )),
         });
     } else {
-        child.set_sandbox_ai_mode(crate::ai::SandboxAiMode::Stub);
+        child.set_sandbox_ai_mode(homebase_server::ai::SandboxAiMode::Stub);
     }
     let child = std::sync::Arc::new(child);
     let router = crate::router_shared(child.clone());
     let create_time = homestead_core::timefmt::now();
-    hub.sandboxes.map.lock().expect("sandboxes lock").insert(
+    state.sandboxes.map.lock().expect("sandboxes lock").insert(
         id.clone(),
         Sandbox {
             router,
@@ -241,7 +242,7 @@ pub fn make(
         "id": id,
         "api_base": format!("{origin}/sandboxes/{id}/v1"),
         "token": session.token,
-        "preview_origin": crate::hosts::app_origin(&origin, "<app>", Some(&id), hub.flat_app_hosts()),
+        "preview_origin": homebase_server::hosts::app_origin(&origin, "<app>", Some(&id), hub.flat_app_hosts()),
         "ai_mode": ai_mode,
         "sample_data": summary,
         "copied_apps": copied,
@@ -251,7 +252,8 @@ pub fn make(
 
 pub async fn list(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
     allowed(&who)?;
-    let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
+    let state = crate::homestead_state(&hub);
+    let mut map = state.sandboxes.map.lock().expect("sandboxes lock");
     Sandboxes::prune(&mut map);
     let results: Vec<Value> = map
         .iter()
@@ -267,7 +269,8 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult {
     allowed(&who)?;
-    let mut map = hub.sandboxes.map.lock().expect("sandboxes lock");
+    let state = crate::homestead_state(&hub);
+    let mut map = state.sandboxes.map.lock().expect("sandboxes lock");
     match map.get(&id) {
         Some(s) if who.is_admin() || s.creator == who.path() => {
             map.remove(&id);
@@ -293,7 +296,7 @@ pub async fn method(
             "no method at sandboxes/{id_method}"
         ))));
     };
-    let body = crate::parse_json(&body)?;
+    let body = parse_json(&body)?;
     let app = body
         .get("app")
         .and_then(Value::as_str)
@@ -312,7 +315,7 @@ pub async fn method(
         format!("/{path}")
     };
     let person = body.get("as").and_then(Value::as_str);
-    let url = crate::mcp::signed_preview_as(&hub, &who, id, app, &path, person)?;
+    let url = crate::mcp_ext::signed_preview_as(&hub, &who, id, app, &path, person)?;
     ok_json(json!({ "url": url }))
 }
 
@@ -321,15 +324,15 @@ async fn forward(router: Router, mut req: Request, path: &str, host: Option<Stri
     // while preserving front-door provenance markers.
     let fd_client = req
         .extensions()
-        .get::<crate::frontdoor::FrontDoorClient>()
+        .get::<homebase_server::frontdoor::FrontDoorClient>()
         .cloned();
     let fd_sni = req
         .extensions()
-        .get::<crate::frontdoor::FrontDoorSni>()
+        .get::<homebase_server::frontdoor::FrontDoorSni>()
         .cloned();
     let ts_client = req
         .extensions()
-        .get::<crate::tailscale::TailscaleClient>()
+        .get::<homebase_server::tailscale::TailscaleClient>()
         .cloned();
     req.extensions_mut().clear();
     if let Some(c) = fd_client {
@@ -367,7 +370,8 @@ pub async fn proxy(
     Path((id, rest)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    match hub.sandboxes.router(&id) {
+    let state = crate::homestead_state(&hub);
+    match state.sandboxes.router(&id) {
         Some(router) => forward(router, req, &format!("/{rest}"), None).await,
         None => ApiError(Error::NotFound(format!("sandboxes/{id} not found"))).into_response(),
     }
@@ -375,23 +379,24 @@ pub async fn proxy(
 
 /// Pages on `{app}--{sandbox}.apps.{host}`: the sandbox's app pages.
 pub async fn preview(hub: &Hub, host: &str, req: Request<Body>) -> Option<Response> {
-    let crate::hosts::Host::Preview { app, sandbox } = crate::hosts::classify(host) else {
+    let homebase_server::hosts::Host::Preview { app, sandbox } =
+        homebase_server::hosts::classify(host)
+    else {
         return None;
     };
-    let router = hub.sandboxes.router(sandbox)?;
+    let state = crate::homestead_state(hub);
+    let router = state.sandboxes.router(sandbox)?;
     let path = req.uri().path().to_string();
     // Inside, the sandbox serves the app on its usual host.
     Some(forward(router, req, &path, Some(format!("{app}.apps.sandbox"))).await)
 }
 
-/// Sends every request for a preview host (`{app}--{sandbox}.apps.{host}`),
-/// API calls included, to that sandbox. So a page's `/v1/...` calls reach
-/// the sandbox's data, never the real Homestead's.
-pub async fn route_preview_hosts(
-    State(hub): State<AppState>,
+/// Pre-routing interceptor for preview hosts (`{app}--{sandbox}.apps.{host}`),
+/// routing both pages and `/v1/...` API calls to that sandbox.
+pub async fn intercept_preview_host(
+    hub: &Hub,
     req: Request,
-    next: axum::middleware::Next,
-) -> Response {
+) -> homebase_server::library::InterceptOutcome {
     let host = req
         .headers()
         .get(header::HOST)
@@ -399,17 +404,17 @@ pub async fn route_preview_hosts(
         .unwrap_or("")
         .to_string();
     let is_preview = matches!(
-        crate::hosts::classify(&host),
-        crate::hosts::Host::Preview { .. }
+        homebase_server::hosts::classify(&host),
+        homebase_server::hosts::Host::Preview { .. }
     );
     if !is_preview {
-        return next.run(req).await;
+        return homebase_server::library::InterceptOutcome::Continue(Box::new(req));
     }
-    match preview(&hub, &host, req).await {
+    homebase_server::library::InterceptOutcome::Respond(match preview(hub, &host, req).await {
         Some(res) => res,
         None => ApiError(Error::NotFound(
             "that sandbox is gone; make a new one".into(),
         ))
         .into_response(),
-    }
+    })
 }

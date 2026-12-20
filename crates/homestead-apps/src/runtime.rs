@@ -37,8 +37,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::Semaphore;
 
-use crate::ai::{AiContext, AiError, AiRequest, AiService};
-use crate::{ops, Hub};
+use homebase_server::ai::{AiContext, AiError, AiRequest, AiService};
+use homebase_server::{ops, Hub};
 
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(10);
@@ -268,17 +268,18 @@ pub fn app_principal(hub: &Hub, app: &homestead_core::App) -> Principal {
 
 /// Starts the bounded concurrent worker pool and the scheduler. Needs a Tokio runtime.
 pub fn start(hub: Arc<Hub>) {
+    let state = crate::homestead_state(&hub);
     let (tx, mut rx) = unbounded_channel::<Job>();
-    *hub.runtime.tx.lock().expect("runtime lock") = Some(tx);
+    *state.runtime.tx.lock().expect("runtime lock") = Some(tx);
 
-    let workers = hub.runtime.config().workers.max(1);
+    let workers = state.runtime.config().workers.max(1);
     let global_sem = Arc::new(Semaphore::new(workers));
     let worker_hub = hub.clone();
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
             let h = worker_hub.clone();
             let g_sem = global_sem.clone();
-            let per_app_sem = h.runtime.app_semaphore(&job.app_id);
+            let per_app_sem = crate::homestead_state(&h).runtime.app_semaphore(&job.app_id);
             tokio::spawn(async move {
                 let Ok(_app_permit) = per_app_sem.acquire_owned().await else {
                     return;
@@ -353,7 +354,7 @@ pub fn check_schedules(hub: &Hub) -> Result<usize> {
                 .find_next_occurrence(&last, false)
                 .is_ok_and(|next| next <= now);
             if due {
-                hub.runtime.enqueue(Job {
+                crate::homestead_state(hub).runtime.enqueue(Job {
                     app_id: m.id.clone(),
                     handler: h.id.clone(),
                     event: json!({"type": "schedule", "schedule": expr, "time": timefmt::now()}),
@@ -419,7 +420,7 @@ fn run_handler_with_depth(
     if let Principal::App { person: p, .. } = &mut principal {
         *p = person;
     }
-    let cfg = hub.runtime.config();
+    let cfg = crate::homestead_state(hub).runtime.config();
     let (logs, outcome) = execute(
         hub.clone(),
         principal,
@@ -542,7 +543,7 @@ fn execute(
         Err(e) => return fail(&logs, e.to_string()),
     };
 
-    let cfg = hub.runtime.config();
+    let cfg = crate::homestead_state(&hub).runtime.config();
     let ai_state = AiRunState {
         calls: Rc::new(Cell::new(0u32)),
         max_calls: cfg.max_ai_calls_per_run,
@@ -757,7 +758,7 @@ fn run_ai_generation(
     who: &Principal,
     req: &AiRequest,
     ai_state: Option<&AiRunState>,
-) -> Result<crate::ai::AiResponse> {
+) -> Result<homebase_server::ai::AiResponse> {
     if let Some(st) = ai_state {
         if st.calls.get() >= st.max_calls {
             return Err(Error::ResourceExhausted(format!(
@@ -912,7 +913,7 @@ fn host_call_internal(
                     .get("force")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let derived = crate::preprocess::inspect_blob(&hub.store, &path, force)?;
+                let derived = homebase_server::preprocess::inspect_blob(&hub.store, &path, force)?;
                 return serde_json::to_value(derived).map_err(|e| Error::Internal(e.to_string()));
             }
             if blob.size_bytes > 5 * 1024 * 1024 {
@@ -1137,7 +1138,7 @@ mod tests {
         }))
         .unwrap();
         store.register_collection(&events, "test").unwrap();
-        Arc::new(
+        let h = Arc::new(
             Hub::new(
                 store,
                 Config {
@@ -1148,7 +1149,10 @@ mod tests {
                 },
             )
             .unwrap(),
-        )
+        );
+        h.set_shared();
+        crate::attach(&h);
+        h
     }
 
     fn app_who() -> Principal {
@@ -1477,7 +1481,7 @@ mod tests {
         )]);
         let h = hub();
         configure_local_ai(&h, &base_url);
-        h.runtime.set_config(RuntimeConfig {
+        crate::homestead_state(&h).runtime.set_config(RuntimeConfig {
             js_time_limit: Duration::from_millis(350),
             ai_io_timeout_override: Some(Duration::from_secs(5)),
             ..RuntimeConfig::default()
@@ -1586,7 +1590,7 @@ mod tests {
             role: homestead_core::Role::Admin,
         };
         let t0 = Instant::now();
-        crate::ops::create(
+        homebase_server::ops::create(
             &h,
             &admin,
             "events",
