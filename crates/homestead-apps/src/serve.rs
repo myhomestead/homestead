@@ -24,7 +24,6 @@ pub async fn start_with_apps_dir(
         listener,
         origin,
         default_apps_dir,
-        homestead_core::Edition::Homestead,
         |hub| {
             crate::attach(hub);
         },

@@ -51,41 +51,23 @@ pub async fn start(
     start_with_apps_dir(db, listener, origin, None).await
 }
 
-/// Starts a standalone `homebase` AEP backend server (`Edition::Homebase`).
+/// Starts a standalone `homebase` AEP backend server.
 pub async fn start_homebase(
     db: &str,
     listener: tokio::net::TcpListener,
     origin: &str,
 ) -> Result<Running, String> {
-    start_with_options(
-        db,
-        listener,
-        origin,
-        None,
-        homestead_core::Edition::Homebase,
-        None,
-    )
-    .await
+    start_with_options(db, listener, origin, None, None).await
 }
 
-/// Like [`start`], with an optional default Apps folder (used by `homestead-hub`
-/// to default to a visible folder like `~/homestead` when no custom
-/// `apps_dir` setting has been saved yet).
+/// Like [`start`], with an optional default workspace folder.
 pub async fn start_with_apps_dir(
     db: &str,
     listener: tokio::net::TcpListener,
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
 ) -> Result<Running, String> {
-    start_with_options(
-        db,
-        listener,
-        origin,
-        default_apps_dir,
-        homestead_core::Edition::Homestead,
-        None,
-    )
-    .await
+    start_with_options(db, listener, origin, default_apps_dir, None).await
 }
 
 /// Starts a server with a custom hook invoked on the constructed `Arc<Hub>`
@@ -95,7 +77,6 @@ pub async fn start_with_init(
     listener: tokio::net::TcpListener,
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
-    edition: homestead_core::Edition,
     on_hub_init: impl FnOnce(&std::sync::Arc<Hub>) + Send + 'static,
 ) -> Result<Running, String> {
     start_with_options(
@@ -103,7 +84,6 @@ pub async fn start_with_init(
         listener,
         origin,
         default_apps_dir,
-        edition,
         Some(Box::new(on_hub_init)),
     )
     .await
@@ -116,7 +96,6 @@ async fn start_with_options(
     listener: tokio::net::TcpListener,
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
-    edition: homestead_core::Edition,
     on_hub_init: Option<HubInitHook>,
 ) -> Result<Running, String> {
     let store = match default_apps_dir {
@@ -159,7 +138,7 @@ async fn start_with_options(
         .map(|s| s.origin())
         .or_else(|| tailscale_origin.clone())
         .unwrap_or_else(|| origin.to_string());
-    let hub = Hub::new_with_edition(
+    let hub = Hub::new(
         store,
         Config {
             origin: origin.clone(),
@@ -167,7 +146,6 @@ async fn start_with_options(
             sandbox: None,
             local_key: Some(local_key.clone()),
         },
-        edition,
     )
     .map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;

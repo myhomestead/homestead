@@ -72,8 +72,8 @@ let server = Homebase::builder(HomebaseConfig::open("./data/homebase.db", "http:
 
 ---
 
-## 3. Decoupling Roadmap
+## 3. Decoupling Roadmap (Completed)
 
-1. **PR 1 (`homebase-library-api`):** Ship `Homebase`, `HomebaseBuilder`, `HomebaseConfig`, `HomebaseHandle`, `McpExtension`, `LocalBeforeHook`, `LocalAfterChangeHook`, `LocalActionHandler`, and library embedding integration tests.
-2. **PR 2 (`homestead-decouple-server`):** Move Homestead's `bundler`, `registry`, `sandboxes`, `surfaces`, `runtime`, and MCP builder tools out of `homebase-server` into `crates/homestead-apps`, removing `features = ["apps"]` (`rquickjs`, `oxc`, `croner`) from `homebase-server`.
-3. **PR 3 (`homestead-remove-edition`):** Eliminate `Edition` branching from `homebase-server` and `homestead-core`, configuring Homestead purely via `Homebase::builder(...)` presets and capabilities.
+1. **PR 1 (`homebase-library-api`, #115):** Shipped `Homebase`, `HomebaseBuilder`, `HomebaseConfig`, `HomebaseHandle`, `McpExtension`, `LocalBeforeHook`, `LocalAfterChangeHook`, `LocalActionHandler`, and library embedding integration tests.
+2. **PR 2 (`homestead-decouple-server`, #116):** Moved Homestead's `bundler`, `registry`, `sandboxes`, `surfaces`, `runtime`, app-origin page serving, runtime JS/CSS bundles, and MCP builder tools out of `homebase-server` into `crates/homestead-apps`, removing `features = ["apps"]` (`rquickjs`, `oxc`, `croner`) from `homebase-server`.
+3. **PR 3 (`homestead-remove-edition`):** Eliminated `Edition` branching from `homebase-server` and `homestead-core`, configuring Homestead purely via `Homebase::builder(...)`, capabilities, and public extension hooks.

@@ -1171,7 +1171,7 @@ pub fn require_scope(who: &Principal, scope: &str) -> Result<()> {
 pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
     match name {
         "describe_homebase" => {
-            let collections = hub.store.collections_for_edition(hub.edition())?;
+            let collections = hub.collections()?;
             let permissions: Vec<Value> = collections
                 .iter()
                 .map(|c| {
@@ -1183,7 +1183,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 })
                 .collect();
             Ok(json!({
-                "edition": hub.edition().as_str(),
+                "edition": hub.edition_name(),
                 "name": hub.store.setting("homestead_name")?,
                 "openapi_url": format!("{}/v1/openapi.json", hub.origin()),
                 "typescript_url": format!("{}/v1/types:typescript", hub.origin()),
@@ -1205,9 +1205,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                         "type.create",
                         &format!("types/{}", created.name),
                     )?;
-                    if hub.edition().has_apps() {
-                        crate::pages::refresh_all_app_ide_files(hub);
-                    }
+                    hub.extensions.notify_schema_observers(hub);
                     serde_json::to_value(created).map_err(|e| Error::Internal(e.to_string()))
                 }
                 homestead_core::Decision::RequireProposal { reason } => {
@@ -1266,9 +1264,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                         "type.update",
                         &format!("types/{}", updated.name),
                     )?;
-                    if hub.edition().has_apps() {
-                        crate::pages::refresh_all_app_ide_files(hub);
-                    }
+                    hub.extensions.notify_schema_observers(hub);
                     serde_json::to_value(updated).map_err(|e| Error::Internal(e.to_string()))
                 }
                 homestead_core::Decision::RequireProposal { reason } => {
@@ -1302,9 +1298,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     hub.store.delete_collection_force(name, force)?;
                     hub.store
                         .log_auth(&who.path(), "type.delete", &format!("types/{name}"))?;
-                    if hub.edition().has_apps() {
-                        crate::pages::refresh_all_app_ide_files(hub);
-                    }
+                    hub.extensions.notify_schema_observers(hub);
                     Ok(json!({ "deleted": true, "name": name }))
                 }
                 homestead_core::Decision::RequireProposal { reason } => {
@@ -1332,7 +1326,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         "list_schemas" => {
             require_scope(who, "schema:read")?;
             Ok(json!({
-                "collections": hub.store.collections_for_edition(hub.edition())?,
+                "collections": hub.collections()?,
             }))
         }
         "search_records" => {
@@ -1785,7 +1779,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
 fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
     let mut out = Vec::new();
     let has_schema_read = require_scope(who, "schema:read").is_ok();
-    if let Ok(colls) = hub.store.collections_for_edition(hub.edition()) {
+    if let Ok(colls) = hub.collections() {
         for c in colls {
             if has_schema_read || who.can(Access::Read, &c.name) {
                 out.push(json!({

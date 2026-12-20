@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use homestead_core::{Edition, Store};
+use homestead_core::Store;
 use homebase_server::{Config, Hub};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -34,7 +34,7 @@ async fn call(
 #[tokio::test]
 async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_platform() {
     let store = Store::open_in_memory().unwrap();
-    let hub = Hub::new_with_edition(
+    let hub = Hub::new(
         store,
         Config {
             origin: "http://localhost:8787".into(),
@@ -42,7 +42,6 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
             sandbox: None,
             local_key: None,
         },
-        Edition::Homebase,
     )
     .unwrap();
     let router = homebase_server::router(hub);
@@ -298,7 +297,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
 #[tokio::test]
 async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
     let store = Store::open_in_memory().unwrap();
-    let hub = Hub::new_with_edition(
+    let hub = Hub::new(
         store,
         Config {
             origin: "http://localhost:8787".into(),
@@ -306,7 +305,6 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
             sandbox: None,
             local_key: None,
         },
-        Edition::Homebase,
     )
     .unwrap();
     let router = homebase_server::router(hub);
@@ -566,7 +564,7 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
 #[tokio::test]
 async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
     let store = Store::open_in_memory().unwrap();
-    let hub = Hub::new_with_edition(
+    let hub = Hub::new(
         store,
         Config {
             origin: "http://localhost:8787".into(),
@@ -574,7 +572,6 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
             sandbox: None,
             local_key: None,
         },
-        Edition::Homebase,
     )
     .unwrap();
     let router = homebase_server::router(hub);
@@ -920,7 +917,7 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
 #[tokio::test]
 async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp() {
     let store = Store::open_in_memory().unwrap();
-    let hub = Hub::new_with_edition(
+    let hub = Hub::new(
         store,
         Config {
             origin: "http://localhost:8787".into(),
@@ -928,7 +925,6 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
             sandbox: None,
             local_key: None,
         },
-        Edition::Homebase,
     )
     .unwrap();
     let router = homebase_server::router(hub);
@@ -1258,7 +1254,7 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
 #[tokio::test]
 async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_explain() {
     let hub = std::sync::Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             Store::open_in_memory().unwrap(),
             Config {
                 origin: "http://localhost:8787".into(),
@@ -1266,7 +1262,6 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );
@@ -1946,7 +1941,7 @@ async fn next_sse_frame(body: &mut axum::body::Body) -> Option<(String, String, 
 #[tokio::test]
 async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revokes() {
     let hub = std::sync::Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             Store::open_in_memory().unwrap(),
             Config {
                 origin: "http://localhost:8787".into(),
@@ -1954,7 +1949,6 @@ async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revoke
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );
@@ -2209,7 +2203,7 @@ async fn mcp_post_with_session(
 #[tokio::test]
 async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_security() {
     let hub = std::sync::Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             Store::open_in_memory().unwrap(),
             Config {
                 origin: "http://localhost:8787".into(),
@@ -2217,7 +2211,6 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );
@@ -2740,7 +2733,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
 #[tokio::test]
 async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_agent_guardrails() {
     let hub = std::sync::Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             Store::open_in_memory().unwrap(),
             Config {
                 origin: "http://localhost:8787".into(),
@@ -2748,7 +2741,6 @@ async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_age
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );
@@ -3282,7 +3274,7 @@ async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guar
     });
 
     let hub = Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             Store::open_in_memory().unwrap(),
             Config {
                 origin: "http://localhost:8787".into(),
@@ -3290,7 +3282,6 @@ async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guar
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );
@@ -3507,7 +3498,7 @@ async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guar
 #[tokio::test]
 async fn homebase_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and_agent_guardrails() {
     let hub = std::sync::Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             Store::open_in_memory().unwrap(),
             Config {
                 origin: "http://localhost:8787".into(),
@@ -3515,7 +3506,6 @@ async fn homebase_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );
@@ -3804,7 +3794,7 @@ async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
 
     let store = Store::open_in_memory().unwrap();
     let hub = Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             store,
             Config {
                 origin: "http://localhost:8080".into(),
@@ -3812,7 +3802,6 @@ async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );
@@ -4291,7 +4280,7 @@ async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
 
     let store = Store::open_in_memory().unwrap();
     let hub = Arc::new(
-        Hub::new_with_edition(
+        Hub::new(
             store,
             Config {
                 origin: "http://localhost:8080".into(),
@@ -4299,7 +4288,6 @@ async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
                 sandbox: None,
                 local_key: None,
             },
-            Edition::Homebase,
         )
         .unwrap(),
     );

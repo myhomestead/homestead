@@ -35,7 +35,7 @@ pub(crate) fn require_hook_admin(hub: &Hub, who: &Principal) -> Result<(), ApiEr
         )));
     }
     let allowed = who.is_superuser()
-        || (hub.edition().has_apps()
+        || (hub.has_apps()
             && matches!(
                 who,
                 Principal::Person {
