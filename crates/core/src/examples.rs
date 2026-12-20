@@ -9,11 +9,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "documents",
-        "handlers/classify.js",
-        include_str!("../../../examples/documents/handlers/classify.js"),
-    ),
-    (
-        "documents",
         "index.html",
         include_str!("../../../examples/documents/index.html"),
     ),
@@ -46,11 +41,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         "grocery-list",
         "constants.ts",
         include_str!("../../../examples/grocery-list/constants.ts"),
-    ),
-    (
-        "grocery-list",
-        "handlers/categorize.js",
-        include_str!("../../../examples/grocery-list/handlers/categorize.js"),
     ),
     (
         "grocery-list",
@@ -104,16 +94,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
     ),
     (
         "receipts",
-        "handlers/from-document.js",
-        include_str!("../../../examples/receipts/handlers/from-document.js"),
-    ),
-    (
-        "receipts",
-        "handlers/sync-documents.js",
-        include_str!("../../../examples/receipts/handlers/sync-documents.js"),
-    ),
-    (
-        "receipts",
         "index.html",
         include_str!("../../../examples/receipts/index.html"),
     ),
@@ -136,16 +116,6 @@ pub const EXAMPLES: &[(&str, &str, &str)] = &[
         "recipes",
         "App.tsx",
         include_str!("../../../examples/recipes/App.tsx"),
-    ),
-    (
-        "recipes",
-        "handlers/add-to-groceries.js",
-        include_str!("../../../examples/recipes/handlers/add-to-groceries.js"),
-    ),
-    (
-        "recipes",
-        "handlers/extract.js",
-        include_str!("../../../examples/recipes/handlers/extract.js"),
     ),
     (
         "recipes",

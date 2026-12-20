@@ -1000,15 +1000,13 @@ async fn homestead_mesh(State(hub): State<AppState>, Auth(who): Auth) -> ApiResu
         .iter()
         .map(|m| {
             let triggers: Vec<Value> = m
-                .handlers
+                .hooks
                 .iter()
-                .flat_map(|h| {
-                    h.triggers.iter().map(move |t| {
-                        json!({
-                            "handler": h.id,
-                            "collection": t.collection,
-                            "on": t.on,
-                        })
+                .map(|h| {
+                    json!({
+                        "hook": h.id,
+                        "collection": h.collection,
+                        "event": h.event.as_str(),
                     })
                 })
                 .collect();
@@ -1018,6 +1016,8 @@ async fn homestead_mesh(State(hub): State<AppState>, Auth(who): Auth) -> ApiResu
                 "version": m.version,
                 "permissions": m.permissions,
                 "triggers": triggers,
+                "hooks": m.hooks,
+                "actions": m.actions,
             })
         })
         .collect();

@@ -131,13 +131,5 @@
       "display_name": "Shared document packet",
       "page": "packet.html"
     }
-  ],
-  "handlers": [
-    {
-      "id": "classify",
-      "file": "handlers/classify.js",
-      "triggers": [{ "collection": "documents", "on": ["create"] }],
-      "from_pages": true
-    }
   ]
 }

@@ -1641,9 +1641,17 @@ impl Store {
         )
     }
 
-    /// Removes an app and revokes all its tokens.
+    /// Removes an app, cleans up any manifest-provisioned hooks/actions, and revokes all its tokens.
     pub fn delete_app(&self, id: &str) -> Result<()> {
         self.app(id)?;
+        if let Some(m) = self.manifest(id).ok().flatten() {
+            for h in &m.hooks {
+                let _ = self.delete_hook(&format!("{id}-{}", h.id));
+            }
+            for a in &m.actions {
+                let _ = self.delete_action(&format!("{id}-{}", a.id));
+            }
+        }
         let conn = self.conn();
         let now = timefmt::now();
         conn.execute(

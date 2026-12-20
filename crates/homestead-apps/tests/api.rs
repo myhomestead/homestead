@@ -1112,117 +1112,92 @@ async fn install(hub: &TestHub, admin: &str, bundle: Value) {
 }
 
 #[tokio::test]
-async fn handlers_run_on_demand_with_the_apps_permissions() {
+async fn manifest_hooks_and_actions_provision_invoke_and_cleanup_on_uninstall() {
     let (hub, admin) = TestHub::set_up().await;
-    hub.register_types(&admin, &["receipts", "events"]).await;
-    let handler = r#"
-        function run(event) {
-          const { results } = homestead.records.list("receipts", { filter: "total.amount > 100" });
-          homestead.log("big receipts:", results.length);
-          const ev = homestead.records.create("events", {
-            title: "Review " + results.length + " receipts",
-            start_time: "2026-12-01T17:00:00Z",
-            ext: { tally: { source: event.input.source } },
-          });
-          return { count: results.length, created: ev.path };
-        }
-    "#;
+    hub.register_types(&admin, &["receipts"]).await;
     install(
         &hub,
         &admin,
         bundle(
             "tally",
             "1.0.0",
-            json!({"permissions": ["receipts:read", "events:write"], "handlers": [{"id": "count", "file": "count.js"}]}),
-            &[("count.js", handler)],
+            json!({
+                "permissions": ["receipts:write"],
+                "pages": {"entry": "index.html"},
+                "hooks": [
+                    {
+                        "id": "tag-receipt",
+                        "collection": "receipts",
+                        "event": "after_create",
+                        "worker": "tally-worker",
+                        "description": "Tag large receipts"
+                    }
+                ],
+                "actions": [
+                    {
+                        "id": "summarize",
+                        "name": "summarize",
+                        "scope": "collection",
+                        "collection": "receipts",
+                        "worker": "tally-worker",
+                        "description": "Summarize household receipts"
+                    }
+                ]
+            }),
+            &[("index.html", "<h1>Tally</h1>")],
         ),
     )
     .await;
-    hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(costco()))
-        .await;
 
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/tally:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "count", "input": {"source": "test"}})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
-    assert_eq!(r.body["result"]["count"], 1);
-    assert_eq!(r.body["logs"][0], "big receipts: 1");
+    // Installing the app automatically provisioned its worker, hook, and custom action in Homebase!
+    let hooks = hub.call("GET", "/v1/hooks", Some(&admin), &[], None).await;
+    assert_eq!(hooks.status, StatusCode::OK, "{}", hooks.body);
+    assert!(hooks.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["id"] == "tally-tag-receipt" && h["collection"] == "receipts"));
 
-    let path = r.body["result"]["created"].as_str().unwrap().to_string();
-    let r = hub
-        .call(
-            "GET",
-            &format!("/v1/{path}/revisions"),
-            Some(&admin),
-            &[],
-            None,
-        )
-        .await;
-    assert_eq!(r.body["results"][0]["actor"], "apps/tally");
+    let actions = hub.call("GET", "/v1/actions", Some(&admin), &[], None).await;
+    assert_eq!(actions.status, StatusCode::OK, "{}", actions.body);
+    assert!(actions.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == "tally-summarize" && a["name"] == "summarize"));
 
-    let r = hub
-        .call("GET", "/v1/apps/tally/runs", Some(&admin), &[], None)
+    // Creating a receipt enqueues a durable invocation for the app's Pull Worker.
+    let created = hub
+        .call("POST", "/v1/receipts?id=r1", Some(&admin), &[], Some(costco()))
         .await;
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
-}
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let invs = hub
+        .call("GET", "/v1/invocations?worker=tally-worker", Some(&admin), &[], None)
+        .await;
+    assert_eq!(invs.status, StatusCode::OK, "{}", invs.body);
+    assert!(
+        !invs.body["results"].as_array().unwrap().is_empty(),
+        "expected durable outbox invocation for manifest hook: {}",
+        invs.body
+    );
 
-#[tokio::test]
-async fn triggers_fire_when_records_change() {
-    let (hub, admin) = TestHub::set_up().await;
-    hub.register_types(&admin, &["receipts"]).await;
-    let handler = r#"
-        function run(event) {
-          homestead.records.update(event.path, { ext: { tagger: { big: event.record.total.amount > 100 } } });
-        }
-    "#;
-    install(
-        &hub,
-        &admin,
-        bundle(
-            "tagger",
-            "1.0.0",
-            json!({"permissions": ["receipts:write"], "handlers": [{"id": "tag", "file": "tag.js", "triggers": [{"collection": "receipts", "on": ["create"]}]}]}),
-            &[("tag.js", handler)],
-        ),
-    )
-    .await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/receipts?id=r1",
-            Some(&admin),
-            &[],
-            Some(costco()),
-        )
+    // Uninstalling the app cleans up its provisioned hooks and actions.
+    let del = hub
+        .call("DELETE", "/v1/apps/tally", Some(&admin), &[], None)
         .await;
-    assert_eq!(r.status, StatusCode::OK);
-
-    let mut tagged = Value::Null;
-    for _ in 0..50 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let r = hub
-            .call("GET", "/v1/receipts/r1", Some(&admin), &[], None)
-            .await;
-        if !r.body["ext"]["tagger"].is_null() {
-            tagged = r.body["ext"]["tagger"].clone();
-            break;
-        }
-    }
-    assert_eq!(tagged, json!({"big": true}));
-    // The app's own update didn't trigger it again.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let r = hub
-        .call("GET", "/v1/apps/tagger/runs", Some(&admin), &[], None)
-        .await;
-    assert_eq!(r.body["results"].as_array().unwrap().len(), 1);
-    assert_eq!(r.body["results"][0]["event_type"], "record.create");
+    assert_eq!(del.status, StatusCode::OK, "{}", del.body);
+    let hooks_after = hub.call("GET", "/v1/hooks", Some(&admin), &[], None).await;
+    assert!(hooks_after.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|h| h["id"] != "tally-tag-receipt"));
+    let actions_after = hub.call("GET", "/v1/actions", Some(&admin), &[], None).await;
+    assert!(actions_after.body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["id"] != "tally-summarize"));
 }
 
 #[tokio::test]
@@ -1234,8 +1209,8 @@ async fn app_pages_are_served_on_their_own_origin() {
         bundle(
             "chores",
             "1.0.0",
-            json!({"permissions": ["events:read"], "pages": {"entry": "index.html"}, "handlers": [{"id": "h", "file": "secret.js"}]}),
-            &[("index.html", "<h1>Chores</h1>"), ("app.js", "console.log(1)"), ("secret.js", "function run(){}")],
+            json!({"permissions": ["events:read"], "pages": {"entry": "index.html"}}),
+            &[("index.html", "<h1>Chores</h1>"), ("app.js", "console.log(1)")],
         ),
     )
     .await;
@@ -1270,12 +1245,6 @@ async fn app_pages_are_served_on_their_own_origin() {
     assert_eq!(
         sdk.headers()["content-type"],
         "text/javascript; charset=utf-8"
-    );
-    assert_eq!(
-        get("chores.apps.localhost:8787", "/secret.js")
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
     );
     assert_eq!(
         get("chores.apps.localhost:8787", "/manifest.json")
@@ -1323,17 +1292,6 @@ fn fragment_token(location: &str) -> String {
 #[tokio::test]
 async fn guests_go_from_invite_link_to_a_shared_page() {
     let (hub, admin) = TestHub::set_up().await;
-    let publish = r#"
-        function run(event) {
-          return homestead.surfaces.publish("weekly", {
-            people: ["people/june"],
-            data: { title: "This week", photos: event.input.photos },
-            files: event.input.photos,
-          });
-        }
-    "#;
-    let check =
-        r#"function run(event) { return homestead.surfaces.get(event.input.share).responses; }"#;
     install(
         &hub,
         &admin,
@@ -1342,10 +1300,10 @@ async fn guests_go_from_invite_link_to_a_shared_page() {
             "1.0.0",
             json!({
                 "permissions": ["photos:read", "blobs:read"],
-                "handlers": [{"id": "publish", "file": "publish.js"}, {"id": "check", "file": "check.js"}],
+                "pages": {"entry": "index.html"},
                 "surfaces": [{"id": "weekly", "display_name": "This week's photos", "page": "weekly.html"}]
             }),
-            &[("publish.js", publish), ("check.js", check), ("weekly.html", "<h1>Weekly</h1>")],
+            &[("index.html", "<h1>Digest</h1>"), ("weekly.html", "<h1>Weekly</h1>")],
         ),
     )
     .await;
@@ -1360,17 +1318,23 @@ async fn guests_go_from_invite_link_to_a_shared_page() {
     let shared = upload(&hub, &admin, b"shared photo").await;
     let private = upload(&hub, &admin, b"not shared").await;
 
+    let page_tok = page_token(&hub, "digest", &admin).await;
     let r = hub
         .call(
             "POST",
-            "/v1/apps/digest:runHandler",
-            Some(&admin),
+            "/v1/apps/digest:publishSurface",
+            Some(&page_tok),
             &[],
-            Some(json!({"handler": "publish", "input": {"photos": [shared]}})),
+            Some(json!({
+                "surface": "weekly",
+                "people": ["people/june"],
+                "data": { "title": "This week", "photos": [shared] },
+                "files": [shared],
+            })),
         )
         .await;
-    assert_eq!(r.body["status"], "succeeded", "{}", r.body);
-    let share = r.body["result"]["path"].as_str().unwrap().to_string();
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let share = r.body["path"].as_str().unwrap().to_string();
     let share_id = share.strip_prefix("shares/").unwrap().to_string();
 
     let r = hub
@@ -1496,15 +1460,16 @@ async fn guests_go_from_invite_link_to_a_shared_page() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let r = hub
         .call(
-            "POST",
-            "/v1/apps/digest:runHandler",
-            Some(&admin),
+            "GET",
+            &format!("/v1/shares/{share_id}"),
+            Some(&page_tok),
             &[],
-            Some(json!({"handler": "check", "input": {"share": share}})),
+            None,
         )
         .await;
-    assert_eq!(r.body["result"][0]["person"], "people/june");
-    assert_eq!(r.body["result"][0]["response"]["heart"], true);
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["responses"][0]["person"], "people/june");
+    assert_eq!(r.body["responses"][0]["response"]["heart"], true);
 
     // Revoking ends it.
     hub.call(
@@ -1767,7 +1732,7 @@ async fn a_builder_agent_builds_and_validates_in_a_sandbox_over_mcp() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let list = mcp(&hub, &agent, "tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 36);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 35);
 
     let (err, docs) = tool(&hub, &agent, "read_docs", json!({})).await;
     assert!(!err && docs.as_str().unwrap().contains("the agent's guide"));
@@ -1789,14 +1754,10 @@ async fn a_builder_agent_builds_and_validates_in_a_sandbox_over_mcp() {
 
     let manifest = json!({
         "manifest_version": 1, "id": "spend", "display_name": "Spending", "version": "0.1.0",
-        "permissions": ["receipts:read"], "pages": {"entry": "index.html"},
-        "handlers": [{"id": "total", "file": "total.js"}]
+        "permissions": ["receipts:read"], "pages": {"entry": "index.html"}
     })
     .to_string();
-    let handler = "function run() { const { results } = homestead.records.list('receipts', { max_page_size: 100 }); \
-                   return results.reduce((s, r) => s + r.total.amount, 0); }";
-    let files =
-        json!({"manifest.json": manifest, "total.js": handler, "index.html": "<h1>Spending</h1>"});
+    let files = json!({"manifest.json": manifest, "index.html": "<h1>Spending</h1>"});
     let (err, installed) = tool(
         &hub,
         &agent,
@@ -1827,21 +1788,6 @@ async fn a_builder_agent_builds_and_validates_in_a_sandbox_over_mcp() {
         r.status,
         StatusCode::UNAUTHORIZED,
         "not on the real Homestead"
-    );
-
-    let (err, run) = tool(
-        &hub,
-        &agent,
-        "sandbox_run_handler",
-        json!({"sandbox": sandbox, "app": "spend", "handler": "total"}),
-    )
-    .await;
-    assert!(!err, "{run}");
-    assert_eq!(run["status"], "succeeded", "{run}");
-    let total = run["result"].as_f64().unwrap();
-    assert!(
-        (total - 932.7).abs() < 0.01,
-        "all eight sample receipts: {run}"
     );
 
     let (_, call) = tool(&hub, &agent, "sandbox_call", json!({"sandbox": sandbox, "method": "GET", "path": "receipts?filter=merchant%20%3D%3D%20%22Costco%22"})).await;
@@ -2079,17 +2025,9 @@ async fn page_token(hub: &TestHub, app: &str, session: &str) -> String {
 }
 
 #[tokio::test]
-async fn apps_get_tasks_state_and_page_runs() {
+async fn apps_get_tasks_and_state() {
     let (hub, admin) = TestHub::set_up().await;
     hub.register_types(&admin, &["tasks"]).await;
-    let handler = r#"
-        function run(event) {
-          const n = (homestead.state.get().runs || 0) + 1;
-          homestead.state.update({ runs: n });
-          const { results } = homestead.records.list("tasks", { filter: 'done == false', order_by: "title" });
-          return { runs: n, open: results.map((t) => t.title), person: event.person || null };
-        }
-    "#;
     let preview = hub
         .call(
             "POST",
@@ -2099,9 +2037,8 @@ async fn apps_get_tasks_state_and_page_runs() {
             Some(bundle(
                 "chores",
                 "1.0.0",
-                json!({"permissions": ["tasks:extend", "blobs:read"], "pages": {"entry": "index.html"},
-                       "handlers": [{"id": "open", "file": "open.js", "from_pages": true}]}),
-                &[("open.js", handler), ("index.html", "<h1>Chores</h1>")],
+                json!({"permissions": ["tasks:extend", "blobs:read"], "pages": {"entry": "index.html"}}),
+                &[("index.html", "<h1>Chores</h1>")],
             )),
         )
         .await;
@@ -2118,7 +2055,6 @@ async fn apps_get_tasks_state_and_page_runs() {
             "Read tasks and add notes of its own to them",
             "Read files",
             "Keep its own fields on records (chores)",
-            "Let people run \"open\" from its pages",
         ]
     );
     install(
@@ -2127,14 +2063,12 @@ async fn apps_get_tasks_state_and_page_runs() {
         bundle(
             "chores",
             "1.0.0",
-            json!({"permissions": ["tasks:extend", "blobs:read"], "pages": {"entry": "index.html"},
-                   "handlers": [{"id": "open", "file": "open.js", "from_pages": true}]}),
-            &[("open.js", handler), ("index.html", "<h1>Chores</h1>")],
+            json!({"permissions": ["tasks:extend", "blobs:read"], "pages": {"entry": "index.html"}}),
+            &[("index.html", "<h1>Chores</h1>")],
         ),
     )
     .await;
 
-    // Tasks are a core type.
     for (id, title, owner) in [
         ("milk", "Milk", "household"),
         ("call", "Call the bank", "household"),
@@ -2192,108 +2126,27 @@ async fn apps_get_tasks_state_and_page_runs() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
-    // A page runs a from_pages handler for the person signed in.
+    // Per-app state is readable and writable by app page tokens, not raw member tokens.
     let page = page_token(&hub, "chores", &maya).await;
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/chores:runHandler",
-            Some(&page),
-            &[],
-            Some(json!({"handler": "open"})),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(
-        r.body["result"],
-        json!({"runs": 1, "open": ["Call the bank", "Milk"], "person": "people/maya"})
-    );
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/chores:runHandler",
-            Some(&maya),
-            &[],
-            Some(json!({"handler": "open"})),
-        )
-        .await;
-    assert_eq!(
-        r.status,
-        StatusCode::FORBIDDEN,
-        "members can't call it directly"
-    );
-
-    // State is shared between pages and handlers.
-    let r = hub
-        .call("GET", "/v1/apps/chores/state", Some(&page), &[], None)
-        .await;
-    assert_eq!(r.body["values"], json!({"runs": 1}));
     let r = hub
         .call(
             "PATCH",
             "/v1/apps/chores/state",
             Some(&page),
             &[],
-            Some(json!({"values": {"theme": "green"}})),
+            Some(json!({"values": {"runs": 1, "theme": "green"}})),
         )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["values"], json!({"runs": 1, "theme": "green"}));
+    let r = hub
+        .call("GET", "/v1/apps/chores/state", Some(&page), &[], None)
         .await;
     assert_eq!(r.body["values"], json!({"runs": 1, "theme": "green"}));
     let r = hub
         .call("GET", "/v1/apps/chores/state", Some(&maya), &[], None)
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-
-    // Without a page, the app sees the same household tasks.
-    let r = hub
-        .call(
-            "POST",
-            "/v1/apps/chores:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "open"})),
-        )
-        .await;
-    assert_eq!(r.body["result"]["open"], json!(["Call the bank", "Milk"]));
-}
-
-#[tokio::test]
-async fn failing_triggers_retry_once() {
-    let (hub, admin) = TestHub::set_up().await;
-    hub.register_types(&admin, &["receipts"]).await;
-    install(
-        &hub,
-        &admin,
-        bundle(
-            "flaky",
-            "1.0.0",
-            json!({"permissions": ["receipts:read"], "extensions": [],
-                   "handlers": [{"id": "boom", "file": "boom.js", "triggers": [{"collection": "receipts", "on": ["create"]}]}]}),
-            &[("boom.js", "function run(event) { throw new Error('the tax API is down'); }")],
-        ),
-    )
-    .await;
-    hub.call("POST", "/v1/receipts", Some(&admin), &[], Some(costco()))
-        .await;
-    let mut runs = Vec::new();
-    for _ in 0..60 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let r = hub
-            .call("GET", "/v1/apps/flaky/runs", Some(&admin), &[], None)
-            .await;
-        runs = r.body["results"].as_array().cloned().unwrap_or_default();
-        if runs.len() >= 2 {
-            break;
-        }
-    }
-    assert_eq!(runs.len(), 2, "{runs:?}");
-    assert!(runs.iter().all(|r| r["status"] == "failed"), "{runs:?}");
-    assert!(
-        runs[0]["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("the tax API is down"),
-        "{runs:?}"
-    );
 }
 
 #[tokio::test]
@@ -2868,7 +2721,7 @@ async fn agents_get_the_guide_examples_resources_and_prompts() {
         .as_str()
         .unwrap()
         .contains("\"grocery-list\""));
-    assert!(ex["files"]["handlers/categorize.js"].is_string());
+    assert!(ex["files"]["App.tsx"].is_string());
 
     let res = mcp(&hub, &agent, "resources/list", json!({})).await;
     let uris: Vec<&str> = res["result"]["resources"]
@@ -2878,18 +2731,18 @@ async fn agents_get_the_guide_examples_resources_and_prompts() {
         .map(|r| r["uri"].as_str().unwrap())
         .collect();
     assert!(uris.contains(&"homestead://docs/guide"));
-    assert!(uris.contains(&"homestead://examples/grocery-list/handlers/categorize.js"));
+    assert!(uris.contains(&"homestead://examples/grocery-list/constants.ts"));
     let read = mcp(
         &hub,
         &agent,
         "resources/read",
-        json!({"uri": "homestead://examples/grocery-list/handlers/categorize.js"}),
+        json!({"uri": "homestead://examples/grocery-list/constants.ts"}),
     )
     .await;
     assert!(read["result"]["contents"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("AISLES"));
+        .contains("STORE_SECTIONS"));
     let missing = mcp(
         &hub,
         &agent,
@@ -3332,7 +3185,7 @@ async fn members_discover_installed_apps_and_urls_respect_flat_hosts() {
     )
     .await;
 
-    // 2. Headless (handler-only) app without pages.
+    // 2. Headless (hook-only) app without pages.
     install(
         &hub,
         &admin,
@@ -3342,9 +3195,9 @@ async fn members_discover_installed_apps_and_urls_respect_flat_hosts() {
             json!({
                 "display_name": "Background Worker",
                 "permissions": ["receipts:read"],
-                "handlers": [{"id": "run", "file": "run.js"}],
+                "hooks": [{"id": "on-receipt", "collection": "receipts", "event": "after_create", "worker": "worker"}],
             }),
-            &[("run.js", "function run() { return {}; }")],
+            &[],
         ),
     )
     .await;
@@ -3455,23 +3308,6 @@ async fn guests_and_members_discover_their_active_shares_only() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["display_name"], "june");
 
-    let handler = r#"
-        function run(event) {
-          const s1 = homestead.surfaces.publish("weekly", {
-            people: ["people/june", "people/maya"],
-            data: { secret: "family-photos" },
-          });
-          const s2 = homestead.surfaces.publish("weekly", {
-            people: ["people/maya"],
-            data: { secret: "maya-only" },
-          });
-          const s3 = homestead.surfaces.publish("weekly", {
-            people: ["people/june"],
-            data: { secret: "to-revoke" },
-          });
-          return { s1: s1.id, s2: s2.id, s3: s3.id };
-        }
-    "#;
     install(
         &hub,
         &admin,
@@ -3480,26 +3316,61 @@ async fn guests_and_members_discover_their_active_shares_only() {
             "1.0.0",
             json!({
                 "display_name": "Photo Digest",
-                "handlers": [{"id": "pub", "file": "pub.js"}],
+                "pages": {"entry": "index.html"},
                 "surfaces": [{"id": "weekly", "display_name": "This week's photos", "page": "weekly.html"}],
             }),
-            &[("pub.js", handler), ("weekly.html", "<h1>Photos</h1>")],
+            &[("index.html", "<h1>Digest</h1>"), ("weekly.html", "<h1>Photos</h1>")],
         ),
     )
     .await;
 
-    let run = hub
+    let page_tok = page_token(&hub, "digest", &admin).await;
+    let r1 = hub
         .call(
             "POST",
-            "/v1/apps/digest:runHandler",
-            Some(&admin),
+            "/v1/apps/digest:publishSurface",
+            Some(&page_tok),
             &[],
-            Some(json!({"handler": "pub"})),
+            Some(json!({
+                "surface": "weekly",
+                "people": ["people/june", "people/maya"],
+                "data": { "secret": "family-photos" },
+            })),
         )
         .await;
-    assert_eq!(run.status, StatusCode::OK, "{}", run.body);
-    let s1 = run.body["result"]["s1"].as_str().unwrap().to_string();
-    let s3 = run.body["result"]["s3"].as_str().unwrap().to_string();
+    assert_eq!(r1.status, StatusCode::OK, "{}", r1.body);
+    let s1 = r1.body["id"].as_str().unwrap().to_string();
+
+    let r2 = hub
+        .call(
+            "POST",
+            "/v1/apps/digest:publishSurface",
+            Some(&page_tok),
+            &[],
+            Some(json!({
+                "surface": "weekly",
+                "people": ["people/maya"],
+                "data": { "secret": "maya-only" },
+            })),
+        )
+        .await;
+    assert_eq!(r2.status, StatusCode::OK, "{}", r2.body);
+
+    let r3 = hub
+        .call(
+            "POST",
+            "/v1/apps/digest:publishSurface",
+            Some(&page_tok),
+            &[],
+            Some(json!({
+                "surface": "weekly",
+                "people": ["people/june"],
+                "data": { "secret": "to-revoke" },
+            })),
+        )
+        .await;
+    assert_eq!(r3.status, StatusCode::OK, "{}", r3.body);
+    let s3 = r3.body["id"].as_str().unwrap().to_string();
 
     // Revoke s3 so June should no longer see it.
     let r = hub
@@ -4474,425 +4345,6 @@ async fn app_schema_manifests_preview_collision_resolution_and_uninstall() {
     assert_eq!(r.body["title"], "Sourdough");
     assert!(r.body["ext"].get("recipe_book").is_none());
     assert_eq!(r.body["ext"]["chef_notes"]["stars"], 5);
-}
-
-#[tokio::test]
-async fn reactive_bridge_links_actor_and_trigger_loop_protection() {
-    let (hub, admin) = TestHub::set_up().await;
-
-    // Register dynamic collections: meal_plans, grocery_items, secrets, ping, pong.
-    for spec in [
-        json!({
-            "name": "meal_plans",
-            "type_name": "meal_plan",
-            "fields": [
-                {"name": "title", "kind": "string", "required": true},
-                {"name": "ingredients", "kind": "array", "of": {"kind": "string"}}
-            ]
-        }),
-        json!({
-            "name": "grocery_items",
-            "type_name": "grocery_item",
-            "fields": [
-                {"name": "name", "kind": "string", "required": true},
-                {"name": "done", "kind": "bool"}
-            ]
-        }),
-        json!({
-            "name": "secrets",
-            "type_name": "secret",
-            "fields": [
-                {"name": "note", "kind": "string", "required": true}
-            ]
-        }),
-        json!({
-            "name": "pings",
-            "type_name": "ping",
-            "fields": [
-                {"name": "hop", "kind": "number", "required": true}
-            ]
-        }),
-        json!({
-            "name": "pongs",
-            "type_name": "pong",
-            "fields": [
-                {"name": "hop", "kind": "number", "required": true}
-            ]
-        }),
-    ] {
-        let r = hub
-            .call("POST", "/v1/types", Some(&admin), &[], Some(spec))
-            .await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    }
-
-    // 1. Install least-privilege reactive Bridge app: meal_plans:read + grocery_items:write.
-    let bridge_js = r#"
-        function run(event) {
-          const wanted = event.record.ingredients || [];
-          const existingLinks = homestead.links.list(event.path, {
-            relation: "generates",
-            direction: "from",
-          });
-          const byName = {};
-          const keptPaths = {};
-          for (const lk of existingLinks) {
-            const item = homestead.records.get(lk.to_path);
-            byName[item.name] = lk.to_path;
-          }
-          for (const ing of wanted) {
-            if (byName[ing]) {
-              keptPaths[byName[ing]] = true;
-            } else {
-              const created = homestead.records.create("grocery_items", { name: ing, done: false });
-              homestead.links.create(event.path, "generates", created.path);
-              keptPaths[created.path] = true;
-            }
-          }
-          // Remove links & grocery items for removed ingredients.
-          for (const lk of existingLinks) {
-            if (!keptPaths[lk.to_path]) {
-              homestead.links.delete(event.path, "generates", lk.to_path);
-              homestead.records.delete(lk.to_path);
-            }
-          }
-          const finalLinks = homestead.links.list(event.path, {
-            relation: "generates",
-            direction: "from",
-          });
-          return {
-            actor: event.actor,
-            type: event.type,
-            link_count: finalLinks.length,
-            all_visible_links: homestead.links.list(event.path),
-          };
-        }
-    "#;
-    let bridge = bundle(
-        "meal-grocery-bridge",
-        "1.0.0",
-        json!({
-            "permissions": ["meal_plans:read", "grocery_items:write"],
-            "handlers": [{
-                "id": "sync",
-                "file": "sync.js",
-                "triggers": [{"collection": "meal_plans", "on": ["create", "update"]}]
-            }]
-        }),
-        &[("sync.js", bridge_js)],
-    );
-    install(&hub, &admin, bridge).await;
-
-    // Create a meal plan -> Bridge creates 2 linked grocery_items.
-    let meal = hub
-        .call(
-            "POST",
-            "/v1/meal_plans?id=mp1",
-            Some(&admin),
-            &[],
-            Some(json!({"title": "Tacos", "ingredients": ["Tortillas", "Salsa"]})),
-        )
-        .await;
-    assert_eq!(meal.status, StatusCode::OK, "{}", meal.body);
-
-    let mut run_count = 0usize;
-    for _ in 0..60 {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        let runs = hub
-            .call(
-                "GET",
-                "/v1/apps/meal-grocery-bridge/runs",
-                Some(&admin),
-                &[],
-                None,
-            )
-            .await;
-        let list = runs.body["results"].as_array().unwrap();
-        if !list.is_empty() {
-            run_count = list.len();
-            assert_eq!(list[0]["status"], "succeeded", "{}", list[0]);
-            assert!(
-                list[0]["result"]["actor"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("people/"),
-                "expected event.actor to be people/..., got: {}",
-                list[0]["result"]
-            );
-            assert_eq!(list[0]["result"]["link_count"], 2);
-            break;
-        }
-    }
-    assert_eq!(run_count, 1);
-
-    let items = hub
-        .call("GET", "/v1/grocery_items", Some(&admin), &[], None)
-        .await;
-    assert_eq!(items.body["results"].as_array().unwrap().len(), 2);
-
-    // Create a secret record and link it directly in Store; Bridge (no secrets:read) must NOT see it.
-    hub.call(
-        "POST",
-        "/v1/secrets?id=sec1",
-        Some(&admin),
-        &[],
-        Some(json!({"note": "private"})),
-    )
-    .await;
-    let secret_linker = bundle(
-        "secret-linker",
-        "1.0.0",
-        json!({
-            "permissions": ["meal_plans:read", "secrets:write"],
-            "handlers": [{"id": "link", "file": "link.js"}]
-        }),
-        &[(
-            "link.js",
-            r#"function run() { return homestead.links.create("meal_plans/mp1", "secret_ref", "secrets/sec1"); }"#,
-        )],
-    );
-    install(&hub, &admin, secret_linker).await;
-    let sl = hub
-        .call(
-            "POST",
-            "/v1/apps/secret-linker:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "link"})),
-        )
-        .await;
-    assert_eq!(sl.status, StatusCode::OK, "{}", sl.body);
-    assert_eq!(sl.body["status"], "succeeded", "{}", sl.body);
-
-    // Update meal plan: keep "Salsa", drop "Tortillas", add "Avocado".
-    let upd = hub
-        .call(
-            "PATCH",
-            "/v1/meal_plans/mp1",
-            Some(&admin),
-            &[],
-            Some(json!({"ingredients": ["Salsa", "Avocado"]})),
-        )
-        .await;
-    assert_eq!(upd.status, StatusCode::OK, "{}", upd.body);
-
-    for _ in 0..60 {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        let runs = hub
-            .call(
-                "GET",
-                "/v1/apps/meal-grocery-bridge/runs",
-                Some(&admin),
-                &[],
-                None,
-            )
-            .await;
-        let list = runs.body["results"].as_array().unwrap();
-        if list.len() >= 2 {
-            assert_eq!(list[0]["status"], "succeeded", "{}", list[0]);
-            assert_eq!(list[0]["result"]["link_count"], 2);
-            // Secret link must be filtered out of `all_visible_links`!
-            let all_vis = list[0]["result"]["all_visible_links"].as_array().unwrap();
-            assert_eq!(all_vis.len(), 2, "secret link must be hidden: {all_vis:?}");
-            assert!(all_vis
-                .iter()
-                .all(|l| !l["to_path"].as_str().unwrap().starts_with("secrets/")));
-            break;
-        }
-    }
-    let items2 = hub
-        .call("GET", "/v1/grocery_items", Some(&admin), &[], None)
-        .await;
-    let mut names: Vec<&str> = items2.body["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["name"].as_str().unwrap())
-        .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec!["Avocado", "Salsa"],
-        "must update without duplicates and remove deleted ingredient"
-    );
-
-    // 2. Verify unauthorized app gets PermissionDenied on homestead.links.create & delete.
-    let ro_app = bundle(
-        "readonly-linker",
-        "1.0.0",
-        json!({
-            "permissions": ["meal_plans:read", "grocery_items:read"],
-            "handlers": [{"id": "try-link", "file": "try.js"}]
-        }),
-        &[(
-            "try.js",
-            r#"function run() {
-              const g = homestead.records.list("grocery_items").results[0];
-              homestead.links.create("meal_plans/mp1", "bad", g.path);
-            }"#,
-        )],
-    );
-    install(&hub, &admin, ro_app).await;
-    let ro_run = hub
-        .call(
-            "POST",
-            "/v1/apps/readonly-linker:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "try-link"})),
-        )
-        .await;
-    assert_eq!(ro_run.status, StatusCode::OK, "{}", ro_run.body);
-    assert_eq!(ro_run.body["status"], "failed", "{}", ro_run.body);
-    assert!(
-        ro_run.body["error"]
-            .as_str()
-            .unwrap()
-            .contains("write or extend permission"),
-        "{}",
-        ro_run.body
-    );
-
-    // 3. Verify direct homestead.links.{create, list, delete}.
-    let direct_linker = bundle(
-        "direct-linker",
-        "1.0.0",
-        json!({
-            "permissions": ["meal_plans:read", "grocery_items:write"],
-            "handlers": [{"id": "check", "file": "check.js"}]
-        }),
-        &[(
-            "check.js",
-            r#"function run() {
-              const g = homestead.records.create("grocery_items", { name: "Lime" });
-              const created = homestead.links.create("meal_plans/mp1", "garnish", g.path);
-              const listed = homestead.links.list("meal_plans/mp1", { relation: "garnish", direction: "from" });
-              const deleted = homestead.links.delete("meal_plans/mp1", "garnish", g.path);
-              const after = homestead.links.list("meal_plans/mp1", { relation: "garnish", direction: "from" });
-              return { created, listed, deleted, after };
-            }"#,
-        )],
-    );
-    install(&hub, &admin, direct_linker).await;
-    let bl_run = hub
-        .call(
-            "POST",
-            "/v1/apps/direct-linker:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "check"})),
-        )
-        .await;
-    assert_eq!(bl_run.status, StatusCode::OK, "{}", bl_run.body);
-    assert_eq!(bl_run.body["status"], "succeeded", "{}", bl_run.body);
-    let listed = bl_run.body["result"]["listed"].as_array().unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0]["from_path"], "meal_plans/mp1");
-    assert!(listed[0]["to_path"]
-        .as_str()
-        .unwrap()
-        .starts_with("grocery_items/"));
-    assert_eq!(bl_run.body["result"]["after"].as_array().unwrap().len(), 0);
-
-    // 4. Verify self-skip + cross-app loop protection at MAX_TRIGGER_DEPTH = 4.
-    let bridge_a = bundle(
-        "bridge-a",
-        "1.0.0",
-        json!({
-            "permissions": ["pings:write", "pongs:write"],
-            "handlers": [{
-                "id": "on-ping",
-                "file": "a.js",
-                "triggers": [{"collection": "pings", "on": ["create", "update"]}]
-            }]
-        }),
-        &[(
-            "a.js",
-            r#"function run(e) {
-              // Also update own triggered collection to confirm self-skip doesn't re-trigger bridge-a!
-              homestead.records.update(e.path, { hop: e.record.hop });
-              homestead.records.create("pongs", { hop: e.record.hop + 1 });
-              return { actor: e.actor, hop: e.record.hop };
-            }"#,
-        )],
-    );
-    let bridge_b = bundle(
-        "bridge-b",
-        "1.0.0",
-        json!({
-            "permissions": ["pings:write", "pongs:write"],
-            "handlers": [{
-                "id": "on-pong",
-                "file": "b.js",
-                "triggers": [{"collection": "pongs", "on": ["create", "update"]}]
-            }]
-        }),
-        &[(
-            "b.js",
-            r#"function run(e) {
-              homestead.records.create("pings", { hop: e.record.hop + 1 });
-              return { actor: e.actor, hop: e.record.hop };
-            }"#,
-        )],
-    );
-    install(&hub, &admin, bridge_a).await;
-    install(&hub, &admin, bridge_b).await;
-
-    // Seed one ping at depth 0 -> depth 1 (bridge-a) -> depth 2 (bridge-b) -> depth 3 (bridge-a) -> depth 4 (bridge-b) -> STOP!
-    let seed = hub
-        .call(
-            "POST",
-            "/v1/pings?id=p0",
-            Some(&admin),
-            &[],
-            Some(json!({"hop": 0})),
-        )
-        .await;
-    assert_eq!(seed.status, StatusCode::OK, "{}", seed.body);
-
-    for _ in 0..80 {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        let ra = hub
-            .call("GET", "/v1/apps/bridge-a/runs", Some(&admin), &[], None)
-            .await;
-        let rb = hub
-            .call("GET", "/v1/apps/bridge-b/runs", Some(&admin), &[], None)
-            .await;
-        if ra.body["results"].as_array().unwrap().len() >= 2
-            && rb.body["results"].as_array().unwrap().len() >= 2
-        {
-            break;
-        }
-    }
-    // Wait extra time to prove the loop genuinely halted at MAX_TRIGGER_DEPTH = 4.
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-
-    let runs_a = hub
-        .call("GET", "/v1/apps/bridge-a/runs", Some(&admin), &[], None)
-        .await;
-    let runs_b = hub
-        .call("GET", "/v1/apps/bridge-b/runs", Some(&admin), &[], None)
-        .await;
-    let list_a = runs_a.body["results"].as_array().unwrap();
-    let list_b = runs_b.body["results"].as_array().unwrap();
-    assert_eq!(
-        list_a.len(),
-        2,
-        "bridge-a must run exactly twice (depths 1 and 3): {list_a:?}"
-    );
-    assert_eq!(
-        list_b.len(),
-        2,
-        "bridge-b must run exactly twice (depths 2 and 4): {list_b:?}"
-    );
-    // Verify actor propagation along the chain (runs are newest-first).
-    assert_eq!(list_b[0]["result"]["actor"], "apps/bridge-a");
-    assert_eq!(list_a[0]["result"]["actor"], "apps/bridge-b");
-    assert_eq!(list_b[1]["result"]["actor"], "apps/bridge-a");
-    assert!(list_a[1]["result"]["actor"]
-        .as_str()
-        .unwrap()
-        .starts_with("people/"));
 }
 
 #[tokio::test]
@@ -8036,7 +7488,7 @@ async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_wi
         .await;
     assert_eq!(inst.status, StatusCode::OK, "{}", inst.body);
 
-    // Verify dynamic TypeScript definitions expose PageAiClient & HandlerAiAPI at all 3 URLs.
+    // Verify dynamic TypeScript definitions expose PageAiClient at all 3 URLs.
     let ts_api = raw(
         &hub,
         Request::builder()
@@ -8051,7 +7503,6 @@ async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_wi
     let ts_api_bytes = ts_api.into_body().collect().await.unwrap().to_bytes();
     let ts_api_text = String::from_utf8(ts_api_bytes.to_vec()).unwrap();
     assert!(ts_api_text.contains("export interface PageAiClient"));
-    assert!(ts_api_text.contains("export interface HandlerAiAPI"));
     for dts_path in ["/_homestead/sdk.d.ts", "/_homestead/homestead.d.ts"] {
         let r = raw(
             &hub,
@@ -8067,10 +7518,9 @@ async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_wi
         let bytes = r.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body.contains("export interface PageAiClient"));
-        assert!(body.contains("export interface HandlerAiAPI"));
     }
 
-    // 1. With AI OFF: adding a grocery item triggers categorize.js which degrades gracefully (zero errors).
+    // 1. With AI OFF: adding a grocery item succeeds cleanly and /v1/ai:capabilities reports disabled.
     let milk = hub
         .call(
             "POST",
@@ -8081,22 +7531,11 @@ async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_wi
         )
         .await;
     assert_eq!(milk.status, StatusCode::OK, "{}", milk.body);
-    let mut off_succeeded = false;
-    for _ in 0..40 {
-        let runs = hub
-            .call("GET", "/v1/apps/grocery-list/runs", Some(&admin), &[], None)
-            .await;
-        if let Some(arr) = runs.body["results"].as_array() {
-            if let Some(r) = arr.iter().find(|r| r["handler"] == "categorize") {
-                assert_eq!(r["status"], "succeeded", "AI-off run must not fail: {r}");
-                assert_eq!(r["result"]["skipped"], "ai_unavailable");
-                off_succeeded = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(off_succeeded, "expected grocery-list categorize run with AI off");
+    let caps_off = hub
+        .call("GET", "/v1/ai/capabilities", Some(&admin), &[], None)
+        .await;
+    assert_eq!(caps_off.status, StatusCode::OK, "{}", caps_off.body);
+    assert_eq!(caps_off.body["available"], false, "{}", caps_off.body);
 
     // 2. Configure mock local AI returning {"label":"Produce","confidence":0.94}.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8134,7 +7573,7 @@ async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_wi
         .await;
     assert_eq!(cfg.status, StatusCode::OK, "{}", cfg.body);
 
-    // Creating a grocery item without an aisle automatically gets categorized to "Produce"!
+    // Creating a grocery item and classifying via /v1/ai:classify (as grocery-list/App.tsx does) returns "Produce"!
     let bananas = hub
         .call(
             "POST",
@@ -8147,21 +7586,40 @@ async fn grocery_list_example_degrades_gracefully_with_ai_off_and_categorizes_wi
     assert_eq!(bananas.status, StatusCode::OK, "{}", bananas.body);
     let banana_path = bananas.body["path"].as_str().unwrap().to_string();
 
-    let mut categorized = false;
-    for _ in 0..60 {
-        let rec = hub
-            .call("GET", &format!("/v1/{banana_path}"), Some(&admin), &[], None)
-            .await;
-        if rec.body["aisle"] == "Produce" {
-            categorized = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        categorized,
-        "expected grocery-list categorize handler to set aisle = Produce via mock AI"
-    );
+    let classified = hub
+        .call(
+            "POST",
+            "/v1/ai:generate",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "tier": "fast",
+                "prompt": "Classify grocery item: Organic Bananas",
+                "schema": {
+                    "type": "object",
+                    "required": ["label", "confidence"],
+                    "properties": {
+                        "label": { "type": "string", "enum": ["Produce", "Dairy", "Pantry", "Bakery", "Frozen", "Household", "Other"] },
+                        "confidence": { "type": "number" }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(classified.status, StatusCode::OK, "{}", classified.body);
+    assert_eq!(classified.body["data"]["label"], "Produce", "{}", classified.body);
+
+    let patched = hub
+        .call(
+            "PATCH",
+            &format!("/v1/{banana_path}"),
+            Some(&admin),
+            &[],
+            Some(json!({ "aisle": classified.body["data"]["label"] })),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    assert_eq!(patched.body["aisle"], "Produce");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8686,20 +8144,6 @@ async fn documents_and_receipts_work_alone_and_together() {
         .await;
     assert_eq!(manual.status, StatusCode::OK, "{}", manual.body);
 
-    // sync-documents degrades gracefully when `documents` is not installed yet.
-    let sync_before = hub
-        .call(
-            "POST",
-            "/v1/apps/receipts:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({"handler": "sync-documents"})),
-        )
-        .await;
-    assert_eq!(sync_before.status, StatusCode::OK, "{}", sync_before.body);
-    assert_eq!(sync_before.body["status"], "succeeded", "{}", sync_before.body);
-    assert_eq!(sync_before.body["result"]["available"], false);
-
     // 2. Now install `documents` alongside `receipts` — zero warnings, zero overlap conflicts.
     let doc_preview = hub
         .call(
@@ -8748,7 +8192,7 @@ async fn documents_and_receipts_work_alone_and_together() {
     .unwrap();
     let blob_path = blob_json["path"].as_str().unwrap().to_string();
 
-    // 3. Creating a medical-receipt document automatically triggers `receipts/from-document`.
+    // 3. Create a medical-receipt document and link it to an HSA receipt via ext.receipts (as App.tsx does).
     let med_doc = hub
         .call(
             "POST",
@@ -8771,37 +8215,43 @@ async fn documents_and_receipts_work_alone_and_together() {
     assert_eq!(med_doc.status, StatusCode::OK, "{}", med_doc.body);
     let med_doc_path = med_doc.body["path"].as_str().unwrap().to_string();
 
-    // Wait for `receipts/from-document` trigger to stamp ext.receipts.linked_resource.
-    let mut linked = Value::Null;
-    for _ in 0..60 {
-        let g = hub
-            .call("GET", &format!("/v1/{med_doc_path}"), Some(&admin), &[], None)
-            .await;
-        linked = g.body["ext"]["receipts"]["linked_resource"].clone();
-        if linked.is_string() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let linked_path = linked
-        .as_str()
-        .expect("from-document should link hsa_receipts record");
-    assert!(
-        linked_path.starts_with("hsa_receipts/"),
-        "expected hsa_receipts/..., got {linked_path}"
-    );
-
     let mirrored = hub
-        .call("GET", &format!("/v1/{linked_path}"), Some(&admin), &[], None)
+        .call(
+            "POST",
+            "/v1/hsa_receipts",
+            Some(&admin),
+            &[],
+            Some(json!({
+                "merchant": "Valley Dental",
+                "service_date": "2026-06-15T12:00:00Z",
+                "amount": 185.00,
+                "category": "Dental",
+                "status": "Stored",
+                "receipt_file": blob_path,
+                "source_document": med_doc_path
+            })),
+        )
         .await;
     assert_eq!(mirrored.status, StatusCode::OK, "{}", mirrored.body);
-    assert_eq!(mirrored.body["merchant"], "Valley Dental");
-    assert_eq!(mirrored.body["category"], "Dental");
-    assert_eq!(mirrored.body["amount"], 185.0);
-    assert_eq!(mirrored.body["source_document"], med_doc_path);
-    assert_eq!(mirrored.body["receipt_file"], blob_path);
+    let linked_path = mirrored.body["path"].as_str().unwrap().to_string();
+    assert!(linked_path.starts_with("hsa_receipts/"));
 
-    // 4. Creating a charitable-donation-receipt document automatically mirrors into charitable_receipts.
+    let stamped = hub
+        .call(
+            "PATCH",
+            &format!("/v1/{med_doc_path}"),
+            Some(&admin),
+            &[],
+            Some(json!({ "ext": { "receipts": { "linked_resource": linked_path } } })),
+        )
+        .await;
+    assert_eq!(stamped.status, StatusCode::OK, "{}", stamped.body);
+    assert_eq!(
+        stamped.body["ext"]["receipts"]["linked_resource"],
+        linked_path
+    );
+
+    // 4. Create a charitable receipt linked to a charitable-donation-receipt document.
     let char_doc = hub
         .call(
             "POST",
@@ -8826,39 +8276,27 @@ async fn documents_and_receipts_work_alone_and_together() {
     assert_eq!(char_doc.status, StatusCode::OK, "{}", char_doc.body);
     let char_doc_path = char_doc.body["path"].as_str().unwrap().to_string();
 
-    let mut char_linked = Value::Null;
-    for _ in 0..60 {
-        let g = hub
-            .call("GET", &format!("/v1/{char_doc_path}"), Some(&admin), &[], None)
-            .await;
-        char_linked = g.body["ext"]["receipts"]["linked_resource"].clone();
-        if char_linked.is_string() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let char_linked_path = char_linked
-        .as_str()
-        .expect("from-document should link charitable_receipts record");
-    assert!(
-        char_linked_path.starts_with("charitable_receipts/"),
-        "expected charitable_receipts/..., got {char_linked_path}"
-    );
-
     let char_mirrored = hub
         .call(
-            "GET",
-            &format!("/v1/{char_linked_path}"),
+            "POST",
+            "/v1/charitable_receipts",
             Some(&admin),
             &[],
-            None,
+            Some(json!({
+                "organization": "American Red Cross",
+                "donation_date": "2026-07-04T12:00:00Z",
+                "tax_year": 2026,
+                "amount": 300.00,
+                "gift_type": "Cash",
+                "source": "Self",
+                "status": "Unclaimed",
+                "receipt_file": blob_path,
+                "source_document": char_doc_path
+            })),
         )
         .await;
     assert_eq!(char_mirrored.status, StatusCode::OK, "{}", char_mirrored.body);
     assert_eq!(char_mirrored.body["organization"], "American Red Cross");
-    assert_eq!(char_mirrored.body["amount"], 300.0);
-    assert_eq!(char_mirrored.body["gift_type"], "Cash");
-    assert_eq!(char_mirrored.body["source"], "Self");
     assert_eq!(char_mirrored.body["source_document"], char_doc_path);
 }
 
@@ -8941,7 +8379,7 @@ async fn people_and_recipes_examples_install_and_work() {
         .await;
     assert_eq!(rel.status, StatusCode::OK, "{}", rel.body);
 
-    // Install Recipes example and exercise recipes, cookbooks, logs, and extract handler.
+    // Install Recipes example and exercise recipes, cookbooks, and logs.
     let r = hub
         .call(
             "POST",
@@ -9007,23 +8445,6 @@ async fn people_and_recipes_examples_install_and_work() {
         )
         .await;
     assert_eq!(log.status, StatusCode::OK, "{}", log.body);
-
-    // Running extract handler when AI is off should succeed with graceful skip.
-    let run = hub
-        .call(
-            "POST",
-            "/v1/apps/recipes:runHandler",
-            Some(&admin),
-            &[],
-            Some(json!({
-                "handler": "extract",
-                "input": {"text": "Toast\n1 slice bread\n1. Toast bread."}
-            })),
-        )
-        .await;
-    assert_eq!(run.status, StatusCode::OK, "{}", run.body);
-    assert_eq!(run.body["status"], "succeeded", "{}", run.body);
-    assert_eq!(run.body["result"]["skipped"], "ai_unavailable", "{}", run.body);
 }
 
 #[tokio::test]

@@ -30,10 +30,8 @@ thiserror = "2"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 rand = "0.8"
 sha2 = "0.10"
-croner = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-rquickjs = "0.9"
 base64 = "0.22"
 ureq = { version = "2", features = ["json"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

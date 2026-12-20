@@ -40,7 +40,7 @@ This folder is your personal Homestead workspace.
 
 ## Layout
 
-- `apps/` — Live source code for every installed app. Edit `.tsx`, `.ts`, `.js`, `.css`, `.html`, or `handlers/*.js` and refresh your browser — Homestead compiles TypeScript in Rust automatically with zero build step.
+- `apps/` — Live source code for every installed app. Edit `.tsx`, `.ts`, `.js`, `.css`, or `.html` and refresh your browser — Homestead compiles TypeScript in Rust automatically with zero build step.
 - `data/` — Your private SQLite database (`homestead.db`), uploaded files, local sign-in key, and default encrypted backups. **Gitignored by default** so you can `git init` this folder to version-control your apps without committing personal data.
 - `.homestead/` — Live generated `schema.json`, `AGENTS.md` (managed by Homestead), and TypeScript definitions (`homestead.d.ts`, `modules.d.ts`) for all registered household collections.
 - `.mcp.json` & `.cursor/mcp.json` — Auto-generated MCP server config (merges the `homestead` entry without clobbering other servers) so Claude Code and Cursor connect automatically when you open this folder.
@@ -86,8 +86,8 @@ This folder holds your Homestead's live apps (`apps/`), private SQLite vault (`d
 ## How this folder works
 
 - **Read `.homestead/schema.json` first:** It lists every live SQLite collection, its fields, and which apps touch it.
-- **Code edits in `apps/<id>/` are live immediately:** Changes to `.tsx`, `.ts`, `.jsx`, `.js`, `.css`, `.html`, and `handlers/*.js` take effect right away — just refresh the browser or trigger the handler again. Homestead compiles `.tsx`/`.ts`/`.jsx` in Rust automatically (no `npm install` or build step).
-- **Manifest changes need explicit sync:** Edits to `apps/<id>/manifest.json` (permissions, collections, handlers, surfaces, AI settings) are never activated silently. Ask the user to click **Sync from disk** on `#/apps/<id>` or run `homestead validate apps/<id>` and `homestead deploy apps/<id>`.
+- **Code edits in `apps/<id>/` are live immediately:** Changes to `.tsx`, `.ts`, `.jsx`, `.js`, `.css`, and `.html` take effect right away — just refresh the browser. Homestead compiles `.tsx`/`.ts`/`.jsx` in Rust automatically (no `npm install` or build step).
+- **Manifest changes need explicit sync:** Edits to `apps/<id>/manifest.json` (permissions, collections, hooks, actions, surfaces, AI settings) are never activated silently. Ask the user to click **Sync from disk** on `#/apps/<id>` or run `homestead validate apps/<id>` and `homestead deploy apps/<id>`.
 - **Creating a brand-new app:** Put a new folder under `apps/<new-id>/` with `manifest.json` and `index.html` (or run `homestead new <new-id>` from this folder). Homestead auto-detects it in **Apps & Registry** for 1-click **Preview & Install**, or test it safely in a throwaway sandbox first with `homestead dev apps/<new-id>`.
 - **Never commit or edit `data/` directly:** All record writes must go through the Homestead API / SDK so they land in the `changes` log and FTS5 index.
 
@@ -97,7 +97,7 @@ Detailed Homestead workflows live in `.agents/skills/` (mirrored in `.claude/ski
 
 - `homestead-build-app` — creating or remixing an app (zero-build React/TSX + `@homestead/ui`, offline-first Web SDK, strict CSP, minimal scopes)
 - `homestead-edit-app` — editing and debugging an installed app in `apps/<id>/` and syncing manifest updates
-- `homestead-handlers-and-ai` — QuickJS handlers, schedules, triggers, typed links, guest surfaces, and local-first `homestead.ai`
+- `homestead-handlers-and-ai` — Homebase hooks & actions, typed links, guest surfaces, and local-first `hs.ai`
 "#;
 
 /// User-owned root `AGENTS.md` created once if missing. Includes the managed
@@ -127,7 +127,7 @@ pub const APP_TSCONFIG_JSON: &str = r#"{
     "types": []
   },
   "include": ["./**/*.ts", "./**/*.tsx", ".homestead/**/*.d.ts", "../../.homestead/**/*.d.ts"],
-  "exclude": ["handlers/**", "node_modules"]
+  "exclude": ["node_modules"]
 }
 "#;
 

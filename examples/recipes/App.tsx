@@ -570,6 +570,72 @@ export function App() {
     openRecipeForm(draft, null);
   };
 
+  const extractRecipeWithAi = async (opts: { text?: string; blobs?: string[] }) => {
+    const hs = hsRef.current;
+    if (!hs?.ai) return { error: "AI unavailable." };
+    const caps = await hs.ai.capabilities().catch(() => null);
+    if (!caps?.available) return { error: "AI unavailable; use 'Parse into editor' instead." };
+    const useVision = Boolean(opts.blobs && opts.blobs.length > 0);
+    if (useVision && caps.tiers?.vision === false) {
+      return { error: "Vision AI is not configured." };
+    }
+    const extracted = await hs.ai.extract({
+      tier: useVision ? "vision" : "fast",
+      blobs: useVision ? opts.blobs?.slice(0, 3) : undefined,
+      text: opts.text || undefined,
+      system:
+        "You extract culinary recipes into structured JSON for ingredient scaling. " +
+        "Convert fractions like 1/2 to decimals (0.5) in qty. Put section headings like " +
+        "'For the sauce' in each ingredient's group field. Keep steps concise and ordered.",
+      prompt: useVision
+        ? "Read these recipe image(s) together and extract the full structured recipe."
+        : "Extract the structured recipe from the provided text.",
+      schema: {
+        type: "object",
+        required: ["title", "parsed_ingredients", "steps"],
+        properties: {
+          title: { type: "string" },
+          source_pointer: { type: "string" },
+          prep_time: { type: "string" },
+          cook_time: { type: "string" },
+          servings: { type: "string" },
+          tags: { type: "array", items: { type: "string" } },
+          method: { type: "string" },
+          steps: { type: "array", items: { type: "string" } },
+          parsed_ingredients: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                item: { type: "string" },
+                qty: { type: "number" },
+                unit: { type: "string" },
+                notes: { type: "string" },
+                raw: { type: "string" },
+                group: { type: "string" },
+              },
+            },
+          },
+        },
+      },
+      max_tokens: 1800,
+    });
+    const data = extracted?.data || {};
+    return {
+      recipe: {
+        title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : "Untitled Recipe",
+        source_pointer: typeof data.source_pointer === "string" ? data.source_pointer.trim() : "",
+        prep_time: typeof data.prep_time === "string" ? data.prep_time.trim() : "",
+        cook_time: typeof data.cook_time === "string" ? data.cook_time.trim() : "",
+        servings: typeof data.servings === "string" ? data.servings.trim() : "",
+        tags: Array.isArray(data.tags) ? data.tags.map((t: any) => String(t).trim().toLowerCase()).filter(Boolean) : [],
+        method: typeof data.method === "string" ? data.method.trim() : "",
+        parsed_ingredients: Array.isArray(data.parsed_ingredients) ? data.parsed_ingredients : [],
+        steps: Array.isArray(data.steps) ? data.steps.map((s: any) => String(s).trim()).filter(Boolean) : [],
+      },
+    };
+  };
+
   const handleParseAi = async () => {
     const hs = hsRef.current;
     const text = importText.trim();
@@ -577,8 +643,7 @@ export function App() {
     setImportBusy(true);
     setImportStatus("Parsing recipe with AI…");
     try {
-      const res = await hs.handlers.run("extract", { text });
-      const out = res?.result || res;
+      const out = await extractRecipeWithAi({ text });
       if (out?.recipe) {
         setImportDialogOpen(false);
         openRecipeForm(out.recipe, null);
@@ -604,8 +669,7 @@ export function App() {
         const uploaded = await hs.blobs.upload(f);
         blobs.push(uploaded.path);
       }
-      const res = await hs.handlers.run("extract", { blobs });
-      const out = res?.result || res;
+      const out = await extractRecipeWithAi({ blobs });
       if (out?.recipe) {
         setImportDialogOpen(false);
         openRecipeForm(out.recipe, null);

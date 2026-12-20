@@ -102,22 +102,20 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     assert_eq!(settings["is_custom"], false);
     assert_eq!(settings["skills"].as_array().unwrap().len(), 3);
 
-    // 2. Install an app with a TSX page and a QuickJS handler
+    // 2. Install an app with a TSX page
     let manifest = json!({
         "manifest_version": 1,
         "id": "notes",
         "display_name": "Notes",
         "version": "1.0.0",
         "permissions": ["people:read"],
-        "pages": {"entry": "index.html"},
-        "handlers": [{"id": "ping", "file": "handlers/ping.js", "from_pages": true}]
+        "pages": {"entry": "index.html"}
     });
     let bundle = json!({
         "files": {
             "manifest.json": b64(&manifest.to_string()),
             "index.html": b64("<script type=\"module\" src=\"./App.tsx\"></script>"),
-            "App.tsx": b64("export const Greeting = () => <div>Hello v1</div>;"),
-            "handlers/ping.js": b64("function run() { return { msg: 'pong-v1' }; }")
+            "App.tsx": b64("export const Greeting = () => <div>Hello v1</div>;")
         }
     });
     let (status, text) = send(
@@ -250,15 +248,10 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     assert_eq!(status, StatusCode::OK, "{js_v1}");
     assert!(js_v1.contains("Hello v1"), "{js_v1}");
 
-    // 4. Edit App.tsx and handlers/ping.js directly on disk -> IMMEDIATELY LIVE!
+    // 4. Edit App.tsx directly on disk -> IMMEDIATELY LIVE!
     std::fs::write(
         notes_dir.join("App.tsx"),
         "export const Greeting = () => <div>Hello LIVE from disk</div>;",
-    )
-    .unwrap();
-    std::fs::write(
-        notes_dir.join("handlers/ping.js"),
-        "function run() { return { msg: 'pong-live' }; }",
     )
     .unwrap();
 
@@ -274,20 +267,6 @@ async fn live_tsx_and_handler_edits_on_disk_work_immediately_and_settings_reloca
     .await;
     assert_eq!(status, StatusCode::OK, "{js_live}");
     assert!(js_live.contains("Hello LIVE from disk"), "{js_live}");
-
-    let (status, run_text) = send(
-        &app,
-        "POST",
-        "/v1/apps/notes:runHandler",
-        None,
-        Some(&admin),
-        Some(json!({"handler": "ping"})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{run_text}");
-    let run_val: Value = serde_json::from_str(&run_text).unwrap();
-    assert_eq!(run_val["result"]["msg"], "pong-live");
 
     // 5. Edit manifest.json on disk -> surfaces disk_status.manifest_changed & syncs cleanly
     let mut updated_manifest = manifest.clone();

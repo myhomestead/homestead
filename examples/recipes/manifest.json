@@ -109,17 +109,5 @@
     "reason": "Extracts structured recipes from pasted text or uploaded cookbook and screenshot photos."
   },
   "extensions": [],
-  "pages": { "entry": "index.html" },
-  "handlers": [
-    {
-      "id": "extract",
-      "file": "handlers/extract.js",
-      "from_pages": true
-    },
-    {
-      "id": "add-to-groceries",
-      "file": "handlers/add-to-groceries.js",
-      "from_pages": true
-    }
-  ]
+  "pages": { "entry": "index.html" }
 }

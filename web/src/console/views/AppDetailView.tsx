@@ -43,7 +43,6 @@ export function AppDetailView({ id }: { id: string }) {
   const [error, setError] = useState("");
   const [app, setApp] = useState<any>(null);
   const [versions, setVersions] = useState<any[]>([]);
-  const [runs, setRuns] = useState<any[]>([]);
   const [aiPolicy, setAiPolicy] = useState<any>(null);
   const [aiSettings, setAiSettings] = useState<any>(null);
   const [aiPolicyStatus, setAiPolicyStatus] = useState("");
@@ -67,14 +66,12 @@ export function AppDetailView({ id }: { id: string }) {
   const loadData = useCallback(async () => {
     setError("");
     try {
-      const [appData, versionsRes, runsRes] = await Promise.all([
+      const [appData, versionsRes] = await Promise.all([
         api("GET", `apps/${id}`),
         api("GET", `apps/${id}/versions`).catch(() => ({ results: [] })),
-        api("GET", `apps/${id}/runs`).catch(() => ({ results: [] })),
       ]);
       setApp(appData);
       setVersions(versionsRes.results || []);
-      setRuns(runsRes.results || []);
 
       const usesAi =
         Array.isArray(appData.scopes) &&
@@ -313,7 +310,7 @@ export function AppDetailView({ id }: { id: string }) {
       {app.version && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-primary/20 bg-accent/35 px-3.5 py-2.5 text-xs text-foreground">
           <Badge variant="secondary" className="font-normal">
-            Zero outbound network in handlers
+            Isolated app origin &amp; scoped permissions
           </Badge>
           <Badge variant="secondary" className="font-normal">
             Isolated browser origin
@@ -598,71 +595,19 @@ export function AppDetailView({ id }: { id: string }) {
         </section>
       )}
 
-      {/* Recent runs */}
+      {/* Automation (Hooks & Actions) */}
       <section className="space-y-2.5">
-        <h2 className="text-lg font-semibold tracking-tight">Recent runs</h2>
-        {runs.length > 0 ? (
-          <Card>
-            <Table>
-              <TableBody>
-                {runs.slice(0, 20).map((r: any, idx: number) => {
-                  const fixPrompt =
-                    r.status === "failed"
-                      ? `Fix the failing "${r.handler}" handler in ${id}.\nError: ${r.error || "unknown error"}${
-                          Array.isArray(r.logs) && r.logs.length
-                            ? `\nLogs:\n${r.logs.slice(0, 10).join("\n")}`
-                            : ""
-                        }`
-                      : null;
-                  const detailsText = [
-                    r.error,
-                    ...(r.logs || []),
-                    r.result !== undefined ? JSON.stringify(r.result, null, 2) : "",
-                  ]
-                    .filter(Boolean)
-                    .join("\n");
-
-                  return (
-                    <TableRow key={r.id || idx}>
-                      <TableCell className="font-medium">{r.handler}</TableCell>
-                      <TableCell>
-                        <Badge variant={r.status === "failed" ? "destructive" : "secondary"}>
-                          {r.status}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {words(r.event_type)} · {when(r.start_time)}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap items-center justify-end gap-2">
-                          {fixPrompt && (
-                            <Button asChild size="sm" variant="outline">
-                              <a
-                                href={`#/ai?mode=change&app=${encodeURIComponent(id)}&prompt=${encodeURIComponent(fixPrompt)}`}
-                              >
-                                Fix with AI
-                              </a>
-                            </Button>
-                          )}
-                          <details className="text-xs">
-                            <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground">
-                              Details
-                            </summary>
-                            <pre className="mt-2 max-w-md overflow-x-auto rounded-md bg-muted p-2.5 font-mono text-[11px] whitespace-pre-wrap">
-                              {detailsText || "No details."}
-                            </pre>
-                          </details>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </Card>
-        ) : (
-          <p className="text-sm text-muted-foreground">No runs yet.</p>
-        )}
+        <h2 className="text-lg font-semibold tracking-tight">Hooks &amp; Actions</h2>
+        <Card>
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 pt-5 text-sm">
+            <p className="text-muted-foreground">
+              Server-side triggers, custom actions, and worker invocations are managed in Homebase Automation.
+            </p>
+            <Button asChild size="sm" variant="outline">
+              <a href="#/automation">Open Hooks &amp; Actions</a>
+            </Button>
+          </CardContent>
+        </Card>
       </section>
 
       {/* 1-click Undo changes */}

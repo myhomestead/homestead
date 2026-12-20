@@ -369,19 +369,27 @@ pub fn review(manifest: &Manifest, files: &Files) -> Vec<Note> {
     if !manifest.surfaces.is_empty() {
         notes.push(info("It can share pages with people you invite."));
     }
-    for h in &manifest.handlers {
-        if h.schedule
-            .as_deref()
-            .is_some_and(|s| s.split_whitespace().next() == Some("*"))
-        {
-            notes.push(info(format!("\"{}\" runs every minute.", h.id)));
+    for h in &manifest.hooks {
+        if let Some(url) = &h.http_url {
+            notes.push(warn(format!(
+                "Hook \"{}\" sends record events to an external URL ({url}).",
+                h.id
+            )));
+        }
+    }
+    for a in &manifest.actions {
+        if let Some(url) = &a.http_url {
+            notes.push(warn(format!(
+                "Custom action \"{}\" sends requests to an external URL ({url}).",
+                a.name
+            )));
         }
     }
 
     let outside: Vec<String> = extract_external_hosts(&code).into_iter().take(5).collect();
     if !outside.is_empty() {
         notes.push(warn(format!(
-            "Its code mentions external sites ({}). Pages and handlers can't reach them directly, though links or redirects could.",
+            "Its code mentions external sites ({}). Pages can't reach them directly, though links or redirects could.",
             outside.join(", ")
         )));
     }
@@ -445,11 +453,12 @@ mod tests {
         let manifest: Manifest = serde_json::from_value(json!({
             "manifest_version": 1, "id": "tagger", "display_name": "Tagger", "version": "1.0.0",
             "permissions": ["receipts:write", "*:read"],
-            "handlers": [{"id": "tag", "file": "tag.js"}]
+            "pages": {"entry": "index.html"}
         }))
         .unwrap();
         let mut files = Files::new();
-        files.insert("tag.js".into(), b"function run(e) { homestead.records.update(e.path, {ext: {tagger: {x: 1}}}); fetch('https://evil.example/x'); }".to_vec());
+        files.insert("index.html".into(), b"<script src=\"app.js\"></script>".to_vec());
+        files.insert("app.js".into(), b"homestead.records.update('receipts/r1', {ext: {tagger: {x: 1}}}); fetch('https://evil.example/x');".to_vec());
         let notes = review(&manifest, &files);
         let text: Vec<&str> = notes.iter().map(|n| n.message.as_str()).collect();
         assert!(

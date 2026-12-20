@@ -96,9 +96,9 @@ automatically on install.
   Load `/_homestead/ui.css` and `/_homestead/ui-runtime.css` in `index.html`
   and reference `<script type="module" src="./main.tsx"></script>`.
 - **Guests never read records.** Share a snapshot with
-  `homestead.surfaces.publish(...)`; the guest page reads it with
+  `hs.surfaces.publish(...)`; the guest page reads it with
   `share.content()` and can answer once with `share.respond(...)`.
-- **Settings belong in app state** (`homestead.state`), not in a fake record.
+- **Settings belong in app state** (`hs.state`), not in a fake record.
 - **Filters are a CEL subset:** `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`,
   `!`, `timestamp("…")`. There's no `in`; a missing field matches nothing,
   so set booleans like `checked: false` explicitly when you create records.
@@ -113,19 +113,18 @@ automatically on install.
 | --- | --- |
 | A dedicated shared list (groceries, packing, inventory) | Declare your own collection in `manifest.json` + `<collection>:write` + offline Web SDK + `hs.records.watch()` |
 | Live multi-device updates & offline support | `registerServiceWorker()` + `connect({ offline: true })` + `hs.records.listAll()` + `hs.records.watch(collection, onChange)` |
-| Something to happen every week | A `schedule` handler (five-field cron, the hub's local time) |
-| To react when something is added | A `triggers` handler; check `event.actor` if needed; an app never sees its own writes (chained trigger depth max 4) |
-| Cross-domain workflow between two collections | A handler with `triggers` and `homestead.links.{create,list,delete}` |
-| Smart classification or extraction | `homestead.ai.{available,classify,extract,generate}` (degrade gracefully when AI is off) |
+| To react when records change | Declare a native Homebase hook in `manifest.json` `"hooks"` (`before`/`after` `create`/`update`/`delete`) handled by a Homebase worker or webhook |
+| Cross-domain workflow between two collections | Call `hs.records.*` + `hs.links.{create,list,delete}` from the app UI, or wire a Homebase hook worker |
+| Smart classification or extraction | `await hs.ai.{available,classify,extract,generate}` directly in TSX (degrade gracefully when AI is off) |
 | Grandparents or an accountant to see a curated snapshot | A surface page, published with `people` + `files` |
-| A button that does real work | A handler with `"from_pages": true`, run with `hs.handlers.run(id, input)` |
-| To remember settings | `homestead.state.get()` / `state.update(patch)` |
+| A reusable custom backend command | Declare a Homebase action in `manifest.json` `"actions"` (invokable via REST, CLI, SDK, and MCP) |
+| To remember settings | `await hs.state.get()` / `await hs.state.update(patch)` |
 | Extra details on existing records | `ext.<app>` with `<collection>:extend` |
 
 ## Before you deploy
 
-- [ ] Every handler ran in the sandbox and returned what you expected.
 - [ ] Pages work as a member and, if shared, as a guest.
+- [ ] Any declared `hooks` and `actions` validate cleanly and have minimal scopes.
 - [ ] `validate_app` shows no security warnings, and every permission is needed.
 - [ ] The person saw the preview and the permission list.
 - [ ] `description` says in one sentence what the app does for the family.

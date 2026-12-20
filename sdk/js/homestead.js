@@ -15,7 +15,7 @@
 // outbox (IndexedDB in browsers, in-memory fallback otherwise) plus service
 // worker registration so apps stay usable offline and sync on reconnect.
 //
-// The calls mirror the `homestead` object handlers get, but return promises.
+// The calls expose Homebase AEP records, blobs, links, AI, automation, and app surfaces.
 
 const TOKEN_KEY = "homestead_token";
 const OFFLINE_ID_PREFIX = "off_";
@@ -2864,8 +2864,6 @@ function buildClientCore({
     return doneOp.response;
   }
 
-  const runHandler = (handler, input) => request("POST", `apps/${app}:runHandler`, { handler, input });
-
   const offline = {
     status: () => snapshotStatus(),
     subscribe: (listener) => {
@@ -3508,11 +3506,6 @@ function buildClientCore({
     undelete: undeleteRecord,
     revisions: (path) => request("GET", `${path}/revisions`),
     offline,
-    /** Runs one of the app's handlers marked "from_pages", for this person. */
-    runHandler,
-    handlers: {
-      run: runHandler,
-    },
     state: {
       get: getAppState,
       update: updateAppState,

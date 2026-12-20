@@ -312,24 +312,13 @@ test("blobs.download, blobs.downloadText, and blobs.delete call the blob API wit
   assert.equal(calls[2].url, "/v1/blobs/bl123");
 });
 
-test("handlers.run, runHandler alias, and surfaces.publish/get call expected routes", async () => {
+test("surfaces.publish and surfaces.get call expected routes", async () => {
   const loc = fakeLocation("http://digest.apps.localhost:8787/");
   const fetch = fakeFetch([
-    [200, { status: "succeeded", result: { ok: 1 } }],
-    [200, { status: "succeeded", result: { ok: 2 } }],
     [200, { path: "shares/sh1", id: "sh1", open_link: "http://localhost:8787/v1/shares/sh1:open" }],
     [200, { path: "shares/sh1", id: "sh1", responses: [] }],
   ]);
   const hs = await connect({ location: loc, storage: memoryStorage(), fetch, token: "hsp_d" });
-
-  const r1 = await hs.handlers.run("summarize", { days: 7 });
-  assert.equal(r1.result.ok, 1);
-  assert.equal(fetch.calls[0].url, "/v1/apps/digest:runHandler");
-  assert.deepEqual(JSON.parse(fetch.calls[0].body), { handler: "summarize", input: { days: 7 } });
-
-  const r2 = await hs.runHandler("summarize", { days: 1 });
-  assert.equal(r2.result.ok, 2);
-  assert.equal(fetch.calls[1].url, "/v1/apps/digest:runHandler");
 
   const share = await hs.surfaces.publish("weekly", {
     people: ["people/june"],
@@ -337,8 +326,8 @@ test("handlers.run, runHandler alias, and surfaces.publish/get call expected rou
     expireTime: "2027-01-01T00:00:00Z",
   });
   assert.equal(share.id, "sh1");
-  assert.equal(fetch.calls[2].url, "/v1/apps/digest:publishSurface");
-  assert.deepEqual(JSON.parse(fetch.calls[2].body), {
+  assert.equal(fetch.calls[0].url, "/v1/apps/digest:publishSurface");
+  assert.deepEqual(JSON.parse(fetch.calls[0].body), {
     surface: "weekly",
     people: ["people/june"],
     data: { title: "Week 1" },
@@ -347,7 +336,7 @@ test("handlers.run, runHandler alias, and surfaces.publish/get call expected rou
 
   const fetched = await hs.surfaces.get("shares/sh1");
   assert.equal(fetched.id, "sh1");
-  assert.equal(fetch.calls[3].url, "/v1/shares/sh1");
+  assert.equal(fetch.calls[1].url, "/v1/shares/sh1");
 });
 
 test("ai.capabilities, ai.available, ai.generate, ai.classify, and ai.extract call the AI API", async () => {

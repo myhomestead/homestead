@@ -16,7 +16,7 @@
     "github": "myhomestead/homestead",
     "path": "examples/documents"
   },
-  "bundle_sha256": "1ae75bca00423ee1427fc0cd106bfe031db3f974bdc9c6c4e251fc3bca4568d7",
+  "bundle_sha256": "f986beeb79a9468d38215633bcdf576daff06a2380855811a32197677aa62e18",
   "permissions": [
     "documents:write",
     "document_collections:write",

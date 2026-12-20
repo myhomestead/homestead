@@ -63,9 +63,10 @@ const { results } = await homestead.collection("grocery_items").list({ orderBy: 
 img.src = homestead.blobs.url("blobs/b…");
 ```
 
-## 3. Handlers
+## 3. Automation (Hooks & Actions)
 
-QuickJS handlers receive a synchronous global `homestead` object with the same
-resource shapes (see [`docs/apps.md`](../../docs/apps.md)).
+Server-side automation uses Homebase's language-agnostic Pull Workers, lifecycle
+hooks, and custom actions (see [`docs/hooks-and-actions.md`](../../docs/hooks-and-actions.md)
+and [`docs/apps.md`](../../docs/apps.md)).
 
 Test: `npm --prefix sdk/js test` (Node 22+).
