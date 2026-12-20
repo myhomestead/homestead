@@ -73,7 +73,9 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     { href: "#/inbox", label: "Review Inbox", icon: Inbox, badge: badges.proposals },
     { href: "#/access", label: "Access & Policy", icon: Shield },
     ...(!hasApps ? [{ href: "#/tokens", label: "API Tokens", icon: KeyRound }] : []),
-    { href: "#/people", label: hasApps ? "People & Invites" : "People & Access", icon: Users },
+    ...(hasApps
+      ? [{ href: "#/people", label: "People & Invites", icon: Users }]
+      : [{ href: "#/users", label: "Users & Auth", icon: Users }]),
     { href: "#/ai", label: "AI & MCP", icon: Bot },
     { href: "#/front-door", label: "Remote Access", icon: DoorOpen },
     { href: "#/settings", label: "Settings", icon: Settings },
