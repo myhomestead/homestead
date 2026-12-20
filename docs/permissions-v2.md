@@ -1,12 +1,12 @@
-# Homebase Granular Permissions Architecture (v2) & Homestead Household Preset
+# Homestead Granular Permissions Architecture (v2)
 
-This specification defines **Homebase's granular, domain-agnostic permissioning system** — extending the tri-state Policy Engine (`Allow` / `RequireProposal` / `Deny`), AEP-151 Operations, and Proposals shipped in [access-and-proposals.md](./access-and-proposals.md) — and shows how **Homestead** layers its opinionated household permission model cleanly on top with zero hardcoded household logic in Homebase.
+This specification defines **Homestead's granular, domain-agnostic permissioning system** — extending the tri-state Policy Engine (`Allow` / `RequireProposal` / `Deny`), AEP-151 Operations, and Proposals shipped in [access-and-proposals.md](./access-and-proposals.md).
 
 ---
 
 ## 1. Design Goals & Positioning
 
-Homebase is an **Agentic Backend-as-a-Service (BaaS)**. Its permission model combines the strongest ergonomics from existing BaaS and authorization platforms while adding first-class agent safety:
+Homestead is an **Agentic Backend-as-a-Service (BaaS)**. Its permission model combines the strongest ergonomics from existing BaaS and authorization platforms while adding first-class agent safety:
 
 - **Zero-boilerplate ergonomics**: Declarative rules on every collection, safe default postures, and bounded reference traversal (`record.project.owner == actor.principal`).
 - **Supabase RLS rigor**: Pre- and post-mutation checks (`record.*` before vs. `next.*` after, mirroring `USING` / `WITH CHECK`) and composable `deny` (`RESTRICTIVE`) rules enforced uniformly across REST, MCP, Search, Expand, Blobs, and `/v1/changes`.
@@ -244,26 +244,14 @@ Dry-run simulator (Admin-only, or caller simulating themselves) returning the ex
 
 ---
 
-## 6. Homestead Household Preset Layer
+## 6. Default Groups, Policies & Console UX
 
-Homestead configures Homebase's generic primitives without special-case authorization code:
-
-1. **Bootstrap Groups** (`homestead:setup` + idempotent migration for existing DBs):
-   - `groups/admins` ⊂ `groups/members` ⊂ `groups/household`
-   - `groups/guests` (outside `groups/household`)
-   - Changing a person's `role` automatically syncs their membership in these groups.
+1. **Built-in Group**:
+   - `groups/admins` is provisioned automatically on initialization and protected from deletion. Additional nested groups (e.g. `groups/team`, `groups/editors`) can be created via API, CLI, or Console.
 2. **Default Collection Policies**:
-   - `people`: `default_posture = "admin_only"`, member/self read `allow`, and `fields.{email,phone,role}.read = "in_group(actor, \"groups/members\") || record.path == actor.user"` — replacing hardcoded `project_guest_person()`.
-   - User/app collections: `default_posture = "owner_and_grants"`, default `owner = "groups/household"`, and `delete.require_proposal = "actor.is_agent"`.
-3. **Friendly Household UX**:
-   - **Record visibility**: *Shared with Household* (`groups/household`), *Private to me* (`people/{id}`), *Share with…* (creates expiring `grant`), and 1-click **Hide from AI assistants** (`effect: "deny", condition: "actor.is_agent"`).
-   - **Groups**: Admin/Member/Guest plus optional custom family groups (e.g., *Kids* with propose-only rules).
+   - `users`: `actor.path == record.path || actor.is_superuser || has_grant(actor, record, "read")` for reads; superusers manage user records.
+   - Custom collections: `default_posture = "owner_and_grants"`, with `delete.require_proposal = "actor.is_agent"`.
+3. **Console & SDK Ergonomics**:
+   - **Groups & Grants UI**: Manage nested groups, per-record/collection grants (including expiring grants and `"Hide from AI assistants"` deny grants with `condition: "actor.is_agent"`), and field-level policies.
    - **Policy Simulator**: Interactive "Test what an actor/agent can do" panel powered by `POST /v1/policies:explain`.
-
----
-
-## 7. Delivery Plan
-
-- **PR 1 (`docs-permissions-v2`)**: This specification (`docs/permissions-v2.md`).
-- **PR 2 (`homebase-permissions-core`)**: `groups`, `grants`, multi-owner (`people/*`, `groups/*`, `apps/*`, `"household"` alias), `CollectionPolicy` v2 (`default_posture`, `deny`, `next.*`, bounded reference traversal, cached CEL ASTs, field-level `read`/`write`/`require_proposal` + redaction + filter/search side-channel guards), SQL pushdown, token `expire_time` + `cel_constraint` + `:attenuate`, `POST /v1/policies:explain`, OpenAPI 3.1, and unit/integration tests.
-- **PR 3 (`homestead-household-preset-and-ui`)**: Homestead bootstrap/migration preset, `people` field-policy migration, JS/TS SDK (`hs.groups.*`, `hs.grants.*`, `hs.policies.explain`, `hs.tokens.attenuate`), MCP tools (`list_groups`, `list_grants`, `create_grant`, `revoke_grant`, `explain_policy`), and Console UI (Groups & Grants management, per-record Share & "Hide from AI" toggle, Field Policy editor, and interactive Policy Simulator).
+   - **SDK & MCP**: `hs.groups.*`, `hs.grants.*`, `hs.policies.explain`, `hs.tokens.attenuate`, plus MCP tools (`list_groups`, `list_grants`, `explain_policy`).

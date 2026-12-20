@@ -1,13 +1,13 @@
-# Homebase Auth v2 — Agentic BaaS Identity & Authentication
+# Homestead Auth v2 — Agentic BaaS Identity & Authentication
 
-> **Status:** Approved Design Specification
-> **Scope:** Homebase core authentication (`superusers`, `users`, credentials, sessions, delegated agent tokens, CLI/env bootstrap) and Homestead household preset layering.
+> **Status:** Implemented
+> **Scope:** Homestead core authentication (`superusers`, `users`, credentials, sessions, external OAuth2/OIDC, RFC 8628 device flow, delegated agent tokens, and CLI/env bootstrap).
 
 ---
 
 ## 1. Goals & Design Principles
 
-Homebase is an AI-native, single-binary AEP backend. Auth v2 replaces bespoke setup-code-only / passkey-only bootstrapping with a standard BaaS authentication architecture purpose-built for **both** human applications and autonomous/delegated AI agents:
+Homestead is an AI-native, single-binary AEP backend. Auth v2 replaces bespoke setup-code-only / passkey-only bootstrapping with a standard BaaS authentication architecture purpose-built for **both** human applications and autonomous/delegated AI agents:
 
 1. **Strict isolation between infrastructure operators (`superusers`) and application end-users (`users`):**
    - Server operators never appear in `GET /v1/users`, never share self-signup flows, and cannot accidentally be enumerated or mutated through app-level `users` rules.
@@ -19,9 +19,8 @@ Homebase is an AI-native, single-binary AEP backend. Auth v2 replaces bespoke se
    - First-class **delegated identity** (`subject` + `client` + `is_agent` + optional `scopes` + optional CEL `constraint` + `expire_time`).
    - Hard **anti-escalation guardrails**: any request with `actor.is_agent == true` is unconditionally blocked from managing `superusers`, changing `/v1/auth/settings`, resetting/changing passwords, enrolling passkeys, approving proposals, or impersonating users.
    - Instant live revocation: revoking a user's or agent's sessions immediately closes active `/v1/changes:stream` and `GET /mcp` SSE streams.
-5. **Clean Homebase vs. Homestead layering:**
-   - **Homebase (standalone):** Built-in `users` + `superusers`, default `signup_mode: "open"`, CLI + env-var + first-run superuser bootstrap. No `people` collection.
-   - **Homestead (household platform):** Defaults `signup_mode: "invite_only"`, keeps `people` as a Homestead household profile collection alongside passkey/invite onboarding and local desktop sign-in.
+5. **Zero domain coupling:**
+   - Built-in `users` + isolated `superusers`, configurable `signup_mode` (`open`, `invite_only`, `closed`), CLI + env-var + first-run superuser bootstrap. No hardcoded domain tables.
 
 ---
 
@@ -57,7 +56,7 @@ CREATE TABLE IF NOT EXISTS superusers (
 - The last remaining superuser cannot be deleted (`FailedPrecondition`).
 
 ### 3.2 Built-in `users` AEP collection
-Registered as a built-in collection in Homebase with full AEP CRUD (`GET/POST/PATCH/DELETE /v1/users`), CEL `?filter=`, `expand`, `links`, SSE change streams, and Permissions v2 policies:
+Registered as a built-in collection in Homestead with full AEP CRUD (`GET/POST/PATCH/DELETE /v1/users`), CEL `?filter=`, `expand`, `links`, SSE change streams, and Permissions v2 policies:
 
 | Field | Kind | Notes |
 | --- | --- | --- |
@@ -174,33 +173,21 @@ Existing WebAuthn Passkey endpoints remain supported alongside email + password.
 ## 6. CLI & Headless Bootstrap
 
 ### Environment Variables (Docker / CI / Automation)
-When `homebase serve` starts with `HOMEBASE_SUPERUSER_EMAIL` and `HOMEBASE_SUPERUSER_PASSWORD` set, it idempotently upserts that superuser before serving HTTP (never printing the password).
+When `homestead serve` starts with `HOMESTEAD_SUPERUSER_EMAIL` and `HOMESTEAD_SUPERUSER_PASSWORD` set, it idempotently upserts that superuser before serving HTTP (never printing the password).
 
-### `homebase` CLI Commands
+### `homestead` CLI Commands
 ```sh
-homebase superuser create --email admin@example.com --password '...' [--name "Alex"] [--db <path>]
-homebase superuser upsert --email admin@example.com --password '...' [--name "Alex"] [--db <path>]
-homebase superuser list [--db <path>] [--json]
-homebase superuser delete <email-or-id> [--db <path>]
+homestead superuser create --email admin@example.com --password '...' [--name "Alex"] [--db <path>]
+homestead superuser upsert --email admin@example.com --password '...' [--name "Alex"] [--db <path>]
+homestead superuser list [--db <path>] [--json]
+homestead superuser delete <email-or-id> [--db <path>]
 
-homebase login --hub http://localhost:8787 --email admin@example.com --password '...'
+homestead login --hub http://localhost:8787 --email admin@example.com --password '...'
 ```
 
 ---
 
-## 7. Homestead Edition Layering
-
-| Setting / Capability | Homebase (Standalone BaaS) | Homestead (Household Platform) |
-| --- | --- | --- |
-| Built-in auth principal | `superusers` + `users` | `superusers` + `users` |
-| `people` collection | **Not registered** | Homestead household profile collection (birthday, relationship, emergency notes, field-redaction preset) |
-| Default `signup_mode` | `"open"` | `"invite_only"` |
-| Default Console login | Email + Password (with Passkey option) | Passkey + Email/Password + local desktop sign-in |
-| First-run flow | Create superuser (`POST /v1/superusers:bootstrap`) or CLI/env | Household setup creates operator superuser + household profile |
-
----
-
-## 8. Phase 2 Roadmap (Next)
+## 7. External OAuth2 / OIDC & Device Flow
 
 1. **External OAuth2 / OIDC for `users`:** Google, GitHub, Apple, and generic OIDC providers configured in `auth_settings.oauth_providers`, backed by an `auth_oauth_identities` table (never enabled for `superusers`).
 2. **OAuth 2.0 Device Authorization Grant (RFC 8628):** Headless CLI & background agents request scoped, time-bounded delegated tokens via a short human approval code (`ABCD-1234`) in the Console without ever seeing a password.

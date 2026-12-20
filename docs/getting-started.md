@@ -1,91 +1,92 @@
 # Getting Started with Homestead
 
-This guide walks you through setting up your Homestead for the first time — from
-launching the app to installing starter apps, connecting your family's phones,
-and turning on automatic encrypted backups.
+This guide walks you through installing Homestead, bootstrapping your first superuser, creating a collection, connecting an SDK or AI agent, and setting up encrypted backups and remote access.
 
-## 1. Install and launch
+## 1. Install and Run
 
-### Full-featured CLI (macOS & Linux — recommended)
-
-Build or install `homestead`, then start your Homestead:
+### Single-binary CLI (macOS & Linux)
 
 ```sh
-cargo install --path crates/cli
-homestead up --open
+cargo install --path crates/homestead
+homestead serve --open
 ```
 
-`homestead up` stores your vault in the default data folder, listens on your
-home Wi-Fi (`0.0.0.0:8787`), and opens first-run setup in your browser with
-starter apps (**Documents**, **Grocery List**, **Recipes**) and optional sample
-items ready to explore.
+By default, Homestead stores its SQLite database and blobs under `~/homestead/data/homestead.db` and serves on `http://localhost:8787`:
 
-Once running, manage everything from either the Web Console or the CLI:
+- **Data UI (Console):** `http://localhost:8787/`
+- **AEP REST API:** `http://localhost:8787/v1/`
+- **Live OpenAPI 3.1:** `http://localhost:8787/v1/openapi.json`
+- **MCP Server:** `http://localhost:8787/mcp`
+
+Override paths and ports with `--dir`, `--db`, `--listen`, `--origin`, `--port`, or `HOMESTEAD_DIR`.
+
+### Headless / CI Bootstrap
+
+Set environment variables before starting `homestead serve` to idempotently create or update an initial superuser:
 
 ```sh
-homestead login --hub http://localhost:8787
-homestead status
-homestead invite Sam          # link + scannable terminal QR code
-homestead mcp                 # Claude Code / Cursor MCP snippet
-homestead pull documents && cd documents && homestead dev
-homestead backup
+HOMESTEAD_SUPERUSER_EMAIL=admin@example.com \
+HOMESTEAD_SUPERUSER_PASSWORD='change-me-now' \
+homestead serve
 ```
 
-### macOS menu-bar tray utility (optional Mac companion)
+Or manage superusers directly via CLI:
 
-Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
-[`desktop-macos/`](../desktop-macos/README.md)). It opens a native **Quick
-Start** window on first launch, then stays quietly in your menu bar with
-**Keep Mac awake while plugged in**, **Start at login**, quick-open apps
-(`⌘1`–`⌘9`), and **Hub Logs**.
+```sh
+homestead superuser create --email admin@example.com --password 'change-me-now' --name "Alex"
+homestead superuser list
+```
 
-> **Tip:** Starting on your MacBook is the fastest way to try Homestead and
-> build apps. Once your household relies on it daily, leave it on an always-on
-> Mac mini or move your encrypted backup to a Linux box (`homestead restore
-> <backup>`) in two minutes.
+### macOS Menu-Bar Runner
 
-## 2. First-run setup
+Download **Homestead** (`.dmg`) from GitHub Releases or build from [`desktop-macos/`](../desktop-macos/README.md). On first launch it opens a native Quick Start window to create your superuser (or restore a `.hsbackup`), then stays in your menu bar with 1-click **Open Data UI**, **Copy API URL**, **Copy MCP URL**, **Back Up Now**, **Start at login**, and **Keep Mac awake**.
 
-The macOS Setup Assistant (or the web setup page at `#/setup` when running
-headless) walks you through the essentials:
+## 2. Log In & Create Your First Collection
 
-1. **Name your Homestead:** Pick a household name (for example, *Ellis
-   Homestead*), choose an emblem and accent color, and create your admin
-   profile.
-2. **Install starter apps:** Pick from the built-in registry apps —
-   **Documents**, **Grocery List**, **Recipes**, **Receipts**, and **People**.
-   You can install, remove, or remix apps anytime from **Apps & Registry**.
-3. **Connect your phone & invite family:**
-   - **Your phone:** Scan the QR code while on the same home Wi-Fi, or approve
-     a 6-digit pairing code.
-   - **Family & guests:** Add people by name and role (**Admin**, **Family
-     member**, or **Guest**) under **People & Invites**, then scan their QR
-     code or send their invite link.
-4. **Save your safety net:**
-   - Pick an automatic backup folder (such as **iCloud Drive**, **Dropbox**,
-     **Google Drive**, **OneDrive**, or an external drive) for daily encrypted,
-     deduplicated backups.
-   - Write down or print your one-time **emergency recovery key**
-     (`XXXX-XXXX-…`). It's the only way to recover if you lose every device and
-     the only way to decrypt your backups.
+```sh
+homestead login --hub http://localhost:8787 --email admin@example.com --password 'change-me-now'
 
-## 3. Choose how devices reach your Homestead
+homestead collection create tasks \
+  --description "Project tasks" \
+  --fields '[{"name":"title","kind":"string","required":true},{"name":"done","kind":"bool"}]'
 
-You can change remote access anytime under **Remote Access** (`#/front-door`):
+homestead query tasks --limit 20
+homestead typegen --out src/homestead.d.ts
+```
 
-| Option | Best for | What it needs |
-| --- | --- | --- |
-| **At Home Only** *(default)* | Keeping everything strictly on home Wi-Fi | Nothing — works automatically on your local network |
-| **Tailscale** | Private encrypted access for your own devices without public exposure | Tailscale installed on this computer and family devices |
-| **Cloudflare Tunnel** | Free public HTTPS on your own domain for family phones, guest links, and cloud MCP (`claude.ai`, `chatgpt.com`) | A domain on Cloudflare, scoped API token, and `cloudflared` |
-| **E2E Encrypted Relay** | Public HTTPS where **TLS terminates on your computer at home** (the relay sees only ciphertext) | A shared relay link (`homestead-relay://…`) or your own `homestead-relay` server |
+Or create scoped agent/CLI tokens via the RFC 8628 device flow:
 
-See [Remote Access & The Front Door](frontdoor.md) for setup details.
+```sh
+homestead login --hub http://localhost:8787 --device --scopes "tasks:read,tasks:propose"
+```
 
-## Next steps
+## 3. Connect the JavaScript/TypeScript SDK
 
-- Read the [User Guide](guide.md) to explore the console, starter apps,
-  offline mode, guest sharing, and backups.
-- Hit a snag? Check [Troubleshooting & FAQ](troubleshooting.md).
-- Want to build or remix an app? See [Building Homestead apps](apps.md) or
-  [AI Agents & MCP](agents.md).
+```ts
+import { createClient } from "@homestead2/sdk";
+
+const hs = createClient({
+  url: "http://localhost:8787",
+  token: process.env.HOMESTEAD_TOKEN,
+});
+
+const task = await hs.collection("tasks").create({ title: "Ship Homestead", done: false });
+const stop = hs.collection("tasks").watch((ev) => console.log(ev.op, ev.record));
+```
+
+See [AEP Client SDK & OpenAPI](aep-client-sdk.md) for OAuth 2.1 PKCE, CEL queries, `?expand=`, `:batchGet`, offline sync, and Pull Workers.
+
+## 4. Connect an AI Agent over MCP
+
+```sh
+homestead mcp
+# Claude Code:
+claude mcp add --transport http homestead http://localhost:8787/mcp
+```
+
+See [AI Agents & MCP](agents.md) for scoped grants, Proposals/LRO approval, and real-time MCP SSE subscriptions.
+
+## 5. Backups & Remote Access
+
+- **Encrypted backups:** Open **Settings → Backups** in the Data UI (or run `homestead backup`), create an emergency recovery key, and choose a backup destination folder. See [Backups & Recovery](backups.md).
+- **Remote access:** Keep Homestead local-only by default, or enable **Tailscale**, **Cloudflare Tunnel**, or the **E2E Encrypted Relay** (`homestead-remote-control`) under **Settings → Remote Access**. See [Remote Access & Relay](frontdoor.md).

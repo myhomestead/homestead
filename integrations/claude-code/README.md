@@ -1,34 +1,18 @@
 # Homestead for Claude Code
 
-Connects Claude Code to your Homestead and teaches it how to build and remix
-household apps — both directly on disk in your `~/homestead` workspace folder
-and over MCP.
+Connects Claude Code to your Homestead backend over MCP so it can inspect schemas, query records, manage permissions, wire up hooks and custom actions, and propose safe changes with human-in-the-loop approval.
 
 ```
 /plugin marketplace add myhomestead/homestead
 /plugin install homestead@homestead
 ```
 
-When it asks, give it your Homestead's address (or open `~/homestead`, which
-includes a pre-generated `.mcp.json` automatically). Then run `/mcp`, choose
-`homestead`, and sign in: your Homestead asks you to approve per-collection
-permissions (with your passkey, or straight away at the computer it runs on).
-After that, ask for what you want — for example "make us a chore chart where
-the kids earn points".
+When prompted, enter your Homestead server address (for example `http://localhost:8787`), then run `/mcp`, select `homestead`, and authorize access with scoped permissions.
 
-You can review or update agent permissions anytime under **AI & MCP** in the
-Web Console.
+You can review, attenuate, or revoke agent permissions anytime under **AI & MCP** or **Tokens** in the Homestead Data UI.
 
 It adds:
+- the `homestead` MCP server (AEP collections, records, blobs, links, policies, proposals, hooks, actions, and live resource subscriptions);
+- the `homestead-handlers-and-ai` skill covering Lifecycle Hooks, Custom Actions, Pull Workers, and brokered AI (`hs.ai`).
 
-- the `homestead` MCP server (household data tools, the building guide, example
-  apps, and isolated preview sandboxes);
-- three Homestead skills (also automatically provisioned into your `~/homestead`
-  folder under `.agents/skills/` and `.claude/skills/`):
-  - `homestead-build-app` — creating and remixing apps with the zero-build React + TSX + `@homestead/ui` runtime and offline-first SDK;
-  - `homestead-edit-app` — editing live on-disk apps under `~/homestead/apps/`, syncing manifest updates, and discovering new local apps;
-  - `homestead-handlers-and-ai` — Homebase hooks & actions, guest surfaces, and Homestead AI (`hs.ai`).
-
-For terminal workflows, install the `homestead` CLI too: `homestead up`,
-`homestead pull <app-id>`, `homestead dev`, `homestead validate`, and
-`homestead deploy`.
+For terminal workflows, install the `homestead` CLI (`cargo install --path crates/homestead`): `homestead serve`, `homestead login`, `homestead collection`, `homestead query`, `homestead typegen`, `homestead worker`, `homestead hook`, `homestead action`, and `homestead backup`.

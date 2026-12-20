@@ -1,116 +1,67 @@
-# Homestead2
+# Homestead
 
-**A private personal backend and sandboxed app platform for your household.**
+**An AI-native, single-binary Backend-as-a-Service (BaaS) built on SQLite and AEP.**
 
-Homestead runs on a computer in your house. It stores your household's records
-and files in one private SQLite vault, runs small offline-first web apps in
-zero-network sandboxes, shares apps and guest snapshots securely with extended
-family through an **end-to-end encrypted relay** (or Cloudflare Tunnel /
-Tailscale), and exposes an OAuth 2.1 **MCP server** so Claude, ChatGPT, Gemini,
-and Cursor can read, update, and build apps against the exact same household
-data — with zero cloud databases, zero silos, and 1-click Undo.
+Homestead gives you a complete backend in a single Rust binary backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, real-time SSE change streams, Auth v2 (isolated superusers, built-in `users`, passkeys, external OAuth2/OIDC, RFC 8628 device flow), granular CEL permissions with Proposals & Long-Running Operations, language-agnostic Lifecycle Hooks & Custom Actions (Pull Workers + HTTP), an embedded Data UI Console, an OAuth 2.1 MCP server for AI agents, local-first brokered AI, encrypted deduplicated backups, and an optional zero-knowledge E2E-encrypted Remote Control relay.
 
-## Why Homestead?
+## Key Capabilities
 
-- **One private household vault, not 10 vibe-coded silos:** Instead of spinning
-  up a separate database, login, and cloud host for every personal tool,
-  Homestead keeps your family's SQLite database and content-addressed files in
-  one place you own forever, with automatic daily encrypted, deduplicated
-  backups to iCloud Drive, Dropbox, Google Drive, OneDrive, or an external
-  drive.
-- **App Registry & starter apps:** Install ready-made household apps in one
-  click from the built-in registry — starting with **Documents** (private
-  document vault with collections, AI classification, and guest share packets),
-  **Grocery List**, **Recipes**, **Receipts**, and **People** — or build and
-  remix your own with zero-build React + TypeScript compiled directly in Rust.
-- **Offline-first Web SDK + zero-network sandboxes:** Bundled web apps run on
-  isolated per-app origins with strict CSP, zero outbound network access in
-  server handlers, offline-capable caching via the Web SDK and service workers,
-  and 1-click Undo for any app's changes.
-- **Easy remote access & family sharing:** Keep everything on home Wi-Fi with
-  QR pairing, turn on **Tailscale** in 1 click, connect a free **Cloudflare
-  Tunnel** on your own domain, or use the **end-to-end encrypted Relay** (where
-  TLS terminates on your computer at home) to share apps and scoped guest
-  surfaces with extended family safely.
-- **OAuth 2.1 MCP + local-first in-app AI (`homestead.ai`):** Connect Claude
-  Code, Claude Desktop, Cursor, ChatGPT, or Gemini once over MCP with
-  per-collection **Read** / **Write** permissions and sandboxed App Builder
-  tools. In-app AI (`homestead.ai`) uses local Ollama / LM Studio by default
-  (or an optional cloud API key) while keeping apps 100% network-isolated.
+- **Single SQLite vault, AEP REST + live OpenAPI 3.1:** Define dynamic collections at runtime via the Data UI, CLI, REST API, or MCP. Every collection gets standard AEP CRUD, CEL filtering (`filter`), ordering, pagination, `:batchGet`, `?expand=`, links, revisions, soft-delete/undelete, and hybrid FTS5 + semantic search.
+- **Agent-native by default (MCP + Proposals + Attenuation):** Connect Claude Code, Cursor, or any MCP client to `/mcp` with Streamable HTTP + SSE resource subscriptions (`homestead://collections/*`, `homestead://records/*`, `homestead://operations/*`). Tri-state CEL policies return `allow`, `deny`, or `require_proposal` (returning HTTP `202` with an AEP-151 Operation until a human approves).
+- **Auth v2 & Granular Permissions v2:** Isolated `superusers` table, built-in `users` auth collection, email+password, WebAuthn passkeys, external OAuth2/OIDC providers, RFC 8628 device authorization for CLI/agents, nested `groups`, `grants`, per-field redaction, token attenuation, and `POST /v1/policies:explain`.
+- **Language-agnostic Hooks & Custom Actions:** Run `before_*` / `after_*` lifecycle hooks and sync/async typed Custom Actions in any language via outbound Pull Workers (zero public ports needed) or signed HTTP webhooks, backed by a transactional outbox and dead-letter replay.
+- **Embeddable Rust Library + TypeScript/JS SDK:** Embed Homestead directly inside a Rust server via `homestead-server`'s `Homestead::builder` / `HomesteadHandle` API, or use `@homestead2/sdk` (`createClient`, offline sync, SSE `watch()`, Pull Worker runner, and live `homestead typegen`).
+- **Thin macOS runner & E2E Remote Control:** Run `homestead serve` from the CLI or via the lightweight SwiftUI macOS menu-bar app ([`desktop-macos/`](desktop-macos/README.md)), and optionally expose your server over HTTPS with `homestead-remote-control` ([`crates/relay/`](crates/relay/README.md)), Tailscale, or Cloudflare Tunnel.
 
 ---
 
 ## Quick Start
 
-### 1. Run Homestead via the CLI (macOS & Linux — recommended)
-
-Install the single `homestead` binary, then start your Homestead:
+### 1. Run via CLI (macOS & Linux)
 
 ```sh
-cargo install --path crates/cli
-homestead up --open
+cargo install --path crates/homestead
+homestead serve --open
 ```
 
-Or install the lean standalone `homebase` AEP backend (no app bundler/JS runtime):
+On first run, Homestead prints a one-time setup code and opens the Data UI where you create your initial superuser (or set `HOMESTEAD_SUPERUSER_EMAIL` and `HOMESTEAD_SUPERUSER_PASSWORD` for headless bootstrap). Your SQLite database and blobs live in `~/homestead/data/` by default (override with `--dir`, `--db`, or `HOMESTEAD_DIR`).
+
+### 2. Or use the macOS menu-bar runner
+
+Download **Homestead** (`.dmg`) from **GitHub Releases** or build from [`desktop-macos/`](desktop-macos/README.md). It supervises `homestead serve` in your menu bar with **Start at login**, **Keep Mac awake**, 1-click Copy API/MCP URLs, encrypted backups, and a native Quick Start setup window.
+
+### 3. Use the CLI & connect AI agents
 
 ```sh
-cargo install --path crates/homebase
-homebase serve --open
+homestead login --hub http://localhost:8787 --email admin@example.com --password '...'
+homestead mcp                                  # prints Claude Code / Cursor MCP config
+homestead collection create tasks --fields '[{"name":"title","kind":"string","required":true}]'
+homestead query tasks --filter 'title != ""'
+homestead typegen --out src/homestead.d.ts     # generate live TypeScript definitions
+homestead openapi --out openapi.json           # export live OpenAPI 3.1 schema
+homestead worker create billing-worker         # create a Pull Worker for hooks & actions
+homestead backup                               # create an encrypted deduplicated backup
 ```
-
-Your browser opens a single-screen setup with starter apps (**Documents**,
-**Grocery List**, **Recipes**) and optional sample items pre-selected. Your
-apps, agent context (`.mcp.json`, `.homestead/schema.json`, `AGENTS.md`,
-skills), and gitignored vault (`data/`) all live cleanly inside `~/homestead/`
-(override with `--dir` or `HOMESTEAD_DIR`).
-
-### 2. Or use the macOS menu-bar tray companion
-
-Download **Homestead** (`.dmg`) from **GitHub Releases** (or build from
-[`desktop-macos/`](desktop-macos/README.md)). It supervises `homestead serve` in
-your menu bar with **Start at login**, **Keep Mac awake while plugged in**, and
-a native **Quick Start** window.
-
-### 3. Connect an AI assistant, invite family, or remix an app
-
-```sh
-homestead login --hub http://localhost:8787
-homestead mcp                         # prints Claude Code / Cursor MCP config
-homestead invite Sam                  # prints invite link + terminal QR code
-homestead apps install receipts       # install from the App Registry
-homestead pull documents && cd documents && homestead dev   # live sandbox preview
-homestead deploy                      # install directly onto your Homestead
-homestead backup                      # create an encrypted deduplicated backup
-```
-
-Read the **[Getting Started Guide](docs/getting-started.md)** and
-**[User Guide](docs/guide.md)**.
 
 ---
 
 ## Documentation
 
-### Using Homestead
 | Guide | What's inside |
 | --- | --- |
-| [Getting Started](docs/getting-started.md) | Installing, first-run setup, connecting phones via QR, and choosing remote access |
-| [User Guide](docs/guide.md) | Home screen, Apps & Registry, Data, People & Invites, AI & MCP, Remote Access, and Settings |
-| [Remote Access & The Front Door](docs/frontdoor.md) | Home Wi-Fi, E2E Encrypted Relay, Cloudflare Tunnel, and 1-click Tailscale |
-| [Backups & Recovery](docs/backups.md) | Encrypted deduplicated backups, verification, recovery keys, and moving to a new computer |
-| [Troubleshooting & FAQ](docs/troubleshooting.md) | Home Wi-Fi, passkeys, lost devices, recovery keys, and port/AI issues |
-
-### Building Apps & Connecting Agents
-| Guide | What's inside |
-| --- | --- |
-| [Architecture](docs/architecture.md) | How the hub, SQLite store, FTS5 search, QuickJS runtime, sandboxes, and relay fit together |
-| [Ecosystem Architecture](docs/ecosystem-architecture.md) | Four-project blueprint: `homebase` (AEP AI backend), `homestead` (app platform), `homestead-app` (macOS), and `homestead-remote-control` (E2E proxy) |
-| [AI Agents & MCP](docs/agents.md) | Household Assistant MCP, per-collection OAuth grants, and sandboxed App Builder tools |
-| [Building Apps](docs/apps.md) | App bundles, manifests, dynamic collections, handlers, offline Web SDK, surfaces, and HTTP API reference |
-| [Agent Building Guide](docs/building.md) | Concise workflow and patterns for building and previewing apps in sandboxes |
-| [App Schemas & SDK](docs/app-schemas-and-sdk.md) | Dynamic collections, additive schema updates, `ext.<app>`, offline Web SDK, and shared UI kit |
-| [AEP Client SDK & OpenAPI](docs/aep-client-sdk.md) | Standalone `createClient()`, OAuth 2.1 PKCE, typed CEL queries, `:batchGet`, CORS, and live `x-aep-resource` OpenAPI |
-| [App AI Service](docs/app-ai-service.md) | Using `homestead.ai` from apps with local-first privacy locks and budgets |
-| [App Registry & Security](docs/app-registry-and-security.md) | Publishing apps, zero-network sandboxing, static install review, and 1-click Undo |
+| [Getting Started](docs/getting-started.md) | Installing, bootstrapping a superuser, CLI login, SDK setup, and Remote Access |
+| [Architecture](docs/architecture.md) | Single-binary Rust architecture: SQLite store, AEP API, real-time SSE, MCP, AI broker, and relay |
+| [Rust Library API](docs/library-api.md) | Embedding Homestead in Rust with `Homestead::builder`, `HomesteadHandle`, local hooks, and local actions |
+| [AEP Client SDK & OpenAPI](docs/aep-client-sdk.md) | `createClient()`, OAuth 2.1 PKCE, CEL query builder, `:batchGet`, `?expand=`, SSE `watch()`, and live OpenAPI 3.1 |
+| [Auth v2](docs/auth-v2.md) | Isolated `superusers`, `users` collection, passwords, passkeys, external OAuth2/OIDC, and RFC 8628 device flow |
+| [Permissions v2](docs/permissions-v2.md) | Nested `groups`, `grants`, collection & field CEL policies, token attenuation, and `policies:explain` |
+| [Access & Proposals](docs/access-and-proposals.md) | Tri-state policy decisions, AEP-151 Long-Running Operations (`202 Accepted`), and human-in-the-loop approval |
+| [Hooks & Custom Actions](docs/hooks-and-actions.md) | `before_*` / `after_*` lifecycle hooks, Pull Workers, HTTP webhooks, transactional outbox, and typed actions |
+| [AI Agents & MCP](docs/agents.md) | Streamable HTTP + SSE MCP server, resource subscriptions, agent detection, and scoped OAuth grants |
+| [Brokered AI Service](docs/app-ai-service.md) | Local-first Ollama / LM Studio and optional cloud model routing with privacy locks and quotas |
+| [Remote Access & Relay](docs/frontdoor.md) | LAN mDNS, `homestead-remote-control` E2E TLS SNI-splicing relay, Cloudflare Tunnel, and Tailscale |
+| [Backups & Recovery](docs/backups.md) | Encrypted deduplicated snapshots, verification, emergency recovery keys, and restore |
+| [Troubleshooting & FAQ](docs/troubleshooting.md) | Ports, passkeys, recovery keys, remote access, and local AI setup |
 
 ---
 
@@ -118,28 +69,24 @@ Read the **[Getting Started Guide](docs/getting-started.md)** and
 
 | Path | What it is |
 | --- | --- |
-| `crates/core` | SQLite store: dynamic collections, FTS5/hybrid search, revisions, CEL filters, encrypted deduplicated backups, static manifest/security review, and `Edition` (`Homebase` / `Homestead`) |
-| `crates/homebase-server` | Lean AEP server library (default build has zero `oxc`/`rquickjs`): AEP REST API, live `x-aep-resource` OpenAPI 3.1, `:batchGet`, bearer-only CORS, passkey & OAuth 2.1 auth, `homestead.ai`, E2E Relay client, Cloudflare Tunnel & Tailscale, Data MCP server, and Console UI |
-| `crates/homestead-apps` | Homestead private app platform library: enables `homebase-server/apps` (OXC TSX bundler, QuickJS zero-network handlers, preview sandboxes, App Registry, Guest Surfaces, and MCP App Builder tools) |
-| `crates/homebase` | `homebase`: standalone single-binary AI-native AEP backend & CLI (`serve`, `collections`, `token`, `typegen`, `openapi`, `mcp`, `backup`) built on lean `homebase-server` |
-| `crates/cli` | `homestead`: single-binary Homestead server (`serve`, `up`, `restore`) + developer CLI for React/vanilla scaffolding, sandbox dev loops, deployment, and registry publishing |
-| `crates/relay` | `homestead-remote-control` (alias `homestead-relay`): zero-knowledge SNI-splicing relay for end-to-end encrypted remote access |
-| `desktop-macos` | Native SwiftUI macOS menu-bar app & Setup Assistant wrapping `homestead serve` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
-| `examples` | Five starter apps (`documents`, `grocery-list`, `people`, `receipts`, `recipes`) |
-| `registry` | GitHub-hosted app registry index and pinned manifests ([`registry/README.md`](registry/README.md)) |
-| `sdk/js` | Offline-first JavaScript SDK, service worker helper, shared UI kit (`/_homestead/ui.css`), and dynamic TypeScript definitions (`/_homestead/homestead.d.ts`) |
-| `web` | React + Vite source for the Homestead console and shared app runtime (`react.js`, `ui.js`, `icons.js`) |
-| `integrations/claude-code` | Claude Code plugin & skills for building on Homestead |
+| `crates/core` | `homestead-core`: SQLite store, dynamic schemas, FTS5 + semantic search, CEL filter & policy engine, Auth v2, Permissions v2, Proposals/LROs, Hooks/Actions/Workers queue, and encrypted backups |
+| `crates/server` | `homestead-server`: embeddable Rust server library — AEP REST API, live OpenAPI 3.1, SSE real-time streams, Streamable HTTP MCP server, brokered AI, Remote Control client, and embedded Console UI |
+| `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `token`, `worker`, `hook`, `action`, `invocation`, `mcp`, `backup`) |
+| `crates/relay` | `homestead-remote-control` (`homestead-relay`): zero-knowledge E2E-encrypted TLS SNI-splicing proxy |
+| `desktop-macos` | Thin SwiftUI macOS menu-bar runner supervising `homestead serve` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
+| `sdk/js` | `@homestead2/sdk`: JavaScript/TypeScript AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
+| `web` | React + Vite + Tailwind v4 source for the embedded Console UI (`crates/server/console/`) |
+| `integrations/claude-code` | Claude Code plugin & MCP configuration for Homestead |
 
 ---
 
-### Running checks & tests
+## Running Checks & Tests
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-npm --prefix web run typecheck && npm --prefix web run build
+npm --prefix web run typecheck && npm --prefix web run build:console
 npm --prefix sdk/js test && make lint-js
-cargo run -p homestead-cli -- registry validate
-swift test --package-path desktop-macos
+node --test e2e/harness.test.mjs
+HOMESTEAD_LIVE_HUB_TEST=1 swift test --package-path desktop-macos
 ```
