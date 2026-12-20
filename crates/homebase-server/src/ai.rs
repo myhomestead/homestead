@@ -3700,6 +3700,7 @@ mod tests {
             extensions: vec![],
             granted: vec![],
             person: None,
+            cel_constraint: None,
         };
         let ctx = AiContext::for_principal(&app, false);
         let req = AiRequest {
@@ -3760,6 +3761,7 @@ mod tests {
             extensions: vec![],
             granted: vec![],
             person: None,
+            cel_constraint: None,
         };
         let caps = AiService::capabilities_for(&store, &app, false).unwrap();
         assert!(caps.local_only);

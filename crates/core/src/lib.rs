@@ -20,6 +20,8 @@ pub mod error;
 pub mod examples;
 pub mod feed;
 pub mod filter;
+pub mod grants;
+pub mod groups;
 pub mod ids;
 pub mod merge;
 pub mod oauth;
@@ -36,7 +38,7 @@ pub mod steward;
 pub mod store;
 pub mod timefmt;
 
-pub use access::{RecordVerb, VisibilityFilter};
+pub use access::{ExplainPolicyInput, RecordVerb, VisibilityFilter};
 pub use ai::{
     AiAuditEntry, AiSettings, AiUsageDaily, AppAiPolicy, ChatGptAuthStore, ChatGptProfile,
     CloudProviderConfig, LocalProviderConfig, TierAssignment, TierMap,
@@ -44,13 +46,19 @@ pub use ai::{
 pub use app_disk::AppDiskStatus;
 pub use auth::{
     validate_accent_color, validate_emblem, Access, App, AuthEvent, Device, Invite,
-    OnboardingEvents, OnboardingInvite, OnboardingSession, Passkey, Principal, Role,
-    ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR, DEFAULT_EMBLEM,
+    IssueTokenOptions, IssuedToken, OnboardingEvents, OnboardingInvite, OnboardingSession,
+    Passkey, Principal, Role, ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR,
+    DEFAULT_EMBLEM,
 };
 pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
+pub use grants::{CreateGrantInput, Grant, GrantEffect};
+pub use groups::{AddGroupMemberInput, CreateGroupInput, Group, GroupMember};
 pub use operations::Operation;
-pub use policy::{ActorContext, ActorKind, ClientKind, CollectionPolicy, Decision, VerbPolicy};
+pub use policy::{
+    ActorContext, ActorKind, ClientKind, CollectionPolicy, Decision, DefaultPosture, FieldPolicy,
+    PolicyExplainResult, PolicyExplainStep, VerbPolicy,
+};
 pub use proposals::{
     AppliedChange, ApproveProposalOptions, CreateProposalInput, Proposal, ProposalChange,
     ProposalDetail,

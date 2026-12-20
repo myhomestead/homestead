@@ -12,7 +12,7 @@ use rusqlite::{params, params_from_iter, Connection};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::auth::{Access, Principal};
+use crate::auth::Principal;
 use crate::store::{Resource, Store};
 use crate::Result;
 
@@ -239,17 +239,19 @@ impl Store {
                 requested
                     .as_ref()
                     .is_none_or(|set| set.contains(name.as_str()))
-                    && principal.can(Access::Read, name)
+                    && !matches!(
+                        self.list_visibility_filter(principal, name, name),
+                        Ok(crate::access::VisibilityFilter::None)
+                    )
             })
             .collect();
         if allowed_collections.is_empty() {
             return Ok(Vec::new());
         }
 
-        let visible_owners = principal.visible_owners();
-        if matches!(visible_owners.as_deref(), Some([])) {
-            return Ok(Vec::new());
-        }
+        // Fetch a slightly wider candidate pool so post-filtering (grants, collection policies,
+        // field-level read redaction) still fills up to `limit` hits cleanly.
+        let fetch_limit = (limit * 4).clamp(limit, 400);
 
         let mut sql = String::from(
             "SELECT f.path, f.collection, r.id, f.owner, f.title,
@@ -269,32 +271,75 @@ impl Store {
         sql.push_str(&format!(" AND f.collection IN ({coll_marks})"));
         values.extend(allowed_collections.into_iter().map(SqlValue::Text));
 
-        if let Some(owners) = visible_owners {
-            let owner_marks = vec!["?"; owners.len()].join(", ");
-            sql.push_str(&format!(" AND f.owner IN ({owner_marks})"));
-            values.extend(owners.into_iter().map(SqlValue::Text));
-        }
-
         sql.push_str(" ORDER BY bm25(records_fts, 10.0, 1.0) ASC, r.update_time DESC LIMIT ?");
-        values.push(SqlValue::Integer(limit as i64));
+        values.push(SqlValue::Integer(fetch_limit as i64));
 
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_from_iter(values), |r| {
-                Ok(SearchHit {
-                    path: r.get(0)?,
-                    collection: r.get(1)?,
-                    id: r.get(2)?,
-                    owner: r.get(3)?,
-                    title: r.get(4)?,
-                    snippet: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    rank: r.get(6)?,
-                    update_time: r.get(7)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let candidates: Vec<SearchHit> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(values), |r| {
+                    Ok(SearchHit {
+                        path: r.get(0)?,
+                        collection: r.get(1)?,
+                        id: r.get(2)?,
+                        owner: r.get(3)?,
+                        title: r.get(4)?,
+                        snippet: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        rank: r.get(6)?,
+                        update_time: r.get(7)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let actor = self.actor_context(principal)?;
+        let query_tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+
+        let mut verified = Vec::with_capacity(limit);
+        for mut hit in candidates {
+            let Ok(rec) = self.get(&hit.collection, &hit.id) else {
+                continue;
+            };
+            let allowed = self
+                .evaluate_record_policy(
+                    principal,
+                    Some(&actor),
+                    &hit.collection,
+                    &hit.collection,
+                    &rec,
+                    crate::access::RecordVerb::Read,
+                    None,
+                )?
+                .is_allow();
+            if !allowed {
+                continue;
+            }
+            let redacted =
+                self.redact_resource_for_actor(principal, Some(&actor), &hit.collection, &rec)?;
+            if redacted.data.len() < rec.data.len() {
+                // Re-verify that the query matches the redacted visible text, preventing
+                // FTS side-channel leaks through hidden fields!
+                let visible_title = extract_title(&redacted.id, &redacted.data);
+                let visible_body = extract_body(&redacted.data);
+                let hay = format!("{visible_title} {visible_body}").to_ascii_lowercase();
+                if !query_tokens.iter().all(|t| hay.contains(t.as_str())) {
+                    continue;
+                }
+                hit.title = visible_title;
+                hit.snippet = visible_body.chars().take(160).collect();
+            }
+            verified.push(hit);
+            if verified.len() >= limit {
+                break;
+            }
+        }
+        Ok(verified)
     }
 }
 
@@ -349,6 +394,7 @@ mod tests {
             extensions: vec![],
             person: None,
             granted: vec![],
+            cel_constraint: None,
         };
         let hits = store.search(&scoped_app, "dent", None, 20).unwrap();
         assert_eq!(hits.len(), 1);

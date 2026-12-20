@@ -367,16 +367,40 @@ pub fn reference_targets(coll: &Collection) -> Vec<&str> {
     out
 }
 
-/// For now there's one set of data: every record belongs to the whole
-/// household. The `owner` field stays, so records that belong to one person
-/// can come later without a migration.
+/// Validates a record or blob `owner` value.
+///
+/// Accepts `"household"` (alias for `"groups/household"`), `"people/{id}"`,
+/// `"groups/{id}"`, or `"apps/{id}"`.
 pub fn validate_owner(owner: &str) -> Result<()> {
     if owner == "household" {
         return Ok(());
     }
+    if let Some((prefix, id)) = owner.split_once('/') {
+        if matches!(prefix, "people" | "groups" | "apps") && ids::validate(id).is_ok() {
+            return Ok(());
+        }
+    }
     Err(Error::invalid(format!(
-        "owner \"{owner}\" isn't possible yet: every record belongs to the \"household\""
+        "owner \"{owner}\" must be \"household\", \"people/{{id}}\", \"groups/{{id}}\", or \"apps/{{id}}\""
     )))
+}
+
+/// Maps legacy `"household"` to `"groups/household"` for uniform group/owner matching.
+pub fn canonical_owner(owner: &str) -> &str {
+    if owner == "household" {
+        "groups/household"
+    } else {
+        owner
+    }
+}
+
+/// Returns `true` when `record_owner` matches `actor_principal` directly or belongs to
+/// one of `actor_groups` (treating `"household"` and `"groups/household"` identically).
+pub fn owners_match(record_owner: &str, actor_principal: &str, actor_groups: &[String]) -> bool {
+    let canon = canonical_owner(record_owner);
+    record_owner == actor_principal
+        || canon == actor_principal
+        || actor_groups.iter().any(|g| g == canon || g == record_owner)
 }
 
 pub(crate) fn is_namespace(s: &str) -> bool {
@@ -798,8 +822,14 @@ mod tests {
     #[test]
     fn owners() {
         validate_owner("household").unwrap();
-        assert!(validate_owner("people/june").is_err());
+        validate_owner("people/june").unwrap();
+        validate_owner("groups/household").unwrap();
+        validate_owner("apps/invoice-bot").unwrap();
         assert!(validate_owner("june").is_err());
+        assert!(validate_owner("unknown/foo").is_err());
+        assert!(owners_match("household", "people/alex", &["groups/household".into()]));
+        assert!(owners_match("people/alex", "people/alex", &[]));
+        assert!(!owners_match("people/sam", "people/alex", &["groups/household".into()]));
     }
 
     #[test]

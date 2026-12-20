@@ -403,6 +403,7 @@ impl Store {
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("blobs/{id} not found")))?;
         conn.execute("DELETE FROM blobs WHERE id = ?1", params![id])?;
+        crate::grants::delete_grants_for_resource_conn(conn, &blob.path)?;
         let others: i64 = conn.query_row(
             "SELECT COUNT(*) FROM blobs WHERE sha256 = ?1",
             params![blob.sha256],
@@ -421,6 +422,7 @@ impl Store {
         let blob = self.blob(id)?;
         let conn = self.conn();
         conn.execute("DELETE FROM blobs WHERE id = ?1", params![id])?;
+        crate::grants::delete_grants_for_resource_conn(&conn, &blob.path)?;
         let others: i64 = conn.query_row(
             "SELECT COUNT(*) FROM blobs WHERE sha256 = ?1",
             params![blob.sha256],
@@ -477,12 +479,13 @@ mod tests {
     }
 
     #[test]
-    fn files_belong_to_the_household_for_now() {
+    fn files_support_multi_owner_and_reject_invalid_owner() {
         let store = Store::open_in_memory().unwrap();
         store.put_blob(b"1", "image/png", "household", "a").unwrap();
-        assert!(store
+        store
             .put_blob(b"2", "image/png", "people/alex", "a")
-            .is_err());
+            .unwrap();
+        assert!(store.put_blob(b"3", "image/png", "alex", "a").is_err());
         let only = vec!["household".to_string()];
         assert_eq!(store.blobs(Some(&only), 10).unwrap().len(), 1);
     }

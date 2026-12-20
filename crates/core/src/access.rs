@@ -1,31 +1,36 @@
-//! Generic tri-state access & proposal policy bridge on [`Store`],
-//! with Homestead's household role/owner defaults layered cleanly on top.
+//! Unified v2 tri-state access & proposal policy engine on [`Store`].
 //!
-//! Model:
-//! - Every authorization check evaluates through [`crate::policy::Decision`]
-//!   (`Allow`, `RequireProposal`, `Deny`).
-//! - Scopes (`read`, `propose`, `extend`, `write`) and per-collection CEL rules
-//!   (`CollectionPolicy`) combine via `Deny < RequireProposal < Allow`.
-//! - Household defaults (Homestead preset):
-//!   - **Admin**: full access to household records, their own private records, and `people`.
-//!   - **Member**: read/write access to household records and their own private records;
-//!     read-only access to `people`.
-//!   - **Guest**: no direct collection or blob access (only published Guest Share surfaces).
-//!   - **App / Agent (`Principal::App`)**: bounded by declared scopes intersected with
-//!     any acting person's role/owner visibility and collection CEL policies.
+//! Evaluation order for every record action:
+//! 1. Caller coarse capability (`Principal::Share` denied; `Principal::App` outer scopes ceiling).
+//! 2. Token-level `cel_constraint` (attenuated/constrained tokens).
+//! 3. Active `grants` matching `actor.principal` (and client `deny`/`require_proposal` grants).
+//!    Explicit `deny` grant always wins immediately.
+//! 4. Collection `CollectionPolicy` v2 (`deny`, `allow` / `default_posture`, `require_proposal`)
+//!    OR default household role/owner/grant posture when no custom policy is set.
+//! 5. Field-level `write` and `require_proposal` rules on touched fields (and `read` redaction on reads).
 
+use std::collections::{BTreeSet, HashSet};
+
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::auth::{Access, Principal, Role};
 use crate::blob::Blob;
-use crate::policy::{
-    changed_fields_from_patch, evaluate_verb_policy, scope_decision_for_blob,
-    scope_decision_for_record, scope_decision_for_schema, ActorContext, Decision,
-    PolicyEvalContext,
+use crate::grants::{
+    evaluate_grants_for_resource_conn, grant_eval_to_decision, has_allow_grant_for_conn,
 };
-use crate::store::{Resource, Store};
-use crate::Result;
+use crate::merge;
+use crate::policy::{
+    changed_fields_from_patch, eval_policy_condition, evaluate_compiled_field_writes,
+    evaluate_compiled_verb_policy, redact_record_json, scope_decision_for_blob,
+    scope_decision_for_record, scope_decision_for_schema, verb_word, ActorContext,
+    CompiledCollectionPolicy, Decision, DefaultPosture, PolicyEvalContext, PolicyExplainResult,
+    PolicyExplainStep,
+};
+use crate::schema::owners_match;
+use crate::store::{get_row, Resource, Store};
+use crate::{Error, Result};
 
 /// Record-level verb checked against caller permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -47,18 +52,53 @@ impl RecordVerb {
             Self::Create | Self::Update | Self::Delete => Access::Write,
         }
     }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" => Ok(Self::Read),
+            "create" => Ok(Self::Create),
+            "extend" => Ok(Self::Extend),
+            "update" => Ok(Self::Update),
+            "delete" => Ok(Self::Delete),
+            other => Err(Error::invalid(format!(
+                "unknown verb \"{other}\" (expected read, create, extend, update, or delete)"
+            ))),
+        }
+    }
 }
 
 /// Collection-level visibility filter for `Store::list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum VisibilityFilter {
-    /// Caller may list all owner-visible records in the collection.
+    /// Caller may list all owner-visible records without per-row CEL/grant/field evaluation.
     #[default]
     All,
     /// Caller has no access to records in this collection.
     None,
-    /// Collection has a custom `read.allow` CEL policy; filter candidate rows per record.
-    FilterPolicy(ActorContext),
+    /// Full v2 policy, grant, token-constraint, and field-redaction evaluation with SQL pushdown.
+    FilterPolicy {
+        actor: Box<ActorContext>,
+        /// True when caller has admin baseline visibility (no owner filter needed unless policy restricts).
+        admin_unrestricted: bool,
+        /// Optional SQL pushdown list of owners (`owner IN (...) OR EXISTS(grant)`). `None` scans all rows.
+        pushdown_owners: Option<Vec<String>>,
+        /// Subjects to check in the SQL grant pushdown subquery.
+        grant_subjects: Vec<String>,
+    },
+}
+
+/// Input for `POST /v1/policies:explain` dry-run simulation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExplainPolicyInput {
+    /// Actor path to simulate: `"people/{id}"`, `"apps/{id}"`, or `"apps/{id}@{person_id}"`.
+    pub actor: String,
+    /// Verb to test: `"read"`, `"create"`, `"update"`, `"extend"`, or `"delete"`.
+    pub verb: String,
+    /// Target resource (`"{collection}/{id}"`) or collection (`"{collection}"`, for `create`).
+    pub resource: String,
+    /// Optional proposed request payload (for `create` / `update` / `next.*` / field write checks).
+    #[serde(default)]
+    pub input: Option<Value>,
 }
 
 /// Whether an app's scopes allow `verb` directly (without requiring a proposal) on `app_collection`.
@@ -79,38 +119,39 @@ fn role_allows_record(role: Role, target_collection: &str, verb: RecordVerb) -> 
     }
 }
 
-fn principal_record_decision(
+/// Outer coarse capability decision (apps are strictly bounded by their declared scopes;
+/// shared pages have no direct API access).
+fn coarse_capability_decision(
     who: &Principal,
-    target_collection: &str,
     app_scope_collection: &str,
     verb: RecordVerb,
 ) -> Decision {
     match who {
-        Principal::Person { role, .. } => {
-            if role_allows_record(*role, target_collection, verb) {
-                Decision::Allow
-            } else {
-                Decision::deny(format!(
-                    "{} does not have permission on \"{target_collection}\"",
-                    who.path()
-                ))
-            }
-        }
-        Principal::App { scopes, person, .. } => {
-            if let Some((_, role)) = person {
-                if !role_allows_record(*role, target_collection, verb) {
-                    return Decision::deny(format!(
-                        "{} does not have permission on \"{target_collection}\"",
-                        who.path()
-                    ));
-                }
-            }
+        Principal::Person { .. } => Decision::Allow,
+        Principal::App { scopes, .. } => {
             scope_decision_for_record(scopes, app_scope_collection, verb)
         }
         Principal::Share { .. } => {
             Decision::deny("shared pages can't access records directly")
         }
     }
+}
+
+/// Default household role check (for when no explicit `allow` policy or grant overrides it).
+fn baseline_role_allows(who: &Principal, target_collection: &str, verb: RecordVerb) -> bool {
+    match who {
+        Principal::Person { role, .. } => role_allows_record(*role, target_collection, verb),
+        Principal::App { person: Some((_, role)), .. } => {
+            role_allows_record(*role, target_collection, verb)
+        }
+        Principal::App { person: None, .. } => true,
+        Principal::Share { .. } => false,
+    }
+}
+
+/// Default household owner visibility (admin sees all; others see `can_see_owner` OR group/principal match).
+fn baseline_owner_visible(who: &Principal, actor: &ActorContext, owner: &str) -> bool {
+    who.can_see_owner(owner) || owners_match(owner, &actor.principal, &actor.groups)
 }
 
 fn principal_blob_decision(who: &Principal, access: Access) -> Decision {
@@ -134,14 +175,275 @@ fn principal_blob_decision(who: &Principal, access: Access) -> Decision {
     }
 }
 
+fn pushdown_owner_list(who: &Principal, actor: &ActorContext) -> Option<Vec<String>> {
+    if matches!(
+        who,
+        Principal::Person {
+            role: Role::Admin,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    if let Some(vis) = who.visible_owners() {
+        for o in vis {
+            set.insert(o);
+        }
+    }
+    set.insert(actor.principal.clone());
+    for g in &actor.groups {
+        set.insert(g.clone());
+        if g == "groups/household" {
+            set.insert("household".into());
+        }
+    }
+    Some(set.into_iter().collect())
+}
+
+fn grant_subject_list(actor: &ActorContext) -> Vec<String> {
+    let mut subs = Vec::with_capacity(actor.groups.len() + 2);
+    subs.push("*".into());
+    subs.push(actor.principal.clone());
+    for g in &actor.groups {
+        subs.push(g.clone());
+    }
+    subs
+}
+
+fn compute_next_record(record: &Resource, input: &Value) -> Value {
+    let mut base = record.to_json();
+    if let Some(obj) = input.as_object() {
+        let mut sanitized = Map::new();
+        for (k, v) in obj {
+            if matches!(
+                k.as_str(),
+                "path" | "id" | "created_by" | "create_time" | "update_time" | "delete_time" | "etag"
+            ) {
+                continue;
+            }
+            sanitized.insert(k.clone(), v.clone());
+        }
+        merge::apply(&mut base, &Value::Object(sanitized));
+    }
+    base
+}
+
+fn touched_fields_for_write(verb: RecordVerb, input: Option<&Value>) -> Vec<String> {
+    let Some(inp) = input else {
+        return Vec::new();
+    };
+    match verb {
+        RecordVerb::Create => inp
+            .as_object()
+            .map(|o| {
+                o.keys()
+                    .filter(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "path"
+                                | "id"
+                                | "created_by"
+                                | "create_time"
+                                | "update_time"
+                                | "delete_time"
+                                | "etag"
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        RecordVerb::Update | RecordVerb::Extend => changed_fields_from_patch(inp),
+        RecordVerb::Read | RecordVerb::Delete => Vec::new(),
+    }
+}
+
+fn make_ref_resolver<'a>(conn: &'a Connection) -> impl Fn(&str) -> Option<Value> + 'a {
+    move |path: &str| {
+        let (coll, id) = path.split_once('/')?;
+        if coll == "blobs" || coll.is_empty() || id.is_empty() {
+            return None;
+        }
+        get_row(conn, coll, id).ok().map(|r| r.to_json())
+    }
+}
+
+/// Evaluates read visibility for a single row during `Store::list` using an open connection.
+/// Returns `(allowed, optional_grant_allowed_fields)`.
+pub(crate) fn eval_list_row_read_conn(
+    conn: &Connection,
+    actor: &ActorContext,
+    admin_unrestricted: bool,
+    collection: &str,
+    compiled: Option<&CompiledCollectionPolicy>,
+    rec: &Resource,
+) -> Result<(bool, Option<HashSet<String>>)> {
+    let rec_json = rec.to_json();
+    let ref_resolver = make_ref_resolver(conn);
+    let base_ctx = PolicyEvalContext {
+        actor,
+        record: Some(&rec_json),
+        next: None,
+        input: None,
+        changed_fields: &[],
+        ref_resolver: Some(&ref_resolver),
+        grant_checker: None,
+    };
+
+    // 1. Token cel_constraint.
+    if let Some(expr) = actor.token_constraint.as_deref() {
+        if !eval_policy_condition(expr, &base_ctx)? {
+            return Ok((false, None));
+        }
+    }
+
+    // 2. Active grants.
+    let grant_eval = evaluate_grants_for_resource_conn(
+        conn,
+        actor,
+        &rec.path(),
+        collection,
+        RecordVerb::Read,
+        &base_ctx,
+    )?;
+    if grant_eval.deny_reason.is_some() {
+        return Ok((false, None));
+    }
+    let has_grant_read =
+        grant_eval.allow_grant_id.is_some() || grant_eval.require_proposal_reason.is_some();
+
+    let grant_checker = |res_path: &str, verb_s: &str| -> bool {
+        let Ok(v) = RecordVerb::parse(verb_s) else {
+            return false;
+        };
+        let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
+        has_allow_grant_for_conn(conn, actor, res_path, c, v, &base_ctx)
+    };
+    let full_ctx = PolicyEvalContext {
+        actor,
+        record: Some(&rec_json),
+        next: None,
+        input: None,
+        changed_fields: &[],
+        ref_resolver: Some(&ref_resolver),
+        grant_checker: Some(&grant_checker),
+    };
+
+    // 3. Collection policy OR default household baseline.
+    let allowed_without_grant;
+    if let Some(comp) = compiled {
+        let vp = comp.for_verb(RecordVerb::Read);
+        if comp.default_posture.is_some() || vp.has_any() {
+            let d = evaluate_compiled_verb_policy(comp, RecordVerb::Read, &full_ctx, None);
+            if !d.is_allow() {
+                return Ok((false, None));
+            }
+            if vp.allow.is_none() && comp.default_posture.is_none() {
+                // Only `deny` was present on read; still verify baseline owner/role/grant visibility.
+                let role_ok = actor.role.as_deref() != Some("guest");
+                let owner_ok = admin_unrestricted
+                    || owners_match(&rec.owner, &actor.principal, &actor.groups);
+                if !(role_ok && owner_ok) && !has_grant_read {
+                    return Ok((false, None));
+                }
+                allowed_without_grant = role_ok && owner_ok;
+            } else {
+                // Check if owner/policy granted access independently of a field-scoped grant.
+                allowed_without_grant =
+                    owners_match(&rec.owner, &actor.principal, &actor.groups) || actor.is_admin_group();
+            }
+        } else {
+            let role_ok = actor.role.as_deref() != Some("guest");
+            let owner_ok = admin_unrestricted
+                || owners_match(&rec.owner, &actor.principal, &actor.groups);
+            if !(role_ok && owner_ok) && !has_grant_read {
+                return Ok((false, None));
+            }
+            allowed_without_grant = role_ok && owner_ok;
+        }
+    } else {
+        let role_ok = actor.role.as_deref() != Some("guest");
+        let owner_ok =
+            admin_unrestricted || owners_match(&rec.owner, &actor.principal, &actor.groups);
+        if !(role_ok && owner_ok) && !has_grant_read {
+            return Ok((false, None));
+        }
+        allowed_without_grant = role_ok && owner_ok;
+    }
+
+    let restricted_fields = if !allowed_without_grant {
+        grant_eval.allowed_fields
+    } else {
+        None
+    };
+    Ok((true, restricted_fields))
+}
+
+/// Applies field-level read redaction (from `compiled.fields` and/or a field-scoped grant)
+/// directly to `rec.data`. Returns `true` if at least one field was removed.
+pub(crate) fn redact_resource_in_place_conn(
+    conn: &Connection,
+    actor: &ActorContext,
+    compiled: Option<&CompiledCollectionPolicy>,
+    grant_allowed_fields: Option<&HashSet<String>>,
+    rec: &mut Resource,
+) -> bool {
+    let mut removed = false;
+    if let Some(allowed) = grant_allowed_fields {
+        let before = rec.data.len();
+        rec.data.retain(|k, _| allowed.contains(k));
+        if rec.data.len() < before {
+            removed = true;
+        }
+    }
+    if let Some(comp) = compiled {
+        if !comp.fields.is_empty() {
+            let rec_json = rec.to_json();
+            let ref_resolver = make_ref_resolver(conn);
+            let ctx = PolicyEvalContext {
+                actor,
+                record: Some(&rec_json),
+                next: None,
+                input: None,
+                changed_fields: &[],
+                ref_resolver: Some(&ref_resolver),
+                grant_checker: None,
+            };
+            let mut val = Value::Object(rec.data.clone());
+            let redacted = redact_record_json(comp, &mut val, &ctx, None);
+            if !redacted.is_empty() {
+                if let Value::Object(map) = val {
+                    rec.data = map;
+                }
+                removed = true;
+            }
+        }
+    }
+    removed
+}
+
 impl Store {
-    /// Resolves a [`Principal`] into a server-verified [`ActorContext`] for policy evaluation.
+    /// Resolves a [`Principal`] into a server-verified [`ActorContext`] with cached transitive groups.
     pub fn actor_context(&self, who: &Principal) -> Result<ActorContext> {
         let is_agent = match who {
             Principal::App { id, .. } => self.is_agent_app(id)?,
             _ => false,
         };
-        Ok(ActorContext::from_principal(who, is_agent))
+        let mut actor = ActorContext::from_principal(who, is_agent);
+
+        let mut merged_groups: BTreeSet<String> = actor.groups.iter().cloned().collect();
+        if let Ok(db_groups) = self.resolve_groups(&actor.principal) {
+            for g in db_groups {
+                merged_groups.insert(g);
+            }
+        }
+        let client_groups = match actor.client.as_deref() {
+            Some(c) => self.resolve_groups(c).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        actor = actor.with_resolved_groups(merged_groups.into_iter().collect(), client_groups);
+        Ok(actor)
     }
 
     /// Evaluates the full tri-state policy (`Allow | RequireProposal | Deny`) for an
@@ -157,20 +459,45 @@ impl Store {
         verb: RecordVerb,
         input: Option<&Value>,
     ) -> Result<Decision> {
-        if !who.can_see_owner(&record.owner) {
-            return Ok(Decision::deny("record owner is not visible to caller"));
+        let (decision, _) = self.evaluate_record_policy_internal(
+            who,
+            actor_override,
+            target_collection,
+            app_scope_collection,
+            record,
+            verb,
+            input,
+            None,
+        )?;
+        Ok(decision)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_record_policy_internal(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        target_collection: &str,
+        app_scope_collection: &str,
+        record: &Resource,
+        verb: RecordVerb,
+        input: Option<&Value>,
+        mut trace: Option<&mut Vec<PolicyExplainStep>>,
+    ) -> Result<(Decision, Option<HashSet<String>>)> {
+        // 1. Coarse capability ceiling (app scopes, share ban).
+        let coarse = coarse_capability_decision(who, app_scope_collection, verb);
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(PolicyExplainStep {
+                layer: "capability_scopes".into(),
+                rule: format!("scope check on {app_scope_collection}:{}", verb_word(verb)),
+                result: decision_label(&coarse).into(),
+                field: None,
+            });
         }
-        let base = principal_record_decision(who, target_collection, app_scope_collection, verb);
-        if base.is_deny() {
-            return Ok(base);
+        if coarse.is_deny() {
+            return Ok((coarse, None));
         }
-        let coll = match self.collection(target_collection) {
-            Ok(c) => c,
-            Err(_) => return Ok(base),
-        };
-        if coll.policy.is_none() {
-            return Ok(base);
-        }
+
         let owned_actor;
         let actor = match actor_override {
             Some(a) => a,
@@ -179,19 +506,198 @@ impl Store {
                 &owned_actor
             }
         };
+
+        let compiled = self.compiled_policy(target_collection)?;
         let rec_json = record.to_json();
-        let changed = input.map(changed_fields_from_patch).unwrap_or_default();
-        let policy_decision = evaluate_verb_policy(
-            coll.policy.as_ref(),
+        let next_json = if matches!(verb, RecordVerb::Update | RecordVerb::Extend) {
+            input.map(|inp| compute_next_record(record, inp))
+        } else {
+            None
+        };
+        let touched = touched_fields_for_write(verb, input);
+
+        let conn = self.conn();
+        let ref_resolver = make_ref_resolver(&conn);
+        let base_ctx = PolicyEvalContext {
+            actor,
+            record: Some(&rec_json),
+            next: next_json.as_ref(),
+            input,
+            changed_fields: &touched,
+            ref_resolver: Some(&ref_resolver),
+            grant_checker: None,
+        };
+
+        // 2. Token-level `cel_constraint`.
+        if let Some(expr) = actor.token_constraint.as_deref() {
+            let ok = eval_policy_condition(expr, &base_ctx)?;
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "token_constraint".into(),
+                    rule: expr.to_string(),
+                    result: if ok { "allow" } else { "deny" }.into(),
+                    field: None,
+                });
+            }
+            if !ok {
+                return Ok((Decision::deny("denied by token cel_constraint"), None));
+            }
+        }
+
+        // 3. Active grants on this record / collection / `*`.
+        let grant_eval = evaluate_grants_for_resource_conn(
+            &conn,
+            actor,
+            &record.path(),
+            target_collection,
             verb,
-            &PolicyEvalContext {
-                actor,
-                record: Some(&rec_json),
-                input,
-                changed_fields: &changed,
-            },
+            &base_ctx,
         )?;
-        Ok(base.combine(policy_decision))
+        if let Some(reason) = &grant_eval.deny_reason {
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "grants".into(),
+                    rule: reason.clone(),
+                    result: "deny".into(),
+                    field: None,
+                });
+            }
+            return Ok((Decision::deny(reason.clone()), None));
+        }
+        let grant_dec = grant_eval_to_decision(&grant_eval);
+        if let (Some(t), Some(gd)) = (trace.as_deref_mut(), &grant_dec) {
+            let rule = grant_eval
+                .require_proposal_reason
+                .as_deref()
+                .or(grant_eval.allow_grant_id.as_deref())
+                .unwrap_or("grant")
+                .to_string();
+            t.push(PolicyExplainStep {
+                layer: "grants".into(),
+                rule,
+                result: decision_label(gd).into(),
+                field: None,
+            });
+        }
+
+        let grant_checker = |res_path: &str, verb_s: &str| -> bool {
+            let Ok(v) = RecordVerb::parse(verb_s) else {
+                return false;
+            };
+            let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
+            has_allow_grant_for_conn(&conn, actor, res_path, c, v, &base_ctx)
+        };
+        let full_ctx = PolicyEvalContext {
+            actor,
+            record: Some(&rec_json),
+            next: next_json.as_ref(),
+            input,
+            changed_fields: &touched,
+            ref_resolver: Some(&ref_resolver),
+            grant_checker: Some(&grant_checker),
+        };
+
+        // 4. CollectionPolicy v2 OR default household baseline.
+        let mut decision = coarse;
+        let mut allowed_without_grant = false;
+
+        let has_explicit_row_gate = compiled.as_deref().is_some_and(|c| {
+            c.default_posture.is_some() || c.for_verb(verb).allow.is_some()
+        });
+
+        if let Some(comp) = compiled.as_deref() {
+            let row_dec = evaluate_compiled_verb_policy(comp, verb, &full_ctx, trace.as_deref_mut());
+            decision = decision.combine(row_dec);
+            if decision.is_deny() {
+                return Ok((decision, None));
+            }
+        }
+
+        if has_explicit_row_gate {
+            allowed_without_grant = baseline_owner_visible(who, actor, &record.owner);
+        } else {
+            let role_ok = baseline_role_allows(who, target_collection, verb);
+            let owner_ok = baseline_owner_visible(who, actor, &record.owner);
+            let next_owner_ok = next_json
+                .as_ref()
+                .and_then(|n| n.get("owner"))
+                .and_then(Value::as_str)
+                .is_none_or(|no| baseline_owner_visible(who, actor, no));
+            let base_ok = role_ok && owner_ok && next_owner_ok;
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "household_baseline".into(),
+                    rule: format!("role_ok={role_ok}, owner_ok={owner_ok}"),
+                    result: if base_ok {
+                        "allow"
+                    } else if grant_dec.is_some() {
+                        "grant_fallback"
+                    } else {
+                        "deny"
+                    }
+                    .into(),
+                    field: None,
+                });
+            }
+            if base_ok {
+                allowed_without_grant = true;
+            } else if let Some(gd) = &grant_dec {
+                decision = decision.combine(gd.clone());
+            } else {
+                return Ok((
+                    Decision::deny(format!(
+                        "{} does not have {} access to {}",
+                        actor.principal,
+                        verb_word(verb),
+                        record.path()
+                    )),
+                    None,
+                ));
+            }
+        }
+
+        // A `require_proposal` grant downgrades even an owner's direct allow!
+        if let Some(reason) = &grant_eval.require_proposal_reason {
+            decision = decision.combine(Decision::require_proposal(reason.clone()));
+        }
+
+        // Enforce field-restricted grants on writes when access comes solely from the grant.
+        if !allowed_without_grant {
+            if let Some(allowed_fields) = &grant_eval.allowed_fields {
+                if matches!(verb, RecordVerb::Update | RecordVerb::Extend) {
+                    for f in &touched {
+                        if !allowed_fields.contains(f) {
+                            return Ok((
+                                Decision::deny(format!(
+                                    "grant does not permit modifying field \"{f}\""
+                                )),
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Field-level `write` & `require_proposal` rules.
+        if matches!(verb, RecordVerb::Update | RecordVerb::Extend) {
+            if let Some(comp) = compiled.as_deref() {
+                let field_dec = evaluate_compiled_field_writes(
+                    comp,
+                    &touched,
+                    &full_ctx,
+                    trace,
+                );
+                decision = decision.combine(field_dec);
+            }
+        }
+
+        let restricted_read_fields = if !allowed_without_grant {
+            grant_eval.allowed_fields
+        } else {
+            None
+        };
+        Ok((decision, restricted_read_fields))
     }
 
     /// Evaluates the full tri-state policy for creating a record in `target_collection`.
@@ -204,25 +710,41 @@ impl Store {
         owner: &str,
         input: &Value,
     ) -> Result<Decision> {
-        if !who.can_see_owner(owner) {
-            return Ok(Decision::deny("owner is not visible to caller"));
-        }
-        let base = principal_record_decision(
+        self.evaluate_create_policy_internal(
             who,
+            actor_override,
             target_collection,
             app_scope_collection,
-            RecordVerb::Create,
-        );
-        if base.is_deny() {
-            return Ok(base);
+            owner,
+            input,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_create_policy_internal(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        target_collection: &str,
+        app_scope_collection: &str,
+        owner: &str,
+        input: &Value,
+        mut trace: Option<&mut Vec<PolicyExplainStep>>,
+    ) -> Result<Decision> {
+        let coarse = coarse_capability_decision(who, app_scope_collection, RecordVerb::Create);
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(PolicyExplainStep {
+                layer: "capability_scopes".into(),
+                rule: format!("scope check on {app_scope_collection}:create"),
+                result: decision_label(&coarse).into(),
+                field: None,
+            });
         }
-        let coll = match self.collection(target_collection) {
-            Ok(c) => c,
-            Err(_) => return Ok(base),
-        };
-        if coll.policy.is_none() {
-            return Ok(base);
+        if coarse.is_deny() {
+            return Ok(coarse);
         }
+
         let owned_actor;
         let actor = match actor_override {
             Some(a) => a,
@@ -231,17 +753,139 @@ impl Store {
                 &owned_actor
             }
         };
-        let policy_decision = evaluate_verb_policy(
-            coll.policy.as_ref(),
+
+        let mut next_obj = input.clone();
+        if let Some(map) = next_obj.as_object_mut() {
+            map.entry("owner".to_string())
+                .or_insert_with(|| Value::String(owner.to_string()));
+        }
+        let touched = touched_fields_for_write(RecordVerb::Create, Some(input));
+        let compiled = self.compiled_policy(target_collection)?;
+
+        let conn = self.conn();
+        let ref_resolver = make_ref_resolver(&conn);
+        let base_ctx = PolicyEvalContext {
+            actor,
+            record: None,
+            next: Some(&next_obj),
+            input: Some(&next_obj),
+            changed_fields: &touched,
+            ref_resolver: Some(&ref_resolver),
+            grant_checker: None,
+        };
+
+        if let Some(expr) = actor.token_constraint.as_deref() {
+            let ok = eval_policy_condition(expr, &base_ctx)?;
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "token_constraint".into(),
+                    rule: expr.to_string(),
+                    result: if ok { "allow" } else { "deny" }.into(),
+                    field: None,
+                });
+            }
+            if !ok {
+                return Ok(Decision::deny("denied by token cel_constraint"));
+            }
+        }
+
+        let grant_eval = evaluate_grants_for_resource_conn(
+            &conn,
+            actor,
+            target_collection,
+            target_collection,
             RecordVerb::Create,
-            &PolicyEvalContext {
-                actor,
-                record: None,
-                input: Some(input),
-                changed_fields: &[],
-            },
+            &base_ctx,
         )?;
-        Ok(base.combine(policy_decision))
+        if let Some(reason) = &grant_eval.deny_reason {
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "grants".into(),
+                    rule: reason.clone(),
+                    result: "deny".into(),
+                    field: None,
+                });
+            }
+            return Ok(Decision::deny(reason.clone()));
+        }
+        let grant_dec = grant_eval_to_decision(&grant_eval);
+
+        let grant_checker = |res_path: &str, verb_s: &str| -> bool {
+            let Ok(v) = RecordVerb::parse(verb_s) else {
+                return false;
+            };
+            let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
+            has_allow_grant_for_conn(&conn, actor, res_path, c, v, &base_ctx)
+        };
+        let full_ctx = PolicyEvalContext {
+            actor,
+            record: None,
+            next: Some(&next_obj),
+            input: Some(&next_obj),
+            changed_fields: &touched,
+            ref_resolver: Some(&ref_resolver),
+            grant_checker: Some(&grant_checker),
+        };
+
+        let mut decision = coarse;
+        let has_explicit_row_gate = compiled.as_deref().is_some_and(|c| {
+            c.default_posture.is_some() || c.for_verb(RecordVerb::Create).allow.is_some()
+        });
+
+        if let Some(comp) = compiled.as_deref() {
+            let row_dec = evaluate_compiled_verb_policy(
+                comp,
+                RecordVerb::Create,
+                &full_ctx,
+                trace.as_deref_mut(),
+            );
+            decision = decision.combine(row_dec);
+            if decision.is_deny() {
+                return Ok(decision);
+            }
+        }
+
+        if !has_explicit_row_gate {
+            let role_ok = baseline_role_allows(who, target_collection, RecordVerb::Create);
+            let owner_ok = baseline_owner_visible(who, actor, owner);
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: "household_baseline".into(),
+                    rule: format!("role_ok={role_ok}, owner_ok={owner_ok}"),
+                    result: if role_ok && owner_ok {
+                        "allow"
+                    } else if grant_dec.is_some() {
+                        "grant_fallback"
+                    } else {
+                        "deny"
+                    }
+                    .into(),
+                    field: None,
+                });
+            }
+            if !(role_ok && owner_ok) {
+                if let Some(gd) = &grant_dec {
+                    decision = decision.combine(gd.clone());
+                } else {
+                    return Ok(Decision::deny(format!(
+                        "{} cannot create records in \"{target_collection}\" with owner \"{owner}\"",
+                        actor.principal
+                    )));
+                }
+            }
+        }
+
+        if let Some(reason) = &grant_eval.require_proposal_reason {
+            decision = decision.combine(Decision::require_proposal(reason.clone()));
+        }
+
+        if let Some(comp) = compiled.as_deref() {
+            let field_dec =
+                evaluate_compiled_field_writes(comp, &touched, &full_ctx, trace);
+            decision = decision.combine(field_dec);
+        }
+
+        Ok(decision)
     }
 
     /// Evaluates the tri-state policy for schema reads or mutations (`schema:read|propose|write`).
@@ -275,7 +919,7 @@ impl Store {
         }
     }
 
-    /// Evaluates the tri-state policy for blob access (`blobs:read|propose|write`).
+    /// Evaluates the tri-state policy for blob access (`blobs:read|propose|write` + grants).
     pub fn evaluate_blob_policy(
         &self,
         who: &Principal,
@@ -283,17 +927,142 @@ impl Store {
         owner: Option<&str>,
         access: Access,
     ) -> Decision {
+        let base = principal_blob_decision(who, access);
+        let verb = if access == Access::Read {
+            RecordVerb::Read
+        } else {
+            RecordVerb::Delete
+        };
         if let Some(b) = blob {
+            if let Ok(actor) = self.actor_context(who) {
+                let b_json = serde_json::json!({
+                    "path": b.path,
+                    "id": b.id,
+                    "owner": b.owner,
+                });
+                let ctx = PolicyEvalContext::simple(&actor, Some(&b_json), None, &[]);
+                if let Ok(ev) =
+                    self.evaluate_grants_for_resource(&actor, &b.path, "blobs", verb, &ctx)
+                {
+                    if let Some(reason) = ev.deny_reason {
+                        return Decision::deny(reason);
+                    }
+                    let owner_ok = baseline_owner_visible(who, &actor, &b.owner);
+                    if !owner_ok {
+                        if let Some(gd) = grant_eval_to_decision(&ev) {
+                            return base.combine(gd);
+                        }
+                        return Decision::deny("blob owner is not visible to caller");
+                    }
+                    if let Some(reason) = ev.require_proposal_reason {
+                        return base.combine(Decision::require_proposal(reason));
+                    }
+                    return base;
+                }
+            }
             if !who.can_see_owner(&b.owner) {
                 return Decision::deny("blob owner is not visible to caller");
             }
         }
         if let Some(o) = owner {
-            if !who.can_see_owner(o) {
+            if let Ok(actor) = self.actor_context(who) {
+                if !baseline_owner_visible(who, &actor, o) {
+                    return Decision::deny("blob owner is not visible to caller");
+                }
+            } else if !who.can_see_owner(o) {
                 return Decision::deny("blob owner is not visible to caller");
             }
         }
-        principal_blob_decision(who, access)
+        base
+    }
+
+    /// Applies field-level read redaction (collection `fields.*.read` and any field-scoped grant)
+    /// to a fetched [`Resource`], returning a copy safe to serialize to `who`.
+    pub fn redact_resource_for_actor(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        collection: &str,
+        resource: &Resource,
+    ) -> Result<Resource> {
+        let compiled = self.compiled_policy(collection)?;
+        let owned_actor;
+        let actor = match actor_override {
+            Some(a) => a,
+            None => {
+                owned_actor = self.actor_context(who)?;
+                &owned_actor
+            }
+        };
+        let has_fields = compiled.as_deref().is_some_and(|c| !c.fields.is_empty());
+        let has_grants = self.has_any_grants_for_collection(collection)?;
+        if !has_fields && !has_grants {
+            return Ok(resource.clone());
+        }
+
+        let mut out = resource.clone();
+        let conn = self.conn();
+        let grant_allowed = if has_grants && !baseline_owner_visible(who, actor, &resource.owner) {
+            let rec_json = resource.to_json();
+            let ref_resolver = make_ref_resolver(&conn);
+            let ctx = PolicyEvalContext {
+                actor,
+                record: Some(&rec_json),
+                next: None,
+                input: None,
+                changed_fields: &[],
+                ref_resolver: Some(&ref_resolver),
+                grant_checker: None,
+            };
+            evaluate_grants_for_resource_conn(
+                &conn,
+                actor,
+                &resource.path(),
+                collection,
+                RecordVerb::Read,
+                &ctx,
+            )?
+            .allowed_fields
+        } else {
+            None
+        };
+        redact_resource_in_place_conn(
+            &conn,
+            actor,
+            compiled.as_deref(),
+            grant_allowed.as_ref(),
+            &mut out,
+        );
+        Ok(out)
+    }
+
+    /// Applies field-level read redaction to a serialized JSON snapshot (e.g., `/v1/changes` or `expand`).
+    pub fn redact_snapshot_for_actor(
+        &self,
+        who: &Principal,
+        collection: &str,
+        snapshot: &mut Value,
+    ) -> Result<Vec<String>> {
+        let Some(compiled) = self.compiled_policy(collection)? else {
+            return Ok(Vec::new());
+        };
+        if compiled.fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        let actor = self.actor_context(who)?;
+        let conn = self.conn();
+        let ref_resolver = make_ref_resolver(&conn);
+        let snap_clone = snapshot.clone();
+        let ctx = PolicyEvalContext {
+            actor: &actor,
+            record: Some(&snap_clone),
+            next: None,
+            input: None,
+            changed_fields: &[],
+            ref_resolver: Some(&ref_resolver),
+            grant_checker: None,
+        };
+        Ok(redact_record_json(&compiled, snapshot, &ctx, None))
     }
 
     /// Checks whether `who` can perform `verb` directly on an existing `record` in `target_collection`.
@@ -345,25 +1114,104 @@ impl Store {
         target_collection: &str,
         app_scope_collection: &str,
     ) -> Result<VisibilityFilter> {
-        let base = principal_record_decision(
-            who,
-            target_collection,
-            app_scope_collection,
-            RecordVerb::Read,
-        );
-        if base.is_deny() {
+        let coarse = coarse_capability_decision(who, app_scope_collection, RecordVerb::Read);
+        if coarse.is_deny() {
             return Ok(VisibilityFilter::None);
         }
-        if let Ok(coll) = self.collection(target_collection) {
-            if coll
-                .policy
-                .as_ref()
-                .is_some_and(crate::policy::CollectionPolicy::has_custom_read_allow)
-            {
-                return Ok(VisibilityFilter::FilterPolicy(self.actor_context(who)?));
-            }
+
+        let actor = self.actor_context(who)?;
+        let compiled = self.compiled_policy(target_collection)?;
+        let has_grants = self.has_any_grants_for_collection(target_collection)?;
+
+        let has_custom_read_allow = compiled
+            .as_deref()
+            .is_some_and(|c| c.for_verb(RecordVerb::Read).allow.is_some());
+        let has_read_deny = compiled
+            .as_deref()
+            .is_some_and(|c| c.for_verb(RecordVerb::Read).deny.is_some());
+        let has_posture = compiled
+            .as_deref()
+            .is_some_and(|c| c.default_posture.is_some());
+        let has_field_reads = compiled
+            .as_deref()
+            .is_some_and(|c| c.fields.values().any(|f| f.read.is_some()));
+        let has_token_constraint = actor.token_constraint.is_some();
+
+        // Guest with no grants and no custom read allow / authenticated_read posture sees nothing.
+        if !baseline_role_allows(who, target_collection, RecordVerb::Read)
+            && !has_grants
+            && !has_custom_read_allow
+            && !matches!(
+                compiled.as_deref().and_then(|c| c.default_posture),
+                Some(DefaultPosture::AuthenticatedRead)
+            )
+        {
+            return Ok(VisibilityFilter::None);
         }
-        Ok(VisibilityFilter::All)
+
+        // Fast path: no policy, no grants, no token constraint, and no custom groups beyond default owner filter!
+        let has_custom_groups = actor
+            .groups
+            .iter()
+            .any(|g| !matches!(g.as_str(), "groups/admins" | "groups/members" | "groups/household" | "groups/guests"));
+        if !has_custom_read_allow
+            && !has_read_deny
+            && !has_posture
+            && !has_field_reads
+            && !has_grants
+            && !has_token_constraint
+            && !has_custom_groups
+        {
+            return Ok(VisibilityFilter::All);
+        }
+
+        let admin_unrestricted = matches!(
+            who,
+            Principal::Person {
+                role: Role::Admin,
+                ..
+            }
+        );
+
+        // Determine SQL pushdown eligibility:
+        // Safe to push down `owner IN (...) OR EXISTS(grant)` when:
+        // - no custom `read.allow` CEL expression (which might traverse `record.project.owner`), AND
+        // - posture is None or OwnerAndGrants (for AdminOnly/AuthenticatedRead/Custom we let row evaluator decide).
+        let pushdown_owners = if !has_custom_read_allow
+            && matches!(
+                compiled.as_deref().and_then(|c| c.default_posture),
+                None | Some(DefaultPosture::OwnerAndGrants)
+            )
+        {
+            if compiled
+                .as_deref()
+                .and_then(|c| c.default_posture)
+                == Some(DefaultPosture::OwnerAndGrants)
+            {
+                // Under explicit `owner_and_grants`, even admins only match their own / group owners + grants.
+                let mut owners = Vec::with_capacity(actor.groups.len() + 2);
+                owners.push(actor.principal.clone());
+                for g in &actor.groups {
+                    owners.push(g.clone());
+                    if g == "groups/household" {
+                        owners.push("household".into());
+                    }
+                }
+                Some(owners)
+            } else {
+                pushdown_owner_list(who, &actor)
+            }
+        } else {
+            None
+        };
+
+        let grant_subjects = grant_subject_list(&actor);
+        Ok(VisibilityFilter::FilterPolicy {
+            actor: Box::new(actor),
+            admin_unrestricted,
+            pushdown_owners,
+            grant_subjects,
+        })
     }
 
     /// Checks whether `who` can read a change-feed snapshot in `target_collection`.
@@ -374,40 +1222,89 @@ impl Store {
         app_scope_collection: &str,
         snapshot: &Value,
     ) -> Result<bool> {
+        let coarse = coarse_capability_decision(who, app_scope_collection, RecordVerb::Read);
+        if coarse.is_deny() {
+            return Ok(false);
+        }
         let owner = snapshot
             .get("owner")
             .and_then(Value::as_str)
             .unwrap_or("household");
-        if !who.can_see_owner(owner) {
-            return Ok(false);
+        let id = snapshot
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let path = snapshot
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{target_collection}/{id}"));
+
+        let actor = self.actor_context(who)?;
+        let compiled = self.compiled_policy(target_collection)?;
+        let conn = self.conn();
+        let ref_resolver = make_ref_resolver(&conn);
+        let base_ctx = PolicyEvalContext {
+            actor: &actor,
+            record: Some(snapshot),
+            next: None,
+            input: None,
+            changed_fields: &[],
+            ref_resolver: Some(&ref_resolver),
+            grant_checker: None,
+        };
+
+        if let Some(expr) = actor.token_constraint.as_deref() {
+            if !eval_policy_condition(expr, &base_ctx)? {
+                return Ok(false);
+            }
         }
-        let base = principal_record_decision(
-            who,
+
+        let grant_eval = evaluate_grants_for_resource_conn(
+            &conn,
+            &actor,
+            &path,
             target_collection,
-            app_scope_collection,
             RecordVerb::Read,
-        );
-        if base.is_deny() {
+            &base_ctx,
+        )?;
+        if grant_eval.deny_reason.is_some() {
             return Ok(false);
         }
-        if let Ok(coll) = self.collection(target_collection) {
-            if coll
-                .policy
-                .as_ref()
-                .is_some_and(crate::policy::CollectionPolicy::has_custom_read_allow)
-            {
-                let actor = self.actor_context(who)?;
-                let d = evaluate_verb_policy(
-                    coll.policy.as_ref(),
-                    RecordVerb::Read,
-                    &PolicyEvalContext {
-                        actor: &actor,
-                        record: Some(snapshot),
-                        input: None,
-                        changed_fields: &[],
-                    },
-                )?;
-                return Ok(d.is_allow());
+        let has_grant_read =
+            grant_eval.allow_grant_id.is_some() || grant_eval.require_proposal_reason.is_some();
+
+        let grant_checker = |res_path: &str, verb_s: &str| -> bool {
+            let Ok(v) = RecordVerb::parse(verb_s) else {
+                return false;
+            };
+            let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
+            has_allow_grant_for_conn(&conn, &actor, res_path, c, v, &base_ctx)
+        };
+        let full_ctx = PolicyEvalContext {
+            actor: &actor,
+            record: Some(snapshot),
+            next: None,
+            input: None,
+            changed_fields: &[],
+            ref_resolver: Some(&ref_resolver),
+            grant_checker: Some(&grant_checker),
+        };
+
+        let has_explicit_row_gate = compiled.as_deref().is_some_and(|c| {
+            c.default_posture.is_some() || c.for_verb(RecordVerb::Read).allow.is_some()
+        });
+        if let Some(comp) = compiled.as_deref() {
+            let d = evaluate_compiled_verb_policy(comp, RecordVerb::Read, &full_ctx, None);
+            if !d.is_allow() {
+                return Ok(false);
+            }
+        }
+        if !has_explicit_row_gate {
+            let role_ok = baseline_role_allows(who, target_collection, RecordVerb::Read);
+            let owner_ok = baseline_owner_visible(who, &actor, owner);
+            if !(role_ok && owner_ok) && !has_grant_read {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -434,6 +1331,165 @@ impl Store {
         }
         let owners = who.visible_owners();
         self.blobs(owners.as_deref(), limit.clamp(1, 1000))
+    }
+
+    /// Dry-run policy simulator powering `POST /v1/policies:explain`.
+    pub fn explain_policy(&self, req: &ExplainPolicyInput) -> Result<PolicyExplainResult> {
+        let verb = RecordVerb::parse(&req.verb)?;
+        let sim_principal = self.resolve_simulated_principal(req.actor.trim())?;
+        let actor = self.actor_context(&sim_principal)?;
+
+        let resource_trimmed = req.resource.trim();
+        let (collection, record_id) = match resource_trimmed.split_once('/') {
+            Some((c, id)) if !c.is_empty() && !id.is_empty() => (c, Some(id)),
+            _ if !resource_trimmed.is_empty() => (resource_trimmed, None),
+            _ => return Err(Error::invalid("resource must be a collection or {collection}/{id}")),
+        };
+        self.collection(collection)?;
+
+        let mut trace: Vec<PolicyExplainStep> = Vec::new();
+        let mut redacted_fields: Vec<String> = Vec::new();
+
+        let decision = if verb == RecordVerb::Create {
+            let input_val = req
+                .input
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let owner = input_val
+                .get("owner")
+                .and_then(Value::as_str)
+                .unwrap_or("household");
+            self.evaluate_create_policy_internal(
+                &sim_principal,
+                Some(&actor),
+                collection,
+                collection,
+                owner,
+                &input_val,
+                Some(&mut trace),
+            )?
+        } else {
+            let id = record_id.ok_or_else(|| {
+                Error::invalid(format!(
+                    "verb \"{}\" requires a record path like {collection}/<id>",
+                    verb_word(verb)
+                ))
+            })?;
+            let record = self.get(collection, id)?;
+            let (dec, restricted_fields) = self.evaluate_record_policy_internal(
+                &sim_principal,
+                Some(&actor),
+                collection,
+                collection,
+                &record,
+                verb,
+                req.input.as_ref(),
+                Some(&mut trace),
+            )?;
+            if verb == RecordVerb::Read && !dec.is_deny() {
+                if let Some(allowed) = &restricted_fields {
+                    for k in record.data.keys() {
+                        if !allowed.contains(k) {
+                            redacted_fields.push(k.clone());
+                        }
+                    }
+                }
+                if let Some(comp) = self.compiled_policy(collection)? {
+                    if !comp.fields.is_empty() {
+                        let conn = self.conn();
+                        let ref_resolver = make_ref_resolver(&conn);
+                        let rec_json = record.to_json();
+                        let ctx = PolicyEvalContext {
+                            actor: &actor,
+                            record: Some(&rec_json),
+                            next: None,
+                            input: None,
+                            changed_fields: &[],
+                            ref_resolver: Some(&ref_resolver),
+                            grant_checker: None,
+                        };
+                        let mut val = Value::Object(record.data.clone());
+                        let mut from_policy = redact_record_json(&comp, &mut val, &ctx, None);
+                        redacted_fields.append(&mut from_policy);
+                    }
+                }
+                redacted_fields.sort();
+                redacted_fields.dedup();
+            }
+            dec
+        };
+
+        let sql_pushdown = matches!(
+            self.list_visibility_filter(&sim_principal, collection, collection)?,
+            VisibilityFilter::All
+                | VisibilityFilter::FilterPolicy {
+                    pushdown_owners: Some(_),
+                    ..
+                }
+        );
+
+        Ok(PolicyExplainResult {
+            decision,
+            sql_pushdown,
+            redacted_fields,
+            trace,
+        })
+    }
+
+    fn resolve_simulated_principal(&self, actor_path: &str) -> Result<Principal> {
+        if let Some(pid) = actor_path.strip_prefix("people/") {
+            let conn = self.conn();
+            let role = crate::auth::person_role(&conn, pid)?
+                .ok_or_else(|| Error::NotFound(format!("{actor_path} not found")))?;
+            return Ok(Principal::Person {
+                id: pid.to_string(),
+                role,
+            });
+        }
+        if let Some(rest) = actor_path.strip_prefix("apps/") {
+            let (app_id, person_id) = match rest.split_once('@') {
+                Some((a, p)) => (a, Some(p)),
+                None => (rest, None),
+            };
+            let app = self.app(app_id)?;
+            let person = match person_id {
+                Some(pid) => {
+                    let conn = self.conn();
+                    let role = crate::auth::person_role(&conn, pid)?
+                        .ok_or_else(|| Error::NotFound(format!("people/{pid} not found")))?;
+                    Some((pid.to_string(), role))
+                }
+                None => None,
+            };
+            let granted: Vec<String> = {
+                let conn = self.conn();
+                let mut stmt =
+                    conn.prepare("SELECT person FROM app_grants WHERE app_id = ?1 ORDER BY person")?;
+                let rows = stmt
+                    .query_map(params![app_id], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                rows
+            };
+            return Ok(Principal::App {
+                id: app.id,
+                scopes: app.scopes,
+                extensions: app.extensions,
+                person,
+                granted,
+                cel_constraint: None,
+            });
+        }
+        Err(Error::invalid(format!(
+            "actor \"{actor_path}\" must be people/<id>, apps/<id>, or apps/<id>@<person_id>"
+        )))
+    }
+}
+
+fn decision_label(d: &Decision) -> &'static str {
+    match d {
+        Decision::Allow => "allow",
+        Decision::RequireProposal { .. } => "require_proposal",
+        Decision::Deny { .. } => "deny",
     }
 }
 
@@ -462,6 +1518,7 @@ mod tests {
             extensions: vec![],
             person: Some(("sam".into(), Role::Member)),
             granted: vec![],
+            cel_constraint: None,
         };
 
         assert!(store

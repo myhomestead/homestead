@@ -127,9 +127,6 @@ fn visible_raw_decision(
     check_app_scope(who, collection, RecordVerb::Read)?;
     check_people_write_guard(who, collection, verb)?;
     let res = hub.store.get(collection, id)?;
-    if !who.can_see_owner(&res.owner) {
-        return Err(Error::NotFound(format!("{collection}/{id} not found")));
-    }
     let read_decision = hub.store.evaluate_record_policy(
         who,
         actor_override,
@@ -195,6 +192,10 @@ pub fn visible_with_version(
     let raw = visible_raw(hub, who, collection, id, access_to_verb(access))?;
     if access == Access::Read {
         note(hub, who, collection, false);
+        let redacted = hub
+            .store
+            .redact_resource_for_actor(who, None, collection, &raw)?;
+        return Ok(project_guest_person(who, redacted));
     }
     Ok(project_guest_person(who, raw))
 }
@@ -260,7 +261,11 @@ pub fn list_with_version(
         });
     }
     note(hub, who, collection, false);
-    params.owners = who.visible_owners();
+    params.owners = if matches!(vis, VisibilityFilter::All) {
+        who.visible_owners()
+    } else {
+        None
+    };
     params.visibility = vis;
     let search_q = params
         .search
@@ -323,7 +328,11 @@ pub fn list_with_version(
                                             .authorize_record(who, c, c, &rec, RecordVerb::Read)
                                             .unwrap_or(false);
                                     if allowed {
-                                        merged.push(rec);
+                                        let redacted = hub
+                                            .store
+                                            .redact_resource_for_actor(who, None, c, &rec)
+                                            .unwrap_or(rec);
+                                        merged.push(redacted);
                                     }
                                 }
                             }
@@ -391,12 +400,6 @@ pub fn create_or_propose(
         .unwrap_or("household")
         .to_string();
     check_people_write_guard(who, collection, RecordVerb::Create)?;
-    if !who.can_see_owner(&owner) {
-        return Err(Error::PermissionDenied(format!(
-            "{} can't write records owned by \"{owner}\"",
-            who.path()
-        )));
-    }
     who.check_ext(&body)?;
     let decision = hub.store.evaluate_create_policy(
         who,
@@ -481,12 +484,6 @@ fn create_inner(
         .unwrap_or("household")
         .to_string();
     check_people_write_guard(who, collection, RecordVerb::Create)?;
-    if !who.can_see_owner(&owner) {
-        return Err(Error::PermissionDenied(format!(
-            "{} can't write records owned by \"{owner}\"",
-            who.path()
-        )));
-    }
     who.check_ext(&body)?;
     let decision = hub.store.evaluate_create_policy(
         who,
@@ -634,14 +631,6 @@ pub fn update_or_propose(
         Some(&patch),
     )?;
     who.check_ext(&patch)?;
-    if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
-        if !who.can_see_owner(owner) {
-            return Err(Error::PermissionDenied(format!(
-                "{} can't assign owner \"{owner}\"",
-                who.path()
-            )));
-        }
-    }
     match decision {
         Decision::Allow => {
             let res = hub.store.update_as(
@@ -739,14 +728,6 @@ fn update_inner(
     };
     visible_raw_with_actor(hub, who, actor_override, collection, id, verb, Some(&patch))?;
     who.check_ext(&patch)?;
-    if let Some(owner) = patch.get("owner").and_then(Value::as_str) {
-        if !who.can_see_owner(owner) {
-            return Err(Error::PermissionDenied(format!(
-                "{} can't assign owner \"{owner}\"",
-                who.path()
-            )));
-        }
-    }
     let res = hub.store.update_as(
         collection,
         id,
@@ -1039,10 +1020,12 @@ pub fn revisions_with_version(
     visible_raw(hub, who, collection, id, RecordVerb::Read)?;
     note(hub, who, collection, false);
     let mut revisions = hub.store.revisions(collection, id)?;
-    if collection == "people" && who.acting_role() == Some(Role::Guest) {
-        for rev in &mut revisions {
+    for rev in &mut revisions {
+        if collection == "people" && who.acting_role() == Some(Role::Guest) {
             rev.snapshot = project_guest_person_snapshot(who, rev.snapshot.clone());
         }
+        hub.store
+            .redact_snapshot_for_actor(who, collection, &mut rev.snapshot)?;
     }
     Ok(revisions)
 }
@@ -1198,9 +1181,6 @@ pub fn link_delete_or_propose(
         .enumerate()
     {
         if let Ok(rec) = hub.store.get(coll, id) {
-            if !who.can_see_owner(&rec.owner) {
-                return Err(Error::NotFound(format!("{coll}/{id} not found")));
-            }
             if !hub
                 .store
                 .authorize_record(who, coll, coll, &rec, RecordVerb::Read)?
@@ -1366,9 +1346,6 @@ pub fn link_delete_with_version(
         .enumerate()
     {
         if let Ok(rec) = hub.store.get(coll, id) {
-            if !who.can_see_owner(&rec.owner) {
-                return Err(Error::NotFound(format!("{coll}/{id} not found")));
-            }
             if !hub
                 .store
                 .authorize_record(who, coll, coll, &rec, RecordVerb::Read)?

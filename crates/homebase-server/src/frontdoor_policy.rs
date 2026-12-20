@@ -85,6 +85,8 @@ const RESERVED_V1_SEGMENTS: &[&str] = &[
     "groups",
     "grants",
     "permissions",
+    "tokens",
+    "policies",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,8 +506,8 @@ fn is_record_collection_route(hub: Option<&Hub>, method: &Method, path: &str) ->
                 )
             }
         }
-        // `/v1/{collection}/{id}/revisions`
-        (Some(id), Some("revisions"), None) if !id.is_empty() => *method == Method::GET,
+        // `/v1/{collection}/{id}/revisions` or `/v1/{collection}/{id}/grants`
+        (Some(id), Some("revisions" | "grants"), None) if !id.is_empty() => *method == Method::GET,
         // `/v1/people/{id}/devices` or `/v1/people/{id}/passkeys` (read-only self view)
         (Some(id), Some("devices" | "passkeys"), None) if !id.is_empty() && coll == "people" => {
             *method == Method::GET

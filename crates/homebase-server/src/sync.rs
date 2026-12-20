@@ -119,11 +119,13 @@ fn page(
                 &row.snapshot,
             )?;
         let entry = if now_visible {
-            let record = if row.collection == "people" {
+            let mut record = if row.collection == "people" {
                 ops::project_guest_person_snapshot(who, row.snapshot.clone())
             } else {
                 row.snapshot.clone()
             };
+            hub.store
+                .redact_snapshot_for_actor(who, &row.collection, &mut record)?;
             json!({"op": "upsert", "path": path, "time": row.time, "record": record})
         } else {
             let was = if row.op == "delete" {

@@ -1254,3 +1254,527 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
     assert!(spec["paths"].get("/v1/proposals").is_some());
     assert!(spec["paths"]["/v1/tasks"]["post"]["responses"].get("202").is_some());
 }
+
+#[tokio::test]
+async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_explain() {
+    let hub = std::sync::Arc::new(
+        Hub::new_with_edition(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("setup-v2-perms".into()),
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    // Setup admin (people/alex) and member (people/sam).
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/homestead:setup",
+        None,
+        Some(json!({
+            "setup_code": "setup-v2-perms",
+            "homestead_name": "Perms V2 Lab",
+            "admin_id": "alex",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    let (st, sam_rec) = call(
+        &router,
+        "POST",
+        "/v1/people?id=sam",
+        Some(&admin),
+        Some(json!({ "display_name": "Sam", "role": "member" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sam_rec}");
+    let sam = hub.store.start_session("people/sam", None).unwrap().token;
+
+    // 1. Groups CRUD, nesting, cycle rejection, and manager authority.
+    let (st, grp_design) = call(
+        &router,
+        "POST",
+        "/v1/groups",
+        Some(&admin),
+        Some(json!({ "id": "design", "display_name": "Design" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{grp_design}");
+    assert_eq!(grp_design["path"], "groups/design");
+
+    let (st, grp_team) = call(
+        &router,
+        "POST",
+        "/v1/groups",
+        Some(&admin),
+        Some(json!({ "id": "team", "display_name": "Team" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{grp_team}");
+
+    // Nest groups/design inside groups/team, and make people/sam a manager of groups/design.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/groups/team/members",
+        Some(&admin),
+        Some(json!({ "member": "groups/design" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/groups/design/members",
+        Some(&admin),
+        Some(json!({ "member": "people/sam", "role": "manager" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Cycle rejection: groups/design cannot contain groups/team!
+    let (st, cyc) = call(
+        &router,
+        "POST",
+        "/v1/groups/design/members",
+        Some(&admin),
+        Some(json!({ "member": "groups/team" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{cyc}");
+
+    // Group manager (Sam) can update groups/design description without being Admin!
+    let (st, upd_grp) = call(
+        &router,
+        "PATCH",
+        "/v1/groups/design",
+        Some(&sam),
+        Some(json!({ "description": "Product & brand design" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{upd_grp}");
+    assert_eq!(upd_grp["description"], "Product & brand design");
+
+    // 2. Register collections with `default_posture`, reference traversal, `next.*`, `deny`, and `fields`.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "projects",
+            "id_prefix": "pr",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true }
+            ],
+            "policy": {
+                "default_posture": "owner_and_grants"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "vault_notes",
+            "id_prefix": "vn",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "secret_pin", "kind": "string", "required": false },
+                { "name": "approved", "kind": "bool", "required": false },
+                { "name": "project", "kind": "reference", "collection": "projects", "required": false }
+            ],
+            "policy": {
+                "default_posture": "owner_and_grants",
+                "read": {
+                    "allow": "is_owner(actor, record) || has_grant(actor, record, \"read\") || is_owner(actor, record.project)",
+                    "deny": "actor.is_agent && record.title == \"Top Secret\""
+                },
+                "update": {
+                    "allow": "(is_owner(actor, record) || has_grant(actor, record, \"update\")) && next.owner == record.owner"
+                },
+                "fields": {
+                    "secret_pin": {
+                        "read": "in_group(actor, \"groups/admins\")",
+                        "write": "in_group(actor, \"groups/admins\")"
+                    },
+                    "approved": {
+                        "require_proposal": "actor.is_agent"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Under strict `owner_and_grants`, Alex (who is NOT in `groups/team`) cannot create a `groups/team`-owned project,
+    // whereas Sam (in `groups/design` ⊂ `groups/team`) CAN!
+    let (st, alex_denied_proj) = call(
+        &router,
+        "POST",
+        "/v1/projects?id=pr-1",
+        Some(&admin),
+        Some(json!({ "title": "Website Launch", "owner": "groups/team" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{alex_denied_proj}");
+
+    let (st, proj) = call(
+        &router,
+        "POST",
+        "/v1/projects?id=pr-1",
+        Some(&sam),
+        Some(json!({ "title": "Website Launch", "owner": "groups/team" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{proj}");
+
+    // Create Alex's private note linked to `projects/pr-1` and another completely private note.
+    let (st, vn1) = call(
+        &router,
+        "POST",
+        "/v1/vault_notes?id=vn-1",
+        Some(&admin),
+        Some(json!({
+            "title": "Design Spec",
+            "secret_pin": "9942-ALPHA",
+            "approved": false,
+            "project": "projects/pr-1",
+            "owner": "people/alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{vn1}");
+
+    let (st, vn2) = call(
+        &router,
+        "POST",
+        "/v1/vault_notes?id=vn-2",
+        Some(&admin),
+        Some(json!({
+            "title": "Private Diary",
+            "secret_pin": "7777-BETA",
+            "owner": "people/alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{vn2}");
+
+    // 3. Reference traversal + Field read redaction + `?filter=` and `/v1/search` side-channel protection!
+    // Sam can read `vn-1` via `is_owner(actor, record.project)` (transitive `groups/design ⊂ groups/team`),
+    // CANNOT see `vn-2`, and `secret_pin` is redacted on `vn-1`!
+    let (st, sam_vn1) = call(&router, "GET", "/v1/vault_notes/vn-1", Some(&sam), None).await;
+    assert_eq!(st, StatusCode::OK, "{sam_vn1}");
+    assert_eq!(sam_vn1["title"], "Design Spec");
+    assert!(
+        sam_vn1.get("secret_pin").is_none(),
+        "secret_pin must be redacted for non-admin: {sam_vn1}"
+    );
+    let (st, _) = call(&router, "GET", "/v1/vault_notes/vn-2", Some(&sam), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Side-channel guard: Sam filtering on redacted field `secret_pin` is rejected with 403!
+    let (st, filt_err) = call(
+        &router,
+        "GET",
+        "/v1/vault_notes?filter=secret_pin%20%3D%3D%20%229942-ALPHA%22",
+        Some(&sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{filt_err}");
+
+    // Global search for hidden field value returns 0 hits for Sam, 1 hit for Alex!
+    let (st, sam_search) = call(&router, "GET", "/v1/search?q=9942", Some(&sam), None).await;
+    assert_eq!(st, StatusCode::OK, "{sam_search}");
+    assert_eq!(sam_search["results"].as_array().unwrap().len(), 0);
+
+    let (st, alex_search) = call(&router, "GET", "/v1/search?q=9942", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{alex_search}");
+    assert_eq!(alex_search["results"].as_array().unwrap().len(), 1);
+
+    // `/v1/changes` also redacts `secret_pin` for Sam!
+    let (st, sam_changes) = call(&router, "GET", "/v1/changes?since=0", Some(&sam), None).await;
+    assert_eq!(st, StatusCode::OK, "{sam_changes}");
+    let vn1_change = sam_changes["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == "vault_notes/vn-1")
+        .expect("vn-1 change visible to sam");
+    assert!(vn1_change["record"].get("secret_pin").is_none());
+
+    // 4. Per-record Grants (`allow` with `fields` mask, `next.owner` guard, field `write` deny, and "Hide from AI" `deny` grant).
+    let (st, grant_sam) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&admin),
+        Some(json!({
+            "subject": "people/sam",
+            "resource": "vault_notes/vn-2",
+            "verbs": ["read", "update"],
+            "effect": "allow",
+            "fields": ["title"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{grant_sam}");
+    let grant_id = grant_sam["id"].as_str().unwrap().to_string();
+
+    // Now Sam CAN read `vn-2` (only `title` + envelope) and update `title`!
+    let (st, sam_vn2) = call(&router, "GET", "/v1/vault_notes/vn-2", Some(&sam), None).await;
+    assert_eq!(st, StatusCode::OK, "{sam_vn2}");
+    assert_eq!(sam_vn2["title"], "Private Diary");
+    assert!(sam_vn2.get("secret_pin").is_none());
+
+    // Record grants convenience endpoint works!
+    let (st, rec_grants) = call(
+        &router,
+        "GET",
+        "/v1/vault_notes/vn-2/grants",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rec_grants}");
+    assert_eq!(rec_grants["results"].as_array().unwrap().len(), 1);
+
+    // `next.owner == record.owner` blocks Sam from stealing ownership of `vn-2`!
+    let (st, steal) = call(
+        &router,
+        "PATCH",
+        "/v1/vault_notes/vn-2",
+        Some(&sam),
+        Some(json!({ "owner": "people/sam" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{steal}");
+
+    // Field `write` policy blocks Sam from writing `secret_pin`!
+    let (st, pin_edit) = call(
+        &router,
+        "PATCH",
+        "/v1/vault_notes/vn-2",
+        Some(&sam),
+        Some(json!({ "secret_pin": "0000" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{pin_edit}");
+
+    // Updating `title` succeeds!
+    let (st, ok_edit) = call(
+        &router,
+        "PATCH",
+        "/v1/vault_notes/vn-2",
+        Some(&sam),
+        Some(json!({ "title": "Shared Diary" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_edit}");
+    assert_eq!(ok_edit["title"], "Shared Diary");
+
+    // Revoke grant -> Sam loses access to `vn-2` immediately!
+    let (st, _) = call(
+        &router,
+        "DELETE",
+        &format!("/v1/grants/{grant_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&router, "GET", "/v1/vault_notes/vn-2", Some(&sam), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 5. Agent + "Hide from AI assistants" `deny` grant + Field `require_proposal` + Anti-escalation!
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=ai-helper",
+        Some(&admin),
+        Some(json!({
+            "display_name": "AI Helper",
+            "client_kind": "agent",
+            "scopes": ["vault_notes:write", "projects:read", "grants:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, agent_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/ai-helper:issueToken",
+        Some(&admin),
+        Some(json!({ "ttl_seconds": 3600 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{agent_tok_res}");
+    let agent_tok = agent_tok_res["token"].as_str().unwrap().to_string();
+    assert!(agent_tok_res["expire_time"].is_string());
+
+    // Create a household-owned note so agent can read/edit it, then test field `require_proposal` on `approved`.
+    let (st, vn3) = call(
+        &router,
+        "POST",
+        "/v1/vault_notes?id=vn-3",
+        Some(&admin),
+        Some(json!({ "title": "Household Note", "owner": "groups/household" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{vn3}");
+
+    let (st, prop_field) = call(
+        &router,
+        "PATCH",
+        "/v1/vault_notes/vn-3",
+        Some(&agent_tok),
+        Some(json!({ "approved": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{prop_field}");
+    assert_eq!(prop_field["done"], false);
+
+    // "Hide from AI assistants" deny grant overrides `groups/household` ownership for agents!
+    let (st, hide_grant) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&admin),
+        Some(json!({
+            "subject": "*",
+            "resource": "vault_notes/vn-3",
+            "verbs": ["*"],
+            "effect": "deny",
+            "condition": "actor.is_agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{hide_grant}");
+
+    let (st, _) = call(&router, "GET", "/v1/vault_notes/vn-3", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "agent must be blocked by deny grant");
+    let (st, _) = call(&router, "GET", "/v1/vault_notes/vn-3", Some(&sam), None).await;
+    assert_eq!(st, StatusCode::OK, "human member still sees household note");
+
+    // Anti-escalation: agent with only `projects:read` + `grants:manage` CANNOT grant `projects:update`!
+    let (st, esc) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&agent_tok),
+        Some(json!({
+            "subject": "people/sam",
+            "resource": "projects/pr-1",
+            "verbs": ["update"],
+            "effect": "allow"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{esc}");
+
+    // 6. Token Attenuation (`POST /v1/tokens:attenuate`) with strict monotonic narrowing + `cel_constraint`!
+    let (st, att_res) = call(
+        &router,
+        "POST",
+        "/v1/tokens:attenuate",
+        Some(&admin),
+        Some(json!({
+            "scopes": ["vault_notes:read"],
+            "ttl_seconds": 600,
+            "cel_constraint": "record.title == \"Design Spec\""
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{att_res}");
+    let att_tok = att_res["token"].as_str().unwrap().to_string();
+
+    // Attenuated token can read `vn-1` ("Design Spec"), CANNOT read `vn-2` ("Shared Diary"), and CANNOT write!
+    let (st, att_ok) = call(&router, "GET", "/v1/vault_notes/vn-1", Some(&att_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{att_ok}");
+    let (st, _) = call(&router, "GET", "/v1/vault_notes/vn-2", Some(&att_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, att_write) = call(
+        &router,
+        "PATCH",
+        "/v1/vault_notes/vn-1",
+        Some(&att_tok),
+        Some(json!({ "title": "Nope" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{att_write}");
+
+    // Cannot widen attenuated token back to `vault_notes:write`!
+    let (st, widen) = call(
+        &router,
+        "POST",
+        "/v1/tokens:attenuate",
+        Some(&att_tok),
+        Some(json!({ "scopes": ["vault_notes:write"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{widen}");
+
+    // 7. Dry-run Policy Simulator (`POST /v1/policies:explain`)!
+    let (st, exp_sam) = call(
+        &router,
+        "POST",
+        "/v1/policies:explain",
+        Some(&admin),
+        Some(json!({
+            "actor": "people/sam",
+            "verb": "read",
+            "resource": "vault_notes/vn-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exp_sam}");
+    assert_eq!(exp_sam["decision"], "allow");
+    assert_eq!(exp_sam["redacted_fields"], json!(["secret_pin"]));
+    assert!(!exp_sam["trace"].as_array().unwrap().is_empty());
+
+    let (st, exp_agent) = call(
+        &router,
+        "POST",
+        "/v1/policies:explain",
+        Some(&admin),
+        Some(json!({
+            "actor": "apps/ai-helper",
+            "verb": "read",
+            "resource": "vault_notes/vn-3"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{exp_agent}");
+    assert_eq!(exp_agent["decision"], "deny", "{exp_agent}");
+    assert!(exp_agent["reason"].is_string(), "{exp_agent}");
+
+    // 8. OpenAPI 3.1 documents all PR 2 endpoints and schemas.
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    for schema_name in ["Group", "GroupMember", "Grant", "FieldPolicy", "PolicyExplainResult"] {
+        assert!(
+            spec["components"]["schemas"].get(schema_name).is_some(),
+            "missing OpenAPI schema {schema_name}"
+        );
+    }
+    for path in ["/v1/groups", "/v1/grants", "/v1/tokens:attenuate", "/v1/policies:explain"] {
+        assert!(spec["paths"].get(path).is_some(), "missing OpenAPI path {path}");
+    }
+}

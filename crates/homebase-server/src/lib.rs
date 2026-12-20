@@ -35,6 +35,7 @@ pub mod openapi;
 pub mod ops;
 pub mod pages;
 pub mod pairing;
+pub mod permissions;
 pub mod preprocess;
 pub mod proposals;
 #[cfg(feature = "apps")]
@@ -189,6 +190,31 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(proposals::get_proposal).post(proposals::proposal_method),
         )
         .route(
+            "/v1/groups",
+            get(permissions::list_groups).post(permissions::create_group),
+        )
+        .route(
+            "/v1/groups/{id}",
+            get(permissions::get_group)
+                .patch(permissions::update_group)
+                .delete(permissions::delete_group),
+        )
+        .route(
+            "/v1/groups/{id}/members",
+            get(permissions::list_group_members).post(permissions::add_group_member),
+        )
+        .route(
+            "/v1/groups/{id}/members/{*member}",
+            delete(permissions::remove_group_member),
+        )
+        .route(
+            "/v1/grants",
+            get(permissions::list_grants).post(permissions::create_grant),
+        )
+        .route("/v1/grants/{id}", delete(permissions::delete_grant))
+        .route("/v1/tokens:attenuate", post(permissions::attenuate_token))
+        .route("/v1/policies:explain", post(permissions::explain_policy))
+        .route(
             "/v1/links",
             get(list_links).post(create_link).delete(delete_link),
         )
@@ -342,6 +368,10 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .post(custom_method),
         )
         .route("/v1/{collection}/{id}/revisions", get(list_revisions))
+        .route(
+            "/v1/{collection}/{id}/grants",
+            get(permissions::list_record_grants),
+        )
         .fallback(pages::fallback);
 
     #[cfg(feature = "apps")]

@@ -213,11 +213,15 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         "VerbPolicy".into(),
         json!({
             "type": "object",
-            "description": "Per-verb CEL access and proposal rules for a collection.",
+            "description": "Per-verb CEL access, explicit deny, and proposal rules for a collection.",
             "properties": {
                 "allow": {
                     "type": "string",
                     "description": "CEL predicate that must evaluate to true for the request to proceed."
+                },
+                "deny": {
+                    "type": "string",
+                    "description": "CEL explicit forbid predicate; always wins over allow and allow grants."
                 },
                 "require_proposal": {
                     "type": "string",
@@ -228,16 +232,138 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
     );
 
     schemas.insert(
+        "FieldPolicy".into(),
+        json!({
+            "type": "object",
+            "description": "Per-field CEL read redaction, write guard, and proposal rules.",
+            "properties": {
+                "read": {
+                    "type": "string",
+                    "description": "CEL predicate controlling whether this field is visible or redacted."
+                },
+                "write": {
+                    "type": "string",
+                    "description": "CEL predicate required to set or modify this field."
+                },
+                "require_proposal": {
+                    "type": "string",
+                    "description": "CEL predicate routing edits to this field into the proposal queue."
+                }
+            }
+        }),
+    );
+
+    schemas.insert(
         "CollectionPolicy".into(),
         json!({
             "type": "object",
-            "description": "Per-collection CEL access and proposal policy evaluated alongside principal scopes.",
+            "description": "Per-collection CEL access, field redaction, and proposal policy evaluated alongside principal scopes and grants.",
             "properties": {
+                "default_posture": {
+                    "type": "string",
+                    "enum": ["owner_and_grants", "admin_only", "authenticated_read", "custom"],
+                    "description": "Baseline allow expansion when a verb omits an explicit allow predicate."
+                },
                 "read": { "$ref": "#/components/schemas/VerbPolicy" },
                 "create": { "$ref": "#/components/schemas/VerbPolicy" },
                 "update": { "$ref": "#/components/schemas/VerbPolicy" },
-                "delete": { "$ref": "#/components/schemas/VerbPolicy" }
+                "delete": { "$ref": "#/components/schemas/VerbPolicy" },
+                "fields": {
+                    "type": "object",
+                    "additionalProperties": { "$ref": "#/components/schemas/FieldPolicy" },
+                    "description": "Field-level read/write/require_proposal policies keyed by field name."
+                }
             }
+        }),
+    );
+
+    schemas.insert(
+        "Group".into(),
+        json!({
+            "type": "object",
+            "x-aep-resource": {
+                "type": "homestead.local/group",
+                "singular": "group",
+                "plural": "groups",
+                "patterns": ["groups/{group_id}"]
+            },
+            "properties": {
+                "path": { "type": "string", "readOnly": true },
+                "id": { "type": "string" },
+                "display_name": { "type": "string" },
+                "description": { "type": "string" },
+                "create_time": { "type": "string", "format": "date-time", "readOnly": true },
+                "update_time": { "type": "string", "format": "date-time", "readOnly": true }
+            },
+            "required": ["path", "id", "display_name"]
+        }),
+    );
+
+    schemas.insert(
+        "GroupMember".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "group": { "type": "string" },
+                "member": { "type": "string" },
+                "role": { "type": "string", "enum": ["member", "manager"] },
+                "expire_time": { "type": "string", "format": "date-time" },
+                "create_time": { "type": "string", "format": "date-time", "readOnly": true }
+            },
+            "required": ["group", "member", "role"]
+        }),
+    );
+
+    schemas.insert(
+        "Grant".into(),
+        json!({
+            "type": "object",
+            "x-aep-resource": {
+                "type": "homestead.local/grant",
+                "singular": "grant",
+                "plural": "grants",
+                "patterns": ["grants/{grant_id}"]
+            },
+            "properties": {
+                "path": { "type": "string", "readOnly": true },
+                "id": { "type": "string", "readOnly": true },
+                "subject": { "type": "string" },
+                "resource": { "type": "string" },
+                "verbs": { "type": "array", "items": { "type": "string" } },
+                "effect": { "type": "string", "enum": ["allow", "require_proposal", "deny"] },
+                "fields": { "type": "array", "items": { "type": "string" } },
+                "condition": { "type": "string" },
+                "granted_by": { "type": "string", "readOnly": true },
+                "expire_time": { "type": "string", "format": "date-time" },
+                "create_time": { "type": "string", "format": "date-time", "readOnly": true }
+            },
+            "required": ["path", "id", "subject", "resource", "verbs", "effect"]
+        }),
+    );
+
+    schemas.insert(
+        "PolicyExplainResult".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "decision": { "type": "object" },
+                "sql_pushdown": { "type": "boolean" },
+                "redacted_fields": { "type": "array", "items": { "type": "string" } },
+                "trace": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "layer": { "type": "string" },
+                            "rule": { "type": "string" },
+                            "result": { "type": "string" },
+                            "field": { "type": "string" }
+                        },
+                        "required": ["layer", "rule", "result"]
+                    }
+                }
+            },
+            "required": ["decision", "sql_pushdown", "redacted_fields", "trace"]
         }),
     );
 
@@ -1206,6 +1332,177 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
                 "summary": "Run Homestead-brokered AI generation or structured JSON extraction",
                 "tags": ["ai"],
                 "responses": { "200": { "description": "AI generation result or SSE stream." } }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/groups".into(),
+        json!({
+            "get": {
+                "operationId": "list_groups",
+                "summary": "List subject groups",
+                "tags": ["permissions"],
+                "responses": {
+                    "200": {
+                        "description": "Group list.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/Group" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "operationId": "create_group",
+                "summary": "Create a subject group (admin)",
+                "tags": ["permissions"],
+                "responses": {
+                    "200": {
+                        "description": "Created group.",
+                        "content": {
+                            "application/json": { "schema": { "$ref": "#/components/schemas/Group" } }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/groups/{id}".into(),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "get": {
+                "operationId": "get_group",
+                "summary": "Get a group and its members",
+                "tags": ["permissions"],
+                "responses": { "200": { "description": "Group with members." } }
+            },
+            "patch": {
+                "operationId": "update_group",
+                "summary": "Update group metadata (admin or group manager)",
+                "tags": ["permissions"],
+                "responses": { "200": { "description": "Updated group." } }
+            },
+            "delete": {
+                "operationId": "delete_group",
+                "summary": "Delete a group (admin)",
+                "tags": ["permissions"],
+                "responses": { "200": { "description": "Deleted." } }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/groups/{id}/members".into(),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "get": {
+                "operationId": "list_group_members",
+                "summary": "List direct non-expired members of a group",
+                "tags": ["permissions"],
+                "responses": { "200": { "description": "Group members." } }
+            },
+            "post": {
+                "operationId": "add_group_member",
+                "summary": "Add a subject (people/*, apps/*, or nested groups/*) to a group",
+                "tags": ["permissions"],
+                "responses": { "200": { "description": "Added group member." } }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/grants".into(),
+        json!({
+            "get": {
+                "operationId": "list_grants",
+                "summary": "List active per-record, per-collection, or per-blob grants",
+                "tags": ["permissions"],
+                "parameters": [
+                    { "name": "subject", "in": "query", "schema": { "type": "string" } },
+                    { "name": "resource", "in": "query", "schema": { "type": "string" } },
+                    { "name": "effect", "in": "query", "schema": { "type": "string", "enum": ["allow", "require_proposal", "deny"] } }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Grant list.",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "results": { "type": "array", "items": { "$ref": "#/components/schemas/Grant" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "operationId": "create_grant",
+                "summary": "Create an allow, require_proposal, or deny grant",
+                "tags": ["permissions"],
+                "responses": {
+                    "200": {
+                        "description": "Created grant.",
+                        "content": {
+                            "application/json": { "schema": { "$ref": "#/components/schemas/Grant" } }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/grants/{id}".into(),
+        json!({
+            "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "delete": {
+                "operationId": "delete_grant",
+                "summary": "Revoke a grant",
+                "tags": ["permissions"],
+                "responses": { "200": { "description": "Revoked." } }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/tokens:attenuate".into(),
+        json!({
+            "post": {
+                "operationId": "attenuate_token",
+                "summary": "Mint a strictly narrower, shorter-lived, or CEL-constrained child token from the caller's token",
+                "tags": ["permissions"],
+                "responses": { "200": { "description": "Attenuated bearer token (shown once)." } }
+            }
+        }),
+    );
+
+    paths.insert(
+        "/v1/policies:explain".into(),
+        json!({
+            "post": {
+                "operationId": "explain_policy",
+                "summary": "Dry-run policy simulator returning decision, redacted fields, SQL pushdown mode, and rule trace (admin)",
+                "tags": ["permissions"],
+                "responses": {
+                    "200": {
+                        "description": "Explain trace.",
+                        "content": {
+                            "application/json": { "schema": { "$ref": "#/components/schemas/PolicyExplainResult" } }
+                        }
+                    }
+                }
             }
         }),
     );

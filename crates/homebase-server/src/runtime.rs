@@ -262,6 +262,7 @@ pub fn app_principal(hub: &Hub, app: &homestead_core::App) -> Principal {
         extensions: app.extensions.clone(),
         person: None,
         granted: hub.store.app_grants(&app.id).unwrap_or_default(),
+        cel_constraint: None,
     }
 }
 
@@ -1157,6 +1158,7 @@ mod tests {
             extensions: vec!["t".into()],
             person: None,
             granted: vec![],
+            cel_constraint: None,
         }
     }
 
@@ -1403,6 +1405,7 @@ mod tests {
             extensions: vec!["scanner".into()],
             person: None,
             granted: vec![],
+            cel_constraint: None,
         };
         let src = r#"
             function run(event) {
@@ -1485,6 +1488,7 @@ mod tests {
             extensions: vec!["ocr".into()],
             person: None,
             granted: vec![],
+            cel_constraint: None,
         };
         let started = Instant::now();
         let (_, out) = execute(
