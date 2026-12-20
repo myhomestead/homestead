@@ -780,6 +780,8 @@ fn app_origin_authorized(hub: &crate::Hub, app_id: &str, headers: &axum::http::H
     if let Some(tok) = crate::auth::raw_token(headers) {
         if let Ok(who) = hub.store.authenticate(tok) {
             return match who {
+                homestead_core::Principal::Superuser { .. }
+                | homestead_core::Principal::User { .. } => true,
                 homestead_core::Principal::Person { role, .. } => {
                     role != homestead_core::Role::Guest
                 }

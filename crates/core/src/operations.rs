@@ -189,7 +189,8 @@ fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRow> {
 
 fn can_view_operation(who: &Principal, op_actor: &str) -> bool {
     match who {
-        Principal::Person {
+        Principal::Superuser { .. }
+        | Principal::Person {
             role: crate::Role::Admin,
             ..
         } => true,
@@ -217,10 +218,11 @@ impl Store {
         let conn = self.conn();
         let is_admin = matches!(
             who,
-            Principal::Person {
-                role: crate::Role::Admin,
-                ..
-            }
+            Principal::Superuser { .. }
+                | Principal::Person {
+                    role: crate::Role::Admin,
+                    ..
+                }
         );
 
         let mut sql = String::from(

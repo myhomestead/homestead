@@ -1021,10 +1021,11 @@ fn mcp_notifications_for_row(
             .unwrap_or("");
         let is_admin = matches!(
             who,
-            Principal::Person {
-                role: homestead_core::Role::Admin,
-                ..
-            }
+            Principal::Superuser { .. }
+                | Principal::Person {
+                    role: homestead_core::Role::Admin,
+                    ..
+                }
         );
         if !is_admin && who.path() != op_actor {
             return Ok(out);
@@ -1594,7 +1595,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }))
         }
         "describe_homebase" => {
-            let collections = hub.store.collections()?;
+            let collections = hub.store.collections_for_edition(hub.edition())?;
             let permissions: Vec<Value> = collections
                 .iter()
                 .map(|c| {
@@ -1755,7 +1756,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         "list_schemas" => {
             require_scope(who, "schema:read")?;
             Ok(json!({
-                "collections": hub.store.collections()?,
+                "collections": hub.store.collections_for_edition(hub.edition())?,
             }))
         }
         "search_records" => {
@@ -2562,7 +2563,7 @@ fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
         }
     }
     let has_schema_read = require_scope(who, "schema:read").is_ok();
-    if let Ok(colls) = hub.store.collections() {
+    if let Ok(colls) = hub.store.collections_for_edition(hub.edition()) {
         for c in colls {
             if has_schema_read || who.can(Access::Read, &c.name) {
                 out.push(json!({

@@ -224,6 +224,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(crate::schema::SCHEMA)?;
     conn.execute_batch(crate::auth::SCHEMA)?;
+    conn.execute_batch(crate::auth_v2::SCHEMA)?;
     conn.execute_batch(crate::blob::SCHEMA)?;
     conn.execute_batch(crate::app::SCHEMA)?;
     conn.execute_batch(crate::app::RUNS_SCHEMA)?;
@@ -559,11 +560,21 @@ impl Store {
     /// Lists all collections: built-in `people` first, followed by registered
     /// custom collections in alphabetical order.
     pub fn collections(&self) -> Result<Vec<Collection>> {
-        let mut out = vec![schema::people_collection()];
+        self.collections_for_edition(crate::Edition::Homestead)
+    }
+
+    /// Lists collections for the active server [`crate::Edition`]:
+    /// - `Edition::Homebase`: built-in `users` followed by registered custom collections (no `people`).
+    /// - `Edition::Homestead`: built-in `people` followed by registered custom collections.
+    pub fn collections_for_edition(&self, edition: crate::Edition) -> Result<Vec<Collection>> {
         let conn = self.conn();
+        let mut out = match edition {
+            crate::Edition::Homebase => vec![users_collection_conn(&conn)?],
+            crate::Edition::Homestead => vec![schema::people_collection()],
+        };
         let mut stmt = conn.prepare(
             "SELECT name, type_name, id_prefix, description, fields, policy
-             FROM collections WHERE name != 'people' ORDER BY name ASC",
+             FROM collections WHERE name NOT IN ('people', 'users') ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], row_to_collection)?;
         for row in rows {
@@ -572,12 +583,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Looks up a collection by name (`people` or a registered custom collection).
+    /// Looks up a collection by name (`users`, `people`, or a registered custom collection).
     pub fn collection(&self, name: &str) -> Result<Collection> {
-        if name == "people" {
-            return Ok(schema::people_collection());
-        }
-        get_collection_conn(&self.conn(), name)
+        collection_for_conn(&self.conn(), name)
     }
 
     /// Registers a single custom collection.
@@ -619,7 +627,8 @@ impl Store {
         }
         for coll in &normalized {
             for target in schema::reference_targets(coll) {
-                let ok = target == "people"
+                let ok = target == "users"
+                    || target == "people"
                     || target == "blobs"
                     || batch_names.contains(target)
                     || collection_exists_conn(&tx, target)?;
@@ -667,8 +676,9 @@ impl Store {
         Ok(normalized)
     }
 
-    /// Updates an existing custom collection's metadata and fields.
-    pub fn update_collection(&self, spec: &Collection, _actor: &str) -> Result<Collection> {
+    /// Updates an existing custom collection's metadata and fields (or extends built-in `users`
+    /// while preserving its core auth fields).
+    pub fn update_collection(&self, spec: &Collection, actor: &str) -> Result<Collection> {
         if spec.name == "people" {
             return Err(Error::FailedPrecondition(
                 "the built-in \"people\" collection cannot be modified".into(),
@@ -676,7 +686,12 @@ impl Store {
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let existing = get_collection_conn(&tx, &spec.name)?;
+        let is_users = spec.name == "users";
+        let existing = if is_users {
+            users_collection_conn(&tx)?
+        } else {
+            get_collection_conn(&tx, &spec.name)?
+        };
         let mut merged = spec.clone();
         if merged.id_prefix.is_empty() {
             merged.id_prefix = existing.id_prefix;
@@ -684,9 +699,26 @@ impl Store {
         if merged.type_name.is_empty() {
             merged.type_name = existing.type_name;
         }
-        let updated = schema::normalize_collection_spec(&merged)?;
+        if is_users {
+            for req in schema::USERS_CORE_FIELDS {
+                if !merged.fields.iter().any(|f| f.name == *req) {
+                    return Err(Error::invalid(format!(
+                        "built-in \"users\" collection must retain core field \"{req}\""
+                    )));
+                }
+            }
+            if let Some(ref policy) = merged.policy {
+                policy.compile()?;
+            }
+        }
+        let updated = if is_users {
+            merged
+        } else {
+            schema::normalize_collection_spec(&merged)?
+        };
         for target in schema::reference_targets(&updated) {
-            let ok = target == "people"
+            let ok = target == "users"
+                || target == "people"
                 || target == "blobs"
                 || target == updated.name
                 || collection_exists_conn(&tx, target)?;
@@ -706,20 +738,44 @@ impl Store {
             .transpose()
             .map_err(|e| Error::Internal(format!("can't serialize policy: {e}")))?;
         let now = timefmt::now();
-        tx.execute(
-            "UPDATE collections
-             SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, policy = ?6, update_time = ?7
-             WHERE name = ?1",
-            params![
-                updated.name,
-                updated.type_name,
-                updated.id_prefix,
-                updated.description,
-                fields_json,
-                policy_json,
-                now
-            ],
-        )?;
+        if is_users {
+            tx.execute(
+                "INSERT INTO collections (name, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                 ON CONFLICT (name) DO UPDATE SET
+                   type_name = excluded.type_name,
+                   id_prefix = excluded.id_prefix,
+                   description = excluded.description,
+                   fields = excluded.fields,
+                   policy = excluded.policy,
+                   update_time = excluded.update_time",
+                params![
+                    updated.name,
+                    updated.type_name,
+                    updated.id_prefix,
+                    updated.description,
+                    fields_json,
+                    policy_json,
+                    actor,
+                    now
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE collections
+                 SET type_name = ?2, id_prefix = ?3, description = ?4, fields = ?5, policy = ?6, update_time = ?7
+                 WHERE name = ?1",
+                params![
+                    updated.name,
+                    updated.type_name,
+                    updated.id_prefix,
+                    updated.description,
+                    fields_json,
+                    policy_json,
+                    now
+                ],
+            )?;
+        }
         tx.commit()?;
         drop(conn);
         self.invalidate_policy_cache(Some(&updated.name));
@@ -732,14 +788,14 @@ impl Store {
         self.delete_collection_force(name, false)
     }
 
-    /// Deletes a custom collection; refuses `"people"` even when `force` is true,
+    /// Deletes a custom collection; refuses `"people"` and `"users"` even when `force` is true,
     /// refuses collections still referenced by another collection (even when `force`
     /// is true), and refuses collections with live records unless `force` is true.
     pub fn delete_collection_force(&self, name: &str, force: bool) -> Result<()> {
-        if name == "people" {
-            return Err(Error::FailedPrecondition(
-                "the built-in \"people\" collection cannot be deleted".into(),
-            ));
+        if name == "people" || name == "users" {
+            return Err(Error::FailedPrecondition(format!(
+                "the built-in \"{name}\" collection cannot be deleted"
+            )));
         }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1884,9 +1940,20 @@ fn log_change(
     Ok(seq)
 }
 
+pub(crate) fn users_collection_conn(conn: &Connection) -> Result<Collection> {
+    match get_collection_conn(conn, "users") {
+        Ok(c) => Ok(c),
+        Err(Error::NotFound(_)) => Ok(schema::users_collection()),
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn collection_for_conn(conn: &Connection, name: &str) -> Result<Collection> {
     if name == "people" {
         return Ok(schema::people_collection());
+    }
+    if name == "users" {
+        return users_collection_conn(conn);
     }
     get_collection_conn(conn, name)
 }

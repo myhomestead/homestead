@@ -87,17 +87,17 @@ pub fn canonical_group_path(raw: &str) -> String {
     format!("groups/{}", bare_group_id(raw))
 }
 
-/// Validates a subject path allowed inside a group: `people/{id}`, `apps/{id}`, or `groups/{id}`.
+/// Validates a subject path allowed inside a group: `users/{id}`, `people/{id}`, `apps/{id}`, or `groups/{id}`.
 pub fn validate_group_member_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let Some((prefix, id)) = trimmed.split_once('/') else {
         return Err(Error::invalid(format!(
-            "group member \"{raw}\" must be people/{{id}}, apps/{{id}}, or groups/{{id}}"
+            "group member \"{raw}\" must be users/{{id}}, people/{{id}}, apps/{{id}}, or groups/{{id}}"
         )));
     };
-    if !matches!(prefix, "people" | "apps" | "groups") {
+    if !matches!(prefix, "users" | "people" | "apps" | "groups") {
         return Err(Error::invalid(format!(
-            "group member \"{raw}\" must start with people/, apps/, or groups/"
+            "group member \"{raw}\" must start with users/, people/, apps/, or groups/"
         )));
     }
     ids::validate(id)?;

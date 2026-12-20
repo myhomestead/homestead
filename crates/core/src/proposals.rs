@@ -307,6 +307,11 @@ fn auto_title(changes: &[ProposalChange]) -> String {
 
 fn can_view_proposal(who: &Principal, p: &Proposal) -> bool {
     match who {
+        Principal::Superuser { .. } => true,
+        Principal::User { id, .. } => {
+            let my_path = format!("users/{id}");
+            p.target_owner == my_path || p.proposed_by == my_path
+        }
         Principal::Person {
             id,
             role: Role::Admin,
@@ -335,6 +340,17 @@ fn can_view_proposal(who: &Principal, p: &Proposal) -> bool {
 
 fn require_approval_authority(who: &Principal, target_owner: &str) -> Result<String> {
     match who {
+        Principal::Superuser { id, .. } => Ok(format!("superusers/{id}")),
+        Principal::User { id, .. } => {
+            let my_path = format!("users/{id}");
+            if target_owner == my_path {
+                Ok(my_path)
+            } else {
+                Err(Error::PermissionDenied(
+                    "only a superuser or the record owner can decide this proposal".into(),
+                ))
+            }
+        }
         Principal::App { .. } | Principal::Share { .. } => Err(Error::PermissionDenied(
             "only signed-in people can approve or reject proposals".into(),
         )),

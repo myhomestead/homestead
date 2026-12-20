@@ -169,7 +169,7 @@ pub async fn list(
                 "guests only see files shared with them".into(),
             )));
         }
-        Principal::Person { .. } => {}
+        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {}
     }
     let blobs = hub
         .store
@@ -206,7 +206,7 @@ fn authorize_read_download(
                 ))));
             }
         }
-        Principal::Person { .. } => {}
+        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {}
     }
     let (blob, path) = hub.store.blob_file_path(id)?;
     if !hub.store.authorize_blob(who, &blob, Access::Read)? {
@@ -254,7 +254,7 @@ fn authorize_delete(hub: &Hub, who: &Principal, id: &str) -> Result<(), ApiError
                 ))));
             }
         }
-        Principal::Person { .. } => {}
+        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {}
     }
     let blob = hub.store.blob(id)?;
     if !hub.store.authorize_blob(who, &blob, Access::Read)? {

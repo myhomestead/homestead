@@ -113,12 +113,12 @@ pub fn validate_grant_subject(raw: &str) -> Result<String> {
     }
     let Some((prefix, id)) = s.split_once('/') else {
         return Err(Error::invalid(format!(
-            "grant subject \"{raw}\" must be people/{{id}}, groups/{{id}}, apps/{{id}}, or \"*\""
+            "grant subject \"{raw}\" must be users/{{id}}, people/{{id}}, groups/{{id}}, apps/{{id}}, or \"*\""
         )));
     };
-    if !matches!(prefix, "people" | "groups" | "apps") {
+    if !matches!(prefix, "users" | "people" | "groups" | "apps") {
         return Err(Error::invalid(format!(
-            "grant subject \"{raw}\" must start with people/, groups/, apps/, or be \"*\""
+            "grant subject \"{raw}\" must start with users/, people/, groups/, apps/, or be \"*\""
         )));
     }
     ids::validate(id)?;

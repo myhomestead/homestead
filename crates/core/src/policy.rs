@@ -28,6 +28,10 @@ const MAX_REF_TRAVERSAL_DEPTH: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorKind {
+    /// Isolated server/Console operator (`superusers/{id}`).
+    Superuser,
+    /// Built-in application end-user (`users/{id}`).
+    User,
     /// Direct human session (Passkey WebAuthn, desktop local-key, or claimed invite device).
     Person,
     /// Installed UI app page or external application token.
@@ -41,6 +45,8 @@ pub enum ActorKind {
 impl ActorKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Superuser => "superuser",
+            Self::User => "user",
             Self::Person => "person",
             Self::App => "app",
             Self::Agent => "agent",
@@ -102,12 +108,54 @@ pub struct ActorContext {
     pub token_constraint: Option<String>,
     pub is_human: bool,
     pub is_agent: bool,
+    #[serde(default)]
+    pub is_superuser: bool,
 }
 
 impl ActorContext {
     /// Builds an [`ActorContext`] from a [`Principal`] and server-side agent classification.
     pub fn from_principal(who: &Principal, client_is_agent: bool) -> Self {
         match who {
+            Principal::Superuser { id, .. } => {
+                let p = format!("superusers/{id}");
+                Self {
+                    kind: ActorKind::Superuser,
+                    id: id.clone(),
+                    path: p.clone(),
+                    user: Some(p.clone()),
+                    client: None,
+                    principal: p.clone(),
+                    person: Some(p),
+                    role: Some("admin".into()),
+                    groups: vec!["groups/admins".into()],
+                    client_groups: Vec::new(),
+                    scopes: Vec::new(),
+                    token_constraint: None,
+                    is_human: true,
+                    is_agent: false,
+                    is_superuser: true,
+                }
+            }
+            Principal::User { id, .. } => {
+                let p = format!("users/{id}");
+                Self {
+                    kind: ActorKind::User,
+                    id: id.clone(),
+                    path: p.clone(),
+                    user: Some(p.clone()),
+                    client: None,
+                    principal: p.clone(),
+                    person: Some(p),
+                    role: None,
+                    groups: Vec::new(),
+                    client_groups: Vec::new(),
+                    scopes: Vec::new(),
+                    token_constraint: None,
+                    is_human: true,
+                    is_agent: false,
+                    is_superuser: false,
+                }
+            }
             Principal::Person { id, role } => {
                 let p = format!("people/{id}");
                 let default_groups = default_role_groups(*role);
@@ -126,6 +174,7 @@ impl ActorContext {
                     token_constraint: None,
                     is_human: true,
                     is_agent: false,
+                    is_superuser: false,
                 }
             }
             Principal::App {
@@ -162,6 +211,7 @@ impl ActorContext {
                     token_constraint: cel_constraint.clone(),
                     is_human: false,
                     is_agent: client_is_agent,
+                    is_superuser: false,
                 }
             }
             Principal::Share { share, person } => {
@@ -181,6 +231,7 @@ impl ActorContext {
                     token_constraint: None,
                     is_human: false,
                     is_agent: false,
+                    is_superuser: false,
                 }
             }
         }
@@ -229,9 +280,14 @@ impl ActorContext {
     }
 
     /// Marks this request as coming from an agent channel (e.g. `POST /mcp`).
+    /// Never retains `is_superuser = true` on an agent channel.
     pub fn as_agent_channel(mut self) -> Self {
         self.is_agent = true;
-        if self.kind == ActorKind::Person {
+        self.is_superuser = false;
+        if matches!(
+            self.kind,
+            ActorKind::Person | ActorKind::User | ActorKind::Superuser
+        ) {
             self.is_human = false;
             self.kind = ActorKind::Agent;
         } else if self.kind == ActorKind::App {
@@ -241,7 +297,8 @@ impl ActorContext {
     }
 
     pub fn is_admin_group(&self) -> bool {
-        self.role.as_deref() == Some("admin")
+        self.is_superuser
+            || self.role.as_deref() == Some("admin")
             || self.groups.iter().any(|g| g == "groups/admins")
     }
 
@@ -268,6 +325,7 @@ impl ActorContext {
             "client_groups": self.client_groups,
             "is_human": self.is_human,
             "is_agent": self.is_agent,
+            "is_superuser": self.is_superuser,
         })
     }
 }
@@ -1811,6 +1869,7 @@ mod tests {
             token_constraint: None,
             is_human: false,
             is_agent: true,
+            is_superuser: false,
         }
     }
 
@@ -1830,6 +1889,7 @@ mod tests {
             token_constraint: None,
             is_human: true,
             is_agent: false,
+            is_superuser: false,
         }
     }
 

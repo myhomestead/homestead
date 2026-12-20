@@ -14,6 +14,7 @@ pub mod ai;
 pub mod app;
 pub mod app_disk;
 pub mod auth;
+pub mod auth_v2;
 pub mod backup;
 pub mod blob;
 pub mod error;
@@ -50,6 +51,10 @@ pub use auth::{
     Passkey, Principal, Role, ALLOWED_ACCENT_COLORS, ALLOWED_EMBLEMS, DEFAULT_ACCENT_COLOR,
     DEFAULT_EMBLEM,
 };
+pub use auth_v2::{
+    AuthSettings, AuthSettingsPatch, PublicAuthConfig, SignupMode, Superuser,
+    VerificationTokenResult,
+};
 pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};
 pub use grants::{CreateGrantInput, Grant, GrantEffect};
@@ -63,7 +68,9 @@ pub use proposals::{
     AppliedChange, ApproveProposalOptions, CreateProposalInput, Proposal, ProposalChange,
     ProposalDetail,
 };
-pub use schema::{people_collection, validate_collection_spec, Collection, Field, Kind};
+pub use schema::{
+    people_collection, users_collection, validate_collection_spec, Collection, Field, Kind,
+};
 pub use search::SearchHit;
 pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};
 

@@ -7,10 +7,14 @@ use serde_json::{json, Value};
 
 const HELP: &str = "homebase: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
 
-Server:
+Server & Auth:
   homebase serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
+  homebase superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
+  homebase superuser upsert --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
+  homebase superuser list [--dir <path>] [--db <path>] [--json]
+  homebase superuser delete <email-or-id> [--dir <path>] [--db <path>]
   homebase status [--json]
-  homebase login --hub <url> [--token <token>]
+  homebase login --hub <url> (--token <token> | --email <email> --password <pw> [--user])
   homebase mcp
 
 Collections & Data:
@@ -95,6 +99,8 @@ async fn main() {
                     | "--port"
                     | "--hub"
                     | "--token"
+                    | "--email"
+                    | "--password"
                     | "--fields"
                     | "--type-name"
                     | "--prefix"
@@ -145,6 +151,18 @@ async fn main() {
             let listener = tokio::net::TcpListener::bind(&listen)
                 .await
                 .unwrap_or_else(|e| fail(format!("could not listen on {listen}: {e}")));
+            if let (Ok(env_email), Ok(env_pw)) = (
+                std::env::var("HOMEBASE_SUPERUSER_EMAIL"),
+                std::env::var("HOMEBASE_SUPERUSER_PASSWORD"),
+            ) {
+                if !env_email.trim().is_empty() && !env_pw.is_empty() {
+                    let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+                    let su = store
+                        .upsert_superuser(env_email.trim(), &env_pw, None, "env")
+                        .unwrap_or_else(|e| fail(format!("superuser env bootstrap failed: {e}")));
+                    println!("Superuser ready: {} ({})", su.email, su.path);
+                }
+            }
             let running = homebase_server::serve::start_homebase(&db, listener, &origin)
                 .await
                 .unwrap_or_else(|e| fail(e));
@@ -162,6 +180,65 @@ async fn main() {
             println!("\nPress Ctrl-C to stop.");
             let _ = tokio::signal::ctrl_c().await;
         }
+        "superuser" => {
+            let dir = flag("--dir").map(PathBuf::from).unwrap_or_else(default_dir);
+            let data_dir = dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| fail(e));
+            let db = flag("--db").unwrap_or_else(|| {
+                data_dir
+                    .join("homebase.db")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
+            let sub = positional.get(1).map(|s| s.as_str());
+            match sub {
+                Some("create") | Some("upsert") => {
+                    let email = flag("--email").unwrap_or_else(|| {
+                        fail("usage: homebase superuser create|upsert --email <email> --password <pw>")
+                    });
+                    let password = flag("--password").unwrap_or_else(|| {
+                        fail("usage: homebase superuser create|upsert --email <email> --password <pw>")
+                    });
+                    let name = flag("--name");
+                    let su = if sub == Some("upsert") {
+                        store.upsert_superuser(&email, &password, name.as_deref(), "cli")
+                    } else {
+                        store.create_superuser(&email, &password, name.as_deref(), "cli")
+                    }
+                    .unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&su).unwrap_or_default());
+                    } else {
+                        println!("Superuser {}: {} ({})", sub.unwrap_or("ok"), su.email, su.path);
+                    }
+                }
+                Some("list") => {
+                    let list = store.list_superusers().unwrap_or_else(|e| fail(e));
+                    if has("--json") {
+                        println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+                    } else if list.is_empty() {
+                        println!("No superusers configured.");
+                    } else {
+                        for su in list {
+                            println!("  {:<22} {:<32} {}", su.path, su.email, su.display_name);
+                        }
+                    }
+                }
+                Some("delete") => {
+                    let target = positional.get(2).unwrap_or_else(|| {
+                        fail("usage: homebase superuser delete <email-or-id>")
+                    });
+                    store
+                        .delete_superuser(target, "cli")
+                        .unwrap_or_else(|e| fail(e));
+                    println!("Deleted superuser {target}");
+                }
+                _ => fail(
+                    "usage: homebase superuser <create|upsert|list|delete> [--email <e> --password <p>]",
+                ),
+            }
+        }
         "login" => {
             let hub = flag("--hub").unwrap_or_else(|| "http://localhost:8787".into());
             let hub = hub.trim_end_matches('/').to_string();
@@ -174,8 +251,39 @@ async fn main() {
                 })
                 .unwrap_or_else(|e| fail(e));
                 println!("Signed in to {hub}");
+            } else if let (Some(email), Some(password)) = (flag("--email"), flag("--password")) {
+                let endpoint = if has("--user") {
+                    "v1/auth:signInWithPassword"
+                } else {
+                    "v1/superusers:signInWithPassword"
+                };
+                let unauth_client = Client::from_config(Config {
+                    hub: hub.clone(),
+                    token: String::new(),
+                    client_id: None,
+                    refresh_token: None,
+                });
+                let res = unauth_client
+                    .call(
+                        "POST",
+                        endpoint,
+                        Some(&json!({ "email": email, "password": password, "set_cookie": false })),
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                let token = res["token"]
+                    .as_str()
+                    .unwrap_or_else(|| fail("server response did not include a token"))
+                    .to_string();
+                save_config(&Config {
+                    hub: hub.clone(),
+                    token,
+                    client_id: None,
+                    refresh_token: None,
+                })
+                .unwrap_or_else(|e| fail(e));
+                println!("Signed in to {hub} as {email}");
             } else {
-                fail("pass --token <token> (or use `homestead login --hub <url>` for browser OAuth)");
+                fail("pass --token <token> or --email <email> --password <password>");
             }
         }
         "status" => {

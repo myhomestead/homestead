@@ -30,7 +30,7 @@ fn check_app_scope(who: &Principal, collection: &str, verb: RecordVerb) -> Resul
         Principal::Share { .. } => Err(Error::PermissionDenied(
             "shared pages can't access records directly".into(),
         )),
-        Principal::Person { .. } => Ok(()),
+        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => Ok(()),
     }
 }
 
@@ -211,7 +211,7 @@ pub fn note(hub: &Hub, who: &Principal, collection: &str, write: bool) {
         } => format!("apps/{id} for people/{p}"),
         Principal::App { id, .. } => format!("apps/{id}"),
         Principal::Share { share, person } => format!("people/{person} via shares/{share}"),
-        Principal::Person { .. } => return,
+        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => return,
     };
     let _ = hub.store.log_access(&name, collection, write);
 }

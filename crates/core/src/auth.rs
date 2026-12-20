@@ -191,6 +191,18 @@ pub enum Access {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
+    /// Isolated server/Console operator (`superusers/{id}`). Never appears in `users`
+    /// and bypasses collection/record policies for operator administration.
+    Superuser {
+        id: String,
+        email: String,
+    },
+    /// Built-in application end-user (`users/{id}`). Governed strictly by Permissions v2.
+    User {
+        id: String,
+        email: Option<String>,
+    },
+    /// Homestead household person (`people/{id}`).
     Person {
         id: String,
         role: Role,
@@ -219,15 +231,20 @@ impl Principal {
     /// The resource path recorded as the actor in the change log.
     pub fn path(&self) -> String {
         match self {
+            Principal::Superuser { id, .. } => format!("superusers/{id}"),
+            Principal::User { id, .. } => format!("users/{id}"),
             Principal::Person { id, .. } => format!("people/{id}"),
             Principal::App { id, .. } => format!("apps/{id}"),
             Principal::Share { person, .. } => format!("people/{person}"),
         }
     }
 
-    /// The acting person path (`people/{id}`), even when calling through an app or share.
+    /// The acting human user/person path (`users/{id}` or `people/{id}`), even when
+    /// calling through an app or share.
     pub fn acting_person(&self) -> Option<String> {
         match self {
+            Principal::Superuser { id, .. } => Some(format!("superusers/{id}")),
+            Principal::User { id, .. } => Some(format!("users/{id}")),
             Principal::Person { id, .. } => Some(format!("people/{id}")),
             Principal::App {
                 person: Some((p, _)),
@@ -241,6 +258,8 @@ impl Principal {
     /// The acting person's role, when calling as a person or via an app acting for a person.
     pub fn acting_role(&self) -> Option<Role> {
         match self {
+            Principal::Superuser { .. } => Some(Role::Admin),
+            Principal::User { .. } => Some(Role::Member),
             Principal::Person { role, .. } => Some(*role),
             Principal::App {
                 person: Some((_, role)),
@@ -250,19 +269,26 @@ impl Principal {
         }
     }
 
+    pub fn is_superuser(&self) -> bool {
+        matches!(self, Principal::Superuser { .. })
+    }
+
     pub fn is_admin(&self) -> bool {
         matches!(
             self,
-            Principal::Person {
-                role: Role::Admin,
-                ..
-            }
+            Principal::Superuser { .. }
+                | Principal::Person {
+                    role: Role::Admin,
+                    ..
+                }
         )
     }
 
     /// Whether this caller may read or write a collection at all.
     pub fn can(&self, access: Access, collection: &str) -> bool {
         match self {
+            Principal::Superuser { .. } => true,
+            Principal::User { .. } => collection != "people" || access == Access::Read,
             Principal::Person {
                 role: Role::Admin, ..
             } => true,
@@ -287,6 +313,12 @@ impl Principal {
     /// Owners whose records this caller can see; `None` means all.
     pub fn visible_owners(&self) -> Option<Vec<String>> {
         match self {
+            Principal::Superuser { .. } => None,
+            Principal::User { id, .. } => Some(vec![
+                format!("users/{id}"),
+                "household".into(),
+                "groups/household".into(),
+            ]),
             Principal::Person {
                 role: Role::Admin, ..
             } => None,
@@ -393,13 +425,24 @@ impl Principal {
         }
     }
 
+    pub fn require_superuser(&self) -> Result<()> {
+        if self.is_superuser() {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied(
+                "only superusers can do this".into(),
+            ))
+        }
+    }
+
     /// Checks whether the caller explicitly holds `scope` (for capability
     /// scopes such as `"ai:use"` or `"ai:vision"` that must NEVER be matched
     /// by wildcards like `*:*` or `*:read`). Admins always pass; apps pass
     /// only when not acting for a guest and `scopes` contains `scope` verbatim.
     pub fn has_exact_scope(&self, scope: &str) -> bool {
         match self {
-            Principal::Person {
+            Principal::Superuser { .. }
+            | Principal::Person {
                 role: Role::Admin, ..
             } => true,
             Principal::App { scopes, person, .. } => {
@@ -722,6 +765,9 @@ fn issue_with_constraints(
 ) -> Result<IssuedToken> {
     let (prefix, letter) = match kind {
         "session" => ("ss", 's'),
+        "superuser_session" => ("su", 'x'),
+        "user_session" => ("us", 'u'),
+        "impersonation" => ("im", 'i'),
         "device" => ("dv", 'd'),
         "app" => ("ak", 'a'),
         "page" => ("pg", 'p'),
@@ -916,7 +962,51 @@ impl Store {
             None => None,
         };
 
-        let resolved = if let Some(person) = principal.strip_prefix("people/") {
+        let resolved = if let Some(su_id) = principal.strip_prefix("superusers/") {
+            let email =
+                crate::auth_v2::superuser_email_conn(&conn, su_id)?.ok_or_else(unauthenticated)?;
+            if parsed_override.is_some() || cel_constraint.is_some() {
+                // Attenuated tokens minted from a superuser are explicitly scoped and
+                // NEVER retain unrestricted superuser bypass.
+                let effective_scopes = parsed_override.unwrap_or_else(|| {
+                    vec!["*:write".into(), "blobs:write".into(), "schema:read".into()]
+                });
+                Principal::App {
+                    id: format!("token-{id}"),
+                    scopes: effective_scopes,
+                    extensions: Vec::new(),
+                    person: None,
+                    granted: Vec::new(),
+                    cel_constraint,
+                }
+            } else {
+                Principal::Superuser {
+                    id: su_id.to_string(),
+                    email,
+                }
+            }
+        } else if let Some(user_id) = principal.strip_prefix("users/") {
+            let email = crate::auth_v2::active_user_email_conn(&conn, user_id)?
+                .ok_or_else(unauthenticated)?;
+            if parsed_override.is_some() || cel_constraint.is_some() {
+                let effective_scopes = parsed_override.unwrap_or_else(|| {
+                    vec!["*:write".into(), "blobs:write".into(), "schema:read".into()]
+                });
+                Principal::App {
+                    id: format!("token-{id}"),
+                    scopes: effective_scopes,
+                    extensions: Vec::new(),
+                    person: None,
+                    granted: Vec::new(),
+                    cel_constraint,
+                }
+            } else {
+                Principal::User {
+                    id: user_id.to_string(),
+                    email,
+                }
+            }
+        } else if let Some(person) = principal.strip_prefix("people/") {
             let role = person_role(&conn, person)?.ok_or_else(unauthenticated)?;
             if parsed_override.is_some() || cel_constraint.is_some() {
                 let effective_scopes = parsed_override.unwrap_or_else(|| match role {
@@ -993,6 +1083,7 @@ impl Store {
 
         let slide = match kind.as_str() {
             "device" => Some(DEVICE_SECONDS),
+            "superuser_session" | "user_session" => Some(SESSION_SECONDS),
             // Setup sessions keep their short expiry until a real sign-in.
             "session"
                 if expire_time
@@ -1373,6 +1464,33 @@ impl Store {
                     Role::Guest => Vec::new(),
                 };
                 Some(default_scopes)
+            }
+            (Principal::Superuser { .. }, Some(req)) => {
+                validate_scopes(&req)?;
+                Some(req)
+            }
+            (Principal::Superuser { .. }, None) => {
+                Some(vec!["*:write".into(), "blobs:write".into(), "schema:read".into()])
+            }
+            (Principal::User { .. }, Some(req)) => {
+                validate_scopes(&req)?;
+                let ceiling: Vec<String> = vec![
+                    "*:write".into(),
+                    "blobs:write".into(),
+                    "schema:read".into(),
+                    "groups:read".into(),
+                ];
+                for s in &req {
+                    if !scope_is_covered_by(s, &ceiling) {
+                        return Err(Error::PermissionDenied(format!(
+                            "cannot attenuate: requested scope \"{s}\" exceeds caller permissions"
+                        )));
+                    }
+                }
+                Some(req)
+            }
+            (Principal::User { .. }, None) => {
+                Some(vec!["*:write".into(), "blobs:write".into(), "schema:read".into()])
             }
             (Principal::Share { .. }, _) => unreachable!(),
         };

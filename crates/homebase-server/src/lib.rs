@@ -17,6 +17,7 @@
 
 pub mod ai;
 pub mod auth;
+pub mod auth_v2;
 pub mod backups;
 pub mod blobs;
 #[cfg(feature = "apps")]
@@ -274,6 +275,41 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
         )
         .route("/v1/sessions/{id}", get(auth::get_session))
+        .route("/v1/auth/config", get(auth_v2::public_config))
+        .route(
+            "/v1/auth/settings",
+            get(auth_v2::get_settings).patch(auth_v2::update_settings),
+        )
+        .route("/v1/auth/me", get(auth_v2::me))
+        .route("/v1/auth:signUp", post(auth_v2::sign_up))
+        .route(
+            "/v1/auth:signInWithPassword",
+            post(auth_v2::sign_in_with_password),
+        )
+        .route("/v1/auth:signOut", post(auth_v2::sign_out))
+        .route("/v1/auth:changePassword", post(auth_v2::change_password))
+        .route(
+            "/v1/auth:requestPasswordReset",
+            post(auth_v2::request_password_reset),
+        )
+        .route(
+            "/v1/auth:confirmPasswordReset",
+            post(auth_v2::confirm_password_reset),
+        )
+        .route("/v1/auth:createInvite", post(auth_v2::create_invite))
+        .route(
+            "/v1/superusers:bootstrap",
+            post(auth_v2::bootstrap_superuser),
+        )
+        .route(
+            "/v1/superusers:signInWithPassword",
+            post(auth_v2::sign_in_superuser),
+        )
+        .route(
+            "/v1/superusers",
+            get(auth_v2::list_superusers).post(auth_v2::create_superuser),
+        )
+        .route("/v1/superusers/{id}", delete(auth_v2::delete_superuser))
         .route("/v1/apps", get(auth::list_apps).post(auth::create_app))
         .route(
             "/v1/apps/{id}/ai-policy",
@@ -996,7 +1032,7 @@ async fn homestead_backend_prompt(State(hub): State<AppState>, Auth(who): Auth) 
 }
 
 async fn list_types(State(hub): State<AppState>, Auth(_): Auth) -> ApiResult {
-    ok_json(json!({ "results": hub.store.collections()? }))
+    ok_json(json!({ "results": hub.store.collections_for_edition(hub.edition())? }))
 }
 
 async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
@@ -1004,7 +1040,7 @@ async fn list_types_typescript(State(hub): State<AppState>, Auth(who): Auth) -> 
         homestead_core::Principal::App { id, .. } => {
             pages::app_typescript_collections(&hub, id)?
         }
-        _ => hub.store.collections()?,
+        _ => hub.store.collections_for_edition(hub.edition())?,
     };
     let mut res = (StatusCode::OK, pages::sdk_typescript(&collections)).into_response();
     let h = res.headers_mut();
@@ -1270,6 +1306,47 @@ async fn create(
     }
     let who = auth::require(&hub, &headers)?;
     let _schema_ver = schema_version(&headers)?;
+    if collection == "users" {
+        let mut user_body = body;
+        let password = user_body
+            .as_object_mut()
+            .and_then(|o| o.remove("password"))
+            .and_then(|v| v.as_str().map(str::to_string));
+        let owner = user_body
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("household");
+        let decision = hub.store.evaluate_create_policy(
+            &who,
+            None,
+            "users",
+            "users",
+            owner,
+            &user_body,
+        )?;
+        match decision {
+            homestead_core::Decision::Allow => {
+                if password.is_some() && hub.store.actor_context(&who)?.is_agent {
+                    return Err(ApiError(Error::PermissionDenied(
+                        "agents cannot set user passwords".into(),
+                    )));
+                }
+                let res = hub.store.create_user_admin(
+                    q.id.as_deref(),
+                    user_body,
+                    password.as_deref(),
+                    &who.path(),
+                )?;
+                return Ok(resource_response(&res));
+            }
+            homestead_core::Decision::Deny { reason } => {
+                return Err(ApiError(Error::PermissionDenied(reason)));
+            }
+            homestead_core::Decision::RequireProposal { reason } => {
+                return Err(ApiError(Error::PermissionDenied(reason)));
+            }
+        }
+    }
     match ops::create_or_propose(&hub, &who, None, &collection, q.id.as_deref(), body)? {
         proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
         proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
@@ -1489,7 +1566,20 @@ async fn update(
         patch,
         if_match(&headers).as_deref(),
     )? {
-        proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+        proposals::MutationOutcome::Immediate(res) => {
+            if collection == "users"
+                && res
+                    .data
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let _ = hub
+                    .store
+                    .revoke_principal_sessions(&res.path(), &who.path());
+            }
+            Ok(resource_response(&res))
+        }
         proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
     }
 }
@@ -1509,7 +1599,14 @@ async fn delete_one(
         &id,
         if_match(&headers).as_deref(),
     )? {
-        proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+        proposals::MutationOutcome::Immediate(res) => {
+            if collection == "users" {
+                let _ = hub
+                    .store
+                    .revoke_principal_sessions(&res.path(), &who.path());
+            }
+            Ok(resource_response(&res))
+        }
         proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
     }
 }
@@ -1544,6 +1641,12 @@ async fn custom_method(
             }
         }
         ("people", m) => auth::person_method(&hub, &who, id, m, body),
+        ("users", m) => match auth_v2::user_custom_method(&hub, &who, id, m, &body) {
+            Some(res) => res,
+            None => Err(ApiError(Error::NotFound(format!(
+                "no method named \"{m}\""
+            )))),
+        },
         (_, other) => Err(ApiError(Error::NotFound(format!(
             "no method named \"{other}\""
         )))),
