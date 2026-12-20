@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
-use homestead_core::{Collection, Kind, Principal};
+use homestead_core::{Action, ActionScope, Collection, ExecutionMode, Hook, Kind, Principal};
 use serde_json::{json, Map, Value};
 
 use crate::auth::Auth;
@@ -113,6 +113,18 @@ fn accepted_operation_response() -> Value {
 
 /// Builds a live AEP-compliant OpenAPI 3.1 JSON document for `collections`.
 pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Collection]) -> Value {
+    build_openapi_with_automation(homestead_name, server_url, collections, &[], &[])
+}
+
+/// Builds a live AEP-compliant OpenAPI 3.1 JSON document including attached lifecycle hooks
+/// (`x-homebase-hooks`) and Custom Action endpoints.
+pub fn build_openapi_with_automation(
+    homestead_name: &str,
+    server_url: &str,
+    collections: &[Collection],
+    hooks: &[Hook],
+    actions: &[Action],
+) -> Value {
     let mut schemas = Map::new();
     let mut paths = Map::new();
 
@@ -563,6 +575,14 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         });
         if !coll.description.trim().is_empty() {
             resource_schema["description"] = json!(coll.description.trim());
+        }
+        let coll_hooks: Vec<Value> = hooks
+            .iter()
+            .filter(|h| h.enabled && (h.collection == coll.name || h.collection == "*"))
+            .map(|h| json!(h.summary()))
+            .collect();
+        if !coll_hooks.is_empty() {
+            resource_schema["x-homebase-hooks"] = Value::Array(coll_hooks);
         }
         schemas.insert(schema_name.clone(), resource_schema);
 
@@ -1602,6 +1622,112 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         }),
     );
 
+    // Lifecycle Hooks, Custom Actions & Pull Workers management routes.
+    paths.insert(
+        "/v1/workers".into(),
+        json!({
+            "get": { "summary": "List registered Pull Workers (superuser only)", "responses": { "200": { "description": "Worker list" } } },
+            "post": { "summary": "Create a Pull Worker and issue a one-time hbw_ token (superuser only)", "responses": { "200": { "description": "Created worker + token" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/workers/{id}".into(),
+        json!({
+            "get": { "summary": "Get Pull Worker status", "responses": { "200": { "description": "Worker" } } },
+            "patch": { "summary": "Update Pull Worker metadata or disabled flag", "responses": { "200": { "description": "Updated worker" } } },
+            "delete": { "summary": "Delete an unreferenced Pull Worker", "responses": { "200": { "description": "Deleted" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/workers/{id}:poll".into(),
+        json!({
+            "post": { "summary": "Long-poll for pending hook/action invocations (worker token)", "responses": { "200": { "description": "Leased invocations" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/hooks".into(),
+        json!({
+            "get": { "summary": "List lifecycle hooks (superuser only)", "responses": { "200": { "description": "Hook list" } } },
+            "post": { "summary": "Create a before_* or after_* lifecycle hook (superuser only)", "responses": { "200": { "description": "Created hook" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/hooks/{id}".into(),
+        json!({
+            "get": { "summary": "Get a lifecycle hook", "responses": { "200": { "description": "Hook" } } },
+            "patch": { "summary": "Update a lifecycle hook", "responses": { "200": { "description": "Updated hook" } } },
+            "delete": { "summary": "Delete a lifecycle hook", "responses": { "200": { "description": "Deleted" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/actions".into(),
+        json!({
+            "get": { "summary": "List registered Custom Actions (superuser only)", "responses": { "200": { "description": "Action list" } } },
+            "post": { "summary": "Register a typed Custom Action (superuser only)", "responses": { "200": { "description": "Created action" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/actions/{id}".into(),
+        json!({
+            "get": { "summary": "Get a Custom Action", "responses": { "200": { "description": "Action" } } },
+            "patch": { "summary": "Update a Custom Action", "responses": { "200": { "description": "Updated action" } } },
+            "delete": { "summary": "Delete a Custom Action", "responses": { "200": { "description": "Deleted" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/invocations".into(),
+        json!({
+            "get": { "summary": "List durable hook/action invocations and dead letters (superuser only)", "responses": { "200": { "description": "Invocation list" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/invocations/{id}:replay".into(),
+        json!({
+            "post": { "summary": "Re-enqueue a failed or dead-letter async invocation (superuser only)", "responses": { "200": { "description": "Replayed invocation" } } }
+        }),
+    );
+
+    // Dynamic Custom Action invocation paths.
+    for action in actions.iter().filter(|a| a.enabled) {
+        let mut responses = Map::new();
+        if action.execution_mode == ExecutionMode::Sync {
+            responses.insert(
+                "200".into(),
+                json!({
+                    "description": "Action output",
+                    "content": { "application/json": { "schema": action.output_schema } }
+                }),
+            );
+        }
+        responses.insert("202".into(), accepted_operation_response());
+        responses.insert("400".into(), problem_response("Invalid action input"));
+        responses.insert("403".into(), problem_response("Permission denied"));
+        let mut op = json!({
+            "operationId": format!("invokeAction_{}", to_pascal_case(&action.id)),
+            "summary": if !action.display_name.is_empty() { action.display_name.clone() } else { format!("Invoke {}", action.path) },
+            "description": action.description,
+            "requestBody": {
+                "required": true,
+                "content": { "application/json": { "schema": action.input_schema } }
+            },
+            "responses": responses,
+        });
+        let path_key = match (&action.scope, action.collection.as_deref()) {
+            (ActionScope::Collection, Some(coll)) => format!("/v1/{coll}:{}", action.name),
+            (ActionScope::Record, Some(coll)) => {
+                op["parameters"] = json!([{
+                    "name": "id",
+                    "in": "path",
+                    "required": true,
+                    "schema": { "type": "string" }
+                }]);
+                format!("/v1/{coll}/{{id}}:{}", action.name)
+            }
+            _ => format!("/v1/actions/{}:invoke", action.id),
+        };
+        paths.insert(path_key, json!({ "post": op }));
+    }
+
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -1638,7 +1764,9 @@ pub async fn get_spec(
         .setting("homestead_name")?
         .unwrap_or_else(|| "Homestead".into());
     let server_url = oauth::base_url(&hub, &headers);
-    let spec = build_openapi(&name, &server_url, &collections);
+    let hooks = hub.store.list_hooks(None, None).unwrap_or_default();
+    let actions = hub.store.list_actions(None).unwrap_or_default();
+    let spec = build_openapi_with_automation(&name, &server_url, &collections, &hooks, &actions);
     let mut res = (StatusCode::OK, axum::Json(spec)).into_response();
     let h = res.headers_mut();
     h.insert(

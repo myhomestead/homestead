@@ -15,6 +15,7 @@
 //! Sign-in, apps, invites and devices are in [`auth`]. Every route except
 //! setup, passkey sign-in and invite claims needs `Authorization: Bearer`.
 
+pub mod actions_api;
 pub mod ai;
 pub mod auth;
 pub mod auth_v2;
@@ -239,6 +240,17 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             get(hooks_api::get_hook)
                 .patch(hooks_api::update_hook)
                 .delete(hooks_api::delete_hook),
+        )
+        .route(
+            "/v1/actions",
+            get(actions_api::list_actions).post(actions_api::create_action),
+        )
+        .route(
+            "/v1/actions/{id}",
+            get(actions_api::get_action)
+                .patch(actions_api::update_action)
+                .delete(actions_api::delete_action)
+                .post(actions_api::action_method),
         )
         .route("/v1/invocations", get(hooks_api::list_invocations))
         .route(
@@ -1393,6 +1405,18 @@ async fn create(
         if method == "batchGet" {
             return batch_get(&hub, &headers, coll, q.expand.as_deref(), body);
         }
+        if let Ok(action) =
+            hub.store
+                .find_action(homestead_core::ActionScope::Collection, Some(coll), method)
+        {
+            let who = auth::require(&hub, &headers)?;
+            let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+            return match actions_api::invoke_action(&hub, &who, &actor, &action, None, body).await?
+            {
+                proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+            };
+        }
         return auth::collection_method(&hub, &headers, coll, method, body);
     }
     let who = auth::require(&hub, &headers)?;
@@ -1747,9 +1771,33 @@ async fn custom_method(
                 "no method named \"{m}\""
             )))),
         },
-        (_, other) => Err(ApiError(Error::NotFound(format!(
-            "no method named \"{other}\""
-        )))),
+        (_, other) => {
+            if let Ok(action) = hub.store.find_action(
+                homestead_core::ActionScope::Record,
+                Some(&collection),
+                other,
+            ) {
+                let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+                return match actions_api::invoke_action(
+                    &hub,
+                    &who,
+                    &actor,
+                    &action,
+                    Some(id),
+                    body,
+                )
+                .await?
+                {
+                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                    proposals::MutationOutcome::Pending(op) => {
+                        Ok(proposals::accepted_operation(&op))
+                    }
+                };
+            }
+            Err(ApiError(Error::NotFound(format!(
+                "no method named \"{other}\""
+            ))))
+        }
     }
 }
 

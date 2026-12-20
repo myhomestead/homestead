@@ -103,6 +103,15 @@ pub enum ProposalChange {
     BlobDelete {
         path: String,
     },
+    ActionInvoke {
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collection: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_id: Option<String>,
+        #[serde(default)]
+        input: Value,
+    },
 }
 
 /// A staged Proposal resource (`proposals/{id}`).
@@ -299,6 +308,16 @@ fn auto_title(changes: &[ProposalChange]) -> String {
             ProposalChange::SchemaUpdate { name, .. } => format!("Update collection \"{name}\""),
             ProposalChange::SchemaDelete { name, .. } => format!("Delete collection \"{name}\""),
             ProposalChange::BlobDelete { path } => format!("Delete {path}"),
+            ProposalChange::ActionInvoke {
+                action_id,
+                collection,
+                record_id,
+                ..
+            } => match (collection, record_id) {
+                (Some(c), Some(r)) => format!("Run action {action_id} on {c}/{r}"),
+                (Some(c), None) => format!("Run action {action_id} on {c}"),
+                _ => format!("Run action {action_id}"),
+            },
         }
     } else {
         format!("Proposed batch ({} changes)", changes.len())
@@ -936,6 +955,28 @@ impl Store {
                         path: format!("blobs/{id}"),
                     });
                 }
+                ProposalChange::ActionInvoke {
+                    action_id,
+                    collection,
+                    record_id,
+                    input,
+                } => {
+                    let action = self.get_action(&action_id)?;
+                    let owner = if let (Some(c), Some(r)) =
+                        (collection.as_deref(), record_id.as_deref())
+                    {
+                        self.get(c, r)?.owner
+                    } else {
+                        "household".to_string()
+                    };
+                    check_owner(owner)?;
+                    normalized_changes.push(ProposalChange::ActionInvoke {
+                        action_id: action.id,
+                        collection,
+                        record_id,
+                        input,
+                    });
+                }
             }
         }
 
@@ -1217,6 +1258,9 @@ impl Store {
         let mut applied: Vec<AppliedChange> = Vec::with_capacity(changes_to_apply.len());
         let mut blobs_to_unlink: Vec<String> = Vec::new();
         let mut enqueued_outbox: Vec<crate::hooks::Invocation> = Vec::new();
+        let mut deferred_op_completion = false;
+        let single_action_proposal = changes_to_apply.len() == 1
+            && matches!(changes_to_apply[0], ProposalChange::ActionInvoke { .. });
         let approver_actor = ActorContext::from_principal(who, false);
         let actor_str = proposal.proposed_by.as_str();
         let person_opt = Some(approver.as_str());
@@ -1400,6 +1444,39 @@ impl Store {
                     results_json.push(json!({ "deleted": true, "path": blob.path }));
                     applied.push(AppliedChange::LinkOrBlob);
                 }
+                ProposalChange::ActionInvoke {
+                    action_id,
+                    collection,
+                    record_id,
+                    input,
+                } => {
+                    let rec_snap = match (collection.as_deref(), record_id.as_deref()) {
+                        (Some(c), Some(r)) => Some(get_row(&tx, c, r)?.to_json()),
+                        _ => None,
+                    };
+                    let linked_op = if single_action_proposal {
+                        deferred_op_completion = true;
+                        Some(proposal.operation_id.as_str())
+                    } else {
+                        None
+                    };
+                    let inv = crate::hooks::enqueue_action_invocation_on_tx(
+                        &tx,
+                        action_id,
+                        collection.as_deref(),
+                        record_id.as_deref(),
+                        rec_snap.as_ref(),
+                        input,
+                        &approver_actor,
+                        linked_op,
+                    )?;
+                    results_json.push(json!({
+                        "invocation": inv.path,
+                        "status": inv.status.as_str(),
+                    }));
+                    enqueued_outbox.push(inv);
+                    applied.push(AppliedChange::LinkOrBlob);
+                }
             }
         }
 
@@ -1439,13 +1516,17 @@ impl Store {
             ],
         )?;
 
-        let op = complete_operation_on_tx(
-            &tx,
-            &proposal.operation_id,
-            Some(&response_val),
-            None,
-            &now,
-        )?;
+        let op = if deferred_op_completion {
+            crate::operations::get_operation_row(&tx, &proposal.operation_id)?.op
+        } else {
+            complete_operation_on_tx(
+                &tx,
+                &proposal.operation_id,
+                Some(&response_val),
+                None,
+                &now,
+            )?
+        };
         let updated_prop = get_proposal_row(&tx, id)?;
         tx.commit()?;
         drop(conn);

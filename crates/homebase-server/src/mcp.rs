@@ -829,9 +829,10 @@ pub async fn handle_get(State(hub): State<AppState>, headers: HeaderMap) -> Resp
         None => None,
     };
 
-    // Subscribe to both buses BEFORE reading `latest_change()` so zero commits slip through.
+    // Subscribe to all buses BEFORE reading `latest_change()` so zero commits slip through.
     let mut changes_rx = hub.subscribe_changes();
     let mut schema_rx = hub.subscribe_schema_changes();
+    let mut tools_rx = hub.subscribe_tools_changes();
     let initial_cursor = match resume_cursor {
         Some(c) => c,
         None => match hub.store.latest_change() {
@@ -860,6 +861,7 @@ pub async fn handle_get(State(hub): State<AppState>, headers: HeaderMap) -> Resp
 
         loop {
             let mut schema_bumped = false;
+            let mut tools_bumped = false;
             if !drain_immediately {
                 tokio::select! {
                     biased;
@@ -885,6 +887,12 @@ pub async fn handle_get(State(hub): State<AppState>, headers: HeaderMap) -> Resp
                             return;
                         }
                         schema_bumped = true;
+                    }
+                    changed = tools_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        tools_bumped = true;
                     }
                     _ = auth_tick.tick() => {
                         match hub_bg.store.authenticate(&token_str) {
@@ -912,6 +920,17 @@ pub async fn handle_get(State(hub): State<AppState>, headers: HeaderMap) -> Resp
                 let msg = json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/resources/list_changed"
+                });
+                let ev = Event::default().event("message").data(msg.to_string());
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+            }
+
+            if tools_bumped {
+                let msg = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
                 });
                 let ev = Event::default().event("message").data(msg.to_string());
                 if tx.send(Ok(ev)).await.is_err() {
@@ -1244,7 +1263,7 @@ pub async fn handle(
                 json!({
                     "protocolVersion": version,
                     "capabilities": {
-                        "tools": {"listChanged": false},
+                        "tools": {"listChanged": true},
                         "resources": {"subscribe": true, "listChanged": true},
                         "prompts": {"listChanged": false},
                     },
@@ -1255,11 +1274,30 @@ pub async fn handle(
         }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let tools_list = if hub.has_apps() {
+            let mut tools_list = if hub.has_apps() {
                 tools()
             } else {
                 homebase_tools()
             };
+            if let (Some(arr), Ok(actions)) =
+                (tools_list.as_array_mut(), hub.store.list_mcp_actions())
+            {
+                for action in actions {
+                    let tool_name = crate::actions_api::mcp_tool_name_for_action(&action);
+                    let desc = if !action.description.trim().is_empty() {
+                        action.description.clone()
+                    } else if !action.display_name.trim().is_empty() {
+                        action.display_name.clone()
+                    } else {
+                        format!("Invoke custom action {}", action.path)
+                    };
+                    arr.push(json!({
+                        "name": tool_name,
+                        "description": desc,
+                        "inputSchema": crate::actions_api::mcp_input_schema_for_action(&action),
+                    }));
+                }
+            }
             rpc_ok(id, json!({"tools": tools_list}))
         }
         "resources/list" => rpc_ok(id, json!({"resources": list_resources(&hub, &who)})),
@@ -2460,6 +2498,43 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }))
         }
         other => {
+            if other.starts_with("action_") {
+                if let Ok(actions) = hub.store.list_mcp_actions() {
+                    if let Some(action) = actions
+                        .into_iter()
+                        .find(|a| crate::actions_api::mcp_tool_name_for_action(a) == other)
+                    {
+                        let mut input = args.clone();
+                        let record_id = if action.scope == homestead_core::ActionScope::Record {
+                            let rid = input
+                                .as_object_mut()
+                                .and_then(|o| o.remove("record_id"))
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .ok_or_else(|| Error::invalid("record_id is required"))?;
+                            Some(rid)
+                        } else {
+                            None
+                        };
+                        let actor = hub.store.actor_context(who)?.as_agent_channel();
+                        return match crate::actions_api::invoke_action(
+                            hub,
+                            who,
+                            &actor,
+                            &action,
+                            record_id.as_deref(),
+                            input,
+                        )
+                        .await?
+                        {
+                            crate::proposals::MutationOutcome::Immediate(val) => Ok(val),
+                            crate::proposals::MutationOutcome::Pending(op) => {
+                                serde_json::to_value(op)
+                                    .map_err(|e| Error::Internal(e.to_string()))
+                            }
+                        };
+                    }
+                }
+            }
             let _ = Access::Read;
             Err(Error::NotFound(format!("no tool named {other}")))
         }

@@ -1301,6 +1301,76 @@ pub(crate) fn enqueue_after_hooks_on_tx(
     Ok(created)
 }
 
+/// Atomically enqueues a pending async Custom Action invocation inside an existing SQLite transaction
+/// (used when a human approves a `ProposalChange::ActionInvoke` proposal).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_action_invocation_on_tx(
+    tx: &Connection,
+    action_id: &str,
+    collection: Option<&str>,
+    record_id: Option<&str>,
+    record_snapshot: Option<&Value>,
+    input: &Value,
+    actor: &ActorContext,
+    operation_id: Option<&str>,
+) -> Result<Invocation> {
+    let action = get_action_conn(tx, action_id)?;
+    if !action.enabled {
+        return Err(Error::FailedPrecondition(format!(
+            "{} is disabled",
+            action.path
+        )));
+    }
+    let inv_id = ids::generate("inv");
+    let now = timefmt::now();
+    let payload = json!({
+        "invocation_id": inv_id,
+        "kind": "action",
+        "action": action.path,
+        "action_name": action.name,
+        "scope": action.scope.as_str(),
+        "collection": collection,
+        "record_id": record_id,
+        "record": record_snapshot,
+        "input": input,
+        "actor": actor.to_cel_value(),
+        "trigger_depth": actor.trigger_depth,
+        "origin_hook": actor.origin_hook,
+        "operation": operation_id.map(|oid| format!("operations/{oid}")),
+    });
+    let payload_s = serde_json::to_string(&payload)
+        .map_err(|e| Error::Internal(format!("can't serialize action payload: {e}")))?;
+    tx.execute(
+        "INSERT INTO invocations (
+            id, kind, mode, target_kind, target_id, transport, worker_id, operation_id,
+            status, attempt, max_attempts, next_attempt_time, lease_token, lease_expire_time,
+            collection, record_id, actor_path, trigger_depth, origin_hook, payload_json,
+            result_json, error_json, duration_ms, create_time, update_time, complete_time
+         ) VALUES (
+            ?1, 'action', 'async', 'action', ?2, ?3, ?4, ?5,
+            'pending', 0, ?6, ?7, NULL, NULL,
+            ?8, ?9, ?10, ?11, ?12, ?13,
+            NULL, NULL, NULL, ?7, ?7, NULL
+         )",
+        params![
+            inv_id,
+            action.id,
+            action.transport.as_str(),
+            action.worker_id,
+            operation_id,
+            action.max_attempts,
+            now,
+            collection,
+            record_id,
+            actor.path,
+            actor.trigger_depth as i64,
+            actor.origin_hook,
+            payload_s,
+        ],
+    )?;
+    get_invocation_conn(tx, &inv_id)
+}
+
 fn get_invocation_conn(conn: &Connection, id: &str) -> Result<Invocation> {
     let sql = format!("{INVOCATION_SELECT} WHERE id = ?1");
     conn.query_row(&sql, params![id], invocation_from_row)
