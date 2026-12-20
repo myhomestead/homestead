@@ -219,12 +219,10 @@ fn run_post_approve_effects(hub: &Hub, approver: &Principal, applied: &[AppliedC
                         collection: resource.collection.clone(),
                         record: (**resource).clone(),
                         actor: approver_actor.clone(),
+                        principal: approver.clone(),
                         trigger_depth: 0,
                     },
                 );
-                #[cfg(feature = "apps")]
-                hub.runtime
-                    .record_changed_at_depth(hub, op, resource, approver, 0);
             }
             AppliedChange::SchemaChanged => {
                 schema_changed = true;

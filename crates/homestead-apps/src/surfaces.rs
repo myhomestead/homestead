@@ -24,8 +24,8 @@ use homestead_core::{ids, Error, Principal, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{redirect, require, require_read, Auth};
-use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
+use homebase_server::auth::{redirect, require, require_read, Auth};
+use homebase_server::{ok_json, parse_json, ApiError, ApiResult, AppState, Hub};
 
 fn strings(v: &Value, name: &str) -> Result<Vec<String>> {
     match v.get(name) {
@@ -219,9 +219,11 @@ pub async fn get(
 fn open(hub: &Hub, headers: &HeaderMap, id: &str) -> ApiResult {
     let who = match require_read(hub, headers) {
         Ok(who) => who,
-        Err(ApiError(Error::Unauthenticated(_))) if crate::auth::prefers_html_redirect(headers) => {
+        Err(ApiError(Error::Unauthenticated(_)))
+            if homebase_server::auth::prefers_html_redirect(headers) =>
+        {
             ids::validate(id)?;
-            return crate::auth::sign_in_redirect(hub, &format!("/v1/shares/{id}:open"));
+            return homebase_server::auth::sign_in_redirect(hub, &format!("/v1/shares/{id}:open"));
         }
         Err(e) => return Err(e),
     };
@@ -247,7 +249,7 @@ fn open(hub: &Hub, headers: &HeaderMap, id: &str) -> ApiResult {
     let token = hub.store.issue_share_token(id, &person_path)?;
     hub.store
         .log_auth(&person_path, "share.open", &share.path)?;
-    redirect(&crate::auth::app_entry_url(
+    redirect(&homebase_server::auth::app_entry_url(
         hub,
         headers,
         app_id,
@@ -331,7 +333,7 @@ pub async fn method(
     body: axum::body::Bytes,
 ) -> ApiResult {
     let who = require(&hub, &headers)?;
-    let body = crate::parse_json(&body)?;
+    let body = parse_json(&body)?;
     match id_method.split_once(':') {
         Some((id, "respond")) => {
             may_view(&hub, &who, id)?;

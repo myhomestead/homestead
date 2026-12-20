@@ -57,7 +57,15 @@ pub async fn start_homebase(
     listener: tokio::net::TcpListener,
     origin: &str,
 ) -> Result<Running, String> {
-    start_with_options(db, listener, origin, None, homestead_core::Edition::Homebase).await
+    start_with_options(
+        db,
+        listener,
+        origin,
+        None,
+        homestead_core::Edition::Homebase,
+        None,
+    )
+    .await
 }
 
 /// Like [`start`], with an optional default Apps folder (used by `homestead-hub`
@@ -75,9 +83,33 @@ pub async fn start_with_apps_dir(
         origin,
         default_apps_dir,
         homestead_core::Edition::Homestead,
+        None,
     )
     .await
 }
+
+/// Starts a server with a custom hook invoked on the constructed `Arc<Hub>`
+/// immediately before building the router and configuring the Front Door runtime.
+pub async fn start_with_init(
+    db: &str,
+    listener: tokio::net::TcpListener,
+    origin: &str,
+    default_apps_dir: Option<std::path::PathBuf>,
+    edition: homestead_core::Edition,
+    on_hub_init: impl FnOnce(&std::sync::Arc<Hub>) + Send + 'static,
+) -> Result<Running, String> {
+    start_with_options(
+        db,
+        listener,
+        origin,
+        default_apps_dir,
+        edition,
+        Some(Box::new(on_hub_init)),
+    )
+    .await
+}
+
+type HubInitHook = Box<dyn FnOnce(&std::sync::Arc<Hub>) + Send>;
 
 async fn start_with_options(
     db: &str,
@@ -85,6 +117,7 @@ async fn start_with_options(
     origin: &str,
     default_apps_dir: Option<std::path::PathBuf>,
     edition: homestead_core::Edition,
+    on_hub_init: Option<HubInitHook>,
 ) -> Result<Running, String> {
     let store = match default_apps_dir {
         Some(dir) => Store::open_with_apps_dir(db, dir),
@@ -140,6 +173,10 @@ async fn start_with_options(
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let local = format!("http://localhost:{}", addr.port());
     let hub = std::sync::Arc::new(hub);
+    hub.set_shared();
+    if let Some(init) = on_hub_init {
+        init(&hub);
+    }
     if hub.has_apps() {
         crate::pages::refresh_all_app_ide_files(&hub);
     }

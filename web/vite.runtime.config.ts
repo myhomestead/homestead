@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
 const TARGET = process.env.RUNTIME_TARGET || "ui";
-const OUT_DIR = path.resolve(__dirname, "../crates/homebase-server/runtime");
+const OUT_DIR = path.resolve(__dirname, "../crates/homestead-apps/runtime");
 
 const REACT_EXTERNALS = [
   "react",

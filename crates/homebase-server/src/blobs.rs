@@ -188,8 +188,7 @@ fn authorize_read_download(
     who: &Principal,
     id: &str,
 ) -> Result<(homestead_core::Blob, std::path::PathBuf), ApiError> {
-    #[cfg(feature = "apps")]
-    if crate::surfaces::share_allows_file(hub, who, &format!("blobs/{id}")) {
+    if hub.extensions.blob_allows_read(hub, who, &format!("blobs/{id}")) {
         return Ok(hub.store.blob_file_path(id)?);
     }
     match who {

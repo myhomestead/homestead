@@ -21,8 +21,6 @@ pub mod auth;
 pub mod auth_v2;
 pub mod backups;
 pub mod blobs;
-#[cfg(feature = "apps")]
-pub mod bundler;
 pub mod cloudflare;
 pub mod expand;
 pub mod frontdoor;
@@ -43,15 +41,7 @@ pub mod pairing;
 pub mod permissions;
 pub mod preprocess;
 pub mod proposals;
-#[cfg(feature = "apps")]
-pub mod registry;
-#[cfg(feature = "apps")]
-pub mod runtime;
-#[cfg(feature = "apps")]
-pub mod sandboxes;
 pub mod serve;
-#[cfg(feature = "apps")]
-pub mod surfaces;
 pub mod sync;
 pub mod tailscale;
 
@@ -78,10 +68,9 @@ pub use library::{
 pub type AppState = Arc<Hub>;
 
 /// Bundles arrive as base64 JSON, about a third bigger than their files.
-const BUNDLE_BODY_LIMIT: usize = homestead_core::app::MAX_BUNDLE_BYTES * 3 / 2;
+pub const BUNDLE_BODY_LIMIT: usize = homestead_core::app::MAX_BUNDLE_BYTES * 3 / 2;
 
-/// Builds the API. Inside a Tokio runtime it also starts the app runtime's
-/// run queue and scheduler.
+/// Builds the API router and starts background workers when inside a Tokio runtime.
 pub fn router(hub: Hub) -> Router {
     router_shared(Arc::new(hub))
 }
@@ -89,12 +78,7 @@ pub fn router(hub: Hub) -> Router {
 /// Like [`router`], for a hub that's already shared.
 pub fn router_shared(hub: Arc<Hub>) -> Router {
     hub.set_shared();
-    let has_apps = hub.has_apps();
     if tokio::runtime::Handle::try_current().is_ok() {
-        #[cfg(feature = "apps")]
-        if has_apps {
-            runtime::start(hub.clone());
-        }
         backups::start(hub.clone());
         hooks_runtime::start(hub.clone());
         let startup_hooks = hub.extensions.take_startup_hooks();
@@ -105,7 +89,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             }
         }
     }
-    let mut r = Router::new()
+    let r = Router::new()
         .route("/v1/capabilities", get(capabilities))
         .route(
             "/v1/homestead",
@@ -418,64 +402,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         .route(
             "/v1/people/{person}/passkeys/{id}",
             delete(auth::delete_passkey),
-        );
-
-    #[cfg(feature = "apps")]
-    if has_apps {
-        r = r
-            .route(
-                "/v1/homestead/app-storage-settings",
-                get(auth::get_app_storage_settings).patch(auth::set_app_storage_settings),
-            )
-            .route("/v1/examples", get(auth::list_examples))
-            .route("/v1/registry", get(registry::list))
-            .route("/v1/registry/{id}", post(registry::method))
-            .route(
-                "/v1/homestead/registry-settings",
-                get(registry::get_settings).patch(registry::set_settings),
-            )
-            .route("/v1/shares", get(surfaces::list))
-            .route(
-                "/v1/shares/{id}",
-                get(surfaces::get)
-                    .delete(surfaces::revoke)
-                    .post(surfaces::method),
-            )
-            .route("/i/{invite}", get(surfaces::landing))
-            .route(
-                "/v1/sandboxes",
-                get(sandboxes::list).post(sandboxes::create),
-            )
-            .route(
-                "/v1/sandboxes/{id}",
-                delete(sandboxes::delete).post(sandboxes::method),
-            )
-            .route(
-                "/sandboxes/{id}/{*rest}",
-                axum::routing::any(sandboxes::proxy),
-            )
-            .route(
-                "/v1/apps/local-discovered",
-                get(auth::list_local_discovered_apps),
-            )
-            .route(
-                "/v1/apps:install",
-                post(auth::install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
-            )
-            .route("/v1/apps:installExample", post(auth::install_example))
-            .route(
-                "/v1/apps:previewInstall",
-                post(auth::preview_install).layer(DefaultBodyLimit::max(BUNDLE_BODY_LIMIT)),
-            )
-            .route("/v1/apps/{id}/versions", get(auth::list_app_versions))
-            .route("/v1/apps/{id}/runs", get(auth::list_app_runs))
-            .route(
-                "/v1/apps/{id}/state",
-                get(auth::get_app_state).patch(auth::patch_app_state),
-            );
-    }
-
-    r = r
+        )
         .route("/v1/{collection}", get(list).post(create))
         .route(
             "/v1/{collection}/{id}",
@@ -491,16 +418,6 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .fallback(pages::fallback);
 
-    #[cfg(feature = "apps")]
-    if has_apps {
-        r = r.layer(axum::middleware::from_fn_with_state(
-            hub.clone(),
-            sandboxes::route_preview_hosts,
-        ));
-    }
-    #[cfg(not(feature = "apps"))]
-    let _ = has_apps;
-
     let mut app = r.with_state(hub.clone());
     let ext_factories = hub.extensions.take_router_factories();
     if !ext_factories.is_empty() {
@@ -512,6 +429,13 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
     if let Some(hf) = hub.extensions.host_fallback() {
         let hb = HomebaseHandle { hub: hub.clone() };
         app = app.fallback_service(hf(hb));
+    }
+
+    if !hub.extensions.request_interceptors_snapshot().is_empty() {
+        app = app.layer(axum::middleware::from_fn_with_state(
+            hub.clone(),
+            run_request_interceptors,
+        ));
     }
 
     app.layer(axum::middleware::from_fn_with_state(
@@ -526,6 +450,24 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         hub.clone(),
         mark_peer,
     ))
+}
+
+async fn run_request_interceptors(
+    State(hub): State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let interceptors = hub.extensions.request_interceptors_snapshot();
+    if !interceptors.is_empty() {
+        let hb = HomebaseHandle { hub: hub.clone() };
+        for interceptor in interceptors {
+            match interceptor(hb.clone(), req).await {
+                library::InterceptOutcome::Respond(res) => return res,
+                library::InterceptOutcome::Continue(pass) => req = *pass,
+            }
+        }
+    }
+    next.run(req).await
 }
 
 async fn capabilities(State(hub): State<AppState>) -> ApiResult {
@@ -941,7 +883,7 @@ fn resource_response(res: &Resource) -> Response {
     out
 }
 
-pub(crate) fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
+pub fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
     if body.is_empty() {
         return Ok(json!({}));
     }
@@ -952,7 +894,7 @@ pub(crate) fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
     })
 }
 
-pub(crate) fn ok_json(value: impl serde::Serialize) -> ApiResult {
+pub fn ok_json(value: impl serde::Serialize) -> ApiResult {
     Ok(Json(value).into_response())
 }
 
