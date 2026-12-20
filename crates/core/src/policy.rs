@@ -1,22 +1,28 @@
-//! Generic tri-state access & proposal policy engine for Homebase (and Homestead).
+//! Generic tri-state access & proposal policy engine (v2) for Homebase (and Homestead).
 //!
 //! Authorization returns a three-way [`Decision`]:
 //! - [`Decision::Allow`] — execute immediately (`200 OK`)
 //! - [`Decision::RequireProposal`] — must be staged as a Proposal + AEP-151 Operation (`202 Accepted`)
-//! - [`Decision::Deny`] — rejected (`403 Forbidden`)
+//! - [`Decision::Deny`] — rejected (`403 Forbidden`, or `404` on reads)
 //!
-//! Capabilities (scopes) and per-collection CEL rules compose via a lattice where the
-//! most restrictive decision wins (`Deny < RequireProposal < Allow`).
+//! Capabilities (scopes + token attenuation), explicit resource grants, and
+//! per-collection / per-field CEL rules compose via a lattice where the most
+//! restrictive decision wins (`Deny < RequireProposal < Allow`).
+
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::access::RecordVerb;
 use crate::auth::{Access, Principal, Role};
+use crate::groups::canonical_group_path;
+use crate::schema::owners_match;
 use crate::{timefmt, Error, Result};
 
 const MAX_TOKENS: usize = 512;
 const MAX_DEPTH: usize = 32;
+const MAX_REF_TRAVERSAL_DEPTH: usize = 2;
 
 /// Server-verified caller classification (never derived from spoofable headers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,9 +83,23 @@ pub struct ActorContext {
     pub kind: ActorKind,
     pub id: String,
     pub path: String,
+    /// Human user acting directly or via a delegated client (`people/{id}`), or `None` if headless.
+    pub user: Option<String>,
+    /// Client app/agent making the call (`apps/{id}`), or `None` if direct human session.
+    pub client: Option<String>,
+    /// Effective subject for ownership, groups, and allow grants (`user` if present, else `path`).
+    pub principal: String,
+    /// Backwards-compatible alias for `user` (`actor.person`).
     pub person: Option<String>,
     pub role: Option<String>,
+    /// Transitive groups containing `principal` (`groups/{id}`).
+    pub groups: Vec<String>,
+    /// Transitive groups containing `client` (kept strictly separate from `groups`).
+    pub client_groups: Vec<String>,
     pub scopes: Vec<String>,
+    /// Optional CEL attenuation constraint carried on the caller's token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_constraint: Option<String>,
     pub is_human: bool,
     pub is_agent: bool,
 }
@@ -88,46 +108,124 @@ impl ActorContext {
     /// Builds an [`ActorContext`] from a [`Principal`] and server-side agent classification.
     pub fn from_principal(who: &Principal, client_is_agent: bool) -> Self {
         match who {
-            Principal::Person { id, role } => Self {
-                kind: ActorKind::Person,
-                id: id.clone(),
-                path: format!("people/{id}"),
-                person: Some(format!("people/{id}")),
-                role: Some(role_str(*role).into()),
-                scopes: Vec::new(),
-                is_human: true,
-                is_agent: false,
-            },
+            Principal::Person { id, role } => {
+                let p = format!("people/{id}");
+                let default_groups = default_role_groups(*role);
+                Self {
+                    kind: ActorKind::Person,
+                    id: id.clone(),
+                    path: p.clone(),
+                    user: Some(p.clone()),
+                    client: None,
+                    principal: p.clone(),
+                    person: Some(p),
+                    role: Some(role_str(*role).into()),
+                    groups: default_groups,
+                    client_groups: Vec::new(),
+                    scopes: Vec::new(),
+                    token_constraint: None,
+                    is_human: true,
+                    is_agent: false,
+                }
+            }
             Principal::App {
-                id, scopes, person, ..
+                id,
+                scopes,
+                person,
+                cel_constraint,
+                ..
             } => {
                 let kind = if client_is_agent {
                     ActorKind::Agent
                 } else {
                     ActorKind::App
                 };
+                let app_path = format!("apps/{id}");
+                let user_path = person.as_ref().map(|(p, _)| format!("people/{p}"));
+                let principal = user_path.clone().unwrap_or_else(|| app_path.clone());
+                let default_groups = person
+                    .as_ref()
+                    .map(|(_, r)| default_role_groups(*r))
+                    .unwrap_or_else(|| vec!["groups/household".into()]);
                 Self {
                     kind,
                     id: id.clone(),
-                    path: format!("apps/{id}"),
-                    person: person.as_ref().map(|(p, _)| format!("people/{p}")),
+                    path: app_path.clone(),
+                    user: user_path.clone(),
+                    client: Some(app_path),
+                    principal,
+                    person: user_path,
                     role: person.as_ref().map(|(_, r)| role_str(*r).into()),
+                    groups: default_groups,
+                    client_groups: Vec::new(),
                     scopes: scopes.clone(),
+                    token_constraint: cel_constraint.clone(),
                     is_human: false,
                     is_agent: client_is_agent,
                 }
             }
-            Principal::Share { share, person } => Self {
-                kind: ActorKind::Share,
-                id: share.clone(),
-                path: format!("people/{person}"),
-                person: Some(format!("people/{person}")),
-                role: Some("guest".into()),
-                scopes: Vec::new(),
-                is_human: false,
-                is_agent: false,
-            },
+            Principal::Share { share, person } => {
+                let p = format!("people/{person}");
+                Self {
+                    kind: ActorKind::Share,
+                    id: share.clone(),
+                    path: p.clone(),
+                    user: Some(p.clone()),
+                    client: None,
+                    principal: p.clone(),
+                    person: Some(p),
+                    role: Some("guest".into()),
+                    groups: vec!["groups/guests".into()],
+                    client_groups: Vec::new(),
+                    scopes: Vec::new(),
+                    token_constraint: None,
+                    is_human: false,
+                    is_agent: false,
+                }
+            }
         }
+    }
+
+    /// Populates resolved transitive `groups` and `client_groups` from SQLite.
+    pub fn with_resolved_groups(
+        mut self,
+        principal_groups: Vec<String>,
+        client_groups: Vec<String>,
+    ) -> Self {
+        // Merge resolved DB groups with legacy role-derived household groups (for
+        // unmigrated/in-memory stores where people were created without setup).
+        let mut merged: Vec<String> = principal_groups;
+        if let Some(role) = self.role.as_deref() {
+            let fallback = match role {
+                "admin" => vec![
+                    "groups/admins".to_string(),
+                    "groups/members".to_string(),
+                    "groups/household".to_string(),
+                ],
+                "member" => vec![
+                    "groups/members".to_string(),
+                    "groups/household".to_string(),
+                ],
+                "guest" => vec!["groups/guests".to_string()],
+                _ => Vec::new(),
+            };
+            for g in fallback {
+                if !merged.contains(&g) {
+                    merged.push(g);
+                }
+            }
+        } else if self.user.is_none()
+            && self.client.is_some()
+            && !merged.iter().any(|g| g == "groups/household")
+        {
+            // Headless app/agent tokens keep household visibility unless explicitly restricted.
+            merged.push("groups/household".into());
+        }
+        merged.sort();
+        merged.dedup();
+        self.groups = merged;
+        self.client_groups = client_groups;
+        self
     }
 
     /// Marks this request as coming from an agent channel (e.g. `POST /mcp`).
@@ -142,8 +240,18 @@ impl ActorContext {
         self
     }
 
+    pub fn is_admin_group(&self) -> bool {
+        self.role.as_deref() == Some("admin")
+            || self.groups.iter().any(|g| g == "groups/admins")
+    }
+
     pub fn is_direct_admin(&self) -> bool {
-        self.is_human && self.role.as_deref() == Some("admin")
+        self.is_human && self.is_admin_group()
+    }
+
+    pub fn in_group(&self, group_ref: &str) -> bool {
+        let canon = canonical_group_path(group_ref);
+        self.groups.iter().any(|g| g == &canon || g == group_ref)
     }
 
     pub fn to_cel_value(&self) -> Value {
@@ -151,11 +259,28 @@ impl ActorContext {
             "kind": self.kind.as_str(),
             "id": self.id,
             "path": self.path,
+            "user": self.user,
+            "client": self.client,
+            "principal": self.principal,
             "person": self.person,
             "role": self.role,
+            "groups": self.groups,
+            "client_groups": self.client_groups,
             "is_human": self.is_human,
             "is_agent": self.is_agent,
         })
+    }
+}
+
+fn default_role_groups(role: Role) -> Vec<String> {
+    match role {
+        Role::Admin => vec![
+            "groups/admins".into(),
+            "groups/members".into(),
+            "groups/household".into(),
+        ],
+        Role::Member => vec!["groups/members".into(), "groups/household".into()],
+        Role::Guest => vec!["groups/guests".into()],
     }
 }
 
@@ -216,6 +341,20 @@ impl Decision {
     }
 }
 
+/// Shorthand baseline posture for a collection when custom `allow` rules are omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultPosture {
+    /// `is_owner(actor, record) || has_grant(actor, record, <verb>)` (+ `is_owner(actor, next)` on writes).
+    OwnerAndGrants,
+    /// `in_group(actor, "groups/admins") || has_grant(actor, record, <verb>)`.
+    AdminOnly,
+    /// Any signed-in principal can read; writes follow `owner_and_grants`.
+    AuthenticatedRead,
+    /// Strict deny unless explicit `allow` CEL rules or `grants` match.
+    Custom,
+}
+
 /// Per-verb CEL policy rules on a collection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -223,6 +362,9 @@ pub struct VerbPolicy {
     /// Optional CEL boolean expression: if `false`, action is denied (`Deny`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow: Option<String>,
+    /// Optional CEL boolean expression: if `true`, action is explicitly denied (`Deny`), overriding allow/grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny: Option<String>,
     /// Optional CEL boolean expression (mutating verbs): if `true`, downgrades `Allow` -> `RequireProposal`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_proposal: Option<String>,
@@ -231,6 +373,33 @@ pub struct VerbPolicy {
 impl VerbPolicy {
     pub fn is_empty(&self) -> bool {
         self.allow.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.deny.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .require_proposal
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+}
+
+/// Per-field CEL access & proposal rules.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FieldPolicy {
+    /// When `false`, this field is silently redacted from reads/search/changes for the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<String>,
+    /// When `false`, creating or updating this field is denied (`Deny`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<String>,
+    /// When `true`, creating or updating this field routes to `RequireProposal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_proposal: Option<String>,
+}
+
+impl FieldPolicy {
+    pub fn is_empty(&self) -> bool {
+        self.read.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.write.as_deref().is_none_or(|s| s.trim().is_empty())
             && self
                 .require_proposal
                 .as_deref()
@@ -243,6 +412,8 @@ impl VerbPolicy {
 #[serde(deny_unknown_fields)]
 pub struct CollectionPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_posture: Option<DefaultPosture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<VerbPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create: Option<VerbPolicy>,
@@ -250,6 +421,8 @@ pub struct CollectionPolicy {
     pub update: Option<VerbPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete: Option<VerbPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, FieldPolicy>,
 }
 
 impl CollectionPolicy {
@@ -258,6 +431,7 @@ impl CollectionPolicy {
         Self {
             delete: Some(VerbPolicy {
                 allow: None,
+                deny: None,
                 require_proposal: Some("actor.is_agent".into()),
             }),
             ..Default::default()
@@ -265,10 +439,12 @@ impl CollectionPolicy {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.read.as_ref().is_none_or(VerbPolicy::is_empty)
+        self.default_posture.is_none()
+            && self.read.as_ref().is_none_or(VerbPolicy::is_empty)
             && self.create.as_ref().is_none_or(VerbPolicy::is_empty)
             && self.update.as_ref().is_none_or(VerbPolicy::is_empty)
             && self.delete.as_ref().is_none_or(VerbPolicy::is_empty)
+            && self.fields.values().all(FieldPolicy::is_empty)
     }
 
     pub fn for_verb(&self, verb: RecordVerb) -> Option<&VerbPolicy> {
@@ -281,10 +457,23 @@ impl CollectionPolicy {
     }
 
     pub fn has_custom_read_allow(&self) -> bool {
-        self.read
-            .as_ref()
-            .and_then(|v| v.allow.as_deref())
-            .is_some_and(|s| !s.trim().is_empty())
+        self.default_posture.is_some()
+            || self
+                .read
+                .as_ref()
+                .and_then(|v| v.allow.as_deref())
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .read
+                .as_ref()
+                .and_then(|v| v.deny.as_deref())
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_field_read_policies(&self) -> bool {
+        self.fields
+            .values()
+            .any(|fp| fp.read.as_deref().is_some_and(|s| !s.trim().is_empty()))
     }
 
     /// Validates every CEL expression in this policy.
@@ -299,6 +488,11 @@ impl CollectionPolicy {
             if let Some(allow) = vp.allow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 parse_policy_expr(allow).map_err(|e| {
                     Error::invalid(format!("invalid policy {verb_name}.allow rule: {e}"))
+                })?;
+            }
+            if let Some(deny) = vp.deny.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parse_policy_expr(deny).map_err(|e| {
+                    Error::invalid(format!("invalid policy {verb_name}.deny rule: {e}"))
                 })?;
             }
             if let Some(prop) = vp
@@ -319,8 +513,149 @@ impl CollectionPolicy {
                 })?;
             }
         }
+        for (field, fp) in &self.fields {
+            crate::filter::check_path(field)?;
+            if let Some(r) = fp.read.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parse_policy_expr(r).map_err(|e| {
+                    Error::invalid(format!("invalid policy fields.{field}.read rule: {e}"))
+                })?;
+            }
+            if let Some(w) = fp.write.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                parse_policy_expr(w).map_err(|e| {
+                    Error::invalid(format!("invalid policy fields.{field}.write rule: {e}"))
+                })?;
+            }
+            if let Some(p) = fp
+                .require_proposal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parse_policy_expr(p).map_err(|e| {
+                    Error::invalid(format!(
+                        "invalid policy fields.{field}.require_proposal rule: {e}"
+                    ))
+                })?;
+            }
+        }
         Ok(())
     }
+
+    pub(crate) fn compile(&self) -> Result<CompiledCollectionPolicy> {
+        let compile_verb = |vp: Option<&VerbPolicy>| -> Result<CompiledVerbPolicy> {
+            let Some(vp) = vp else {
+                return Ok(CompiledVerbPolicy::default());
+            };
+            Ok(CompiledVerbPolicy {
+                allow: compile_opt(vp.allow.as_deref())?,
+                deny: compile_opt(vp.deny.as_deref())?,
+                require_proposal: compile_opt(vp.require_proposal.as_deref())?,
+            })
+        };
+        let mut fields = BTreeMap::new();
+        for (name, fp) in &self.fields {
+            if fp.is_empty() {
+                continue;
+            }
+            fields.insert(
+                name.clone(),
+                CompiledFieldPolicy {
+                    read: compile_opt(fp.read.as_deref())?,
+                    write: compile_opt(fp.write.as_deref())?,
+                    require_proposal: compile_opt(fp.require_proposal.as_deref())?,
+                },
+            );
+        }
+        Ok(CompiledCollectionPolicy {
+            default_posture: self.default_posture,
+            read: compile_verb(self.read.as_ref())?,
+            create: compile_verb(self.create.as_ref())?,
+            update: compile_verb(self.update.as_ref())?,
+            delete: compile_verb(self.delete.as_ref())?,
+            fields,
+        })
+    }
+}
+
+fn compile_opt(raw: Option<&str>) -> Result<Option<(String, PolicyExpr)>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(src) => Ok(Some((src.to_string(), parse_policy_expr(src)?))),
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompiledVerbPolicy {
+    pub allow: Option<(String, PolicyExpr)>,
+    pub deny: Option<(String, PolicyExpr)>,
+    pub require_proposal: Option<(String, PolicyExpr)>,
+}
+
+impl CompiledVerbPolicy {
+    pub fn has_any(&self) -> bool {
+        self.allow.is_some() || self.deny.is_some() || self.require_proposal.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompiledFieldPolicy {
+    pub read: Option<(String, PolicyExpr)>,
+    pub write: Option<(String, PolicyExpr)>,
+    pub require_proposal: Option<(String, PolicyExpr)>,
+}
+
+/// Pre-parsed collection policy ASTs cached on [`crate::Store`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompiledCollectionPolicy {
+    pub default_posture: Option<DefaultPosture>,
+    pub read: CompiledVerbPolicy,
+    pub create: CompiledVerbPolicy,
+    pub update: CompiledVerbPolicy,
+    pub delete: CompiledVerbPolicy,
+    pub fields: BTreeMap<String, CompiledFieldPolicy>,
+}
+
+impl CompiledCollectionPolicy {
+    pub fn for_verb(&self, verb: RecordVerb) -> &CompiledVerbPolicy {
+        match verb {
+            RecordVerb::Read => &self.read,
+            RecordVerb::Create => &self.create,
+            RecordVerb::Update | RecordVerb::Extend => &self.update,
+            RecordVerb::Delete => &self.delete,
+        }
+    }
+}
+
+/// Validates a standalone CEL policy expression (e.g. grant `condition` or token `cel_constraint`).
+pub fn validate_policy_expr(src: &str, _verb: RecordVerb) -> Result<()> {
+    parse_policy_expr(src)?;
+    Ok(())
+}
+
+/// Evaluates a standalone CEL boolean expression against `ctx`.
+pub fn eval_policy_condition(src: &str, ctx: &PolicyEvalContext<'_>) -> Result<bool> {
+    let expr = parse_policy_expr(src)?;
+    Ok(eval_expr(&expr, ctx))
+}
+
+/// One step in the `POST /v1/policies:explain` decision trace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyExplainStep {
+    pub layer: String,
+    pub rule: String,
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+/// Dry-run simulator output returned by `POST /v1/policies:explain`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyExplainResult {
+    #[serde(flatten)]
+    pub decision: Decision,
+    pub sql_pushdown: bool,
+    pub redacted_fields: Vec<String>,
+    pub trace: Vec<PolicyExplainStep>,
 }
 
 /// Evaluates scope capability level for a collection verb (`Deny | RequireProposal | Allow`).
@@ -432,7 +767,7 @@ pub fn scope_decision_for_schema(scopes: &[String], write: bool) -> Decision {
     best
 }
 
-fn verb_word(v: RecordVerb) -> &'static str {
+pub(crate) fn verb_word(v: RecordVerb) -> &'static str {
     match v {
         RecordVerb::Read => "read",
         RecordVerb::Create => "create",
@@ -442,13 +777,42 @@ fn verb_word(v: RecordVerb) -> &'static str {
     }
 }
 
-/// Evaluation inputs passed to per-collection CEL rules.
-#[derive(Debug, Clone)]
+/// Bounded reference resolver callback (`"projects/p1"` -> record JSON).
+pub type RefResolverFn<'a> = &'a dyn Fn(&str) -> Option<Value>;
+/// Grant lookup callback (`(resource_path, verb_str)` -> has allow/propose grant).
+pub type GrantCheckerFn<'a> = &'a dyn Fn(&str, &str) -> bool;
+
+/// Evaluation inputs passed to per-collection and per-field CEL rules.
+#[derive(Clone)]
 pub struct PolicyEvalContext<'a> {
     pub actor: &'a ActorContext,
     pub record: Option<&'a Value>,
+    pub next: Option<&'a Value>,
     pub input: Option<&'a Value>,
     pub changed_fields: &'a [String],
+    /// Optional bounded reference resolver (`"projects/p1"` -> record JSON) for `record.project.owner`.
+    pub ref_resolver: Option<RefResolverFn<'a>>,
+    /// Optional grant lookup (`(resource_path, verb_str)` -> has allow/propose grant).
+    pub grant_checker: Option<GrantCheckerFn<'a>>,
+}
+
+impl<'a> PolicyEvalContext<'a> {
+    pub fn simple(
+        actor: &'a ActorContext,
+        record: Option<&'a Value>,
+        input: Option<&'a Value>,
+        changed_fields: &'a [String],
+    ) -> Self {
+        Self {
+            actor,
+            record,
+            next: None,
+            input,
+            changed_fields,
+            ref_resolver: None,
+            grant_checker: None,
+        }
+    }
 }
 
 /// Evaluates a collection's custom [`VerbPolicy`] rules (if any).
@@ -457,40 +821,311 @@ pub fn evaluate_verb_policy(
     verb: RecordVerb,
     ctx: &PolicyEvalContext<'_>,
 ) -> Result<Decision> {
-    let Some(vp) = policy.and_then(|p| p.for_verb(verb)) else {
+    let Some(policy) = policy else {
         return Ok(Decision::Allow);
     };
-    if let Some(allow_src) = vp.allow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let expr = parse_policy_expr(allow_src)?;
-        if !eval_expr(&expr, ctx) {
-            return Ok(Decision::deny(format!(
-                "denied by collection policy {}.allow",
+    let compiled = policy.compile()?;
+    Ok(evaluate_compiled_verb_policy(&compiled, verb, ctx, None))
+}
+
+pub(crate) fn evaluate_compiled_verb_policy(
+    compiled: &CompiledCollectionPolicy,
+    verb: RecordVerb,
+    ctx: &PolicyEvalContext<'_>,
+    mut trace: Option<&mut Vec<PolicyExplainStep>>,
+) -> Decision {
+    let vp = compiled.for_verb(verb);
+
+    // 1. Explicit `deny` always wins!
+    if let Some((deny_src, expr)) = &vp.deny {
+        if eval_expr(expr, ctx) {
+            if let Some(t) = trace.as_deref_mut() {
+                t.push(PolicyExplainStep {
+                    layer: format!("row_{}_deny", verb_word(verb)),
+                    rule: deny_src.clone(),
+                    result: "deny".into(),
+                    field: None,
+                });
+            }
+            return Decision::deny(format!(
+                "denied by collection policy {}.deny",
                 verb_word(verb)
-            )));
+            ));
         }
     }
+
+    // 2. Explicit `allow`, OR `default_posture` shorthand expansion.
+    if let Some((allow_src, expr)) = &vp.allow {
+        let ok = eval_expr(expr, ctx);
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(PolicyExplainStep {
+                layer: format!("row_{}_allow", verb_word(verb)),
+                rule: allow_src.clone(),
+                result: if ok { "allow" } else { "deny" }.into(),
+                field: None,
+            });
+        }
+        if !ok {
+            return Decision::deny(format!(
+                "denied by collection policy {}.allow",
+                verb_word(verb)
+            ));
+        }
+    } else if let Some(posture) = compiled.default_posture {
+        let ok = eval_default_posture(posture, verb, ctx);
+        if let Some(t) = trace.as_deref_mut() {
+            t.push(PolicyExplainStep {
+                layer: format!("default_posture_{}", verb_word(verb)),
+                rule: format!("{posture:?}"),
+                result: if ok { "allow" } else { "deny" }.into(),
+                field: None,
+            });
+        }
+        if !ok {
+            return Decision::deny(format!(
+                "denied by collection default_posture ({posture:?}) on {}",
+                verb_word(verb)
+            ));
+        }
+    }
+
+    // 3. `require_proposal` (mutating verbs only).
     if verb != RecordVerb::Read {
-        if let Some(prop_src) = vp
-            .require_proposal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some((prop_src, expr)) = &vp.require_proposal {
+            let bypass = ctx.actor.is_direct_admin() && !expr_references_actor_role_or_groups(expr);
+            if !bypass && eval_expr(expr, ctx) {
+                if let Some(t) = trace {
+                    t.push(PolicyExplainStep {
+                        layer: format!("row_{}_require_proposal", verb_word(verb)),
+                        rule: prop_src.clone(),
+                        result: "require_proposal".into(),
+                        field: None,
+                    });
+                }
+                return Decision::require_proposal(format!("policy rule: {prop_src}"));
+            }
+        }
+    }
+
+    Decision::Allow
+}
+
+fn eval_default_posture(
+    posture: DefaultPosture,
+    verb: RecordVerb,
+    ctx: &PolicyEvalContext<'_>,
+) -> bool {
+    let check_owner_or_grant = |target: Option<&Value>| -> bool {
+        let Some(obj) = target else {
+            return false;
+        };
+        if let Some(owner) = obj.get("owner").and_then(Value::as_str) {
+            if owners_match(owner, &ctx.actor.principal, &ctx.actor.groups) {
+                return true;
+            }
+        }
+        if let (Some(path), Some(checker)) =
+            (obj.get("path").and_then(Value::as_str), ctx.grant_checker)
         {
-            let expr = parse_policy_expr(prop_src)?;
-            // Direct human admins bypass `require_proposal` unless the rule explicitly checks `actor.role`.
-            if (!ctx.actor.is_direct_admin() || expr_references_actor_role(&expr))
-                && eval_expr(&expr, ctx)
-            {
-                return Ok(Decision::require_proposal(format!(
-                    "policy rule: {prop_src}"
+            if checker(path, verb_word(verb)) {
+                return true;
+            }
+        }
+        false
+    };
+    match posture {
+        DefaultPosture::OwnerAndGrants => match verb {
+            RecordVerb::Create => check_owner_or_grant(ctx.next.or(ctx.input)),
+            RecordVerb::Update | RecordVerb::Extend => {
+                check_owner_or_grant(ctx.record)
+                    && ctx
+                        .next
+                        .is_none_or(|n| check_owner_or_grant(Some(n)))
+            }
+            RecordVerb::Read | RecordVerb::Delete => check_owner_or_grant(ctx.record),
+        },
+        DefaultPosture::AdminOnly => {
+            if ctx.actor.is_admin_group() {
+                return true;
+            }
+            if let (Some(path), Some(checker)) = (
+                ctx.record.and_then(|r| r.get("path")).and_then(Value::as_str),
+                ctx.grant_checker,
+            ) {
+                return checker(path, verb_word(verb));
+            }
+            false
+        }
+        DefaultPosture::AuthenticatedRead => {
+            if verb == RecordVerb::Read {
+                true
+            } else {
+                eval_default_posture(DefaultPosture::OwnerAndGrants, verb, ctx)
+            }
+        }
+        DefaultPosture::Custom => {
+            // Strict deny unless an explicit grant allows it.
+            if let (Some(path), Some(checker)) = (
+                ctx.record.and_then(|r| r.get("path")).and_then(Value::as_str),
+                ctx.grant_checker,
+            ) {
+                return checker(path, verb_word(verb));
+            }
+            false
+        }
+    }
+}
+
+/// Evaluates field-level `write` and `require_proposal` rules on all touched fields.
+pub(crate) fn evaluate_compiled_field_writes(
+    compiled: &CompiledCollectionPolicy,
+    touched_fields: &[String],
+    ctx: &PolicyEvalContext<'_>,
+    mut trace: Option<&mut Vec<PolicyExplainStep>>,
+) -> Decision {
+    if compiled.fields.is_empty() {
+        return Decision::Allow;
+    }
+    let mut decision = Decision::Allow;
+    for field in touched_fields {
+        let Some(fp) = compiled.fields.get(field) else {
+            continue;
+        };
+        if let Some((write_src, expr)) = &fp.write {
+            if !eval_expr(expr, ctx) {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.push(PolicyExplainStep {
+                        layer: "field_write".into(),
+                        rule: write_src.clone(),
+                        result: "deny".into(),
+                        field: Some(field.clone()),
+                    });
+                }
+                return Decision::deny(format!(
+                    "denied by field policy fields.{field}.write"
+                ));
+            }
+        }
+        if let Some((prop_src, expr)) = &fp.require_proposal {
+            let bypass = ctx.actor.is_direct_admin() && !expr_references_actor_role_or_groups(expr);
+            if !bypass && eval_expr(expr, ctx) {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.push(PolicyExplainStep {
+                        layer: "field_require_proposal".into(),
+                        rule: prop_src.clone(),
+                        result: "require_proposal".into(),
+                        field: Some(field.clone()),
+                    });
+                }
+                decision = decision.combine(Decision::require_proposal(format!(
+                    "field policy fields.{field}.require_proposal: {prop_src}"
                 )));
             }
         }
     }
-    Ok(Decision::Allow)
+    decision
 }
 
-/// Extracts top-level changed field names from a JSON Merge Patch object.
+/// Computes the set of fields that are statically redacted for `actor` (independent of `record.*`).
+/// Evaluated once per request for fast-path redaction and `?filter=` side-channel blocking.
+pub(crate) fn static_redacted_fields(
+    compiled: &CompiledCollectionPolicy,
+    actor: &ActorContext,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let empty_ctx = PolicyEvalContext::simple(actor, None, None, &[]);
+    for (field, fp) in &compiled.fields {
+        if let Some((_, expr)) = &fp.read {
+            if !eval_expr(expr, &empty_ctx) {
+                out.insert(field.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Returns the set of all fields that have ANY `fields.<f>.read` policy defined.
+#[allow(dead_code)]
+pub(crate) fn all_read_guarded_fields(compiled: &CompiledCollectionPolicy) -> HashSet<String> {
+    compiled
+        .fields
+        .iter()
+        .filter(|(_, fp)| fp.read.is_some())
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// Redacts any fields on `record_json` where `fields.<f>.read == false` or where
+/// `grant_allowed_fields` (`Some(set)`) omits `f`. Envelope keys (`path`, `id`, `owner`,
+/// `create_time`, `update_time`, `delete_time`, `etag`) are always preserved.
+pub(crate) fn redact_record_json(
+    compiled: &CompiledCollectionPolicy,
+    record_json: &mut Value,
+    ctx: &PolicyEvalContext<'_>,
+    grant_allowed_fields: Option<&HashSet<String>>,
+) -> Vec<String> {
+    const ENVELOPE: &[&str] = &[
+        "path",
+        "id",
+        "owner",
+        "create_time",
+        "update_time",
+        "delete_time",
+        "etag",
+    ];
+    let mut redacted = Vec::new();
+    let Some(obj) = record_json.as_object_mut() else {
+        return redacted;
+    };
+
+    // 1. Field policies (`fields.<f>.read`)
+    for (field, fp) in &compiled.fields {
+        if let Some((_, expr)) = &fp.read {
+            if !eval_expr(expr, ctx) && obj.remove(field).is_some() {
+                redacted.push(field.clone());
+            }
+        }
+    }
+
+    // 2. Grant field mask (if access came solely from field-scoped grant(s))
+    if let Some(allowed) = grant_allowed_fields {
+        let keys: Vec<String> = obj.keys().cloned().collect();
+        for k in keys {
+            if ENVELOPE.contains(&k.as_str()) || allowed.contains(&k) {
+                continue;
+            }
+            obj.remove(&k);
+            if !redacted.contains(&k) {
+                redacted.push(k);
+            }
+        }
+    }
+
+    redacted.sort();
+    redacted
+}
+
+/// Checks if a CEL `?filter=` expression references any field in `blocked_fields`
+/// (prevents side-channel binary searching of redacted fields!).
+pub fn filter_references_any_field(filter_str: &str, blocked_fields: &HashSet<String>) -> Option<String> {
+    if blocked_fields.is_empty() || filter_str.trim().is_empty() {
+        return None;
+    }
+    let Ok(tokens) = tokenize(filter_str) else {
+        return None;
+    };
+    for tok in tokens {
+        if let Tok::Ident(ident) = tok {
+            let root = ident.split('.').next().unwrap_or("");
+            if blocked_fields.contains(root) {
+                return Some(root.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts top-level changed field names from a JSON Merge Patch or create body object.
 pub fn changed_fields_from_patch(patch: &Value) -> Vec<String> {
     match patch.as_object() {
         Some(obj) => obj.keys().cloned().collect(),
@@ -606,7 +1241,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CmpOp {
+pub(crate) enum CmpOp {
     Eq,
     Ne,
     Lt,
@@ -616,7 +1251,7 @@ enum CmpOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Atom {
+pub(crate) enum Atom {
     Path(Vec<String>),
     Str(String),
     Num(f64),
@@ -627,17 +1262,18 @@ enum Atom {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum PolicyExpr {
+pub(crate) enum PolicyExpr {
     Or(Box<PolicyExpr>, Box<PolicyExpr>),
     And(Box<PolicyExpr>, Box<PolicyExpr>),
     Not(Box<PolicyExpr>),
     Cmp { op: CmpOp, left: Atom, right: Atom },
     In { item: Atom, list: Atom },
     Method { target: Vec<String>, name: String, arg: Atom },
+    Func { name: String, args: Vec<Atom> },
     BoolAtom(Atom),
 }
 
-const ALLOWED_ROOTS: &[&str] = &["actor", "record", "input", "changed_fields"];
+const ALLOWED_ROOTS: &[&str] = &["actor", "record", "next", "input", "changed_fields"];
 
 fn validate_path(raw: &str) -> Result<Vec<String>> {
     let segs: Vec<String> = raw.split('.').map(str::to_string).collect();
@@ -646,7 +1282,7 @@ fn validate_path(raw: &str) -> Result<Vec<String>> {
     }
     if !ALLOWED_ROOTS.contains(&segs[0].as_str()) {
         return Err(Error::invalid(format!(
-            "unknown policy root \"{}\"; expected one of actor, record, input, changed_fields",
+            "unknown policy root \"{}\"; expected one of actor, record, next, input, changed_fields",
             segs[0]
         )));
     }
@@ -715,6 +1351,29 @@ impl Parser {
         self.parse_primary()
     }
 
+    fn parse_call_args(&mut self) -> Result<Vec<Atom>> {
+        let mut args = Vec::new();
+        if !matches!(self.peek(), Some(Tok::RParen)) {
+            loop {
+                args.push(self.parse_atom()?);
+                match self.peek() {
+                    Some(Tok::Comma) => {
+                        self.next();
+                        if matches!(self.peek(), Some(Tok::RParen)) {
+                            break;
+                        }
+                    }
+                    Some(Tok::RParen) => break,
+                    _ => return Err(Error::invalid("expected ',' or ')' in function arguments")),
+                }
+            }
+        }
+        if !matches!(self.next(), Some(Tok::RParen)) {
+            return Err(Error::invalid("missing closing ')' in function call"));
+        }
+        Ok(args)
+    }
+
     fn parse_primary(&mut self) -> Result<PolicyExpr> {
         if matches!(self.peek(), Some(Tok::LParen)) {
             self.next();
@@ -727,14 +1386,32 @@ impl Parser {
             return Ok(inner);
         }
 
-        // Check for method call like `changed_fields.contains("email")` or `record.path.startsWith("people/")`
+        // Function calls (`is_owner(...)`, `in_group(...)`, `has_grant(...)`)
+        // or method calls (`changed_fields.contains(...)`, `record.path.startsWith(...)`).
         if let Some(Tok::Ident(ident)) = self.peek().cloned() {
             if matches!(self.tokens.get(self.pos + 1), Some(Tok::LParen))
                 && ident != "timestamp"
             {
+                if matches!(ident.as_str(), "is_owner" | "in_group" | "has_grant") {
+                    self.next(); // ident
+                    self.next(); // '('
+                    let args = self.parse_call_args()?;
+                    let expected = match ident.as_str() {
+                        "is_owner" | "in_group" => 2,
+                        "has_grant" => 3,
+                        _ => unreachable!(),
+                    };
+                    if args.len() != expected {
+                        return Err(Error::invalid(format!(
+                            "{ident}(...) expects {expected} arguments (got {})",
+                            args.len()
+                        )));
+                    }
+                    return Ok(PolicyExpr::Func { name: ident, args });
+                }
                 let Some((prefix, method)) = ident.rsplit_once('.') else {
                     return Err(Error::invalid(format!(
-                        "unsupported function \"{ident}\" in policy rule"
+                        "unsupported function \"{ident}\" in policy rule (supported: is_owner, in_group, has_grant, timestamp)"
                     )));
                 };
                 if !matches!(method, "contains" | "startsWith" | "endsWith") {
@@ -759,14 +1436,14 @@ impl Parser {
 
         let left = self.parse_atom()?;
 
-        // Check for `in` operator: `actor.role in ["admin", "member"]`
+        // `in` operator: `actor.role in ["admin", "member"]`
         if matches!(self.peek(), Some(Tok::Ident(s)) if s == "in") {
             self.next();
             let list = self.parse_atom()?;
             return Ok(PolicyExpr::In { item: left, list });
         }
 
-        // Check for comparison operator
+        // Comparison operator
         if let Some(Tok::Op(op_str)) = self.peek().copied_or_ref() {
             let op = match *op_str {
                 "==" => Some(CmpOp::Eq),
@@ -851,7 +1528,7 @@ impl TokExt for Option<&Tok> {
     }
 }
 
-fn parse_policy_expr(src: &str) -> Result<PolicyExpr> {
+pub(crate) fn parse_policy_expr(src: &str) -> Result<PolicyExpr> {
     let trimmed = src.trim();
     if trimmed.is_empty() {
         return Err(Error::invalid("policy expression cannot be empty"));
@@ -869,20 +1546,54 @@ fn parse_policy_expr(src: &str) -> Result<PolicyExpr> {
     Ok(expr)
 }
 
-fn expr_references_actor_role(expr: &PolicyExpr) -> bool {
-    let atom_has = |a: &Atom| matches!(a, Atom::Path(p) if p.len() == 2 && p[0] == "actor" && p[1] == "role");
+fn expr_references_actor_role_or_groups(expr: &PolicyExpr) -> bool {
+    let atom_has = |a: &Atom| {
+        matches!(a, Atom::Path(p) if p.len() == 2 && p[0] == "actor" && (p[1] == "role" || p[1] == "groups"))
+    };
     match expr {
         PolicyExpr::Or(a, b) | PolicyExpr::And(a, b) => {
-            expr_references_actor_role(a) || expr_references_actor_role(b)
+            expr_references_actor_role_or_groups(a) || expr_references_actor_role_or_groups(b)
         }
-        PolicyExpr::Not(a) => expr_references_actor_role(a),
+        PolicyExpr::Not(a) => expr_references_actor_role_or_groups(a),
         PolicyExpr::Cmp { left, right, .. } => atom_has(left) || atom_has(right),
         PolicyExpr::In { item, list } => atom_has(item) || atom_has(list),
         PolicyExpr::Method { target, arg, .. } => {
-            (target.len() == 2 && target[0] == "actor" && target[1] == "role") || atom_has(arg)
+            (target.len() == 2 && target[0] == "actor" && (target[1] == "role" || target[1] == "groups"))
+                || atom_has(arg)
+        }
+        PolicyExpr::Func { name, args } => name == "in_group" || args.iter().any(atom_has),
+        PolicyExpr::BoolAtom(a) => atom_has(a),
+    }
+}
+
+#[allow(dead_code)]
+fn expr_references_record_or_next(expr: &PolicyExpr) -> bool {
+    let atom_has = |a: &Atom| match a {
+        Atom::Path(p) => matches!(p.first().map(String::as_str), Some("record" | "next" | "input" | "changed_fields")),
+        Atom::List(items) => items.iter().any(|x| matches!(x, Atom::Path(p) if matches!(p.first().map(String::as_str), Some("record" | "next" | "input" | "changed_fields")))),
+        _ => false,
+    };
+    match expr {
+        PolicyExpr::Or(a, b) | PolicyExpr::And(a, b) => {
+            expr_references_record_or_next(a) || expr_references_record_or_next(b)
+        }
+        PolicyExpr::Not(a) => expr_references_record_or_next(a),
+        PolicyExpr::Cmp { left, right, .. } => atom_has(left) || atom_has(right),
+        PolicyExpr::In { item, list } => atom_has(item) || atom_has(list),
+        PolicyExpr::Method { target, arg, .. } => {
+            matches!(target.first().map(String::as_str), Some("record" | "next" | "input" | "changed_fields"))
+                || atom_has(arg)
+        }
+        PolicyExpr::Func { name, args } => {
+            matches!(name.as_str(), "is_owner" | "has_grant") || args.iter().any(atom_has)
         }
         PolicyExpr::BoolAtom(a) => atom_has(a),
     }
+}
+
+fn looks_like_resource_path(s: &str) -> bool {
+    s.split_once('/')
+        .is_some_and(|(c, id)| !c.is_empty() && !id.is_empty() && !id.contains('/'))
 }
 
 fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value) -> Value {
@@ -903,20 +1614,36 @@ fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value)
     let root: Option<&Value> = match segs[0].as_str() {
         "actor" => Some(actor_val),
         "record" => ctx.record,
+        "next" => ctx.next.or(ctx.record),
         "input" => ctx.input,
         _ => None,
     };
     let mut cur = match root {
-        Some(v) => v,
+        Some(v) => v.clone(),
         None => return Value::Null,
     };
+    let mut ref_hops = 0usize;
     for seg in &segs[1..] {
-        match cur.get(seg.as_str()) {
-            Some(next) => cur = next,
-            None => return Value::Null,
+        if let Some(next_val) = cur.get(seg.as_str()) {
+            cur = next_val.clone();
+            continue;
         }
+        // Bounded PocketBase-style reference traversal: if `cur` is a resource path string
+        // (e.g., `record.project` == `"projects/p1"`), dereference it and continue!
+        if let (Value::String(ref_path), Some(resolver)) = (&cur, ctx.ref_resolver) {
+            if ref_hops < MAX_REF_TRAVERSAL_DEPTH && looks_like_resource_path(ref_path) {
+                ref_hops += 1;
+                if let Some(target_doc) = resolver(ref_path) {
+                    if let Some(next_val) = target_doc.get(seg.as_str()) {
+                        cur = next_val.clone();
+                        continue;
+                    }
+                }
+            }
+        }
+        return Value::Null;
     }
-    cur.clone()
+    cur
 }
 
 fn resolve_atom(atom: &Atom, ctx: &PolicyEvalContext<'_>, actor_val: &Value) -> Value {
@@ -971,7 +1698,7 @@ fn compare_values(op: CmpOp, a: &Value, b: &Value) -> bool {
     }
 }
 
-fn eval_expr(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>) -> bool {
+pub(crate) fn eval_expr(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>) -> bool {
     let actor_val = ctx.actor.to_cel_value();
     eval_expr_inner(expr, ctx, &actor_val)
 }
@@ -1018,6 +1745,48 @@ fn eval_expr_inner(expr: &PolicyExpr, ctx: &PolicyEvalContext<'_>, actor_val: &V
                 _ => false,
             }
         }
+        PolicyExpr::Func { name, args } => match name.as_str() {
+            "in_group" => {
+                let Some(group_name) = resolve_atom(&args[1], ctx, actor_val)
+                    .as_str()
+                    .map(str::to_string)
+                else {
+                    return false;
+                };
+                ctx.actor.in_group(&group_name)
+            }
+            "is_owner" => {
+                let target = resolve_atom(&args[1], ctx, actor_val);
+                let resolved_owner: Option<String> = match &target {
+                    Value::Object(obj) => obj.get("owner").and_then(Value::as_str).map(str::to_string),
+                    Value::String(path) if looks_like_resource_path(path) => ctx
+                        .ref_resolver
+                        .and_then(|r| r(path))
+                        .and_then(|doc| doc.get("owner").and_then(Value::as_str).map(str::to_string)),
+                    _ => None,
+                };
+                resolved_owner
+                    .as_deref()
+                    .is_some_and(|o| owners_match(o, &ctx.actor.principal, &ctx.actor.groups))
+            }
+            "has_grant" => {
+                let Some(checker) = ctx.grant_checker else {
+                    return false;
+                };
+                let target = resolve_atom(&args[1], ctx, actor_val);
+                let verb = resolve_atom(&args[2], ctx, actor_val);
+                let Some(verb_str) = verb.as_str() else {
+                    return false;
+                };
+                let path: Option<&str> = match &target {
+                    Value::Object(obj) => obj.get("path").and_then(Value::as_str),
+                    Value::String(s) => Some(s.as_str()),
+                    _ => None,
+                };
+                path.is_some_and(|p| checker(p, verb_str))
+            }
+            _ => false,
+        },
         PolicyExpr::BoolAtom(a) => resolve_atom(a, ctx, actor_val).as_bool().unwrap_or(false),
     }
 }
@@ -1031,9 +1800,15 @@ mod tests {
             kind: ActorKind::Agent,
             id: "claude".into(),
             path: "apps/claude".into(),
+            user: Some("people/alex".into()),
+            client: Some("apps/claude".into()),
+            principal: "people/alex".into(),
             person: Some("people/alex".into()),
             role: Some("admin".into()),
+            groups: vec!["groups/admins".into(), "groups/household".into()],
+            client_groups: vec!["groups/mcp-bots".into()],
             scopes: vec!["receipts:write".into()],
+            token_constraint: None,
             is_human: false,
             is_agent: true,
         }
@@ -1044,183 +1819,167 @@ mod tests {
             kind: ActorKind::Person,
             id: "alex".into(),
             path: "people/alex".into(),
+            user: Some("people/alex".into()),
+            client: None,
+            principal: "people/alex".into(),
             person: Some("people/alex".into()),
             role: Some("admin".into()),
+            groups: vec!["groups/admins".into(), "groups/household".into()],
+            client_groups: vec![],
             scopes: vec![],
+            token_constraint: None,
             is_human: true,
             is_agent: false,
         }
-    }
-
-    fn human_member() -> ActorContext {
-        ActorContext {
-            kind: ActorKind::Person,
-            id: "sam".into(),
-            path: "people/sam".into(),
-            person: Some("people/sam".into()),
-            role: Some("member".into()),
-            scopes: vec![],
-            is_human: true,
-            is_agent: false,
-        }
-    }
-
-    #[test]
-    fn evaluates_cel_allow_and_require_proposal_rules() {
-        let policy = CollectionPolicy {
-            read: Some(VerbPolicy {
-                allow: Some("actor.role == 'admin' || record.owner == actor.person || record.visibility == 'public'".into()),
-                require_proposal: None,
-            }),
-            create: Some(VerbPolicy {
-                allow: Some("actor.role in ['admin', 'member']".into()),
-                require_proposal: Some("actor.is_agent && input.total.amount > 100".into()),
-            }),
-            update: Some(VerbPolicy {
-                allow: None,
-                require_proposal: Some("actor.is_agent && changed_fields.contains('total')".into()),
-            }),
-            delete: Some(VerbPolicy {
-                allow: None,
-                require_proposal: Some("actor.is_agent".into()),
-            }),
-        };
-        policy.validate().unwrap();
-
-        let agent = agent_actor();
-        let admin = human_admin();
-        let member = human_member();
-
-        // Small receipt by agent -> Allow
-        let small = json!({"merchant": "Cafe", "total": {"amount": 12.50, "currency_code": "USD"}});
-        let d = evaluate_verb_policy(
-            Some(&policy),
-            RecordVerb::Create,
-            &PolicyEvalContext {
-                actor: &agent,
-                record: None,
-                input: Some(&small),
-                changed_fields: &[],
-            },
-        )
-        .unwrap();
-        assert_eq!(d, Decision::Allow);
-
-        // Large receipt by agent -> RequireProposal
-        let big = json!({"merchant": "Costco", "total": {"amount": 250.0, "currency_code": "USD"}});
-        let d = evaluate_verb_policy(
-            Some(&policy),
-            RecordVerb::Create,
-            &PolicyEvalContext {
-                actor: &agent,
-                record: None,
-                input: Some(&big),
-                changed_fields: &[],
-            },
-        )
-        .unwrap();
-        assert!(d.requires_proposal(), "{d:?}");
-
-        // Large receipt by direct human admin -> Allow (bypasses require_proposal)
-        let d = evaluate_verb_policy(
-            Some(&policy),
-            RecordVerb::Create,
-            &PolicyEvalContext {
-                actor: &admin,
-                record: None,
-                input: Some(&big),
-                changed_fields: &[],
-            },
-        )
-        .unwrap();
-        assert_eq!(d, Decision::Allow);
-
-        // Update touching `total` by agent -> RequireProposal; touching `notes` -> Allow
-        let changed_total = vec!["total".to_string()];
-        let changed_notes = vec!["notes".to_string()];
-        assert!(evaluate_verb_policy(
-            Some(&policy),
-            RecordVerb::Update,
-            &PolicyEvalContext {
-                actor: &agent,
-                record: Some(&big),
-                input: Some(&json!({"total": {"amount": 10}})),
-                changed_fields: &changed_total,
-            },
-        )
-        .unwrap()
-        .requires_proposal());
-        assert_eq!(
-            evaluate_verb_policy(
-                Some(&policy),
-                RecordVerb::Update,
-                &PolicyEvalContext {
-                    actor: &agent,
-                    record: Some(&big),
-                    input: Some(&json!({"notes": "ok"})),
-                    changed_fields: &changed_notes,
-                },
-            )
-            .unwrap(),
-            Decision::Allow
-        );
-
-        // Read rule: member cannot see Alex's private record, can see public record
-        let private_rec = json!({"owner": "people/alex", "visibility": "private"});
-        let public_rec = json!({"owner": "people/alex", "visibility": "public"});
-        assert!(evaluate_verb_policy(
-            Some(&policy),
-            RecordVerb::Read,
-            &PolicyEvalContext {
-                actor: &member,
-                record: Some(&private_rec),
-                input: None,
-                changed_fields: &[],
-            },
-        )
-        .unwrap()
-        .is_deny());
-        assert_eq!(
-            evaluate_verb_policy(
-                Some(&policy),
-                RecordVerb::Read,
-                &PolicyEvalContext {
-                    actor: &member,
-                    record: Some(&public_rec),
-                    input: None,
-                    changed_fields: &[],
-                },
-            )
-            .unwrap(),
-            Decision::Allow
-        );
     }
 
     #[test]
     fn scope_decision_lattice_handles_propose_read_write() {
-        let propose_scopes = vec!["receipts:propose".to_string()];
-        assert_eq!(
-            scope_decision_for_record(&propose_scopes, "receipts", RecordVerb::Read),
-            Decision::Allow
+        let scopes = vec!["receipts:propose".into(), "notes:read".into()];
+        assert!(scope_decision_for_record(&scopes, "receipts", RecordVerb::Read).is_allow());
+        assert!(
+            scope_decision_for_record(&scopes, "receipts", RecordVerb::Create).requires_proposal()
         );
-        assert!(scope_decision_for_record(&propose_scopes, "receipts", RecordVerb::Create)
-            .requires_proposal());
-        assert!(scope_decision_for_record(&propose_scopes, "notes", RecordVerb::Read).is_deny());
+        assert!(
+            scope_decision_for_record(&scopes, "receipts", RecordVerb::Delete).requires_proposal()
+        );
+        assert!(scope_decision_for_record(&scopes, "notes", RecordVerb::Read).is_allow());
+        assert!(scope_decision_for_record(&scopes, "notes", RecordVerb::Create).is_deny());
 
-        // Combine: Deny < RequireProposal < Allow
         assert!(Decision::Allow
-            .combine(Decision::require_proposal("rule"))
+            .combine(Decision::require_proposal("p"))
             .requires_proposal());
-        assert!(Decision::require_proposal("rule")
-            .combine(Decision::deny("no"))
+        assert!(Decision::require_proposal("p")
+            .combine(Decision::deny("d"))
             .is_deny());
+    }
+
+    #[test]
+    fn evaluates_cel_allow_deny_next_refs_and_field_policies() {
+        let policy = CollectionPolicy {
+            default_posture: Some(DefaultPosture::OwnerAndGrants),
+            read: Some(VerbPolicy {
+                allow: Some("is_owner(actor, record) || is_owner(actor, record.project)".into()),
+                deny: Some("actor.is_agent && record.confidential == true".into()),
+                require_proposal: None,
+            }),
+            create: Some(VerbPolicy {
+                allow: None,
+                deny: None,
+                require_proposal: Some("actor.is_agent && next.total.amount > 100".into()),
+            }),
+            update: Some(VerbPolicy {
+                allow: Some("is_owner(actor, record) && is_owner(actor, next)".into()),
+                deny: None,
+                require_proposal: None,
+            }),
+            delete: Some(VerbPolicy {
+                allow: None,
+                deny: None,
+                require_proposal: Some("actor.is_agent".into()),
+            }),
+            fields: BTreeMap::from([
+                (
+                    "ssn".into(),
+                    FieldPolicy {
+                        read: Some("actor.is_human".into()),
+                        write: Some("actor.is_human".into()),
+                        require_proposal: None,
+                    },
+                ),
+                (
+                    "status".into(),
+                    FieldPolicy {
+                        read: None,
+                        write: None,
+                        require_proposal: Some("actor.is_agent".into()),
+                    },
+                ),
+            ]),
+        };
+        policy.validate().unwrap();
+        let compiled = policy.compile().unwrap();
+
+        let agent = agent_actor();
+        let admin = human_admin();
+
+        // Reference traversal: record owned by sam, but its `project` is owned by alex!
+        let rec = json!({
+            "path": "tasks/t1",
+            "owner": "people/sam",
+            "project": "projects/p1",
+            "confidential": false,
+            "ssn": "123-45-6789",
+            "status": "draft"
+        });
+        let resolver = |path: &str| -> Option<Value> {
+            if path == "projects/p1" {
+                Some(json!({ "path": "projects/p1", "owner": "people/alex" }))
+            } else {
+                None
+            }
+        };
+        let ctx_agent = PolicyEvalContext {
+            actor: &agent,
+            record: Some(&rec),
+            next: None,
+            input: None,
+            changed_fields: &[],
+            ref_resolver: Some(&resolver),
+            grant_checker: None,
+        };
+        assert!(evaluate_compiled_verb_policy(&compiled, RecordVerb::Read, &ctx_agent, None).is_allow());
+
+        // Explicit `deny` overrides `allow`!
+        let conf_rec = json!({
+            "path": "tasks/t2",
+            "owner": "people/alex",
+            "confidential": true
+        });
+        let ctx_conf = PolicyEvalContext::simple(&agent, Some(&conf_rec), None, &[]);
+        assert!(evaluate_compiled_verb_policy(&compiled, RecordVerb::Read, &ctx_conf, None).is_deny());
+
+        // Field redaction strips `ssn` for agent, preserves for human!
+        let mut agent_view = rec.clone();
+        let redacted = redact_record_json(&compiled, &mut agent_view, &ctx_agent, None);
+        assert_eq!(redacted, vec!["ssn".to_string()]);
+        assert!(agent_view.get("ssn").is_none());
+
+        let ctx_admin = PolicyEvalContext::simple(&admin, Some(&rec), None, &[]);
+        let mut admin_view = rec.clone();
+        let redacted_admin = redact_record_json(&compiled, &mut admin_view, &ctx_admin, None);
+        assert!(redacted_admin.is_empty());
+        assert_eq!(admin_view["ssn"], "123-45-6789");
+
+        // Field write deny (`ssn`) & field require_proposal (`status`)
+        assert!(evaluate_compiled_field_writes(&compiled, &["ssn".into()], &ctx_agent, None).is_deny());
+        assert!(
+            evaluate_compiled_field_writes(&compiled, &["status".into()], &ctx_agent, None)
+                .requires_proposal()
+        );
+        assert!(evaluate_compiled_field_writes(&compiled, &["status".into()], &ctx_admin, None).is_allow());
+
+        // `next.*` catches owner reassignment on update!
+        let owned = json!({ "path": "tasks/t3", "owner": "people/alex" });
+        let reassigned = json!({ "path": "tasks/t3", "owner": "people/sam" });
+        let ctx_upd = PolicyEvalContext {
+            actor: &agent,
+            record: Some(&owned),
+            next: Some(&reassigned),
+            input: None,
+            changed_fields: &["owner".into()],
+            ref_resolver: None,
+            grant_checker: None,
+        };
+        assert!(evaluate_compiled_verb_policy(&compiled, RecordVerb::Update, &ctx_upd, None).is_deny());
     }
 
     #[test]
     fn rejects_invalid_roots_and_read_require_proposal() {
         let bad_root = CollectionPolicy {
             read: Some(VerbPolicy {
-                allow: Some("evil.field == 1".into()),
+                allow: Some("env.secret == \"x\"".into()),
+                deny: None,
                 require_proposal: None,
             }),
             ..Default::default()
@@ -1230,7 +1989,8 @@ mod tests {
         let bad_read_prop = CollectionPolicy {
             read: Some(VerbPolicy {
                 allow: None,
-                require_proposal: Some("actor.is_agent".into()),
+                deny: None,
+                require_proposal: Some("true".into()),
             }),
             ..Default::default()
         };

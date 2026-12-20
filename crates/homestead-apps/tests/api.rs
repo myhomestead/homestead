@@ -661,11 +661,22 @@ async fn members_share_one_set_of_records() {
         .await;
     assert_eq!(ids(&r), [json!("shared")]);
 
-    // One set of data for now: nothing belongs to just one person.
+    // Members can own private records (`people/maya`), cannot claim someone else's owner,
+    // and invalid owner prefixes are rejected with 400.
     let mut hers = costco();
     hers["owner"] = "people/maya".into();
     let r = hub
         .call("POST", "/v1/receipts", Some(&maya), &[], Some(hers))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let mut bad = costco();
+    bad["owner"] = "strangers/bob".into();
+    let r = hub
+        .call("POST", "/v1/receipts", Some(&maya), &[], Some(bad.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    let r = hub
+        .call("POST", "/v1/receipts", Some(&admin), &[], Some(bad))
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     let r = hub
@@ -895,10 +906,20 @@ async fn files_upload_and_download() {
     assert_eq!(res.headers()["content-disposition"], "attachment");
     assert_eq!(res.headers()["content-type"], "application/octet-stream");
 
-    // Files belong to the household too, for now.
+    // Private blobs owned by `people/alex` succeed and stay hidden from apps without a grant,
+    // while malformed owner prefixes return 400.
     let req = Request::builder()
         .method("POST")
         .uri("/v1/blobs?owner=people/alex")
+        .header("authorization", format!("Bearer {admin}"))
+        .header("content-type", "image/png")
+        .body(Body::from("x"))
+        .unwrap();
+    let res = hub.0.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/blobs?owner=invalid/alex")
         .header("authorization", format!("Bearer {admin}"))
         .header("content-type", "image/png")
         .body(Body::from("x"))
@@ -7233,6 +7254,7 @@ async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
         extensions: vec![],
         granted: vec![],
         person: None,
+        cel_constraint: None,
     };
     let err = AiService::generate(
         &shared.store,
@@ -7252,6 +7274,7 @@ async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
         extensions: vec![],
         granted: vec![],
         person: None,
+        cel_constraint: None,
     };
     let err = AiService::generate(
         &shared.store,
@@ -7272,6 +7295,7 @@ async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
         extensions: vec![],
         granted: vec![],
         person: None,
+        cel_constraint: None,
     };
     let err = AiService::generate(
         &shared.store,
@@ -7293,6 +7317,7 @@ async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
         extensions: vec![],
         granted: vec![],
         person: None,
+        cel_constraint: None,
     };
     let bad_mime = AiService::generate(
         &shared.store,
@@ -7342,6 +7367,7 @@ async fn ai_service_tier_routing_blobs_scopes_quotas_audit_and_steward() {
         extensions: vec![],
         granted: vec![],
         person: None,
+        cel_constraint: None,
     };
     // Cloud smart tier is strictly blocked (does NOT consume quota).
     let blocked = AiService::generate(

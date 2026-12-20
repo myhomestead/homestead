@@ -1511,6 +1511,7 @@ mod tests {
             extensions: vec![],
             granted: vec![],
             person: None,
+            cel_constraint: None,
         };
         (store, admin, member, agent)
     }
@@ -1666,6 +1667,7 @@ mod tests {
             extensions: vec![],
             granted: vec![],
             person: Some(("sam".into(), Role::Member)),
+            cel_constraint: None,
         };
         let actor_sam = store.actor_context(&agent_for_sam).unwrap();
         let (prop, _) = store
@@ -1764,6 +1766,7 @@ mod tests {
             extensions: vec![],
             granted: vec![],
             person: Some(("sam".into(), Role::Member)),
+            cel_constraint: None,
         };
         let actor_sam = store.actor_context(&agent_for_sam).unwrap();
         let mixed = store
@@ -1838,6 +1841,7 @@ mod tests {
                     policy: Some(CollectionPolicy {
                         create: Some(VerbPolicy {
                             allow: Some("actor.role == \"admin\"".into()),
+                            deny: None,
                             require_proposal: None,
                         }),
                         ..Default::default()

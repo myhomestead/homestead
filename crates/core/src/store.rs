@@ -8,9 +8,9 @@
 //! - `links`: typed relationships between resources, such as
 //!   `receipts/rc1 —paid_by→ transactions/tx1`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -187,6 +187,10 @@ pub struct Store {
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
     /// In-memory cache of cloud AI secrets (also used for `open_in_memory`).
     pub(crate) ai_secrets: Mutex<crate::ai::AiSecrets>,
+    /// In-memory cache of transitive group membership (`subject` -> sorted `groups/{id}`).
+    pub(crate) group_cache: Mutex<HashMap<String, Vec<String>>>,
+    /// In-memory cache of compiled collection CEL policies (`collection` -> compiled AST).
+    pub(crate) policy_cache: Mutex<HashMap<String, Arc<crate::policy::CompiledCollectionPolicy>>>,
 }
 
 
@@ -220,6 +224,11 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::search::SCHEMA)?;
     conn.execute_batch(crate::operations::SCHEMA)?;
     conn.execute_batch(crate::proposals::SCHEMA)?;
+    conn.execute_batch(crate::groups::SCHEMA)?;
+    conn.execute_batch(crate::grants::SCHEMA)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS records_by_coll_owner ON records (collection, owner);",
+    )?;
     for (table, column, decl) in [
         ("records", "created_by", "TEXT"),
         ("changes", "person", "TEXT"),
@@ -227,11 +236,14 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("agent_connections", "blobs_read", "INTEGER NOT NULL DEFAULT 0"),
         ("agent_connections", "include_builder", "INTEGER NOT NULL DEFAULT 1"),
         ("tokens", "connection", "TEXT"),
+        ("tokens", "cel_constraint", "TEXT"),
+        ("tokens", "scopes_override", "TEXT"),
         ("collections", "policy", "TEXT"),
         ("apps", "client_kind", "TEXT NOT NULL DEFAULT 'app'"),
     ] {
         add_column(conn, table, column, decl)?;
     }
+    crate::groups::backfill_people_groups_conn(conn)?;
     crate::search::backfill_if_empty_conn(conn)?;
     Ok(())
 }
@@ -311,6 +323,8 @@ impl Store {
             ephemeral_apps,
             ai_secret_path,
             ai_secrets: Mutex::new(initial_secrets),
+            group_cache: Mutex::new(HashMap::new()),
+            policy_cache: Mutex::new(HashMap::new()),
         };
         if !ephemeral_apps {
             store.ensure_apps_on_disk()?;
@@ -449,6 +463,46 @@ impl Store {
         self.conn.lock().expect("store lock poisoned")
     }
 
+    /// Returns the cached compiled policy AST for `collection`, compiling on first miss.
+    pub(crate) fn compiled_policy(
+        &self,
+        collection: &str,
+    ) -> Result<Option<Arc<crate::policy::CompiledCollectionPolicy>>> {
+        if let Some(cached) = self
+            .policy_cache
+            .lock()
+            .expect("policy_cache lock")
+            .get(collection)
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
+        let coll = match self.collection(collection) {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let Some(policy) = coll.policy.as_ref() else {
+            return Ok(None);
+        };
+        let compiled = Arc::new(policy.compile()?);
+        self.policy_cache
+            .lock()
+            .expect("policy_cache lock")
+            .insert(collection.to_string(), Arc::clone(&compiled));
+        Ok(Some(compiled))
+    }
+
+    /// Invalidates cached compiled policy ASTs (one collection, or all if `None`).
+    pub(crate) fn invalidate_policy_cache(&self, collection: Option<&str>) {
+        let mut cache = self.policy_cache.lock().expect("policy_cache lock");
+        match collection {
+            Some(name) => {
+                cache.remove(name);
+            }
+            None => cache.clear(),
+        }
+    }
+
     /// Lists all collections: built-in `people` first, followed by registered
     /// custom collections in alphabetical order.
     pub fn collections(&self) -> Result<Vec<Collection>> {
@@ -552,6 +606,9 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        for coll in &normalized {
+            self.invalidate_policy_cache(Some(&coll.name));
+        }
         Ok(normalized)
     }
 
@@ -609,6 +666,7 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        self.invalidate_policy_cache(Some(&updated.name));
         Ok(updated)
     }
 
@@ -690,9 +748,11 @@ impl Store {
             params![name],
         )?;
         tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
+        crate::grants::delete_grants_for_collection_conn(&tx, name)?;
         crate::search::remove_collection_conn(&tx, name)?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
         tx.commit()?;
+        self.invalidate_policy_cache(Some(name));
         Ok(())
     }
 
@@ -772,6 +832,9 @@ impl Store {
         )?;
         log_change(&tx, &res, "create", actor, person, None)?;
         tx.commit()?;
+        if res.collection == "people" {
+            self.invalidate_group_cache();
+        }
         Ok(res)
     }
 
@@ -784,7 +847,7 @@ impl Store {
     }
 
     pub fn list(&self, collection: &str, params: &ListParams) -> Result<ListResult> {
-        let coll_spec = self.collection(collection)?;
+        self.collection(collection)?;
         let page_size = match params.max_page_size {
             None | Some(0) => DEFAULT_PAGE_SIZE,
             Some(n) if n < 0 => return Err(Error::invalid("max_page_size must not be negative")),
@@ -796,6 +859,7 @@ impl Store {
             Some(t) => decode_token(t)?,
         };
 
+        let compiled_policy = self.compiled_policy(collection)?;
         let conn = self.conn();
         let cols = RecordColumns;
 
@@ -807,7 +871,7 @@ impl Store {
         if !params.show_deleted {
             sql.push_str(" AND delete_time IS NULL");
         }
-        let policy_actor = match &params.visibility {
+        let policy_filter = match &params.visibility {
             crate::access::VisibilityFilter::All => None,
             crate::access::VisibilityFilter::None => {
                 return Ok(ListResult {
@@ -815,9 +879,55 @@ impl Store {
                     next_page_token: None,
                 });
             }
-            crate::access::VisibilityFilter::FilterPolicy(actor) => Some(actor),
+            crate::access::VisibilityFilter::FilterPolicy {
+                actor,
+                admin_unrestricted,
+                pushdown_owners,
+                grant_subjects,
+            } => Some((actor.as_ref(), *admin_unrestricted, pushdown_owners, grant_subjects)),
         };
-        if let Some(owners) = &params.owners {
+
+        // Side-channel protection: reject `?filter=` referencing a field the caller cannot statically read.
+        if let (Some((actor, _, _, _)), Some(compiled), Some(f)) = (
+            policy_filter,
+            compiled_policy.as_deref(),
+            params.filter.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            if !compiled.fields.is_empty() {
+                let redacted = crate::policy::static_redacted_fields(compiled, actor);
+                if crate::policy::filter_references_any_field(f, &redacted).is_some() {
+                    return Err(Error::PermissionDenied(
+                        "cannot filter on a field restricted by read policy".into(),
+                    ));
+                }
+            }
+        }
+
+        if let Some((_, _, Some(pushdown_owners), grant_subjects)) = policy_filter {
+            let has_grants = crate::grants::has_any_grants_for_collection_conn(&conn, collection)?;
+            if pushdown_owners.is_empty() && (!has_grants || grant_subjects.is_empty()) {
+                return Ok(ListResult {
+                    results: Vec::new(),
+                    next_page_token: None,
+                });
+            }
+            let mut clauses: Vec<String> = Vec::new();
+            if !pushdown_owners.is_empty() {
+                let marks = vec!["?"; pushdown_owners.len()].join(", ");
+                clauses.push(format!("owner IN ({marks})"));
+                values.extend(pushdown_owners.iter().cloned().map(SqlValue::Text));
+            }
+            if has_grants && !grant_subjects.is_empty() {
+                let smarks = vec!["?"; grant_subjects.len()].join(", ");
+                let now = timefmt::now();
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM grants g WHERE g.effect IN ('allow', 'require_proposal') AND (g.expire_time IS NULL OR g.expire_time > ?) AND g.subject IN ({smarks}) AND (g.resource = (records.collection || '/' || records.id) OR g.resource = records.collection OR g.resource = '*'))"
+                ));
+                values.push(SqlValue::Text(now));
+                values.extend(grant_subjects.iter().cloned().map(SqlValue::Text));
+            }
+            sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+        } else if let Some(owners) = &params.owners {
             if owners.is_empty() {
                 return Ok(ListResult {
                     results: Vec::new(),
@@ -852,27 +962,54 @@ impl Store {
             order_clause(params.order_by.as_deref(), &cols)?
         ));
 
-        if let Some(actor) = policy_actor {
+        if let Some((actor, admin_unrestricted, _, _)) = policy_filter {
             let mut stmt = conn.prepare(&sql)?;
             let mapped = stmt.query_map(params_from_iter(values), row_to_resource)?;
             let mut results = Vec::with_capacity((page_size + 1) as usize);
             let mut skipped: i64 = 0;
             let mut has_more = false;
+            let search_tokens: Option<Vec<String>> = params
+                .search
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|q| {
+                    q.split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                });
             for item in mapped {
-                let rec = item??;
-                let rec_json = rec.to_json();
-                let decision = crate::policy::evaluate_verb_policy(
-                    coll_spec.policy.as_ref(),
-                    crate::access::RecordVerb::Read,
-                    &crate::policy::PolicyEvalContext {
-                        actor,
-                        record: Some(&rec_json),
-                        input: None,
-                        changed_fields: &[],
-                    },
+                let mut rec = item??;
+                let (allowed, grant_allowed_fields) = crate::access::eval_list_row_read_conn(
+                    &conn,
+                    actor,
+                    admin_unrestricted,
+                    collection,
+                    compiled_policy.as_deref(),
+                    &rec,
                 )?;
-                if !decision.is_allow() {
+                if !allowed {
                     continue;
+                }
+                let redacted_any = crate::access::redact_resource_in_place_conn(
+                    &conn,
+                    actor,
+                    compiled_policy.as_deref(),
+                    grant_allowed_fields.as_ref(),
+                    &mut rec,
+                );
+                if redacted_any {
+                    if let Some(tokens) = &search_tokens {
+                        let hay = format!(
+                            "{} {}",
+                            crate::search::extract_title(&rec.id, &rec.data),
+                            crate::search::extract_body(&rec.data)
+                        )
+                        .to_ascii_lowercase();
+                        if !tokens.iter().all(|t| hay.contains(t.as_str())) {
+                            continue;
+                        }
+                    }
                 }
                 if skipped < offset {
                     skipped += 1;
@@ -993,6 +1130,9 @@ impl Store {
         )?;
         log_change(&tx, &updated, "update", actor, person, Some(&patch))?;
         tx.commit()?;
+        if updated.collection == "people" {
+            self.invalidate_group_cache();
+        }
         Ok(updated)
     }
 
@@ -1102,6 +1242,9 @@ impl Store {
             None,
         )?;
         tx.commit()?;
+        if updated.collection == "people" {
+            self.invalidate_group_cache();
+        }
         Ok(updated)
     }
 
@@ -1662,6 +1805,14 @@ fn log_change(
     )?;
     sync_fts_conn(conn, res)?;
     crate::search::sync_record_conn(conn, res)?;
+    if res.collection == "people" {
+        let role = if res.delete_time.is_some() {
+            None
+        } else {
+            res.data.get("role").and_then(Value::as_str)
+        };
+        crate::groups::sync_person_role_groups_conn(conn, &res.id, role)?;
+    }
     Ok(())
 }
 

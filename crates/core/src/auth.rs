@@ -205,6 +205,8 @@ pub enum Principal {
         person: Option<(String, Role)>,
         /// People who let this app see their personal records too.
         granted: Vec<String>,
+        /// Optional CEL constraint attached to an attenuated or constrained token.
+        cel_constraint: Option<String>,
     },
     /// A guest viewing one shared page. Can only use that share.
     Share {
@@ -291,30 +293,53 @@ impl Principal {
             Principal::Person {
                 role: Role::Member,
                 id,
-            } => Some(vec!["household".into(), format!("people/{id}")]),
+            } => Some(vec![
+                "household".into(),
+                "groups/household".into(),
+                format!("people/{id}"),
+            ]),
             Principal::Person {
                 role: Role::Guest, ..
             } => Some(Vec::new()),
             Principal::App {
+                id,
                 person: None,
                 granted,
                 ..
             } => Some(
-                std::iter::once("household".to_string())
+                ["household".to_string(), "groups/household".to_string(), format!("apps/{id}")]
+                    .into_iter()
                     .chain(granted.iter().map(|g| format!("people/{g}")))
                     .collect(),
             ),
             Principal::App {
-                person: Some((p, _)),
+                person: Some((p, Role::Admin)),
                 ..
-            } => Some(vec!["household".into(), format!("people/{p}")]),
+            } => Some(vec![
+                "household".into(),
+                "groups/household".into(),
+                format!("people/{p}"),
+            ]),
+            Principal::App {
+                person: Some((p, Role::Member)),
+                ..
+            } => Some(vec![
+                "household".into(),
+                "groups/household".into(),
+                format!("people/{p}"),
+            ]),
+            Principal::App {
+                person: Some((_, Role::Guest)),
+                ..
+            } => Some(Vec::new()),
             Principal::Share { .. } => Some(Vec::new()),
         }
     }
 
     pub fn can_see_owner(&self, owner: &str) -> bool {
+        let canon = crate::schema::canonical_owner(owner);
         self.visible_owners()
-            .is_none_or(|o| o.iter().any(|x| x == owner))
+            .is_none_or(|o| o.iter().any(|x| crate::schema::canonical_owner(x) == canon))
     }
 
     /// Fails unless this caller may do `access` on a record with `owner`.
@@ -580,12 +605,160 @@ pub struct IssuedToken {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expire_time: Option<String>,
     pub principal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cel_constraint: Option<String>,
+}
+
+/// Options for minting an app token with optional expiry, scope subset, or CEL constraint.
+#[derive(Debug, Clone, Default)]
+pub struct IssueTokenOptions {
+    pub scopes: Option<Vec<String>>,
+    pub ttl_seconds: Option<i64>,
+    pub expire_time: Option<String>,
+    pub cel_constraint: Option<String>,
+}
+
+/// Checks whether `candidate` scope is strictly covered by at least one scope in `parent_scopes`.
+pub fn scope_is_covered_by(candidate: &str, parent_scopes: &[String]) -> bool {
+    let Some((c_coll, c_level)) = candidate.split_once(':') else {
+        return false;
+    };
+    parent_scopes.iter().any(|p| {
+        if p == candidate {
+            return true;
+        }
+        let Some((p_coll, p_level)) = p.split_once(':') else {
+            return false;
+        };
+        // Explicit capability scopes (ai:*, grants:*, groups:*, invites:*) never match wildcards.
+        if matches!(c_coll, "ai" | "grants" | "groups" | "invites") {
+            return p_coll == c_coll
+                && (p_level == c_level || (c_coll == "groups" && p_level == "write" && c_level == "read"));
+        }
+        if c_coll == "blobs" || c_coll == "schema" || c_coll == "sandboxes" {
+            if p_coll != c_coll {
+                return false;
+            }
+            return level_implies(p_level, c_level);
+        }
+        let coll_ok = p_coll == "*" || p_coll == c_coll;
+        coll_ok && level_implies(p_level, c_level)
+    })
+}
+
+fn level_implies(parent: &str, child: &str) -> bool {
+    if parent == child {
+        return true;
+    }
+    match parent {
+        "write" => matches!(
+            child,
+            "write" | "extend" | "propose" | "read" | "read_referenced" | "write_referenced"
+        ),
+        "extend" => matches!(child, "extend" | "propose" | "read"),
+        "propose" => matches!(child, "propose" | "read"),
+        "write_referenced" => matches!(child, "write_referenced" | "read_referenced"),
+        _ => false,
+    }
+}
+
+fn resolve_token_expiry(
+    ttl_seconds: Option<i64>,
+    expire_time: Option<&str>,
+    parent_expire: Option<&str>,
+) -> Result<Option<String>> {
+    if ttl_seconds.is_some() && expire_time.is_some() {
+        return Err(Error::invalid(
+            "specify either ttl_seconds or expire_time, not both",
+        ));
+    }
+    let requested = if let Some(ttl) = ttl_seconds {
+        if ttl <= 0 {
+            return Err(Error::invalid("ttl_seconds must be positive"));
+        }
+        Some(timefmt::after(ttl.min(365 * 24 * 3600)))
+    } else if let Some(raw) = expire_time.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = timefmt::normalize(raw)?;
+        if norm.as_str() <= timefmt::now().as_str() {
+            return Err(Error::invalid("expire_time must be in the future"));
+        }
+        Some(norm)
+    } else {
+        None
+    };
+
+    match (requested, parent_expire) {
+        (Some(req), Some(parent)) => {
+            if req.as_str() > parent {
+                Ok(Some(parent.to_string()))
+            } else {
+                Ok(Some(req))
+            }
+        }
+        (Some(req), None) => Ok(Some(req)),
+        (None, Some(parent)) => Ok(Some(parent.to_string())),
+        (None, None) => Ok(None),
+    }
 }
 
 fn person_id(path: &str) -> Result<&str> {
     path.strip_prefix("people/")
         .filter(|id| ids::validate(id).is_ok())
         .ok_or_else(|| Error::invalid(format!("\"{path}\" is not a person path like people/june")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn issue_with_constraints(
+    conn: &Connection,
+    kind: &str,
+    principal: &str,
+    expire_time: Option<String>,
+    device_name: Option<&str>,
+    invite: Option<&str>,
+    scopes_override: Option<Vec<String>>,
+    cel_constraint: Option<String>,
+) -> Result<IssuedToken> {
+    let (prefix, letter) = match kind {
+        "session" => ("ss", 's'),
+        "device" => ("dv", 'd'),
+        "app" => ("ak", 'a'),
+        "page" => ("pg", 'p'),
+        "share" => ("sv", 'v'),
+        "agent" => ("at", 'o'),
+        "attenuated" => ("an", 't'),
+        _ => return Err(Error::Internal(format!("unknown token kind {kind}"))),
+    };
+    let secret = new_secret(letter);
+    let scopes_json = scopes_override
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| Error::Internal(format!("can't serialize scopes_override: {e}")))?;
+    conn.execute(
+        "INSERT INTO tokens (id, hash, kind, principal, device_name, invite, create_time, expire_time, cel_constraint, scopes_override)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            ids::generate(prefix),
+            hash_secret(&secret),
+            kind,
+            principal,
+            device_name,
+            invite,
+            timefmt::now(),
+            expire_time,
+            cel_constraint,
+            scopes_json
+        ],
+    )?;
+    Ok(IssuedToken {
+        token: secret,
+        expire_time,
+        principal: principal.to_string(),
+        scopes: scopes_override,
+        cel_constraint,
+    })
 }
 
 fn issue(
@@ -596,36 +769,16 @@ fn issue(
     device_name: Option<&str>,
     invite: Option<&str>,
 ) -> Result<IssuedToken> {
-    let (prefix, letter) = match kind {
-        "session" => ("ss", 's'),
-        "device" => ("dv", 'd'),
-        "app" => ("ak", 'a'),
-        "page" => ("pg", 'p'),
-        "share" => ("sv", 'v'),
-        "agent" => ("at", 'o'),
-        _ => return Err(Error::Internal(format!("unknown token kind {kind}"))),
-    };
-    let secret = new_secret(letter);
-    let expire_time = ttl.map(timefmt::after);
-    conn.execute(
-        "INSERT INTO tokens (id, hash, kind, principal, device_name, invite, create_time, expire_time)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            ids::generate(prefix),
-            hash_secret(&secret),
-            kind,
-            principal,
-            device_name,
-            invite,
-            timefmt::now(),
-            expire_time
-        ],
-    )?;
-    Ok(IssuedToken {
-        token: secret,
-        expire_time,
-        principal: principal.to_string(),
-    })
+    issue_with_constraints(
+        conn,
+        kind,
+        principal,
+        ttl.map(timefmt::after),
+        device_name,
+        invite,
+        None,
+        None,
+    )
 }
 
 /// Issues a token of `kind` for `principal`, for other modules.
@@ -725,25 +878,65 @@ impl Store {
     pub fn authenticate(&self, token: &str) -> Result<Principal> {
         let unauthenticated = || Error::Unauthenticated("sign in again".into());
         let conn = self.conn();
-        let row: Option<(String, String, String, Option<String>)> = conn
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = conn
             .query_row(
-                "SELECT id, kind, principal, expire_time FROM tokens
+                "SELECT id, kind, principal, expire_time, cel_constraint, scopes_override FROM tokens
                  WHERE hash = ?1 AND revoke_time IS NULL",
                 params![hash_secret(token)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let (id, kind, principal, expire_time) = row.ok_or_else(unauthenticated)?;
+        let (id, kind, principal, expire_time, cel_constraint, scopes_override) =
+            row.ok_or_else(unauthenticated)?;
         let now = timefmt::now();
         if expire_time.as_deref().is_some_and(|t| t <= now.as_str()) {
             return Err(unauthenticated());
         }
+        let parsed_override: Option<Vec<String>> = match scopes_override {
+            Some(raw) => Some(
+                serde_json::from_str(&raw).map_err(|e| Error::Internal(e.to_string()))?,
+            ),
+            None => None,
+        };
 
         let resolved = if let Some(person) = principal.strip_prefix("people/") {
             let role = person_role(&conn, person)?.ok_or_else(unauthenticated)?;
-            Principal::Person {
-                id: person.to_string(),
-                role,
+            if parsed_override.is_some() || cel_constraint.is_some() {
+                let effective_scopes = parsed_override.unwrap_or_else(|| match role {
+                    Role::Admin => vec!["*:write".into(), "blobs:write".into(), "schema:write".into()],
+                    Role::Member => vec!["*:write".into(), "blobs:write".into(), "schema:read".into()],
+                    Role::Guest => Vec::new(),
+                });
+                Principal::App {
+                    id: format!("token-{id}"),
+                    scopes: effective_scopes,
+                    extensions: Vec::new(),
+                    person: Some((person.to_string(), role)),
+                    granted: Vec::new(),
+                    cel_constraint,
+                }
+            } else {
+                Principal::Person {
+                    id: person.to_string(),
+                    role,
+                }
             }
         } else if let Some(app) = principal.strip_prefix("apps/") {
             let (app, person) = match app.split_once('@') {
@@ -765,10 +958,19 @@ impl Store {
                 }
                 None => None,
             };
-            let mut scopes: Vec<String> =
+            let mut app_scopes: Vec<String> =
                 serde_json::from_str(&scopes).map_err(|e| Error::Internal(e.to_string()))?;
             // An agent may have been allowed to read some real data, for now.
-            scopes.extend(crate::oauth::temporary_scopes(&conn, app)?);
+            app_scopes.extend(crate::oauth::temporary_scopes(&conn, app)?);
+            // Intersect any token-level scope attenuation against the app's live scopes so
+            // revoking an app scope immediately restricts attenuated tokens too.
+            let scopes = match parsed_override {
+                Some(over) => over
+                    .into_iter()
+                    .filter(|s| scope_is_covered_by(s, &app_scopes))
+                    .collect(),
+                None => app_scopes,
+            };
             Principal::App {
                 id: app.to_string(),
                 scopes,
@@ -776,6 +978,7 @@ impl Store {
                     .map_err(|e| Error::Internal(e.to_string()))?,
                 person,
                 granted: grants_for(&conn, app)?,
+                cel_constraint,
             }
         } else if let Some(rest) = principal.strip_prefix("shares/") {
             let (share, person) = rest.split_once('@').ok_or_else(unauthenticated)?;
@@ -1045,8 +1248,170 @@ impl Store {
 
     /// Issues a new token for an app. It's shown once.
     pub fn issue_app_token(&self, id: &str) -> Result<IssuedToken> {
-        self.app(id)?;
-        issue(&self.conn(), "app", &format!("apps/{id}"), None, None, None)
+        self.issue_app_token_with_options(id, IssueTokenOptions::default())
+    }
+
+    /// Issues an app token with optional expiry, scope subset, and CEL constraint.
+    pub fn issue_app_token_with_options(
+        &self,
+        id: &str,
+        opts: IssueTokenOptions,
+    ) -> Result<IssuedToken> {
+        let app = self.app(id)?;
+        let scopes_override = match opts.scopes {
+            Some(req) => {
+                validate_scopes(&req)?;
+                for s in &req {
+                    if !scope_is_covered_by(s, &app.scopes) {
+                        return Err(Error::PermissionDenied(format!(
+                            "requested scope \"{s}\" exceeds apps/{id} scopes"
+                        )));
+                    }
+                }
+                Some(req)
+            }
+            None => None,
+        };
+        let cel_constraint = match opts
+            .cel_constraint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(expr) => {
+                crate::policy::validate_policy_expr(expr, crate::access::RecordVerb::Update)?;
+                Some(expr.to_string())
+            }
+            None => None,
+        };
+        let expire_time = resolve_token_expiry(opts.ttl_seconds, opts.expire_time.as_deref(), None)?;
+        issue_with_constraints(
+            &self.conn(),
+            "app",
+            &format!("apps/{id}"),
+            expire_time,
+            None,
+            None,
+            scopes_override,
+            cel_constraint,
+        )
+    }
+
+    /// Mints a strictly attenuated child token from the caller's current bearer token.
+    /// Scopes must be a subset of the parent's effective scopes, expiry cannot outlive the
+    /// parent token, and `cel_constraint` is monotonically AND-ed with any parent constraint.
+    pub fn attenuate_token(
+        &self,
+        parent_token: &str,
+        who: &Principal,
+        opts: IssueTokenOptions,
+    ) -> Result<IssuedToken> {
+        if matches!(who, Principal::Share { .. }) {
+            return Err(Error::PermissionDenied(
+                "shared page tokens cannot be attenuated".into(),
+            ));
+        }
+        let parent_row: Option<(String, Option<String>, Option<String>)> = self
+            .conn()
+            .query_row(
+                "SELECT principal, expire_time, cel_constraint FROM tokens
+                 WHERE hash = ?1 AND revoke_time IS NULL",
+                params![hash_secret(parent_token)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (parent_principal, parent_expire, parent_cel) = parent_row
+            .ok_or_else(|| Error::Unauthenticated("caller token not found or revoked".into()))?;
+
+        let scopes_override = match (who, opts.scopes) {
+            (Principal::App { scopes: parent_scopes, .. }, Some(req)) => {
+                validate_scopes(&req)?;
+                for s in &req {
+                    if !scope_is_covered_by(s, parent_scopes) {
+                        return Err(Error::PermissionDenied(format!(
+                            "cannot attenuate: requested scope \"{s}\" exceeds caller scopes"
+                        )));
+                    }
+                }
+                Some(req)
+            }
+            (Principal::App { scopes: parent_scopes, .. }, None) => Some(parent_scopes.clone()),
+            (Principal::Person { role, .. }, Some(req)) => {
+                validate_scopes(&req)?;
+                let ceiling: Vec<String> = match role {
+                    Role::Admin => vec![
+                        "*:write".into(),
+                        "blobs:write".into(),
+                        "schema:write".into(),
+                        "grants:manage".into(),
+                        "groups:write".into(),
+                        "invites:create_guest".into(),
+                        "ai:use".into(),
+                        "ai:vision".into(),
+                    ],
+                    Role::Member => vec!["*:write".into(), "blobs:write".into(), "schema:read".into(), "groups:read".into()],
+                    Role::Guest => Vec::new(),
+                };
+                for s in &req {
+                    if matches!(role, Role::Member) && s == "people:write" {
+                        return Err(Error::PermissionDenied(
+                            "members cannot attenuate a token with people:write".into(),
+                        ));
+                    }
+                    if !scope_is_covered_by(s, &ceiling) {
+                        return Err(Error::PermissionDenied(format!(
+                            "cannot attenuate: requested scope \"{s}\" exceeds caller permissions"
+                        )));
+                    }
+                }
+                Some(req)
+            }
+            (Principal::Person { role, .. }, None) => {
+                let default_scopes = match role {
+                    Role::Admin => vec!["*:write".into(), "blobs:write".into(), "schema:write".into()],
+                    Role::Member => vec!["*:write".into(), "blobs:write".into(), "schema:read".into()],
+                    Role::Guest => Vec::new(),
+                };
+                Some(default_scopes)
+            }
+            (Principal::Share { .. }, _) => unreachable!(),
+        };
+
+        let new_cel = match opts
+            .cel_constraint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(expr) => {
+                crate::policy::validate_policy_expr(expr, crate::access::RecordVerb::Update)?;
+                Some(expr.to_string())
+            }
+            None => None,
+        };
+        let combined_cel = match (parent_cel, new_cel) {
+            (Some(p), Some(c)) => Some(format!("({p}) && ({c})")),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+
+        let expire_time = resolve_token_expiry(
+            opts.ttl_seconds.or(if opts.expire_time.is_none() { Some(3600) } else { None }),
+            opts.expire_time.as_deref(),
+            parent_expire.as_deref(),
+        )?;
+
+        issue_with_constraints(
+            &self.conn(),
+            "attenuated",
+            &parent_principal,
+            expire_time,
+            None,
+            None,
+            scopes_override,
+            combined_cel,
+        )
     }
 
     /// Issues a short-lived token for an app (e.g. a single local harness run or

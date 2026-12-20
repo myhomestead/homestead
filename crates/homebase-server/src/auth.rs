@@ -1964,7 +1964,8 @@ pub async fn app_method(
             ok_json(json!({"records_cleaned": stripped}))
         }
         Some((id, "issueToken")) => {
-            let token = hub.store.issue_app_token(id)?;
+            let opts = crate::permissions::parse_issue_token_options(&body)?;
+            let token = hub.store.issue_app_token_with_options(id, opts)?;
             hub.store
                 .log_auth(&who.path(), "app.token_issue", &format!("apps/{id}"))?;
             ok_json(token)
