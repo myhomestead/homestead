@@ -15,7 +15,7 @@
 // outbox (IndexedDB in browsers, in-memory fallback otherwise) plus service
 // worker registration so apps stay usable offline and sync on reconnect.
 //
-// The calls expose Homebase AEP records, blobs, links, AI, automation, and app surfaces.
+// The calls expose Homestead AEP records, blobs, links, AI, and automation APIs.
 
 const TOKEN_KEY = "homestead_token";
 const OFFLINE_ID_PREFIX = "off_";
@@ -3051,7 +3051,7 @@ function buildClientCore({
       },
       unlink: (id) => request("DELETE", `auth/identities/${encodeURIComponent(String(id || ""))}`),
     },
-    startDeviceFlow: async ({ client_id = "homebase-sdk", client_name, scopes, scope, ttl_seconds } = {}) => {
+    startDeviceFlow: async ({ client_id = "homestead-sdk", client_name, scopes, scope, ttl_seconds } = {}) => {
       const payload = { client_id };
       if (client_name) payload.client_name = client_name;
       if (Array.isArray(scopes) && scopes.length > 0) payload.scopes = scopes;
@@ -3068,7 +3068,7 @@ function buildClientCore({
       }
       return data;
     },
-    pollDeviceToken: async ({ device_code, client_id = "homebase-sdk", interval = 2, timeoutMs = 600_000, signal } = {}) => {
+    pollDeviceToken: async ({ device_code, client_id = "homestead-sdk", interval = 2, timeoutMs = 600_000, signal } = {}) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         if (signal && signal.aborted) {

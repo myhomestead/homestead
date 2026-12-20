@@ -2,7 +2,7 @@
 //!
 //! Flow:
 //! 1. Agent calls `POST /oauth/device/authorize` with `client_id`, optional `client_name`,
-//!    `scope` (space/comma-separated Homebase scopes), and optional `ttl_seconds`.
+//!    `scope` (space/comma-separated Homestead scopes), and optional `ttl_seconds`.
 //! 2. Server returns `{ device_code, user_code, verification_uri, verification_uri_complete,
 //!    expires_in, interval }`.
 //! 3. Human opens `verification_uri` in the Console, reviews/narrows the scopes, sets TTL and

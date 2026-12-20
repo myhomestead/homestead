@@ -5,54 +5,54 @@ use std::path::PathBuf;
 use client::{load_config, save_config, Client, Config};
 use serde_json::{json, Value};
 
-const HELP: &str = "homebase: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
+const HELP: &str = "homestead: single-binary AI-native AEP backend (SQLite + Data UI + OpenAPI + MCP + AI)
 
 Server & Auth:
-  homebase serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
-  homebase superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
-  homebase superuser upsert --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
-  homebase superuser list [--dir <path>] [--db <path>] [--json]
-  homebase superuser delete <email-or-id> [--dir <path>] [--db <path>]
-  homebase status [--json]
-  homebase login --hub <url> (--token <token> | --email <email> --password <pw> [--user] | --device [--scopes <s1,s2>] [--name <label>] [--ttl <secs>])
-  homebase mcp
+  homestead serve [--dir <path>] [--db <path>] [--listen <addr>] [--origin <url>] [--port <n>] [--open]
+  homestead superuser create --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
+  homestead superuser upsert --email <email> --password <pw> [--name <display_name>] [--dir <path>] [--db <path>]
+  homestead superuser list [--dir <path>] [--db <path>] [--json]
+  homestead superuser delete <email-or-id> [--dir <path>] [--db <path>]
+  homestead status [--json]
+  homestead login --hub <url> (--token <token> | --email <email> --password <pw> [--user] | --device [--scopes <s1,s2>] [--name <label>] [--ttl <secs>])
+  homestead mcp
 
 Collections & Data:
-  homebase collections [--json]
-  homebase collection create <name> --fields <json> [--type-name <singular>] [--prefix <xx>] [--description <text>]
-  homebase collection update <name> [--fields <json>] [--type-name <singular>] [--description <text>]
-  homebase collection delete <name> [--force]
-  homebase query <collection> [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
-  homebase search <query> [--collection <name>] [--limit <n>] [--json]
+  homestead collections [--json]
+  homestead collection create <name> --fields <json> [--type-name <singular>] [--prefix <xx>] [--description <text>]
+  homestead collection update <name> [--fields <json>] [--type-name <singular>] [--description <text>]
+  homestead collection delete <name> [--force]
+  homestead query <collection> [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
+  homestead search <query> [--collection <name>] [--limit <n>] [--json]
 
 Client SDK & OpenAPI:
-  homebase typegen [--out <file>]
-  homebase openapi [--out <file>]
-  homebase token create <id> [--name <display_name>] [--kind app|agent] --scopes <s1,s2>
-  homebase token undo <id> [--since <iso>]
+  homestead typegen [--out <file>]
+  homestead openapi [--out <file>]
+  homestead token create <id> [--name <display_name>] [--kind app|agent] --scopes <s1,s2>
+  homestead token undo <id> [--since <iso>]
 
 Lifecycle Hooks, Actions & Workers:
-  homebase worker create [<id>] [--name <display_name>] [--description <text>]
-  homebase worker list [--json]
-  homebase worker rotate-token <id>
-  homebase worker delete <id>
-  homebase hook create --collection <name> --event <ev> (--worker <id> | --url <url>) [--id <id>] [--priority <n>] [--secret <sec>] [--filter-cel <cel>] [--failure-policy fail_closed|fail_open] [--token-mode none|scoped|delegated_actor] [--scopes <s1,s2>]
-  homebase hook list [--collection <name>] [--event <ev>] [--json]
-  homebase hook enable <id> | disable <id> | delete <id>
-  homebase action create --name <name> --scope collection|record|global [--collection <name>] (--worker <id> | --url <url>) [--id <id>] [--mode sync|async] [--allow-cel <cel>] [--require-proposal-cel <cel>] [--input-schema <json>] [--description <text>]
-  homebase action list [--collection <name>] [--json]
-  homebase action invoke (<id> | <collection>:<name> | <collection>/<id>:<name>) [--input <json>]
-  homebase action delete <id>
-  homebase invocation list [--status <st>] [--worker <id>] [--collection <name>] [--limit <n>] [--json]
-  homebase invocation get <id>
-  homebase invocation replay <id>
+  homestead worker create [<id>] [--name <display_name>] [--description <text>]
+  homestead worker list [--json]
+  homestead worker rotate-token <id>
+  homestead worker delete <id>
+  homestead hook create --collection <name> --event <ev> (--worker <id> | --url <url>) [--id <id>] [--priority <n>] [--secret <sec>] [--filter-cel <cel>] [--failure-policy fail_closed|fail_open] [--token-mode none|scoped|delegated_actor] [--scopes <s1,s2>]
+  homestead hook list [--collection <name>] [--event <ev>] [--json]
+  homestead hook enable <id> | disable <id> | delete <id>
+  homestead action create --name <name> --scope collection|record|global [--collection <name>] (--worker <id> | --url <url>) [--id <id>] [--mode sync|async] [--allow-cel <cel>] [--require-proposal-cel <cel>] [--input-schema <json>] [--description <text>]
+  homestead action list [--collection <name>] [--json]
+  homestead action invoke (<id> | <collection>:<name> | <collection>/<id>:<name>) [--input <json>]
+  homestead action delete <id>
+  homestead invocation list [--status <st>] [--worker <id>] [--collection <name>] [--limit <n>] [--json]
+  homestead invocation get <id>
+  homestead invocation replay <id>
 
 Backups:
-  homebase backup [now | list | verify [--recovery-key <key>]]
+  homestead backup [now | list | verify [--recovery-key <key>]]
 ";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
-    eprintln!("homebase: {msg}");
+    eprintln!("homestead: {msg}");
     std::process::exit(1)
 }
 
@@ -76,16 +76,16 @@ fn client() -> Client {
 }
 
 fn default_dir() -> PathBuf {
-    if let Ok(raw) = std::env::var("HOMEBASE_DIR") {
+    if let Ok(raw) = std::env::var("HOMESTEAD_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join("homebase");
+        return PathBuf::from(home).join("homestead");
     }
-    PathBuf::from("./homebase")
+    PathBuf::from("./homestead")
 }
 
 #[tokio::main]
@@ -171,7 +171,7 @@ async fn main() {
             std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| fail(e));
             let db = flag("--db").unwrap_or_else(|| {
                 data_dir
-                    .join("homebase.db")
+                    .join("homestead.db")
                     .to_string_lossy()
                     .into_owned()
             });
@@ -185,8 +185,8 @@ async fn main() {
                 .await
                 .unwrap_or_else(|e| fail(format!("could not listen on {listen}: {e}")));
             if let (Ok(env_email), Ok(env_pw)) = (
-                std::env::var("HOMEBASE_SUPERUSER_EMAIL"),
-                std::env::var("HOMEBASE_SUPERUSER_PASSWORD"),
+                std::env::var("HOMESTEAD_SUPERUSER_EMAIL"),
+                std::env::var("HOMESTEAD_SUPERUSER_PASSWORD"),
             ) {
                 if !env_email.trim().is_empty() && !env_pw.is_empty() {
                     let store = homestead_core::Store::open(&db).unwrap_or_else(|e| fail(e));
@@ -196,17 +196,20 @@ async fn main() {
                     println!("Superuser ready: {} ({})", su.email, su.path);
                 }
             }
-            let running = homebase_server::serve::start_homebase(&db, listener, &origin)
+            let running = homestead_server::serve::start_homestead(&db, listener, &origin)
                 .await
                 .unwrap_or_else(|e| fail(e));
 
             let console_url = running.console_url();
-            println!("Homebase is running!");
+            println!("Homestead is running!");
             println!("  Data UI:  {console_url}");
             println!("  AEP API:  {}/v1/", running.local);
             println!("  OpenAPI:  {}/v1/openapi.json", running.local);
             println!("  MCP:      {}/mcp", running.local);
             println!("  Database: {db}");
+            if let Some(code) = &running.setup_code {
+                println!("  Setup code: {code}");
+            }
             if has("--open") {
                 open_browser(&console_url);
             }
@@ -219,7 +222,7 @@ async fn main() {
             std::fs::create_dir_all(&data_dir).unwrap_or_else(|e| fail(e));
             let db = flag("--db").unwrap_or_else(|| {
                 data_dir
-                    .join("homebase.db")
+                    .join("homestead.db")
                     .to_string_lossy()
                     .into_owned()
             });
@@ -228,10 +231,10 @@ async fn main() {
             match sub {
                 Some("create") | Some("upsert") => {
                     let email = flag("--email").unwrap_or_else(|| {
-                        fail("usage: homebase superuser create|upsert --email <email> --password <pw>")
+                        fail("usage: homestead superuser create|upsert --email <email> --password <pw>")
                     });
                     let password = flag("--password").unwrap_or_else(|| {
-                        fail("usage: homebase superuser create|upsert --email <email> --password <pw>")
+                        fail("usage: homestead superuser create|upsert --email <email> --password <pw>")
                     });
                     let name = flag("--name");
                     let su = if sub == Some("upsert") {
@@ -260,7 +263,7 @@ async fn main() {
                 }
                 Some("delete") => {
                     let target = positional.get(2).unwrap_or_else(|| {
-                        fail("usage: homebase superuser delete <email-or-id>")
+                        fail("usage: homestead superuser delete <email-or-id>")
                     });
                     store
                         .delete_superuser(target, "cli")
@@ -268,7 +271,7 @@ async fn main() {
                     println!("Deleted superuser {target}");
                 }
                 _ => fail(
-                    "usage: homebase superuser <create|upsert|list|delete> [--email <e> --password <p>]",
+                    "usage: homestead superuser <create|upsert|list|delete> [--email <e> --password <p>]",
                 ),
             }
         }
@@ -317,9 +320,9 @@ async fn main() {
                 println!("Signed in to {hub} as {email}");
             } else if has("--device") {
                 let scopes_str = flag("--scopes").unwrap_or_else(|| "*:read".into());
-                let name = flag("--name").unwrap_or_else(|| "Homebase CLI".into());
+                let name = flag("--name").unwrap_or_else(|| "Homestead CLI".into());
                 let ttl: Option<i64> = flag("--ttl").and_then(|s| s.parse().ok());
-                let client_id = "homebase-cli".to_string();
+                let client_id = "homestead-cli".to_string();
                 let mut req_body = json!({
                     "client_id": client_id,
                     "client_name": name,
@@ -408,8 +411,8 @@ async fn main() {
             } else {
                 println!(
                     "{} ({})",
-                    hs["display_name"].as_str().unwrap_or("Homebase"),
-                    caps["edition"].as_str().unwrap_or("homebase")
+                    hs["display_name"].as_str().unwrap_or("Homestead"),
+                    caps["edition"].as_str().unwrap_or("homestead")
                 );
                 println!("  Address:     {}", c.base);
                 println!("  OpenAPI:     {}/v1/openapi.json", c.base);
@@ -439,7 +442,7 @@ async fn main() {
             match sub {
                 Some("create") => {
                     let name = positional.get(2).unwrap_or_else(|| {
-                        fail("usage: homebase collection create <name> --fields '<json array>'")
+                        fail("usage: homestead collection create <name> --fields '<json array>'")
                     });
                     let raw_fields = flag("--fields")
                         .unwrap_or_else(|| fail("--fields '<json array>' is required"));
@@ -468,7 +471,7 @@ async fn main() {
                 }
                 Some("update") => {
                     let name = positional.get(2).unwrap_or_else(|| {
-                        fail("usage: homebase collection update <name> [--fields '<json>'] [--description <text>]")
+                        fail("usage: homestead collection update <name> [--fields '<json>'] [--description <text>]")
                     });
                     let mut body = serde_json::Map::new();
                     if let Some(raw_fields) = flag("--fields") {
@@ -495,7 +498,7 @@ async fn main() {
                 }
                 Some("delete") => {
                     let name = positional.get(2).unwrap_or_else(|| {
-                        fail("usage: homebase collection delete <name> [--force]")
+                        fail("usage: homestead collection delete <name> [--force]")
                     });
                     let suffix = if has("--force") { "?force=true" } else { "" };
                     let res = client()
@@ -503,13 +506,13 @@ async fn main() {
                         .unwrap_or_else(|e| fail(e));
                     println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
                 }
-                _ => fail("usage: homebase collection <create|update|delete> <name> ..."),
+                _ => fail("usage: homestead collection <create|update|delete> <name> ..."),
             }
         }
         "query" => {
             let coll = positional
                 .get(1)
-                .unwrap_or_else(|| fail("usage: homebase query <collection> [--filter <cel>]"));
+                .unwrap_or_else(|| fail("usage: homestead query <collection> [--filter <cel>]"));
             let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(50);
             let res = client::query_collection(
                 &client(),
@@ -524,7 +527,7 @@ async fn main() {
         "search" => {
             let q = positional
                 .get(1)
-                .unwrap_or_else(|| fail("usage: homebase search <query>"));
+                .unwrap_or_else(|| fail("usage: homestead search <query>"));
             let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(25);
             let res = client::search_records(&client(), q, flag("--collection").as_deref(), limit)
                 .unwrap_or_else(|e| fail(e));
@@ -571,7 +574,7 @@ async fn main() {
                 Some("create") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase token create <id> --scopes <s1,s2>"));
+                        .unwrap_or_else(|| fail("usage: homestead token create <id> --scopes <s1,s2>"));
                     let scopes_raw = flag("--scopes")
                         .unwrap_or_else(|| fail("--scopes <s1,s2> is required (e.g. recipes:write,ai:use)"));
                     let scopes: Vec<String> = scopes_raw
@@ -602,12 +605,12 @@ async fn main() {
                 Some("undo") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase token undo <id> [--since <iso>]"));
+                        .unwrap_or_else(|| fail("usage: homestead token undo <id> [--since <iso>]"));
                     let report = client::undo_app_changes(&client(), id, flag("--since").as_deref())
                         .unwrap_or_else(|e| fail(e));
                     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
                 }
-                _ => fail("usage: homebase token <create|undo> <id> ..."),
+                _ => fail("usage: homestead token <create|undo> <id> ..."),
             }
         }
         "mcp" => {
@@ -616,13 +619,13 @@ async fn main() {
                 .unwrap_or_else(|_| "http://localhost:8787".into());
             let url = format!("{}/mcp", base.trim_end_matches('/'));
             println!("Claude Code:");
-            println!("  claude mcp add --transport http homebase {url}\n");
+            println!("  claude mcp add --transport http homestead {url}\n");
             println!(".mcp.json / Cursor:");
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "mcpServers": {
-                        "homebase": {
+                        "homestead": {
                             "type": "http",
                             "url": url
                         }
@@ -673,7 +676,7 @@ async fn main() {
                 Some("rotate-token") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase worker rotate-token <id>"));
+                        .unwrap_or_else(|| fail("usage: homestead worker rotate-token <id>"));
                     let res = c
                         .call("POST", &format!("v1/workers/{id}:rotateToken"), Some(&json!({})))
                         .unwrap_or_else(|e| fail(e));
@@ -682,7 +685,7 @@ async fn main() {
                 Some("delete") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase worker delete <id>"));
+                        .unwrap_or_else(|| fail("usage: homestead worker delete <id>"));
                     let res = c
                         .call("DELETE", &format!("v1/workers/{id}"), None)
                         .unwrap_or_else(|e| fail(e));
@@ -781,7 +784,7 @@ async fn main() {
                     let enabled = positional.get(1).map(|s| s.as_str()) == Some("enable");
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase hook <enable|disable> <id>"));
+                        .unwrap_or_else(|| fail("usage: homestead hook <enable|disable> <id>"));
                     let res = c
                         .call("PATCH", &format!("v1/hooks/{id}"), Some(&json!({ "enabled": enabled })))
                         .unwrap_or_else(|e| fail(e));
@@ -790,7 +793,7 @@ async fn main() {
                 Some("delete") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase hook delete <id>"));
+                        .unwrap_or_else(|| fail("usage: homestead hook delete <id>"));
                     let res = c
                         .call("DELETE", &format!("v1/hooks/{id}"), None)
                         .unwrap_or_else(|e| fail(e));
@@ -873,7 +876,7 @@ async fn main() {
                 Some("invoke") => {
                     let target = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase action invoke (<id> | <collection>:<name> | <collection>/<id>:<name>) [--input <json>]"));
+                        .unwrap_or_else(|| fail("usage: homestead action invoke (<id> | <collection>:<name> | <collection>/<id>:<name>) [--input <json>]"));
                     let input: Value = match flag("--input") {
                         Some(raw) => serde_json::from_str(&raw)
                             .unwrap_or_else(|e| fail(format!("invalid --input JSON: {e}"))),
@@ -890,7 +893,7 @@ async fn main() {
                 Some("delete") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase action delete <id>"));
+                        .unwrap_or_else(|| fail("usage: homestead action delete <id>"));
                     let res = c
                         .call("DELETE", &format!("v1/actions/{id}"), None)
                         .unwrap_or_else(|e| fail(e));
@@ -942,7 +945,7 @@ async fn main() {
                 Some("get") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase invocation get <id>"));
+                        .unwrap_or_else(|| fail("usage: homestead invocation get <id>"));
                     let res = c
                         .call("GET", &format!("v1/invocations/{id}"), None)
                         .unwrap_or_else(|e| fail(e));
@@ -951,7 +954,7 @@ async fn main() {
                 Some("replay") => {
                     let id = positional
                         .get(2)
-                        .unwrap_or_else(|| fail("usage: homebase invocation replay <id>"));
+                        .unwrap_or_else(|| fail("usage: homestead invocation replay <id>"));
                     let res = c
                         .call("POST", &format!("v1/invocations/{id}:replay"), Some(&json!({})))
                         .unwrap_or_else(|e| fail(e));
@@ -986,6 +989,6 @@ async fn main() {
                 Some(other) => fail(format!("unknown backup subcommand \"{other}\"")),
             }
         }
-        other => fail(format!("unknown command \"{other}\"; run `homebase --help`")),
+        other => fail(format!("unknown command \"{other}\"; run `homestead --help`")),
     }
 }

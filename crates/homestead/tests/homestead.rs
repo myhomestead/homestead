@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use homestead_core::Store;
-use homebase_server::{Config, Hub};
+use homestead_server::{Config, Hub};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -32,7 +32,7 @@ async fn call(
 }
 
 #[tokio::test]
-async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_platform() {
+async fn homestead_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_platform() {
     let store = Store::open_in_memory().unwrap();
     let hub = Hub::new(
         store,
@@ -44,19 +44,18 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
         },
     )
     .unwrap();
-    let router = homebase_server::router(hub);
+    let router = homestead_server::router(hub);
 
-    // 1. Capabilities endpoint identifies standalone Homebase edition cleanly.
+    // 1. Capabilities endpoint identifies Homestead BaaS features cleanly.
     let (status, caps) = call(&router, "GET", "/v1/capabilities", None, None).await;
     assert_eq!(status, StatusCode::OK, "{caps}");
-    assert_eq!(caps["edition"], "homebase");
-    assert_eq!(caps["features"]["apps"], false);
-    assert_eq!(caps["features"]["registry"], false);
-    assert_eq!(caps["features"]["sandboxes"], false);
-    assert_eq!(caps["features"]["surfaces"], false);
+    assert_eq!(caps["edition"], "homestead");
     assert_eq!(caps["features"]["openapi"], true);
     assert_eq!(caps["features"]["mcp"], true);
     assert_eq!(caps["features"]["ai"], true);
+    assert_eq!(caps["features"]["realtime"], true);
+    assert_eq!(caps["features"]["hooks"], true);
+    assert_eq!(caps["features"]["actions"], true);
     assert_eq!(caps["features"]["remote_control"], true);
 
     // 2. Setup admin and confirm app-platform routes are NOT mounted.
@@ -67,7 +66,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
         None,
         Some(json!({
             "setup_code": "setup-code-123",
-            "homestead_name": "Dev Homebase",
+            "homestead_name": "Dev Homestead",
             "email": "alex@example.com",
             "password": "strong-password-123",
             "display_name": "Alex"
@@ -79,10 +78,10 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
 
     for blocked in ["/v1/registry", "/v1/sandboxes", "/v1/shares", "/v1/examples"] {
         let (st, _) = call(&router, "GET", blocked, Some(&admin), None).await;
-        assert_eq!(st, StatusCode::NOT_FOUND, "{blocked} should be 404 in Homebase");
+        assert_eq!(st, StatusCode::NOT_FOUND, "{blocked} should be 404 in Homestead");
     }
 
-    // 3. Create dynamic collection via MCP `create_schema` and verify Homebase MCP toolset.
+    // 3. Create dynamic collection via MCP `create_schema` and verify Homestead MCP toolset.
     let (status, init) = call(
         &router,
         "POST",
@@ -97,7 +96,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{init}");
-    assert_eq!(init["result"]["serverInfo"]["name"], "homebase");
+    assert_eq!(init["result"]["serverInfo"]["name"], "homestead");
 
     let (status, list) = call(
         &router,
@@ -114,7 +113,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert!(tool_names.contains(&"describe_homebase"));
+    assert!(tool_names.contains(&"describe_homestead"));
     assert!(tool_names.contains(&"create_schema"));
     assert!(tool_names.contains(&"search_records"));
     assert!(!tool_names.contains(&"create_sandbox"));
@@ -148,7 +147,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
     assert_eq!(status, StatusCode::OK, "{created_schema}");
     assert_eq!(created_schema["result"]["isError"], false, "{created_schema}");
 
-    // Sandbox tool call is rejected cleanly in Homebase edition.
+    // Sandbox tool call is rejected cleanly in Homestead edition.
     let (status, denied) = call(
         &router,
         "POST",
@@ -191,7 +190,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
         "POST",
         "/v1/tasks?id=tk-one",
         Some(app_token),
-        Some(json!({ "title": "Ship Homebase", "done": false })),
+        Some(json!({ "title": "Ship Homestead", "done": false })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{t1}");
@@ -205,7 +204,7 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{batch}");
-    assert_eq!(batch["results"][0]["title"], "Ship Homebase");
+    assert_eq!(batch["results"][0]["title"], "Ship Homestead");
 
     let (status, spec) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
     assert_eq!(status, StatusCode::OK);
@@ -308,7 +307,7 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
         },
     )
     .unwrap();
-    let router = homebase_server::router(hub);
+    let router = homestead_server::router(hub);
 
     // 1. Setup admin
     let (status, setup) = call(
@@ -318,7 +317,7 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
         None,
         Some(json!({
             "setup_code": "setup-exp-123",
-            "homestead_name": "Expand Homebase",
+            "homestead_name": "Expand Homestead",
             "email": "alex@example.com",
             "password": "strong-password-123",
             "display_name": "Alex"
@@ -586,7 +585,7 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
         },
     )
     .unwrap();
-    let router = homebase_server::router(hub);
+    let router = homestead_server::router(hub);
 
     // 1. Setup admin
     let (st, setup) = call(
@@ -596,7 +595,7 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
         None,
         Some(json!({
             "setup_code": "setup-pol-123",
-            "homestead_name": "Policy Homebase",
+            "homestead_name": "Policy Homestead",
             "email": "alex@example.com",
             "password": "strong-password-123",
             "display_name": "Alex"
@@ -940,7 +939,7 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
         },
     )
     .unwrap();
-    let router = homebase_server::router(hub);
+    let router = homestead_server::router(hub);
 
     // 1. Setup admin & initial collection
     let (st, setup) = call(
@@ -950,7 +949,7 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
         None,
         Some(json!({
             "setup_code": "setup-lro-123",
-            "homestead_name": "LRO Homebase",
+            "homestead_name": "LRO Homestead",
             "email": "alex@example.com",
             "password": "strong-password-123",
             "display_name": "Alex"
@@ -1266,7 +1265,7 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
 }
 
 #[tokio::test]
-async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_explain() {
+async fn homestead_permissions_v2_groups_grants_field_policies_attenuation_and_explain() {
     let hub = std::sync::Arc::new(
         Hub::new(
             Store::open_in_memory().unwrap(),
@@ -1279,7 +1278,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
     // Setup admin (superusers/alex) and member (users/sam).
     let (st, setup) = call(
@@ -1974,7 +1973,7 @@ async fn next_sse_frame(body: &mut axum::body::Body) -> Option<(String, String, 
 }
 
 #[tokio::test]
-async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revokes() {
+async fn homestead_realtime_sse_changes_stream_filters_redacts_resumes_and_revokes() {
     let hub = std::sync::Arc::new(
         Hub::new(
             Store::open_in_memory().unwrap(),
@@ -1987,7 +1986,7 @@ async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revoke
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
     let (st, setup) = call(
         &router,
@@ -2237,7 +2236,7 @@ async fn mcp_post_with_session(
 }
 
 #[tokio::test]
-async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_security() {
+async fn homestead_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_security() {
     let hub = std::sync::Arc::new(
         Hub::new(
             Store::open_in_memory().unwrap(),
@@ -2250,7 +2249,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
     let (st, setup) = call(
         &router,
@@ -2391,10 +2390,10 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         .iter()
         .filter_map(|r| r["uri"].as_str())
         .collect();
-    assert!(uris.contains(&"homebase://collections/tasks"));
+    assert!(uris.contains(&"homestead://collections/tasks"));
     assert!(
-        !uris.iter().any(|u| u.starts_with("homestead://")),
-        "Homebase edition should not advertise Homestead app docs: {uris:?}"
+        !uris.iter().any(|u| u.starts_with("homestead://docs/")),
+        "Homestead BaaS should not advertise removed app-platform docs: {uris:?}"
     );
 
     // Create task with `human_note` and verify MCP `resources/read` redacts it (`is_agent = true`!).
@@ -2412,7 +2411,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         &router,
         &admin,
         Some(&sid),
-        json!({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "homebase://records/tasks/tk-1"}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "homestead://records/tasks/tk-1"}}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{rread}");
@@ -2453,13 +2452,13 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         &router,
         &admin,
         Some(&sid),
-        json!({"jsonrpc": "2.0", "id": 7, "method": "resources/subscribe", "params": {"uri": "homebase://collections/tasks"}}),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "resources/subscribe", "params": {"uri": "homestead://collections/tasks"}}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{sub_res}");
     assert!(sub_res["result"].is_object());
 
-    // Update `tasks/tk-1` -> SSE immediately emits `notifications/resources/updated` for `homebase://collections/tasks`!
+    // Update `tasks/tk-1` -> SSE immediately emits `notifications/resources/updated` for `homestead://collections/tasks`!
     let (st, _) = call(
         &router,
         "PATCH",
@@ -2474,7 +2473,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
     assert_eq!(ev, "message");
     assert!(!seq1.is_empty());
     assert_eq!(msg1["method"], "notifications/resources/updated");
-    assert_eq!(msg1["params"]["uri"], "homebase://collections/tasks");
+    assert_eq!(msg1["params"]["uri"], "homestead://collections/tasks");
     assert_eq!(msg1["params"]["_meta"]["record"], "tasks/tk-1");
 
     // 5. Hide `tasks/tk-secret` from AI assistants (`deny read` when `actor.is_agent == true`):
@@ -2514,7 +2513,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         &router,
         &admin,
         Some(&sid),
-        json!({"jsonrpc": "2.0", "id": 8, "method": "resources/read", "params": {"uri": "homebase://records/tasks/tk-secret"}}),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "resources/read", "params": {"uri": "homestead://records/tasks/tk-secret"}}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2523,12 +2522,12 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         "agent-hidden record must fail resources/read: {hidden_read}"
     );
 
-    // 6. Unsubscribe from `homebase://collections/tasks` -> writes no longer trigger notifications.
+    // 6. Unsubscribe from `homestead://collections/tasks` -> writes no longer trigger notifications.
     let (st, _, _) = mcp_post_with_session(
         &router,
         &admin,
         Some(&sid),
-        json!({"jsonrpc": "2.0", "id": 9, "method": "resources/unsubscribe", "params": {"uri": "homebase://collections/tasks"}}),
+        json!({"jsonrpc": "2.0", "id": 9, "method": "resources/unsubscribe", "params": {"uri": "homestead://collections/tasks"}}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2571,7 +2570,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
     assert_eq!(op_json["done"], false, "{op_json}");
     let op_id = op_json["id"].as_str().unwrap().to_string();
     let proposal_path = op_json["metadata"]["proposal"].as_str().unwrap().to_string();
-    let expected_op_uri = format!("homebase://operations/{op_id}");
+    let expected_op_uri = format!("homestead://operations/{op_id}");
 
     // Human approves the proposal -> GET /mcp wakes up IMMEDIATELY with `notifications/resources/updated`!
     let (st, approved) = call(
@@ -2742,7 +2741,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
 }
 
 #[tokio::test]
-async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_agent_guardrails() {
+async fn homestead_auth_v2_superusers_users_passwords_modes_impersonation_and_agent_guardrails() {
     let hub = std::sync::Arc::new(
         Hub::new(
             Store::open_in_memory().unwrap(),
@@ -2755,9 +2754,9 @@ async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_age
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
-    // 1. Public config starts with no superuser and standalone Homebase default `signup_mode: "open"`.
+    // 1. Public config starts with no superuser and standalone Homestead default `signup_mode: "open"`.
     let (st, cfg) = call(&router, "GET", "/v1/auth/config", None, None).await;
     assert_eq!(st, StatusCode::OK, "{cfg}");
     assert_eq!(cfg["has_superuser"], false);
@@ -2865,7 +2864,7 @@ async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_age
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 2. Standalone Homebase `/v1/types` exposes `users` (NO `people`) and allows extending `users`.
+    // 2. Standalone Homestead `/v1/types` exposes `users` (NO `people`) and allows extending `users`.
     let (st, types) = call(&router, "GET", "/v1/types", Some(&su_tok), None).await;
     assert_eq!(st, StatusCode::OK, "{types}");
     let type_names: Vec<&str> = types["results"]
@@ -2875,7 +2874,7 @@ async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_age
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(type_names.contains(&"users"), "{type_names:?}");
-    assert!(!type_names.contains(&"people"), "Homebase should not list people: {type_names:?}");
+    assert!(!type_names.contains(&"people"), "Homestead should not list people: {type_names:?}");
 
     // Superusers are strictly isolated from `/v1/users`.
     let (st, users_empty) = call(&router, "GET", "/v1/users", Some(&su_tok), None).await;
@@ -3047,11 +3046,11 @@ async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_age
         "PATCH",
         &format!("/v1/users/{alice_id}"),
         Some(&alice_tok),
-        Some(json!({ "bio": "Builds with Homebase" })),
+        Some(json!({ "bio": "Builds with Homestead" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{alice_upd}");
-    assert_eq!(alice_upd["bio"], "Builds with Homebase");
+    assert_eq!(alice_upd["bio"], "Builds with Homestead");
 
     let (st, _) = call(
         &router,
@@ -3235,7 +3234,7 @@ async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_age
 }
 
 #[tokio::test]
-async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guard() {
+async fn homestead_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guard() {
     use axum::routing::{get, post};
     use std::sync::{Arc, Mutex};
 
@@ -3296,7 +3295,7 @@ async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guar
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
     let (st, boot) = call(
         &router,
@@ -3507,7 +3506,7 @@ async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guar
 }
 
 #[tokio::test]
-async fn homebase_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and_agent_guardrails() {
+async fn homestead_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and_agent_guardrails() {
     let hub = std::sync::Arc::new(
         Hub::new(
             Store::open_in_memory().unwrap(),
@@ -3520,7 +3519,7 @@ async fn homebase_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
     let (st, boot) = call(
         &router,
@@ -3800,7 +3799,7 @@ async fn homebase_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and
 }
 
 #[tokio::test]
-async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
+async fn homestead_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
     use std::sync::{Arc, Mutex as StdMutex};
 
     let store = Store::open_in_memory().unwrap();
@@ -3816,7 +3815,7 @@ async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
     // 1. Bootstrap superuser + register `invoices` collection.
     let (st, boot) = call(
@@ -4149,15 +4148,15 @@ async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
             "/before-update",
             axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
                 let ts: i64 = headers
-                    .get("x-homebase-timestamp")
+                    .get("x-homestead-timestamp")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse().ok())
                     .unwrap();
                 let sig = headers
-                    .get("x-homebase-signature")
+                    .get("x-homestead-signature")
                     .and_then(|v| v.to_str().ok())
                     .unwrap();
-                let expected = homebase_server::hooks_runtime::sign_hmac_sha256(secret, ts, &body);
+                let expected = homestead_server::hooks_runtime::sign_hmac_sha256(secret, ts, &body);
                 assert_eq!(sig, expected, "HMAC-SHA256 signature mismatch");
                 axum::Json(json!({
                     "decision": "mutate",
@@ -4171,16 +4170,16 @@ async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
                 let hits = http_after_hits_srv.clone();
                 async move {
                     let ts: i64 = headers
-                        .get("x-homebase-timestamp")
+                        .get("x-homestead-timestamp")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.parse().ok())
                         .unwrap();
                     let sig = headers
-                        .get("x-homebase-signature")
+                        .get("x-homestead-signature")
                         .and_then(|v| v.to_str().ok())
                         .unwrap();
                     let expected =
-                        homebase_server::hooks_runtime::sign_hmac_sha256(secret, ts, &body);
+                        homestead_server::hooks_runtime::sign_hmac_sha256(secret, ts, &body);
                     assert_eq!(sig, expected);
                     let v: Value = serde_json::from_slice(&body).unwrap();
                     hits.lock()
@@ -4284,7 +4283,7 @@ async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
 }
 
 #[tokio::test]
-async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
+async fn homestead_custom_actions_sync_async_proposals_openapi_and_mcp() {
     use http_body_util::BodyExt;
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -4302,7 +4301,7 @@ async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
         )
         .unwrap(),
     );
-    let router = homebase_server::router_shared(hub.clone());
+    let router = homestead_server::router_shared(hub.clone());
 
     // 1. Bootstrap superuser + collection + sample invoice + worker.
     let (st, boot) = call(
@@ -4359,7 +4358,7 @@ async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
     assert_eq!(st, StatusCode::OK);
     let worker_tok = created_w["token"].as_str().unwrap().to_string();
 
-    // Attach one hook so we also verify `x-homebase-hooks` in OpenAPI.
+    // Attach one hook so we also verify `x-homestead-hooks` in OpenAPI.
     let (st, _) = call(
         &router,
         "POST",
@@ -4728,14 +4727,14 @@ async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
     assert_eq!(completed_mcp_op["response"]["voided"], true);
     assert_eq!(completed_mcp_op["response"]["reason"], "agent requested");
 
-    // 9. OpenAPI 3.1 includes custom action paths and `x-homebase-hooks`.
+    // 9. OpenAPI 3.1 includes custom action paths and `x-homestead-hooks`.
     let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&su_tok), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(spec["paths"]["/v1/invoices/{id}:void"]["post"].is_object());
     assert!(spec["paths"]["/v1/invoices:reconcile"]["post"].is_object());
     assert!(spec["paths"]["/v1/actions/healthcheck:invoke"]["post"].is_object());
     assert_eq!(
-        spec["components"]["schemas"]["Invoice"]["x-homebase-hooks"][0]["id"],
+        spec["components"]["schemas"]["Invoice"]["x-homestead-hooks"][0]["id"],
         "iv-audit"
     );
 
@@ -4744,9 +4743,9 @@ async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
 }
 
 #[tokio::test]
-async fn homebase_public_rust_library_builder_extensions_and_handle() {
-    use homebase_server::{
-        Homebase, HomebaseConfig, HomebaseHandle, LocalActionContext, LocalActionHandler,
+async fn homestead_public_rust_library_builder_extensions_and_handle() {
+    use homestead_server::{
+        Homestead, HomesteadConfig, HomesteadHandle, LocalActionContext, LocalActionHandler,
         LocalActionSpec, LocalAfterChangeHook, LocalBeforeHook, LocalHookContext, McpExtension,
         RecordEvent,
     };
@@ -4762,7 +4761,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
     impl LocalBeforeHook for OrderTotalHook {
         fn handle<'a>(
             &'a self,
-            _hb: HomebaseHandle,
+            _hb: HomesteadHandle,
             ctx: LocalHookContext,
         ) -> Pin<Box<dyn Future<Output = homestead_core::Result<BeforeHookDecision>> + Send + 'a>>
         {
@@ -4787,7 +4786,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
     impl LocalAfterChangeHook for AfterSpy {
         fn on_record_change<'a>(
             &'a self,
-            _hb: HomebaseHandle,
+            _hb: HomesteadHandle,
             event: RecordEvent,
         ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
             Box::pin(async move {
@@ -4803,7 +4802,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
     impl LocalActionHandler for ShipAction {
         fn invoke<'a>(
             &'a self,
-            _hb: HomebaseHandle,
+            _hb: HomesteadHandle,
             ctx: LocalActionContext,
         ) -> Pin<Box<dyn Future<Output = homestead_core::Result<Value>> + Send + 'a>> {
             Box::pin(async move {
@@ -4822,7 +4821,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
             Some("Custom embedder instructions loaded.")
         }
 
-        fn tools(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+        fn tools(&self, _hb: &HomesteadHandle, _who: &Principal) -> Vec<Value> {
             vec![json!({
                 "name": "custom_ping",
                 "description": "Custom embedder tool",
@@ -4832,7 +4831,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
 
         fn call_tool<'a>(
             &'a self,
-            _hb: &'a HomebaseHandle,
+            _hb: &'a HomesteadHandle,
             _who: &'a Principal,
             name: &'a str,
             _args: &'a Value,
@@ -4848,7 +4847,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
             })
         }
 
-        fn resources(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+        fn resources(&self, _hb: &HomesteadHandle, _who: &Principal) -> Vec<Value> {
             vec![json!({
                 "uri": "custom://guide",
                 "name": "Embedder Guide",
@@ -4858,7 +4857,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
 
         fn read_resource(
             &self,
-            _hb: &HomebaseHandle,
+            _hb: &HomesteadHandle,
             _who: &Principal,
             uri: &str,
         ) -> Option<Result<(String, String), String>> {
@@ -4872,7 +4871,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
 
     let spy_log = Arc::new(StdMutex::new(Vec::<String>::new()));
 
-    let server = Homebase::builder(HomebaseConfig::in_memory("http://localhost:8080"))
+    let server = Homestead::builder(HomesteadConfig::in_memory("http://localhost:8080"))
         .with_default_signup_mode(SignupMode::InviteOnly)
         .with_collection_preset(Collection {
             name: "orders".into(),
@@ -4910,7 +4909,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
                 })),
             Arc::new(ShipAction),
         )
-        .with_router(|hb: HomebaseHandle| {
+        .with_router(|hb: HomesteadHandle| {
             axum::Router::new().route(
                 "/v1/custom/summary",
                 axum::routing::get(move |headers: axum::http::HeaderMap| {
@@ -4981,7 +4980,7 @@ async fn homebase_public_rust_library_builder_extensions_and_handle() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(spy_log.lock().unwrap().as_slice(), &["create:orders/or1"]);
 
-    // 3. Custom router using public `HomebaseHandle` works end-to-end.
+    // 3. Custom router using public `HomesteadHandle` works end-to-end.
     let (st, summary) = call(&router, "GET", "/v1/custom/summary", Some(&su_tok), None).await;
     assert_eq!(st, StatusCode::OK, "{summary}");
     assert_eq!(summary["order_count"], 1);

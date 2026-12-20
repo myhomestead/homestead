@@ -29,7 +29,7 @@ function emitConsoleHtml(): Plugin {
   return {
     name: "homestead-emit-console-html",
     closeBundle() {
-      const outDir = path.resolve(__dirname, "../crates/homebase-server/console");
+      const outDir = path.resolve(__dirname, "../crates/server/console");
       fs.writeFileSync(path.join(outDir, "index.html"), CONSOLE_INDEX_HTML, "utf8");
     },
   };
@@ -47,7 +47,7 @@ export default defineConfig({
     "process.env.NODE_ENV": JSON.stringify("production"),
   },
   build: {
-    outDir: path.resolve(__dirname, "../crates/homebase-server/console"),
+    outDir: path.resolve(__dirname, "../crates/server/console"),
     emptyOutDir: false,
     cssCodeSplit: false,
     sourcemap: false,

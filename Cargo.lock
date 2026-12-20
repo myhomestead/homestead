@@ -828,54 +828,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "homebase"
+name = "homestead"
 version = "0.1.0"
 dependencies = [
  "axum",
- "homebase-server",
  "homestead-core",
+ "homestead-server",
  "http-body-util",
  "serde",
  "serde_json",
  "tokio",
  "tower",
  "ureq",
-]
-
-[[package]]
-name = "homebase-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "chrono",
- "ed25519-dalek",
- "flate2",
- "futures-util",
- "homestead-core",
- "homestead-relay",
- "http-body-util",
- "hyper",
- "hyper-util",
- "instant-acme",
- "rand 0.8.8",
- "rcgen",
- "ring",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "socket2",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tower",
- "ureq",
- "url",
- "webauthn-authenticator-rs",
- "webauthn-rs",
 ]
 
 [[package]]
@@ -908,6 +872,42 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "homestead-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "ed25519-dalek",
+ "flate2",
+ "futures-util",
+ "homestead-core",
+ "homestead-relay",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "instant-acme",
+ "rand 0.8.8",
+ "rcgen",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "ureq",
+ "url",
+ "webauthn-authenticator-rs",
+ "webauthn-rs",
 ]
 
 [[package]]

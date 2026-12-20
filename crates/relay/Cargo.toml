@@ -1,6 +1,6 @@
 [package]
 name = "homestead-relay"
-description = "Homestead Remote Control: zero-knowledge E2E-encrypted SNI-splicing proxy for Homebase and Homestead"
+description = "Homestead Remote Control: zero-knowledge E2E-encrypted SNI-splicing proxy for Homestead"
 version.workspace = true
 edition.workspace = true
 

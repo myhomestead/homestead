@@ -1,6 +1,6 @@
 [package]
-name = "homebase-server"
-description = "Homebase server library: AEP REST API, live OpenAPI 3.1, MCP server, brokered AI, passkeys, OAuth 2.1, encrypted backups, and console UI"
+name = "homestead-server"
+description = "Homestead server library: AEP REST API, live OpenAPI 3.1, MCP server, brokered AI, passkeys, OAuth 2.1, encrypted backups, and console UI"
 version.workspace = true
 edition.workspace = true
 

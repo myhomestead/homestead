@@ -1,4 +1,4 @@
-//! Homebase Auth v2 HTTP endpoints (`docs/auth-v2.md`):
+//! Homestead Auth v2 HTTP endpoints (`docs/auth-v2.md`):
 //!
 //! - Public config: `GET /v1/auth/config`
 //! - Operator auth settings: `GET/PATCH /v1/auth/settings`
@@ -241,7 +241,7 @@ pub async fn request_password_reset(
     )?;
     if let Some(tok) = hub.store.request_password_reset(email)? {
         eprintln!(
-            "homebase auth: password reset token for {} (expires {}): {}",
+            "homestead auth: password reset token for {} (expires {}): {}",
             email.trim().to_ascii_lowercase(),
             tok.expire_time,
             tok.token
@@ -709,7 +709,7 @@ fn exchange_external_oauth(
         .get(&provider.userinfo_url)
         .set("Authorization", &format!("Bearer {access_token}"))
         .set("Accept", "application/json")
-        .set("User-Agent", "homebase-oauth/1.0")
+        .set("User-Agent", "homestead-oauth/1.0")
         .call()
         .map_err(|e| Error::Unauthenticated(format!("OAuth userinfo fetch failed: {e}")))?;
     let info: Value = info_res
@@ -744,7 +744,7 @@ fn exchange_external_oauth(
             .get(&emails_url)
             .set("Authorization", &format!("Bearer {access_token}"))
             .set("Accept", "application/json")
-            .set("User-Agent", "homebase-oauth/1.0")
+            .set("User-Agent", "homestead-oauth/1.0")
             .call()
         {
             if let Ok(Value::Array(items)) = em_res.into_json::<Value>() {

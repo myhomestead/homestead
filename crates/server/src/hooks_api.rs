@@ -438,7 +438,7 @@ pub async fn invocation_method(
                 .and_then(|v| v.as_str().map(str::to_string))
                 .or_else(|| {
                     headers
-                        .get("x-homebase-lease-token")
+                        .get("x-homestead-lease-token")
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string)
                 });
@@ -475,7 +475,7 @@ pub async fn invocation_method(
             };
             let lease_token = req.lease_token.or_else(|| {
                 headers
-                    .get("x-homebase-lease-token")
+                    .get("x-homestead-lease-token")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string)
             });

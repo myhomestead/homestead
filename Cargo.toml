@@ -2,8 +2,8 @@
 resolver = "2"
 members = [
     "crates/core",
-    "crates/homebase-server",
-    "crates/homebase",
+    "crates/server",
+    "crates/homestead",
     "crates/relay",
 ]
 

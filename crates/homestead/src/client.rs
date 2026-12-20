@@ -29,7 +29,7 @@ pub fn config_path() -> PathBuf {
 pub fn load_config() -> Result<Config> {
     let path = config_path();
     let text = std::fs::read_to_string(&path)
-        .map_err(|_| "not logged in; run `homebase login --hub <url> --token <token>`".to_string())?;
+        .map_err(|_| "not logged in; run `homestead login --hub <url> --token <token>`".to_string())?;
     serde_json::from_str(&text).map_err(|e| format!("{} is broken: {e}", path.display()))
 }
 

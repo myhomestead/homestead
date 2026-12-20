@@ -1,5 +1,5 @@
 //! Language-agnostic lifecycle hooks (`before_*` / `after_*`), typed Custom Actions,
-//! Pull Workers, and transactional outbox / invocation queue for Homebase.
+//! Pull Workers, and transactional outbox / invocation queue for Homestead.
 //!
 //! See `docs/hooks-and-actions.md` for the complete specification.
 

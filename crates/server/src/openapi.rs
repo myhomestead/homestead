@@ -117,7 +117,7 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
 }
 
 /// Builds a live AEP-compliant OpenAPI 3.1 JSON document including attached lifecycle hooks
-/// (`x-homebase-hooks`) and Custom Action endpoints.
+/// (`x-homestead-hooks`) and Custom Action endpoints.
 pub fn build_openapi_with_automation(
     homestead_name: &str,
     server_url: &str,
@@ -582,7 +582,7 @@ pub fn build_openapi_with_automation(
             .map(|h| json!(h.summary()))
             .collect();
         if !coll_hooks.is_empty() {
-            resource_schema["x-homebase-hooks"] = Value::Array(coll_hooks);
+            resource_schema["x-homestead-hooks"] = Value::Array(coll_hooks);
         }
         schemas.insert(schema_name.clone(), resource_schema);
 

@@ -1,16 +1,16 @@
 [package]
-name = "homebase"
-description = "Homebase: single-binary AI-native AEP personal backend with Data UI, OpenAPI 3.1, Client SDK, MCP server, and local-first AI"
+name = "homestead"
+description = "Homestead: single-binary AI-native AEP backend with Data UI, OpenAPI 3.1, Client SDK, MCP server, hooks, actions, and local-first AI"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "homebase"
+name = "homestead"
 path = "src/main.rs"
 
 [dependencies]
 homestead-core = { path = "../core" }
-homebase-server = { path = "../homebase-server" }
+homestead-server = { path = "../server" }
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

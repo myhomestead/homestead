@@ -1,4 +1,4 @@
-// Types for the Homestead / Homebase SDK (standalone clients, app pages, and shared pages).
+// Types for the Homestead SDK.
 
 /** Branded AEP-122 canonical resource path, e.g. `recipes/rp8f3k2m9q`. */
 export type ResourcePath<C extends string = string> = `${C}/${string}`;

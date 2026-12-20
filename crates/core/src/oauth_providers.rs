@@ -1,4 +1,4 @@
-//! External OAuth2 / OIDC identity providers for Homebase `users` (Phase 2).
+//! External OAuth2 / OIDC identity providers for Homestead `users`.
 //!
 //! - Supports built-in presets (`google`, `github`) and generic `oidc` providers.
 //! - Strictly for end-users (`users/{id}`): NEVER authenticates or elevates to `superusers/{id}`.

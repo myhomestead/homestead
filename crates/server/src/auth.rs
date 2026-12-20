@@ -246,18 +246,9 @@ impl Hub {
         self.me.get().and_then(|w| w.upgrade())
     }
 
-    /// True when the Homestead app platform capability is enabled on this instance.
-    pub fn has_apps(&self) -> bool {
-        self.extensions.has_capability("apps")
-    }
-
-    /// Advertised platform label (`"homestead"` when the app platform is attached, else `"homebase"`).
+    /// Advertised platform label.
     pub fn edition_name(&self) -> &'static str {
-        if self.has_apps() {
-            "homestead"
-        } else {
-            "homebase"
-        }
+        "homestead"
     }
 
     /// Lists collections visible on this instance (`users` + custom collections).

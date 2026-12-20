@@ -1,4 +1,4 @@
-//! Generic tri-state access & proposal policy engine (v2) for Homebase (and Homestead).
+//! Generic tri-state access & proposal policy engine (v2) for Homestead.
 //!
 //! Authorization returns a three-way [`Decision`]:
 //! - [`Decision::Allow`] — execute immediately (`200 OK`)
