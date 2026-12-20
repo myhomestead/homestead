@@ -1,4 +1,4 @@
-# Homebase Lifecycle Hooks, Custom Actions & Workers
+# Homestead Lifecycle Hooks, Custom Actions & Workers
 
 > **Status:** Approved Design Specification
 > **Scope:** Language-agnostic custom code execution across CRUD object lifecycles (`before_*` / `after_*`), typed Custom Actions (`:{action}`), Pull Workers and Direct HTTP transports, transactional outbox durability, and unified REST / SDK / CLI / MCP exposure.
@@ -7,11 +7,11 @@
 
 ## 1. Goals & Design Principles
 
-Homebase is a single-binary, AI-native AEP backend. Applications and agents need custom business logic both **inside standard CRUD lifecycles** (validation, computed/enriched fields, external checks, approval escalation, post-commit side effects) and as **explicit domain verbs** (e.g., `invoices/{id}:void`, `orders:reconcile`).
+Homestead is a single-binary, AI-native AEP backend. Applications and agents need custom business logic both **inside standard CRUD lifecycles** (validation, computed/enriched fields, external checks, approval escalation, post-commit side effects) and as **explicit domain verbs** (e.g., `invoices/{id}:void`, `orders:reconcile`).
 
 This design follows six core principles:
 
-1. **Zero embedded VM in Homebase:** `homebase` never executes untrusted user code in-process. Custom logic runs in external processes or serverless HTTP endpoints over a tiny, standard **HTTP + JSON** protocol—working identically in TypeScript, Python, Go, Rust, Ruby, or plain `curl`.
+1. **Zero embedded VM in Homestead:** `homestead` never executes untrusted user code in-process. Custom logic runs in external processes or serverless HTTP endpoints over a tiny, standard **HTTP + JSON** protocol—working identically in TypeScript, Python, Go, Rust, Ruby, or plain `curl`.
 2. **One runtime contract, two transports:** Both **Pull Workers** (outbound long-poll/SSE connections requiring no public URL or tunnel) and **Direct HTTP** endpoints (serverless / edge functions with HMAC-SHA256 signatures) share the exact same JSON invocation and decision schema.
 3. **Uniform across every client surface:** Every CRUD write from REST, SDK, CLI, and MCP (`create_record`, `update_record`, `delete_record`) flows through the same `ops::*_or_propose` pipeline, so lifecycle hooks enforce identical invariants for humans, apps, and AI agents.
 4. **Kubernetes-style Admission + Transactional Outbox:**
@@ -20,13 +20,13 @@ This design follows six core principles:
 5. **Self-describing for humans and AI agents:** Hooks and actions are durable AEP resources (`/v1/hooks`, `/v1/actions`, `/v1/workers`), surfaced in `GET /v1/types/{collection}`, OpenAPI 3.1, `POST /v1/policies:explain`, and MCP `tools/list`.
 6. **Agentic security by default:** Only `superusers` (never `is_agent == true`) can manage workers, hooks, or actions. Invocations receive short-lived, least-privilege tokens—never blanket superuser credentials—and carry recursion metadata to prevent infinite trigger loops.
 
-> **Homebase vs. Homestead layering:** `crates/homebase` stays completely free of embedded JS runtimes (`oxc`, `rquickjs`). Homestead's app runtime can plug its own handlers into this exact same lifecycle and action dispatcher as an internal transport without changing any Homebase protocol or schema.
+> **Zero embedded VM:** `crates/homestead` stays completely free of embedded JS runtimes (`oxc`, `rquickjs`). Custom logic runs either in-process via Rust's `Homestead::builder` traits or out-of-process over Pull Workers and signed HTTP webhooks.
 
 ---
 
 ## 2. CRUD Write Pipeline
 
-Every record write (`create`, `update`, `delete`) passes through one deterministic pipeline in `crates/homebase-server/src/ops.rs`:
+Every record write (`create`, `update`, `delete`) passes through one deterministic pipeline in `crates/server/src/ops.rs`:
 
 ```text
 Caller (REST / SDK / CLI / MCP)
@@ -75,7 +75,7 @@ Caller (REST / SDK / CLI / MCP)
 ### Proposals + `before_*` Timing
 
 - **`before_*` runs before creating the proposal.** This ensures the human reviewer in the Console inbox sees the normalized/enriched payload (e.g., computed `total_cents`, resolved `invoice_number`, or sanitized text) rather than raw incomplete input.
-- **Optimistic conflict protection on approval:** For `update` and `delete` proposals, the proposal records the record's `etag` at proposal-creation time (`base_etag`). When a human approves the proposal, Homebase enforces `If-Match: base_etag` inside the commit transaction, failing cleanly with `409 Conflict` if the record changed while awaiting approval.
+- **Optimistic conflict protection on approval:** For `update` and `delete` proposals, the proposal records the record's `etag` at proposal-creation time (`base_etag`). When a human approves the proposal, Homestead enforces `If-Match: base_etag` inside the commit transaction, failing cleanly with `409 Conflict` if the record changed while awaiting approval.
 - **Approval commit:** Approving a proposal writes the approved payload and atomically enqueues `after_*` outbox invocations. By default `before_*` hooks are **not** re-run on approval (preventing duplicate side effects or re-escalation), unless a hook explicitly sets `recheck_on_approval: true`.
 
 ---
@@ -377,18 +377,18 @@ Pull Workers connect outbound using `Authorization: Bearer hbw_...`:
 | `POST /v1/invocations/{id}:fail` | Reports an execution error (`retryable: true | false`, `detail`, optional `status`). Retryable async jobs reschedule with exponential backoff + jitter (`min(2^attempt * 1s, 5m)`). |
 
 **Sync Dispatch Fast Path (Pull Workers):**
-1. When a `before_*` hook or sync `action` fires for `transport = "pull"`, Homebase checks whether `workers/{id}` has an active poller or recent heartbeat.
-2. If no worker is online and `failure_policy == "fail_closed"`, Homebase fails fast (`503 Service Unavailable`, RFC 9457 Problem Details naming the unavailable hook/worker) without waiting the full `timeout_ms`. If `failure_policy == "fail_open"`, it logs a warning invocation and treats the hook as `allow`.
-3. Otherwise, Homebase registers an in-memory `oneshot::Sender` keyed by `invocation_id`, notifies the worker's poll channel, and awaits the `oneshot` bounded by `timeout_ms`.
+1. When a `before_*` hook or sync `action` fires for `transport = "pull"`, Homestead checks whether `workers/{id}` has an active poller or recent heartbeat.
+2. If no worker is online and `failure_policy == "fail_closed"`, Homestead fails fast (`503 Service Unavailable`, RFC 9457 Problem Details naming the unavailable hook/worker) without waiting the full `timeout_ms`. If `failure_policy == "fail_open"`, it logs a warning invocation and treats the hook as `allow`.
+3. Otherwise, Homestead registers an in-memory `oneshot::Sender` keyed by `invocation_id`, notifies the worker's poll channel, and awaits the `oneshot` bounded by `timeout_ms`.
 
 ### 4.4 Transport 2: Direct HTTP
 
-For `transport = "http"`, Homebase sends `POST <http_url>` with:
+For `transport = "http"`, Homestead sends `POST <http_url>` with:
 - `Content-Type: application/json`
-- `X-Homebase-Invocation-Id: inv_01j...`
-- `X-Homebase-Delivery-Attempt: 1`
-- `X-Homebase-Timestamp: 1797753305`
-- `X-Homebase-Signature: t=1797753305,v1=<hex hmac-sha256(secret, "{timestamp}.{raw_body}")>`
+- `X-Homestead-Invocation-Id: inv_01j...`
+- `X-Homestead-Delivery-Attempt: 1`
+- `X-Homestead-Timestamp: 1797753305`
+- `X-Homestead-Signature: t=1797753305,v1=<hex hmac-sha256(secret, "{timestamp}.{raw_body}")>`
 
 **HTTP response mapping:**
 - `2xx` with JSON body → parsed as decision (`before_*`), output (`action`), or acknowledgement (`after_*`).
@@ -415,7 +415,7 @@ For `transport = "http"`, Homebase sends `POST <http_url>` with:
 - Every `hbi_` token stores `origin_hook` (e.g. `hooks/invoice-totals`) and `trigger_depth` (caller's `trigger_depth + 1`) on the token record (and in `ActorContext`).
 - **Self-trigger suppression:** When evaluating hooks for a write initiated by a token with `origin_hook == H`, hook `H` is automatically skipped unless `H.allow_self_trigger == true`.
 - **Global depth cap:** Default `max_trigger_depth = 5` (configurable up to `16`).
-  - If a write exceeds `max_trigger_depth` while firing `before_*` hooks, Homebase aborts with `422 Unprocessable Entity` (`detail: "hook trigger depth limit (5) exceeded"`).
+  - If a write exceeds `max_trigger_depth` while firing `before_*` hooks, Homestead aborts with `422 Unprocessable Entity` (`detail: "hook trigger depth limit (5) exceeded"`).
   - Async `after_*` chains exceeding `max_trigger_depth` are not enqueued and are logged in `invocations` with `status = "failed"` and a clear recursion diagnostic.
 
 ---
@@ -435,27 +435,27 @@ For `transport = "http"`, Homebase sends `POST <http_url>` with:
   - `actor` (`id`, `principal`, `is_agent`, `is_superuser`, `groups`, `client`)
   - `input` (validated action request body)
   - `record` (for `record`-scoped actions)
-- If `require_proposal_cel` evaluates to `true`, Homebase creates a `Proposal` with a new `ProposalChange::ActionInvoke { action_id, collection, record_id, input }` variant and returns `202 Accepted` + `operations/{id}`. When a human approves the proposal, Homebase dispatches the action to its worker and completes the operation with the action's output!
+- If `require_proposal_cel` evaluates to `true`, Homestead creates a `Proposal` with a new `ProposalChange::ActionInvoke { action_id, collection, record_id, input }` variant and returns `202 Accepted` + `operations/{id}`. When a human approves the proposal, Homestead dispatches the action to its worker and completes the operation with the action's output!
 
 ### 6.3 Automatic MCP, OpenAPI, SDK & CLI Exposure
-- **MCP (`crates/homebase-server/src/mcp.rs`):**
+- **MCP (`crates/server/src/mcp.rs`):**
   - Enabled actions with `expose_mcp == true` are dynamically added to `tools/list` as `action_<collection>_<name>` (or `action_<id>` for global actions), using the action's `description` and `input_schema` directly as the MCP tool's `inputSchema`.
   - Creating/updating/deleting an action emits `notifications/tools/list_changed` to connected MCP SSE sessions.
   - Calling the MCP tool invokes the exact same action handler (including Permissions v2, `require_proposal` → auto-subscribed AEP-151 `Operation`, and async `Operation` completion notifications).
 - **OpenAPI 3.1 (`/v1/openapi.json`):**
   - Dynamically includes `POST /v1/{collection}:{action_name}` and `POST /v1/{collection}/{id}:{action_name}` paths with their real `input_schema` and `output_schema`.
-  - Collection schemas include an `x-homebase-hooks` extension listing attached `before_*` / `after_*` hooks (`id`, `event`, `mutates_fields`, `can_require_proposal`, `failure_policy`).
+  - Collection schemas include an `x-homestead-hooks` extension listing attached `before_*` / `after_*` hooks (`id`, `event`, `mutates_fields`, `can_require_proposal`, `failure_policy`).
 - **Introspection (`/v1/types/{collection}` & `/v1/policies:explain`):**
   - `GET /v1/types/{collection}` returns `hooks` and `actions` metadata for that collection.
   - `POST /v1/policies:explain` includes `matched_hooks` (which `before_*` hooks will run for the simulated write and whether any declare `can_require_proposal`).
 - **JS/TS SDK (`sdk/js/homestead.js`):**
   - Client invocation: `await client.collection("invoices").action("void", "inv_42", { reason })` (automatically supports `waitForOperation` on `202 Accepted`).
   - Worker runtime helper: `client.worker("billing-service", { token })` with `.beforeCreate(col, fn)`, `.beforeUpdate(col, fn)`, `.beforeDelete(col, fn)`, `.afterCreate(col, fn)`, `.afterUpdate(col, fn)`, `.afterDelete(col, fn)`, `.action(name, fn)`, `.start()` (concurrency, heartbeats, graceful `SIGINT` shutdown, and per-invocation `hb` client).
-- **CLI (`homebase`):**
-  - `homebase worker create|list|rotate-token|delete`
-  - `homebase hook create|list|enable|disable|delete`
-  - `homebase action create|list|invoke|delete`
-  - `homebase invocation list|get|replay`
+- **CLI (`homestead`):**
+  - `homestead worker create|list|rotate-token|delete`
+  - `homestead hook create|list|enable|disable|delete`
+  - `homestead action create|list|invoke|delete`
+  - `homestead invocation list|get|replay`
 
 ---
 
@@ -480,15 +480,15 @@ To keep each PR focused, reviewable, and thoroughly tested:
 
 1. **PR 1 — Core Storage, Outbox & Worker Auth (`crates/core`):**
    - SQLite tables (`workers`, `hooks`, `hook_secrets`, `actions`, `invocations`), CRUD methods, worker token issuance (`hbw_`), scoped/delegated invocation token issuance (`hbi_`) with `origin_hook` + `trigger_depth`, transactional outbox enqueue helper (`enqueue_after_hooks_on_tx`), lease/retry/dead-letter state machine, and unit tests.
-2. **PR 2 — Runtime Dispatcher & CRUD Lifecycle Integration (`crates/homebase-server`):**
+2. **PR 2 — Runtime Dispatcher & CRUD Lifecycle Integration (`crates/server`):**
    - Pull Worker protocol (`:poll`, `:heartbeat`, `:complete`, `:fail`) backed by in-memory `Notify` + `oneshot` sync waiter registry.
    - Direct HTTP dispatcher with HMAC-SHA256 signing, SSRF guard, and async background worker loop (lease reaper + exponential backoff).
    - Full `before_*` (`allow` / `mutate` / `reject` / `require_proposal`) + atomic `after_*` outbox integration in `ops::create_or_propose`, `ops::update_or_propose`, `ops::delete_or_propose`, and proposal approval (`base_etag` conflict check).
-   - Management endpoints (`/v1/workers`, `/v1/hooks`, `/v1/invocations`, `:replay`), `/v1/types/{collection}` & `/v1/policies:explain` enrichment, and end-to-end integration tests in `crates/homebase/tests/homebase.rs` (testing both Pull Worker and live mock HTTP server, mutate, reject, dynamic `require_proposal`, transactional outbox retries, and loop suppression).
-3. **PR 3 — Custom Actions, OpenAPI & MCP Tool Exposure (`crates/core`, `crates/homebase-server`):**
+   - Management endpoints (`/v1/workers`, `/v1/hooks`, `/v1/invocations`, `:replay`), `/v1/types/{collection}` & `/v1/policies:explain` enrichment, and end-to-end integration tests in `crates/homestead/tests/homestead.rs` (testing both Pull Worker and live mock HTTP server, mutate, reject, dynamic `require_proposal`, transactional outbox retries, and loop suppression).
+3. **PR 3 — Custom Actions, OpenAPI & MCP Tool Exposure (`crates/core`, `crates/server`):**
    - `/v1/actions` CRUD, `POST /v1/{collection}:{action}`, `POST /v1/{collection}/{id}:{action}`, `POST /v1/actions/{id}:invoke`.
    - Sync + async AEP-151 `Operation` execution, Permissions v2 CEL authorization, `ProposalChange::ActionInvoke`, dynamic OpenAPI 3.1 generation, and live MCP `tools/list` + `notifications/tools/list_changed` + `tools/call` routing.
-4. **PR 4 — JS/TS SDK Worker Runtime, CLI & Console UI (`sdk/js`, `crates/homebase`, `web`):**
+4. **PR 4 — JS/TS SDK Worker Runtime, CLI & Console UI (`sdk/js`, `crates/homestead`, `web`):**
    - `client.worker(...)` ergonomic pull-worker runner + `client.collection(c).action(...)` + `client.workers`/`hooks`/`actions`/`invocations` admin helpers + unit tests.
-   - `homebase` CLI subcommands (`worker`, `hook`, `action`, `invocation`).
+   - `homestead` CLI subcommands (`worker`, `hook`, `action`, `invocation`).
    - Console UI view (`#/automation` or `#/hooks`) showing Workers (live online status), Hooks, Actions, and Invocation / Dead-Letter log with one-click Replay.

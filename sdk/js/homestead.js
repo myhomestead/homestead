@@ -3017,6 +3017,11 @@ function buildClientCore({
         await request("POST", "superusers:bootstrap", { set_cookie: false, ...(input || {}) }),
       ),
     signOut: async () => {
+      if (authController && typeof authController.signOut === "function") {
+        await authController.signOut();
+        if (typeof setSessionToken === "function") setSessionToken(null);
+        return { signed_out: true };
+      }
       const res = await request("POST", "auth:signOut", {});
       if (typeof setSessionToken === "function") setSessionToken(null);
       return res;

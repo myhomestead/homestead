@@ -1,6 +1,6 @@
 # Unified Access Policy, AEP-151 Operations, and Proposals
 
-This document specifies **Homebase's generic tri-state authorization engine**, its **AEP-151 Long-Running Operations (`operations/{id}`)** runtime, and its **human-in-the-loop Proposals (`proposals/{id}`)** system — along with how **Homestead** layers its household-specific rules on top.
+This document specifies **Homestead's generic tri-state authorization engine**, its **AEP-151 Long-Running Operations (`operations/{id}`)** runtime, and its **human-in-the-loop Proposals (`proposals/{id}`)** system.
 
 ---
 
@@ -27,9 +27,7 @@ Unifying access control and proposals behind one `evaluate(...) -> Decision` fun
    $$\text{EffectiveDecision} = \min(\text{ScopeDecision},\; \text{CollectionPolicyDecision})$$
    where $\text{Deny} < \text{RequireProposal} < \text{Allow}$.
 2. **AEP-151 native:** A gated write returns a standard **AEP-151 Long-Running Operation** (`202 Accepted`, `done: false`) that stays ongoing until a human approves (`done: true`, `response: <Resource>`) or rejects (`done: true`, `error: <ProblemDetails>`) the linked `Proposal`, or until the caller cancels it (`POST /v1/operations/{id}:cancel`).
-3. **Clean `homebase` vs. `homestead` separation:**
-   - **`homebase`** owns the generic, domain-agnostic policy evaluator (actor attributes, scopes, per-collection CEL rules, AEP-151 Operations, and Proposals).
-   - **`homestead`** layers household semantics (`admin`/`member`/`guest` roles, `household` vs. `people/{id}` ownership, Guest Share surfaces, and `ext.<app>` isolation) as an opinionated policy preset on top of `homebase`.
+3. **Domain-agnostic by default:** Homestead owns the generic policy evaluator (actor attributes, scopes, per-collection CEL rules, AEP-151 Operations, and Proposals) with no hardcoded domain roles.
 
 ---
 
@@ -61,7 +59,7 @@ pub struct ActorContext {
 ### v1 Agent Classification Rules (Simple & Bypass-Proof)
 1. **Every request to `POST /mcp`** sets `is_agent = true` (even if invoked with a regular token).
 2. **Any OAuth 2.1 token backed by `agent_connections`** (`Store::is_agent_connection(app_id)`) sets `kind = Agent, is_agent = true` on **both** `/mcp` and REST `/v1/*` — so an MCP agent cannot bypass guardrails by calling `DELETE /v1/...` directly with the same Bearer token.
-3. **Static API tokens** (`homebase token create` / `#/tokens`) carry an explicit `client_kind` column on `apps` (`"app"` or `"agent"`, default `"app"` for installed Homestead UI apps and selectable when creating API tokens).
+3. **Static API tokens** (`homestead token create` / `#/tokens`) carry an explicit `client_kind` column on `apps` (`"app"` or `"agent"`, default `"app"` for installed Homestead UI apps and selectable when creating API tokens).
 4. **Direct human sessions** (`Principal::Person`: WebAuthn Passkey `session`, local desktop key, claimed invite `device`) have `kind = Person, is_human = true, is_agent = false`.
 5. **Bundled Homestead app pages** (`kind = "page"`) have `kind = App, is_human = false, is_agent = false`, with `person` and `role` populated from the signed-in user. Autonomous background QuickJS handlers (`person: None`) have `is_agent = true`.
 
@@ -69,7 +67,7 @@ Because CEL rules evaluate `actor.is_agent`, `actor.is_human`, and `actor.kind`,
 
 ---
 
-## 3. Generic Homebase Policy Engine (`crates/core/src/policy.rs`)
+## 3. Generic Homestead Policy Engine (`crates/core/src/policy.rs`)
 
 ### 3.1 Scopes (`read` | `propose` | `extend` | `write`)
 
@@ -143,14 +141,12 @@ Reuses our safe, loop-free, bounded-depth CEL parser with policy-specific extens
 - If a collection uses the default owner rule, SQLite filters via indexed `owner IN (...)` (zero overhead).
 - If a collection defines a custom `read.allow` CEL rule, `Store::list` evaluates the CEL expression per candidate row during pagination so unreadable records are **never** returned and never leak existence.
 
-### 3.3 Default Policies: Homebase vs. Homestead
+### 3.3 Default Collection Policies
 
-- **Homebase default for new collections:**
-  - `read` / `create` / `update` / `delete`: `allow` for Admins, Members, and scoped Apps/Agents within visible owners (`household` or `actor.person`).
-  - **Agent-safe guardrail:** `delete.require_proposal = "actor.is_agent"` by default — even an agent granted `<coll>:write` cannot silently delete records unless the admin explicitly clears that guardrail.
-  - Built-in `people` collection: `create`/`update`/`delete` restricted to `Admin` (with `actor.is_agent` gated to proposal even on admin-delegated agent tokens).
-- **Homestead overlay (when `apps` feature / `Edition::Homestead` is active):**
-  - Enforces `ext.<app>` namespace ownership (`Access::Extend`), `people` guest projection, and `Principal::Share` surface-scoped access on top of the same core policy evaluator.
+- **Default for new collections:**
+  - `read` / `create` / `update` / `delete`: `allow` for Superusers, authenticated owners, and scoped Apps/Agents within visible owners (`groups/*`, `users/*`, `apps/*`, or explicit grants).
+  - **Agent-safe guardrail:** `delete.require_proposal = "actor.is_agent"` by default — even an agent granted `<coll>:write` cannot silently delete records unless a superuser explicitly clears that guardrail.
+  - Built-in `users` collection: users can read their own record (`actor.path == record.path`); superusers manage user records.
 
 ---
 
@@ -354,11 +350,11 @@ CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, stat
 
 ## 7. Delivery Plan (2 Clean PRs)
 
-### PR 1: Generic Homebase Policy Engine + Collection CEL Rules + `propose` Scopes
+### PR 1: Generic Homestead Policy Engine + Collection CEL Rules + `propose` Scopes
 - Add `crates/core/src/policy.rs`: `ActorContext`, `ActorKind`, `Decision`, `CollectionPolicy`, `VerbPolicy`, and policy CEL parser/evaluator.
 - Add `policy` column migration on `collections` table + `client_kind` column migration on `apps` table; reserve `"operations"` and `"links"` in `RESERVED_COLLECTION_NAMES` / `RESERVED_V1_SEGMENTS`.
 - Add `:propose` scope parsing across `auth.rs`, `access.rs`, `oauth.rs`, `steward.rs`, and `TokensView`.
-- Route all `homebase-server` authorization checks through the unified `evaluate_policy(...)` engine while preserving 100% of Homestead's household defaults and tests.
+- Route all `homestead-server` authorization checks through the unified `evaluate_policy(...)` engine.
 - Expose `policy` in `GET/POST/PATCH /v1/types` and OpenAPI 3.1.
 
 ### PR 2: AEP-151 Operations + Proposals Engine + SDK + MCP + Review Inbox UI

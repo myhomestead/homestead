@@ -453,12 +453,12 @@ describe('e2e/harness.mjs self-tests', () => {
         });
         if (req.url === '/v1/sessions/current') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ principal: 'people/alex', app: 'demo-app' }));
+          res.end(JSON.stringify({ principal: 'users/alex', app: 'demo-app' }));
           return;
         }
-        if (req.url === '/v1/apps/demo-app:runHandler') {
+        if (req.url === '/v1/tasks') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, pong: true }));
+          res.end(JSON.stringify({ results: [{ id: 't1', path: 'tasks/t1', title: 'Ping' }] }));
           return;
         }
         if (req.url === '/v1/unauth') {
@@ -479,11 +479,11 @@ describe('e2e/harness.mjs self-tests', () => {
       const hs = await connect(buildSdkOptions({ port, appId: 'demo-app', token: 'hsp_testtok' }));
       assert.equal(hs.hub, `http://localhost:${port}`);
 
-      const run = await hs.runHandler('ping', { x: 1 });
-      assert.equal(run.pong, true);
+      const list = await hs.records.list('tasks');
+      assert.equal(list.results[0].title, 'Ping');
       assert.ok(
-        seen.some((r) => r.url === '/v1/apps/demo-app:runHandler' && r.auth === 'Bearer hsp_testtok'),
-        `expected /v1/apps/demo-app:runHandler (not apps/null), saw: ${JSON.stringify(seen)}`,
+        seen.some((r) => r.url === '/v1/tasks' && r.auth === 'Bearer hsp_testtok'),
+        `expected /v1/tasks with Bearer auth, saw: ${JSON.stringify(seen)}`,
       );
 
       // Unexpected 401 should fail immediately via location.assign instead of hanging forever

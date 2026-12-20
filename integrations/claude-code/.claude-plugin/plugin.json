@@ -1,12 +1,12 @@
 {
   "name": "homestead",
-  "version": "0.2.0",
-  "description": "Build and change apps for your family's Homestead: connects Claude Code to your Homestead and teaches it the build workflow.",
+  "version": "0.3.0",
+  "description": "Connect Claude Code to your Homestead AI-native AEP backend over MCP for schema management, data queries, proposals, hooks, and custom actions.",
   "userConfig": {
     "homestead_url": {
       "type": "string",
       "title": "Homestead address",
-      "description": "Your Homestead's address, such as http://localhost:8787 or https://ellis.example.com. You'll sign in through your Homestead the first time."
+      "description": "Your Homestead server address, such as http://localhost:8787 or https://api.example.com."
     }
   }
 }

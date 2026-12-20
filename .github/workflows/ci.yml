@@ -21,7 +21,7 @@ env:
 
 jobs:
   rust:
-    name: Rust (clippy, test, registry)
+    name: Rust (clippy, test)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -41,9 +41,6 @@ jobs:
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
-
-      - name: Validate app registry
-        run: cargo run -p homestead-cli -- registry validate
 
   web-and-js:
     name: Web & JS (typecheck, build, tests, lint)
@@ -66,8 +63,8 @@ jobs:
       - name: Typecheck web frontend
         run: npm --prefix web run typecheck
 
-      - name: Build console and hub UI runtime
-        run: npm --prefix web run build
+      - name: Build console UI
+        run: npm --prefix web run build:console
 
       - name: Run JS SDK tests
         run: npm --prefix sdk/js test
@@ -93,7 +90,7 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Build homestead (debug)
-        run: cargo build -p homestead-cli --bin homestead
+        run: cargo build -p homestead --bin homestead
 
       - name: Build macOS desktop package
         run: swift build --package-path desktop-macos
