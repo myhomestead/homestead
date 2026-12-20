@@ -115,9 +115,9 @@ public struct HubLogsView: View {
         macOS: \(os)
         Data folder: \(HubProcess.dataDirectory.path) (\(dataSize))
         Reachability: \(appState.reachabilityLabel)
-        Hub running: \(appState.hubProcess.isRunning)
+        Server running: \(appState.hubProcess.isRunning)
 
-        --- Recent Hub Logs ---
+        --- Recent Server Logs ---
         """
         let text = header + "\n" + appState.hubLogs.suffix(200).joined(separator: "\n")
         NSPasteboard.general.clearContents()

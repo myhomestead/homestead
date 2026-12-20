@@ -15,12 +15,10 @@ public final class AppState: ObservableObject {
     @Published public var needsSetup = false
     @Published public var justCompletedSetup = false
 
-    @Published public var installedApps: [InstalledApp] = []
     @Published public var stats: HomesteadStats?
     @Published public var backupSettings: BackupSettings?
     @Published public var backups: BackupListResponse?
     @Published public var recoveryKey: String?
-    @Published public var appStorageSettings: AppStorageSettings?
     @Published public var pendingRestoreURL: URL?
 
     @Published public var isBackingUp = false
@@ -113,6 +111,12 @@ public final class AppState: ObservableObject {
         return homestead?.origin ?? "http://localhost:\(hubProcess.listenPort)"
     }
 
+    public var apiURLString: String {
+        let base = (bestReachableURLString ?? "http://localhost:\(hubProcess.listenPort)")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "\(base)/v1/"
+    }
+
     public var mcpURLString: String {
         let base = (bestReachableURLString ?? "http://localhost:\(hubProcess.listenPort)")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -121,43 +125,35 @@ public final class AppState: ObservableObject {
 
     public var reachabilityLabel: String {
         if homestead?.frontDoor?.origin != nil {
-            return "Front door"
+            return "Remote Relay"
         }
         if homestead?.tailscaleOrigin != nil {
             return "Tailscale"
         }
         if homestead?.lanOrigin != nil {
-            return "Home Wi-Fi"
+            return "LAN"
         }
         return "This Mac"
     }
 
     public var healthSummaryLine: String {
-        if let _ = startupError { return "Needs attention" }
+        if startupError != nil { return "Needs attention" }
         if isStarting { return "Starting…" }
         if needsSetup { return "Ready for setup" }
         if isBackingUp { return "Backing up…" }
-        let backupPart: String
+        let secondary: String
         if let latest = backups?.results.first?.createTime {
-            backupPart = "Backup \(Formatters.relativeDate(from: latest))"
+            secondary = "Backup \(Formatters.relativeDate(from: latest))"
+        } else if let count = stats?.collections?.count {
+            secondary = "\(count) \(count == 1 ? "collection" : "collections")"
         } else {
-            backupPart = "\(installedApps.count) \(installedApps.count == 1 ? "app" : "apps")"
+            secondary = "Running"
         }
-        return "\(reachabilityLabel) · \(backupPart)"
+        return "\(reachabilityLabel) · \(secondary)"
     }
 
     public var workspaceFolderURL: URL {
-        if let raw = appStorageSettings?.workspaceDir, !raw.isEmpty {
-            return URL(fileURLWithPath: raw, isDirectory: true)
-        }
-        return hubProcess.workspaceDir
-    }
-
-    public var appsFolderURL: URL {
-        if let raw = appStorageSettings?.appsDir, !raw.isEmpty {
-            return URL(fileURLWithPath: raw, isDirectory: true)
-        }
-        return workspaceFolderURL.appendingPathComponent("apps", isDirectory: true)
+        hubProcess.workspaceDir
     }
 
     // MARK: - Lifecycle
@@ -190,7 +186,7 @@ public final class AppState: ObservableObject {
             try? await Task.sleep(for: .milliseconds(250))
         }
 
-        startupError = "Homestead took too long to start. Open Hub Logs for details."
+        startupError = "Homestead took too long to start. Open Server Logs for details."
         isStarting = false
     }
 
@@ -213,45 +209,40 @@ public final class AppState: ObservableObject {
     public func refreshDashboardData() async {
         await refreshCoreState()
         guard !needsSetup else { return }
-        async let appsTask = client.listApps()
         async let statsTask = client.stats()
         async let backupSettingsTask = client.backupSettings()
         async let backupsTask = client.listBackups()
-        async let storageTask = client.appStorageSettings()
 
-        if let apps = try? await appsTask { self.installedApps = apps }
         if let s = try? await statsTask { self.stats = s }
         if let bs = try? await backupSettingsTask { self.backupSettings = bs }
         if let bl = try? await backupsTask { self.backups = bl }
-        if let st = try? await storageTask { self.appStorageSettings = st }
     }
 
     // MARK: - Quick Start Actions
 
     public func completeQuickSetup(
-        displayName: String,
-        homesteadName: String,
-        starterAppIDs: [String],
-        includeSampleData: Bool
+        email: String,
+        password: String,
+        displayName: String? = nil,
+        homesteadName: String? = nil
     ) async throws {
         guard let code = hubProcess.setupCode, !code.isEmpty else {
             throw HubAPIError.server(status: 0, message: "Setup code is not ready yet. Try again in a moment.")
         }
-        let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty else {
-            throw HubAPIError.server(status: 400, message: "Enter your name to get started.")
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmail.isEmpty, cleanEmail.contains("@") else {
+            throw HubAPIError.server(status: 400, message: "Enter a valid superuser email address.")
         }
-        _ = try await client.completeSetup(
+        guard password.count >= 8 else {
+            throw HubAPIError.server(status: 400, message: "Password must be at least 8 characters.")
+        }
+        _ = try await client.bootstrapSuperuser(
             setupCode: code,
-            displayName: cleanName,
+            email: cleanEmail,
+            password: password,
+            displayName: displayName,
             homesteadName: homesteadName
         )
-        for appID in starterAppIDs {
-            try? await client.installRegistryApp(id: appID)
-        }
-        if includeSampleData && !starterAppIDs.isEmpty {
-            try? await client.seedSampleData()
-        }
         self.justCompletedSetup = true
         self.needsSetup = false
         await refreshDashboardData()
@@ -308,14 +299,10 @@ public final class AppState: ObservableObject {
         NSWorkspace.shared.open(hubProcess.consoleURL(route: route))
     }
 
-    public func revealHomesteadFolder() {
-        let url = workspaceFolderURL
+    public func revealDataFolder() {
+        let url = hubProcess.dataDir
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.open(url)
-    }
-
-    public func revealAppsFolder() {
-        revealHomesteadFolder()
     }
 
     public func toggleLaunchAtLogin(_ enabled: Bool) {

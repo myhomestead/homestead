@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Hub API Models
+// MARK: - Homestead Server API Models
 
 public struct HomesteadInfo: Decodable, Sendable, Equatable {
     public let displayName: String?
@@ -67,74 +67,62 @@ public struct CurrentSession: Decodable, Sendable, Equatable {
     }
 }
 
+public struct SuperuserSummary: Decodable, Sendable, Equatable {
+    public let id: String
+    public let path: String
+    public let email: String
+    public let displayName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, email
+        case displayName = "display_name"
+    }
+
+    public init(id: String, path: String, email: String, displayName: String? = nil) {
+        self.id = id
+        self.path = path
+        self.email = email
+        self.displayName = displayName
+    }
+}
+
 public struct IssuedToken: Decodable, Sendable {
     public let token: String
     public let principal: String?
+    public let superuser: SuperuserSummary?
 
-    public init(token: String, principal: String? = nil) {
+    public var effectivePrincipal: String? {
+        principal ?? superuser?.path
+    }
+
+    public init(token: String, principal: String? = nil, superuser: SuperuserSummary? = nil) {
         self.token = token
         self.principal = principal
+        self.superuser = superuser
     }
-}
-
-public struct InstalledApp: Decodable, Identifiable, Sendable, Equatable {
-    public let id: String
-    public let displayName: String
-    public let description: String?
-    public let version: String?
-    public let hasPages: Bool?
-    public let url: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id
-        case displayName = "display_name"
-        case description, version
-        case hasPages = "has_pages"
-        case url
-    }
-
-    public init(
-        id: String,
-        displayName: String,
-        description: String? = nil,
-        version: String? = nil,
-        hasPages: Bool? = true,
-        url: String? = nil
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.description = description
-        self.version = version
-        self.hasPages = hasPages
-        self.url = url
-    }
-}
-
-public struct InstalledAppsResponse: Decodable, Sendable {
-    public let results: [InstalledApp]
 }
 
 public struct HomesteadStats: Decodable, Sendable {
     public let collections: [String: Int]?
     public let apps: Int?
+    public let openProposals: Int?
     public let files: Int?
-    public let sampleDataCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case collections, apps, files
-        case sampleDataCount = "sample_data_count"
+        case openProposals = "open_proposals"
     }
 
     public init(
         collections: [String: Int]? = nil,
         apps: Int? = nil,
-        files: Int? = nil,
-        sampleDataCount: Int? = nil
+        openProposals: Int? = nil,
+        files: Int? = nil
     ) {
         self.collections = collections
         self.apps = apps
+        self.openProposals = openProposals
         self.files = files
-        self.sampleDataCount = sampleDataCount
     }
 }
 
@@ -200,72 +188,9 @@ public struct RecoveryKeyResponse: Decodable, Sendable {
     }
 }
 
-public struct AppStorageSettings: Decodable, Sendable {
-    public let workspaceDir: String?
-    public let appsDir: String
-
-    enum CodingKeys: String, CodingKey {
-        case workspaceDir = "workspace_dir"
-        case appsDir = "apps_dir"
-    }
-
-    public init(workspaceDir: String? = nil, appsDir: String) {
-        self.workspaceDir = workspaceDir
-        self.appsDir = appsDir
-    }
-}
-
 public struct ProblemDetail: Decodable, Sendable {
     public let title: String?
     public let detail: String?
-}
-
-// MARK: - Starter Apps
-
-public struct StarterAppOption: Identifiable, Sendable {
-    public let id: String
-    public let name: String
-    public let summary: String
-    public let symbol: String
-    public let defaultSelected: Bool
-
-    public static let defaults: [StarterAppOption] = [
-        StarterAppOption(
-            id: "documents",
-            name: "Documents",
-            summary: "Private vault with search & guest share packets",
-            symbol: "doc.text.fill",
-            defaultSelected: true
-        ),
-        StarterAppOption(
-            id: "grocery-list",
-            name: "Grocery List",
-            summary: "Shared offline-ready shopping list",
-            symbol: "cart.fill",
-            defaultSelected: true
-        ),
-        StarterAppOption(
-            id: "recipes",
-            name: "Recipes",
-            summary: "Household recipes that push to Grocery List",
-            symbol: "fork.knife",
-            defaultSelected: true
-        ),
-        StarterAppOption(
-            id: "receipts",
-            name: "Receipts",
-            summary: "HSA medical & charitable donation tracker",
-            symbol: "receipt.fill",
-            defaultSelected: false
-        ),
-        StarterAppOption(
-            id: "people",
-            name: "People",
-            summary: "Household member profiles & details",
-            symbol: "person.2.fill",
-            defaultSelected: false
-        ),
-    ]
 }
 
 // MARK: - Launch Options
@@ -287,19 +212,22 @@ public struct DevLaunchOptions: Sendable, Equatable {
     }
 }
 
-// MARK: - Hub API Protocol
+// MARK: - Server API Protocol
 
 public protocol HubAPI: Sendable {
     func setToken(_ token: String?) async
     func getHomestead() async throws -> HomesteadInfo
-    func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken
+    func bootstrapSuperuser(
+        setupCode: String,
+        email: String,
+        password: String,
+        displayName: String?,
+        homesteadName: String?
+    ) async throws -> IssuedToken
     func localSignIn(localKey: String) async throws -> IssuedToken
     func currentSession() async throws -> CurrentSession
     func restoreBackup(fileURL: URL, setupCode: String, recoveryKey: String) async throws
     func restoreBackupFromFolder(folderURL: URL, setupCode: String, recoveryKey: String) async throws
-    func listApps() async throws -> [InstalledApp]
-    func installRegistryApp(id: String) async throws
-    func seedSampleData() async throws
     func stats() async throws -> HomesteadStats
     func backupSettings() async throws -> BackupSettings
     func updateBackupSettings(folder: String?, enabled: Bool?) async throws -> BackupSettings
@@ -307,7 +235,6 @@ public protocol HubAPI: Sendable {
     func runBackupNow() async throws
     func listBackups() async throws -> BackupListResponse
     func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse
-    func appStorageSettings() async throws -> AppStorageSettings
 }
 
 // MARK: - Formatters

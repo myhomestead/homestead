@@ -32,19 +32,16 @@ final class SnapshotRenderTests: XCTestCase {
             lanOrigin: "http://ellis.local:8787",
             setupComplete: true
         )
-        runningState.installedApps = [
-            InstalledApp(id: "documents", displayName: "Documents", version: "2.0.0", url: "http://documents.apps.localhost:8787/"),
-        ]
 
         let setupState = AppState(hubProcess: HubProcess(), client: FakeHubAPI(), startObservers: false)
         setupState.isStarting = false
         setupState.needsSetup = true
 
         let cases: [(String, AnyView, NSSize)] = [
-            ("menubar-running", AnyView(MenuBarView().environmentObject(runningState)), NSSize(width: 280, height: 360)),
+            ("menubar-running", AnyView(MenuBarView().environmentObject(runningState)), NSSize(width: 280, height: 340)),
             ("menubar-setup", AnyView(MenuBarView().environmentObject(setupState)), NSSize(width: 280, height: 260)),
-            ("quickstart-setup", AnyView(QuickStartView().environmentObject(setupState)), NSSize(width: 480, height: 560)),
-            ("quickstart-handoff", AnyView(QuickStartView().environmentObject(runningState)), NSSize(width: 480, height: 520)),
+            ("quickstart-setup", AnyView(QuickStartView().environmentObject(setupState)), NSSize(width: 480, height: 420)),
+            ("quickstart-handoff", AnyView(QuickStartView().environmentObject(runningState)), NSSize(width: 480, height: 500)),
             ("hub-logs", AnyView(HubLogsView().environmentObject(runningState)), NSSize(width: 600, height: 380)),
         ]
 

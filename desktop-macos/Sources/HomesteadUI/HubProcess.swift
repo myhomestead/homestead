@@ -167,7 +167,7 @@ public final class HubProcess {
         guard let binary = Self.locateHubBinary() else {
             throw HubAPIError.server(
                 status: 0,
-                message: "Could not find the homestead binary. Run `cargo build -p homestead-cli` or `./desktop-macos/dev.sh` first."
+                message: "Could not find the homestead binary. Run `cargo build -p homestead --bin homestead` or `./desktop-macos/dev.sh` first."
             )
         }
 
@@ -191,12 +191,9 @@ public final class HubProcess {
             "--origin", "http://localhost:\(listenPort)",
         ]
         let env = ProcessInfo.processInfo.environment
-        if let customAppsDir = env["HOMESTEAD_APPS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !customAppsDir.isEmpty {
-            args.append(contentsOf: ["--apps-dir", (customAppsDir as NSString).expandingTildeInPath])
-        } else if let rawDataDir = env["HOMESTEAD_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawDataDir.isEmpty,
-                  env["HOMESTEAD_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+        if let rawDataDir = env["HOMESTEAD_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawDataDir.isEmpty,
+           env["HOMESTEAD_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             // Keep isolated/dev launches separate from the user's real ~/homestead folder.
             args[2] = dataDir.path
         }

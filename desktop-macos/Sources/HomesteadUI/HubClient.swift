@@ -92,15 +92,28 @@ public actor HubClient: HubAPI {
         try await request("GET", path: "/v1/homestead")
     }
 
-    public func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken {
-        let adminID = Self.idFromName(displayName)
-        let cleanHome = homesteadName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let issued: IssuedToken = try await request("POST", path: "/v1/homestead:setup", body: [
+    public func bootstrapSuperuser(
+        setupCode: String,
+        email: String,
+        password: String,
+        displayName: String?,
+        homesteadName: String?
+    ) async throws -> IssuedToken {
+        var body: [String: Any] = [
             "setup_code": setupCode,
-            "homestead_name": cleanHome.isEmpty ? "Homestead" : cleanHome,
-            "admin_id": adminID,
-            "display_name": displayName,
-        ])
+            "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+            "password": password,
+            "set_cookie": false,
+        ]
+        if let displayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !displayName.isEmpty {
+            body["display_name"] = displayName
+        }
+        if let homesteadName = homesteadName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !homesteadName.isEmpty {
+            body["homestead_name"] = homesteadName
+        }
+        let issued: IssuedToken = try await request("POST", path: "/v1/superusers:bootstrap", body: body)
         self.bearerToken = issued.token
         return issued
     }
@@ -142,27 +155,11 @@ public actor HubClient: HubAPI {
         )
     }
 
-    // MARK: - Apps & Samples
-
-    public func listApps() async throws -> [InstalledApp] {
-        let res: InstalledAppsResponse = try await request("GET", path: "/v1/apps")
-        return res.results
-    }
-
-    public func installRegistryApp(id: String) async throws {
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        _ = try await rawRequest("POST", path: "/v1/registry/\(encoded):install", body: [:])
-    }
-
-    public func seedSampleData() async throws {
-        _ = try await rawRequest("POST", path: "/v1/homestead:seedSampleData", body: [:])
-    }
-
     public func stats() async throws -> HomesteadStats {
         try await request("GET", path: "/v1/homestead/stats")
     }
 
-    // MARK: - Backups & Storage
+    // MARK: - Backups
 
     public func backupSettings() async throws -> BackupSettings {
         try await request("GET", path: "/v1/homestead/backup-settings")
@@ -194,32 +191,5 @@ public actor HubClient: HubAPI {
             body["recovery_key"] = recoveryKey
         }
         return try await request("POST", path: "/v1/homestead:verifyBackup", body: body)
-    }
-
-    public func appStorageSettings() async throws -> AppStorageSettings {
-        try await request("GET", path: "/v1/homestead/app-storage-settings")
-    }
-
-    // MARK: - Helpers
-
-    public static func idFromName(_ name: String) -> String {
-        let lower = name.lowercased()
-        var out = ""
-        var prevDash = false
-        for scalar in lower.unicodeScalars {
-            if (scalar >= "a" && scalar <= "z") || (scalar >= "0" && scalar <= "9") {
-                out.unicodeScalars.append(scalar)
-                prevDash = false
-            } else if !prevDash && !out.isEmpty {
-                out.append("-")
-                prevDash = true
-            }
-        }
-        while out.hasSuffix("-") { out.removeLast() }
-        if out.isEmpty { return "admin" }
-        if let first = out.unicodeScalars.first, !(first >= "a" && first <= "z") {
-            out = "p-\(out)"
-        }
-        return String(out.prefix(63))
     }
 }
