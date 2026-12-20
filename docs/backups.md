@@ -65,7 +65,7 @@ See `crates/core/src/backup.rs` for the format.
    sign-ins. Turn the old computer's Homestead off.
 
 Without the desktop app:
-`HOMESTEAD_RECOVERY_KEY=… homestead-hub --db new.db --restore /path/to/Homestead\ Backups`
+`HOMESTEAD_RECOVERY_KEY=… homestead serve --db new.db --restore /path/to/Homestead\ Backups`
 (accepts either a backup folder or a `.hsbackup` file).
 
 Passkeys are tied to the address they were made at. If the new computer
@@ -75,9 +75,9 @@ stays the same.
 
 ## Change feed & offline sync
 
-`GET /v1/changes` is a feed of changes since a cursor, filtered to what the
-caller may see. The offline-first Web SDK uses it for live updates and
-reconnecting offline edits. See `docs/apps.md`.
+`GET /v1/changes` (and `GET /v1/changes:stream` for SSE) is a feed of changes since a cursor, filtered to what the
+caller may see. `@homestead2/sdk` uses it for live updates and
+reconnecting offline edits. See [`docs/aep-client-sdk.md`](aep-client-sdk.md).
 
 ## The access log
 

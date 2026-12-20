@@ -21,11 +21,13 @@ Homestead exposes focused, permission-checked tools over `/mcp`, plus every regi
 
 | Category | Tools |
 | --- | --- |
-| **Discovery & Schemas** | `describe_homestead`, `list_schemas`, `create_collection`, `update_collection`, `delete_collection` |
-| **Data & Search** | `search_records`, `list_records`, `get_record`, `create_record`, `update_record`, `delete_record`, `list_links`, `read_blob` |
-| **Permissions & Explain** | `list_groups`, `list_grants`, `explain_policy` |
-| **Proposals & Operations** | `create_proposal`, `list_proposals`, `get_operation` |
-| **Hooks & Custom Actions** | `list_hooks`, `list_actions`, `list_invocations`, plus dynamic `action_*` tools for every registered Custom Action |
+| **Discovery & Schemas** | `describe_homestead`, `list_schemas`, `create_schema`, `update_schema`, `delete_schema` |
+| **Data & Search** | `search_records`, `list_records` (supports `filter`, `order_by`, `max_page_size`, `page_token`), `get_record`, `create_record`, `update_record`, `delete_record`, `list_links`, `read_blob` |
+| **Permissions & Explain** | `list_groups`, `list_grants`, `create_grant`, `revoke_grant`, `explain_policy` |
+| **Proposals & Operations** | `propose_changes`, `list_operations`, `get_operation`, `cancel_operation` |
+| **Custom Actions** | Dynamic `action_*` tools for every registered Custom Action with `expose_mcp: true` |
+
+> **Consistent Authorization:** Every MCP tool evaluates Permissions v2 with `actor.is_agent == true` (including superuser tokens over `/mcp`), enforcing identical row visibility, field-level read redaction, `?filter=` side-channel guards, blob grants/denies, link endpoint checks, and `require_proposal` rules as agent REST and SSE streams. See [`examples/expense-approval-agent/`](../examples/expense-approval-agent/README.md) for a runnable end-to-end example.
 
 ## Human-in-the-Loop Proposals & AEP-151 Operations
 

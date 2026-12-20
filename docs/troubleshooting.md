@@ -97,11 +97,12 @@ For command-line restore options, see [Backups, recovery and moving](backups.md)
 
 ### Cloud AI assistants (`claude.ai`, `chatgpt.com`) can't connect to my MCP URL
 Cloud web assistants run on external servers and cannot reach
-`http://localhost:8787/mcp`. To connect a cloud web assistant over MCP, turn on
-a **Cloudflare Tunnel** or **E2E Encrypted Relay** under **Remote Access** so
-your Homestead has a public `https://…/mcp` address. Local desktop tools
-(Claude Code, Claude Desktop, Codex, Cursor on the same computer) can connect
-directly to `http://localhost:8787/mcp`.
+`http://localhost:8787/mcp`. To connect a cloud web assistant over MCP, put
+Homestead behind your preferred HTTPS reverse proxy or tunnel (Caddy, nginx,
+Tailscale Funnel, or Cloudflare Tunnel) and start it with
+`--origin https://your-domain` so it advertises a public `https://…/mcp`
+address. Local desktop tools (Claude Code, Claude Desktop, Codex, Cursor on the
+same computer) can connect directly to `http://localhost:8787/mcp`.
 
 ### In-app AI features aren't responding
 Check **AI & MCP** (`#/ai`):

@@ -23,33 +23,35 @@ Every request separates **who is acting (`principal`)** from **what software or 
 
 | Principal Kind | Canonical Path | Examples | Can Own Records, Join Groups, Hold Grants? |
 | --- | --- | --- | --- |
-| **User (Human)** | `people/{id}` | `people/alex`, `people/sam` | Yes |
+| **Superuser (Operator)** | `superusers/{id}` | `superusers/alex` | Yes (bypasses policies on direct REST; subject to agent rules on MCP) |
+| **User (Human)** | `users/{id}` | `users/alex`, `users/sam` | Yes |
 | **Service / Agent Account** | `apps/{id}` | `apps/invoice-bot`, `apps/stripe-sync` | Yes (for headless/autonomous workloads) |
 
 Every authenticated request resolves to a server-verified `ActorContext`:
 
 ```json
 {
-  "user": "people/alex",
+  "user": "users/alex",
   "client": "apps/claude-code",
-  "principal": "people/alex",
+  "principal": "users/alex",
   "kind": "agent",
   "path": "apps/claude-code",
   "id": "claude-code",
-  "person": "people/alex",
-  "role": "admin",
-  "groups": ["groups/admins", "groups/members", "groups/household"],
+  "person": "users/alex",
+  "role": null,
+  "groups": ["groups/finance", "groups/household"],
   "client_groups": ["groups/mcp-assistants"],
   "scopes": ["receipts:read", "expenses:propose"],
   "is_human": false,
-  "is_agent": true
+  "is_agent": true,
+  "is_superuser": false
 }
 ```
 
 #### Four Caller Shapes
-1. **Direct Human** (`user = people/alex`, `client = null`, `is_human = true`, `is_agent = false`): Full user permissions; no token scope ceiling.
-2. **User via App** (`user = people/alex`, `client = apps/recipes`, `is_human = false`, `is_agent = false`): Strict intersection `user ∩ client_token`.
-3. **User via Agent** (`user = people/alex`, `client = apps/claude-code`, `is_human = false`, `is_agent = true`): Strict intersection `user ∩ client_token`, plus `actor.is_agent == true` guardrails (MCP requests always force `is_agent = true`).
+1. **Direct Human** (`user = users/alex`, `client = null`, `is_human = true`, `is_agent = false`): Full user permissions; no token scope ceiling.
+2. **User via App** (`user = users/alex`, `client = apps/recipes`, `is_human = false`, `is_agent = false`): Strict intersection `user ∩ client_token`.
+3. **User via Agent** (`user = users/alex`, `client = apps/claude-code`, `is_human = false`, `is_agent = true`): Strict intersection `user ∩ client_token`, plus `actor.is_agent == true` guardrails (MCP requests always force `is_agent = true`).
 4. **Headless / Autonomous Agent** (`user = null`, `client = apps/invoice-bot`, `principal = apps/invoice-bot`, `is_human = false`, `is_agent = true`): Uses the agent's own groups, grants, and token scopes — no fake "bot user" account required.
 
 ### 2.2 Groups (`groups/{id}`)
@@ -57,7 +59,7 @@ Every authenticated request resolves to a server-verified `ActorContext`:
 A **Group** is strictly a set of **subjects (principals)** — never a folder of data records.
 
 #### Allowed Members
-1. **Users** (`people/{id}`)
+1. **Users & Superusers** (`users/{id}`, `superusers/{id}`)
 2. **Service / Agent Principals** (`apps/{id}`)
 3. **Other Groups** (`groups/{id}`), nested up to **depth 4** (cycles rejected on write with `400 InvalidArgument`).
 
@@ -73,7 +75,7 @@ CREATE TABLE IF NOT EXISTS groups (
 
 CREATE TABLE IF NOT EXISTS group_members (
     group_id    TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
-    member      TEXT NOT NULL,           -- "people/{id}" | "apps/{id}" | "groups/{id}"
+    member      TEXT NOT NULL,           -- "users/{id}" | "superusers/{id}" | "apps/{id}" | "groups/{id}"
     role        TEXT NOT NULL DEFAULT 'member', -- "member" | "manager"
     expire_time TEXT,                    -- optional RFC 3339 expiry
     create_time TEXT NOT NULL,
@@ -96,11 +98,11 @@ CREATE INDEX IF NOT EXISTS group_members_by_member ON group_members (member);
 
 ### 2.3 Real Record & Blob Ownership (`owner`)
 
-`schema::validate_owner` is unlocked to accept:
-- `"people/{id}"` (private to one user)
-- `"groups/{id}"` (owned by a group, e.g. `"groups/household"`, `"groups/org-acme"`)
+`schema::validate_owner` accepts:
+- `"users/{id}"` / `"superusers/{id}"` (private to one user or superuser)
+- `"groups/{id}"` (owned by a group, e.g. `"groups/finance"`, `"groups/org-acme"`)
 - `"apps/{id}"` (owned by a headless service/agent principal)
-- `"household"` (backwards-compatible alias resolved identically to `"groups/household"`)
+- `"household"` (backwards-compatible default alias resolved identically to `"groups/household"`)
 
 `owner` is a **data attribute**, not a hardcoded bypass — whether an owner has access to a collection is determined by the collection's policy (`default_posture` + explicit rules).
 
@@ -114,7 +116,7 @@ Grants provide per-record, per-collection, and per-blob sharing, temporary acces
 ```sql
 CREATE TABLE IF NOT EXISTS grants (
     id          TEXT PRIMARY KEY,        -- "gr_..."
-    subject     TEXT NOT NULL,           -- "people/{id}" | "groups/{id}" | "apps/{id}" | "*"
+    subject     TEXT NOT NULL,           -- "users/{id}" | "superusers/{id}" | "groups/{id}" | "apps/{id}" | "*"
     resource    TEXT NOT NULL,           -- "{coll}/{id}" | "{coll}" | "blobs/{id}" | "*"
     verbs       TEXT NOT NULL,           -- JSON array: ["read"], ["read","update"], ["*"]
     effect      TEXT NOT NULL DEFAULT 'allow', -- "allow" | "require_proposal" | "deny"
@@ -130,7 +132,7 @@ CREATE INDEX IF NOT EXISTS grants_by_resource ON grants (resource);
 
 ### 3.2 Semantics & Effects
 - **`allow`**: Grants matching verbs on `resource` to `subject` (optionally limited to `fields` and gated by `condition`).
-- **`require_proposal`**: Either grants *propose-only* access to a non-owner, or downgrades an owner's direct access when `condition` matches (e.g., `subject: "people/sam", resource: "notes/n1", effect: "require_proposal", condition: "actor.is_agent"`).
+- **`require_proposal`**: Either grants *propose-only* access to a non-owner, or downgrades an owner's direct access when `condition` matches (e.g., `subject: "users/sam", resource: "notes/n1", effect: "require_proposal", condition: "actor.is_agent"`).
 - **`deny`**: Explicit **forbid** that overrides ownership, collection `allow`, and `allow` grants (e.g., `"Hide from AI assistants"`: `subject: "*", resource: "notes/diary", verbs: ["*"], effect: "deny", condition: "actor.is_agent"`).
 
 ### 3.3 Granting Authority & Anti-Escalation
@@ -155,7 +157,7 @@ CREATE INDEX IF NOT EXISTS grants_by_resource ON grants (resource);
 | `default_posture` | Expanded Baseline | Typical Use |
 | --- | --- | --- |
 | `"owner_and_grants"` | `read/create/update/delete.allow = "is_owner(actor, record) \|\| has_grant(actor, record, <verb>)"` (+ `is_owner(actor, next)` on writes) | Normal user, team, and household data (`tasks`, `notes`, `documents`) |
-| `"admin_only"` | `read/create/update/delete.allow = "in_group(actor, \"groups/admins\") \|\| has_grant(actor, record, <verb>)"` | Sensitive/system collections (`people`, `invoices`, `audit_logs`) |
+| `"admin_only"` | `read/create/update/delete.allow = "in_group(actor, \"groups/admins\") \|\| has_grant(actor, record, <verb>)"` | Sensitive/system collections (`users`, `invoices`, `audit_logs`) |
 | `"authenticated_read"` | `read.allow = "true"`, writes use `owner_and_grants` | Directories, shared catalogs |
 | `"custom"` | No implicit `allow` (only explicit `allow` CEL rules + `grants`) | Full manual control |
 

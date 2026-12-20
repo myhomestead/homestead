@@ -868,18 +868,19 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     token?: string;
     waitMs?: number;
     maxItems?: number;
+    concurrency?: number;
     leaseSeconds?: number;
     metadata?: Record<string, unknown>;
     onError?: (err: unknown) => void;
   }): {
     id: string;
-    beforeCreate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
-    beforeUpdate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
-    beforeDelete(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
-    afterCreate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
-    afterUpdate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
-    afterDelete(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
-    action(nameOrKey: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    beforeCreate(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    beforeUpdate(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    beforeDelete(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    afterCreate(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    afterUpdate(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    afterDelete(collection: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    action(nameOrKey: string, fn: (ctx: Record<string, unknown> & { hs: HomesteadClient | null; hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
     pollOnce(options?: { waitMs?: number; maxItems?: number; leaseSeconds?: number }): Promise<Array<{ invocation_id: string; ok: boolean; error?: unknown; unhandled?: boolean }>>;
     start(): Promise<void>;
     stop(): void;

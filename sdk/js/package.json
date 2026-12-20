@@ -14,8 +14,6 @@
   "files": [
     "homestead.js",
     "homestead.d.ts",
-    "app-sw.js",
-    "ui.css",
     "README.md"
   ],
   "scripts": {

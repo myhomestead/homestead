@@ -1,72 +1,87 @@
 # Homestead SDK (JavaScript / TypeScript)
 
-An AEP-native, zero-dependency Client SDK for both **standalone external apps**
-(Vite, Next.js, Node/Bun/Deno, CLIs, mobile) and **bundled zero-network
-Homestead apps**. See [`docs/aep-client-sdk.md`](../../docs/aep-client-sdk.md).
+An AEP-native, zero-dependency Client SDK for Node 22+, Bun, Deno, Vite, Next.js,
+CLIs, and Pull Workers. See [`docs/aep-client-sdk.md`](../../docs/aep-client-sdk.md)
+and the runnable [`examples/expense-approval-agent/`](../../examples/expense-approval-agent/README.md) walkthrough.
 
-## 1. Standalone Client (`createClient`)
+## 1. Client (`createClient`)
 
 ```ts
-import { createClient, cel } from "@homestead2/sdk";
+import { createClient } from "@homestead2/sdk";
 import type { CollectionRecordMap } from "./homestead.d.ts"; // from `homestead typegen`
 
-// Token mode (scripts, Node/Bun, server-side, local dev)
+// Token mode (scripts, Node/Bun, server-side, agents, local dev)
 const hs = createClient<CollectionRecordMap>({
   url: "http://localhost:8787",
   token: process.env.HOMESTEAD_TOKEN,
 });
 
 // Typed collection handle + AEP-160 CEL builder + AEP-158 async iterator
-for await (const recipe of hs.collection("recipes").iterate({
-  where: (r) => r.meal_type.eq("dinner").and(r.servings.gte(4)),
+for await (const expense of hs.collection("expenses").iterate({
+  where: (e) => e.status.eq("submitted").and(e.amount.gte(100)),
   orderBy: ["-create_time"],
 })) {
-  console.log(recipe.path, recipe.title);
+  console.log(expense.path, expense.merchant, expense.amount);
 }
 
 // AEP-134 Merge Patch + AEP-154 ETag optimistic concurrency retry loop
-await hs.collection("recipes").mutate("recipes/rp8f3k2m9q", (r) => ({
-  servings: (r.servings ?? 2) + 2,
-  notes: null,
+await hs.collection("expenses").mutate("expenses/exp-coffee", (e) => ({
+  category: e.category || "meals",
 }));
 
 // AEP-231 batch get, normalized side-loaded expand (depth <= 2 + links:*), links, & blob thumbnails
 const page = await hs.collection("notes").list({
   expand: ["author", "receipt.document", "links:from_document"],
 });
-// page.results[0].author stays canonical "people/alex"; page.included["people/alex"] has the full record
+// page.results[0].author stays canonical "users/alex"; page.included["users/alex"] has the full record
 const single = await hs.get("notes/nt-1", { expand: ["author"] });
 await hs.links.create("notes/nt-1", "from_document", "documents/doc-1");
 const thumbUrl = hs.blobs.url("blobs/bl-1", { variant: "thumb", format: "webp" });
 
-// AEP-231 batch get, AEP-122 polymorphic path shortcuts, FTS5 search, and brokered AI
-const batch = await hs.collection("recipes").batchGet(["recipes/rp1", "recipes/rp2"]);
-await hs.delete("recipes/rp1");
-await hs.undelete("recipes/rp1");
-const hits = await hs.search("costco");
+// Real-time SSE watch + global FTS5 search
+const stop = hs.collection("expenses").watch((ev) => console.log(ev.op, ev.record));
+const hits = await hs.search("apple");
 ```
 
-For external browser apps, pass `auth: { mode: "oauth", clientName: "My App" }`
-to use Homestead's built-in **OAuth 2.1 + PKCE S256** flow with automatic
-refresh-token rotation.
+For browser apps, pass `auth: { mode: "oauth", clientName: "My App" }` to use
+Homestead's built-in **OAuth 2.1 + PKCE S256** flow with automatic refresh-token
+rotation, or sign in end-users with `hs.auth.signInWithPassword(...)`.
 
-## 2. Bundled App Pages (`connect`)
+## 2. Human-in-the-Loop Proposals & Operations
 
-Bundled app pages import the SDK directly from their isolated origin at
-`/_homestead/sdk.js`:
+When a Permissions v2 policy or `before_*` hook returns `RequireProposal`, mutating
+methods return an AEP-151 `Operation` (`done: false`):
 
-```js
-import { connect } from "/_homestead/sdk.js";
-
-const homestead = await connect(); // signs in via the hub, enables offline cache/outbox
-const { results } = await homestead.collection("grocery_items").list({ orderBy: "-create_time" });
-img.src = homestead.blobs.url("blobs/b…");
+```ts
+const res = await hs.collection("expenses").update("exp-laptop", { status: "approved" });
+if (hs.isOperation(res)) {
+  console.log("Waiting for human approval:", res.metadata?.proposal);
+  const done = await hs.operations.wait(res);
+  console.log("Final result:", done.response);
+}
 ```
 
-## 3. Automation (Hooks & Actions)
+## 3. Pull Workers (Lifecycle Hooks & Custom Actions)
 
-Server-side automation uses Homestead's language-agnostic Pull Workers, lifecycle
-hooks, and custom actions (see [`docs/hooks-and-actions.md`](../../docs/hooks-and-actions.md)
-and [`docs/apps.md`](../../docs/apps.md)).
+Run `before_*` / `after_*` hooks and custom actions out-of-process with zero inbound ports:
+
+```ts
+const worker = hs.worker("payout-worker", { token: process.env.HOMESTEAD_WORKER_TOKEN });
+
+worker.afterUpdate("expenses", async (ctx) => {
+  // Deduplicate repeated deliveries using `ctx.invocation_id`
+  await ctx.hs.collection("payouts").create({
+    invocation_id: ctx.invocation_id,
+    expense: ctx.record.path,
+    amount: ctx.record.amount,
+    status: "paid",
+  });
+});
+
+await worker.start();
+```
+
+See [`docs/hooks-and-actions.md`](../../docs/hooks-and-actions.md) for delivery semantics,
+`recheck_on_approval`, lease heartbeats, and dead-letter replay.
 
 Test: `npm --prefix sdk/js test` (Node 22+).

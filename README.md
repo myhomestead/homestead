@@ -1,8 +1,8 @@
 # Homestead
 
-**An AI-native, single-binary Backend-as-a-Service (BaaS) built on SQLite and AEP.**
+**A backend where AI agents can do useful work under rules you control — with human approval when needed.**
 
-Homestead gives you a complete backend in a single Rust binary backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, real-time SSE change streams, Auth v2 (isolated superusers, built-in `users`, passkeys, external OAuth2/OIDC, RFC 8628 device flow), granular CEL permissions with Proposals & Long-Running Operations, language-agnostic Lifecycle Hooks & Custom Actions (Pull Workers + HTTP), an embedded Data UI Console, an OAuth 2.1 MCP server for AI agents, local-first brokered AI, and encrypted deduplicated backups.
+Homestead gives you a complete, single-binary Backend-as-a-Service (BaaS) backed by one SQLite database: dynamic collections with a standard [AEP](https://aep.dev) REST API, live OpenAPI 3.1, real-time SSE change streams, Auth v2 (isolated superusers, built-in `users`, passkeys, external OAuth2/OIDC, RFC 8628 device flow), granular CEL permissions with Proposals & Long-Running Operations, language-agnostic Lifecycle Hooks & Custom Actions (Pull Workers + HTTP), an embedded Data UI Console, an OAuth 2.1 MCP server for AI agents, local-first brokered AI, and encrypted deduplicated backups.
 
 ## Key Capabilities
 
@@ -43,14 +43,26 @@ homestead worker create billing-worker         # create a Pull Worker for hooks 
 homestead backup                               # create an encrypted deduplicated backup
 ```
 
+### 4. Try the 60-Second Flagship Demo
+
+See the full permission → proposal → human approval (`recheck_on_approval`) → Pull Worker transient failure & retry → activity trail loop running live against a real `homestead` binary:
+
+```sh
+cargo build -p homestead --bin homestead
+node examples/expense-approval-agent/demo.mjs
+```
+
+See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.md) for the repeatable setup script, idempotent worker, and automated regression test.
+
 ---
 
 ## Documentation
 
 | Guide | What's inside |
 | --- | --- |
-| [Getting Started](docs/getting-started.md) | Installing, bootstrapping a superuser, CLI login, SDK setup, and Remote Access |
-| [Architecture](docs/architecture.md) | Single-binary Rust architecture: SQLite store, AEP API, real-time SSE, MCP, AI broker, and relay |
+| [Flagship Example](examples/expense-approval-agent/README.md) | Runnable end-to-end demo: repeatable setup, MCP reads, proposals, approval rechecks, retry-safe Pull Worker, and activity trail |
+| [Getting Started](docs/getting-started.md) | Installing, bootstrapping a superuser, CLI login, SDK setup, and deployment behind HTTPS |
+| [Architecture](docs/architecture.md) | Single-binary Rust architecture: SQLite store, AEP API, real-time SSE, MCP, and AI broker |
 | [Rust Library API](docs/library-api.md) | Embedding Homestead in Rust with `Homestead::builder`, `HomesteadHandle`, local hooks, and local actions |
 | [AEP Client SDK & OpenAPI](docs/aep-client-sdk.md) | `createClient()`, OAuth 2.1 PKCE, CEL query builder, `:batchGet`, `?expand=`, SSE `watch()`, and live OpenAPI 3.1 |
 | [Auth v2](docs/auth-v2.md) | Isolated `superusers`, `users` collection, passwords, passkeys, external OAuth2/OIDC, and RFC 8628 device flow |
@@ -60,7 +72,7 @@ homestead backup                               # create an encrypted deduplicate
 | [AI Agents & MCP](docs/agents.md) | Streamable HTTP + SSE MCP server, resource subscriptions, agent detection, and scoped OAuth grants |
 | [Brokered AI Service](docs/app-ai-service.md) | Local-first Ollama / LM Studio and optional cloud model routing with privacy locks and quotas |
 | [Backups & Recovery](docs/backups.md) | Encrypted deduplicated snapshots, verification, emergency recovery keys, and restore |
-| [Troubleshooting & FAQ](docs/troubleshooting.md) | Ports, passkeys, recovery keys, remote access, and local AI setup |
+| [Troubleshooting & FAQ](docs/troubleshooting.md) | Ports, passkeys, recovery keys, HTTPS reverse proxies, and local AI setup |
 
 ---
 
@@ -69,8 +81,9 @@ homestead backup                               # create an encrypted deduplicate
 | Path | What it is |
 | --- | --- |
 | `crates/core` | `homestead-core`: SQLite store, dynamic schemas, FTS5 + semantic search, CEL filter & policy engine, Auth v2, Permissions v2, Proposals/LROs, Hooks/Actions/Workers queue, and encrypted backups |
-| `crates/server` | `homestead-server`: embeddable Rust server library — AEP REST API, live OpenAPI 3.1, SSE real-time streams, Streamable HTTP MCP server, brokered AI, Remote Control client, and embedded Console UI |
+| `crates/server` | `homestead-server`: embeddable Rust server library — AEP REST API, live OpenAPI 3.1, SSE real-time streams, Streamable HTTP MCP server, brokered AI, and embedded Console UI |
 | `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `token`, `worker`, `hook`, `action`, `invocation`, `mcp`, `backup`) |
+| `examples/expense-approval-agent` | Runnable flagship end-to-end example (repeatable setup, MCP reads, proposals, approval recheck, retry-safe Pull Worker, activity trail) |
 | `desktop-macos` | Thin SwiftUI macOS menu-bar runner supervising `homestead serve` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
 | `sdk/js` | `@homestead2/sdk`: JavaScript/TypeScript AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
 | `web` | React + Vite + Tailwind v4 source for the embedded Console UI (`crates/server/console/`) |
@@ -83,6 +96,7 @@ homestead backup                               # create an encrypted deduplicate
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build -p homestead --bin homestead && node --test examples/expense-approval-agent/demo.test.mjs
 npm --prefix web run typecheck && npm --prefix web run build:console
 npm --prefix sdk/js test && make lint-js
 node --test e2e/harness.test.mjs

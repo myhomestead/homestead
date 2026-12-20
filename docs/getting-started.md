@@ -1,6 +1,6 @@
 # Getting Started with Homestead
 
-This guide walks you through installing Homestead, bootstrapping your first superuser, creating a collection, connecting an SDK or AI agent, and setting up encrypted backups and remote access.
+This guide walks you through installing Homestead, bootstrapping your first superuser, creating a collection, running the flagship agent demo, connecting an SDK or AI agent, and setting up encrypted backups.
 
 ## 1. Install and Run
 
@@ -86,7 +86,18 @@ claude mcp add --transport http homestead http://localhost:8787/mcp
 
 See [AI Agents & MCP](agents.md) for scoped grants, Proposals/LRO approval, and real-time MCP SSE subscriptions.
 
-## 5. Backups & Deployment
+## 5. Run the Flagship Agent Workflow Demo
+
+Try a complete, repeatable setup showing MCP reads with field redaction, routine vs. proposal-gated agent writes, human approval with `recheck_on_approval`, a retry-safe Pull Worker, and an activity trail:
+
+```sh
+cargo build -p homestead --bin homestead
+node examples/expense-approval-agent/demo.mjs
+```
+
+See [`examples/expense-approval-agent/README.md`](../examples/expense-approval-agent/README.md).
+
+## 6. Backups & Deployment
 
 - **Encrypted backups:** Open **Settings → Backups** in the Data UI (or run `homestead backup`), create an emergency recovery key, and choose a backup destination folder. See [Backups & Recovery](backups.md).
 - **HTTPS / remote access:** Homestead serves standard HTTP on `--listen` (default `127.0.0.1:8787`). Put it behind your preferred reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) and pass `--origin https://your-domain` so passkeys, cookies, and OAuth metadata advertise your public HTTPS URL.
