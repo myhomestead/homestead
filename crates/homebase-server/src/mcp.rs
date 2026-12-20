@@ -1258,6 +1258,15 @@ pub async fn handle(
                     HOMEBASE_INSTRUCTIONS,
                 )
             };
+            let mut instructions = instructions.to_string();
+            for ext in hub.extensions.mcp_extensions_snapshot() {
+                if let Some(extra) = ext.instructions_append() {
+                    if !extra.trim().is_empty() {
+                        instructions.push_str("\n\n");
+                        instructions.push_str(extra.trim());
+                    }
+                }
+            }
             rpc_ok(
                 id,
                 json!({
@@ -1279,23 +1288,44 @@ pub async fn handle(
             } else {
                 homebase_tools()
             };
-            if let (Some(arr), Ok(actions)) =
-                (tools_list.as_array_mut(), hub.store.list_mcp_actions())
-            {
-                for action in actions {
-                    let tool_name = crate::actions_api::mcp_tool_name_for_action(&action);
-                    let desc = if !action.description.trim().is_empty() {
-                        action.description.clone()
-                    } else if !action.display_name.trim().is_empty() {
-                        action.display_name.clone()
+            if let Some(arr) = tools_list.as_array_mut() {
+                if let Ok(actions) = hub.store.list_mcp_actions() {
+                    for action in actions {
+                        let tool_name = crate::actions_api::mcp_tool_name_for_action(&action);
+                        let desc = if !action.description.trim().is_empty() {
+                            action.description.clone()
+                        } else if !action.display_name.trim().is_empty() {
+                            action.display_name.clone()
+                        } else {
+                            format!("Invoke custom action {}", action.path)
+                        };
+                        arr.push(json!({
+                            "name": tool_name,
+                            "description": desc,
+                            "inputSchema": crate::actions_api::mcp_input_schema_for_action(&action),
+                        }));
+                    }
+                }
+                for local in hub.extensions.local_actions_snapshot() {
+                    if !local.spec.expose_mcp {
+                        continue;
+                    }
+                    let desc = if !local.spec.description.trim().is_empty() {
+                        local.spec.description.clone()
+                    } else if !local.spec.display_name.trim().is_empty() {
+                        local.spec.display_name.clone()
                     } else {
-                        format!("Invoke custom action {}", action.path)
+                        format!("Invoke custom action actions/{}", local.spec.id)
                     };
                     arr.push(json!({
-                        "name": tool_name,
+                        "name": local.spec.mcp_tool_name(),
                         "description": desc,
-                        "inputSchema": crate::actions_api::mcp_input_schema_for_action(&action),
+                        "inputSchema": local.spec.mcp_input_schema(),
                     }));
+                }
+                let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+                for ext in hub.extensions.mcp_extensions_snapshot() {
+                    arr.extend(ext.tools(&hb, &who));
                 }
             }
             rpc_ok(id, json!({"tools": tools_list}))
@@ -2499,6 +2529,35 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         }
         other => {
             if other.starts_with("action_") {
+                if let Some(local) = hub.extensions.find_local_action_by_mcp_tool(other) {
+                    let mut input = args.clone();
+                    let record_id = if local.spec.scope == homestead_core::ActionScope::Record {
+                        let rid = input
+                            .as_object_mut()
+                            .and_then(|o| o.remove("record_id"))
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .ok_or_else(|| Error::invalid("record_id is required"))?;
+                        Some(rid)
+                    } else {
+                        None
+                    };
+                    let actor = hub.store.actor_context(who)?.as_agent_channel();
+                    return match crate::library::invoke_local_action(
+                        hub,
+                        who,
+                        &actor,
+                        &local,
+                        record_id.as_deref(),
+                        input,
+                    )
+                    .await?
+                    {
+                        crate::proposals::MutationOutcome::Immediate(val) => Ok(val),
+                        crate::proposals::MutationOutcome::Pending(op) => {
+                            serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
+                        }
+                    };
+                }
                 if let Ok(actions) = hub.store.list_mcp_actions() {
                     if let Some(action) = actions
                         .into_iter()
@@ -2533,6 +2592,12 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                             }
                         };
                     }
+                }
+            }
+            let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+            for ext in hub.extensions.mcp_extensions_snapshot() {
+                if let Some(res) = ext.call_tool(&hb, who, other, args).await {
+                    return res;
                 }
             }
             let _ = Access::Read;
@@ -2656,6 +2721,12 @@ fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
             }
         }
     }
+    if let Some(shared) = hub.shared_arc() {
+        let hb = crate::library::HomebaseHandle { hub: shared };
+        for ext in hub.extensions.mcp_extensions_snapshot() {
+            out.extend(ext.resources(&hb, who));
+        }
+    }
     out
 }
 
@@ -2737,10 +2808,18 @@ fn read_resource_dynamic(
     hub: &Hub,
     who: &Principal,
     uri: &str,
-) -> std::result::Result<(&'static str, String), String> {
+) -> std::result::Result<(String, String), String> {
+    if let Some(shared) = hub.shared_arc() {
+        let hb = crate::library::HomebaseHandle { hub: shared };
+        for ext in hub.extensions.mcp_extensions_snapshot() {
+            if let Some(res) = ext.read_resource(&hb, who, uri) {
+                return res;
+            }
+        }
+    }
     if hub.has_apps() {
         if let Some((mime, text)) = read_static_resource(uri) {
-            return Ok((mime, text.to_string()));
+            return Ok((mime.to_string(), text.to_string()));
         }
     }
     let Some(parsed) = McpResourceUri::parse(uri) else {
@@ -2758,7 +2837,7 @@ fn read_resource_dynamic(
                 .map_err(|_| format!("no resource {uri}"))?;
             let text = serde_json::to_string_pretty(&spec)
                 .map_err(|e| format!("failed to serialize collection: {e}"))?;
-            Ok(("application/json", text))
+            Ok(("application/json".into(), text))
         }
         McpResourceUri::Record(coll, id) => {
             let rec = hub
@@ -2791,7 +2870,7 @@ fn read_resource_dynamic(
                 .map_err(|e| e.to_string())?;
             let text = serde_json::to_string_pretty(&out)
                 .map_err(|e| format!("failed to serialize record: {e}"))?;
-            Ok(("application/json", text))
+            Ok(("application/json".into(), text))
         }
         McpResourceUri::Operation(op_id) => {
             let op = hub
@@ -2800,7 +2879,7 @@ fn read_resource_dynamic(
                 .map_err(|_| format!("no resource {uri}"))?;
             let text = serde_json::to_string_pretty(&op)
                 .map_err(|e| format!("failed to serialize operation: {e}"))?;
-            Ok(("application/json", text))
+            Ok(("application/json".into(), text))
         }
     }
 }

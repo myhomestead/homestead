@@ -475,7 +475,7 @@ pub async fn create_or_propose(
         return Ok(MutationOutcome::Pending(op));
     }
 
-    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor, changed_fields);
+    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor.clone(), changed_fields);
     let (res, _) = hub.store.create_as_with_outbox(
         collection,
         id,
@@ -486,6 +486,16 @@ pub async fn create_or_propose(
     )?;
     note(hub, who, collection, true);
     maybe_index_embedding(hub, who, &res);
+    hub.extensions.fire_after_change(
+        hub,
+        crate::library::RecordEvent {
+            op: "create",
+            collection: res.collection.clone(),
+            record: res.clone(),
+            actor,
+            trigger_depth: 0,
+        },
+    );
     #[cfg(feature = "apps")]
     hub.runtime
         .record_changed_at_depth(hub, "create", &res, who, 0);
@@ -743,7 +753,7 @@ pub async fn update_or_propose(
         return Ok(MutationOutcome::Pending(op));
     }
 
-    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor, changed_fields);
+    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor.clone(), changed_fields);
     let (res, _) = hub.store.update_as_with_outbox(
         collection,
         id,
@@ -755,6 +765,16 @@ pub async fn update_or_propose(
     )?;
     note(hub, who, collection, true);
     maybe_index_embedding(hub, who, &res);
+    hub.extensions.fire_after_change(
+        hub,
+        crate::library::RecordEvent {
+            op: "update",
+            collection: res.collection.clone(),
+            record: res.clone(),
+            actor,
+            trigger_depth: 0,
+        },
+    );
     #[cfg(feature = "apps")]
     hub.runtime
         .record_changed_at_depth(hub, "update", &res, who, 0);
@@ -927,7 +947,7 @@ pub async fn delete_or_propose(
         return Ok(MutationOutcome::Pending(op));
     }
 
-    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor, Vec::new());
+    let outbox_ctx = homestead_core::OutboxEventContext::from_actor(actor.clone(), Vec::new());
     let (res, _) = hub.store.delete_as_with_outbox(
         collection,
         id,
@@ -937,6 +957,16 @@ pub async fn delete_or_propose(
         Some(&outbox_ctx),
     )?;
     note(hub, who, collection, true);
+    hub.extensions.fire_after_change(
+        hub,
+        crate::library::RecordEvent {
+            op: "delete",
+            collection: res.collection.clone(),
+            record: res.clone(),
+            actor,
+            trigger_depth: 0,
+        },
+    );
     #[cfg(feature = "apps")]
     hub.runtime
         .record_changed_at_depth(hub, "delete", &res, who, 0);

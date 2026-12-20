@@ -155,6 +155,7 @@ pub struct Hub {
     tools_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) mcp_sessions: crate::mcp::McpSessions,
     pub hooks: std::sync::Arc<crate::hooks_runtime::HookRuntime>,
+    pub(crate) extensions: std::sync::Arc<crate::library::ExtensionRegistry>,
 }
 
 impl Hub {
@@ -246,6 +247,7 @@ impl Hub {
             tools_tx,
             mcp_sessions: crate::mcp::McpSessions::default(),
             hooks,
+            extensions: std::sync::Arc::new(crate::library::ExtensionRegistry::default()),
         };
         if hub.has_apps() {
             crate::pages::refresh_all_app_ide_files(&hub);
@@ -272,6 +274,11 @@ impl Hub {
     /// Broadcasts a tool catalog change (triggers MCP `notifications/tools/list_changed`).
     pub fn notify_tools_changed(&self) {
         self.tools_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Returns an `Arc<Hub>` once [`Hub::set_shared`] has been called.
+    pub(crate) fn shared_arc(&self) -> Option<std::sync::Arc<Hub>> {
+        self.me.get().and_then(|w| w.upgrade())
     }
 
     pub fn edition(&self) -> homestead_core::Edition {

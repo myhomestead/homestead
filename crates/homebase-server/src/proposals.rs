@@ -202,12 +202,26 @@ pub async fn proposal_method(
 
 fn run_post_approve_effects(hub: &Hub, approver: &Principal, applied: &[AppliedChange]) {
     let mut schema_changed = false;
+    let approver_actor = hub
+        .store
+        .actor_context(approver)
+        .unwrap_or_else(|_| homestead_core::ActorContext::from_principal(approver, false));
     for ch in applied {
         match ch {
             AppliedChange::Record { op, resource } => {
                 if *op != "delete" {
                     ops::maybe_index_embedding_pub(hub, approver, resource);
                 }
+                hub.extensions.fire_after_change(
+                    hub,
+                    crate::library::RecordEvent {
+                        op,
+                        collection: resource.collection.clone(),
+                        record: (**resource).clone(),
+                        actor: approver_actor.clone(),
+                        trigger_depth: 0,
+                    },
+                );
                 #[cfg(feature = "apps")]
                 hub.runtime
                     .record_changed_at_depth(hub, op, resource, approver, 0);
@@ -218,7 +232,10 @@ fn run_post_approve_effects(hub: &Hub, approver: &Principal, applied: &[AppliedC
             AppliedChange::LinkOrBlob => {}
         }
     }
-    if schema_changed && hub.edition().has_apps() {
-        crate::pages::refresh_all_app_ide_files(hub);
+    if schema_changed {
+        hub.extensions.notify_schema_observers(hub);
+        if hub.edition().has_apps() {
+            crate::pages::refresh_all_app_ide_files(hub);
+        }
     }
 }

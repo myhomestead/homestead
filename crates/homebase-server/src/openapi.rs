@@ -1765,7 +1765,37 @@ pub async fn get_spec(
         .unwrap_or_else(|| "Homestead".into());
     let server_url = oauth::base_url(&hub, &headers);
     let hooks = hub.store.list_hooks(None, None).unwrap_or_default();
-    let actions = hub.store.list_actions(None).unwrap_or_default();
+    let mut actions = hub.store.list_actions(None).unwrap_or_default();
+    for local in hub.extensions.local_actions_snapshot() {
+        let s = &local.spec;
+        actions.push(Action {
+            path: format!("actions/{}", s.id),
+            id: s.id.clone(),
+            name: s.name.clone(),
+            scope: s.scope,
+            collection: s.collection.clone(),
+            display_name: s.display_name.clone(),
+            description: s.description.clone(),
+            enabled: true,
+            execution_mode: ExecutionMode::Sync,
+            input_schema: s.input_schema.clone(),
+            output_schema: s.output_schema.clone(),
+            transport: homestead_core::TransportKind::Pull,
+            worker_id: None,
+            http_url: None,
+            has_http_secret: false,
+            http_headers: Default::default(),
+            timeout_ms: 15_000,
+            max_attempts: 1,
+            allow_cel: s.allow_cel.clone(),
+            require_proposal_cel: s.require_proposal_cel.clone(),
+            expose_mcp: s.expose_mcp,
+            token_mode: homestead_core::TokenMode::None,
+            token_scopes: Vec::new(),
+            create_time: String::new(),
+            update_time: String::new(),
+        });
+    }
     let spec = build_openapi_with_automation(&name, &server_url, &collections, &hooks, &actions);
     let mut res = (StatusCode::OK, axum::Json(spec)).into_response();
     let h = res.headers_mut();
