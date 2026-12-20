@@ -6,7 +6,7 @@ This document specifies **Homebase's generic tri-state authorization engine**, i
 
 ## 1. Core Architectural Thesis
 
-Traditional backends (PocketBase, Supabase, Postgres RLS) model authorization as a **binary** check: `Allow` or `Deny`.
+Traditional backends (relational RLS, document rules, REST BaaS platforms) model authorization as a **binary** check: `Allow` or `Deny`.
 
 An agentic database needs a **tri-state** authorization check:
 

@@ -24,7 +24,7 @@ flowchart TB
 
 | Project | Artifact | Audience & One-Line Pitch |
 | --- | --- | --- |
-| **`homebase`** | Single binary (`homebase`) + Rust library crates + JS/TS SDK (`@homebase/sdk`) | **AI-native, AEP-compliant single-binary backend** (SQLite, Data UI, offline-first Client SDK, live OpenAPI, OAuth 2.1 MCP server, brokered local-first AI, encrypted backups). Achieves PocketBase-class backend use cases with AEP standards and AI built into the core—without global privileged `pb_hooks`. |
+| **`homebase`** | Single binary (`homebase`) + Rust library crates + JS/TS SDK (`@homebase/sdk`) | **AI-native, AEP-compliant single-binary backend** (SQLite, Data UI, offline-first Client SDK, live OpenAPI, OAuth 2.1 MCP server, brokered local-first AI, encrypted backups). Delivers an all-in-one single-binary backend with AEP standards and AI built into the core—without global privileged server hooks. |
 | **`homestead`** | Single binary (`homestead`) embedding `homebase` + starter apps & GitHub Registry | **Opinionated private software app platform** built on `homebase`. Adds declarative `manifest.json` apps, zero-build Rust OXC TSX compilation, isolated per-app origins, zero-network QuickJS triggers/schedules/RPC handlers, throwaway AI preview sandboxes, static security review (`steward`), Guest Surfaces, and 1-click per-app Undo. |
 | **`homestead-app`** | Native macOS `.app` / `.dmg` (`desktop-macos/`) | **Effortless Mac companion** that supervises `homestead` in the menu bar with Start at login, wake lock while plugged in, native Quick Start onboarding, and printable Recovery Kit. |
 | **`homestead-remote-control`** | Tiny single binary (`homestead-remote-control`, currently `crates/relay`) | **Zero-knowledge E2E-encrypted public HTTPS proxy.** Inspects only TLS SNI and splices ciphertext straight to your home machine—TLS terminates at home. Works identically for standalone `homebase` or full `homestead`. |
@@ -43,8 +43,7 @@ flowchart TB
   learn `manifest.json`, QuickJS sandboxes, `*.apps.localhost`, or an App
   Registry just to store records and connect Claude or Cursor.
 - **Why make `homestead` embed `homebase`?**
-  Just as PocketBase works both as a standalone binary and as an embedded Go
-  framework, `homebase` ships both as a standalone binary (`homebase`) and as
+  `homebase` ships both as a standalone binary (`homebase`) and as
   embeddable Rust library crates (`homebase-core`, `homebase-server`).
   `homestead` embeds `homebase` and layers the **private software app model**
   on top—still delivering a single binary (`homestead`) with zero extra services
@@ -143,9 +142,8 @@ flowchart LR
 ```
 
 Notice the compile-time payoff: **`homebase` compiles with zero OXC and zero
-QuickJS dependencies**, producing a smaller, faster single binary closer to
-PocketBase's footprint, while **`homestead`** adds OXC + QuickJS + starter
-apps on top.
+QuickJS dependencies**, producing a lean, fast single binary, while
+**`homestead`** adds OXC + QuickJS + starter apps on top.
 
 ---
 

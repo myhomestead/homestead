@@ -8,7 +8,7 @@ This specification defines **Homebase's granular, domain-agnostic permissioning 
 
 Homebase is an **Agentic Backend-as-a-Service (BaaS)**. Its permission model combines the strongest ergonomics from existing BaaS and authorization platforms while adding first-class agent safety:
 
-- **PocketBase ergonomics**: Declarative rules on every collection, safe default postures, and bounded reference traversal (`record.project.owner == actor.principal`).
+- **Zero-boilerplate ergonomics**: Declarative rules on every collection, safe default postures, and bounded reference traversal (`record.project.owner == actor.principal`).
 - **Supabase RLS rigor**: Pre- and post-mutation checks (`record.*` before vs. `next.*` after, mirroring `USING` / `WITH CHECK`) and composable `deny` (`RESTRICTIVE`) rules enforced uniformly across REST, MCP, Search, Expand, Blobs, and `/v1/changes`.
 - **Appwrite / Zanzibar sharing**: Built-in nestable **`groups/{id}`** and expiring per-record / per-collection / per-blob **`grants/{id}`** with optional field masks and CEL conditions.
 - **Cedar / OAuth agent safety**: Explicit `deny` (forbid always wins), declarative **field-level redaction & write-locking**, **short-lived CEL-attenuated tokens** for subagents, **tri-state `RequireProposal` (`202` AEP-151 Operations)**, and an inspectable **`POST /v1/policies:explain`** simulator.
@@ -171,7 +171,7 @@ Every verb (`read`, `create`, `update`, `delete`) supports:
   - `is_owner(actor, record)` / `is_owner(actor, next)` — true when `owner == actor.principal || actor.groups.contains(owner)` (treating `"household"` ≡ `"groups/household"`).
   - `in_group(actor, "groups/...")` — true when `actor.groups` contains the target group (accepts `"admins"` or `"groups/admins"`).
   - `has_grant(actor, record, "read")` — true when a matching non-expired `allow` (or `require_proposal`) grant covers `actor.principal` / `actor.groups` / `"*"` on `record.path`, collection, or `"*"`.
-- **Bounded Reference Traversal** (PocketBase-style):
+- **Bounded Reference Traversal**:
   - When a field is declared `Kind::Reference { collection }`, rules may traverse up to **depth 2** (e.g., `record.project.owner == actor.principal` or `has_grant(actor, record.project, "read")`). Missing/broken references evaluate to `null` (safe fail-closed).
 
 ### 4.3 Field-Level Policies (`fields.<name>`)
