@@ -3503,3 +3503,297 @@ async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guar
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn homebase_rfc8628_device_flow_scope_narrowing_cel_attenuation_denial_and_agent_guardrails() {
+    let hub = std::sync::Arc::new(
+        Hub::new_with_edition(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: None,
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({ "email": "ops@example.com", "password": "super-secret-password" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let su_tok = boot["token"].as_str().unwrap().to_string();
+
+    // Register `tasks` collection with open vs done tasks.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&su_tok),
+        Some(json!({
+            "name": "tasks",
+            "id_prefix": "tk",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "done", "kind": "bool", "required": false }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/tasks?id=tk-open",
+        Some(&su_tok),
+        Some(json!({ "title": "Open item", "done": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/tasks?id=tk-done",
+        Some(&su_tok),
+        Some(json!({ "title": "Archived item", "done": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. OAuth server metadata advertises RFC 8628 device endpoint & grant type.
+    let (st, meta) = call(
+        &router,
+        "GET",
+        "/.well-known/oauth-authorization-server",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{meta}");
+    assert!(meta["device_authorization_endpoint"]
+        .as_str()
+        .unwrap()
+        .ends_with("/oauth/device/authorize"));
+    assert!(meta["grant_types_supported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g == homestead_core::DEVICE_GRANT_TYPE));
+
+    // 2. Agent starts RFC 8628 device flow requesting `tasks:read tasks:write`.
+    let (st, started) = call(
+        &router,
+        "POST",
+        "/oauth/device/authorize",
+        None,
+        Some(json!({
+            "client_id": "nightly-cli",
+            "client_name": "Nightly CLI Agent",
+            "scope": "tasks:read tasks:write",
+            "ttl_seconds": 1800
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
+    let device_code = started["device_code"].as_str().unwrap().to_string();
+    let user_code = started["user_code"].as_str().unwrap().to_string();
+    assert!(started["verification_uri_complete"]
+        .as_str()
+        .unwrap()
+        .contains(&user_code));
+
+    // 3. Polling before human approval returns RFC 8628 `authorization_pending`.
+    let (st, pending_err) = call(
+        &router,
+        "POST",
+        "/oauth/token",
+        None,
+        Some(json!({
+            "grant_type": homestead_core::DEVICE_GRANT_TYPE,
+            "device_code": device_code,
+            "client_id": "nightly-cli"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{pending_err}");
+    assert_eq!(pending_err["error"], "authorization_pending");
+
+    // 4. Superuser inspects, narrows scopes to read-only, and attaches CEL `record.done == false`.
+    let (st, info) = call(
+        &router,
+        "GET",
+        &format!("/v1/device-authorizations/{user_code}"),
+        Some(&su_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{info}");
+    assert_eq!(info["status"], "pending");
+    assert_eq!(info["client_name"], "Nightly CLI Agent");
+
+    let (st, approved) = call(
+        &router,
+        "POST",
+        &format!("/v1/device-authorizations/{user_code}:approve"),
+        Some(&su_tok),
+        Some(json!({
+            "scopes": ["tasks:read"],
+            "ttl_seconds": 900,
+            "cel_constraint": "record.done == false"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    assert_eq!(approved["status"], "approved");
+
+    // 5. Polling now returns scoped, attenuated `is_agent = true` token; second poll fails (`expired_token`).
+    let (st, tok_res) = call(
+        &router,
+        "POST",
+        "/oauth/token",
+        None,
+        Some(json!({
+            "grant_type": homestead_core::DEVICE_GRANT_TYPE,
+            "device_code": device_code,
+            "client_id": "nightly-cli"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tok_res}");
+    assert_eq!(tok_res["is_agent"], true);
+    assert_eq!(tok_res["scope"], "tasks:read");
+    let agent_tok = tok_res["access_token"].as_str().unwrap().to_string();
+
+    let (st, replay_err) = call(
+        &router,
+        "POST",
+        "/oauth/token",
+        None,
+        Some(json!({
+            "grant_type": homestead_core::DEVICE_GRANT_TYPE,
+            "device_code": device_code,
+            "client_id": "nightly-cli"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(replay_err["error"], "expired_token");
+
+    // 6. Verify minted token identity, CEL attenuation, scope narrowing, and anti-escalation guardrails.
+    let (st, agent_me) = call(&router, "GET", "/v1/auth/me", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{agent_me}");
+    assert_eq!(agent_me["is_agent"], true);
+    assert_eq!(agent_me["is_superuser"], false);
+
+    // Can list `tasks`, seeing ONLY `tk-open` (CEL `record.done == false` enforced!).
+    let (st, list_res) = call(&router, "GET", "/v1/tasks", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{list_res}");
+    let ids: Vec<&str> = list_res["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["tk-open"]);
+
+    // Narrowed scope blocks writes (403) and superuser routes (403).
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/tasks",
+        Some(&agent_tok),
+        Some(json!({ "title": "Should fail" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = call(&router, "GET", "/v1/superusers", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 7. Agent cannot approve another device authorization (`403`), and human denial returns `access_denied`.
+    let (st, started2) = call(
+        &router,
+        "POST",
+        "/oauth/device/authorize",
+        None,
+        Some(json!({ "client_id": "other-bot", "scope": "tasks:read" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dc2 = started2["device_code"].as_str().unwrap().to_string();
+    let uc2 = started2["user_code"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        &format!("/v1/device-authorizations/{uc2}:approve"),
+        Some(&agent_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        &format!("/v1/device-authorizations/{uc2}:deny"),
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, denied_err) = call(
+        &router,
+        "POST",
+        "/oauth/token",
+        None,
+        Some(json!({
+            "grant_type": homestead_core::DEVICE_GRANT_TYPE,
+            "device_code": dc2,
+            "client_id": "other-bot"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(denied_err["error"], "access_denied");
+
+    // 8. End-user cannot delegate `schema:write` via device flow (403).
+    let (st, alice) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({ "email": "alice@example.com", "password": "alice-password-123", "display_name": "Alice" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_tok = alice["token"].as_str().unwrap().to_string();
+
+    let (st, started3) = call(
+        &router,
+        "POST",
+        "/oauth/device/authorize",
+        None,
+        Some(json!({ "client_id": "sneaky-bot", "scope": "schema:write" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uc3 = started3["user_code"].as_str().unwrap().to_string();
+    let (st, _) = call(
+        &router,
+        "POST",
+        &format!("/v1/device-authorizations/{uc3}:approve"),
+        Some(&alice_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

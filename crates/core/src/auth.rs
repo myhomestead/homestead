@@ -753,7 +753,7 @@ fn person_id(path: &str) -> Result<&str> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn issue_with_constraints(
+pub(crate) fn issue_with_constraints(
     conn: &Connection,
     kind: &str,
     principal: &str,

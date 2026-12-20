@@ -17,6 +17,7 @@ pub mod auth;
 pub mod auth_v2;
 pub mod backup;
 pub mod blob;
+pub mod device_flow;
 pub mod error;
 pub mod examples;
 pub mod feed;
@@ -61,6 +62,9 @@ pub use oauth_providers::{
     OAuthProviderConfig, OAuthProviderPublic, StartedOAuthFlow, UpsertOAuthProviderInput,
 };
 pub use blob::{Blob, BlobDerived};
+pub use device_flow::{
+    ApproveDeviceInput, DeviceAuthorizationInfo, DeviceAuthorizationStart, DEVICE_GRANT_TYPE,
+};
 pub use error::{Error, Result};
 pub use grants::{CreateGrantInput, Grant, GrantEffect};
 pub use groups::{AddGroupMemberInput, CreateGroupInput, Group, GroupMember};

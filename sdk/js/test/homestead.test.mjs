@@ -814,6 +814,60 @@ test("createClient auth.* and users.* manage session token lifecycle and Auth v2
   assert.ok(calls.at(-1).url.endsWith("/v1/auth/identities"));
 });
 
+test("createClient RFC 8628 device flow starts, polls authorization_pending, and stores agent token", async () => {
+  const { createClient } = await import("../homestead.js");
+  let polls = 0;
+  const fetch = async (url) => {
+    const s = String(url);
+    if (s.endsWith("/oauth/device/authorize")) {
+      return new Response(
+        JSON.stringify({
+          device_code: "hbd_123",
+          user_code: "BCDF-2345",
+          verification_uri: "http://localhost:8787/#/device",
+          verification_uri_complete: "http://localhost:8787/#/device?user_code=BCDF-2345",
+          expires_in: 600,
+          interval: 0.01,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (s.endsWith("/oauth/token")) {
+      polls += 1;
+      if (polls === 1) {
+        return new Response(
+          JSON.stringify({ error: "authorization_pending", error_description: "waiting" }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          access_token: "hsa_agent_tok",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "tasks:read",
+          client_id: "apps/ag1",
+          is_agent: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const hb = createClient({ url: "http://localhost:8787", fetch });
+  const started = await hb.auth.startDeviceFlow({ client_id: "bot-cli", scopes: ["tasks:read"] });
+  assert.equal(started.user_code, "BCDF-2345");
+  const tok = await hb.auth.pollDeviceToken({
+    device_code: started.device_code,
+    client_id: "bot-cli",
+    interval: 0.01,
+  });
+  assert.equal(polls, 2);
+  assert.equal(tok.access_token, "hsa_agent_tok");
+  assert.equal(hb.token(), "hsa_agent_tok");
+});
+
 
 
 

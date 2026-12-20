@@ -3036,6 +3036,58 @@ function buildClientCore({
       },
       unlink: (id) => request("DELETE", `auth/identities/${encodeURIComponent(String(id || ""))}`),
     },
+    startDeviceFlow: async ({ client_id = "homebase-sdk", client_name, scopes, scope, ttl_seconds } = {}) => {
+      const payload = { client_id };
+      if (client_name) payload.client_name = client_name;
+      if (Array.isArray(scopes) && scopes.length > 0) payload.scopes = scopes;
+      else if (scope) payload.scope = scope;
+      if (ttl_seconds !== undefined) payload.ttl_seconds = ttl_seconds;
+      const res = await doFetch(`${apiBase}/oauth/device/authorize`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new HomesteadError(res.status, data.error || "device_authorize_failed", data.error_description || data.detail || "device authorization failed");
+      }
+      return data;
+    },
+    pollDeviceToken: async ({ device_code, client_id = "homebase-sdk", interval = 2, timeoutMs = 600_000, signal } = {}) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (signal && signal.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+        }
+        const res = await doFetch(`${apiBase}/oauth/token`, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({
+            grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+            device_code,
+            client_id,
+          }),
+          signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.access_token) {
+          if (typeof setSessionToken === "function") setSessionToken(data.access_token);
+          return data;
+        }
+        if (data.error === "authorization_pending" || data.error === "slow_down") {
+          await new Promise((r) => setTimeout(r, Math.max(100, Number(interval) * 1000)));
+          continue;
+        }
+        throw new HomesteadError(res.status, data.error || "device_token_failed", data.error_description || "device authorization failed");
+      }
+      throw new HomesteadError(408, "expired_token", "device authorization timed out");
+    },
+    getDeviceAuthorization: (userCode) =>
+      request("GET", `device-authorizations/${encodeURIComponent(String(userCode || ""))}`),
+    approveDevice: (userCode, opts = {}) =>
+      request("POST", `device-authorizations/${encodeURIComponent(String(userCode || ""))}:approve`, opts || {}),
+    denyDevice: (userCode) =>
+      request("POST", `device-authorizations/${encodeURIComponent(String(userCode || ""))}:deny`, {}),
   };
 
   const usersApi = {
