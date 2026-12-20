@@ -138,7 +138,7 @@ pub struct Collection {
     pub policy: Option<crate::policy::CollectionPolicy>,
 }
 
-/// Built-in Homebase Auth v2 `users` collection (`users/{id}`).
+/// Built-in Homestead Auth v2 `users` collection (`users/{id}`).
 ///
 /// Stores application end-user profiles; credentials (`auth_passwords`,
 /// `passkeys`, `auth_verification_tokens`) live in separate private auth tables

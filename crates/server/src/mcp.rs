@@ -30,11 +30,11 @@ use crate::{ops, AppState, Hub};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-pub(crate) const HOMEBASE_INSTRUCTIONS: &str = "This is a Homebase: an AEP-compliant single-binary personal backend kept at home. \
-Use `describe_homebase`, `list_schemas`, `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
+pub(crate) const HOMESTEAD_INSTRUCTIONS: &str = "This is a Homestead: an AEP-compliant single-binary backend. \
+Use `describe_homestead`, `list_schemas`, `search_records`, `list_records`, `get_record`, `read_blob`, and `list_links` \
 to inspect and query structured collections, and `create_record`, `update_record`, or `create_schema` (admin) where write permission is granted.";
 
-pub(crate) fn homebase_tools() -> Value {
+pub(crate) fn homestead_tools() -> Value {
     let read_only = json!({
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -47,8 +47,8 @@ pub(crate) fn homebase_tools() -> Value {
         "openWorldHint": false
     });
     let mut list = json!([
-        {"name": "describe_homebase",
-         "description": "Describe this Homebase instance: registered collections, live OpenAPI URL, and your effective permissions.",
+        {"name": "describe_homestead",
+         "description": "Describe this Homestead instance: registered collections, live OpenAPI URL, and your effective permissions.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "list_schemas",
          "description": "List all registered AEP collections and their field schemas.",
@@ -177,7 +177,7 @@ pub(crate) fn homebase_tools() -> Value {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
             let is_read_only = matches!(
                 name,
-                "describe_homebase"
+                "describe_homestead"
                     | "list_schemas"
                     | "search_records"
                     | "list_records"
@@ -353,7 +353,7 @@ enum McpResourceUri {
 
 impl McpResourceUri {
     fn parse(raw: &str) -> Option<Self> {
-        let rest = raw.strip_prefix("homebase://")?;
+        let rest = raw.strip_prefix("homestead://")?;
         if rest.contains("..") || rest.contains('\\') {
             return None;
         }
@@ -381,9 +381,9 @@ impl McpResourceUri {
 
     fn canonical(&self) -> String {
         match self {
-            Self::Collection(c) => format!("homebase://collections/{c}"),
-            Self::Record(c, id) => format!("homebase://records/{c}/{id}"),
-            Self::Operation(id) => format!("homebase://operations/{id}"),
+            Self::Collection(c) => format!("homestead://collections/{c}"),
+            Self::Record(c, id) => format!("homestead://records/{c}/{id}"),
+            Self::Operation(id) => format!("homestead://operations/{id}"),
         }
     }
 }
@@ -460,8 +460,8 @@ fn requested_protocol_version(headers: &HeaderMap) -> &'static str {
 ///
 /// - Unauthenticated callers receive the RFC 9728 OAuth challenge.
 /// - Authenticated callers open an SSE stream pushing JSON-RPC 2.0 notifications:
-///   - `notifications/resources/updated` for subscribed `homebase://collections/*`,
-///     `homebase://records/*`, and `homebase://operations/*` (including auto-subscribed
+///   - `notifications/resources/updated` for subscribed `homestead://collections/*`,
+///     `homestead://records/*`, and `homestead://operations/*` (including auto-subscribed
 ///     pending AEP-151 operations created inside the session).
 ///   - `notifications/resources/list_changed` when collection schemas change.
 /// - Supports `Last-Event-ID` lossless resumption, live Permissions v2 (`is_agent = true`)
@@ -734,7 +734,7 @@ fn mcp_notifications_for_row(
         if !is_admin && who.path() != op_actor {
             return Ok(out);
         }
-        let uri = format!("homebase://operations/{}", row.id);
+        let uri = format!("homestead://operations/{}", row.id);
         let should_notify = match subs {
             Some(set) => set.contains(&uri),
             None => who.path() == op_actor,
@@ -764,8 +764,8 @@ fn mcp_notifications_for_row(
     let Some(set) = subs else {
         return Ok(out);
     };
-    let record_uri = format!("homebase://records/{}/{}", row.collection, row.id);
-    let coll_uri = format!("homebase://collections/{}", row.collection);
+    let record_uri = format!("homestead://records/{}/{}", row.collection, row.id);
+    let coll_uri = format!("homestead://collections/{}", row.collection);
     let sub_rec = set.contains(&record_uri);
     let sub_coll = set.contains(&coll_uri);
     if !sub_rec && !sub_coll {
@@ -934,11 +934,11 @@ pub async fn handle(
             out_session = Some(sid);
             let exts = hub.extensions.mcp_extensions_snapshot();
             let mut server_info = json!({
-                "name": "homebase",
-                "title": "Homebase",
+                "name": "homestead",
+                "title": "Homestead",
                 "version": env!("CARGO_PKG_VERSION")
             });
-            let mut instructions = HOMEBASE_INSTRUCTIONS.to_string();
+            let mut instructions = HOMESTEAD_INSTRUCTIONS.to_string();
             for ext in &exts {
                 if let Some(info) = ext.server_info_override() {
                     server_info = info;
@@ -971,7 +971,7 @@ pub async fn handle(
         }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
-            let mut tools_list = homebase_tools();
+            let mut tools_list = homestead_tools();
             if let Some(arr) = tools_list.as_array_mut() {
                 if let Ok(actions) = hub.store.list_mcp_actions() {
                     for action in actions {
@@ -1007,7 +1007,7 @@ pub async fn handle(
                         "inputSchema": local.spec.mcp_input_schema(),
                     }));
                 }
-                let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+                let hb = crate::library::HomesteadHandle { hub: hub.clone() };
                 for ext in hub.extensions.mcp_extensions_snapshot() {
                     arr.extend(ext.tools(&hb, &who));
                 }
@@ -1061,7 +1061,7 @@ pub async fn handle(
             }
         }
         "prompts/list" => {
-            let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+            let hb = crate::library::HomesteadHandle { hub: hub.clone() };
             let mut all_prompts = Vec::new();
             for ext in hub.extensions.mcp_extensions_snapshot() {
                 all_prompts.extend(ext.prompts(&hb, &who));
@@ -1071,7 +1071,7 @@ pub async fn handle(
         "prompts/get" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+            let hb = crate::library::HomesteadHandle { hub: hub.clone() };
             let found = hub
                 .extensions
                 .mcp_extensions_snapshot()
@@ -1104,7 +1104,7 @@ pub async fn handle(
                                 hub.mcp_sessions.subscribe(
                                     sid,
                                     &who.path(),
-                                    format!("homebase://operations/{op_id}"),
+                                    format!("homestead://operations/{op_id}"),
                                 );
                             }
                         }
@@ -1144,7 +1144,7 @@ pub fn require_scope(who: &Principal, scope: &str) -> Result<()> {
 
 pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args: &Value) -> Result<Value> {
     match name {
-        "describe_homebase" => {
+        "describe_homestead" => {
             let collections = hub.collections()?;
             let permissions: Vec<Value> = collections
                 .iter()
@@ -1734,7 +1734,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     }
                 }
             }
-            let hb = crate::library::HomebaseHandle { hub: hub.clone() };
+            let hb = crate::library::HomesteadHandle { hub: hub.clone() };
             for ext in hub.extensions.mcp_extensions_snapshot() {
                 if let Some(res) = ext.call_tool(&hb, who, other, args).await {
                     return res;
@@ -1746,7 +1746,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
     }
 }
 
-/// Lists every collection readable by `who` as a live `homebase://collections/{name}`
+/// Lists every collection readable by `who` as a live `homestead://collections/{name}`
 /// resource plus any resources contributed by registered [`McpExtension`]s.
 fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
     let mut out = Vec::new();
@@ -1755,7 +1755,7 @@ fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
         for c in colls {
             if has_schema_read || who.can(Access::Read, &c.name) {
                 out.push(json!({
-                    "uri": format!("homebase://collections/{}", c.name),
+                    "uri": format!("homestead://collections/{}", c.name),
                     "name": c.name,
                     "mimeType": "application/json",
                     "description": if c.description.is_empty() {
@@ -1768,7 +1768,7 @@ fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
         }
     }
     if let Some(shared) = hub.shared_arc() {
-        let hb = crate::library::HomebaseHandle { hub: shared };
+        let hb = crate::library::HomesteadHandle { hub: shared };
         for ext in hub.extensions.mcp_extensions_snapshot() {
             out.extend(ext.resources(&hb, who));
         }
@@ -1779,19 +1779,19 @@ fn list_resources(hub: &Hub, who: &Principal) -> Vec<Value> {
 fn resource_templates() -> Vec<Value> {
     vec![
         json!({
-            "uriTemplate": "homebase://collections/{collection}",
+            "uriTemplate": "homestead://collections/{collection}",
             "name": "Collection",
             "mimeType": "application/json",
             "description": "Collection schema and real-time change notifications for visible records in {collection}"
         }),
         json!({
-            "uriTemplate": "homebase://records/{collection}/{id}",
+            "uriTemplate": "homestead://records/{collection}/{id}",
             "name": "Record",
             "mimeType": "application/json",
             "description": "Live record snapshot (Permissions v2 redacted for agents) and update notifications"
         }),
         json!({
-            "uriTemplate": "homebase://operations/{id}",
+            "uriTemplate": "homestead://operations/{id}",
             "name": "Operation",
             "mimeType": "application/json",
             "description": "Live AEP-151 Operation / proposal status and completion notifications"
@@ -1802,7 +1802,7 @@ fn resource_templates() -> Vec<Value> {
 fn validate_subscribe_uri(hub: &Hub, who: &Principal, uri: &str) -> Result<String> {
     let parsed = McpResourceUri::parse(uri).ok_or_else(|| {
         Error::invalid(format!(
-            "unsupported subscription URI \"{uri}\"; expected homebase://collections/{{collection}}, homebase://records/{{collection}}/{{id}}, or homebase://operations/{{id}}"
+            "unsupported subscription URI \"{uri}\"; expected homestead://collections/{{collection}}, homestead://records/{{collection}}/{{id}}, or homestead://operations/{{id}}"
         ))
     })?;
     match &parsed {
@@ -1831,7 +1831,7 @@ fn read_resource_dynamic(
     uri: &str,
 ) -> std::result::Result<(String, String), String> {
     if let Some(shared) = hub.shared_arc() {
-        let hb = crate::library::HomebaseHandle { hub: shared };
+        let hb = crate::library::HomesteadHandle { hub: shared };
         for ext in hub.extensions.mcp_extensions_snapshot() {
             if let Some(res) = ext.read_resource(&hb, who, uri) {
                 return res;

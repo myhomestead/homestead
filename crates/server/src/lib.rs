@@ -58,7 +58,7 @@ use serde_json::{json, Value};
 use auth::Auth;
 pub use auth::{Config, Hub};
 pub use library::{
-    Homebase, HomebaseBuilder, HomebaseConfig, HomebaseHandle, LocalActionContext,
+    Homestead, HomesteadBuilder, HomesteadConfig, HomesteadHandle, LocalActionContext,
     LocalActionHandler, LocalActionSpec, LocalAfterChangeHook, LocalBeforeHook, LocalHookContext,
     McpExtension, RecordEvent,
 };
@@ -81,7 +81,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         hooks_runtime::start(hub.clone());
         let startup_hooks = hub.extensions.take_startup_hooks();
         if !startup_hooks.is_empty() {
-            let hb = HomebaseHandle { hub: hub.clone() };
+            let hb = HomesteadHandle { hub: hub.clone() };
             for sh in startup_hooks {
                 tokio::spawn(sh(hb.clone()));
             }
@@ -431,13 +431,13 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
     let mut app = r.with_state(hub.clone());
     let ext_factories = hub.extensions.take_router_factories();
     if !ext_factories.is_empty() {
-        let hb = HomebaseHandle { hub: hub.clone() };
+        let hb = HomesteadHandle { hub: hub.clone() };
         for rf in ext_factories {
             app = app.merge(rf(hb.clone()));
         }
     }
     if let Some(hf) = hub.extensions.host_fallback() {
-        let hb = HomebaseHandle { hub: hub.clone() };
+        let hb = HomesteadHandle { hub: hub.clone() };
         app = app.fallback_service(hf(hb));
     }
 
@@ -469,7 +469,7 @@ async fn run_request_interceptors(
 ) -> Response {
     let interceptors = hub.extensions.request_interceptors_snapshot();
     if !interceptors.is_empty() {
-        let hb = HomebaseHandle { hub: hub.clone() };
+        let hb = HomesteadHandle { hub: hub.clone() };
         for interceptor in interceptors {
             match interceptor(hb.clone(), req).await {
                 library::InterceptOutcome::Respond(res) => return res,
@@ -481,15 +481,13 @@ async fn run_request_interceptors(
 }
 
 async fn capabilities(State(hub): State<AppState>) -> ApiResult {
-    let has_apps = hub.has_apps();
     let mut features = json!({
-        "apps": has_apps,
-        "registry": has_apps,
-        "surfaces": has_apps,
-        "sandboxes": has_apps,
         "openapi": true,
         "mcp": true,
         "ai": true,
+        "realtime": true,
+        "hooks": true,
+        "actions": true,
         "remote_control": true,
     });
     if let Some(map) = features.as_object_mut() {

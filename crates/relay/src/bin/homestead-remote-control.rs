@@ -1,5 +1,5 @@
 //! `homestead-remote-control`: zero-knowledge E2E-encrypted SNI-splicing proxy
-//! for Homebase and Homestead.
+//! for Homestead.
 
 #[tokio::main]
 async fn main() {

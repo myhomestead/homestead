@@ -1,4 +1,4 @@
-//! Runtime execution engine for Homebase Lifecycle Hooks (`before_*` / `after_*`)
+//! Runtime execution engine for Homestead Lifecycle Hooks (`before_*` / `after_*`)
 //! and Custom Actions across Pull Workers and Direct HTTP transports.
 
 use std::collections::{BTreeMap, HashMap};
@@ -61,7 +61,7 @@ impl Default for HookRuntime {
 
 impl HookRuntime {
     pub fn new(allow_local_http_urls: bool) -> Self {
-        let env_allow = std::env::var("HOMEBASE_ALLOW_LOCAL_HOOK_URLS")
+        let env_allow = std::env::var("HOMESTEAD_ALLOW_LOCAL_HOOK_URLS")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
         Self {
@@ -324,15 +324,15 @@ async fn send_http_invocation(
         let mut req = agent
             .post(&url)
             .set("Content-Type", "application/json")
-            .set("X-Homebase-Invocation-Id", &invocation_id)
-            .set("X-Homebase-Delivery-Attempt", &attempt.to_string())
-            .set("X-Homebase-Timestamp", &ts.to_string());
+            .set("X-Homestead-Invocation-Id", &invocation_id)
+            .set("X-Homestead-Delivery-Attempt", &attempt.to_string())
+            .set("X-Homestead-Timestamp", &ts.to_string());
         if let Some(ref s) = sig {
-            req = req.set("X-Homebase-Signature", s);
+            req = req.set("X-Homestead-Signature", s);
         }
         for (k, v) in &headers {
             if !k.eq_ignore_ascii_case("content-type")
-                && !k.to_ascii_lowercase().starts_with("x-homebase-")
+                && !k.to_ascii_lowercase().starts_with("x-homestead-")
             {
                 req = req.set(k, v);
             }
@@ -634,7 +634,7 @@ pub async fn run_before_hooks(
     // 1. Run in-process library `LocalBeforeHook`s first.
     if !local_hooks.is_empty() {
         if let Some(shared_hub) = hub.shared_arc() {
-            let hb = crate::library::HomebaseHandle { hub: shared_hub };
+            let hb = crate::library::HomesteadHandle { hub: shared_hub };
             for lh in local_hooks {
                 let ctx = crate::library::LocalHookContext {
                     collection: collection.to_string(),

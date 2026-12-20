@@ -1,4 +1,4 @@
-//! Homebase Auth v2: isolated `superusers`, built-in `users` auth collection,
+//! Homestead Auth v2: isolated `superusers`, built-in `users` auth collection,
 //! Argon2id password credentials, verification/reset/invite tokens, and auth settings.
 //!
 //! See `docs/auth-v2.md` for the full specification.
@@ -150,7 +150,7 @@ fn password_argon2() -> Argon2<'static> {
 fn dummy_hash() -> &'static str {
     static DUMMY: OnceLock<String> = OnceLock::new();
     DUMMY.get_or_init(|| {
-        hash_password("homebase-dummy-timing-equalizer-password")
+        hash_password("homestead-dummy-timing-equalizer-password")
             .expect("dummy password hash")
     })
 }
@@ -421,7 +421,7 @@ impl Store {
     }
 
     /// Sets the initial `signup_mode` on a brand-new database where `auth_settings` has not
-    /// been initialized yet (e.g. `Open` for standalone Homebase, `InviteOnly` for Homestead).
+    /// been initialized yet (e.g. `Open` or `InviteOnly`).
     pub fn ensure_default_signup_mode(&self, mode: SignupMode) -> Result<()> {
         let conn = self.conn();
         let exists: bool = conn.query_row(

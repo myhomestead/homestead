@@ -1,6 +1,6 @@
 //! AEP-151 Long-Running Operations (`operations/{id}`).
 //!
-//! When a mutating request evaluates to `Decision::RequireProposal`, Homebase
+//! When a mutating request evaluates to `Decision::RequireProposal`, Homestead
 //! creates a pending `Proposal` linked to an AEP-151 `Operation` (`done: false`)
 //! and returns `202 Accepted`. Once a human approves or rejects the proposal—or
 //! the caller cancels it or it expires—the operation flips to `done: true` with

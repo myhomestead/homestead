@@ -1,10 +1,9 @@
-//! Public embeddable Rust library API for Homebase (`docs/homebase-library-api.md`).
+//! Public embeddable Rust library API for Homestead.
 //!
-//! Embedders (including Homestead and third-party Rust backends) construct a
-//! [`Homebase`] server via [`Homebase::builder`] and interact exclusively through
-//! [`HomebaseHandle`] and the public extension traits ([`LocalBeforeHook`],
-//! [`LocalAfterChangeHook`], [`LocalActionHandler`], [`McpExtension`])—never
-//! touching private SQLite connections or internal `Hub` fields.
+//! Embedders construct a [`Homestead`] server via [`Homestead::builder`] and
+//! interact exclusively through [`HomesteadHandle`] and the public extension
+//! traits ([`LocalBeforeHook`], [`LocalAfterChangeHook`], [`LocalActionHandler`],
+//! [`McpExtension`])—never touching private SQLite connections or internal `Hub` fields.
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
@@ -32,21 +31,21 @@ use crate::proposals::MutationOutcome;
 use crate::{ops, Config, Hub};
 
 /// Return value of a [`RequestInterceptor`]: either short-circuit with a response
-/// or pass the request along to normal Homebase routing.
+/// or pass the request along to normal Homestead routing.
 pub enum InterceptOutcome {
     Respond(Response),
     Continue(Box<Request>),
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-pub type RouterFactory = Arc<dyn Fn(HomebaseHandle) -> Router + Send + Sync>;
-pub type StartupFactory = Arc<dyn Fn(HomebaseHandle) -> BoxFuture<'static, ()> + Send + Sync>;
-pub type SchemaObserverFn = Arc<dyn Fn(HomebaseHandle) + Send + Sync>;
+pub type RouterFactory = Arc<dyn Fn(HomesteadHandle) -> Router + Send + Sync>;
+pub type StartupFactory = Arc<dyn Fn(HomesteadHandle) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type SchemaObserverFn = Arc<dyn Fn(HomesteadHandle) + Send + Sync>;
 pub type RequestInterceptor =
-    Arc<dyn Fn(HomebaseHandle, Request) -> BoxFuture<'static, InterceptOutcome> + Send + Sync>;
-pub type BlobAuthorizer = Arc<dyn Fn(&HomebaseHandle, &Principal, &str) -> bool + Send + Sync>;
+    Arc<dyn Fn(HomesteadHandle, Request) -> BoxFuture<'static, InterceptOutcome> + Send + Sync>;
+pub type BlobAuthorizer = Arc<dyn Fn(&HomesteadHandle, &Principal, &str) -> bool + Send + Sync>;
 pub type AppMethodHandler =
-    Arc<dyn Fn(HomebaseHandle, Principal, String, String, Bytes) -> BoxFuture<'static, Option<crate::ApiResult>> + Send + Sync>;
+    Arc<dyn Fn(HomesteadHandle, Principal, String, String, Bytes) -> BoxFuture<'static, Option<crate::ApiResult>> + Send + Sync>;
 
 // ── Public Hook, Action & MCP Extension Traits ──────────────────────────────
 
@@ -66,7 +65,7 @@ pub struct LocalHookContext {
 pub trait LocalBeforeHook: Send + Sync {
     fn handle<'a>(
         &'a self,
-        hb: HomebaseHandle,
+        hb: HomesteadHandle,
         ctx: LocalHookContext,
     ) -> BoxFuture<'a, Result<BeforeHookDecision>>;
 }
@@ -86,7 +85,7 @@ pub struct RecordEvent {
 pub trait LocalAfterChangeHook: Send + Sync {
     fn on_record_change<'a>(
         &'a self,
-        hb: HomebaseHandle,
+        hb: HomesteadHandle,
         event: RecordEvent,
     ) -> BoxFuture<'a, ()>;
 }
@@ -248,7 +247,7 @@ pub struct LocalActionContext {
 pub trait LocalActionHandler: Send + Sync {
     fn invoke<'a>(
         &'a self,
-        hb: HomebaseHandle,
+        hb: HomesteadHandle,
         ctx: LocalActionContext,
     ) -> BoxFuture<'a, Result<Value>>;
 }
@@ -267,13 +266,13 @@ pub trait McpExtension: Send + Sync {
         None
     }
 
-    fn tools(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+    fn tools(&self, _hb: &HomesteadHandle, _who: &Principal) -> Vec<Value> {
         Vec::new()
     }
 
     fn call_tool<'a>(
         &'a self,
-        _hb: &'a HomebaseHandle,
+        _hb: &'a HomesteadHandle,
         _who: &'a Principal,
         _name: &'a str,
         _args: &'a Value,
@@ -281,26 +280,26 @@ pub trait McpExtension: Send + Sync {
         Box::pin(async { None })
     }
 
-    fn resources(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+    fn resources(&self, _hb: &HomesteadHandle, _who: &Principal) -> Vec<Value> {
         Vec::new()
     }
 
     fn read_resource(
         &self,
-        _hb: &HomebaseHandle,
+        _hb: &HomesteadHandle,
         _who: &Principal,
         _uri: &str,
     ) -> Option<std::result::Result<(String, String), String>> {
         None
     }
 
-    fn prompts(&self, _hb: &HomebaseHandle, _who: &Principal) -> Vec<Value> {
+    fn prompts(&self, _hb: &HomesteadHandle, _who: &Principal) -> Vec<Value> {
         Vec::new()
     }
 
     fn get_prompt(
         &self,
-        _hb: &HomebaseHandle,
+        _hb: &HomesteadHandle,
         _who: &Principal,
         _name: &str,
         _args: &Value,
@@ -424,7 +423,7 @@ impl ExtensionRegistry {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let handle = HomebaseHandle { hub: shared };
+        let handle = HomesteadHandle { hub: shared };
         for hook in hooks {
             let hb = handle.clone();
             let ev = event.clone();
@@ -519,7 +518,7 @@ impl ExtensionRegistry {
             return;
         }
         if let Some(shared) = hub.shared_arc() {
-            let hb = HomebaseHandle { hub: shared };
+            let hb = HomesteadHandle { hub: shared };
             for cb in obs {
                 cb(hb.clone());
             }
@@ -573,7 +572,7 @@ impl ExtensionRegistry {
         let Some(shared) = hub.shared_arc() else {
             return false;
         };
-        let hb = HomebaseHandle { hub: shared };
+        let hb = HomesteadHandle { hub: shared };
         auths.iter().any(|f| f(&hb, who, blob_path))
     }
 
@@ -600,7 +599,7 @@ impl ExtensionRegistry {
         if handlers.is_empty() {
             return None;
         }
-        let hb = HomebaseHandle {
+        let hb = HomesteadHandle {
             hub: Arc::clone(hub),
         };
         for h in handlers {
@@ -735,7 +734,7 @@ pub(crate) async fn invoke_local_action(
         actor: actor.clone(),
         principal: who.clone(),
     };
-    let hb = HomebaseHandle {
+    let hb = HomesteadHandle {
         hub: Arc::clone(hub),
     };
     let out = registered.handler.invoke(hb, ctx).await?;
@@ -749,8 +748,8 @@ enum DbSource {
     InMemory,
 }
 
-/// Configuration for building an embedded [`Homebase`] instance.
-pub struct HomebaseConfig {
+/// Configuration for building an embedded [`Homestead`] instance.
+pub struct HomesteadConfig {
     db: DbSource,
     origin: String,
     workspace_dir: Option<PathBuf>,
@@ -760,8 +759,8 @@ pub struct HomebaseConfig {
     allow_local_hook_urls: Option<bool>,
 }
 
-impl HomebaseConfig {
-    /// Opens (or creates) a SQLite-backed Homebase instance at `db_path`.
+impl HomesteadConfig {
+    /// Opens (or creates) a SQLite-backed Homestead instance at `db_path`.
     pub fn open(db_path: impl Into<PathBuf>, origin: impl Into<String>) -> Self {
         Self {
             db: DbSource::File(db_path.into()),
@@ -774,7 +773,7 @@ impl HomebaseConfig {
         }
     }
 
-    /// Creates an ephemeral in-memory Homebase instance (ideal for tests and preview sandboxes).
+    /// Creates an ephemeral in-memory Homestead instance (ideal for tests and preview sandboxes).
     pub fn in_memory(origin: impl Into<String>) -> Self {
         Self {
             db: DbSource::InMemory,
@@ -813,9 +812,9 @@ impl HomebaseConfig {
     }
 }
 
-/// Fluent builder for assembling and extending a [`Homebase`] server as a Rust library.
-pub struct HomebaseBuilder {
-    config: HomebaseConfig,
+/// Fluent builder for assembling and extending a [`Homestead`] server as a Rust library.
+pub struct HomesteadBuilder {
+    config: HomesteadConfig,
     default_signup_mode: Option<SignupMode>,
     collection_presets: Vec<Collection>,
     group_presets: Vec<CreateGroupInput>,
@@ -833,7 +832,7 @@ pub struct HomebaseBuilder {
     startup_hooks: Vec<StartupFactory>,
 }
 
-impl HomebaseBuilder {
+impl HomesteadBuilder {
     pub fn with_default_signup_mode(mut self, mode: SignupMode) -> Self {
         self.default_signup_mode = Some(mode);
         self
@@ -900,10 +899,10 @@ impl HomebaseBuilder {
         self
     }
 
-    /// Mounts additional Axum routes alongside Homebase's AEP routes.
+    /// Mounts additional Axum routes alongside Homestead's AEP routes.
     pub fn with_router<F>(mut self, factory: F) -> Self
     where
-        F: Fn(HomebaseHandle) -> Router + Send + Sync + 'static,
+        F: Fn(HomesteadHandle) -> Router + Send + Sync + 'static,
     {
         self.router_factories.push(Arc::new(factory));
         self
@@ -912,7 +911,7 @@ impl HomebaseBuilder {
     /// Registers a fallback router (e.g. for custom subdomain or SPA host routing).
     pub fn with_host_fallback<F>(mut self, factory: F) -> Self
     where
-        F: Fn(HomebaseHandle) -> Router + Send + Sync + 'static,
+        F: Fn(HomesteadHandle) -> Router + Send + Sync + 'static,
     {
         self.host_fallback = Some(Arc::new(factory));
         self
@@ -945,7 +944,7 @@ impl HomebaseBuilder {
     /// Registers a callback invoked whenever dynamic collection schemas change.
     pub fn on_schema_change<F>(mut self, cb: F) -> Self
     where
-        F: Fn(HomebaseHandle) + Send + Sync + 'static,
+        F: Fn(HomesteadHandle) + Send + Sync + 'static,
     {
         self.schema_observers.push(Arc::new(cb));
         self
@@ -954,7 +953,7 @@ impl HomebaseBuilder {
     /// Registers an async background task started when the server router is initialized.
     pub fn on_start<F, Fut>(mut self, cb: F) -> Self
     where
-        F: Fn(HomebaseHandle) -> Fut + Send + Sync + 'static,
+        F: Fn(HomesteadHandle) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         self.startup_hooks
@@ -962,13 +961,13 @@ impl HomebaseBuilder {
         self
     }
 
-    /// Constructs the [`Homebase`] instance, applying all presets and wiring extensions.
-    pub fn build(self) -> std::result::Result<Homebase, String> {
+    /// Constructs the [`Homestead`] instance, applying all presets and wiring extensions.
+    pub fn build(self) -> std::result::Result<Homestead, String> {
         let store = match &self.config.db {
             DbSource::InMemory => Store::open_in_memory(),
             DbSource::File(p) => Store::open(p),
         }
-        .map_err(|e| format!("could not open Homebase store: {e}"))?;
+        .map_err(|e| format!("could not open Homestead store: {e}"))?;
 
         if let Some(mode) = self.default_signup_mode {
             store
@@ -1042,19 +1041,19 @@ impl HomebaseBuilder {
 
         let shared = Arc::new(hub);
         shared.set_shared();
-        Ok(Homebase { hub: shared })
+        Ok(Homestead { hub: shared })
     }
 }
 
-/// An assembled embeddable Homebase server instance.
-pub struct Homebase {
+/// An assembled embeddable Homestead server instance.
+pub struct Homestead {
     hub: Arc<Hub>,
 }
 
-impl Homebase {
-    /// Starts building a configured Homebase server instance.
-    pub fn builder(config: HomebaseConfig) -> HomebaseBuilder {
-        HomebaseBuilder {
+impl Homestead {
+    /// Starts building a configured Homestead server instance.
+    pub fn builder(config: HomesteadConfig) -> HomesteadBuilder {
+        HomesteadBuilder {
             config,
             default_signup_mode: None,
             collection_presets: Vec::new(),
@@ -1074,9 +1073,9 @@ impl Homebase {
         }
     }
 
-    /// Returns a cloneable public [`HomebaseHandle`] for interacting with data, auth, and events.
-    pub fn handle(&self) -> HomebaseHandle {
-        HomebaseHandle {
+    /// Returns a cloneable public [`HomesteadHandle`] for interacting with data, auth, and events.
+    pub fn handle(&self) -> HomesteadHandle {
+        HomesteadHandle {
             hub: Arc::clone(&self.hub),
         }
     }
@@ -1086,7 +1085,7 @@ impl Homebase {
         crate::router_shared(Arc::clone(&self.hub))
     }
 
-    /// Serves Homebase on `listener` until shutdown.
+    /// Serves Homestead on `listener` until shutdown.
     pub async fn serve(&self, listener: tokio::net::TcpListener) -> std::result::Result<(), String> {
         let addr = listener
             .local_addr()
@@ -1103,15 +1102,15 @@ impl Homebase {
     }
 }
 
-// ── Public HomebaseHandle & Sub-Facades ─────────────────────────────────────
+// ── Public HomesteadHandle & Sub-Facades ─────────────────────────────────────
 
-/// Public, permission-checked handle to a running Homebase instance.
+/// Public, permission-checked handle to a running Homestead instance.
 #[derive(Clone)]
-pub struct HomebaseHandle {
+pub struct HomesteadHandle {
     pub(crate) hub: Arc<Hub>,
 }
 
-impl HomebaseHandle {
+impl HomesteadHandle {
     #[doc(hidden)]
     pub fn hub(&self) -> &Arc<Hub> {
         &self.hub

@@ -30,7 +30,7 @@ export interface ActivityItem {
 }
 
 export interface ServerCapabilities {
-  edition: "homebase" | "homestead" | string;
+  edition: "homestead" | string;
   features: {
     apps: boolean;
     registry: boolean;

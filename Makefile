@@ -22,8 +22,8 @@ endif
 	mac-dev mac-isolated mac-fresh mac-mock mac-build mac-release mac-dmg \
 	mac-test mac-test-live mac-snapshots mac-xcode \
 	hub hub-release hub-run cli \
-	web-install web-build web-console web-examples web-dev \
-	test test-rust test-js check lint-js registry-validate \
+	web-install web-build web-console web-dev \
+	test test-rust test-js check lint-js \
 	clean clean-mac clean-all
 
 help: ## Show available targets
@@ -79,34 +79,28 @@ mac-xcode: ## Open the macOS Swift package in Xcode
 ### Rust Server & CLI
 
 hub: ## Build homestead (debug)
-	cargo build -p homestead-cli --bin homestead
+	cargo build -p homestead --bin homestead
 
 hub-release: ## Build homestead (release)
-	cargo build --release -p homestead-cli --bin homestead
+	cargo build --release -p homestead --bin homestead
 
 hub-run: ## Run homestead server locally (DB=homestead.db PORT=8787)
-	cargo run -p homestead-cli --bin homestead -- serve --db "$(DB)" --listen "127.0.0.1:$(PORT)"
-
-homebase: ## Build standalone homebase (debug)
-	cargo build -p homebase --bin homebase
+	cargo run -p homestead --bin homestead -- serve --db "$(DB)" --listen "127.0.0.1:$(PORT)"
 
 cli: ## Build homestead CLI (debug)
-	cargo build -p homestead-cli
+	cargo build -p homestead
 
 ### Web UI (React + Tailwind v4 + shadcn/ui)
 
 web-install: ## Install web frontend dependencies
 	npm --prefix web install
 
-web-console: ## Build Console UI into crates/homebase-server/console/
+web-console: ## Build Console UI into crates/server/console/
 	npm --prefix web run build:console
 
-web-runtime: ## Build shared React + shadcn/ui + Lucide runtime into crates/homestead-apps/runtime/
-	npm --prefix web run build:runtime
-
-web-build: ## Build console and shared hub UI runtime + typecheck
+web-build: ## Build console + typecheck
 	npm --prefix web run typecheck
-	npm --prefix web run build
+	npm --prefix web run build:console
 
 web-dev: ## Run Vite dev server for console (proxies /v1 to 127.0.0.1:8787)
 	npm --prefix web run dev:console
@@ -119,14 +113,11 @@ test-rust: ## Run Rust workspace tests
 test-js: ## Run JS SDK tests
 	npm --prefix sdk/js test
 
-lint-js: ## Syntax-check JS files (sdk, examples, console, e2e)
-	@for f in $$(find sdk/js examples crates/homebase-server/console e2e -type f \( -name '*.js' -o -name '*.mjs' \)); do \
+lint-js: ## Syntax-check JS files (sdk, console, e2e)
+	@for f in $$(find sdk/js crates/server/console e2e -type f \( -name '*.js' -o -name '*.mjs' \)); do \
 		node --check "$$f" || exit 1; \
 	done
 	@echo "✓ JS syntax checks passed"
-
-registry-validate: ## Validate app registry entries, hashes, and index
-	cargo run -p homestead-cli -- registry validate
 
 test: test-rust test-js ## Run Rust, JS SDK, and (on macOS) Swift tests
 ifeq ($(UNAME_S),Darwin)

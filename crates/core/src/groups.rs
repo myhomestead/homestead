@@ -1,4 +1,4 @@
-//! Generic nestable subject groups (`groups/{id}`) for Homebase permissions.
+//! Generic nestable subject groups (`groups/{id}`) for Homestead permissions.
 //!
 //! A Group is strictly a set of **subjects** (`users/{id}`, `superusers/{id}`,
 //! `apps/{id}`, or nested `groups/{id}`, depth <= 4, cycle-checked). Groups are never folders

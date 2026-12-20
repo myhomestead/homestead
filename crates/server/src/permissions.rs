@@ -1,4 +1,4 @@
-//! HTTP API handlers for Homebase's granular permissions v2:
+//! HTTP API handlers for Homestead's granular permissions v2:
 //! - Groups (`/v1/groups`, `/v1/groups/{id}`, `/v1/groups/{id}/members`, `/v1/groups/{id}/members/{*member}`)
 //! - Grants (`/v1/grants`, `/v1/grants/{id}`, `/v1/{collection}/{id}/grants`)
 //! - Token attenuation (`POST /v1/tokens:attenuate`)

@@ -65,7 +65,7 @@ img.src = homestead.blobs.url("blobs/b…");
 
 ## 3. Automation (Hooks & Actions)
 
-Server-side automation uses Homebase's language-agnostic Pull Workers, lifecycle
+Server-side automation uses Homestead's language-agnostic Pull Workers, lifecycle
 hooks, and custom actions (see [`docs/hooks-and-actions.md`](../../docs/hooks-and-actions.md)
 and [`docs/apps.md`](../../docs/apps.md)).
 

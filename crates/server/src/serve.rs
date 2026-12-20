@@ -45,8 +45,8 @@ pub async fn start(
     start_with_apps_dir(db, listener, origin, None).await
 }
 
-/// Starts a standalone `homebase` AEP backend server.
-pub async fn start_homebase(
+/// Starts a standalone `homestead` AEP backend server.
+pub async fn start_homestead(
     db: &str,
     listener: tokio::net::TcpListener,
     origin: &str,

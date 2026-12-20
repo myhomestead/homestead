@@ -500,7 +500,7 @@ export function TokensView() {
 
 const client = createClient({
   url: "${origin}",
-  token: process.env.HOMEBASE_TOKEN,
+  token: process.env.HOMESTEAD_TOKEN,
 });`}
               </pre>
             </div>
