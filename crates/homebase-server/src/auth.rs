@@ -152,6 +152,7 @@ pub struct Hub {
     sandbox_ai_mode: std::sync::RwLock<crate::ai::SandboxAiMode>,
     changes_tx: tokio::sync::watch::Sender<i64>,
     schema_tx: tokio::sync::watch::Sender<u64>,
+    tools_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) mcp_sessions: crate::mcp::McpSessions,
     pub hooks: std::sync::Arc<crate::hooks_runtime::HookRuntime>,
 }
@@ -200,6 +201,7 @@ impl Hub {
             }));
         }
         let (schema_tx, _) = tokio::sync::watch::channel(0u64);
+        let (tools_tx, _) = tokio::sync::watch::channel(0u64);
         {
             let tx = schema_tx.clone();
             store.set_schema_observer(std::sync::Arc::new(move || {
@@ -241,6 +243,7 @@ impl Hub {
             sandbox_ai_mode: std::sync::RwLock::new(default_sandbox_ai),
             changes_tx,
             schema_tx,
+            tools_tx,
             mcp_sessions: crate::mcp::McpSessions::default(),
             hooks,
         };
@@ -259,6 +262,16 @@ impl Hub {
     /// updated, or deleted.
     pub fn subscribe_schema_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.schema_tx.subscribe()
+    }
+
+    /// Subscribes to real-time notifications emitted whenever MCP-exposed Custom Actions change.
+    pub fn subscribe_tools_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.tools_tx.subscribe()
+    }
+
+    /// Broadcasts a tool catalog change (triggers MCP `notifications/tools/list_changed`).
+    pub fn notify_tools_changed(&self) {
+        self.tools_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn edition(&self) -> homestead_core::Edition {

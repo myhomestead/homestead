@@ -4282,3 +4282,464 @@ async fn homebase_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() {
     let (st, _) = call(&router, "GET", "/v1/hooks", Some(&bot_tok), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn homebase_custom_actions_sync_async_proposals_openapi_and_mcp() {
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let store = Store::open_in_memory().unwrap();
+    let hub = Arc::new(
+        Hub::new_with_edition(
+            store,
+            Config {
+                origin: "http://localhost:8080".into(),
+                setup_code: None,
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    // 1. Bootstrap superuser + collection + sample invoice + worker.
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "email": "op@example.com",
+            "password": "operator-password-123",
+            "display_name": "Operator"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let su_tok = boot["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&su_tok),
+        Some(json!({
+            "name": "invoices",
+            "type_name": "invoice",
+            "id_prefix": "iv",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "total_cents", "kind": "number" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/invoices?id=iv1",
+        Some(&su_tok),
+        Some(json!({ "title": "Starter Plan", "total_cents": 4900 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, created_w) = call(
+        &router,
+        "POST",
+        "/v1/workers",
+        Some(&su_tok),
+        Some(json!({ "id": "billing", "display_name": "Billing Worker" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let worker_tok = created_w["token"].as_str().unwrap().to_string();
+
+    // Attach one hook so we also verify `x-homebase-hooks` in OpenAPI.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&su_tok),
+        Some(json!({
+            "id": "iv-audit",
+            "collection": "invoices",
+            "event": "after_create",
+            "transport": "pull",
+            "worker_id": "billing"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Register sync record action `invoices/{id}:void` (Pull Worker, requires proposal for agents).
+    let (st, void_act) = call(
+        &router,
+        "POST",
+        "/v1/actions",
+        Some(&su_tok),
+        Some(json!({
+            "id": "invoices-void",
+            "name": "void",
+            "scope": "record",
+            "collection": "invoices",
+            "display_name": "Void Invoice",
+            "description": "Voids an invoice with a required reason",
+            "execution_mode": "sync",
+            "input_schema": {
+                "type": "object",
+                "required": ["reason"],
+                "properties": {
+                    "reason": { "type": "string" }
+                }
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "voided": { "type": "boolean" },
+                    "invoice_id": { "type": "string" }
+                }
+            },
+            "transport": "pull",
+            "worker_id": "billing",
+            "allow_cel": "actor.is_authenticated == true",
+            "require_proposal_cel": "actor.is_agent == true",
+            "expose_mcp": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{void_act}");
+
+    // 3. Start mock HTTP server for async collection action `invoices:reconcile`.
+    let mock_http = axum::Router::new().route(
+        "/reconcile",
+        axum::routing::post(|body: axum::body::Bytes| async move {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let batch = v["input"]["batch"].as_str().unwrap_or("default");
+            axum::Json(json!({
+                "output": { "reconciled": true, "batch": batch }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_http).await;
+    });
+
+    let (st, rec_act) = call(
+        &router,
+        "POST",
+        "/v1/actions",
+        Some(&su_tok),
+        Some(json!({
+            "id": "invoices-reconcile",
+            "name": "reconcile",
+            "scope": "collection",
+            "collection": "invoices",
+            "display_name": "Reconcile Invoices",
+            "execution_mode": "async",
+            "input_schema": {
+                "type": "object",
+                "properties": { "batch": { "type": "string" } }
+            },
+            "transport": "http",
+            "http_url": format!("http://{addr}/reconcile"),
+            "allow_cel": "actor.is_superuser == true",
+            "expose_mcp": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rec_act}");
+
+    // Start live Pull Worker handling `invoices-void`.
+    let worker_router = router.clone();
+    let worker_tok_bg = worker_tok.clone();
+    let worker_handle = tokio::spawn(async move {
+        for _ in 0..20 {
+            let (st, polled) = call(
+                &worker_router,
+                "POST",
+                "/v1/workers/billing:poll",
+                Some(&worker_tok_bg),
+                Some(json!({ "wait_ms": 2000, "max_items": 4 })),
+            )
+            .await;
+            if st != StatusCode::OK {
+                break;
+            }
+            for inv in polled["invocations"].as_array().cloned().unwrap_or_default() {
+                let inv_id = inv["invocation_id"].as_str().unwrap().to_string();
+                let lease = inv["lease_token"].as_str().unwrap().to_string();
+                let rid = inv["record_id"].as_str().unwrap_or("").to_string();
+                let reason = inv["input"]["reason"].as_str().unwrap_or("").to_string();
+                let _ = call(
+                    &worker_router,
+                    "POST",
+                    &format!("/v1/invocations/{inv_id}:complete"),
+                    Some(&worker_tok_bg),
+                    Some(json!({
+                        "lease_token": lease,
+                        "output": { "voided": true, "invoice_id": rid, "reason": reason }
+                    })),
+                )
+                .await;
+            }
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 4. Sync record action: validates required input (`400`) and succeeds (`200`).
+    let (st, bad_in) = call(
+        &router,
+        "POST",
+        "/v1/invoices/iv1:void",
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_in}");
+
+    let (st, voided) = call(
+        &router,
+        "POST",
+        "/v1/invoices/iv1:void",
+        Some(&su_tok),
+        Some(json!({ "reason": "duplicate charge" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{voided}");
+    assert_eq!(voided["voided"], true);
+    assert_eq!(voided["invoice_id"], "iv1");
+    assert_eq!(voided["reason"], "duplicate charge");
+
+    // 5. Unauthorized end-user denied (`403`) on superuser-only action `invoices:reconcile`.
+    let (st, u_res) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({ "email": "bob@example.com", "password": "bob-password-123", "display_name": "Bob" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_tok = u_res["token"].as_str().unwrap().to_string();
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/invoices:reconcile",
+        Some(&bob_tok),
+        Some(json!({ "batch": "q4" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 6. Async collection action returns `202 Accepted` + Operation and completes via HTTP dispatcher.
+    let (st, async_op) = call(
+        &router,
+        "POST",
+        "/v1/invoices:reconcile",
+        Some(&su_tok),
+        Some(json!({ "batch": "q4" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{async_op}");
+    assert_eq!(async_op["done"], false);
+    let op_id = async_op["id"].as_str().unwrap().to_string();
+    let mut final_op = async_op;
+    for _ in 0..30 {
+        let (st, cur) = call(
+            &router,
+            "GET",
+            &format!("/v1/operations/{op_id}"),
+            Some(&su_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if cur["done"] == true {
+            final_op = cur;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_op["done"], true, "{final_op}");
+    assert_eq!(final_op["response"]["reconciled"], true);
+    assert_eq!(final_op["response"]["batch"], "q4");
+
+    // 7. MCP `initialize` + `tools/list` exposes custom actions; `GET /mcp` SSE emits `notifications/tools/list_changed`.
+    let init_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("Authorization", format!("Bearer {su_tok}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(axum::body::Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}).to_string(),
+        ))
+        .unwrap();
+    let init_resp = router.clone().oneshot(init_req).await.unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let mcp_session = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let init_body: Value =
+        serde_json::from_slice(&init_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(init_body["result"]["capabilities"]["tools"]["listChanged"], true);
+
+    let (st, listed_tools) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&su_tok),
+        Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{listed_tools}");
+    let tool_names: Vec<&str> = listed_tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"action_invoices_void"), "{tool_names:?}");
+    assert!(tool_names.contains(&"action_invoices_reconcile"), "{tool_names:?}");
+
+    // Open MCP SSE stream and create a new global action -> verify `notifications/tools/list_changed`.
+    let sse_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/mcp")
+        .header("Authorization", format!("Bearer {su_tok}"))
+        .header("Accept", "text/event-stream")
+        .header("Mcp-Session-Id", &mcp_session)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let sse_resp = router.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+    // Consume initial `: ready` frame.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), sse_body.frame())
+        .await
+        .unwrap();
+
+    let (st, global_act) = call(
+        &router,
+        "POST",
+        "/v1/actions",
+        Some(&su_tok),
+        Some(json!({
+            "id": "healthcheck",
+            "name": "healthcheck",
+            "scope": "global",
+            "transport": "pull",
+            "worker_id": "billing",
+            "allow_cel": "actor.is_authenticated == true",
+            "expose_mcp": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{global_act}");
+
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), sse_body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(frame.data_ref().unwrap()).to_string();
+    assert!(
+        text.contains("notifications/tools/list_changed"),
+        "expected tools/list_changed notification, got: {text}"
+    );
+
+    // 8. MCP `tools/call` on `action_invoices_void` hits `require_proposal_cel: actor.is_agent == true`,
+    //    auto-subscribes SSE to the pending Operation, and human approval dispatches it to the worker!
+    let call_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("Authorization", format!("Bearer {su_tok}"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .header("Mcp-Session-Id", &mcp_session)
+        .body(axum::body::Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "action_invoices_void",
+                    "arguments": { "record_id": "iv1", "reason": "agent requested" }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let call_resp = router.clone().oneshot(call_req).await.unwrap();
+    assert_eq!(call_resp.status(), StatusCode::OK);
+    let call_json: Value =
+        serde_json::from_slice(&call_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let op_from_mcp: Value =
+        serde_json::from_str(call_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(op_from_mcp["done"], false, "{op_from_mcp}");
+    let prop_id = op_from_mcp["metadata"]["proposal"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("proposals/")
+        .unwrap()
+        .to_string();
+    let mcp_op_id = op_from_mcp["id"].as_str().unwrap().to_string();
+
+    // Human approves the action proposal -> Pull Worker executes `void` -> Operation flips `done: true`!
+    let (st, approved) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{prop_id}:approve"),
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+
+    let mut completed_mcp_op = json!({});
+    for _ in 0..30 {
+        let (st, cur) = call(
+            &router,
+            "GET",
+            &format!("/v1/operations/{mcp_op_id}"),
+            Some(&su_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if cur["done"] == true {
+            completed_mcp_op = cur;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(completed_mcp_op["done"], true, "{completed_mcp_op}");
+    assert_eq!(completed_mcp_op["response"]["voided"], true);
+    assert_eq!(completed_mcp_op["response"]["reason"], "agent requested");
+
+    // 9. OpenAPI 3.1 includes custom action paths and `x-homebase-hooks`.
+    let (st, spec) = call(&router, "GET", "/v1/openapi.json", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(spec["paths"]["/v1/invoices/{id}:void"]["post"].is_object());
+    assert!(spec["paths"]["/v1/invoices:reconcile"]["post"].is_object());
+    assert!(spec["paths"]["/v1/actions/healthcheck:invoke"]["post"].is_object());
+    assert_eq!(
+        spec["components"]["schemas"]["Invoice"]["x-homebase-hooks"][0]["id"],
+        "iv-audit"
+    );
+
+    worker_handle.abort();
+    mock_handle.abort();
+}
