@@ -611,6 +611,9 @@ export interface CollectionClient<T extends Resource = Resource, P extends strin
   undelete(pathOrId: P | string, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   revisions(pathOrId: P | string): Promise<ListResult<unknown>>;
   watch(onChange: (change: ChangeEvent<T>) => void | Promise<void>, options?: WatchOptions<T>): () => void;
+  /** Invokes a collection-level (`POST /v1/{collection}:{name}`) or record-level (`POST /v1/{collection}/{id}:{name}`) Custom Action. */
+  action<R = Record<string, unknown>>(actionName: string, input?: Record<string, unknown>, options?: WaitOperationOptions): Promise<R | Operation<R>>;
+  action<R = Record<string, unknown>>(actionName: string, recordIdOrPath: P | string, input?: Record<string, unknown>, options?: WaitOperationOptions): Promise<R | Operation<R>>;
 }
 
 type PathToRecord<Schema extends Record<string, Resource>, P extends string> =
@@ -834,7 +837,60 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   };
   /** Dry-run policy simulator (`POST /v1/policies:explain`). */
   policies: {
-    explain(input: ExplainPolicyInput): Promise<PolicyExplainResult>;
+    explain(input: ExplainPolicyInput): Promise<PolicyExplainResult & { matched_hooks?: Record<string, unknown>[] }>;
+  };
+  /** Manage Pull Workers (`/v1/workers`). */
+  workers: {
+    list(): Promise<Record<string, unknown>[]>;
+    get(idOrPath: string): Promise<Record<string, unknown>>;
+    create(input?: { id?: string; display_name?: string; description?: string; metadata?: Record<string, unknown> }): Promise<{ worker: Record<string, unknown>; token: string }>;
+    update(idOrPath: string, patch: { display_name?: string; description?: string; disabled?: boolean; metadata?: Record<string, unknown> }): Promise<Record<string, unknown>>;
+    delete(idOrPath: string): Promise<{ deleted: boolean }>;
+    rotateToken(idOrPath: string): Promise<{ worker: Record<string, unknown>; token: string }>;
+  };
+  /** Manage Lifecycle Hooks (`/v1/hooks`). */
+  hooks: {
+    list(options?: { collection?: string; event?: string }): Promise<Record<string, unknown>[]>;
+    get(idOrPath: string): Promise<Record<string, unknown>>;
+    create(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+    update(idOrPath: string, patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+    delete(idOrPath: string): Promise<{ deleted: boolean }>;
+  };
+  /** Manage and invoke Custom Actions (`/v1/actions`). */
+  actions: {
+    list(options?: { collection?: string }): Promise<Record<string, unknown>[]>;
+    get(idOrPath: string): Promise<Record<string, unknown>>;
+    create(input: Record<string, unknown>): Promise<Record<string, unknown>>;
+    update(idOrPath: string, patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+    delete(idOrPath: string): Promise<{ deleted: boolean }>;
+    invoke<R = Record<string, unknown>>(idOrPath: string, input?: Record<string, unknown>, options?: WaitOperationOptions): Promise<R | Operation<R>>;
+  };
+  /** Inspect and replay durable invocations (`/v1/invocations`). */
+  invocations: {
+    list(options?: { target_kind?: string; target_id?: string; worker_id?: string; collection?: string; status?: string; limit?: number }): Promise<Record<string, unknown>[]>;
+    get(idOrPath: string): Promise<Record<string, unknown>>;
+    replay(idOrPath: string): Promise<Record<string, unknown>>;
+  };
+  /** Creates an ergonomic Pull Worker runner for lifecycle hooks and custom actions. */
+  worker(workerId: string, options?: {
+    token?: string;
+    waitMs?: number;
+    maxItems?: number;
+    leaseSeconds?: number;
+    metadata?: Record<string, unknown>;
+    onError?: (err: unknown) => void;
+  }): {
+    id: string;
+    beforeCreate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    beforeUpdate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    beforeDelete(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    afterCreate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    afterUpdate(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    afterDelete(collection: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    action(nameOrKey: string, fn: (ctx: Record<string, unknown> & { hb: HomesteadClient | null; heartbeat(secs?: number): Promise<unknown> }) => unknown): unknown;
+    pollOnce(options?: { waitMs?: number; maxItems?: number; leaseSeconds?: number }): Promise<Array<{ invocation_id: string; ok: boolean; error?: unknown; unhandled?: boolean }>>;
+    start(): Promise<void>;
+    stop(): void;
   };
   /** Returns the live AEP-compliant OpenAPI 3.1 document (`GET /v1/openapi.json`). */
   openapi(): Promise<Record<string, unknown>>;

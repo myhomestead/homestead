@@ -868,6 +868,101 @@ test("createClient RFC 8628 device flow starts, polls authorization_pending, and
   assert.equal(hb.token(), "hsa_agent_tok");
 });
 
+test("createClient exposes workers, hooks, actions, invocations, collection.action(), and Pull Worker runner", async () => {
+  const { createClient } = await import("../homestead.js");
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(String(init.body)) : null;
+    const auth = init.headers && (init.headers.authorization || init.headers.Authorization);
+    calls.push({ method: init.method || "GET", url: u, body, auth });
+
+    if (u.endsWith("/v1/workers") && init.method === "POST") {
+      return new Response(JSON.stringify({ worker: { id: "billing", path: "workers/billing" }, token: "hbw_test_1" }), { status: 200 });
+    }
+    if (u.endsWith("/v1/invoices:reconcile")) {
+      return new Response(JSON.stringify({ reconciled: true, batch: body.batch }), { status: 200 });
+    }
+    if (u.endsWith("/v1/invoices/iv1:void")) {
+      return new Response(JSON.stringify({ voided: true, reason: body.reason }), { status: 200 });
+    }
+    if (u.endsWith("/v1/workers/billing:poll")) {
+      return new Response(
+        JSON.stringify({
+          invocations: [
+            {
+              invocation_id: "inv1",
+              lease_token: "lt1",
+              kind: "before_create",
+              collection: "invoices",
+              next: { subtotal: 200 },
+            },
+            {
+              invocation_id: "inv2",
+              lease_token: "lt2",
+              kind: "after_create",
+              collection: "invoices",
+              record: { id: "iv1" },
+              token: "hbi_scoped_tok",
+            },
+            {
+              invocation_id: "inv3",
+              lease_token: "lt3",
+              kind: "action",
+              collection: "invoices",
+              action_name: "void",
+              input: { reason: "dup" },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/v1/audit_events") && init.method === "POST") {
+      return new Response(JSON.stringify({ path: "audit_events/ae1", id: "ae1", ...body }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const hb = createClient({ url: "http://localhost:8787", token: "hsx_su", fetch, offline: false });
+  const createdWorker = await hb.workers.create({ id: "billing" });
+  assert.equal(createdWorker.token, "hbw_test_1");
+
+  const collRes = await hb.collection("invoices").action("reconcile", { batch: "q4" });
+  assert.equal(collRes.reconciled, true);
+  assert.equal(collRes.batch, "q4");
+
+  const recRes = await hb.collection("invoices").action("void", "iv1", { reason: "dup" });
+  assert.equal(recRes.voided, true);
+
+  const w = hb.worker("billing", { token: "hbw_test_1" });
+  w.beforeCreate("invoices", ({ next }) => ({
+    decision: "mutate",
+    patch: { total_cents: Math.round(next.subtotal * 1.1) },
+  }))
+    .afterCreate("invoices", async ({ record, hb: scopedHb }) => {
+      assert.equal(scopedHb.token(), "hbi_scoped_tok");
+      await scopedHb.collection("audit_events").create({ invoice_id: record.id });
+    })
+    .action("invoices:void", ({ input }) => ({ voided: true, reason: input.reason }));
+
+  const results = await w.pollOnce({ waitMs: 0 });
+  assert.equal(results.length, 3);
+  assert.ok(results.every((r) => r.ok));
+
+  const comp1 = calls.find((c) => c.url.endsWith("/v1/invocations/inv1:complete"));
+  assert.equal(comp1.auth, "Bearer hbw_test_1");
+  assert.equal(comp1.body.decision, "mutate");
+  assert.equal(comp1.body.patch.total_cents, 220);
+
+  const auditCreate = calls.find((c) => c.url.endsWith("/v1/audit_events"));
+  assert.equal(auditCreate.auth, "Bearer hbi_scoped_tok");
+
+  const comp3 = calls.find((c) => c.url.endsWith("/v1/invocations/inv3:complete"));
+  assert.equal(comp3.body.output.voided, true);
+  assert.equal(comp3.body.output.reason, "dup");
+});
+
 
 
 

@@ -2966,6 +2966,23 @@ function buildClientCore({
     undelete: (pathOrId, opts) => undeleteRecord(normalizeCollPath(name, pathOrId), opts),
     revisions: (pathOrId) => request("GET", `${normalizeCollPath(name, pathOrId)}/revisions`),
     watch: (onChange, opts) => watch(name, onChange, opts),
+    action: async (actionName, idOrInput, maybeInput, maybeOpts) => {
+      const cleanAction = String(actionName || "").replace(/^:+/, "");
+      let path;
+      let input;
+      let opts;
+      if (typeof idOrInput === "string") {
+        path = `${normalizeCollPath(name, idOrInput)}:${encodeURIComponent(cleanAction)}`;
+        input = maybeInput && typeof maybeInput === "object" ? maybeInput : {};
+        opts = maybeOpts || {};
+      } else {
+        path = `${name}:${encodeURIComponent(cleanAction)}`;
+        input = idOrInput && typeof idOrInput === "object" ? idOrInput : {};
+        opts = maybeInput && typeof maybeInput === "object" ? maybeInput : {};
+      }
+      const res = await request("POST", path, input);
+      return isOperation(res) ? await maybeWaitOperation(res, opts) : res;
+    },
   });
 
   const applyAuthToken = (res) => {
@@ -3220,6 +3237,265 @@ function buildClientCore({
     },
     policies: {
       explain: (input) => request("POST", "policies:explain", input || {}),
+    },
+    workers: {
+      list: async () => {
+        const res = await request("GET", "workers");
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      get: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^workers\//, "");
+        return request("GET", `workers/${encodeURIComponent(id)}`);
+      },
+      create: (input = {}) => request("POST", "workers", input || {}),
+      update: (idOrPath, patch = {}) => {
+        const id = String(idOrPath || "").replace(/^workers\//, "");
+        return request("PATCH", `workers/${encodeURIComponent(id)}`, patch || {});
+      },
+      delete: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^workers\//, "");
+        return request("DELETE", `workers/${encodeURIComponent(id)}`);
+      },
+      rotateToken: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^workers\//, "");
+        return request("POST", `workers/${encodeURIComponent(id)}:rotateToken`, {});
+      },
+    },
+    hooks: {
+      list: async (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts && opts.collection) q.set("collection", String(opts.collection));
+        if (opts && opts.event) q.set("event", String(opts.event));
+        const qs = q.toString();
+        const res = await request("GET", `hooks${qs ? `?${qs}` : ""}`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      get: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^hooks\//, "");
+        return request("GET", `hooks/${encodeURIComponent(id)}`);
+      },
+      create: (input = {}) => request("POST", "hooks", input || {}),
+      update: (idOrPath, patch = {}) => {
+        const id = String(idOrPath || "").replace(/^hooks\//, "");
+        return request("PATCH", `hooks/${encodeURIComponent(id)}`, patch || {});
+      },
+      delete: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^hooks\//, "");
+        return request("DELETE", `hooks/${encodeURIComponent(id)}`);
+      },
+    },
+    actions: {
+      list: async (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts && opts.collection) q.set("collection", String(opts.collection));
+        const qs = q.toString();
+        const res = await request("GET", `actions${qs ? `?${qs}` : ""}`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      get: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^actions\//, "");
+        return request("GET", `actions/${encodeURIComponent(id)}`);
+      },
+      create: (input = {}) => request("POST", "actions", input || {}),
+      update: (idOrPath, patch = {}) => {
+        const id = String(idOrPath || "").replace(/^actions\//, "");
+        return request("PATCH", `actions/${encodeURIComponent(id)}`, patch || {});
+      },
+      delete: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^actions\//, "");
+        return request("DELETE", `actions/${encodeURIComponent(id)}`);
+      },
+      invoke: async (idOrPath, input = {}, opts = {}) => {
+        const id = String(idOrPath || "").replace(/^actions\//, "");
+        const res = await request("POST", `actions/${encodeURIComponent(id)}:invoke`, input || {});
+        return isOperation(res) ? await maybeWaitOperation(res, opts) : res;
+      },
+    },
+    invocations: {
+      list: async (opts = {}) => {
+        const q = new URLSearchParams();
+        if (opts && opts.target_kind) q.set("target_kind", String(opts.target_kind));
+        if (opts && opts.target_id) q.set("target_id", String(opts.target_id));
+        if (opts && opts.worker_id) q.set("worker_id", String(opts.worker_id));
+        if (opts && opts.collection) q.set("collection", String(opts.collection));
+        if (opts && opts.status) q.set("status", String(opts.status));
+        if (opts && typeof opts.limit === "number") q.set("limit", String(opts.limit));
+        const qs = q.toString();
+        const res = await request("GET", `invocations${qs ? `?${qs}` : ""}`);
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      get: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^invocations\//, "");
+        return request("GET", `invocations/${encodeURIComponent(id)}`);
+      },
+      replay: (idOrPath) => {
+        const id = String(idOrPath || "").replace(/^invocations\//, "");
+        return request("POST", `invocations/${encodeURIComponent(id)}:replay`, {});
+      },
+    },
+    worker: (workerId, opts = {}) => {
+      const cleanWorkerId = String(workerId || "").replace(/^workers\//, "");
+      if (!cleanWorkerId) {
+        throw new Error("worker(workerId, opts) requires a non-empty workerId");
+      }
+      const workerToken = opts.token || (typeof getTokenSync === "function" ? getTokenSync() : null);
+      const hookHandlers = new Map(); // `${event}:${collection}` -> fn
+      const actionHandlers = new Map(); // key -> fn
+      let running = false;
+      let stopRequested = false;
+
+      const workerCall = async (method, path, body) => {
+        const headers = { "content-type": "application/json" };
+        if (workerToken) headers.authorization = `Bearer ${workerToken}`;
+        const r = await doFetch(apiUrl(path), {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const text = await r.text();
+        if (!r.ok) {
+          const problem = parseProblem(text);
+          throw new HomesteadError(
+            r.status,
+            (problem && problem.title) || r.statusText,
+            (problem && problem.detail) || text,
+            problem && problem.code,
+          );
+        }
+        return text ? JSON.parse(text) : {};
+      };
+
+      const findHandler = (inv) => {
+        const kind = inv && inv.kind;
+        if (kind === "action") {
+          const candidates = [
+            inv.collection && inv.action_name ? `${inv.collection}:${inv.action_name}` : null,
+            inv.action,
+            inv.action ? String(inv.action).replace(/^actions\//, "") : null,
+            inv.action_name,
+            "*",
+          ].filter(Boolean);
+          for (const k of candidates) {
+            if (actionHandlers.has(k)) return actionHandlers.get(k);
+          }
+          return null;
+        }
+        const coll = inv && inv.collection;
+        return (
+          (coll && hookHandlers.get(`${kind}:${coll}`)) ||
+          hookHandlers.get(`${kind}:*`) ||
+          null
+        );
+      };
+
+      const handleOne = async (inv) => {
+        const invId = inv.invocation_id;
+        const leaseToken = inv.lease_token;
+        const handler = findHandler(inv);
+        if (!handler) {
+          await workerCall("POST", `invocations/${encodeURIComponent(invId)}:fail`, {
+            lease_token: leaseToken,
+            retryable: false,
+            status: 404,
+            detail: `no handler registered in worker ${cleanWorkerId} for ${inv.kind}`,
+          });
+          return { invocation_id: invId, ok: false, unhandled: true };
+        }
+        const hb = inv.token
+          ? createClient({ url: apiBase, token: inv.token, fetch: doFetch, offline: false })
+          : null;
+        const ctx = {
+          ...inv,
+          hb,
+          heartbeat: (extendSeconds = 30) =>
+            workerCall("POST", `invocations/${encodeURIComponent(invId)}:heartbeat`, {
+              lease_token: leaseToken,
+              extend_seconds: extendSeconds,
+            }),
+        };
+        try {
+          const res = await handler(ctx);
+          let payload;
+          if (inv.kind && String(inv.kind).startsWith("before_")) {
+            payload =
+              res && typeof res === "object" && typeof res.decision === "string"
+                ? { lease_token: leaseToken, ...res }
+                : { lease_token: leaseToken, decision: "allow" };
+          } else if (inv.kind === "action") {
+            payload =
+              res && typeof res === "object" && Object.prototype.hasOwnProperty.call(res, "output")
+                ? { lease_token: leaseToken, ...res }
+                : { lease_token: leaseToken, output: res === undefined ? {} : res };
+          } else {
+            payload =
+              res && typeof res === "object"
+                ? { lease_token: leaseToken, ...res }
+                : { lease_token: leaseToken, status: "ok" };
+          }
+          await workerCall("POST", `invocations/${encodeURIComponent(invId)}:complete`, payload);
+          return { invocation_id: invId, ok: true };
+        } catch (err) {
+          const status = err && typeof err.status === "number" ? err.status : 500;
+          const retryable = err && typeof err.retryable === "boolean" ? err.retryable : status >= 500;
+          await workerCall("POST", `invocations/${encodeURIComponent(invId)}:fail`, {
+            lease_token: leaseToken,
+            retryable,
+            status,
+            detail: (err && err.message) || String(err),
+          }).catch(() => {});
+          return { invocation_id: invId, ok: false, error: err };
+        }
+      };
+
+      const api = {
+        id: cleanWorkerId,
+        beforeCreate(collection, fn) { hookHandlers.set(`before_create:${collection}`, fn); return api; },
+        beforeUpdate(collection, fn) { hookHandlers.set(`before_update:${collection}`, fn); return api; },
+        beforeDelete(collection, fn) { hookHandlers.set(`before_delete:${collection}`, fn); return api; },
+        afterCreate(collection, fn) { hookHandlers.set(`after_create:${collection}`, fn); return api; },
+        afterUpdate(collection, fn) { hookHandlers.set(`after_update:${collection}`, fn); return api; },
+        afterDelete(collection, fn) { hookHandlers.set(`after_delete:${collection}`, fn); return api; },
+        action(key, fn) { actionHandlers.set(String(key), fn); return api; },
+        async pollOnce(pollOpts = {}) {
+          const body = {
+            wait_ms: typeof pollOpts.waitMs === "number" ? pollOpts.waitMs : (opts.waitMs ?? 25000),
+            max_items: typeof pollOpts.maxItems === "number" ? pollOpts.maxItems : (opts.maxItems ?? 4),
+            lease_seconds: typeof pollOpts.leaseSeconds === "number" ? pollOpts.leaseSeconds : (opts.leaseSeconds ?? 30),
+          };
+          if (opts.metadata && typeof opts.metadata === "object") {
+            body.metadata = opts.metadata;
+          }
+          const polled = await workerCall("POST", `workers/${encodeURIComponent(cleanWorkerId)}:poll`, body);
+          const invs = polled && Array.isArray(polled.invocations) ? polled.invocations : [];
+          if (invs.length === 0) return [];
+          return await Promise.all(invs.map((inv) => handleOne(inv)));
+        },
+        async start() {
+          if (running) return;
+          running = true;
+          stopRequested = false;
+          try {
+            while (!stopRequested) {
+              try {
+                await api.pollOnce();
+              } catch (err) {
+                if (typeof opts.onError === "function") {
+                  try { opts.onError(err); } catch (_) { /* ignore */ }
+                }
+                if (!stopRequested) {
+                  await new Promise((r) => setTimeout(r, 1000));
+                }
+              }
+            }
+          } finally {
+            running = false;
+          }
+        },
+        stop() {
+          stopRequested = true;
+        },
+      };
+      return api;
     },
     openapi: () => request("GET", "openapi.json"),
     search: searchRecords,
