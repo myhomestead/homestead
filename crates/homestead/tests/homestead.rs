@@ -5059,3 +5059,771 @@ async fn homestead_public_rust_library_builder_extensions_and_handle() {
     assert_eq!(st, StatusCode::OK, "{res_read}");
     assert_eq!(res_read["result"]["contents"][0]["text"], "# Custom Guide");
 }
+
+#[tokio::test]
+async fn homestead_cross_surface_authorization_parity_and_mcp_pagination() {
+    let hub = std::sync::Arc::new(
+        Hub::new(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("setup-parity-123".into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let router = homestead_server::router_shared(hub.clone());
+
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "setup-parity-123",
+            "homestead_name": "Parity Lab",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+    let admin_principal = setup["superuser"]["path"].as_str().unwrap().to_string();
+
+    // 1. Register `secrets` collection with strict owner_and_grants, field redaction for agents,
+    //    and proposal-gated deletes for agents.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "secrets",
+            "type_name": "secret",
+            "id_prefix": "sc",
+            "fields": [
+                { "name": "title", "kind": "string", "required": true },
+                { "name": "internal_pin", "kind": "string", "required": false }
+            ],
+            "policy": {
+                "default_posture": "owner_and_grants",
+                "delete": { "require_proposal": "actor.is_agent" },
+                "fields": {
+                    "internal_pin": {
+                        "read": "!actor.is_agent"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Create group `groups/team`, non-agent app `apps/sync-app`, and agent `apps/ai-bot`.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/groups",
+        Some(&admin),
+        Some(json!({ "id": "team", "display_name": "Team" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=sync-app",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Sync App",
+            "client_kind": "app",
+            "scopes": ["secrets:write", "blobs:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, sync_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/sync-app:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sync_tok = sync_tok_res["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=ai-bot",
+        Some(&admin),
+        Some(json!({
+            "display_name": "AI Bot",
+            "client_kind": "agent",
+            "scopes": ["secrets:write", "blobs:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, agent_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/ai-bot:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let agent_tok = agent_tok_res["token"].as_str().unwrap().to_string();
+
+    // Add both apps to `groups/team` so both can see `groups/team`-owned records and blobs.
+    for member in ["apps/sync-app", "apps/ai-bot"] {
+        let (st, _) = call(
+            &router,
+            "POST",
+            "/v1/groups/team/members",
+            Some(&admin),
+            Some(json!({ "member": member })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 3. Seed 6 records owned by `groups/team`, hide `secrets/s2` from agents via explicit deny grant,
+    //    and link `secrets/s1` -> `secrets/s2`.
+    for (id, title, pin) in [
+        ("s1", "Visible Alpha", "9999"),
+        ("s2", "Hidden Beta", "8888"),
+        ("s3", "Page Item 3", "3333"),
+        ("s4", "Page Item 4", "4444"),
+        ("s5", "Page Item 5", "5555"),
+        ("s6", "Page Item 6", "6666"),
+    ] {
+        let (st, rec) = call(
+            &router,
+            "POST",
+            &format!("/v1/secrets?id={id}"),
+            Some(&admin),
+            Some(json!({
+                "title": title,
+                "internal_pin": pin,
+                "owner": "groups/team"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rec}");
+    }
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&admin),
+        Some(json!({
+            "subject": "*",
+            "resource": "secrets/s2",
+            "verbs": ["*"],
+            "effect": "deny",
+            "condition": "actor.is_agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/links",
+        Some(&admin),
+        Some(json!({
+            "from_path": "secrets/s1",
+            "relation": "relates_to",
+            "to_path": "secrets/s2"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Seed 3 blobs:
+    //    - `b_team`: owned by `groups/team` (visible to both sync-app and agents)
+    //    - `b_hidden`: owned by `groups/team` + deny grant when `actor.is_agent`
+    //    - `b_granted`: owned by superuser + allow read grant to `groups/team`
+    async fn upload_blob(router: &axum::Router, tok: &str, owner: &str, content: &str) -> String {
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/blobs?owner={owner}"))
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "text/plain")
+            .body(Body::from(content.to_string()))
+            .unwrap();
+        let res = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        body["id"].as_str().unwrap().to_string()
+    }
+
+    let b_team = upload_blob(&router, &admin, "groups/team", "team-blob-body").await;
+    let b_hidden = upload_blob(&router, &admin, "groups/team", "hidden-from-agents").await;
+    let b_granted = upload_blob(&router, &admin, &admin_principal, "granted-blob-body").await;
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&admin),
+        Some(json!({
+            "subject": "*",
+            "resource": format!("blobs/{b_hidden}"),
+            "verbs": ["*"],
+            "effect": "deny",
+            "condition": "actor.is_agent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&admin),
+        Some(json!({
+            "subject": "groups/team",
+            "resource": format!("blobs/{b_granted}"),
+            "verbs": ["read"],
+            "effect": "allow"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Non-agent REST (`apps/sync-app`) sees `internal_pin`, `s2`, link `s1 -> s2`, search hit, and all 3 blobs.
+    let (st, s1_rest) = call(&router, "GET", "/v1/secrets/s1", Some(&sync_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{s1_rest}");
+    assert_eq!(s1_rest["internal_pin"], "9999");
+
+    let (st, s2_rest) = call(&router, "GET", "/v1/secrets/s2", Some(&sync_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{s2_rest}");
+
+    let (st, search_rest) = call(&router, "GET", "/v1/search?q=9999", Some(&sync_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{search_rest}");
+    assert_eq!(search_rest["results"].as_array().unwrap().len(), 1);
+
+    let (st, links_rest) = call(
+        &router,
+        "GET",
+        "/v1/links?path=secrets/s1",
+        Some(&sync_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{links_rest}");
+    assert_eq!(links_rest["results"].as_array().unwrap().len(), 1);
+
+    let (st, blobs_rest) = call(&router, "GET", "/v1/blobs", Some(&sync_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{blobs_rest}");
+    let rest_blob_ids: Vec<&str> = blobs_rest["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_str())
+        .collect();
+    assert!(rest_blob_ids.contains(&b_team.as_str()), "{rest_blob_ids:?}");
+    assert!(rest_blob_ids.contains(&b_hidden.as_str()), "{rest_blob_ids:?}");
+    assert!(rest_blob_ids.contains(&b_granted.as_str()), "{rest_blob_ids:?}");
+
+    // 6. MCP with the EXACT SAME `apps/sync-app` token forces `actor.is_agent == true` across ALL tools!
+    async fn mcp_call(router: &axum::Router, tok: &str, name: &str, args: Value) -> (bool, Value) {
+        let (st, resp) = call(
+            router,
+            "POST",
+            "/mcp",
+            Some(tok),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        let parsed = serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text));
+        (is_err, parsed)
+    }
+
+    // get_record("secrets/s1"): redacts `internal_pin` and hides link to `secrets/s2`.
+    let (is_err, mcp_s1) = mcp_call(&router, &sync_tok, "get_record", json!({ "path": "secrets/s1" })).await;
+    assert!(!is_err, "{mcp_s1}");
+    assert!(mcp_s1["record"].get("internal_pin").is_none(), "MCP get_record must redact: {mcp_s1}");
+    assert_eq!(mcp_s1["links"].as_array().unwrap().len(), 0, "MCP get_record must hide denied link: {mcp_s1}");
+
+    // get_record("secrets/s2"): denied/not-found.
+    let (is_err, mcp_s2) = mcp_call(&router, &sync_tok, "get_record", json!({ "path": "secrets/s2" })).await;
+    assert!(is_err, "MCP get_record on agent-denied record must fail: {mcp_s2}");
+
+    // list_records with redacted field filter: rejected (side-channel guard).
+    let (is_err, mcp_filter_err) = mcp_call(
+        &router,
+        &sync_tok,
+        "list_records",
+        json!({ "collection": "secrets", "filter": "internal_pin == \"9999\"" }),
+    )
+    .await;
+    assert!(is_err, "MCP list_records filter on redacted field must fail: {mcp_filter_err}");
+
+    // search_records("9999"): 0 hits (redacted field never leaks via FTS).
+    let (is_err, mcp_search) = mcp_call(&router, &sync_tok, "search_records", json!({ "query": "9999" })).await;
+    assert!(!is_err, "{mcp_search}");
+    assert_eq!(mcp_search["results"].as_array().unwrap().len(), 0, "{mcp_search}");
+
+    // list_links("secrets/s1"): 0 links (endpoint `s2` hidden from agents).
+    let (is_err, mcp_links) = mcp_call(&router, &sync_tok, "list_links", json!({ "path": "secrets/s1" })).await;
+    assert!(!is_err, "{mcp_links}");
+    assert_eq!(mcp_links["results"].as_array().unwrap().len(), 0, "{mcp_links}");
+
+    // read_blob: `b_team` and `b_granted` succeed, `b_hidden` is denied!
+    let (is_err, mcp_bt) = mcp_call(&router, &sync_tok, "read_blob", json!({ "blob": format!("blobs/{b_team}") })).await;
+    assert!(!is_err, "b_team should be readable over MCP: {mcp_bt}");
+    let (is_err, mcp_bg) = mcp_call(&router, &sync_tok, "read_blob", json!({ "blob": format!("blobs/{b_granted}") })).await;
+    assert!(!is_err, "b_granted should be readable over MCP via grant: {mcp_bg}");
+    let (is_err, mcp_bh) = mcp_call(&router, &sync_tok, "read_blob", json!({ "blob": format!("blobs/{b_hidden}") })).await;
+    assert!(is_err, "b_hidden must be denied over MCP: {mcp_bh}");
+
+    // Superuser over MCP ALSO gets `actor.is_agent == true` for reads:
+    // without membership in `groups/team`, superuser bypass is disabled on MCP so `s1` is hidden,
+    // and once added to `groups/team`, `s1` is readable with `internal_pin` redacted while `s2` remains denied!
+    let (is_err, su_mcp_s1_before) = mcp_call(&router, &admin, "get_record", json!({ "path": "secrets/s1" })).await;
+    assert!(is_err, "superuser over MCP must not bypass owner_and_grants: {su_mcp_s1_before}");
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/groups/team/members",
+        Some(&admin),
+        Some(json!({ "member": admin_principal })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (is_err, su_mcp_s1) = mcp_call(&router, &admin, "get_record", json!({ "path": "secrets/s1" })).await;
+    assert!(!is_err, "{su_mcp_s1}");
+    assert!(su_mcp_s1["record"].get("internal_pin").is_none(), "superuser over MCP must be redacted: {su_mcp_s1}");
+    let (is_err, su_mcp_s2) = mcp_call(&router, &admin, "get_record", json!({ "path": "secrets/s2" })).await;
+    assert!(is_err, "superuser over MCP must honor agent deny grant: {su_mcp_s2}");
+
+    // delete_record over MCP returns pending Operation (done: false).
+    let (is_err, mcp_del) = mcp_call(&router, &sync_tok, "delete_record", json!({ "path": "secrets/s1" })).await;
+    assert!(!is_err, "{mcp_del}");
+    assert_eq!(mcp_del["done"], false, "{mcp_del}");
+
+    // 7. MCP `list_records` pagination: follow `next_page_token` via `page_token` across 3 pages (max_page_size = 2).
+    let mut seen_ids = Vec::<String>::new();
+    let mut page_token: Option<String> = None;
+    let mut page_count = 0usize;
+    loop {
+        let mut args = json!({ "collection": "secrets", "max_page_size": 2 });
+        if let Some(ref tok) = page_token {
+            args["page_token"] = json!(tok);
+        }
+        let (is_err, page) = mcp_call(&router, &sync_tok, "list_records", args).await;
+        assert!(!is_err, "MCP list_records page {page_count} failed: {page}");
+        page_count += 1;
+        let items = page["results"].as_array().unwrap();
+        assert!(items.len() <= 2);
+        for item in items {
+            assert!(
+                item.get("internal_pin").is_none(),
+                "MCP paginated record must redact internal_pin: {item}"
+            );
+            let id = item["id"].as_str().unwrap().to_string();
+            assert_ne!(id, "s2", "agent-denied s2 must never appear in MCP list_records");
+            assert!(!seen_ids.contains(&id), "duplicate id {id} across pages");
+            seen_ids.push(id);
+        }
+        match page["next_page_token"].as_str() {
+            Some(next) if !next.is_empty() => page_token = Some(next.to_string()),
+            _ => break,
+        }
+        assert!(page_count < 10, "pagination loop did not terminate");
+    }
+    assert_eq!(page_count, 3, "5 visible records with page_size=2 should take 3 pages");
+    seen_ids.sort();
+    assert_eq!(seen_ids, vec!["s1", "s3", "s4", "s5", "s6"]);
+
+    // 8. Agent REST (`apps/ai-bot`) matches MCP identically across records, search, links, blobs, SSE, and proposals!
+    let (st, s1_ag) = call(&router, "GET", "/v1/secrets/s1", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{s1_ag}");
+    assert!(s1_ag.get("internal_pin").is_none(), "{s1_ag}");
+
+    let (st, _) = call(&router, "GET", "/v1/secrets/s2", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, search_ag) = call(&router, "GET", "/v1/search?q=9999", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{search_ag}");
+    assert_eq!(search_ag["results"].as_array().unwrap().len(), 0);
+
+    let (st, links_ag) = call(
+        &router,
+        "GET",
+        "/v1/links?path=secrets/s1",
+        Some(&agent_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{links_ag}");
+    assert_eq!(links_ag["results"].as_array().unwrap().len(), 0);
+
+    let (st, blobs_ag) = call(&router, "GET", "/v1/blobs", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{blobs_ag}");
+    let ag_blob_ids: Vec<&str> = blobs_ag["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_str())
+        .collect();
+    assert!(ag_blob_ids.contains(&b_team.as_str()), "{ag_blob_ids:?}");
+    assert!(ag_blob_ids.contains(&b_granted.as_str()), "{ag_blob_ids:?}");
+    assert!(!ag_blob_ids.contains(&b_hidden.as_str()), "{ag_blob_ids:?}");
+
+    let (st, _) = call(
+        &router,
+        "GET",
+        &format!("/v1/blobs/{b_hidden}"),
+        Some(&agent_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, del_ag) = call(&router, "DELETE", "/v1/secrets/s1", Some(&agent_tok), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{del_ag}");
+    assert_eq!(del_ag["done"], false);
+
+    // Realtime SSE for `apps/ai-bot`: hides updates to `s2` and redacts `internal_pin` on `s1`.
+    let sse_req = Request::builder()
+        .method("GET")
+        .uri("/v1/changes:stream?collections=secrets")
+        .header("authorization", format!("Bearer {agent_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let sse_resp = router.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_body = sse_resp.into_body();
+    let (ev, _, _) = next_sse_frame(&mut sse_body).await.expect("ready");
+    assert_eq!(ev, "ready");
+
+    // Mutate `s2` (hidden) then `s1` (visible): agent SSE must only emit `s1` with `internal_pin` redacted.
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/secrets/s2",
+        Some(&admin),
+        Some(json!({ "title": "Hidden Beta v2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/secrets/s1",
+        Some(&admin),
+        Some(json!({ "title": "Visible Alpha v2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (ev, _, data) = next_sse_frame(&mut sse_body).await.expect("s1 upsert");
+    assert_eq!(ev, "upsert");
+    assert_eq!(data["path"], "secrets/s1", "SSE must skip denied s2: {data}");
+    assert_eq!(data["record"]["title"], "Visible Alpha v2");
+    assert!(
+        data["record"].get("internal_pin").is_none(),
+        "SSE must redact internal_pin for agent: {data}"
+    );
+}
+
+#[tokio::test]
+async fn homestead_recheck_on_approval_enforces_mutate_reject_and_skip_default() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    let hub = Arc::new(
+        Hub::new(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("setup-recheck-123".into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let router = homestead_server::router_shared(hub.clone());
+
+    let (st, setup) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "setup-recheck-123",
+            "homestead_name": "Recheck Lab",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{setup}");
+    let admin = setup["token"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "orders",
+            "type_name": "order",
+            "id_prefix": "or",
+            "fields": [
+                { "name": "status", "kind": "string", "required": true },
+                { "name": "approved_note", "kind": "string", "required": false }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/orders?id=ord1",
+        Some(&admin),
+        Some(json!({ "status": "draft" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Mock HTTP server hosting two hooks:
+    //  - `/normal` (`recheck_on_approval: false`): returns `require_proposal` on normal call; must NEVER be called during approval.
+    //  - `/recheck` (`recheck_on_approval: true`): configurable behavior when `approval_recheck == true`.
+    let normal_calls = Arc::new(AtomicUsize::new(0));
+    let recheck_calls = Arc::new(AtomicUsize::new(0));
+    let recheck_mode = Arc::new(StdMutex::new("reject".to_string()));
+
+    let normal_calls_srv = normal_calls.clone();
+    let recheck_calls_srv = recheck_calls.clone();
+    let recheck_mode_srv = recheck_mode.clone();
+
+    let mock_app = axum::Router::new()
+        .route(
+            "/normal",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let normal_calls = normal_calls_srv.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    assert!(
+                        !v["approval_recheck"].as_bool().unwrap_or(false),
+                        "recheck_on_approval=false hook must not run on approval: {v}"
+                    );
+                    normal_calls.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "decision": "require_proposal",
+                        "reason": "Order status update requires human approval"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/recheck",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let recheck_calls = recheck_calls_srv.clone();
+                let recheck_mode = recheck_mode_srv.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let is_recheck = v["approval_recheck"].as_bool().unwrap_or(false);
+                    if !is_recheck {
+                        return axum::Json(json!({ "decision": "allow" }));
+                    }
+                    recheck_calls.fetch_add(1, Ordering::SeqCst);
+                    let mode = recheck_mode.lock().unwrap().clone();
+                    match mode.as_str() {
+                        "reject" => axum::Json(json!({
+                            "decision": "reject",
+                            "status": 422,
+                            "detail": "Inventory exhausted before approval"
+                        })),
+                        "require_proposal" => axum::Json(json!({
+                            "decision": "require_proposal",
+                            "reason": "recursive proposal attempt"
+                        })),
+                        "mutate" => axum::Json(json!({
+                            "decision": "mutate",
+                            "patch": { "approved_note": "rechecked-ok" }
+                        })),
+                        _ => axum::Json(json!({ "decision": "allow" })),
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    // Register both `before_update` hooks.
+    let (st, h1) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&admin),
+        Some(json!({
+            "id": "h-normal",
+            "collection": "orders",
+            "event": "before_update",
+            "priority": 10,
+            "transport": "http",
+            "http_url": format!("http://{addr}/normal"),
+            "timeout_ms": 5000,
+            "can_require_proposal": true,
+            "recheck_on_approval": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h1}");
+
+    let (st, h2) = call(
+        &router,
+        "POST",
+        "/v1/hooks",
+        Some(&admin),
+        Some(json!({
+            "id": "h-recheck",
+            "collection": "orders",
+            "event": "before_update",
+            "priority": 20,
+            "transport": "http",
+            "http_url": format!("http://{addr}/recheck"),
+            "timeout_ms": 5000,
+            "can_require_proposal": true,
+            "recheck_on_approval": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h2}");
+
+    // Create an agent to trigger the update -> h-normal requires a proposal (202 Accepted).
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=order-agent",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Order Agent",
+            "client_kind": "agent",
+            "scopes": ["orders:write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, ag_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/apps/order-agent:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ag_tok = ag_tok_res["token"].as_str().unwrap().to_string();
+
+    let (st, op) = call(
+        &router,
+        "PATCH",
+        "/v1/orders/ord1",
+        Some(&ag_tok),
+        Some(json!({ "status": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{op}");
+    assert_eq!(normal_calls.load(Ordering::SeqCst), 1);
+    let prop_id = op["metadata"]["proposal"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("proposals/")
+        .unwrap()
+        .to_string();
+
+    // Case 1: `h-recheck` returns `reject` -> approval returns 422, proposal stays `pending`, `h-normal` NOT re-called.
+    *recheck_mode.lock().unwrap() = "reject".to_string();
+    let (st, rej_resp) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{prop_id}:approve"),
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{rej_resp}");
+    assert_eq!(normal_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 1);
+    let (st, prop_still_pending) = call(
+        &router,
+        "GET",
+        &format!("/v1/proposals/{prop_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prop_still_pending["status"], "pending");
+
+    // Case 2: `h-recheck` returns `require_proposal` -> approval rejects with 422 (no recursive proposal).
+    *recheck_mode.lock().unwrap() = "require_proposal".to_string();
+    let (st, rec_resp) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{prop_id}:approve"),
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{rec_resp}");
+    assert_eq!(normal_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 2);
+
+    // Case 3: `h-recheck` returns `mutate` -> approval succeeds, mutation is applied, `edited_by_approver` stays false!
+    *recheck_mode.lock().unwrap() = "mutate".to_string();
+    let (st, ok_resp) = call(
+        &router,
+        "POST",
+        &format!("/v1/proposals/{prop_id}:approve"),
+        Some(&admin),
+        Some(json!({ "note": "Looks good" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_resp}");
+    assert_eq!(ok_resp["proposal"]["status"], "approved");
+    assert_eq!(ok_resp["proposal"]["edited_by_approver"], false);
+    assert_eq!(normal_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recheck_calls.load(Ordering::SeqCst), 3);
+
+    let (st, ord_after) = call(&router, "GET", "/v1/orders/ord1", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{ord_after}");
+    assert_eq!(ord_after["status"], "approved");
+    assert_eq!(ord_after["approved_note"], "rechecked-ok");
+
+    mock_handle.abort();
+}

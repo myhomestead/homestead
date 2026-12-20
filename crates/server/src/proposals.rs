@@ -6,8 +6,8 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use homestead_core::{
-    AppliedChange, ApproveProposalOptions, CreateProposalInput, Error, Operation, Principal,
-    ProposalChange,
+    AppliedChange, ApproveProposalOptions, CreateProposalInput, Error, HookEvent, Operation,
+    Principal, ProposalChange,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -169,7 +169,19 @@ pub async fn proposal_method(
             let opts: ApproveProposalOptions = serde_json::from_value(val).map_err(|e| {
                 ApiError(Error::invalid(format!("approve body isn't valid: {e}")))
             })?;
-            let (prop, op, applied) = hub.store.approve_proposal(&who, id, opts)?;
+            let pending = hub.store.verify_can_approve_proposal(&who, id)?;
+            let edited_by_approver = opts.edits.is_some();
+            let force = opts.force;
+            let mut resolved_changes = opts.edits.unwrap_or(pending.changes);
+            run_approval_rechecks(&hub, &who, &mut resolved_changes, force).await?;
+            let (prop, op, applied) = hub.store.approve_proposal_with_changes(
+                &who,
+                id,
+                Some(resolved_changes),
+                edited_by_approver,
+                opts.note,
+                force,
+            )?;
             run_post_approve_effects(&hub, &who, &applied);
             let _ = hub
                 .store
@@ -233,4 +245,117 @@ fn run_post_approve_effects(hub: &Hub, approver: &Principal, applied: &[AppliedC
     if schema_changed {
         hub.extensions.notify_schema_observers(hub);
     }
+}
+
+/// Runs `before_*` hooks configured with `recheck_on_approval: true` across
+/// every record mutation in a proposal right before approval commit.
+///
+/// Mutating hooks update the change payloads in place; rejecting hooks abort
+/// approval (leaving the proposal pending); `require_proposal` is rejected so
+/// approval cannot recursively spawn a nested proposal.
+async fn run_approval_rechecks(
+    hub: &Hub,
+    approver: &Principal,
+    changes: &mut [ProposalChange],
+    force: bool,
+) -> Result<(), ApiError> {
+    let actor = hub.store.actor_context(approver)?;
+    for change in changes.iter_mut() {
+        match change {
+            ProposalChange::RecordCreate {
+                collection,
+                id,
+                body,
+            } => {
+                let changed_fields: Vec<String> = body
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default();
+                let outcome = crate::hooks_runtime::run_approval_recheck_hooks(
+                    hub,
+                    approver,
+                    &actor,
+                    collection,
+                    HookEvent::BeforeCreate,
+                    id.as_deref(),
+                    None,
+                    body.clone(),
+                    &changed_fields,
+                )
+                .await?;
+                if outcome.mutated {
+                    *body = outcome.next;
+                }
+            }
+            ProposalChange::RecordUpdate {
+                path,
+                patch,
+                base_etag,
+            } => {
+                let (coll, rid) = ops::split_path(path)?;
+                let rec = hub.store.get(coll, rid)?;
+                if !force {
+                    if let Some(expected) = base_etag.as_deref() {
+                        if rec.etag() != expected {
+                            return Err(ApiError(Error::FailedPrecondition(format!(
+                                "{path} changed since proposal was created (expected {expected}, got {})",
+                                rec.etag()
+                            ))));
+                        }
+                    }
+                }
+                let before_json = rec.to_json();
+                let mut next_json = before_json.clone();
+                homestead_core::merge::apply(&mut next_json, patch);
+                let changed_fields: Vec<String> = patch
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default();
+                let outcome = crate::hooks_runtime::run_approval_recheck_hooks(
+                    hub,
+                    approver,
+                    &actor,
+                    coll,
+                    HookEvent::BeforeUpdate,
+                    Some(rid),
+                    Some(&before_json),
+                    next_json,
+                    &changed_fields,
+                )
+                .await?;
+                if let Some(hook_patch) = outcome.combined_patch {
+                    homestead_core::merge::apply(patch, &hook_patch);
+                }
+            }
+            ProposalChange::RecordDelete { path, base_etag } => {
+                let (coll, rid) = ops::split_path(path)?;
+                let rec = hub.store.get(coll, rid)?;
+                if !force {
+                    if let Some(expected) = base_etag.as_deref() {
+                        if rec.etag() != expected {
+                            return Err(ApiError(Error::FailedPrecondition(format!(
+                                "{path} changed since proposal was created (expected {expected}, got {})",
+                                rec.etag()
+                            ))));
+                        }
+                    }
+                }
+                let before_json = rec.to_json();
+                let _ = crate::hooks_runtime::run_approval_recheck_hooks(
+                    hub,
+                    approver,
+                    &actor,
+                    coll,
+                    HookEvent::BeforeDelete,
+                    Some(rid),
+                    Some(&before_json),
+                    before_json.clone(),
+                    &[],
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

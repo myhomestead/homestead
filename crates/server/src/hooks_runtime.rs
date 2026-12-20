@@ -601,10 +601,74 @@ pub async fn run_before_hooks(
     initial_next: Value,
     changed_fields: &[String],
 ) -> Result<BeforeHooksOutcome> {
-    let local_hooks = hub.extensions.matching_before_hooks(collection, event);
-    let hooks =
+    run_before_hooks_inner(
+        hub,
+        who,
+        actor,
+        collection,
+        event,
+        record_id,
+        before_snapshot,
+        initial_next,
+        changed_fields,
+        false,
+    )
+    .await
+}
+
+/// Runs only matching `before_*` hooks configured with `recheck_on_approval: true`
+/// immediately before committing an approved proposal.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_approval_recheck_hooks(
+    hub: &Hub,
+    who: &Principal,
+    actor: &ActorContext,
+    collection: &str,
+    event: HookEvent,
+    record_id: Option<&str>,
+    before_snapshot: Option<&Value>,
+    initial_next: Value,
+    changed_fields: &[String],
+) -> Result<BeforeHooksOutcome> {
+    run_before_hooks_inner(
+        hub,
+        who,
+        actor,
+        collection,
+        event,
+        record_id,
+        before_snapshot,
+        initial_next,
+        changed_fields,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_before_hooks_inner(
+    hub: &Hub,
+    who: &Principal,
+    actor: &ActorContext,
+    collection: &str,
+    event: HookEvent,
+    record_id: Option<&str>,
+    before_snapshot: Option<&Value>,
+    initial_next: Value,
+    changed_fields: &[String],
+    recheck_only: bool,
+) -> Result<BeforeHooksOutcome> {
+    let local_hooks = if recheck_only {
+        Vec::new()
+    } else {
+        hub.extensions.matching_before_hooks(collection, event)
+    };
+    let mut hooks =
         hub.store
             .matching_before_hooks(collection, event, actor.origin_hook.as_deref())?;
+    if recheck_only {
+        hooks.retain(|h| h.recheck_on_approval);
+    }
     if local_hooks.is_empty() && hooks.is_empty() {
         return Ok(BeforeHooksOutcome {
             mutated: false,
@@ -736,6 +800,7 @@ pub async fn run_before_hooks(
             "changed_fields": changed_fields,
             "trigger_depth": actor.trigger_depth,
             "origin_hook": actor.origin_hook,
+            "approval_recheck": recheck_only,
         });
 
         let dispatch_res = dispatch_sync_invocation(
@@ -853,6 +918,16 @@ pub async fn run_before_hooks(
                 reason,
                 patch,
             } => {
+                if recheck_only {
+                    return Err(Error::Problem {
+                        status: 422,
+                        title: "Approval recheck cannot re-escalate".into(),
+                        detail: format!(
+                            "{hook_path} requested a proposal during approval recheck: {reason}"
+                        ),
+                        field_errors: None,
+                    });
+                }
                 if let Some(p) = patch {
                     if !p.is_object() {
                         return Err(Error::Problem {

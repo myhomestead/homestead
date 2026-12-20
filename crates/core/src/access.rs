@@ -914,27 +914,66 @@ impl Store {
         owner: Option<&str>,
         access: Access,
     ) -> Decision {
+        self.evaluate_blob_policy_with_actor(who, None, blob, owner, access)
+    }
+
+    /// Evaluates blob access policy using an optional pre-built [`ActorContext`]
+    /// (e.g., with `is_agent = true` on the MCP channel).
+    pub fn evaluate_blob_policy_with_actor(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        blob: Option<&Blob>,
+        owner: Option<&str>,
+        access: Access,
+    ) -> Decision {
         let base = principal_blob_decision(who, access);
+        if base.is_deny() {
+            return base;
+        }
+        let owned_actor;
+        let actor_opt = match actor_override {
+            Some(a) => Some(a),
+            None => match self.actor_context(who) {
+                Ok(a) => {
+                    owned_actor = a;
+                    Some(&owned_actor)
+                }
+                Err(_) => None,
+            },
+        };
+        if let Some(actor) = actor_opt {
+            if actor.is_superuser && !actor.is_agent {
+                return Decision::Allow;
+            }
+        }
         let verb = if access == Access::Read {
             RecordVerb::Read
-        } else {
+        } else if blob.is_some() {
             RecordVerb::Delete
+        } else {
+            RecordVerb::Create
         };
         if let Some(b) = blob {
-            if let Ok(actor) = self.actor_context(who) {
+            if let Some(actor) = actor_opt {
                 let b_json = serde_json::json!({
                     "path": b.path,
                     "id": b.id,
                     "owner": b.owner,
                 });
-                let ctx = PolicyEvalContext::simple(&actor, Some(&b_json), None, &[]);
+                let ctx = PolicyEvalContext::simple(actor, Some(&b_json), None, &[]);
+                if let Some(expr) = actor.token_constraint.as_deref() {
+                    if !eval_policy_condition(expr, &ctx).unwrap_or(false) {
+                        return Decision::deny("denied by token cel_constraint");
+                    }
+                }
                 if let Ok(ev) =
-                    self.evaluate_grants_for_resource(&actor, &b.path, "blobs", verb, &ctx)
+                    self.evaluate_grants_for_resource(actor, &b.path, "blobs", verb, &ctx)
                 {
                     if let Some(reason) = ev.deny_reason {
                         return Decision::deny(reason);
                     }
-                    let owner_ok = baseline_owner_visible(who, &actor, &b.owner);
+                    let owner_ok = baseline_owner_visible(who, actor, &b.owner);
                     if !owner_ok {
                         if let Some(gd) = grant_eval_to_decision(&ev) {
                             return base.combine(gd);
@@ -952,8 +991,30 @@ impl Store {
             }
         }
         if let Some(o) = owner {
-            if let Ok(actor) = self.actor_context(who) {
-                if !baseline_owner_visible(who, &actor, o) {
+            if let Some(actor) = actor_opt {
+                let o_json = serde_json::json!({ "owner": o });
+                let ctx = PolicyEvalContext::simple(actor, None, Some(&o_json), &[]);
+                if let Some(expr) = actor.token_constraint.as_deref() {
+                    if !eval_policy_condition(expr, &ctx).unwrap_or(false) {
+                        return Decision::deny("denied by token cel_constraint");
+                    }
+                }
+                if let Ok(ev) =
+                    self.evaluate_grants_for_resource(actor, "blobs", "blobs", verb, &ctx)
+                {
+                    if let Some(reason) = ev.deny_reason {
+                        return Decision::deny(reason);
+                    }
+                    if !baseline_owner_visible(who, actor, o) {
+                        if let Some(gd) = grant_eval_to_decision(&ev) {
+                            return base.combine(gd);
+                        }
+                        return Decision::deny("blob owner is not visible to caller");
+                    }
+                    if let Some(reason) = ev.require_proposal_reason {
+                        return base.combine(Decision::require_proposal(reason));
+                    }
+                } else if !baseline_owner_visible(who, actor, o) {
                     return Decision::deny("blob owner is not visible to caller");
                 }
             } else if !who.can_see_owner(o) {
@@ -981,6 +1042,9 @@ impl Store {
                 &owned_actor
             }
         };
+        if actor.is_superuser && !actor.is_agent {
+            return Ok(resource.clone());
+        }
         let has_fields = compiled.as_deref().is_some_and(|c| !c.fields.is_empty());
         let has_grants = self.has_any_grants_for_collection(collection)?;
         if !has_fields && !has_grants {
@@ -1102,10 +1166,30 @@ impl Store {
         record: &Resource,
         verb: RecordVerb,
     ) -> Result<bool> {
+        self.authorize_record_with_actor(
+            who,
+            None,
+            target_collection,
+            app_scope_collection,
+            record,
+            verb,
+        )
+    }
+
+    /// Like [`authorize_record`], using a pre-built [`ActorContext`] (e.g., MCP `as_agent_channel()`).
+    pub fn authorize_record_with_actor(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        target_collection: &str,
+        app_scope_collection: &str,
+        record: &Resource,
+        verb: RecordVerb,
+    ) -> Result<bool> {
         Ok(self
             .evaluate_record_policy(
                 who,
-                None,
+                actor_override,
                 target_collection,
                 app_scope_collection,
                 record,
@@ -1142,12 +1226,26 @@ impl Store {
         target_collection: &str,
         app_scope_collection: &str,
     ) -> Result<VisibilityFilter> {
+        self.list_visibility_filter_with_actor(who, None, target_collection, app_scope_collection)
+    }
+
+    /// Like [`list_visibility_filter`], using a pre-built [`ActorContext`] (e.g., MCP `as_agent_channel()`).
+    pub fn list_visibility_filter_with_actor(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        target_collection: &str,
+        app_scope_collection: &str,
+    ) -> Result<VisibilityFilter> {
         let coarse = coarse_capability_decision(who, app_scope_collection, RecordVerb::Read);
         if coarse.is_deny() {
             return Ok(VisibilityFilter::None);
         }
 
-        let actor = self.actor_context(who)?;
+        let actor = match actor_override {
+            Some(a) => a.clone(),
+            None => self.actor_context(who)?,
+        };
         let compiled = self.compiled_policy(target_collection)?;
         let has_grants = self.has_any_grants_for_collection(target_collection)?;
 
@@ -1359,8 +1457,19 @@ impl Store {
 
     /// True if `who` is allowed to read or delete `blob` directly.
     pub fn authorize_blob(&self, who: &Principal, blob: &Blob, access: Access) -> Result<bool> {
+        self.authorize_blob_with_actor(who, None, blob, access)
+    }
+
+    /// Like [`authorize_blob`], using a pre-built [`ActorContext`] (e.g., MCP `as_agent_channel()`).
+    pub fn authorize_blob_with_actor(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        blob: &Blob,
+        access: Access,
+    ) -> Result<bool> {
         Ok(self
-            .evaluate_blob_policy(who, Some(blob), None, access)
+            .evaluate_blob_policy_with_actor(who, actor_override, Some(blob), None, access)
             .is_allow())
     }
 
@@ -1371,13 +1480,30 @@ impl Store {
             .is_allow())
     }
 
-    /// Lists blobs visible to `who`.
+    /// Lists blobs visible to `who` (honoring Permissions v2 groups, grants, and token constraints).
     pub fn visible_blobs(&self, who: &Principal, limit: i64) -> Result<Vec<Blob>> {
         if !principal_blob_decision(who, Access::Read).is_allow() {
             return Ok(Vec::new());
         }
-        let owners = who.visible_owners();
-        self.blobs(owners.as_deref(), limit.clamp(1, 1000))
+        let limit = limit.clamp(1, 1000) as usize;
+        let actor = self.actor_context(who)?;
+        if actor.is_superuser && !actor.is_agent {
+            return self.blobs(None, limit as i64);
+        }
+        let candidates = self.blobs(None, (limit * 4).clamp(limit, 1000) as i64)?;
+        let mut out = Vec::with_capacity(limit.min(candidates.len()));
+        for b in candidates {
+            if self
+                .evaluate_blob_policy_with_actor(who, Some(&actor), Some(&b), None, Access::Read)
+                .is_allow()
+            {
+                out.push(b);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Dry-run policy simulator powering `POST /v1/policies:explain`.

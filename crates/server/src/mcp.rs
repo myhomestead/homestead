@@ -83,12 +83,13 @@ pub(crate) fn homestead_tools() -> Value {
             "collection": {"type": "string"},
             "limit": {"type": "integer"}}}},
         {"name": "list_records",
-         "description": "List records in a collection with optional AEP-160 CEL filter and ordering.",
+         "description": "List records in a collection with optional AEP-160 CEL filter, ordering, and cursor pagination.",
          "inputSchema": {"type": "object", "required": ["collection"], "properties": {
             "collection": {"type": "string"},
             "filter": {"type": "string"},
             "order_by": {"type": "string"},
-            "max_page_size": {"type": "integer"}}}},
+            "max_page_size": {"type": "integer"},
+            "page_token": {"type": "string"}}}},
         {"name": "get_record",
          "description": "Fetch a single record by canonical AEP-122 path along with its cross-collection links.",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
@@ -1321,16 +1322,22 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(homestead_core::search::DEFAULT_SEARCH_LIMIT);
-            let hits = hub
-                .store
-                .search(who, query, collections.as_deref(), limit)?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let hits = hub.store.search_with_actor(
+                who,
+                Some(&actor),
+                query,
+                collections.as_deref(),
+                limit,
+            )?;
             Ok(json!({ "results": hits }))
         }
         "get_record" => {
             let path = s(args, "path")?;
             let (collection, id) = ops::split_path(path)?;
-            let res = ops::visible(hub, who, collection, id, Access::Read)?;
-            let links = ops::link_list_with_version(hub, who, path, None, Some("both"), None)
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let res = ops::visible_with_actor(hub, who, Some(&actor), collection, id, Access::Read)?;
+            let links = ops::link_list_with_actor(hub, who, Some(&actor), path, None, Some("both"))
                 .unwrap_or_else(|_| json!([]));
             Ok(json!({
                 "record": res.to_json(),
@@ -1342,7 +1349,11 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             let raw = s(args, "blob")?;
             let id = raw.strip_prefix("blobs/").unwrap_or(raw);
             let (meta, bytes) = hub.store.read_blob(id)?;
-            if !who.can_see_owner(&meta.owner) {
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            if !hub
+                .store
+                .authorize_blob_with_actor(who, Some(&actor), &meta, Access::Read)?
+            {
                 return Err(Error::NotFound(format!("blobs/{id} not found")));
             }
             let max_chars = args
@@ -1391,7 +1402,9 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .get("direction")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty());
-            let links = ops::link_list_with_version(hub, who, path, rel, direction, None)?;
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let links =
+                ops::link_list_with_actor(hub, who, Some(&actor), path, rel, direction)?;
             Ok(json!({ "results": links }))
         }
         "create_record" => {
@@ -1558,9 +1571,11 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
         }
         "list_records" => {
-            let page = ops::list(
+            let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let page = ops::list_with_actor(
                 hub,
                 who,
+                Some(&actor),
                 s(args, "collection")?,
                 ListParams {
                     filter: args
@@ -1572,6 +1587,10 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     max_page_size: args.get("max_page_size").and_then(Value::as_i64),
+                    page_token: args
+                        .get("page_token")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     ..Default::default()
                 },
             )?;

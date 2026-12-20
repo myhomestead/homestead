@@ -1172,13 +1172,44 @@ impl Store {
         })
     }
 
+    /// Verifies that `who` has authority to approve `raw_id` and that the proposal is still pending.
+    pub fn verify_can_approve_proposal(&self, who: &Principal, raw_id: &str) -> Result<Proposal> {
+        let _ = self.sweep_expired_proposals();
+        let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
+        let conn = self.conn();
+        let proposal = get_proposal_row(&conn, id)?;
+        let _ = require_approval_authority(who, &proposal.target_owner)?;
+        if proposal.status != "pending" {
+            return Err(Error::FailedPrecondition(format!(
+                "proposals/{id} is already {}",
+                proposal.status
+            )));
+        }
+        Ok(proposal)
+    }
+
     /// Approves a pending proposal and applies all changes inside one atomic SQLite transaction.
-    /// Hard-blocked for `Principal::App` and `Principal::Share`.
+    /// Hard-blocked for `Principal::App`.
     pub fn approve_proposal(
         &self,
         who: &Principal,
         raw_id: &str,
         opts: ApproveProposalOptions,
+    ) -> Result<(Proposal, Operation, Vec<AppliedChange>)> {
+        let edited = opts.edits.is_some();
+        self.approve_proposal_with_changes(who, raw_id, opts.edits, edited, opts.note, opts.force)
+    }
+
+    /// Approves a pending proposal using pre-resolved `changes_override` (e.g., after
+    /// `recheck_on_approval` before-hooks have run and optionally mutated payloads).
+    pub fn approve_proposal_with_changes(
+        &self,
+        who: &Principal,
+        raw_id: &str,
+        changes_override: Option<Vec<ProposalChange>>,
+        edited_by_approver: bool,
+        note: Option<String>,
+        force: bool,
     ) -> Result<(Proposal, Operation, Vec<AppliedChange>)> {
         let _ = self.sweep_expired_proposals();
         let id = raw_id.strip_prefix("proposals/").unwrap_or(raw_id);
@@ -1194,16 +1225,22 @@ impl Store {
             )));
         }
 
-        let (changes_to_apply, edited) = match opts.edits {
-            Some(edited_changes) => {
-                if edited_changes.is_empty() || edited_changes.len() > MAX_CHANGES_PER_PROPOSAL {
+        let (changes_to_apply, edited) = match changes_override {
+            Some(resolved_changes) => {
+                if resolved_changes.is_empty() || resolved_changes.len() > MAX_CHANGES_PER_PROPOSAL
+                {
                     return Err(Error::invalid(format!(
                         "edits must contain between 1 and {MAX_CHANGES_PER_PROPOSAL} changes"
                     )));
                 }
-                (edited_changes, true)
+                (resolved_changes, edited_by_approver)
             }
             None => (proposal.changes.clone(), false),
+        };
+        let opts = ApproveProposalOptions {
+            edits: None,
+            note,
+            force,
         };
 
         let mut created_paths: Vec<Option<String>> = vec![None; changes_to_apply.len()];
