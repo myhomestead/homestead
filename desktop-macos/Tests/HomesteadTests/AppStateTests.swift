@@ -4,12 +4,10 @@ import XCTest
 
 actor FakeHubAPI: HubAPI {
     var homestead: HomesteadInfo
-    var installedApps: [InstalledApp]
-    var installedIDs: [String] = []
-    var sampleDataSeeded = false
     var backupRuns = 0
     var recoveryKeyValue = "HOME-7K4P-9X2M-Q8VN-3T6R"
     var backupSettingsValue: BackupSettings
+    var lastBootstrapEmail: String?
 
     init(
         homestead: HomesteadInfo = HomesteadInfo(
@@ -18,50 +16,52 @@ actor FakeHubAPI: HubAPI {
             lanOrigin: "http://ellis.local:8787",
             setupComplete: true
         ),
-        installedApps: [InstalledApp] = [
-            InstalledApp(id: "documents", displayName: "Documents", version: "2.0.0", url: "http://documents.apps.localhost:8787/"),
-            InstalledApp(id: "grocery-list", displayName: "Grocery List", version: "1.0.0", url: "http://grocery-list.apps.localhost:8787/"),
-        ],
         backupSettings: BackupSettings = BackupSettings(enabled: false, folder: "/tmp/backups", recoveryKeySet: false)
     ) {
         self.homestead = homestead
-        self.installedApps = installedApps
         self.backupSettingsValue = backupSettings
     }
 
     func setToken(_ token: String?) async {}
     func getHomestead() async throws -> HomesteadInfo { homestead }
-    func completeSetup(setupCode: String, displayName: String, homesteadName: String) async throws -> IssuedToken {
+    func bootstrapSuperuser(
+        setupCode: String,
+        email: String,
+        password: String,
+        displayName: String?,
+        homesteadName: String?
+    ) async throws -> IssuedToken {
+        lastBootstrapEmail = email
         homestead = HomesteadInfo(
-            displayName: homesteadName,
+            displayName: homesteadName ?? "Homestead",
             origin: "http://localhost:8787",
             lanOrigin: "http://ellis.local:8787",
             setupComplete: true
         )
-        return IssuedToken(token: "tok_test", principal: "people/\(HubClient.idFromName(displayName))")
+        return IssuedToken(
+            token: "hsx_test",
+            superuser: SuperuserSummary(
+                id: "su1",
+                path: "superusers/su1",
+                email: email,
+                displayName: displayName
+            )
+        )
     }
     func localSignIn(localKey: String) async throws -> IssuedToken {
-        IssuedToken(token: "tok_local", principal: "people/alex")
+        IssuedToken(token: "hsx_local", principal: "superusers/su1")
     }
     func currentSession() async throws -> CurrentSession {
-        CurrentSession(principal: "people/alex", role: "admin", displayName: "Alex")
+        CurrentSession(principal: "superusers/su1", role: "superuser", displayName: "Alex")
     }
     func restoreBackup(fileURL: URL, setupCode: String, recoveryKey: String) async throws {
-        homestead = HomesteadInfo(displayName: "Restored Home", setupComplete: true)
+        homestead = HomesteadInfo(displayName: "Restored Homestead", setupComplete: true)
     }
     func restoreBackupFromFolder(folderURL: URL, setupCode: String, recoveryKey: String) async throws {
-        homestead = HomesteadInfo(displayName: "Restored Home", setupComplete: true)
-    }
-    func listApps() async throws -> [InstalledApp] { installedApps }
-    func installRegistryApp(id: String) async throws {
-        installedIDs.append(id)
-        installedApps.append(InstalledApp(id: id, displayName: id.capitalized, version: "1.0.0", url: "http://\(id).apps.localhost:8787/"))
-    }
-    func seedSampleData() async throws {
-        sampleDataSeeded = true
+        homestead = HomesteadInfo(displayName: "Restored Homestead", setupComplete: true)
     }
     func stats() async throws -> HomesteadStats {
-        HomesteadStats(collections: ["people": 1], apps: installedApps.count, files: 3, sampleDataCount: sampleDataSeeded ? 8 : 0)
+        HomesteadStats(collections: ["users": 1, "tasks": 4], apps: 2, openProposals: 0, files: 3)
     }
     func backupSettings() async throws -> BackupSettings { backupSettingsValue }
     func updateBackupSettings(folder: String?, enabled: Bool?) async throws -> BackupSettings {
@@ -83,14 +83,11 @@ actor FakeHubAPI: HubAPI {
     func verifyBackup(recoveryKey: String?) async throws -> BackupVerifyResponse {
         BackupVerifyResponse(ok: true, detail: "OK")
     }
-    func appStorageSettings() async throws -> AppStorageSettings {
-        AppStorageSettings(workspaceDir: "/tmp/homestead", appsDir: "/tmp/homestead/apps")
-    }
 }
 
 @MainActor
 final class AppStateTests: XCTestCase {
-    func testRefreshDashboardPopulatesAppsAndReachability() async {
+    func testRefreshDashboardPopulatesStatsAndReachability() async {
         let fake = FakeHubAPI()
         let state = AppState(hubProcess: HubProcess(), client: fake, startObservers: false)
         state.isStarting = false
@@ -99,16 +96,16 @@ final class AppStateTests: XCTestCase {
 
         XCTAssertFalse(state.needsSetup)
         XCTAssertEqual(state.homestead?.displayName, "Ellis Homestead")
-        XCTAssertEqual(state.installedApps.count, 2)
-        XCTAssertEqual(state.reachabilityLabel, "Home Wi-Fi")
+        XCTAssertEqual(state.stats?.collections?.count, 2)
+        XCTAssertEqual(state.reachabilityLabel, "LAN")
         XCTAssertEqual(state.bestReachableURLString, "http://ellis.local:8787")
+        XCTAssertEqual(state.apiURLString, "http://ellis.local:8787/v1/")
         XCTAssertEqual(state.mcpURLString, "http://ellis.local:8787/mcp")
     }
 
-    func testCompleteQuickSetupInstallsStarterAppsAndSeedsSampleData() async throws {
+    func testCompleteQuickSetupBootstrapsSuperuser() async throws {
         let fake = FakeHubAPI(
-            homestead: HomesteadInfo(displayName: nil, setupComplete: false),
-            installedApps: []
+            homestead: HomesteadInfo(displayName: nil, setupComplete: false)
         )
         let proc = HubProcess()
         proc.setupCode = "SETUP-123"
@@ -117,19 +114,17 @@ final class AppStateTests: XCTestCase {
         state.needsSetup = true
 
         try await state.completeQuickSetup(
+            email: "admin@example.com",
+            password: "correct-horse-battery",
             displayName: "Alex",
-            homesteadName: "Alex's Homestead",
-            starterAppIDs: ["documents", "grocery-list"],
-            includeSampleData: true
+            homesteadName: "Alex's Homestead"
         )
 
         XCTAssertFalse(state.needsSetup)
         XCTAssertTrue(state.justCompletedSetup)
         XCTAssertEqual(state.homestead?.displayName, "Alex's Homestead")
-        let installed = await fake.installedIDs
-        XCTAssertEqual(installed, ["documents", "grocery-list"])
-        let seeded = await fake.sampleDataSeeded
-        XCTAssertTrue(seeded)
+        let capturedEmail = await fake.lastBootstrapEmail
+        XCTAssertEqual(capturedEmail, "admin@example.com")
     }
 
     func testRecoveryKeyAndBackupNow() async throws {

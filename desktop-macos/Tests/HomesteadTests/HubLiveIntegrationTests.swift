@@ -22,13 +22,13 @@ private final class SetupCodeBox: @unchecked Sendable {
 /// Runs automatically when `target/debug/homestead` (or `HOMESTEAD_BIN`) exists,
 /// or fails fast if `HOMESTEAD_LIVE_HUB_TEST=1` is set and the binary is missing.
 final class HubLiveIntegrationTests: XCTestCase {
-    func testLiveHubSetupAndCoreEndpoints() async throws {
+    func testLiveServerBootstrapAndCoreEndpoints() async throws {
         let required = ProcessInfo.processInfo.environment["HOMESTEAD_LIVE_HUB_TEST"] == "1"
         guard let binary = HubProcess.locateHubBinary() else {
             if required {
                 XCTFail("HOMESTEAD_LIVE_HUB_TEST=1 but homestead binary was not found.")
             }
-            throw XCTSkip("Build homestead first (`cargo build -p homestead-cli`) to run live Rust↔Swift contract tests.")
+            throw XCTSkip("Build homestead first (`cargo build -p homestead --bin homestead`) to run live Rust↔Swift contract tests.")
         }
 
         let port = try allocateFreeLoopbackPort()
@@ -90,7 +90,7 @@ final class HubLiveIntegrationTests: XCTestCase {
 
         let client = HubClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!)
 
-        // Wait up to 8s for hub HTTP server and setup code.
+        // Wait up to 8s for HTTP server and setup code.
         var initialInfo: HomesteadInfo?
         for _ in 0..<40 {
             if let info = try? await client.getHomestead(), setupCodeBox.get() != nil {
@@ -105,29 +105,27 @@ final class HubLiveIntegrationTests: XCTestCase {
 
         let code = try XCTUnwrap(setupCodeBox.get(), "Did not capture Setup code from homestead stdout")
 
-        // Complete setup
-        let issued = try await client.completeSetup(
+        // Bootstrap initial superuser
+        let issued = try await client.bootstrapSuperuser(
             setupCode: code,
+            email: "admin@example.com",
+            password: "correct-horse-battery",
             displayName: "Alex Test",
             homesteadName: "Alex's Homestead"
         )
         XCTAssertFalse(issued.token.isEmpty)
-        XCTAssertEqual(issued.principal, "people/alex-test")
+        XCTAssertEqual(issued.superuser?.email, "admin@example.com")
+        let suPath = try XCTUnwrap(issued.effectivePrincipal)
+        XCTAssertTrue(suPath.hasPrefix("superusers/"))
 
         let afterSetup = try await client.getHomestead()
         XCTAssertTrue(afterSetup.setupComplete)
+        XCTAssertEqual(afterSetup.displayName, "Alex's Homestead")
 
         let session = try await client.currentSession()
-        XCTAssertEqual(session.principal, "people/alex-test")
+        XCTAssertEqual(session.principal, suPath)
 
-        // Install a starter app, seed sample data, and verify core dashboard endpoints
-        try await client.installRegistryApp(id: "grocery-list")
-        try await client.seedSampleData()
-
-        let apps = try await client.listApps()
-        XCTAssertEqual(apps.count, 1)
-        XCTAssertEqual(apps[0].id, "grocery-list")
-
+        // Verify backups & stats endpoints
         let backupSettings = try await client.backupSettings()
         XCTAssertFalse(backupSettings.recoveryKeySet)
 
@@ -146,8 +144,7 @@ final class HubLiveIntegrationTests: XCTestCase {
         XCTAssertTrue(verify.ok)
 
         let stats = try await client.stats()
-        XCTAssertEqual(stats.apps, 1)
-        XCTAssertGreaterThan(stats.sampleDataCount ?? 0, 0)
+        XCTAssertEqual(stats.collections?["users"], 0)
     }
 
     private func allocateFreeLoopbackPort() throws -> UInt16 {

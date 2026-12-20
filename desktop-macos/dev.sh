@@ -16,9 +16,8 @@ set -euo pipefail
 #   --fresh                Wipe `/tmp/homestead-dev-fresh`, use port 18787, and open Setup
 #   --mock                 Run against in-memory mock data (no `homestead` server required)
 #   --mock-state=<state>   running|setup|error|starting|backingUp|phoneConnected|localOnly
-#   --step=<step>          Jump directly to Setup step: welcome|apps|phone|backups
-#   --open-setup           Open Setup Assistant window on launch
-#   --open-logs            Open Hub Logs window on launch
+#   --open-setup           Open Quick Start window on launch
+#   --open-logs            Open Server Logs window on launch
 #   --port=<port>          Override hub port (sets HOMESTEAD_PORT)
 #   --data-dir=<dir>       Override data directory (sets HOMESTEAD_DATA_DIR)
 #   -h, --help             Show this help
@@ -93,7 +92,7 @@ mkdir -p "$BUILD_DIR"
 # 1. Build homestead (debug) if needed (skipped in --mock mode unless --with-hub)
 if [[ "$BUILD_HUB" == true ]] || { [[ "$MOCK_MODE" == false ]] && [[ ! -x "$HUB_DEBUG_BIN" ]]; }; then
   echo "▸ Building homestead (debug)…"
-  cargo build -p homestead-cli --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
+  cargo build -p homestead --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
 fi
 
 # 2. Incremental Swift debug build

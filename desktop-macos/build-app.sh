@@ -22,7 +22,7 @@ CODESIGN_IDENTITY="${HOMESTEAD_CODESIGN_IDENTITY:--}"
 mkdir -p "$SCRIPT_DIR/build"
 
 echo "1/4 Building homestead (release)…"
-cargo build --release -p homestead-cli --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
+cargo build --release -p homestead --bin homestead --manifest-path "$REPO_ROOT/Cargo.toml"
 
 echo "2/4 Building Homestead SwiftUI app (release)…"
 swift build -c release --package-path "$SCRIPT_DIR"

@@ -89,7 +89,7 @@ struct HomesteadApp: App {
         .windowResizability(.contentSize)
         .defaultPosition(.center)
 
-        Window("Hub Logs", id: "logs") {
+        Window("Server Logs", id: "logs") {
             HubLogsView()
                 .environmentObject(appState)
         }

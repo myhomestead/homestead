@@ -1,19 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// Compact, pure-SwiftUI Quick Start & first-run Setup window.
-/// Zero `WKWebView` or JavaScript bridge — talks directly to `homestead`
-/// and hands off cleanly to the Web Console, CLI, and menu bar tray.
+/// Compact, pure-SwiftUI Quick Start & first-run Setup window for the macOS Homestead runner.
+/// Zero `WKWebView` or JavaScript bridge — talks directly to `homestead serve`
+/// and hands off cleanly to the Data UI Console, CLI, and MCP clients.
 public struct QuickStartView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismissWindow) private var dismissWindow
 
+    @State private var email: String = ""
+    @State private var password: String = ""
     @State private var displayName: String = NSFullUserName().isEmpty ? "" : NSFullUserName()
-    @State private var customHomesteadName: String = ""
-    @State private var selectedApps: Set<String> = Set(
-        StarterAppOption.defaults.filter(\.defaultSelected).map(\.id)
-    )
-    @State private var includeSampleData = true
+    @State private var homesteadName: String = ""
 
     @State private var showRestoreMode = false
     @State private var restoreURL: URL?
@@ -23,26 +21,12 @@ public struct QuickStartView: View {
     @State private var errorMessage: String?
 
     @State private var copiedAddress = false
+    @State private var copiedAPI = false
     @State private var copiedMCP = false
     @State private var copiedRecoveryKey = false
     @State private var generatingKey = false
 
     public init() {}
-
-    private var suggestedHomesteadName: String {
-        let first = displayName
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: \.isWhitespace)
-            .first
-            .map(String.init) ?? ""
-        if first.isEmpty { return "Our Homestead" }
-        return first.lowercased().hasSuffix("s") ? "\(first)' Homestead" : "\(first)'s Homestead"
-    }
-
-    private var effectiveHomesteadName: String {
-        let trimmed = customHomesteadName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? suggestedHomesteadName : trimmed
-    }
 
     public var body: some View {
         Group {
@@ -81,7 +65,7 @@ public struct QuickStartView: View {
         VStack(spacing: 14) {
             HomesteadEmblem(size: 48)
             ProgressView().controlSize(.small)
-            Text("Starting your Homestead…")
+            Text("Starting Homestead…")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -112,6 +96,12 @@ public struct QuickStartView: View {
 
     // MARK: - First-Run Setup
 
+    private var canSubmitSetup: Bool {
+        !isBusy
+            && email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@")
+            && password.count >= 8
+    }
+
     private var firstRunSetupView: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
@@ -119,9 +109,10 @@ public struct QuickStartView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Welcome to Homestead")
                         .font(.title3.weight(.semibold))
-                    Text("Your private personal backend for household apps.")
+                    Text("Create your initial superuser to unlock the Data UI, REST API, and MCP server.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -129,64 +120,37 @@ public struct QuickStartView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Your name")
+                    Text("Superuser email")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    TextField("Alex", text: $displayName)
+                    TextField("admin@example.com", text: $email)
                         .textFieldStyle(.roundedBorder)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Homestead name")
+                    Text("Password (at least 8 characters)")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    TextField(suggestedHomesteadName, text: $customHomesteadName)
+                    SecureField("••••••••••••", text: $password)
                         .textFieldStyle(.roundedBorder)
                 }
-            }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Starter apps")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                VStack(spacing: 6) {
-                    ForEach(StarterAppOption.defaults) { option in
-                        Toggle(isOn: Binding(
-                            get: { selectedApps.contains(option.id) },
-                            set: { on in
-                                if on {
-                                    selectedApps.insert(option.id)
-                                } else {
-                                    selectedApps.remove(option.id)
-                                }
-                            }
-                        )) {
-                            HStack(spacing: 8) {
-                                Image(systemName: option.symbol)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 16)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(option.name)
-                                        .font(.callout.weight(.medium))
-                                    Text(option.summary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .toggleStyle(.checkbox)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Display name (optional)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField("Alex", text: $displayName)
+                            .textFieldStyle(.roundedBorder)
                     }
-                }
-                .padding(10)
-                .background(Color.primary.opacity(0.035))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-                if !selectedApps.isEmpty {
-                    Toggle("Include sample items so I can explore right away", isOn: $includeSampleData)
-                        .toggleStyle(.checkbox)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Server name (optional)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        TextField("Homestead", text: $homesteadName)
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
             }
 
@@ -213,11 +177,11 @@ public struct QuickStartView: View {
                     if isBusy {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text("Start My Homestead")
+                        Text("Create Superuser")
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isBusy || displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSubmitSetup)
             }
         }
         .padding(22)
@@ -232,7 +196,7 @@ public struct QuickStartView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Restore from Backup")
                         .font(.title3.weight(.semibold))
-                    Text("Bring back your database, files, apps, and people.")
+                    Text("Bring back your database, blobs, schemas, and auth settings.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -317,7 +281,7 @@ public struct QuickStartView: View {
             HStack(spacing: 12) {
                 HomesteadEmblem(size: 42)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(appState.homestead?.displayName ?? "Your Homestead")
+                    Text(appState.homestead?.displayName ?? "Homestead")
                         .font(.title3.weight(.semibold))
                     HStack(spacing: 6) {
                         Circle()
@@ -344,24 +308,24 @@ public struct QuickStartView: View {
 
             Divider()
 
-            // Step 1: Open in Browser
+            // Step 1: Open Data UI
             quickStartCard(
                 step: "1",
-                title: "Open your Homestead",
-                detail: "Browse starter apps, invite family via QR code, or turn on Remote Access."
+                title: "Open the Data UI",
+                detail: "Manage collections, users, permissions, hooks, actions, and Remote Access in your browser."
             ) {
-                Button("Open in Browser") {
-                    appState.openWebConsole(route: "/admin")
+                Button("Open Data UI") {
+                    appState.openWebConsole()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
             }
 
-            // Step 2: AI & CLI
+            // Step 2: Connect Clients & AI (MCP)
             quickStartCard(
                 step: "2",
-                title: "Connect AI (MCP) or remix apps",
-                detail: "Plug Claude Code or Cursor into /mcp, or open ~/homestead with your coding agent."
+                title: "Connect SDKs & AI agents",
+                detail: "Point your client at /v1/ or plug Claude Code and Cursor directly into /mcp."
             ) {
                 HStack(spacing: 8) {
                     Button(copiedMCP ? "Copied Command" : "Copy Claude MCP") {
@@ -372,19 +336,21 @@ public struct QuickStartView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("Open Homestead Folder") {
-                        appState.revealHomesteadFolder()
+                    Button(copiedAPI ? "Copied API URL" : "Copy API URL") {
+                        copy(appState.apiURLString)
+                        copiedAPI = true
+                        resetFlagAfterDelay { copiedAPI = false }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
 
-            // Step 3: Always-on & Safety Net
+            // Step 3: Always-on & Encrypted Backups
             quickStartCard(
                 step: "3",
                 title: "Keep it running & backed up",
-                detail: "Homestead lives in your menu bar and encrypts daily backups with your recovery key."
+                detail: "Homestead runs quietly in your menu bar and encrypts snapshots with your recovery key."
             ) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 16) {
@@ -482,14 +448,13 @@ public struct QuickStartView: View {
     private func submitSetup() {
         isBusy = true
         errorMessage = nil
-        let chosen = StarterAppOption.defaults.map(\.id).filter { selectedApps.contains($0) }
         Task {
             do {
                 try await appState.completeQuickSetup(
+                    email: email,
+                    password: password,
                     displayName: displayName,
-                    homesteadName: effectiveHomesteadName,
-                    starterAppIDs: chosen,
-                    includeSampleData: includeSampleData
+                    homesteadName: homesteadName
                 )
             } catch {
                 errorMessage = error.localizedDescription

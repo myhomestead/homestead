@@ -7,6 +7,8 @@ public struct MenuBarView: View {
 
     @StateObject private var modifiers = ModifierKeyObserver()
     @State private var copiedAddress = false
+    @State private var copiedAPI = false
+    @State private var copiedMCP = false
 
     public init() {}
 
@@ -56,7 +58,7 @@ public struct MenuBarView: View {
                 }
 
                 MenuRowButton(
-                    title: "Hub Logs…",
+                    title: "Server Logs…",
                     systemImage: "terminal"
                 ) {
                     openWindow(id: "logs")
@@ -109,9 +111,7 @@ public struct MenuBarView: View {
             if !appState.isStarting, !appState.needsSetup, appState.startupError == nil,
                let address = appState.bestReachableURLString {
                 Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(address, forType: .string)
-                    Haptics.tap(.generic)
+                    copyText(address)
                     copiedAddress = true
                     Task {
                         try? await Task.sleep(for: .seconds(1.8))
@@ -167,7 +167,7 @@ public struct MenuBarView: View {
 
     private var needsSetupSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Finish setting up your Homestead.")
+            Text("Create your initial superuser to finish setup.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Button("Open Quick Start…") {
@@ -180,44 +180,39 @@ public struct MenuBarView: View {
         .padding(14)
     }
 
-    @ViewBuilder
     private var runningSections: some View {
-        let openable = appState.installedApps.filter { $0.hasPages == true && $0.url != nil }
-        if !openable.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Apps")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .padding(.bottom, 2)
-
-                ForEach(Array(openable.enumerated()), id: \.element.id) { index, app in
-                    if let urlString = app.url, let url = URL(string: urlString) {
-                        let digit = index < 9 ? "\(index + 1)" : nil
-                        MenuRowButton(
-                            title: app.displayName,
-                            systemImage: "app.fill",
-                            shortcutLabel: digit.map { "⌘\($0)" },
-                            keyEquivalent: digit.flatMap { $0.first.map { KeyEquivalent($0) } }
-                        ) {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                }
-            }
-            .padding(.bottom, 6)
-
-            Divider()
-        }
-
         VStack(alignment: .leading, spacing: 2) {
-            MenuRowButton(title: "Open Homestead", systemImage: "safari") {
+            MenuRowButton(
+                title: "Open Data UI",
+                systemImage: "safari",
+                shortcutLabel: "⌘O",
+                keyEquivalent: "o"
+            ) {
                 appState.openWebConsole()
             }
 
-            MenuRowButton(title: "Open Homestead Folder", systemImage: "folder") {
-                appState.revealHomesteadFolder()
+            MenuRowButton(
+                title: copiedAPI ? "Copied API URL" : "Copy API URL",
+                systemImage: copiedAPI ? "checkmark" : "network"
+            ) {
+                copyText(appState.apiURLString)
+                copiedAPI = true
+                Task {
+                    try? await Task.sleep(for: .seconds(1.8))
+                    copiedAPI = false
+                }
+            }
+
+            MenuRowButton(
+                title: copiedMCP ? "Copied MCP URL" : "Copy MCP URL",
+                systemImage: copiedMCP ? "checkmark" : "bolt.horizontal"
+            ) {
+                copyText(appState.mcpURLString)
+                copiedMCP = true
+                Task {
+                    try? await Task.sleep(for: .seconds(1.8))
+                    copiedMCP = false
+                }
             }
 
             MenuRowButton(
@@ -228,7 +223,7 @@ public struct MenuBarView: View {
                 Task { await appState.runBackupNow() }
             }
 
-            MenuRowButton(title: "Web Settings…", systemImage: "gear") {
+            MenuRowButton(title: "Settings…", systemImage: "gear") {
                 appState.openWebConsole(route: "/settings")
             }
         }
@@ -238,17 +233,21 @@ public struct MenuBarView: View {
     private var diagnosticsSection: some View {
         VStack(alignment: .leading, spacing: 2) {
             MenuRowButton(title: "Copy Console URL", systemImage: "link") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(appState.hubProcess.consoleURL.absoluteString, forType: .string)
-                Haptics.tap(.generic)
+                copyText(appState.hubProcess.consoleURL.absoluteString)
             }
             MenuRowButton(title: "Reveal Data Folder", systemImage: "internaldrive") {
-                NSWorkspace.shared.activateFileViewerSelecting([appState.hubProcess.dataDir])
+                appState.revealDataFolder()
             }
-            MenuRowButton(title: "Restart Hub", systemImage: "arrow.triangle.2.circlepath") {
+            MenuRowButton(title: "Restart Server", systemImage: "arrow.triangle.2.circlepath") {
                 Task { await appState.restartHub() }
             }
         }
         .padding(.vertical, 6)
+    }
+
+    private func copyText(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        Haptics.tap(.generic)
     }
 }

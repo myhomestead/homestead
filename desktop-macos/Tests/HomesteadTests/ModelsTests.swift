@@ -39,23 +39,34 @@ final class ModelsTests: XCTestCase {
 
         let statsJSON = """
         {
-          "collections": { "people": 2, "documents": 3 },
+          "collections": { "users": 2, "tasks": 3 },
           "apps": 3,
-          "files": 5,
-          "sample_data_count": 10
+          "open_proposals": 1,
+          "files": 5
         }
         """
         let stats = try JSONDecoder().decode(HomesteadStats.self, from: Data(statsJSON.utf8))
         XCTAssertEqual(stats.apps, 3)
+        XCTAssertEqual(stats.openProposals, 1)
         XCTAssertEqual(stats.files, 5)
-        XCTAssertEqual(stats.sampleDataCount, 10)
     }
 
-    func testIdFromName() {
-        XCTAssertEqual(HubClient.idFromName("Alex Stephen"), "alex-stephen")
-        XCTAssertEqual(HubClient.idFromName("  June   O'Connor! "), "june-o-connor")
-        XCTAssertEqual(HubClient.idFromName("12345"), "p-12345")
-        XCTAssertEqual(HubClient.idFromName("   "), "admin")
+    func testBootstrapTokenDecoding() throws {
+        let tokenJSON = """
+        {
+          "token": "hsx_abc123",
+          "superuser": {
+            "id": "su01",
+            "path": "superusers/su01",
+            "email": "admin@example.com",
+            "display_name": "Admin"
+          }
+        }
+        """
+        let issued = try JSONDecoder().decode(IssuedToken.self, from: Data(tokenJSON.utf8))
+        XCTAssertEqual(issued.token, "hsx_abc123")
+        XCTAssertEqual(issued.effectivePrincipal, "superusers/su01")
+        XCTAssertEqual(issued.superuser?.email, "admin@example.com")
     }
 
     func testRelativeDateFormatter() {
