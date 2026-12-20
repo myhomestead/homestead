@@ -225,6 +225,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::schema::SCHEMA)?;
     conn.execute_batch(crate::auth::SCHEMA)?;
     conn.execute_batch(crate::auth_v2::SCHEMA)?;
+    conn.execute_batch(crate::oauth_providers::SCHEMA)?;
     conn.execute_batch(crate::blob::SCHEMA)?;
     conn.execute_batch(crate::app::SCHEMA)?;
     conn.execute_batch(crate::app::RUNS_SCHEMA)?;

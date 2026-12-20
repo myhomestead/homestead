@@ -298,6 +298,27 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/auth:createInvite", post(auth_v2::create_invite))
         .route(
+            "/v1/auth/oauth/providers",
+            get(auth_v2::list_oauth_providers).post(auth_v2::upsert_oauth_provider),
+        )
+        .route(
+            "/v1/auth/oauth/providers/{id}",
+            delete(auth_v2::delete_oauth_provider),
+        )
+        .route(
+            "/v1/auth/oauth/{provider}/callback",
+            get(auth_v2::oauth_callback),
+        )
+        .route(
+            "/v1/auth/oauth/{provider_action}",
+            get(auth_v2::start_oauth_get).post(auth_v2::start_oauth_post),
+        )
+        .route("/v1/auth/identities", get(auth_v2::list_identities))
+        .route(
+            "/v1/auth/identities/{id}",
+            delete(auth_v2::unlink_identity),
+        )
+        .route(
             "/v1/superusers:bootstrap",
             post(auth_v2::bootstrap_superuser),
         )

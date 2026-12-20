@@ -803,6 +803,15 @@ test("createClient auth.* and users.* manage session token lifecycle and Auth v2
 
   const rev = await hb.users.revokeSessions("us1");
   assert.equal(rev.revoked, 2);
+
+  await hb.auth.oauthProviders.upsert({ id: "google", kind: "google", client_id: "gid-1" });
+  assert.ok(calls.at(-1).url.endsWith("/v1/auth/oauth/providers"));
+
+  await hb.auth.startOAuth("google", { redirect_to: "/app" });
+  assert.ok(calls.at(-1).url.endsWith("/v1/auth/oauth/google:start"));
+
+  await hb.auth.identities.list();
+  assert.ok(calls.at(-1).url.endsWith("/v1/auth/identities"));
 });
 
 
