@@ -23,16 +23,19 @@
 
 use std::time::Duration;
 
-use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::IntoResponse;
 use axum::Json;
 use homestead_core::auth::SESSION_SECONDS;
 use homestead_core::auth_v2::{PASSWORD_RESET_TTL_SECONDS, USER_INVITE_TTL_SECONDS};
-use homestead_core::{AuthSettingsPatch, Error, Principal};
+use homestead_core::{
+    AuthSettingsPatch, Error, ExternalUserProfile, Principal, UpsertOAuthProviderInput,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{raw_token, require, with_cookie, Auth};
+use crate::auth::{raw_token, redirect, require, with_cookie, Auth};
 use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 
 const AUTH_RATE_WINDOW: Duration = Duration::from_secs(600);
@@ -460,4 +463,393 @@ pub(crate) fn user_custom_method(
         })()),
         _ => None,
     }
+}
+
+// ---- External OAuth2 / OIDC for `users` (Phase 2) -------------------------
+
+fn validate_redirect_to(hub: &Hub, raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.starts_with('/') && !s.starts_with("//") {
+        return Ok(Some(s.to_string()));
+    }
+    let origin = hub.origin().trim_end_matches('/').to_string();
+    if s == origin || s.starts_with(&format!("{origin}/")) {
+        return Ok(Some(s.to_string()));
+    }
+    Err(ApiError(Error::invalid(
+        "redirect_to must be a relative path starting with / or match this server's origin",
+    )))
+}
+
+fn optional_link_user_id(hub: &Hub, headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(tok) = raw_token(headers) else {
+        return Ok(None);
+    };
+    let who = hub.store.authenticate(tok)?;
+    let actor = hub.store.actor_context(&who)?;
+    if actor.is_agent {
+        return Err(ApiError(Error::PermissionDenied(
+            "agents cannot link external OAuth identities".into(),
+        )));
+    }
+    match who {
+        Principal::User { id, .. } => Ok(Some(id)),
+        Principal::Superuser { .. } => Err(ApiError(Error::PermissionDenied(
+            "external OAuth2 is for end-users only and cannot be linked to superusers".into(),
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// `GET /v1/auth/oauth/providers` — List configured OAuth2/OIDC providers (superuser only).
+pub async fn list_oauth_providers(State(hub): State<AppState>, Auth(who): Auth) -> ApiResult {
+    require_human_superuser(&hub, &who)?;
+    ok_json(json!({ "results": hub.store.list_oauth_providers()? }))
+}
+
+/// `POST /v1/auth/oauth/providers` — Create or update an OAuth2/OIDC provider (superuser only).
+pub async fn upsert_oauth_provider(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Json(input): Json<UpsertOAuthProviderInput>,
+) -> ApiResult {
+    require_human_superuser(&hub, &who)?;
+    let saved = hub.store.upsert_oauth_provider(input, &who.path())?;
+    ok_json(saved)
+}
+
+/// `DELETE /v1/auth/oauth/providers/{id}` — Remove an OAuth2/OIDC provider (superuser only).
+pub async fn delete_oauth_provider(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(id): Path<String>,
+) -> ApiResult {
+    require_human_superuser(&hub, &who)?;
+    hub.store.delete_oauth_provider(&id, &who.path())?;
+    ok_json(json!({ "deleted": true, "id": id }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct StartOAuthQuery {
+    #[serde(default)]
+    pub redirect_to: Option<String>,
+    #[serde(default)]
+    pub invite_token: Option<String>,
+}
+
+fn parse_provider_start_param(param: &str) -> Result<&str, ApiError> {
+    param
+        .strip_suffix(":start")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::NotFound(format!("no OAuth action \"{param}\""))))
+}
+
+/// `GET /v1/auth/oauth/{provider}:start` — Browser redirect start for external OAuth2/OIDC.
+pub async fn start_oauth_get(
+    State(hub): State<AppState>,
+    Path(provider_action): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<StartOAuthQuery>,
+) -> ApiResult {
+    hub.limiter_check("auth:oauth:start", 60, AUTH_RATE_WINDOW)?;
+    let provider = parse_provider_start_param(&provider_action)?;
+    let redirect_to = validate_redirect_to(&hub, q.redirect_to.as_deref())?;
+    let link_uid = optional_link_user_id(&hub, &headers)?;
+    let base = crate::oauth::base_url(&hub, &headers);
+    let callback = format!("{base}/v1/auth/oauth/{provider}/callback");
+    let started = hub.store.start_oauth_login(
+        provider,
+        &callback,
+        redirect_to.as_deref(),
+        link_uid.as_deref(),
+        q.invite_token.as_deref(),
+    )?;
+    Ok(redirect(&started.authorization_url).into_response())
+}
+
+/// `POST /v1/auth/oauth/{provider}:start` — JSON start returning `{ authorization_url, state, provider_id }`.
+pub async fn start_oauth_post(
+    State(hub): State<AppState>,
+    Path(provider_action): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    hub.limiter_check("auth:oauth:start", 60, AUTH_RATE_WINDOW)?;
+    let provider = parse_provider_start_param(&provider_action)?;
+    let redirect_to = validate_redirect_to(&hub, body.get("redirect_to").and_then(Value::as_str))?;
+    let invite_token = body.get("invite_token").and_then(Value::as_str);
+    let link_uid = optional_link_user_id(&hub, &headers)?;
+    let base = crate::oauth::base_url(&hub, &headers);
+    let callback = format!("{base}/v1/auth/oauth/{provider}/callback");
+    let started = hub.store.start_oauth_login(
+        provider,
+        &callback,
+        redirect_to.as_deref(),
+        link_uid.as_deref(),
+        invite_token,
+    )?;
+    ok_json(json!({
+        "provider_id": started.provider_id,
+        "state": started.state,
+        "authorization_url": started.authorization_url,
+        "callback_url": callback,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct OAuthCallbackQuery {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_description: Option<String>,
+}
+
+fn exchange_external_oauth(
+    provider: &homestead_core::OAuthProviderConfig,
+    code: &str,
+    code_verifier: &str,
+    callback_url: &str,
+) -> Result<ExternalUserProfile, Error> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .build();
+
+    let mut form_params = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", callback_url),
+        ("client_id", provider.client_id.as_str()),
+        ("code_verifier", code_verifier),
+    ];
+    if !provider.client_secret.is_empty() {
+        form_params.push(("client_secret", provider.client_secret.as_str()));
+    }
+
+    let token_res = agent
+        .post(&provider.token_url)
+        .set("Accept", "application/json")
+        .send_form(&form_params)
+        .map_err(|e| Error::Unauthenticated(format!("OAuth token exchange failed: {e}")))?;
+    let token_json: Value = token_res
+        .into_json()
+        .map_err(|e| Error::Unauthenticated(format!("OAuth token response was not JSON: {e}")))?;
+    let access_token = token_json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let err_desc = token_json
+                .get("error_description")
+                .or_else(|| token_json.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("missing access_token");
+            Error::Unauthenticated(format!("OAuth token exchange rejected: {err_desc}"))
+        })?;
+
+    let info_res = agent
+        .get(&provider.userinfo_url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .set("Accept", "application/json")
+        .set("User-Agent", "homebase-oauth/1.0")
+        .call()
+        .map_err(|e| Error::Unauthenticated(format!("OAuth userinfo fetch failed: {e}")))?;
+    let info: Value = info_res
+        .into_json()
+        .map_err(|e| Error::Unauthenticated(format!("OAuth userinfo response was not JSON: {e}")))?;
+
+    let provider_user_id = info
+        .get("sub")
+        .or_else(|| info.get("id"))
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+
+    let mut email = info
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut email_verified = info
+        .get("email_verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // GitHub `/user` may omit private emails; check `/user/emails` on GitHub's API origin when needed.
+    if provider.kind == "github" && (email.is_none() || !email_verified) {
+        let emails_url = format!("{}/emails", provider.userinfo_url.trim_end_matches('/'));
+        if let Ok(em_res) = agent
+            .get(&emails_url)
+            .set("Authorization", &format!("Bearer {access_token}"))
+            .set("Accept", "application/json")
+            .set("User-Agent", "homebase-oauth/1.0")
+            .call()
+        {
+            if let Ok(Value::Array(items)) = em_res.into_json::<Value>() {
+                let best = items
+                    .iter()
+                    .find(|i| {
+                        i.get("primary").and_then(Value::as_bool).unwrap_or(false)
+                            && i.get("verified").and_then(Value::as_bool).unwrap_or(false)
+                    })
+                    .or_else(|| {
+                        items
+                            .iter()
+                            .find(|i| i.get("verified").and_then(Value::as_bool).unwrap_or(false))
+                    });
+                if let Some(entry) = best {
+                    if let Some(em) = entry.get("email").and_then(Value::as_str) {
+                        email = Some(em.to_string());
+                        email_verified = entry
+                            .get("verified")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                    }
+                }
+            }
+        }
+    }
+
+    let display_name = info
+        .get("name")
+        .or_else(|| info.get("preferred_username"))
+        .or_else(|| info.get("login"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let avatar = info
+        .get("picture")
+        .or_else(|| info.get("avatar_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(ExternalUserProfile {
+        provider_user_id,
+        email,
+        email_verified,
+        display_name,
+        avatar,
+    })
+}
+
+/// `GET /v1/auth/oauth/{provider}/callback` — Completes external OAuth2/OIDC sign-in or linking.
+pub async fn oauth_callback(
+    State(hub): State<AppState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<OAuthCallbackQuery>,
+) -> ApiResult {
+    hub.limiter_check("auth:oauth:callback", 60, AUTH_RATE_WINDOW)?;
+    if let Some(err) = q.error.as_deref().filter(|s| !s.is_empty()) {
+        let desc = q.error_description.as_deref().unwrap_or(err);
+        return Err(ApiError(Error::Unauthenticated(format!(
+            "OAuth provider returned error: {desc}"
+        ))));
+    }
+    let state = q
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("state is required")))?;
+    let code = q
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError(Error::invalid("code is required")))?;
+
+    let consumed = hub.store.consume_oauth_state(&provider, state)?;
+    let base = crate::oauth::base_url(&hub, &headers);
+    let callback_url = format!("{base}/v1/auth/oauth/{}/callback", consumed.provider.id);
+
+    let provider_cfg = consumed.provider.clone();
+    let code_owned = code.to_string();
+    let verifier_owned = consumed.code_verifier.clone();
+    let cb_owned = callback_url.clone();
+
+    let profile = tokio::task::spawn_blocking(move || {
+        exchange_external_oauth(&provider_cfg, &code_owned, &verifier_owned, &cb_owned)
+    })
+    .await
+    .map_err(|e| ApiError(Error::Internal(format!("OAuth worker failed: {e}"))))?
+    .map_err(ApiError)?;
+
+    let completed = hub.store.complete_oauth_login(
+        &consumed.provider.id,
+        profile,
+        consumed.link_user_id.as_deref(),
+        consumed.invite_token.as_deref(),
+    )?;
+
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+
+    if let Some(dest) = consumed.redirect_to.as_deref() {
+        if !wants_json {
+            let mut res = redirect(dest).into_response();
+            if let Ok(v) = HeaderValue::from_str(&hub.session_cookie(
+                Some(&completed.token.token),
+                SESSION_SECONDS,
+            )) {
+                res.headers_mut().append(header::SET_COOKIE, v);
+            }
+            return Ok(res);
+        }
+    }
+
+    let payload = json!({
+        "token": completed.token.token,
+        "expire_time": completed.token.expire_time,
+        "user": completed.user.to_json(),
+        "provider_id": completed.provider_id,
+        "created": completed.created,
+        "linked": completed.linked,
+    });
+    with_cookie(&hub, &payload, Some(&completed.token.token), SESSION_SECONDS)
+}
+
+/// `GET /v1/auth/identities` — Lists linked external OAuth identities for the signed-in user.
+pub async fn list_identities(State(hub): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let who = require(&hub, &headers)?;
+    let Principal::User { id, .. } = who else {
+        return Err(ApiError(Error::PermissionDenied(
+            "only end-users have linked OAuth identities".into(),
+        )));
+    };
+    ok_json(json!({ "results": hub.store.list_user_oauth_identities(&id)? }))
+}
+
+/// `DELETE /v1/auth/identities/{id}` — Unlinks an external OAuth identity (blocks removing last login method).
+pub async fn unlink_identity(
+    State(hub): State<AppState>,
+    headers: HeaderMap,
+    Path(identity_id): Path<String>,
+) -> ApiResult {
+    let who = require(&hub, &headers)?;
+    require_human_not_agent(&hub, &who)?;
+    let Principal::User { id, .. } = &who else {
+        return Err(ApiError(Error::PermissionDenied(
+            "only end-users can unlink their OAuth identities".into(),
+        )));
+    };
+    hub.store
+        .unlink_oauth_identity(id, &identity_id, &who.path())?;
+    ok_json(json!({ "deleted": true, "id": identity_id }))
 }

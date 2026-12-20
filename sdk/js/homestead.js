@@ -3019,6 +3019,23 @@ function buildClientCore({
     createSuperuser: (input = {}) => request("POST", "superusers", input || {}),
     deleteSuperuser: (idOrPath) =>
       request("DELETE", `superusers/${encodeURIComponent(superuserIdOnly(idOrPath))}`),
+    startOAuth: (provider, opts = {}) =>
+      request("POST", `auth/oauth/${encodeURIComponent(String(provider || ""))}:start`, opts || {}),
+    oauthProviders: {
+      list: async () => {
+        const res = await request("GET", "auth/oauth/providers");
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      upsert: (input = {}) => request("POST", "auth/oauth/providers", input || {}),
+      delete: (id) => request("DELETE", `auth/oauth/providers/${encodeURIComponent(String(id || ""))}`),
+    },
+    identities: {
+      list: async () => {
+        const res = await request("GET", "auth/identities");
+        return res && Array.isArray(res.results) ? res.results : [];
+      },
+      unlink: (id) => request("DELETE", `auth/identities/${encodeURIComponent(String(id || ""))}`),
+    },
   };
 
   const usersApi = {

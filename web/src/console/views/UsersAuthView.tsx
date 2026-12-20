@@ -66,12 +66,25 @@ interface AuthSettings {
   update_time: string;
 }
 
+interface OAuthProviderRecord {
+  id: string;
+  kind: "google" | "github" | "oidc" | string;
+  display_name: string;
+  client_id: string;
+  has_client_secret: boolean;
+  auth_url: string;
+  token_url: string;
+  userinfo_url: string;
+  enabled: boolean;
+}
+
 export function UsersAuthView() {
   const { me } = useHomestead();
   const isSuperuser = Boolean(me?.is_superuser);
 
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [superusers, setSuperusers] = useState<SuperuserRecord[]>([]);
+  const [oauthProviders, setOauthProviders] = useState<OAuthProviderRecord[]>([]);
   const [settings, setSettings] = useState<AuthSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -106,6 +119,16 @@ export function UsersAuthView() {
   const [suPassword, setSuPassword] = useState("");
   const [suBusy, setSuBusy] = useState(false);
 
+  // External OAuth2/OIDC provider form
+  const [opKind, setOpKind] = useState<"google" | "github" | "oidc">("google");
+  const [opId, setOpId] = useState("google");
+  const [opClientId, setOpClientId] = useState("");
+  const [opClientSecret, setOpClientSecret] = useState("");
+  const [opAuthUrl, setOpAuthUrl] = useState("");
+  const [opTokenUrl, setOpTokenUrl] = useState("");
+  const [opUserinfoUrl, setOpUserinfoUrl] = useState("");
+  const [opBusy, setOpBusy] = useState(false);
+
   const [savingSettings, setSavingSettings] = useState(false);
 
   const loadAll = useCallback(async () => {
@@ -115,12 +138,14 @@ export function UsersAuthView() {
       const usersRes = await api<{ results?: UserRecord[] }>("GET", "users?max_page_size=200");
       setUsers(usersRes.results || []);
       if (isSuperuser) {
-        const [suRes, cfgRes] = await Promise.all([
+        const [suRes, cfgRes, opRes] = await Promise.all([
           api<{ results?: SuperuserRecord[] }>("GET", "superusers"),
           api<AuthSettings>("GET", "auth/settings"),
+          api<{ results?: OAuthProviderRecord[] }>("GET", "auth/oauth/providers"),
         ]);
         setSuperusers(suRes.results || []);
         setSettings(cfgRes);
+        setOauthProviders(opRes.results || []);
       }
     } catch (e: any) {
       setError(e?.message || String(e));
@@ -300,6 +325,41 @@ export function UsersAuthView() {
       await loadAll();
     } catch (err: any) {
       toast.error(err?.message || "Could not remove superuser");
+    }
+  };
+
+  const handleSaveOAuthProvider = async (e: FormEvent) => {
+    e.preventDefault();
+    setOpBusy(true);
+    try {
+      await api("POST", "auth/oauth/providers", {
+        id: opId.trim(),
+        kind: opKind,
+        client_id: opClientId.trim(),
+        client_secret: opClientSecret || undefined,
+        auth_url: opKind === "oidc" ? opAuthUrl.trim() : undefined,
+        token_url: opKind === "oidc" ? opTokenUrl.trim() : undefined,
+        userinfo_url: opKind === "oidc" ? opUserinfoUrl.trim() : undefined,
+        enabled: true,
+      });
+      toast.success(`Saved OAuth provider ${opId.trim()}`);
+      setOpClientId("");
+      setOpClientSecret("");
+      await loadAll();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not save OAuth provider");
+    } finally {
+      setOpBusy(false);
+    }
+  };
+
+  const handleDeleteOAuthProvider = async (id: string) => {
+    try {
+      await api("DELETE", `auth/oauth/providers/${encodeURIComponent(id)}`);
+      toast.success(`Removed OAuth provider ${id}`);
+      await loadAll();
+    } catch (err: any) {
+      toast.error(err?.message || "Could not remove OAuth provider");
     }
   };
 
@@ -529,6 +589,142 @@ export function UsersAuthView() {
                     <Plus className="mr-1.5 size-3.5" />
                     Mint invite token
                   </Button>
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle>External OAuth2 / OIDC Providers (End-Users Only)</CardTitle>
+                <CardDescription>
+                  Configure Google, GitHub, or generic OIDC login for <code className="font-mono">users</code>. Callback URL:{" "}
+                  <code className="font-mono">{window.location.origin}/v1/auth/oauth/&#123;id&#125;/callback</code>.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {oauthProviders.length > 0 && (
+                  <div className="space-y-2">
+                    {oauthProviders.map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2 text-sm font-medium">
+                            <span>{p.display_name}</span>
+                            <Badge variant="secondary">{p.kind}</Badge>
+                            <code className="rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                              {p.id}
+                            </code>
+                          </div>
+                          <div className="text-xs text-muted-foreground">
+                            Client ID: <code className="font-mono">{p.client_id}</code>
+                            {p.has_client_secret ? " • secret saved" : " • public PKCE client"}
+                          </div>
+                        </div>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleDeleteOAuthProvider(p.id)}
+                        >
+                          <Trash2 className="mr-1 size-3.5" />
+                          Remove
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <form onSubmit={handleSaveOAuthProvider} className="grid gap-3 border-t pt-4 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label>Provider type</Label>
+                    <Select
+                      value={opKind}
+                      onValueChange={(v) => {
+                        const next = v as "google" | "github" | "oidc";
+                        setOpKind(next);
+                        if (next !== "oidc") setOpId(next);
+                      }}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="google">Google</SelectItem>
+                        <SelectItem value="github">GitHub</SelectItem>
+                        <SelectItem value="oidc">Custom OIDC / OAuth2</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="op-id">Provider ID</Label>
+                    <Input
+                      id="op-id"
+                      required
+                      value={opId}
+                      onChange={(e) => setOpId(e.target.value)}
+                      placeholder="google"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="op-cid">Client ID</Label>
+                    <Input
+                      id="op-cid"
+                      required
+                      value={opClientId}
+                      onChange={(e) => setOpClientId(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="op-secret">Client Secret</Label>
+                    <Input
+                      id="op-secret"
+                      type="password"
+                      value={opClientSecret}
+                      onChange={(e) => setOpClientSecret(e.target.value)}
+                      placeholder="Optional for public PKCE"
+                    />
+                  </div>
+                  {opKind === "oidc" && (
+                    <>
+                      <div className="space-y-1 sm:col-span-2">
+                        <Label htmlFor="op-auth">Authorization URL</Label>
+                        <Input
+                          id="op-auth"
+                          required
+                          placeholder="https://idp.example.com/oauth2/authorize"
+                          value={opAuthUrl}
+                          onChange={(e) => setOpAuthUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="op-tok">Token URL</Label>
+                        <Input
+                          id="op-tok"
+                          required
+                          placeholder="https://idp.example.com/oauth2/token"
+                          value={opTokenUrl}
+                          onChange={(e) => setOpTokenUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="op-ui">Userinfo URL</Label>
+                        <Input
+                          id="op-ui"
+                          required
+                          placeholder="https://idp.example.com/oauth2/userinfo"
+                          value={opUserinfoUrl}
+                          onChange={(e) => setOpUserinfoUrl(e.target.value)}
+                        />
+                      </div>
+                    </>
+                  )}
+                  <div className="sm:col-span-2">
+                    <Button type="submit" size="sm" disabled={opBusy}>
+                      <Plus className="mr-1.5 size-3.5" />
+                      Save OAuth provider
+                    </Button>
+                  </div>
                 </form>
               </CardContent>
             </Card>

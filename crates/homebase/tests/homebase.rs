@@ -3230,3 +3230,276 @@ async fn homebase_auth_v2_superusers_users_passwords_modes_impersonation_and_age
         assert!(spec["paths"].get(p).is_some(), "missing OpenAPI path {p}");
     }
 }
+
+#[tokio::test]
+async fn homebase_external_oauth2_oidc_pkce_linking_signup_modes_and_unlink_guard() {
+    use axum::routing::{get, post};
+    use std::sync::{Arc, Mutex};
+
+    // Start a tiny local mock OIDC provider returning whichever profile the test sets.
+    let mock_profile: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!({
+        "sub": "ext-alice-1",
+        "email": "alice-oauth@example.com",
+        "email_verified": true,
+        "name": "Alice OAuth",
+        "picture": "https://example.com/alice.png"
+    })));
+    let captured_verifiers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let prof_for_ui = mock_profile.clone();
+    let ver_for_tok = captured_verifiers.clone();
+
+    let mock_idp = axum::Router::new()
+        .route(
+            "/token",
+            post(move |body: axum::body::Bytes| {
+                let ver = ver_for_tok.clone();
+                async move {
+                    let s = String::from_utf8_lossy(&body);
+                    for pair in s.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == "code_verifier" {
+                                ver.lock().unwrap().push(v.to_string());
+                            }
+                        }
+                    }
+                    axum::Json(json!({ "access_token": "mock_ext_access_tok", "token_type": "Bearer" }))
+                }
+            }),
+        )
+        .route(
+            "/userinfo",
+            get(move || {
+                let p = prof_for_ui.clone();
+                async move { axum::Json(p.lock().unwrap().clone()) }
+            }),
+        );
+
+    let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp_addr = idp_listener.local_addr().unwrap();
+    let idp_base = format!("http://{idp_addr}");
+    tokio::spawn(async move {
+        let _ = axum::serve(idp_listener, mock_idp).await;
+    });
+
+    let hub = Arc::new(
+        Hub::new_with_edition(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: None,
+                sandbox: None,
+                local_key: None,
+            },
+            Edition::Homebase,
+        )
+        .unwrap(),
+    );
+    let router = homebase_server::router_shared(hub.clone());
+
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({ "email": "ops@example.com", "password": "super-secret-password" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let su_tok = boot["token"].as_str().unwrap().to_string();
+
+    // 1. Configure external OIDC provider; verify secret is never returned.
+    let (st, prov) = call(
+        &router,
+        "POST",
+        "/v1/auth/oauth/providers",
+        Some(&su_tok),
+        Some(json!({
+            "id": "acme",
+            "kind": "oidc",
+            "display_name": "Acme SSO",
+            "client_id": "acme-cid",
+            "client_secret": "top-secret-value",
+            "auth_url": format!("{idp_base}/authorize"),
+            "token_url": format!("{idp_base}/token"),
+            "userinfo_url": format!("{idp_base}/userinfo"),
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prov}");
+    assert_eq!(prov["has_client_secret"], true);
+    assert!(prov.get("client_secret").is_none(), "client_secret must never serialize: {prov}");
+
+    // Public `/v1/auth/config` advertises `acme` without secrets.
+    let (st, cfg) = call(&router, "GET", "/v1/auth/config", None, None).await;
+    assert_eq!(st, StatusCode::OK, "{cfg}");
+    assert_eq!(cfg["oauth_providers"][0]["id"], "acme");
+    assert!(cfg["oauth_providers"][0].get("client_secret").is_none());
+
+    // 2. Open-redirect guard rejects foreign URLs; superusers cannot link external OAuth2.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth/oauth/acme:start",
+        None,
+        Some(json!({ "redirect_to": "https://evil.example/steal" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/auth/oauth/acme:start",
+        Some(&su_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Full OAuth2 + PKCE S256 sign-up flow creates `users/{id}` and returns a user session.
+    let (st, start1) = call(
+        &router,
+        "POST",
+        "/v1/auth/oauth/acme:start",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{start1}");
+    let state1 = start1["state"].as_str().unwrap().to_string();
+    assert!(start1["authorization_url"]
+        .as_str()
+        .unwrap()
+        .contains("code_challenge_method=S256"));
+
+    let (st, cb1) = call(
+        &router,
+        "GET",
+        &format!("/v1/auth/oauth/acme/callback?code=code-1&state={state1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cb1}");
+    assert_eq!(cb1["created"], true);
+    assert_eq!(cb1["user"]["email"], "alice-oauth@example.com");
+    assert_eq!(cb1["user"]["email_verified"], true);
+    let alice_tok = cb1["token"].as_str().unwrap().to_string();
+    let alice_id = cb1["user"]["id"].as_str().unwrap().to_string();
+    assert!(
+        !captured_verifiers.lock().unwrap().is_empty(),
+        "PKCE code_verifier must be sent on token exchange"
+    );
+
+    // Replaying the single-use `state` fails (401).
+    let (st, _) = call(
+        &router,
+        "GET",
+        &format!("/v1/auth/oauth/acme/callback?code=code-1&state={state1}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 4. Second OAuth sign-in returns the same user (`created: false`).
+    let (st, start2) = call(&router, "POST", "/v1/auth/oauth/acme:start", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let state2 = start2["state"].as_str().unwrap().to_string();
+    let (st, cb2) = call(
+        &router,
+        "GET",
+        &format!("/v1/auth/oauth/acme/callback?code=code-2&state={state2}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cb2}");
+    assert_eq!(cb2["created"], false);
+    assert_eq!(cb2["user"]["id"], alice_id);
+
+    // 5. Unlink guard: Alice has no password -> cannot unlink her last login method (412).
+    let (st, idents) = call(&router, "GET", "/v1/auth/identities", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{idents}");
+    let ident_id = idents["results"][0]["id"].as_str().unwrap().to_string();
+
+    let (st, _) = call(
+        &router,
+        "DELETE",
+        &format!("/v1/auth/identities/{ident_id}"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+
+    // Once Alice gets a password, unlinking succeeds!
+    let (st, _) = call(
+        &router,
+        "POST",
+        &format!("/v1/users/{alice_id}:setPassword"),
+        Some(&su_tok),
+        Some(json!({ "password": "alice-pw-after-oauth", "revoke_sessions": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "DELETE",
+        &format!("/v1/auth/identities/{ident_id}"),
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 6. Unverified email matching an existing password user must NOT auto-link (409)!
+    *mock_profile.lock().unwrap() = json!({
+        "sub": "ext-hijack-1",
+        "email": "alice-oauth@example.com",
+        "email_verified": false,
+        "name": "Unverified Attacker"
+    });
+    let (st, start3) = call(&router, "POST", "/v1/auth/oauth/acme:start", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let state3 = start3["state"].as_str().unwrap().to_string();
+    let (st, _) = call(
+        &router,
+        "GET",
+        &format!("/v1/auth/oauth/acme/callback?code=code-3&state={state3}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 7. `signup_mode: "closed"` blocks new OAuth user sign-up (403).
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/auth/settings",
+        Some(&su_tok),
+        Some(json!({ "signup_mode": "closed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    *mock_profile.lock().unwrap() = json!({
+        "sub": "ext-new-person-99",
+        "email": "newcomer@example.com",
+        "email_verified": true,
+        "name": "Newcomer"
+    });
+    let (st, start4) = call(&router, "POST", "/v1/auth/oauth/acme:start", None, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    let state4 = start4["state"].as_str().unwrap().to_string();
+    let (st, _) = call(
+        &router,
+        "GET",
+        &format!("/v1/auth/oauth/acme/callback?code=code-4&state={state4}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

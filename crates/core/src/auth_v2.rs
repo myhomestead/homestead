@@ -213,7 +213,7 @@ fn row_to_superuser(r: &rusqlite::Row<'_>) -> rusqlite::Result<Superuser> {
     })
 }
 
-fn ensure_auth_settings_conn(conn: &Connection) -> Result<AuthSettings> {
+pub(crate) fn ensure_auth_settings_conn(conn: &Connection) -> Result<AuthSettings> {
     let row: Option<(String, i64, i64, i64, String, String)> = conn
         .query_row(
             "SELECT signup_mode, password_min_length, require_email_verification,
@@ -292,7 +292,7 @@ pub(crate) fn active_user_email_conn(conn: &Connection, id: &str) -> Result<Opti
     Ok(Some(email))
 }
 
-fn find_user_id_by_email_conn(conn: &Connection, normalized_email: &str) -> Result<Option<String>> {
+pub(crate) fn find_user_id_by_email_conn(conn: &Connection, normalized_email: &str) -> Result<Option<String>> {
     let mut stmt = conn.prepare(
         "SELECT id, data FROM records WHERE collection = 'users' AND delete_time IS NULL",
     )?;
@@ -331,7 +331,7 @@ fn password_hash_conn(conn: &Connection, principal: &str) -> Result<Option<Strin
         .optional()?)
 }
 
-fn log_event_conn(conn: &Connection, actor: &str, action: &str, target: &str) -> Result<()> {
+pub(crate) fn log_event_conn(conn: &Connection, actor: &str, action: &str, target: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO auth_events (time, actor, action, target) VALUES (?1, ?2, ?3, ?4)",
         params![timefmt::now(), actor, action, target],
@@ -445,12 +445,16 @@ impl Store {
         let settings = ensure_auth_settings_conn(&conn)?;
         let su_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM superusers", [], |r| r.get(0))?;
+        let mut oauth_providers = crate::oauth_providers::public_oauth_providers_conn(&conn)?;
+        if oauth_providers.is_empty() && !settings.oauth_providers.is_empty() {
+            oauth_providers = settings.oauth_providers;
+        }
         Ok(PublicAuthConfig {
             has_superuser: su_count > 0,
             signup_mode: settings.signup_mode,
             password_min_length: settings.password_min_length,
             allow_passkeys: settings.allow_passkeys,
-            oauth_providers: settings.oauth_providers,
+            oauth_providers,
         })
     }
 

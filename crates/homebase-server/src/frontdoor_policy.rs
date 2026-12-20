@@ -672,6 +672,32 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
         }
     }
 
+    // End-user Auth v2 & External OAuth2/OIDC sign-in flows (operator `/v1/auth/oauth/providers`,
+    // `/v1/auth/settings`, and `/v1/superusers*` remain local-only under apps_and_shares).
+    if path.starts_with("/v1/auth/oauth/")
+        && !path.starts_with("/v1/auth/oauth/providers")
+        && (*method == Method::GET || *method == Method::POST)
+    {
+        return true;
+    }
+    if (*method == Method::GET
+        && matches!(
+            path,
+            "/v1/auth/config" | "/v1/auth/me" | "/v1/auth/identities"
+        ))
+        || (*method == Method::POST
+            && matches!(
+                path,
+                "/v1/auth:signUp"
+                    | "/v1/auth:signInWithPassword"
+                    | "/v1/auth:signOut"
+                    | "/v1/auth:requestPasswordReset"
+                    | "/v1/auth:confirmPasswordReset"
+            ))
+    {
+        return true;
+    }
+
     false
 }
 

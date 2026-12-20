@@ -702,6 +702,30 @@ export interface AuthApi extends Partial<OAuthController> {
   listSuperusers(): Promise<Superuser[]>;
   createSuperuser(input: { email: string; password: string; display_name?: string }): Promise<Superuser>;
   deleteSuperuser(idOrPath: string): Promise<{ deleted: boolean; path: string }>;
+  startOAuth(
+    provider: string,
+    opts?: { redirect_to?: string; invite_token?: string },
+  ): Promise<{ provider_id: string; state: string; authorization_url: string; callback_url: string }>;
+  oauthProviders: {
+    list(): Promise<Record<string, unknown>[]>;
+    upsert(input: {
+      id: string;
+      kind: "google" | "github" | "oidc";
+      display_name?: string;
+      client_id: string;
+      client_secret?: string;
+      auth_url?: string;
+      token_url?: string;
+      userinfo_url?: string;
+      scopes?: string[];
+      enabled?: boolean;
+    }): Promise<Record<string, unknown>>;
+    delete(id: string): Promise<{ deleted: boolean; id: string }>;
+  };
+  identities: {
+    list(): Promise<Record<string, unknown>[]>;
+    unlink(id: string): Promise<{ deleted: boolean; id: string }>;
+  };
 }
 
 export interface HomesteadClient<Schema extends Record<string, Resource> = Record<string, Resource>> {

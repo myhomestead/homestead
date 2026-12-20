@@ -26,6 +26,7 @@ pub mod groups;
 pub mod ids;
 pub mod merge;
 pub mod oauth;
+pub mod oauth_providers;
 pub mod operations;
 pub mod policy;
 pub mod proposals;
@@ -54,6 +55,10 @@ pub use auth::{
 pub use auth_v2::{
     AuthSettings, AuthSettingsPatch, PublicAuthConfig, SignupMode, Superuser,
     VerificationTokenResult,
+};
+pub use oauth_providers::{
+    CompletedOAuthLogin, ConsumedOAuthState, ExternalUserProfile, OAuthIdentity,
+    OAuthProviderConfig, OAuthProviderPublic, StartedOAuthFlow, UpsertOAuthProviderInput,
 };
 pub use blob::{Blob, BlobDerived};
 pub use error::{Error, Result};

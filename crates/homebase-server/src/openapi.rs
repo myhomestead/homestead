@@ -1549,6 +1549,10 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         ("/v1/users/{id}:createPasswordResetToken", "Mint a one-time password reset token for a user (superuser only)", "post"),
         ("/v1/users/{id}:revokeSessions", "Revoke all active sessions and close live SSE/MCP streams for a user", "post"),
         ("/v1/users/{id}:impersonate", "Mint a short-lived, audited impersonation session token for a user (superuser only)", "post"),
+        ("/v1/auth/oauth/{provider}:start", "Start external OAuth2/OIDC sign-in or account linking (PKCE S256 + state)", "post"),
+        ("/v1/auth/oauth/{provider}/callback", "Complete external OAuth2/OIDC callback and issue user session", "get"),
+        ("/v1/auth/identities", "List external OAuth identities linked to the signed-in user", "get"),
+        ("/v1/auth/identities/{id}", "Unlink an external OAuth identity (blocks removing last login method)", "delete"),
     ] {
         paths.insert(
             p.into(),
@@ -1560,6 +1564,19 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
             }),
         );
     }
+    paths.insert(
+        "/v1/auth/oauth/providers".into(),
+        json!({
+            "get": { "summary": "List configured external OAuth2/OIDC providers (superuser only)", "responses": { "200": { "description": "Provider list" } } },
+            "post": { "summary": "Create or update an external OAuth2/OIDC provider (superuser only)", "responses": { "200": { "description": "Saved provider" } } }
+        }),
+    );
+    paths.insert(
+        "/v1/auth/oauth/providers/{id}".into(),
+        json!({
+            "delete": { "summary": "Delete an external OAuth2/OIDC provider (superuser only)", "responses": { "200": { "description": "Deleted" } } }
+        }),
+    );
     paths.insert(
         "/v1/auth/settings".into(),
         json!({
