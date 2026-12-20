@@ -153,6 +153,7 @@ pub struct Hub {
     changes_tx: tokio::sync::watch::Sender<i64>,
     schema_tx: tokio::sync::watch::Sender<u64>,
     pub(crate) mcp_sessions: crate::mcp::McpSessions,
+    pub hooks: std::sync::Arc<crate::hooks_runtime::HookRuntime>,
 }
 
 impl Hub {
@@ -205,6 +206,14 @@ impl Hub {
                 tx.send_modify(|v| *v = v.wrapping_add(1));
             }));
         }
+        let allow_local_hooks = homestead_core::oauth::is_loopback_origin(&local_origin);
+        let hooks = std::sync::Arc::new(crate::hooks_runtime::HookRuntime::new(allow_local_hooks));
+        {
+            let rt = std::sync::Arc::clone(&hooks);
+            store.set_outbox_observer(std::sync::Arc::new(move |invs| {
+                rt.notify_outbox(invs);
+            }));
+        }
         let hub = Hub {
             edition,
             store,
@@ -233,6 +242,7 @@ impl Hub {
             changes_tx,
             schema_tx,
             mcp_sessions: crate::mcp::McpSessions::default(),
+            hooks,
         };
         if hub.has_apps() {
             crate::pages::refresh_all_app_ide_files(&hub);
@@ -512,6 +522,11 @@ impl Hub {
         Url::parse(&local).ok().and_then(|u| u.port())
     }
 
+    /// Returns the hub's local HTTP origin (e.g. `http://127.0.0.1:8787`).
+    pub fn local_origin(&self) -> String {
+        self.local_origin.lock().expect("local origin lock").clone()
+    }
+
     /// Updates the loopback origin used by local agent harnesses (e.g. once an
     /// ephemeral test port is bound).
     pub fn set_local_origin(&self, origin: &str) {
@@ -696,6 +711,24 @@ fn wants_cookie(body: &Value) -> bool {
     body.get("set_cookie")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// Resolves the [`homestead_core::ActorContext`] for `who`, attaching any hook recursion
+/// metadata (`origin_hook`, `trigger_depth`) carried by a `hook_invocation` bearer token.
+pub fn actor_from_headers(
+    hub: &Hub,
+    headers: &HeaderMap,
+    who: &Principal,
+) -> Result<homestead_core::ActorContext, ApiError> {
+    let mut actor = hub.store.actor_context(who)?;
+    if let Some(tok) = raw_token(headers) {
+        if tok.starts_with("hbi_") {
+            if let Ok((_, meta)) = hub.store.authenticate_with_hook_meta(tok) {
+                actor = actor.with_hook_meta(meta.origin_hook, meta.trigger_depth);
+            }
+        }
+    }
+    Ok(actor)
 }
 
 /// Extracts the signed-in caller, or answers 401.
