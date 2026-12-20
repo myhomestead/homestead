@@ -1,7 +1,7 @@
 //! Generic nestable subject groups (`groups/{id}`) for Homebase permissions.
 //!
-//! A Group is strictly a set of **subjects** (`people/{id}`, `apps/{id}`, or
-//! nested `groups/{id}`, depth <= 4, cycle-checked). Groups are never folders
+//! A Group is strictly a set of **subjects** (`users/{id}`, `superusers/{id}`,
+//! `apps/{id}`, or nested `groups/{id}`, depth <= 4, cycle-checked). Groups are never folders
 //! of data records.
 //!
 //! Transitive group membership is cached in memory on [`Store`] and invalidated
@@ -87,17 +87,17 @@ pub fn canonical_group_path(raw: &str) -> String {
     format!("groups/{}", bare_group_id(raw))
 }
 
-/// Validates a subject path allowed inside a group: `users/{id}`, `people/{id}`, `apps/{id}`, or `groups/{id}`.
+/// Validates a subject path allowed inside a group: `users/{id}`, `superusers/{id}`, `apps/{id}`, or `groups/{id}`.
 pub fn validate_group_member_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let Some((prefix, id)) = trimmed.split_once('/') else {
         return Err(Error::invalid(format!(
-            "group member \"{raw}\" must be users/{{id}}, people/{{id}}, apps/{{id}}, or groups/{{id}}"
+            "group member \"{raw}\" must be users/{{id}}, superusers/{{id}}, apps/{{id}}, or groups/{{id}}"
         )));
     };
-    if !matches!(prefix, "users" | "people" | "apps" | "groups") {
+    if !matches!(prefix, "users" | "superusers" | "apps" | "groups") {
         return Err(Error::invalid(format!(
-            "group member \"{raw}\" must start with users/, people/, apps/, or groups/"
+            "group member \"{raw}\" must start with users/, superusers/, apps/, or groups/"
         )));
     }
     ids::validate(id)?;
@@ -239,101 +239,14 @@ fn check_nesting_conn(
     Ok(())
 }
 
-/// Ensures the default household groups (`admins ⊂ members ⊂ household`, `guests`) exist.
-pub(crate) fn ensure_household_groups_conn(conn: &Connection) -> Result<()> {
+/// Ensures the built-in `groups/admins` group exists.
+pub(crate) fn ensure_builtin_groups_conn(conn: &Connection) -> Result<()> {
     let now = timefmt::now();
-    for (id, name, desc) in [
-        ("admins", "Admins", "Administrators with full control"),
-        ("members", "Members", "Standard household members"),
-        ("household", "Household", "Everyone in the household"),
-        ("guests", "Guests", "Invited guests with shared access only"),
-    ] {
-        conn.execute(
-            "INSERT OR IGNORE INTO groups (id, display_name, description, create_time, update_time)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![id, name, desc, now],
-        )?;
-    }
-    // Nest admins -> members -> household
     conn.execute(
-        "INSERT OR IGNORE INTO group_members (group_id, member, role, expire_time, create_time)
-         VALUES ('members', 'groups/admins', 'manager', NULL, ?1)",
+        "INSERT OR IGNORE INTO groups (id, display_name, description, create_time, update_time)
+         VALUES ('admins', 'Admins', 'Administrators with full control', ?1, ?1)",
         params![now],
     )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO group_members (group_id, member, role, expire_time, create_time)
-         VALUES ('household', 'groups/members', 'member', NULL, ?1)",
-        params![now],
-    )?;
-    Ok(())
-}
-
-/// Keeps a person's membership in `groups/admins`, `groups/members`, and `groups/guests`
-/// synchronized with their `people.role` field.
-pub(crate) fn sync_person_role_groups_conn(
-    conn: &Connection,
-    person_id: &str,
-    role: Option<&str>,
-) -> Result<()> {
-    ensure_household_groups_conn(conn)?;
-    let member = format!("people/{person_id}");
-    for gid in ["admins", "members", "guests"] {
-        conn.execute(
-            "DELETE FROM group_members WHERE group_id = ?1 AND member = ?2",
-            params![gid, member],
-        )?;
-    }
-    let Some(role) = role else {
-        return Ok(());
-    };
-    let target = match role {
-        "admin" => Some("admins"),
-        "member" => Some("members"),
-        "guest" => Some("guests"),
-        _ => None,
-    };
-    if let Some(gid) = target {
-        let now = timefmt::now();
-        conn.execute(
-            "INSERT OR IGNORE INTO group_members (group_id, member, role, expire_time, create_time)
-             VALUES (?1, ?2, ?3, NULL, ?4)",
-            params![gid, member, if gid == "admins" { "manager" } else { "member" }, now],
-        )?;
-    }
-    Ok(())
-}
-
-/// Backfills existing live `people` rows into the default household groups once.
-pub(crate) fn backfill_people_groups_conn(conn: &Connection) -> Result<()> {
-    ensure_household_groups_conn(conn)?;
-    let people: Vec<(String, String)> = {
-        let mut stmt = conn.prepare(
-            "SELECT id, json_extract(data, '$.role') FROM records
-             WHERE collection = 'people' AND delete_time IS NULL",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                let id: String = r.get(0)?;
-                let role: Option<String> = r.get(1)?;
-                Ok((id, role.unwrap_or_else(|| "member".into())))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
-    };
-    for (pid, role) in people {
-        let member = format!("people/{pid}");
-        let gid = match role.as_str() {
-            "admin" => "admins",
-            "guest" => "guests",
-            _ => "members",
-        };
-        let now = timefmt::now();
-        conn.execute(
-            "INSERT OR IGNORE INTO group_members (group_id, member, role, expire_time, create_time)
-             VALUES (?1, ?2, ?3, NULL, ?4)",
-            params![gid, member, if gid == "admins" { "manager" } else { "member" }, now],
-        )?;
-    }
     Ok(())
 }
 
@@ -477,7 +390,7 @@ impl Store {
 
     pub fn delete_group(&self, raw_id: &str) -> Result<()> {
         let id = bare_group_id(raw_id);
-        if matches!(id, "admins" | "members" | "household" | "guests") {
+        if id == "admins" {
             return Err(Error::FailedPrecondition(format!(
                 "built-in group \"groups/{id}\" cannot be deleted"
             )));
@@ -615,17 +528,17 @@ mod tests {
             .add_group_member(
                 "backend",
                 AddGroupMemberInput {
-                    member: "people/alex".into(),
+                    member: "users/alex".into(),
                     role: Some("manager".into()),
                     expire_time: None,
                 },
             )
             .unwrap();
 
-        let groups = store.resolve_groups("people/alex").unwrap();
+        let groups = store.resolve_groups("users/alex").unwrap();
         assert!(groups.contains(&"groups/backend".to_string()));
         assert!(groups.contains(&"groups/eng".to_string()));
-        assert!(store.is_group_manager("people/alex", "backend").unwrap());
+        assert!(store.is_group_manager("users/alex", "backend").unwrap());
 
         // Cycle rejected
         let cyc = store.add_group_member(

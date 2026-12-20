@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::{raw_token, require_read, Auth};
-use crate::{ok_json, ops, ApiError, ApiResult, AppState, Hub};
+use crate::{ok_json, ApiError, ApiResult, AppState, Hub};
 
 #[derive(Deserialize)]
 pub struct FeedQuery {
@@ -44,11 +44,6 @@ pub async fn changes(
     Auth(who): Auth,
     Query(q): Query<FeedQuery>,
 ) -> ApiResult {
-    if matches!(who, Principal::Share { .. }) {
-        return Err(ApiError(Error::PermissionDenied(
-            "shared pages don't sync".into(),
-        )));
-    }
     let Some(since) = q.since else {
         return ok_json(
             json!({"results": [], "next_cursor": hub.store.latest_change()?.to_string()}),
@@ -94,11 +89,6 @@ pub async fn stream(
     Query(q): Query<StreamQuery>,
 ) -> Result<Response, ApiError> {
     let who = require_read(&hub, &headers)?;
-    if matches!(who, Principal::Share { .. }) {
-        return Err(ApiError(Error::PermissionDenied(
-            "shared pages don't sync".into(),
-        )));
-    }
     let token_str = raw_token(&headers)
         .ok_or_else(|| ApiError(Error::Unauthenticated("sign in first".into())))?
         .to_string();
@@ -336,11 +326,7 @@ fn snapshot_matches(
     {
         return Ok(None);
     }
-    let mut record = if collection == "people" {
-        ops::project_guest_person_snapshot(who, raw_snapshot.clone())
-    } else {
-        raw_snapshot.clone()
-    };
+    let mut record = raw_snapshot.clone();
     hub.store
         .redact_snapshot_for_actor(who, collection, &mut record)?;
     if let Some(expr) = cel_filter {
@@ -384,14 +370,8 @@ fn page(
                 .and_then(|m| m.get("actor"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let can_see_op = matches!(
-                who,
-                Principal::Superuser { .. }
-                    | Principal::Person {
-                        role: homestead_core::Role::Admin,
-                        ..
-                    }
-            ) || who.path() == op_actor;
+            let can_see_op =
+                matches!(who, Principal::Superuser { .. }) || who.path() == op_actor;
             if !can_see_op {
                 continue;
             }

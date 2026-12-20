@@ -4,17 +4,11 @@ import { HomesteadProvider, useHomestead } from "./context/HomesteadContext";
 import { ConsoleShell } from "./components/ConsoleShell";
 import { SetupView } from "./views/SetupView";
 import { SignInView, safeSignInNext } from "./views/SignInView";
-import { HomeView } from "./views/HomeView";
 import { DataExplorerView } from "./views/DataExplorerView";
 import { CollectionView } from "./views/CollectionView";
 import { RecordView } from "./views/RecordView";
-import { PeopleView } from "./views/PeopleView";
-import { PersonView } from "./views/PersonView";
-import { AppsView } from "./views/AppsView";
-import { AppDetailView } from "./views/AppDetailView";
 import { AuthorizeView } from "./views/AuthorizeView";
 import { DeviceApproveView } from "./views/DeviceApproveView";
-import { GuestView, HomeScreenView } from "./views/HomeScreenView";
 import { SettingsView } from "./views/SettingsView";
 import { FrontDoorView } from "./views/FrontDoorView";
 import { AiAgentsView } from "./views/AiAgentsView";
@@ -51,7 +45,7 @@ function takeFragment() {
 }
 
 function ConsoleRouter() {
-  const { homestead, capabilities, me, hash, navigate, refreshHomestead, refreshSession, signOut } = useHomestead();
+  const { homestead, me, hash, navigate, refreshHomestead, refreshSession, signOut } = useHomestead();
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState("");
   const [frag, setFrag] = useState<{
@@ -173,15 +167,12 @@ function ConsoleRouter() {
     );
   }
 
-  if (me.role === "member") return <HomeScreenView />;
-  if (me.role === "guest") return <GuestView />;
-
-  if (me.role !== "admin") {
+  if (!me.is_superuser && me.role !== "admin") {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-4 text-center">
-        <h1 className="text-2xl font-semibold">This is for admins</h1>
+        <h1 className="text-2xl font-semibold">Operator access required</h1>
         <p className="mt-2 max-w-md text-sm text-muted-foreground">
-          The admins of your Homestead run it from here. Your apps work as usual.
+          Sign in with a superuser account to access the Admin Console.
         </p>
         <Button className="mt-4" onClick={signOut}>
           Sign out
@@ -190,47 +181,26 @@ function ConsoleRouter() {
     );
   }
 
-  const hasApps = capabilities.features.apps;
-
-  // In Homestead edition, everyone lands on the User Home Screen at #/.
-  // In standalone Homebase edition, admins land directly in Data Explorer.
-  if (path === "/") {
-    return hasApps ? <HomeScreenView /> : <ConsoleShell><DataExplorerView /></ConsoleShell>;
-  }
-
   let content = (
     <div className="space-y-2 py-8">
       <h1 className="text-2xl font-semibold">Not found</h1>
       <p className="flex flex-wrap gap-4 text-sm text-muted-foreground">
-        <a href={hasApps ? "#/" : "#/data"} className="text-primary underline underline-offset-4">
-          {hasApps ? "Go to Home Screen" : "Go to Data Explorer"}
+        <a href="#/data" className="text-primary underline underline-offset-4">
+          Go to Data Explorer
         </a>
-        {hasApps && (
-          <a href="#/admin" className="text-primary underline underline-offset-4">
-            Go to Admin Home
-          </a>
-        )}
       </p>
     </div>
   );
 
   let m: RegExpMatchArray | null;
-  if (path === "/admin" || path === "/welcome" || path.startsWith("/welcome?")) {
-    content = hasApps ? <HomeView /> : <DataExplorerView />;
-  } else if (path === "/data") {
+  if (path === "/" || path === "/admin" || path === "/data" || path === "/welcome" || path.startsWith("/welcome?")) {
     content = <DataExplorerView />;
   } else if ((m = path.match(/^\/c\/([a-z_-]+)$/))) {
     content = <CollectionView name={m[1]} />;
   } else if ((m = path.match(/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/))) {
     content = <RecordView name={m[1]} id={m[2]} />;
-  } else if (path === "/people") {
-    content = <PeopleView />;
-  } else if (path === "/users") {
+  } else if (path === "/users" || path === "/people" || /^\/people\/([a-z0-9-]+)$/.test(path)) {
     content = <UsersAuthView />;
-  } else if ((m = path.match(/^\/people\/([a-z0-9-]+)$/))) {
-    content = <PersonView id={m[1]} />;
-  } else if (path === "/apps") {
-    content = <AppsView />;
   } else if (path === "/tokens") {
     content = <TokensView />;
   } else if (path === "/inbox") {
@@ -239,8 +209,6 @@ function ConsoleRouter() {
     content = <AccessView />;
   } else if (path === "/automation") {
     content = <AutomationView />;
-  } else if ((m = path.match(/^\/apps\/([a-z0-9-]+)$/))) {
-    content = <AppDetailView id={m[1]} />;
   } else if ((m = path.match(/^\/(?:ai|studio)(?:\?(.*))?$/))) {
     content = <AiAgentsView query={m[1]} />;
   } else if ((m = path.match(/^\/settings(?:\?(.*))?$/))) {

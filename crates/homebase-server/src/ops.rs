@@ -4,9 +4,9 @@
 use homestead_core::access::{app_allows_record_verb, RecordVerb, VisibilityFilter};
 use homestead_core::{
     Access, ActorContext, CreateProposalInput, Decision, Error, ListParams, ListResult, Principal,
-    ProposalChange, Resource, Result, Revision, Role,
+    ProposalChange, Resource, Result, Revision,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::proposals::MutationOutcome;
 use crate::Hub;
@@ -27,61 +27,8 @@ fn check_app_scope(who: &Principal, collection: &str, verb: RecordVerb) -> Resul
             }
             Ok(())
         }
-        Principal::Share { .. } => Err(Error::PermissionDenied(
-            "shared pages can't access records directly".into(),
-        )),
-        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => Ok(()),
+        Principal::Superuser { .. } | Principal::User { .. } => Ok(()),
     }
-}
-
-fn check_people_write_guard(who: &Principal, collection: &str, verb: RecordVerb) -> Result<()> {
-    if collection == "people"
-        && verb != RecordVerb::Read
-        && who.acting_role().is_some_and(|r| r != Role::Admin)
-    {
-        return Err(Error::PermissionDenied(format!(
-            "{} can't change people",
-            who.path()
-        )));
-    }
-    Ok(())
-}
-
-/// Minimal privacy projection on `people` records for `guest` callers:
-/// keeps only `display_name` in `data` and strips `email`, `phone`, `role`, `ext`, `created_by`.
-pub(crate) fn project_guest_person(who: &Principal, mut res: Resource) -> Resource {
-    if res.collection == "people" && who.acting_role() == Some(Role::Guest) {
-        let mut minimal = Map::new();
-        if let Some(name) = res.data.remove("display_name") {
-            minimal.insert("display_name".into(), name);
-        }
-        res.data = minimal;
-        res.created_by = None;
-    }
-    res
-}
-
-/// Strips sensitive fields on a `people` JSON snapshot for `guest` callers.
-pub(crate) fn project_guest_person_snapshot(who: &Principal, mut snap: Value) -> Value {
-    if who.acting_role() != Some(Role::Guest) {
-        return snap;
-    }
-    if let Some(obj) = snap.as_object_mut() {
-        obj.retain(|k, _| {
-            matches!(
-                k.as_str(),
-                "path"
-                    | "id"
-                    | "owner"
-                    | "display_name"
-                    | "create_time"
-                    | "update_time"
-                    | "delete_time"
-                    | "etag"
-            )
-        });
-    }
-    snap
 }
 
 fn access_to_verb(access: Access) -> RecordVerb {
@@ -125,7 +72,6 @@ fn visible_raw_decision(
     input: Option<&Value>,
 ) -> Result<(Resource, Decision)> {
     check_app_scope(who, collection, RecordVerb::Read)?;
-    check_people_write_guard(who, collection, verb)?;
     let res = hub.store.get(collection, id)?;
     let read_decision = hub.store.evaluate_record_policy(
         who,
@@ -195,23 +141,21 @@ pub fn visible_with_version(
         let redacted = hub
             .store
             .redact_resource_for_actor(who, None, collection, &raw)?;
-        return Ok(project_guest_person(who, redacted));
+        return Ok(redacted);
     }
-    Ok(project_guest_person(who, raw))
+    Ok(raw)
 }
 
-/// Counts what apps and guests read and change, for the access log.
-/// People using the Homestead themselves aren't tracked.
+/// Counts what apps and agents read and change, for the access log.
 pub fn note(hub: &Hub, who: &Principal, collection: &str, write: bool) {
     let name = match who {
         Principal::App {
             id,
-            person: Some((p, _)),
+            user: Some(u),
             ..
-        } => format!("apps/{id} for people/{p}"),
+        } => format!("apps/{id} for {}", u.path),
         Principal::App { id, .. } => format!("apps/{id}"),
-        Principal::Share { share, person } => format!("people/{person} via shares/{share}"),
-        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => return,
+        Principal::Superuser { .. } | Principal::User { .. } => return,
     };
     let _ = hub.store.log_access(&name, collection, write);
 }
@@ -237,23 +181,7 @@ pub fn list_with_version(
         .store
         .list_visibility_filter(who, collection, collection)?;
     if vis == VisibilityFilter::None {
-        if matches!(
-            who,
-            Principal::Person {
-                role: Role::Guest,
-                ..
-            } | Principal::App {
-                person: Some((_, Role::Guest)),
-                ..
-            }
-        ) {
-            return Err(Error::PermissionDenied(
-                "guests only see resources shared with them".into(),
-            ));
-        }
-        if collection != "people" {
-            hub.store.collection(collection)?;
-        }
+        hub.store.collection(collection)?;
         note(hub, who, collection, false);
         return Ok(ListResult {
             results: Vec::new(),
@@ -344,13 +272,6 @@ pub fn list_with_version(
         }
     }
 
-    if collection == "people" && who.acting_role() == Some(Role::Guest) {
-        res.results = res
-            .results
-            .into_iter()
-            .map(|r| project_guest_person(who, r))
-            .collect();
-    }
     Ok(res)
 }
 
@@ -399,7 +320,6 @@ pub async fn create_or_propose(
         .and_then(Value::as_str)
         .unwrap_or("household")
         .to_string();
-    check_people_write_guard(who, collection, RecordVerb::Create)?;
     who.check_ext(&body)?;
     let decision = hub.store.evaluate_create_policy(
         who,
@@ -497,7 +417,7 @@ pub async fn create_or_propose(
             trigger_depth: 0,
         },
     );
-    Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+    Ok(MutationOutcome::Immediate(res))
 }
 
 pub fn create_with_version_and_depth(
@@ -528,7 +448,6 @@ fn create_inner(
         .and_then(Value::as_str)
         .unwrap_or("household")
         .to_string();
-    check_people_write_guard(who, collection, RecordVerb::Create)?;
     who.check_ext(&body)?;
     let decision = hub.store.evaluate_create_policy(
         who,
@@ -566,7 +485,7 @@ fn create_inner(
             trigger_depth,
         },
     );
-    Ok(project_guest_person(who, res))
+    Ok(res)
 }
 
 fn embedding_text_for(res: &Resource) -> String {
@@ -787,7 +706,7 @@ pub async fn update_or_propose(
             trigger_depth: 0,
         },
     );
-    Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+    Ok(MutationOutcome::Immediate(res))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -865,7 +784,7 @@ fn update_inner(
             trigger_depth,
         },
     );
-    Ok(project_guest_person(who, res))
+    Ok(res)
 }
 
 pub fn delete(
@@ -990,7 +909,7 @@ pub async fn delete_or_propose(
             trigger_depth: 0,
         },
     );
-    Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+    Ok(MutationOutcome::Immediate(res))
 }
 
 pub fn undelete_or_propose(
@@ -1038,7 +957,7 @@ pub fn undelete_or_propose(
                     trigger_depth: 0,
                 },
             );
-            Ok(MutationOutcome::Immediate(project_guest_person(who, res)))
+            Ok(MutationOutcome::Immediate(res))
         }
         Decision::RequireProposal { reason } => {
             let actor = match actor_override {
@@ -1139,7 +1058,7 @@ fn delete_inner(
             trigger_depth,
         },
     );
-    Ok(project_guest_person(who, res))
+    Ok(res)
 }
 
 pub fn undelete(
@@ -1196,7 +1115,7 @@ pub fn undelete_with_version_and_depth(
             trigger_depth,
         },
     );
-    Ok(project_guest_person(who, res))
+    Ok(res)
 }
 
 pub fn revisions_with_version(
@@ -1210,9 +1129,6 @@ pub fn revisions_with_version(
     note(hub, who, collection, false);
     let mut revisions = hub.store.revisions(collection, id)?;
     for rev in &mut revisions {
-        if collection == "people" && who.acting_role() == Some(Role::Guest) {
-            rev.snapshot = project_guest_person_snapshot(who, rev.snapshot.clone());
-        }
         hub.store
             .redact_snapshot_for_actor(who, collection, &mut rev.snapshot)?;
     }
@@ -1226,9 +1142,6 @@ fn link_record_decision(
     collection: &str,
     record: Option<&Resource>,
 ) -> Result<Decision> {
-    if check_people_write_guard(who, collection, RecordVerb::Update).is_err() {
-        return Ok(Decision::deny("cannot change people"));
-    }
     match record {
         Some(rec) => {
             let upd = hub.store.evaluate_record_policy(
@@ -1262,7 +1175,7 @@ fn link_record_decision(
                     who,
                     Principal::App {
                         scopes,
-                        person: None,
+                        user: None,
                         ..
                     } if app_allows_record_verb(scopes, collection, RecordVerb::Update)
                         || app_allows_record_verb(scopes, collection, RecordVerb::Extend)
@@ -1442,9 +1355,6 @@ fn can_mutate_link_record(
     collection: &str,
     record: Option<&Resource>,
 ) -> Result<bool> {
-    if check_people_write_guard(who, collection, RecordVerb::Update).is_err() {
-        return Ok(false);
-    }
     match record {
         Some(rec) => Ok(hub.store.authorize_record(
             who,
@@ -1464,7 +1374,7 @@ fn can_mutate_link_record(
                 who,
                 Principal::App {
                     scopes,
-                    person: None,
+                    user: None,
                     ..
                 } if app_allows_record_verb(scopes, collection, RecordVerb::Update)
                     || app_allows_record_verb(scopes, collection, RecordVerb::Extend)

@@ -15,7 +15,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::auth::{Access, Principal, Role};
+use crate::auth::{Access, Principal};
 use crate::blob::Blob;
 use crate::grants::{
     evaluate_grants_for_resource_conn, grant_eval_to_decision, has_allow_grant_for_conn,
@@ -111,14 +111,6 @@ pub fn app_allows_blob(scopes: &[String], access: Access) -> bool {
     scope_decision_for_blob(scopes, access).is_allow()
 }
 
-fn role_allows_record(role: Role, target_collection: &str, verb: RecordVerb) -> bool {
-    match role {
-        Role::Admin => true,
-        Role::Member => target_collection != "people" || verb == RecordVerb::Read,
-        Role::Guest => false,
-    }
-}
-
 /// Outer coarse capability decision (apps are strictly bounded by their declared scopes;
 /// shared pages have no direct API access).
 fn coarse_capability_decision(
@@ -127,33 +119,30 @@ fn coarse_capability_decision(
     verb: RecordVerb,
 ) -> Decision {
     match who {
-        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {
-            Decision::Allow
-        }
+        Principal::Superuser { .. } | Principal::User { .. } => Decision::Allow,
         Principal::App { scopes, .. } => {
             scope_decision_for_record(scopes, app_scope_collection, verb)
         }
-        Principal::Share { .. } => {
-            Decision::deny("shared pages can't access records directly")
-        }
     }
 }
 
-/// Default household role check (for when no explicit `allow` policy or grant overrides it).
+/// Default role check (for when no explicit `allow` policy or grant overrides it).
 fn baseline_role_allows(who: &Principal, target_collection: &str, verb: RecordVerb) -> bool {
     match who {
         Principal::Superuser { .. } => true,
-        Principal::User { .. } => target_collection != "people" || verb == RecordVerb::Read,
-        Principal::Person { role, .. } => role_allows_record(*role, target_collection, verb),
-        Principal::App { person: Some((_, role)), .. } => {
-            role_allows_record(*role, target_collection, verb)
+        Principal::User { .. } => target_collection != "users" || verb == RecordVerb::Read,
+        Principal::App { user: Some(u), .. } => {
+            if u.is_superuser {
+                true
+            } else {
+                target_collection != "users" || verb == RecordVerb::Read
+            }
         }
-        Principal::App { person: None, .. } => true,
-        Principal::Share { .. } => false,
+        Principal::App { user: None, .. } => true,
     }
 }
 
-/// Default household owner visibility (admin sees all; others see `can_see_owner` OR group/principal match).
+/// Default owner visibility (superuser sees all; others see `can_see_owner` OR group/principal match).
 fn baseline_owner_visible(who: &Principal, actor: &ActorContext, owner: &str) -> bool {
     who.can_see_owner(owner) || owners_match(owner, &actor.principal, &actor.groups)
 }
@@ -161,34 +150,12 @@ fn baseline_owner_visible(who: &Principal, actor: &ActorContext, owner: &str) ->
 fn principal_blob_decision(who: &Principal, access: Access) -> Decision {
     match who {
         Principal::Superuser { .. } | Principal::User { .. } => Decision::Allow,
-        Principal::Person { role, .. } => {
-            if matches!(role, Role::Admin | Role::Member) {
-                Decision::Allow
-            } else {
-                Decision::deny("guests can't access blobs directly")
-            }
-        }
-        Principal::App { scopes, person, .. } => {
-            if let Some((_, role)) = person {
-                if !matches!(role, Role::Admin | Role::Member) {
-                    return Decision::deny("guests can't access blobs directly");
-                }
-            }
-            scope_decision_for_blob(scopes, access)
-        }
-        Principal::Share { .. } => Decision::deny("shared pages can't access blobs directly"),
+        Principal::App { scopes, .. } => scope_decision_for_blob(scopes, access),
     }
 }
 
 fn pushdown_owner_list(who: &Principal, actor: &ActorContext) -> Option<Vec<String>> {
-    if matches!(
-        who,
-        Principal::Superuser { .. }
-            | Principal::Person {
-                role: Role::Admin,
-                ..
-            }
-    ) {
+    if matches!(who, Principal::Superuser { .. }) {
         return None;
     }
     let mut set: BTreeSet<String> = BTreeSet::new();
@@ -922,30 +889,17 @@ impl Store {
     /// Evaluates the tri-state policy for schema reads or mutations (`schema:read|propose|write`).
     pub fn evaluate_schema_policy(&self, who: &Principal, write: bool) -> Decision {
         match who {
-            Principal::Superuser { .. }
-            | Principal::Person {
-                role: Role::Admin, ..
-            } => Decision::Allow,
-            Principal::User { .. }
-            | Principal::Person {
-                role: Role::Member, ..
-            } => {
+            Principal::Superuser { .. } => Decision::Allow,
+            Principal::User { .. } => {
                 if write {
-                    Decision::deny("only admins can modify schemas")
+                    Decision::deny("only superusers can modify schemas")
                 } else {
                     Decision::Allow
                 }
             }
-            Principal::Person {
-                role: Role::Guest, ..
-            }
-            | Principal::Share { .. } => Decision::deny("guests cannot access schemas"),
-            Principal::App { scopes, person, .. } => {
-                if matches!(person, Some((_, Role::Guest))) {
-                    return Decision::deny("guests cannot access schemas");
-                }
-                if write && matches!(person, Some((_, Role::Member))) {
-                    return Decision::deny("only admins can modify schemas");
+            Principal::App { scopes, user, .. } => {
+                if write && user.as_ref().is_some_and(|u| !u.is_superuser) {
+                    return Decision::deny("only superusers can modify schemas");
                 }
                 scope_decision_for_schema(scopes, write)
             }
@@ -1239,14 +1193,7 @@ impl Store {
             return Ok(VisibilityFilter::All);
         }
 
-        let admin_unrestricted = matches!(
-            who,
-            Principal::Superuser { .. }
-                | Principal::Person {
-                    role: Role::Admin,
-                    ..
-                }
-        );
+        let admin_unrestricted = matches!(who, Principal::Superuser { .. });
         if actor.is_superuser && !actor.is_agent {
             return Ok(VisibilityFilter::All);
         }
@@ -1553,27 +1500,36 @@ impl Store {
                 email,
             });
         }
-        if let Some(pid) = actor_path.strip_prefix("people/") {
-            let conn = self.conn();
-            let role = crate::auth::person_role(&conn, pid)?
-                .ok_or_else(|| Error::NotFound(format!("{actor_path} not found")))?;
-            return Ok(Principal::Person {
-                id: pid.to_string(),
-                role,
-            });
-        }
         if let Some(rest) = actor_path.strip_prefix("apps/") {
-            let (app_id, person_id) = match rest.split_once('@') {
+            let (app_id, acting_path) = match rest.split_once('@') {
                 Some((a, p)) => (a, Some(p)),
                 None => (rest, None),
             };
             let app = self.app(app_id)?;
-            let person = match person_id {
-                Some(pid) => {
+            let user = match acting_path {
+                Some(acct) => {
                     let conn = self.conn();
-                    let role = crate::auth::person_role(&conn, pid)?
-                        .ok_or_else(|| Error::NotFound(format!("people/{pid} not found")))?;
-                    Some((pid.to_string(), role))
+                    if let Some(su_id) = acct.strip_prefix("superusers/") {
+                        if crate::auth_v2::superuser_email_conn(&conn, su_id)?.is_none() {
+                            return Err(Error::NotFound(format!("{acct} not found")));
+                        }
+                        Some(crate::auth::ActingUser {
+                            path: acct.to_string(),
+                            is_superuser: true,
+                        })
+                    } else if let Some(uid) = acct.strip_prefix("users/") {
+                        if crate::auth_v2::active_user_email_conn(&conn, uid)?.is_none() {
+                            return Err(Error::NotFound(format!("{acct} not found")));
+                        }
+                        Some(crate::auth::ActingUser {
+                            path: acct.to_string(),
+                            is_superuser: false,
+                        })
+                    } else {
+                        return Err(Error::invalid(format!(
+                            "delegated actor \"{acct}\" must be users/<id> or superusers/<id>"
+                        )));
+                    }
                 }
                 None => None,
             };
@@ -1590,13 +1546,13 @@ impl Store {
                 id: app.id,
                 scopes: app.scopes,
                 extensions: app.extensions,
-                person,
+                user,
                 granted,
                 cel_constraint: None,
             });
         }
         Err(Error::invalid(format!(
-            "actor \"{actor_path}\" must be people/<id>, apps/<id>, or apps/<id>@<person_id>"
+            "actor \"{actor_path}\" must be superusers/<id>, users/<id>, apps/<id>, or apps/<id>@users/<id>"
         )))
     }
 }
@@ -1616,51 +1572,41 @@ mod tests {
     #[test]
     fn role_and_app_scope_matrix() {
         let store = Store::open_in_memory().unwrap();
-        let admin = Principal::Person {
+        let admin = Principal::Superuser {
             id: "alex".into(),
-            role: Role::Admin,
+            email: "alex@example.com".into(),
         };
-        let member = Principal::Person {
+        let member = Principal::User {
             id: "sam".into(),
-            role: Role::Member,
-        };
-        let guest = Principal::Person {
-            id: "cpa".into(),
-            role: Role::Guest,
+            email: None,
         };
         let app_for_member = Principal::App {
             id: "grocery-list".into(),
             scopes: vec!["grocery_items:write".into(), "blobs:read".into()],
             extensions: vec![],
-            person: Some(("sam".into(), Role::Member)),
+            user: Some(crate::auth::ActingUser {
+                path: "users/sam".into(),
+                is_superuser: false,
+            }),
             granted: vec![],
             cel_constraint: None,
         };
 
         assert!(store
-            .authorize_create(&admin, "people", "people", "household")
+            .authorize_create(&admin, "users", "users", "household")
             .unwrap());
         assert!(!store
-            .authorize_create(&member, "people", "people", "household")
+            .authorize_create(&member, "users", "users", "household")
             .unwrap());
         assert!(store
             .authorize_create(&member, "grocery_items", "grocery_items", "household")
             .unwrap());
         assert!(store
-            .authorize_create(&member, "grocery_items", "grocery_items", "people/sam")
+            .authorize_create(&member, "grocery_items", "grocery_items", "users/sam")
             .unwrap());
         assert!(!store
-            .authorize_create(&member, "grocery_items", "grocery_items", "people/alex")
+            .authorize_create(&member, "grocery_items", "grocery_items", "superusers/alex")
             .unwrap());
-        assert!(!store
-            .authorize_create(&guest, "grocery_items", "grocery_items", "household")
-            .unwrap());
-        assert_eq!(
-            store
-                .list_visibility_filter(&guest, "documents", "documents")
-                .unwrap(),
-            VisibilityFilter::None
-        );
         assert!(store
             .authorize_create(
                 &app_for_member,

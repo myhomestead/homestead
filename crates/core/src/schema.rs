@@ -1,4 +1,4 @@
-//! Dynamic collection schemas and the sole built-in record collection (`people`).
+//! Dynamic collection schemas and the sole built-in record collection (`users`).
 //!
 //! Each collection holds one schema. A record's top level may only hold that
 //! collection's fields; anything app-specific goes under `ext.<app namespace>`.
@@ -94,7 +94,7 @@ pub enum Kind {
     Timestamp,
     /// `{"amount": 412.88, "currency_code": "USD"}`.
     Money,
-    /// A resource path into the named collection, such as `people/june`.
+    /// A resource path into the named collection, such as `users/june`.
     Reference {
         collection: String,
     },
@@ -202,7 +202,10 @@ pub fn users_collection() -> Collection {
         policy: Some(crate::policy::CollectionPolicy {
             default_posture: Some(crate::policy::DefaultPosture::OwnerAndGrants),
             read: Some(crate::policy::VerbPolicy {
-                allow: Some("actor.path == record.path || actor.is_superuser".into()),
+                allow: Some(
+                    "actor.path == record.path || actor.is_superuser || has_grant(actor, record, \"read\")"
+                        .into(),
+                ),
                 ..Default::default()
             }),
             create: Some(crate::policy::VerbPolicy {
@@ -230,87 +233,6 @@ pub const USERS_CORE_FIELDS: &[&str] = &[
     "avatar",
     "disabled",
 ];
-
-/// The Homestead household profile collection (identity, roles, passkeys,
-/// invites, and sharing).
-pub fn people_collection() -> Collection {
-    Collection {
-        name: "people".into(),
-        type_name: "person".into(),
-        id_prefix: "pe".into(),
-        description: "Household members and guests".into(),
-        fields: vec![
-            Field {
-                name: "display_name".into(),
-                kind: Kind::String,
-                required: true,
-                description: String::new(),
-            },
-            Field {
-                name: "role".into(),
-                kind: Kind::Enum {
-                    values: vec!["admin".into(), "member".into(), "guest".into()],
-                },
-                required: true,
-                description: String::new(),
-            },
-            Field {
-                name: "email".into(),
-                kind: Kind::String,
-                required: false,
-                description: String::new(),
-            },
-            Field {
-                name: "phone".into(),
-                kind: Kind::String,
-                required: false,
-                description: String::new(),
-            },
-        ],
-        policy: Some(crate::policy::CollectionPolicy {
-            default_posture: None,
-            read: None,
-            create: None,
-            update: None,
-            delete: None,
-            fields: std::collections::BTreeMap::from([
-                (
-                    "email".into(),
-                    crate::policy::FieldPolicy {
-                        read: Some(
-                            "in_group(actor, \"groups/household\") || record.path == actor.user"
-                                .into(),
-                        ),
-                        write: None,
-                        require_proposal: None,
-                    },
-                ),
-                (
-                    "phone".into(),
-                    crate::policy::FieldPolicy {
-                        read: Some(
-                            "in_group(actor, \"groups/household\") || record.path == actor.user"
-                                .into(),
-                        ),
-                        write: None,
-                        require_proposal: None,
-                    },
-                ),
-                (
-                    "role".into(),
-                    crate::policy::FieldPolicy {
-                        read: Some(
-                            "in_group(actor, \"groups/household\") || record.path == actor.user"
-                                .into(),
-                        ),
-                        write: None,
-                        require_proposal: None,
-                    },
-                ),
-            ]),
-        }),
-    }
-}
 
 /// Checks AEP-122 snake_case identifier syntax: 1..=48 lowercase ASCII
 /// letters, digits, or underscores, starting with a lowercase ASCII letter.
@@ -340,9 +262,9 @@ pub fn validate_collection_name(name: &str) -> Result<()> {
 }
 
 /// True if `name` is a valid record collection name for scopes or triggers:
-/// either built-in `"people"` or a valid non-reserved custom collection name.
+/// either built-in `"users"` or a valid non-reserved custom collection name.
 pub fn is_valid_collection_ref(name: &str) -> bool {
-    name == "people" || validate_collection_name(name).is_ok()
+    name == "users" || validate_collection_name(name).is_ok()
 }
 
 /// Derives a valid 2-letter lowercase ASCII `id_prefix` from a collection name.
@@ -507,20 +429,20 @@ pub fn reference_targets(coll: &Collection) -> Vec<&str> {
 /// Validates a record or blob `owner` value.
 ///
 /// Accepts `"household"` (alias for `"groups/household"`), `"users/{id}"`,
-/// `"superusers/{id}"`, `"people/{id}"`, `"groups/{id}"`, or `"apps/{id}"`.
+/// `"superusers/{id}"`, `"groups/{id}"`, or `"apps/{id}"`.
 pub fn validate_owner(owner: &str) -> Result<()> {
     if owner == "household" {
         return Ok(());
     }
     if let Some((prefix, id)) = owner.split_once('/') {
-        if matches!(prefix, "users" | "superusers" | "people" | "groups" | "apps")
+        if matches!(prefix, "users" | "superusers" | "groups" | "apps")
             && ids::validate(id).is_ok()
         {
             return Ok(());
         }
     }
     Err(Error::invalid(format!(
-        "owner \"{owner}\" must be \"household\", \"users/{{id}}\", \"people/{{id}}\", \"groups/{{id}}\", or \"apps/{{id}}\""
+        "owner \"{owner}\" must be \"household\", \"users/{{id}}\", \"superusers/{{id}}\", \"groups/{{id}}\", or \"apps/{{id}}\""
     )))
 }
 
@@ -727,7 +649,7 @@ pub(crate) mod test_schemas {
                 ),
                 f("capture_time", Kind::Timestamp, false),
                 f("caption", Kind::String, false),
-                f("people", ref_array("people"), false),
+                f("people", ref_array("users"), false),
                 f(
                     "place",
                     Kind::Reference {
@@ -757,7 +679,7 @@ pub(crate) mod test_schemas {
                     },
                     false,
                 ),
-                f("attendees", ref_array("people"), false),
+                f("attendees", ref_array("users"), false),
             ],
             policy: None,
         }
@@ -815,7 +737,7 @@ pub(crate) mod test_schemas {
                 f("done", Kind::Bool, false),
                 f("due_time", Kind::Timestamp, false),
                 f("complete_time", Kind::Timestamp, false),
-                f("assignees", ref_array("people"), false),
+                f("assignees", ref_array("users"), false),
                 f("notes", Kind::String, false),
             ],
             policy: None,
@@ -876,21 +798,6 @@ pub(crate) mod test_schemas {
             store.register_collections(&specs, "test").unwrap();
         }
     }
-
-    pub(crate) fn register_all(store: &Store) {
-        register(
-            store,
-            &[
-                "places",
-                "events",
-                "receipts",
-                "transactions",
-                "photos",
-                "tasks",
-                "documents",
-            ],
-        );
-    }
 }
 
 #[cfg(test)]
@@ -905,13 +812,16 @@ mod tests {
     }
 
     #[test]
-    fn fresh_schema_only_has_people_builtin() {
-        let p = people_collection();
-        assert_eq!(p.name, "people");
-        assert_eq!(p.type_name, "person");
-        assert_eq!(p.id_prefix, "pe");
-        let names: Vec<&str> = p.fields.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["display_name", "role", "email", "phone"]);
+    fn fresh_schema_only_has_users_builtin() {
+        let u = users_collection();
+        assert_eq!(u.name, "users");
+        assert_eq!(u.type_name, "user");
+        assert_eq!(u.id_prefix, "us");
+        let names: Vec<&str> = u.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["email", "email_verified", "display_name", "avatar", "disabled"]
+        );
     }
 
     #[test]
@@ -951,7 +861,7 @@ mod tests {
             "total": {"amount": "412.88", "currency_code": "USD"}
         }))
         .is_err());
-        let mut photo = json!({"blob": "blobs/b1", "people": ["people/june", "receipts/x"]})
+        let mut photo = json!({"blob": "blobs/b1", "people": ["users/june", "receipts/x"]})
             .as_object()
             .unwrap()
             .clone();
@@ -961,14 +871,15 @@ mod tests {
     #[test]
     fn owners() {
         validate_owner("household").unwrap();
-        validate_owner("people/june").unwrap();
+        validate_owner("users/june").unwrap();
+        validate_owner("superusers/alex").unwrap();
         validate_owner("groups/household").unwrap();
         validate_owner("apps/invoice-bot").unwrap();
         assert!(validate_owner("june").is_err());
         assert!(validate_owner("unknown/foo").is_err());
-        assert!(owners_match("household", "people/alex", &["groups/household".into()]));
-        assert!(owners_match("people/alex", "people/alex", &[]));
-        assert!(!owners_match("people/sam", "people/alex", &["groups/household".into()]));
+        assert!(owners_match("household", "users/alex", &["groups/household".into()]));
+        assert!(owners_match("users/alex", "users/alex", &[]));
+        assert!(!owners_match("users/sam", "users/alex", &["groups/household".into()]));
     }
 
     #[test]
@@ -1009,7 +920,7 @@ mod tests {
                 "service scope {service} must not be a valid collection ref"
             );
         }
-        assert!(is_valid_collection_ref("people"));
+        assert!(is_valid_collection_ref("users"));
         assert!(is_valid_collection_ref("recipes"));
         assert!(!is_valid_collection_ref("blobs"));
         assert!(!is_valid_collection_ref("apps"));
@@ -1041,7 +952,7 @@ mod tests {
             );
         }
 
-        for good_target in ["people", "blobs", "recipes"] {
+        for good_target in ["users", "blobs", "recipes"] {
             let spec = Collection {
                 name: "notes".into(),
                 type_name: "note".into(),
@@ -1247,7 +1158,7 @@ mod tests {
                     "fields": [
                         {"name": "cooked_time", "kind": "timestamp", "required": true},
                         {"name": "cost", "kind": "money"},
-                        {"name": "chef", "kind": "reference", "collection": "people"},
+                        {"name": "chef", "kind": "reference", "collection": "users"},
                         {"name": "notes", "kind": "string"}
                     ]
                 },
@@ -1267,14 +1178,14 @@ mod tests {
         .unwrap();
         let spec = normalize_collection_spec(&spec).unwrap();
         assert_eq!(spec.id_prefix, "re");
-        assert_eq!(reference_targets(&spec), vec!["people"]);
+        assert_eq!(reference_targets(&spec), vec!["users"]);
 
         let mut data = json!({
             "title": "Chili",
             "meta": {
                 "cooked_time": "2026-10-09T10:30:00-07:00",
                 "cost": {"amount": 18.5, "currency_code": "USD"},
-                "chef": "people/june",
+                "chef": "users/june",
                 "notes": null
             },
             "ingredients": [

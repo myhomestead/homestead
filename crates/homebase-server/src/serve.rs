@@ -17,16 +17,10 @@ pub struct Running {
     pub local: String,
     /// Home Wi-Fi `.local` address, when listening on the local network.
     pub lan_origin: Option<String>,
-    /// Installed apps with pages: `(id, display_name, launch_url)`.
-    pub apps: Vec<(String, String, String)>,
-    /// Set until the Homestead is set up.
+    /// Set until the first superuser is created.
     pub setup_code: Option<String>,
-    /// Signs an admin in from this computer (`POST /v1/sessions:localSignIn`).
+    /// Signs a superuser in from this computer (`POST /v1/sessions:localSignIn`).
     pub local_key: String,
-    /// Active Homestead workspace root folder (default `~/homestead`).
-    pub workspace_dir: std::path::PathBuf,
-    /// Active folder holding live on-disk installed apps (`<workspace>/apps`).
-    pub apps_dir: std::path::PathBuf,
 }
 
 impl Running {
@@ -95,16 +89,10 @@ async fn start_with_options(
     db: &str,
     listener: tokio::net::TcpListener,
     origin: &str,
-    default_apps_dir: Option<std::path::PathBuf>,
+    _default_apps_dir: Option<std::path::PathBuf>,
     on_hub_init: Option<HubInitHook>,
 ) -> Result<Running, String> {
-    let store = match default_apps_dir {
-        Some(dir) => Store::open_with_apps_dir(db, dir),
-        None => Store::open(db),
-    }
-    .map_err(|e| format!("could not open {db}: {e}"))?;
-    let workspace_dir = store.workspace_dir();
-    let apps_dir = store.apps_dir();
+    let store = Store::open(db).map_err(|e| format!("could not open {db}: {e}"))?;
     let needs_setup = store.needs_setup().unwrap_or(true);
     let local_key = crate::local_key_for(db)
         .map_err(|e| format!("could not write the local sign-in key: {e}"))?;
@@ -155,9 +143,6 @@ async fn start_with_options(
     if let Some(init) = on_hub_init {
         init(&hub);
     }
-    if hub.has_apps() {
-        crate::pages::refresh_all_app_ide_files(&hub);
-    }
     if !addr.ip().is_loopback() {
         if let Some(ip) = crate::lan::local_ipv4() {
             hub.set_lan_info(ip, addr.port());
@@ -171,25 +156,6 @@ async fn start_with_options(
         hub.apply_front_door()?;
     }
     let lan_origin = hub.lan_origin();
-    let apps = hub
-        .store
-        .apps()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|a| {
-            let has_pages = hub
-                .store
-                .manifest(&a.id)
-                .ok()
-                .flatten()
-                .and_then(|m| m.pages)
-                .is_some();
-            has_pages.then(|| {
-                let url = format!("{}/", hub.app_origin(&a.id));
-                (a.id, a.display_name, url)
-            })
-        })
-        .collect();
     let app = router.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -200,12 +166,9 @@ async fn start_with_options(
         addr,
         local,
         lan_origin,
-        apps,
         origin,
         setup_code,
         local_key,
-        workspace_dir,
-        apps_dir,
     })
 }
 

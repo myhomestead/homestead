@@ -56,7 +56,7 @@ function parseInitialFields(coll?: CollectionType | null): DraftField[] {
     if (kind === "enum" && Array.isArray(f.values)) {
       extra = f.values.join(", ");
     } else if (kind === "reference") {
-      extra = String(f.collection || "people");
+      extra = String(f.collection || "users");
     }
     return {
       name: String(f.name || ""),
@@ -241,7 +241,7 @@ export function CollectionSchemaDialog({
             .map((v) => v.trim())
             .filter(Boolean);
         } else if (f.kind === "reference") {
-          out.collection = f.extra.trim() || "people";
+          out.collection = f.extra.trim() || "users";
         }
         return out;
       });
@@ -425,7 +425,7 @@ export function CollectionSchemaDialog({
                         placeholder={
                           f.kind === "enum"
                             ? "Comma-separated values: draft, published"
-                            : "Target collection: people or blobs"
+                            : "Target collection: users or blobs"
                         }
                         value={f.extra}
                         onChange={(e) =>

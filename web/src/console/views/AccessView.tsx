@@ -72,14 +72,14 @@ interface ExplainResult {
   trace: ExplainStep[];
 }
 
-const BUILTIN_GROUPS = new Set(["admins", "members", "household", "guests"]);
+const BUILTIN_GROUPS = new Set(["admins"]);
 
 export function AccessView() {
   const { types } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [groups, setGroups] = useState<GroupItem[]>([]);
   const [grants, setGrants] = useState<GrantItem[]>([]);
-  const [people, setPeople] = useState<any[]>([]);
+  const [users, setUsers] = useState<any[]>([]);
   const [apps, setApps] = useState<any[]>([]);
 
   // Create group state
@@ -111,10 +111,11 @@ export function AccessView() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [gRes, grRes, pRes, aRes] = await Promise.all([
+      const [gRes, grRes, uRes, suRes, aRes] = await Promise.all([
         api<any>("GET", "groups").catch(() => ({ results: [] })),
         api<any>("GET", "grants").catch(() => ({ results: [] })),
-        api<any>("GET", "people").catch(() => ({ results: [] })),
+        api<any>("GET", "users?max_page_size=200").catch(() => ({ results: [] })),
+        api<any>("GET", "superusers").catch(() => ({ results: [] })),
         api<any>("GET", "apps").catch(() => ({ results: [] })),
       ]);
       const baseGroups: GroupItem[] = gRes?.results || [];
@@ -126,12 +127,12 @@ export function AccessView() {
       );
       setGroups(detailed);
       setGrants(grRes?.results || []);
-      const peopleList = pRes?.results || [];
+      const accountsList = [...(suRes?.results || []), ...(uRes?.results || [])];
       const appsList = aRes?.results || [];
-      setPeople(peopleList);
+      setUsers(accountsList);
       setApps(appsList);
-      setSimActor((prev) => prev || peopleList[0]?.path || appsList[0]?.path || "");
-      setSimResource((prev) => prev || (peopleList[0]?.path ? peopleList[0].path : types[0]?.name || ""));
+      setSimActor((prev) => prev || accountsList[0]?.path || appsList[0]?.path || "");
+      setSimResource((prev) => prev || (accountsList[0]?.path ? accountsList[0].path : types[0]?.name || ""));
     } finally {
       setLoading(false);
     }
@@ -163,7 +164,7 @@ export function AccessView() {
   const handleAddMember = async (groupId: string) => {
     const member = memberSubject.trim();
     if (!member) {
-      toast.error("Enter a subject such as people/sam, apps/helper, or groups/admins");
+      toast.error("Enter a subject such as users/sam, apps/helper, or groups/admins");
       return;
     }
     try {
@@ -273,12 +274,12 @@ export function AccessView() {
   };
 
   const actorOptions = [
-    ...people.map((p) => ({ value: p.path, label: `${p.display_name || p.id} (${p.path})` })),
+    ...users.map((p) => ({ value: p.path, label: `${p.display_name || p.email || p.id} (${p.path})` })),
     ...apps.map((a) => ({ value: a.path, label: `${a.display_name || a.id} (${a.path})` })),
   ];
 
   const subjectSuggestions = [
-    ...people.map((p) => p.path),
+    ...users.map((p) => p.path),
     ...groups.map((g) => g.path),
     ...apps.map((a) => a.path),
     "*",
@@ -319,7 +320,7 @@ export function AccessView() {
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Create a group</CardTitle>
                 <CardDescription>
-                  Groups bundle people, apps/agents, or nested groups for ownership and CEL rules.
+                  Groups bundle users, superusers, apps/agents, or nested groups for ownership and CEL rules.
                 </CardDescription>
               </CardHeader>
               <CardContent className="grid gap-3 sm:grid-cols-4">
@@ -414,7 +415,7 @@ export function AccessView() {
                       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 p-2.5">
                         <Input
                           list="subject-suggestions"
-                          placeholder="people/sam, apps/bot, or groups/..."
+                          placeholder="users/sam, apps/bot, or groups/..."
                           value={memberSubject}
                           onChange={(e) => setMemberSubject(e.target.value)}
                           className="h-8 flex-1 min-w-40 font-mono text-xs"
@@ -514,7 +515,7 @@ export function AccessView() {
                     <Input
                       id="gr-subject"
                       list="subject-suggestions"
-                      placeholder="people/sam, groups/kids, or *"
+                      placeholder="users/sam, groups/kids, or *"
                       value={grantSubject}
                       onChange={(e) => setGrantSubject(e.target.value)}
                       className="h-9 font-mono text-xs"
@@ -676,7 +677,7 @@ export function AccessView() {
                     <Input
                       id="sim-actor"
                       list="actor-suggestions"
-                      placeholder="people/sam or apps/claude"
+                      placeholder="users/sam or apps/claude"
                       value={simActor}
                       onChange={(e) => setSimActor(e.target.value)}
                       className="h-9 font-mono text-xs"
@@ -719,7 +720,7 @@ export function AccessView() {
                     </Label>
                     <Input
                       id="sim-input"
-                      placeholder='{"owner": "people/sam", "status": "approved"}'
+                      placeholder='{"owner": "users/sam", "status": "approved"}'
                       value={simInput}
                       onChange={(e) => setSimInput(e.target.value)}
                       className="h-9 font-mono text-xs"

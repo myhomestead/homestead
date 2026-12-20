@@ -424,25 +424,6 @@ fn authenticate_mcp(
         }
         Err(e) => return Err(Box::new(e.into_response())),
     };
-    if matches!(
-        who,
-        Principal::Share { .. }
-            | Principal::Person {
-                role: homestead_core::Role::Guest,
-                ..
-            }
-            | Principal::App {
-                person: Some((_, homestead_core::Role::Guest)),
-                ..
-            }
-    ) {
-        return Err(Box::new(
-            crate::ApiError(Error::PermissionDenied(
-                "guests cannot use the MCP endpoint".into(),
-            ))
-            .into_response(),
-        ));
-    }
     Ok(who)
 }
 
@@ -749,14 +730,7 @@ fn mcp_notifications_for_row(
             .and_then(|m| m.get("actor"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let is_admin = matches!(
-            who,
-            Principal::Superuser { .. }
-                | Principal::Person {
-                    role: homestead_core::Role::Admin,
-                    ..
-                }
-        );
+        let is_admin = matches!(who, Principal::Superuser { .. });
         if !is_admin && who.path() != op_actor {
             return Ok(out);
         }
@@ -1616,8 +1590,6 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                         who.path()
                     )));
                 }
-            } else if matches!(who, Principal::Person { role: homestead_core::Role::Guest, .. } | Principal::Share { .. }) {
-                return Err(Error::PermissionDenied("guests cannot list groups".into()));
             }
             let results = hub.store.list_groups()?;
             Ok(json!({ "results": results }))
@@ -1904,11 +1876,7 @@ fn read_resource_dynamic(
             if !readable {
                 return Err(format!("no resource {uri}"));
             }
-            let mut out = if coll == "people" {
-                ops::project_guest_person_snapshot(who, raw)
-            } else {
-                raw
-            };
+            let mut out = raw;
             hub.store
                 .redact_snapshot_with_actor(&actor, &coll, &mut out)
                 .map_err(|e| e.to_string())?;

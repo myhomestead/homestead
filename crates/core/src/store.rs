@@ -184,13 +184,6 @@ pub struct Store {
     conn: Mutex<Connection>,
     /// Folder holding uploaded files, by content hash.
     pub(crate) blob_dir: std::path::PathBuf,
-    /// Fallback folder for on-disk apps when no custom `apps_dir` setting is saved.
-    pub(crate) default_apps_dir: std::path::PathBuf,
-    /// Active folder holding live on-disk installed apps and Agent Skills.
-    pub(crate) apps_dir: Mutex<std::path::PathBuf>,
-    /// True for `open_in_memory()` (tests and sandboxes): skips root skill scaffolding
-    /// unless explicitly requested so temporary sandboxes stay lightweight.
-    pub(crate) ephemeral_apps: bool,
     /// Optional local `0o600` sidecar file (`<db>.ai-secrets`) holding cloud AI
     /// API keys and ChatGPT OAuth tokens strictly outside SQLite and `blob_dir`.
     pub(crate) ai_secret_path: Option<std::path::PathBuf>,
@@ -232,9 +225,6 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::auth_v2::SCHEMA)?;
     conn.execute_batch(crate::oauth_providers::SCHEMA)?;
     conn.execute_batch(crate::blob::SCHEMA)?;
-    conn.execute_batch(crate::app::SCHEMA)?;
-    conn.execute_batch(crate::app::RUNS_SCHEMA)?;
-    conn.execute_batch(crate::share::SCHEMA)?;
     conn.execute_batch(crate::ai::SCHEMA)?;
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
@@ -264,84 +254,46 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     ] {
         add_column(conn, table, column, decl)?;
     }
-    crate::groups::backfill_people_groups_conn(conn)?;
+    crate::groups::ensure_builtin_groups_conn(conn)?;
     crate::search::backfill_if_empty_conn(conn)?;
     Ok(())
 }
 
 impl Store {
     /// Opens the database at `path`. Uploaded files go in a `<path>.files`
-    /// folder beside it, local AI secrets go in `<path>.ai-secrets`, and
-    /// installed apps default to `<path>.apps` unless overridden by the
-    /// persisted `apps_dir` setting.
+    /// folder beside it, and local AI secrets go in `<path>.ai-secrets`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let mut apps = path.as_os_str().to_owned();
-        apps.push(".apps");
-        Self::open_with_apps_dir(path, std::path::PathBuf::from(apps))
-    }
-
-    /// Opens the database at `path` with a custom default Apps folder (used by
-    /// `homestead-hub` to default to a visible folder like `~/homestead`
-    /// unless the user has configured a different `apps_dir` setting).
-    pub fn open_with_apps_dir(
-        path: impl AsRef<Path>,
-        default_apps_dir: std::path::PathBuf,
-    ) -> Result<Self> {
         let path = path.as_ref();
         let mut dir = path.as_os_str().to_owned();
         dir.push(".files");
         let mut secret = path.as_os_str().to_owned();
         secret.push(".ai-secrets");
-        Self::init(
-            Connection::open(path)?,
-            dir.into(),
-            default_apps_dir,
-            false,
-            Some(secret.into()),
-        )
+        Self::init(Connection::open(path)?, dir.into(), Some(secret.into()))
     }
 
-    /// An in-memory database, with files and apps in fresh temporary folders.
+    /// An in-memory database, with uploaded blobs in a fresh temporary folder.
     pub fn open_in_memory() -> Result<Self> {
         let id = ids::random(12);
         let dir = std::env::temp_dir().join(format!("homestead-{id}"));
-        let apps = std::env::temp_dir().join(format!("homestead-apps-{id}"));
-        Self::init(Connection::open_in_memory()?, dir, apps, true, None)
+        Self::init(Connection::open_in_memory()?, dir, None)
     }
 
     fn init(
         conn: Connection,
         blob_dir: std::path::PathBuf,
-        default_apps_dir: std::path::PathBuf,
-        ephemeral_apps: bool,
         ai_secret_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         std::fs::create_dir_all(&blob_dir)
             .map_err(|e| Error::Internal(format!("can't create {}: {e}", blob_dir.display())))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         ensure_schema(&conn)?;
-        let saved_apps_dir: Option<String> = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                [crate::app_disk::APPS_DIR_SETTING],
-                |r| r.get(0),
-            )
-            .optional()?
-            .filter(|s: &String| !s.trim().is_empty());
-        let active_apps_dir = saved_apps_dir
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| default_apps_dir.clone());
         let initial_secrets = ai_secret_path
             .as_deref()
             .map(crate::ai::read_secrets_file)
             .unwrap_or_default();
-        let store = Store {
+        Ok(Store {
             conn: Mutex::new(conn),
             blob_dir,
-            default_apps_dir,
-            apps_dir: Mutex::new(active_apps_dir),
-            ephemeral_apps,
             ai_secret_path,
             ai_secrets: Mutex::new(initial_secrets),
             group_cache: Mutex::new(HashMap::new()),
@@ -349,138 +301,7 @@ impl Store {
             change_observer: Mutex::new(None),
             schema_observer: Mutex::new(None),
             outbox_observer: Mutex::new(None),
-        };
-        if !ephemeral_apps {
-            store.ensure_apps_on_disk()?;
-        }
-        Ok(store)
-    }
-
-    /// Active Homestead workspace root folder (default `~/homestead`), holding
-    /// `apps/`, `data/`, `README.md`, `AGENTS.md`, `.gitignore`, `.mcp.json`,
-    /// `.homestead/`, and Agent Skills.
-    pub fn workspace_dir(&self) -> std::path::PathBuf {
-        self.apps_dir.lock().expect("apps_dir lock").clone()
-    }
-
-    /// Default Homestead workspace folder used when no custom setting is saved.
-    pub fn default_workspace_dir(&self) -> std::path::PathBuf {
-        self.default_apps_dir.clone()
-    }
-
-    /// Active folder holding live on-disk installed apps (`<workspace>/apps`).
-    pub fn apps_dir(&self) -> std::path::PathBuf {
-        self.workspace_dir().join("apps")
-    }
-
-    /// Default Apps folder used when no custom setting is saved (`<default>/apps`).
-    pub fn default_apps_dir(&self) -> std::path::PathBuf {
-        self.default_apps_dir.join("apps")
-    }
-
-    /// Live on-disk directory for a single installed app (`<workspace>/apps/<id>`).
-    pub fn app_dir(&self, app_id: &str) -> std::path::PathBuf {
-        self.apps_dir().join(app_id)
-    }
-
-    /// Whether this store is an in-memory sandbox/test store.
-    pub fn is_ephemeral_apps(&self) -> bool {
-        self.ephemeral_apps
-    }
-
-    /// Ensures the Homestead workspace root has `apps/`, `data/`, `README.md`,
-    /// `.gitignore`, `AGENTS.md`, `CLAUDE.md`, and Agent Skills, and that every
-    /// installed app is materialized under `<workspace>/apps/<id>`.
-    pub fn ensure_apps_on_disk(&self) -> Result<()> {
-        let workspace = self.workspace_dir();
-        let apps_dir = workspace.join("apps");
-        if !self.ephemeral_apps {
-            crate::app_disk::provision_workspace(&workspace)?;
-        } else {
-            std::fs::create_dir_all(&apps_dir)
-                .map_err(|e| Error::Internal(format!("can't create {}: {e}", apps_dir.display())))?;
-        }
-        for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
-            let app_path = apps_dir.join(&app.id);
-            if !app_path.is_dir() {
-                if let Ok(files) = self.app_installed_bundle(&app.id) {
-                    if !files.is_empty() {
-                        crate::app_disk::write_bundle_to_dir(&app_path, &files)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Discovers unregistered app folders sitting in `<workspace>/apps/` that
-    /// contain a `manifest.json`.
-    pub fn discover_local_apps(&self) -> Result<Vec<crate::app_disk::DiscoveredLocalApp>> {
-        if self.ephemeral_apps {
-            return Ok(Vec::new());
-        }
-        let installed: HashSet<String> = self
-            .apps()?
-            .into_iter()
-            .filter(|a| a.version.is_some())
-            .map(|a| a.id)
-            .collect();
-        crate::app_disk::discover_local_apps(&self.apps_dir(), &installed)
-    }
-
-    /// Updates the configured Homestead workspace directory, migrating existing
-    /// installed app folders (including any live disk edits) into `<new>/apps/`
-    /// and provisioning workspace files & Agent Skills there. Passing `None` or
-    /// an empty string resets to `default_workspace_dir()`.
-    pub fn set_apps_dir(&self, new_dir: Option<&str>) -> Result<std::path::PathBuf> {
-        let raw = new_dir.map(str::trim).unwrap_or("");
-        let (target, setting_value) = if raw.is_empty() {
-            let def = self.default_apps_dir.clone();
-            std::fs::create_dir_all(&def)
-                .map_err(|e| Error::Internal(format!("can't create {}: {e}", def.display())))?;
-            (def, String::new())
-        } else {
-            let validated = crate::app_disk::validate_apps_dir(raw)?;
-            let s = validated.to_string_lossy().into_owned();
-            (validated, s)
-        };
-
-        let old_apps_dir = self.apps_dir();
-        let new_apps_dir = target.join("apps");
-        let old_canon =
-            std::fs::canonicalize(&old_apps_dir).unwrap_or_else(|_| old_apps_dir.clone());
-        let new_canon =
-            std::fs::canonicalize(&new_apps_dir).unwrap_or_else(|_| new_apps_dir.clone());
-
-        if !self.ephemeral_apps {
-            crate::app_disk::provision_workspace(&target)?;
-        } else {
-            std::fs::create_dir_all(&new_apps_dir).map_err(|e| {
-                Error::Internal(format!("can't create {}: {e}", new_apps_dir.display()))
-            })?;
-        }
-
-        if old_canon != new_canon {
-            for app in self.apps()?.into_iter().filter(|a| a.version.is_some()) {
-                let dst = new_apps_dir.join(&app.id);
-                if dst.is_dir() {
-                    // Destination already contains this app's folder; preserve user's files there.
-                    continue;
-                }
-                let src = old_apps_dir.join(&app.id);
-                if src.is_dir() {
-                    crate::app_disk::copy_dir_recursive(&src, &dst)?;
-                } else if let Ok(files) = self.app_installed_bundle(&app.id) {
-                    if !files.is_empty() {
-                        crate::app_disk::write_bundle_to_dir(&dst, &files)?;
-                    }
-                }
-            }
-        }
-
-        self.put_setting(crate::app_disk::APPS_DIR_SETTING, &setting_value)?;
-        *self.apps_dir.lock().expect("apps_dir lock") = target.clone();
-        Ok(target)
+        })
     }
 
     pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -587,15 +408,9 @@ impl Store {
         }
     }
 
-    /// Lists collections for household deployments: built-in `people` first,
-    /// followed by registered custom collections in alphabetical order.
+    /// Lists collections: built-in `users` first, followed by registered
+    /// custom collections in alphabetical order.
     pub fn collections(&self) -> Result<Vec<Collection>> {
-        self.collections_with_builtin(schema::people_collection())
-    }
-
-    /// Lists collections for standalone Homebase deployments: built-in `users`
-    /// first, followed by registered custom collections in alphabetical order.
-    pub fn collections_for_homebase(&self) -> Result<Vec<Collection>> {
         let users = {
             let conn = self.conn();
             users_collection_conn(&conn)?
@@ -617,7 +432,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Looks up a collection by name (`users`, `people`, or a registered custom collection).
+    /// Looks up a collection by name (`users` or a registered custom collection).
     pub fn collection(&self, name: &str) -> Result<Collection> {
         collection_for_conn(&self.conn(), name)
     }
@@ -629,7 +444,7 @@ impl Store {
     }
 
     /// Transactionally validates and registers a batch of custom collections.
-    /// `Kind::Reference` targets may point to `"people"`, `"blobs"`, an already
+    /// `Kind::Reference` targets may point to `"users"`, `"blobs"`, an already
     /// registered collection, or another collection in the same batch.
     pub fn register_collections(
         &self,
@@ -662,7 +477,6 @@ impl Store {
         for coll in &normalized {
             for target in schema::reference_targets(coll) {
                 let ok = target == "users"
-                    || target == "people"
                     || target == "blobs"
                     || batch_names.contains(target)
                     || collection_exists_conn(&tx, target)?;
@@ -713,11 +527,6 @@ impl Store {
     /// Updates an existing custom collection's metadata and fields (or extends built-in `users`
     /// while preserving its core auth fields).
     pub fn update_collection(&self, spec: &Collection, actor: &str) -> Result<Collection> {
-        if spec.name == "people" {
-            return Err(Error::FailedPrecondition(
-                "the built-in \"people\" collection cannot be modified".into(),
-            ));
-        }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let is_users = spec.name == "users";
@@ -752,7 +561,6 @@ impl Store {
         };
         for target in schema::reference_targets(&updated) {
             let ok = target == "users"
-                || target == "people"
                 || target == "blobs"
                 || target == updated.name
                 || collection_exists_conn(&tx, target)?;
@@ -822,11 +630,11 @@ impl Store {
         self.delete_collection_force(name, false)
     }
 
-    /// Deletes a custom collection; refuses `"people"` and `"users"` even when `force` is true,
+    /// Deletes a custom collection; refuses `"users"` even when `force` is true,
     /// refuses collections still referenced by another collection (even when `force`
     /// is true), and refuses collections with live records unless `force` is true.
     pub fn delete_collection_force(&self, name: &str, force: bool) -> Result<()> {
-        if name == "people" || name == "users" {
+        if name == "users" {
             return Err(Error::FailedPrecondition(format!(
                 "the built-in \"{name}\" collection cannot be deleted"
             )));
@@ -915,7 +723,7 @@ impl Store {
         body: Value,
         actor: &str,
     ) -> Result<Resource> {
-        let person = actor.starts_with("people/").then_some(actor);
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
         self.create_as(collection, id, body, actor, person)
     }
 
@@ -1047,9 +855,6 @@ impl Store {
         };
         tx.commit()?;
         drop(conn);
-        if res.collection == "people" {
-            self.invalidate_group_cache();
-        }
         self.notify_change_seq(seq);
         self.notify_outbox_invocations(&enqueued);
         Ok((res, enqueued))
@@ -1277,7 +1082,7 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
-        let person = actor.starts_with("people/").then_some(actor);
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
         self.update_as(collection, id, patch, if_match, actor, person)
     }
 
@@ -1339,10 +1144,6 @@ impl Store {
             .insert("owner".into(), current.owner.clone().into());
         merge::apply(&mut merged, &patch);
         let (owner, data) = split_body(&coll, merged, &current.owner)?;
-        let stays_admin = data.get("role").and_then(Value::as_str) == Some("admin");
-        if collection == "people" && is_admin(&current) && !stays_admin {
-            keep_an_admin(&tx, id)?;
-        }
 
         let updated = Resource {
             owner,
@@ -1377,9 +1178,6 @@ impl Store {
         };
         tx.commit()?;
         drop(conn);
-        if updated.collection == "people" {
-            self.invalidate_group_cache();
-        }
         self.notify_change_seq(seq);
         self.notify_outbox_invocations(&enqueued);
         Ok((updated, enqueued))
@@ -1393,7 +1191,7 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
-        let person = actor.starts_with("people/").then_some(actor);
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
         self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, true, None)
             .map(|(res, _)| res)
     }
@@ -1431,7 +1229,7 @@ impl Store {
         if_match: Option<&str>,
         actor: &str,
     ) -> Result<Resource> {
-        let person = actor.starts_with("people/").then_some(actor);
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
         self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, false, None)
             .map(|(res, _)| res)
     }
@@ -1474,9 +1272,6 @@ impl Store {
                     "not deleted"
                 }
             )));
-        }
-        if deleted && collection == "people" && is_admin(&current) {
-            keep_an_admin(&tx, id)?;
         }
         let before_snapshot = current.to_json();
         let mut data = current.data.clone();
@@ -1524,9 +1319,6 @@ impl Store {
         };
         tx.commit()?;
         drop(conn);
-        if updated.collection == "people" {
-            self.invalidate_group_cache();
-        }
         self.notify_change_seq(seq);
         self.notify_outbox_invocations(&enqueued);
         Ok((updated, enqueued))
@@ -1725,7 +1517,7 @@ impl Store {
 
             let mut plan = Vec::new();
             for (collection, id, min_seq) in affected {
-                if collection != "people" && !collection_exists_conn(&conn, &collection)? {
+                if collection != "users" && !collection_exists_conn(&conn, &collection)? {
                     continue;
                 }
                 let Some(current) = conn
@@ -1868,26 +1660,6 @@ fn diff_merge_patch(
         }
     }
     patch
-}
-
-fn is_admin(person: &Resource) -> bool {
-    person.delete_time.is_none() && person.data.get("role").and_then(Value::as_str) == Some("admin")
-}
-
-/// Refuses a change that would leave the Homestead with no admin.
-fn keep_an_admin(conn: &Connection, changing: &str) -> Result<()> {
-    let others: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM records WHERE collection = 'people' AND id <> ?1
-           AND delete_time IS NULL AND json_extract(data, '$.role') = 'admin'",
-        params![changing],
-        |r| r.get(0),
-    )?;
-    if others == 0 {
-        return Err(Error::FailedPrecondition(
-            "your Homestead needs at least one admin; make someone else an admin first".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn split_path(path: &str) -> Result<(&str, &str)> {
@@ -2090,14 +1862,6 @@ fn log_change(
     let seq = conn.last_insert_rowid();
     sync_fts_conn(conn, res)?;
     crate::search::sync_record_conn(conn, res)?;
-    if res.collection == "people" {
-        let role = if res.delete_time.is_some() {
-            None
-        } else {
-            res.data.get("role").and_then(Value::as_str)
-        };
-        crate::groups::sync_person_role_groups_conn(conn, &res.id, role)?;
-    }
     Ok(seq)
 }
 
@@ -2110,9 +1874,6 @@ pub(crate) fn users_collection_conn(conn: &Connection) -> Result<Collection> {
 }
 
 pub(crate) fn collection_for_conn(conn: &Connection, name: &str) -> Result<Collection> {
-    if name == "people" {
-        return Ok(schema::people_collection());
-    }
     if name == "users" {
         return users_collection_conn(conn);
     }
@@ -2218,10 +1979,6 @@ pub(crate) fn update_on_tx(
         .insert("owner".into(), current.owner.clone().into());
     merge::apply(&mut merged, &patch);
     let (owner, data) = split_body(&coll, merged, &current.owner)?;
-    let stays_admin = data.get("role").and_then(Value::as_str) == Some("admin");
-    if collection == "people" && is_admin(&current) && !stays_admin {
-        keep_an_admin(tx, id)?;
-    }
 
     let updated = Resource {
         owner,
@@ -2268,9 +2025,6 @@ pub(crate) fn set_deleted_on_tx(
                 "not deleted"
             }
         )));
-    }
-    if deleted && collection == "people" && is_admin(&current) {
-        keep_an_admin(tx, id)?;
     }
     let mut data = current.data.clone();
     if !deleted {
@@ -2356,7 +2110,7 @@ pub(crate) fn register_collection_on_tx(
         )));
     }
     for target in schema::reference_targets(&norm) {
-        let ok = target == "people"
+        let ok = target == "users"
             || target == "blobs"
             || target == norm.name
             || collection_exists_conn(tx, target)?;
@@ -2395,11 +2149,6 @@ pub(crate) fn register_collection_on_tx(
 }
 
 pub(crate) fn update_collection_on_tx(tx: &Connection, spec: &Collection) -> Result<Collection> {
-    if spec.name == "people" {
-        return Err(Error::FailedPrecondition(
-            "the built-in \"people\" collection cannot be modified".into(),
-        ));
-    }
     let existing = get_collection_conn(tx, &spec.name)?;
     let mut merged = spec.clone();
     if merged.id_prefix.is_empty() {
@@ -2410,7 +2159,7 @@ pub(crate) fn update_collection_on_tx(tx: &Connection, spec: &Collection) -> Res
     }
     let updated = schema::normalize_collection_spec(&merged)?;
     for target in schema::reference_targets(&updated) {
-        let ok = target == "people"
+        let ok = target == "users"
             || target == "blobs"
             || target == updated.name
             || collection_exists_conn(tx, target)?;
@@ -2448,9 +2197,9 @@ pub(crate) fn update_collection_on_tx(tx: &Connection, spec: &Collection) -> Res
 }
 
 pub(crate) fn delete_collection_on_tx(tx: &Connection, name: &str, force: bool) -> Result<()> {
-    if name == "people" {
+    if name == "users" {
         return Err(Error::FailedPrecondition(
-            "the built-in \"people\" collection cannot be deleted".into(),
+            "the built-in \"users\" collection cannot be deleted".into(),
         ));
     }
     if !collection_exists_conn(tx, name)? {
@@ -2853,21 +2602,17 @@ mod tests {
     }
 
     #[test]
-    fn the_last_admin_stays() {
+    fn the_last_superuser_stays() {
         let store = Store::open_in_memory().unwrap();
-        let admin = json!({"display_name": "Alex", "role": "admin"});
-        store
-            .create("people", Some("alex"), admin.clone(), "a")
+        let su1 = store
+            .create_superuser("alex@example.com", "password123", Some("Alex"), "setup")
             .unwrap();
-        assert!(store
-            .update("people", "alex", json!({"role": "member"}), None, "a")
-            .is_err());
-        assert!(store.delete("people", "alex", None, "a").is_err());
-        store.create("people", Some("sam"), admin, "a").unwrap();
-        store
-            .update("people", "alex", json!({"role": "member"}), None, "a")
+        assert!(store.delete_superuser(&su1.id, &su1.path).is_err());
+        let su2 = store
+            .create_superuser("sam@example.com", "password123", Some("Sam"), &su1.path)
             .unwrap();
-        assert!(store.delete("people", "sam", None, "a").is_err());
+        store.delete_superuser(&su1.id, &su2.path).unwrap();
+        assert!(store.delete_superuser(&su2.id, &su2.path).is_err());
     }
 
     #[test]
@@ -2900,12 +2645,12 @@ mod tests {
     }
 
     #[test]
-    fn fresh_store_starts_with_only_people() {
+    fn fresh_store_starts_with_only_users() {
         let store = Store::open_in_memory().unwrap();
         let colls = store.collections().unwrap();
         assert_eq!(colls.len(), 1);
-        assert_eq!(colls[0].name, "people");
-        assert!(store.collection("people").is_ok());
+        assert_eq!(colls[0].name, "users");
+        assert!(store.collection("users").is_ok());
         assert!(matches!(
             store.collection("receipts"),
             Err(Error::NotFound(_))
@@ -2924,18 +2669,18 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(
-            store.register_collection(&bad_ref, "people/alex"),
+            store.register_collection(&bad_ref, "users/alex"),
             Err(Error::InvalidArgument(_))
         ));
 
-        // Register custom `recipes` collection with nested Object, Array<Object>, Reference to people/blobs/self
+        // Register custom `recipes` collection with nested Object, Array<Object>, Reference to users/blobs/self
         let recipes_spec: Collection = serde_json::from_value(json!({
             "name": "recipes",
             "type_name": "recipe",
             "description": "Family recipes",
             "fields": [
                 {"name": "title", "kind": "string", "required": true},
-                {"name": "author", "kind": "reference", "collection": "people"},
+                {"name": "author", "kind": "reference", "collection": "users"},
                 {"name": "photo", "kind": "reference", "collection": "blobs"},
                 {"name": "parent_recipe", "kind": "reference", "collection": "recipes"},
                 {
@@ -2961,20 +2706,20 @@ mod tests {
         }))
         .unwrap();
         let registered = store
-            .register_collection(&recipes_spec, "people/alex")
+            .register_collection(&recipes_spec, "users/alex")
             .unwrap();
         assert_eq!(registered.id_prefix, "re");
         assert_eq!(registered.description, "Family recipes");
 
         // Duplicate registration fails with AlreadyExists
         assert!(matches!(
-            store.register_collection(&recipes_spec, "people/alex"),
+            store.register_collection(&recipes_spec, "users/alex"),
             Err(Error::AlreadyExists(_))
         ));
 
         // Now meal_plans referencing recipes succeeds
         store
-            .register_collection(&bad_ref, "people/alex")
+            .register_collection(&bad_ref, "users/alex")
             .unwrap();
         let names: Vec<String> = store
             .collections()
@@ -2982,7 +2727,7 @@ mod tests {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(names, ["people", "meal_plans", "recipes"]);
+        assert_eq!(names, ["users", "meal_plans", "recipes"]);
 
         // Full CRUD + CEL filter on nested object field + ETag + delete/undelete + revisions + changes
         let created = store
@@ -2991,7 +2736,7 @@ mod tests {
                 None,
                 json!({
                     "title": "Chili",
-                    "author": "people/alex",
+                    "author": "users/alex",
                     "photo": "blobs/b1",
                     "meta": {
                         "cost": {"amount": 22.5, "currency_code": "USD"},
@@ -2999,7 +2744,7 @@ mod tests {
                     },
                     "ingredients": [{"item": "beans", "qty": "2 cans"}]
                 }),
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         assert!(created.id.starts_with("re"));
@@ -3027,17 +2772,17 @@ mod tests {
                 &created.id,
                 json!({"title": "Spicy Chili"}),
                 Some(&created.etag()),
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         assert_eq!(updated.data["title"], "Spicy Chili");
         assert_eq!(updated.etag(), "\"r2\"");
 
         store
-            .delete("recipes", &created.id, Some("\"r2\""), "people/alex")
+            .delete("recipes", &created.id, Some("\"r2\""), "users/alex")
             .unwrap();
         store
-            .undelete("recipes", &created.id, None, "people/alex")
+            .undelete("recipes", &created.id, None, "users/alex")
             .unwrap();
         assert_eq!(store.revisions("recipes", &created.id).unwrap().len(), 4);
         assert!(store.changes_after(0, 50).unwrap().len() >= 4);
@@ -3051,7 +2796,7 @@ mod tests {
             required: false,
             description: "Number of servings".into(),
         });
-        let evolved = store.update_collection(&evolved, "people/alex").unwrap();
+        let evolved = store.update_collection(&evolved, "users/alex").unwrap();
         assert_eq!(evolved.description, "Updated recipes");
         assert_eq!(evolved.id_prefix, "re");
         store
@@ -3060,21 +2805,17 @@ mod tests {
                 &created.id,
                 json!({"servings": 6}),
                 None,
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
 
-        // Refuses updating or deleting people
+        // Refuses deleting users
         assert!(matches!(
-            store.update_collection(&schema::people_collection(), "people/alex"),
+            store.delete_collection("users"),
             Err(Error::FailedPrecondition(_))
         ));
         assert!(matches!(
-            store.delete_collection("people"),
-            Err(Error::FailedPrecondition(_))
-        ));
-        assert!(matches!(
-            store.delete_collection_force("people", true),
+            store.delete_collection_force("users", true),
             Err(Error::FailedPrecondition(_))
         ));
 
@@ -3084,7 +2825,7 @@ mod tests {
             Err(Error::FailedPrecondition(_))
         ));
         store
-            .delete("recipes", &created.id, None, "people/alex")
+            .delete("recipes", &created.id, None, "users/alex")
             .unwrap();
         // Still refused (even with force=true) while meal_plans references recipes
         assert!(matches!(
@@ -3114,21 +2855,21 @@ mod tests {
         }))
         .unwrap();
         store
-            .register_collection(&new_recipes, "people/alex")
+            .register_collection(&new_recipes, "users/alex")
             .unwrap();
         assert!(matches!(
-            store.undelete("recipes", &created.id, None, "people/alex"),
+            store.undelete("recipes", &created.id, None, "users/alex"),
             Err(Error::NotFound(_))
         ));
         let recreated = store
-            .create("recipes", Some(&created.id), json!({"rating": 5}), "people/alex")
+            .create("recipes", Some(&created.id), json!({"rating": 5}), "users/alex")
             .unwrap();
         assert_eq!(recreated.id, created.id);
         assert_eq!(recreated.data["rating"], 5);
 
         // Undelete re-validates against the active schema (blocks resurrection after breaking update_collection)
         store
-            .delete("recipes", &recreated.id, None, "people/alex")
+            .delete("recipes", &recreated.id, None, "users/alex")
             .unwrap();
         let stricter: Collection = serde_json::from_value(json!({
             "name": "recipes",
@@ -3139,9 +2880,9 @@ mod tests {
             ]
         }))
         .unwrap();
-        store.update_collection(&stricter, "people/alex").unwrap();
+        store.update_collection(&stricter, "users/alex").unwrap();
         assert!(matches!(
-            store.undelete("recipes", &recreated.id, None, "people/alex"),
+            store.undelete("recipes", &recreated.id, None, "users/alex"),
             Err(Error::InvalidArgument(_))
         ));
     }
@@ -3163,19 +2904,19 @@ mod tests {
         }))
         .unwrap();
         store
-            .register_collections(&[recipes_v1, recipes_extra], "people/alex")
+            .register_collections(&[recipes_v1, recipes_extra], "users/alex")
             .unwrap();
 
         store
             .create(
-                "people",
+                "users",
                 Some("alex"),
-                json!({"display_name": "Alex", "role": "admin"}),
-                "people/alex",
+                json!({"display_name": "Alex"}),
+                "users/alex",
             )
             .unwrap();
         store
-            .create("recipes", Some("r1"), json!({"title": "Pasta"}), "people/alex")
+            .create("recipes", Some("r1"), json!({"title": "Pasta"}), "users/alex")
             .unwrap();
         store
             .update(
@@ -3183,7 +2924,7 @@ mod tests {
                 "r1",
                 json!({"title": "Pesto"}),
                 None,
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         store
@@ -3191,43 +2932,43 @@ mod tests {
                 "recipes_extra",
                 Some("x1"),
                 json!({"note": "Keep me"}),
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
 
         // Links involving `recipes/r1` and unrelated `recipes_extra/x1` (shared prefix)
         store
-            .link("recipes/r1", "made_by", "people/alex", "people/alex")
+            .link("recipes/r1", "made_by", "users/alex", "users/alex")
             .unwrap();
         store
-            .link("people/alex", "faves", "recipes/r1", "people/alex")
+            .link("users/alex", "faves", "recipes/r1", "users/alex")
             .unwrap();
         store
-            .link("recipes/r1", "related", "recipes_extra/x1", "people/alex")
+            .link("recipes/r1", "related", "recipes_extra/x1", "users/alex")
             .unwrap();
         store
-            .link("people/alex", "owns", "recipes_extra/x1", "people/alex")
+            .link("users/alex", "owns", "recipes_extra/x1", "users/alex")
             .unwrap();
         store
-            .link("recipes_extra/x1", "authored_by", "people/alex", "people/alex")
+            .link("recipes_extra/x1", "authored_by", "users/alex", "users/alex")
             .unwrap();
 
-        store.delete("recipes", "r1", None, "people/alex").unwrap();
+        store.delete("recipes", "r1", None, "users/alex").unwrap();
         store.delete_collection("recipes").unwrap();
 
         // Links touching `recipes/*` are gone; links on `recipes_extra/*` survive intact
         assert!(store.links("recipes/r1").unwrap().is_empty());
-        let alex_links = store.links("people/alex").unwrap();
+        let alex_links = store.links("users/alex").unwrap();
         assert_eq!(alex_links.len(), 2);
         assert!(alex_links.contains(&(
-            "people/alex".into(),
+            "users/alex".into(),
             "owns".into(),
             "recipes_extra/x1".into()
         )));
         assert!(alex_links.contains(&(
             "recipes_extra/x1".into(),
             "authored_by".into(),
-            "people/alex".into()
+            "users/alex".into()
         )));
         assert_eq!(store.links("recipes_extra/x1").unwrap().len(), 2);
 
@@ -3239,10 +2980,10 @@ mod tests {
         }))
         .unwrap();
         store
-            .register_collection(&recipes_v2, "people/alex")
+            .register_collection(&recipes_v2, "users/alex")
             .unwrap();
         let recreated = store
-            .create("recipes", Some("r1"), json!({"rating": 5}), "people/alex")
+            .create("recipes", Some("r1"), json!({"rating": 5}), "users/alex")
             .unwrap();
         assert_eq!(recreated.revision, 1);
         assert!(store.links("recipes/r1").unwrap().is_empty());
@@ -3263,7 +3004,7 @@ mod tests {
 
         // Updating the recreated record extends only the new lifecycle
         store
-            .update("recipes", "r1", json!({"rating": 4}), None, "people/alex")
+            .update("recipes", "r1", json!({"rating": 4}), None, "users/alex")
             .unwrap();
         let revs2 = store.revisions("recipes", "r1").unwrap();
         let rev_ids: Vec<_> = revs2.iter().map(|r| r.revision_id.as_str()).collect();
@@ -3287,13 +3028,13 @@ mod tests {
             "fields": [{"name": "body", "kind": "string", "required": true}]
         }))
         .unwrap();
-        store.register_collection(&notes, "people/alex").unwrap();
+        store.register_collection(&notes, "users/alex").unwrap();
 
         store
-            .create("notes", Some("n2"), json!({"body": "two"}), "people/alex")
+            .create("notes", Some("n2"), json!({"body": "two"}), "users/alex")
             .unwrap();
         store
-            .create("notes", Some("n1"), json!({"body": "one"}), "people/alex")
+            .create("notes", Some("n1"), json!({"body": "one"}), "users/alex")
             .unwrap();
         store
             .update(
@@ -3301,15 +3042,15 @@ mod tests {
                 "n1",
                 json!({"body": "one updated"}),
                 None,
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         store
-            .create("notes", Some("n3"), json!({"body": "three"}), "people/alex")
+            .create("notes", Some("n3"), json!({"body": "three"}), "users/alex")
             .unwrap();
-        store.delete("notes", "n3", None, "people/alex").unwrap();
+        store.delete("notes", "n3", None, "users/alex").unwrap();
         store
-            .link("notes/n1", "mentions", "notes/n2", "people/alex")
+            .link("notes/n1", "mentions", "notes/n2", "users/alex")
             .unwrap();
 
         let cursor = store.latest_change().unwrap();
@@ -3353,9 +3094,9 @@ mod tests {
         assert_eq!(actor, "system");
 
         // Re-registering and recreating `notes/n1` starts a clean isolated revision history
-        store.register_collection(&notes, "people/alex").unwrap();
+        store.register_collection(&notes, "users/alex").unwrap();
         store
-            .create("notes", Some("n1"), json!({"body": "fresh"}), "people/alex")
+            .create("notes", Some("n1"), json!({"body": "fresh"}), "users/alex")
             .unwrap();
         let revs = store.revisions("notes", "n1").unwrap();
         assert_eq!(revs.len(), 1);
@@ -3384,16 +3125,16 @@ mod tests {
         }))
         .unwrap();
         store
-            .register_collections(&[meals, groceries], "people/alex")
+            .register_collections(&[meals, groceries], "users/alex")
             .unwrap();
         store
-            .create("meal_plans", Some("m1"), json!({"title": "Tacos"}), "people/alex")
+            .create("meal_plans", Some("m1"), json!({"title": "Tacos"}), "users/alex")
             .unwrap();
         store
-            .create("grocery_items", Some("g1"), json!({"name": "Salsa"}), "people/alex")
+            .create("grocery_items", Some("g1"), json!({"name": "Salsa"}), "users/alex")
             .unwrap();
         store
-            .create("grocery_items", Some("g2"), json!({"name": "Tortillas"}), "people/alex")
+            .create("grocery_items", Some("g2"), json!({"name": "Tortillas"}), "users/alex")
             .unwrap();
 
         store
@@ -3465,7 +3206,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        store.register_collection(&notes, "people/alex").unwrap();
+        store.register_collection(&notes, "users/alex").unwrap();
 
         // Household creates three records before the app runs.
         store
@@ -3473,7 +3214,7 @@ mod tests {
                 "notes",
                 Some("n1"),
                 json!({"title": "Grocery list", "pinned": true}),
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         store
@@ -3481,7 +3222,7 @@ mod tests {
                 "notes",
                 Some("n2"),
                 json!({"title": "Wi-Fi password", "tag": "home"}),
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         store
@@ -3489,7 +3230,7 @@ mod tests {
                 "notes",
                 Some("n3"),
                 json!({"title": "Untouched"}),
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
 
@@ -3526,7 +3267,7 @@ mod tests {
 
         // Malformed `since` is rejected.
         assert!(store
-            .undo_app_changes("rogue", Some("not-a-timestamp"), true, "people/alex")
+            .undo_app_changes("rogue", Some("not-a-timestamp"), true, "users/alex")
             .is_err());
 
         // Dry run previews exact counts without mutating DB or changes table.
@@ -3535,7 +3276,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM changes", [], |r| r.get(0))
             .unwrap();
         let preview = store
-            .undo_app_changes("rogue", None, true, "people/alex")
+            .undo_app_changes("rogue", None, true, "users/alex")
             .unwrap();
         assert_eq!(preview.restored, 2);
         assert_eq!(preview.deleted, 1);
@@ -3554,7 +3295,7 @@ mod tests {
 
         // Execute undo.
         let report = store
-            .undo_app_changes("rogue", None, false, "people/alex")
+            .undo_app_changes("rogue", None, false, "users/alex")
             .unwrap();
         assert_eq!(report, preview);
 
@@ -3580,14 +3321,14 @@ mod tests {
         let n4 = store.get("notes", "n4").unwrap();
         assert!(n4.delete_time.is_some());
 
-        // Every undo mutation landed in `changes` under `people/alex`.
-        assert_eq!(store.revisions("notes", "n1").unwrap()[0].actor, "people/alex");
-        assert_eq!(store.revisions("notes", "n2").unwrap()[0].actor, "people/alex");
-        assert_eq!(store.revisions("notes", "n4").unwrap()[0].actor, "people/alex");
+        // Every undo mutation landed in `changes` under `users/alex`.
+        assert_eq!(store.revisions("notes", "n1").unwrap()[0].actor, "users/alex");
+        assert_eq!(store.revisions("notes", "n2").unwrap()[0].actor, "users/alex");
+        assert_eq!(store.revisions("notes", "n4").unwrap()[0].actor, "users/alex");
 
         // Re-running undo is idempotent (nothing left to undo).
         let second = store
-            .undo_app_changes("rogue", None, false, "people/alex")
+            .undo_app_changes("rogue", None, false, "users/alex")
             .unwrap();
         assert_eq!(second.restored, 0);
         assert_eq!(second.deleted, 0);
@@ -3603,7 +3344,7 @@ mod tests {
             "fields": [{"name": "title", "kind": "string", "required": true}]
         }))
         .unwrap();
-        store.register_collection(&notes, "people/alex").unwrap();
+        store.register_collection(&notes, "users/alex").unwrap();
 
         store
             .create("notes", Some("early"), json!({"title": "Early"}), "apps/bot")
@@ -3629,7 +3370,7 @@ mod tests {
             .unwrap();
 
         let report = store
-            .undo_app_changes("bot", Some("2026-05-01T00:00:00Z"), false, "people/alex")
+            .undo_app_changes("bot", Some("2026-05-01T00:00:00Z"), false, "users/alex")
             .unwrap();
         assert_eq!(report.restored, 0);
         assert_eq!(report.deleted, 1);
@@ -3652,20 +3393,20 @@ mod tests {
             ]
         }))
         .unwrap();
-        store.register_collection(&docs, "people/alex").unwrap();
+        store.register_collection(&docs, "users/alex").unwrap();
         store
             .create(
-                "people",
+                "users",
                 Some("alex"),
-                json!({"display_name": "Alex", "role": "admin"}),
+                json!({"display_name": "Alex"}),
                 "system",
             )
             .unwrap();
         store
             .create(
-                "people",
+                "users",
                 Some("maya"),
-                json!({"display_name": "Maya", "role": "member"}),
+                json!({"display_name": "Maya"}),
                 "system",
             )
             .unwrap();
@@ -3680,7 +3421,7 @@ mod tests {
                     "extracted_text": "Comprehensive collision deductible is $500 per incident.",
                     "tags": ["car", "insurance"]
                 }),
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         store
@@ -3692,21 +3433,21 @@ mod tests {
                     "merchant_or_org": "Quest Diagnostics",
                     "extracted_text": "Private deductible note for Maya only."
                 }),
-                "people/maya",
+                "users/maya",
             )
             .unwrap();
         // Simulate a person-owned record to verify FTS5 owner scoping.
         store
             .conn()
             .execute(
-                "UPDATE records SET owner = 'people/maya' WHERE collection = 'documents' AND id = 'd2'",
+                "UPDATE records SET owner = 'users/maya' WHERE collection = 'documents' AND id = 'd2'",
                 [],
             )
             .unwrap();
         store
             .conn()
             .execute(
-                "UPDATE record_fts SET owner = 'people/maya' WHERE path = 'documents/d2'",
+                "UPDATE record_fts SET owner = 'users/maya' WHERE path = 'documents/d2'",
                 [],
             )
             .unwrap();
@@ -3716,7 +3457,7 @@ mod tests {
             .list(
                 "documents",
                 &ListParams {
-                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    owners: Some(vec!["household".into(), "users/alex".into()]),
                     search: Some("deductible".into()),
                     ..Default::default()
                 },
@@ -3730,7 +3471,7 @@ mod tests {
             .list(
                 "documents",
                 &ListParams {
-                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    owners: Some(vec!["household".into(), "users/alex".into()]),
                     search: Some("\"deductible\" (Geico) : $500".into()),
                     ..Default::default()
                 },
@@ -3742,7 +3483,7 @@ mod tests {
             .list(
                 "documents",
                 &ListParams {
-                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    owners: Some(vec!["household".into(), "users/alex".into()]),
                     search: Some("OR * : () \"\"\" NEAR/3".into()),
                     ..Default::default()
                 },
@@ -3757,14 +3498,14 @@ mod tests {
                 "d1",
                 json!({"extracted_text": "Updated umbrella liability limit $1,000,000."}),
                 None,
-                "people/alex",
+                "users/alex",
             )
             .unwrap();
         let after_update = store
             .list(
                 "documents",
                 &ListParams {
-                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    owners: Some(vec!["household".into(), "users/alex".into()]),
                     search: Some("umbrella".into()),
                     ..Default::default()
                 },
@@ -3775,7 +3516,7 @@ mod tests {
             .list(
                 "documents",
                 &ListParams {
-                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    owners: Some(vec!["household".into(), "users/alex".into()]),
                     search: Some("deductible".into()),
                     ..Default::default()
                 },
@@ -3784,12 +3525,12 @@ mod tests {
         assert!(old_term.results.is_empty());
 
         // Soft-delete removes from search; undelete restores it.
-        store.delete("documents", "d1", None, "people/alex").unwrap();
+        store.delete("documents", "d1", None, "users/alex").unwrap();
         let after_delete = store
             .list(
                 "documents",
                 &ListParams {
-                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    owners: Some(vec!["household".into(), "users/alex".into()]),
                     search: Some("umbrella".into()),
                     ..Default::default()
                 },
@@ -3797,12 +3538,12 @@ mod tests {
             .unwrap();
         assert!(after_delete.results.is_empty());
 
-        store.undelete("documents", "d1", None, "people/alex").unwrap();
+        store.undelete("documents", "d1", None, "users/alex").unwrap();
         let after_undelete = store
             .list(
                 "documents",
                 &ListParams {
-                    owners: Some(vec!["household".into(), "people/alex".into()]),
+                    owners: Some(vec!["household".into(), "users/alex".into()]),
                     search: Some("umbrella".into()),
                     ..Default::default()
                 },
@@ -3838,14 +3579,14 @@ mod tests {
             .upsert_record_embedding(
                 "documents/d3",
                 "documents",
-                "people/maya",
+                "users/maya",
                 "nomic-embed",
                 "h3",
                 &[1.0, 0.0, 0.0],
             )
             .unwrap();
 
-        let owners = vec!["household".to_string(), "people/alex".to_string()];
+        let owners = vec!["household".to_string(), "users/alex".to_string()];
         let hits = store
             .semantic_search("documents", Some(&owners), "nomic-embed", &[0.95, 0.05, 0.0], 10)
             .unwrap();

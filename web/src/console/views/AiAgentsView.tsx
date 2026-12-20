@@ -262,11 +262,10 @@ export function AiAgentsView({ query }: { query?: string }) {
   }, [hasBuildContext, routeApp, routeMode]);
 
   const load = useCallback(async () => {
-    const [conns, aiRes, modelsRes, kitRes, appRes] = await Promise.all([
+    const [conns, aiRes, modelsRes, appRes] = await Promise.all([
       api<{ results?: any[] }>("GET", "agent-connections").catch(() => ({ results: [] })),
       api<any>("GET", "homestead/ai-settings").catch(() => null),
       api<any>("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
-      api<any>("GET", "homestead/backend-prompt").catch(() => null),
       routeApp && routeSource !== "registry"
         ? api<any>("GET", `apps/${encodeURIComponent(routeApp)}`).catch(() => null)
         : Promise.resolve(null),
@@ -282,7 +281,7 @@ export function AiAgentsView({ query }: { query?: string }) {
       setVisionModel(aiRes.tiers?.vision?.model || "");
     }
     setDetected(modelsRes?.providers || []);
-    setBackendKit(kitRes);
+    setBackendKit(null);
     setLoading(false);
   }, [routeApp, routeSource]);
 

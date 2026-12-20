@@ -483,7 +483,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         store.put_blob(b"1", "image/png", "household", "a").unwrap();
         store
-            .put_blob(b"2", "image/png", "people/alex", "a")
+            .put_blob(b"2", "image/png", "superusers/alex", "a")
             .unwrap();
         assert!(store.put_blob(b"3", "image/png", "alex", "a").is_err());
         let only = vec!["household".to_string()];

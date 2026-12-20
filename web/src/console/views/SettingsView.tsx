@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Copy,
   Download,
-  FolderOpen,
   HardDrive,
   KeyRound,
   Loader2,
@@ -48,11 +47,6 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [displayName, setDisplayName] = useState("");
   const [savingName, setSavingName] = useState(false);
 
-  // Live Apps Folder (on-disk editing + Agent Skills)
-  const [appStorageSettings, setAppStorageSettings] = useState<any>(null);
-  const [appStorageFolder, setAppStorageFolder] = useState("");
-  const [savingAppStorage, setSavingAppStorage] = useState(false);
-
   // Backups
   const [backupSettings, setBackupSettings] = useState<any>(null);
   const [backupDir, setBackupDir] = useState("");
@@ -66,16 +60,11 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [events, setEvents] = useState<any[]>([]);
 
   const load = useCallback(async () => {
-    const [appStorageRes, bkSettings, bkList, evRes] = await Promise.all([
-      api<any>("GET", "homestead/app-storage-settings").catch(() => null),
+    const [bkSettings, bkList, evRes] = await Promise.all([
       api<any>("GET", "homestead/backup-settings").catch(() => null),
       api<{ results?: any[]; repo?: any }>("GET", "backups").catch(() => ({ results: [], repo: null })),
       api<{ results?: any[] }>("GET", "auth-events").catch(() => ({ results: [] })),
     ]);
-    if (appStorageRes) {
-      setAppStorageSettings(appStorageRes);
-      setAppStorageFolder(appStorageRes.folder || "");
-    }
     if (bkSettings) {
       setBackupSettings(bkSettings);
       setBackupDir(bkSettings.folder || bkSettings.directory || "");
@@ -158,111 +147,10 @@ export function SettingsView({ query: _query }: { query?: string }) {
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        description="Configure your apps folder, encrypted backups, Homestead identity, and security audit log. AI & MCP live under AI & Agents; remote access lives under Remote Access."
+        description="Configure encrypted backups, instance branding, and security audit log. AI & MCP live under AI & MCP; remote access lives under Remote Access."
       />
 
-      {/* 1. Homestead Workspace Folder */}
-      {appStorageSettings && (
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2">
-              <FolderOpen className="size-4 text-primary" />
-              <CardTitle className="text-base">Homestead folder</CardTitle>
-            </div>
-            <CardDescription>
-              Your workspace root (default <code>~/homestead</code>): live apps live in{" "}
-              <code>apps/</code>, private vault data in <code>data/</code> (gitignored), and live
-              schemas &amp; MCP config in <code>.homestead/</code> and <code>.mcp.json</code>.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                value={appStorageFolder}
-                onChange={(e) => setAppStorageFolder(e.target.value)}
-                placeholder={appStorageSettings.default_folder || "~/homestead"}
-                className="flex-1 min-w-[240px] font-mono text-xs"
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  copyText(appStorageSettings.folder || appStorageFolder, "Apps folder path copied")
-                }
-              >
-                <Copy className="mr-1.5 size-3.5" />
-                Copy path
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={savingAppStorage}
-                onClick={async () => {
-                  setSavingAppStorage(true);
-                  try {
-                    const res = await api<any>("PATCH", "homestead/app-storage-settings", {
-                      folder: appStorageFolder.trim(),
-                    });
-                    setAppStorageSettings(res || {});
-                    setAppStorageFolder(res?.folder || "");
-                    toast.success("Apps folder updated");
-                  } catch (e: any) {
-                    toast.error(e?.message || "Could not update apps folder");
-                  } finally {
-                    setSavingAppStorage(false);
-                  }
-                }}
-              >
-                {savingAppStorage && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
-                Save folder
-              </Button>
-              {appStorageSettings.is_custom && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={savingAppStorage}
-                  onClick={async () => {
-                    setSavingAppStorage(true);
-                    try {
-                      const res = await api<any>("PATCH", "homestead/app-storage-settings", {
-                        folder: "",
-                      });
-                      setAppStorageSettings(res || {});
-                      setAppStorageFolder(res?.folder || "");
-                      toast.success("Reset apps folder to default");
-                    } catch (e: any) {
-                      toast.error(e?.message || "Could not reset apps folder");
-                    } finally {
-                      setSavingAppStorage(false);
-                    }
-                  }}
-                >
-                  Reset
-                </Button>
-              )}
-            </div>
-            {Array.isArray(appStorageSettings.skills) && appStorageSettings.skills.length > 0 && (
-              <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-3.5 py-2.5">
-                <p className="text-xs font-medium text-foreground">
-                  Included Agent Skills (<code className="font-mono">.agents/skills/</code> &amp;{" "}
-                  <code className="font-mono">.claude/skills/</code>)
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {appStorageSettings.skills.map((s: string) => (
-                    <Badge key={s} variant="secondary" className="font-mono text-[11px]">
-                      {s}
-                    </Badge>
-                  ))}
-                </div>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
-      {/* 2. Encrypted Backups */}
+      {/* 1. Encrypted Backups */}
       <Card>
         <CardHeader>
           <div className="flex items-center gap-2">
@@ -323,7 +211,7 @@ export function SettingsView({ query: _query }: { query?: string }) {
                 {
                   value: "db_only" as const,
                   title: "Database only",
-                  desc: "Records, settings, and people only — smallest cloud footprint.",
+                  desc: "Records, settings, and users only — smallest cloud footprint.",
                 },
               ].map((opt) => {
                 const active = backupBlobMode === opt.value;

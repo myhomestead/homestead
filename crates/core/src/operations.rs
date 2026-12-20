@@ -189,41 +189,24 @@ fn row_to_operation(r: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRow> {
 
 fn can_view_operation(who: &Principal, op_actor: &str) -> bool {
     match who {
-        Principal::Superuser { .. }
-        | Principal::Person {
-            role: crate::Role::Admin,
-            ..
-        } => true,
-        Principal::Share { .. } => false,
+        Principal::Superuser { .. } => true,
         _ => who.path() == op_actor,
     }
 }
 
 impl Store {
     /// Lists AEP-151 operations visible to `who`.
-    /// Admins see all operations; members, apps, and agents see only their own.
+    /// Superusers see all operations; users, apps, and agents see only their own.
     pub fn list_operations(
         &self,
         who: &Principal,
         done: Option<bool>,
         limit: i64,
     ) -> Result<Vec<Operation>> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages can't list operations".into(),
-            ));
-        }
         let _ = self.sweep_expired_proposals();
         let limit = limit.clamp(1, 200);
         let conn = self.conn();
-        let is_admin = matches!(
-            who,
-            Principal::Superuser { .. }
-                | Principal::Person {
-                    role: crate::Role::Admin,
-                    ..
-                }
-        );
+        let is_admin = matches!(who, Principal::Superuser { .. });
 
         let mut sql = String::from(
             "SELECT id, actor, done, metadata, response, error, proposal_id
@@ -251,11 +234,6 @@ impl Store {
     /// Fetches a single AEP-151 operation by ID (or `operations/{id}`).
     /// Returns `404 NotFound` when the caller is neither an Admin nor the initiating actor.
     pub fn get_operation(&self, who: &Principal, raw_id: &str) -> Result<Operation> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages can't view operations".into(),
-            ));
-        }
         let _ = self.sweep_expired_proposals();
         let id = raw_id.strip_prefix("operations/").unwrap_or(raw_id);
         let conn = self.conn();
@@ -270,11 +248,6 @@ impl Store {
     /// Only the initiating actor or an Admin may cancel; linked pending proposals
     /// are atomically marked `cancelled`.
     pub fn cancel_operation(&self, who: &Principal, raw_id: &str) -> Result<Operation> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages can't cancel operations".into(),
-            ));
-        }
         let _ = self.sweep_expired_proposals();
         let id = raw_id.strip_prefix("operations/").unwrap_or(raw_id);
         let mut conn = self.conn();

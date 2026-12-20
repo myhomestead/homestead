@@ -350,16 +350,7 @@ pub(crate) fn recover(
     }
     let admin = hub
         .store
-        .list(
-            "people",
-            &homestead_core::ListParams {
-                filter: Some(r#"role == "admin""#.into()),
-                order_by: Some("create_time".into()),
-                max_page_size: Some(1),
-                ..Default::default()
-            },
-        )?
-        .results
+        .list_superusers()?
         .into_iter()
         .next()
         .ok_or_else(|| {
@@ -367,7 +358,7 @@ pub(crate) fn recover(
                 "there's no admin to sign in as".into(),
             ))
         })?;
-    let person = admin.path();
+    let person = admin.path;
     let session = hub.store.start_session(&person, Some("Recovery key"))?;
     hub.store
         .log_auth(&person, "session.start_recovery", &person)?;

@@ -94,7 +94,7 @@ export function TokensView() {
     setIdTouched(false);
     const initial: Record<string, ScopeLevel> = {};
     for (const t of types) {
-      initial[t.name] = t.name === "people" ? "none" : "read";
+      initial[t.name] = t.name === "users" ? "none" : "read";
     }
     setCollScopes(initial);
     setServiceScopes({

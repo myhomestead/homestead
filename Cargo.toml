@@ -3,9 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/homebase-server",
-    "crates/homestead-apps",
     "crates/homebase",
-    "crates/cli",
     "crates/relay",
 ]
 
@@ -34,7 +32,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 base64 = "0.22"
 ureq = { version = "2", features = ["json"] }
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "io-util", "fs", "process"] }
@@ -46,4 +43,3 @@ flate2 = "1"
 socket2 = { version = "0.6", features = ["all"] }
 ring = "0.17"
 url = "2"
-oxc = { version = "0.160", features = ["semantic", "transformer", "codegen", "ast_visit"] }

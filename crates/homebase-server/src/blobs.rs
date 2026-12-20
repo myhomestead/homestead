@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use homestead_core::access::app_allows_blob;
 use homestead_core::blob::MAX_BLOB_BYTES;
-use homestead_core::{Access, Error, Principal, Role};
+use homestead_core::{Access, Error, Principal};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -148,28 +148,13 @@ pub async fn list(
     Auth(who): Auth,
     Query(q): Query<ListQuery>,
 ) -> ApiResult {
-    match &who {
-        Principal::Share { .. } => {
-            return Err(ApiError(Error::PermissionDenied(
-                "shared pages can't list files".into(),
-            )));
+    if let Principal::App { scopes, .. } = &who {
+        if !app_allows_blob(scopes, Access::Read) {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "{} can't list files",
+                who.path()
+            ))));
         }
-        Principal::App { scopes, .. } => {
-            if !app_allows_blob(scopes, Access::Read) {
-                return Err(ApiError(Error::PermissionDenied(format!(
-                    "{} can't list files",
-                    who.path()
-                ))));
-            }
-        }
-        Principal::Person {
-            role: Role::Guest, ..
-        } => {
-            return Err(ApiError(Error::PermissionDenied(
-                "guests only see files shared with them".into(),
-            )));
-        }
-        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {}
     }
     let blobs = hub
         .store
@@ -191,21 +176,13 @@ fn authorize_read_download(
     if hub.extensions.blob_allows_read(hub, who, &format!("blobs/{id}")) {
         return Ok(hub.store.blob_file_path(id)?);
     }
-    match who {
-        Principal::Share { .. } => {
-            return Err(ApiError(Error::PermissionDenied(
-                "that shared page can't access this file".into(),
-            )));
+    if let Principal::App { scopes, .. } = who {
+        if !app_allows_blob(scopes, Access::Read) {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "{} can't access files for that action",
+                who.path()
+            ))));
         }
-        Principal::App { scopes, .. } => {
-            if !app_allows_blob(scopes, Access::Read) {
-                return Err(ApiError(Error::PermissionDenied(format!(
-                    "{} can't access files for that action",
-                    who.path()
-                ))));
-            }
-        }
-        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {}
     }
     let (blob, path) = hub.store.blob_file_path(id)?;
     if !hub.store.authorize_blob(who, &blob, Access::Read)? {
@@ -219,41 +196,17 @@ fn authorize_inspect(
     who: &Principal,
     id: &str,
 ) -> Result<(homestead_core::Blob, std::path::PathBuf), ApiError> {
-    if matches!(
-        who,
-        Principal::Share { .. }
-            | Principal::Person {
-                role: Role::Guest,
-                ..
-            }
-            | Principal::App {
-                person: Some((_, Role::Guest)),
-                ..
-            }
-    ) {
-        return Err(ApiError(Error::PermissionDenied(
-            "guests cannot inspect or preprocess files".into(),
-        )));
-    }
     authorize_read_download(hub, who, id)
 }
 
 fn authorize_delete(hub: &Hub, who: &Principal, id: &str) -> Result<(), ApiError> {
-    match who {
-        Principal::Share { .. } => {
-            return Err(ApiError(Error::PermissionDenied(
-                "that shared page can't access this file".into(),
-            )));
+    if let Principal::App { scopes, .. } = who {
+        if !app_allows_blob(scopes, Access::Write) {
+            return Err(ApiError(Error::PermissionDenied(format!(
+                "{} can't access files for that action",
+                who.path()
+            ))));
         }
-        Principal::App { scopes, .. } => {
-            if !app_allows_blob(scopes, Access::Write) {
-                return Err(ApiError(Error::PermissionDenied(format!(
-                    "{} can't access files for that action",
-                    who.path()
-                ))));
-            }
-        }
-        Principal::Superuser { .. } | Principal::User { .. } | Principal::Person { .. } => {}
     }
     let blob = hub.store.blob(id)?;
     if !hub.store.authorize_blob(who, &blob, Access::Read)? {
@@ -531,11 +484,6 @@ pub async fn delete(
     Auth(who): Auth,
     Path(id): Path<String>,
 ) -> ApiResult {
-    if matches!(who, Principal::Share { .. }) {
-        return Err(ApiError(Error::PermissionDenied(
-            "that shared page can't access this file".into(),
-        )));
-    }
     let blob = hub.store.blob(&id)?;
     if !hub.store.authorize_blob(&who, &blob, Access::Read)? {
         return Err(ApiError(Error::NotFound(format!("blobs/{id} not found"))));

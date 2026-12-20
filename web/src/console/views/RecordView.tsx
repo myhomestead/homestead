@@ -141,7 +141,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
 
   const handleQuickShare = async () => {
     if (!shareSubject.trim()) {
-      toast.error("Enter a person, group, or app path (e.g. people/sam)");
+      toast.error("Enter a user, group, or app path (e.g. users/sam)");
       return;
     }
     const verbs = shareVerbs
@@ -268,7 +268,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
                 {owner}
               </Badge>
             </div>
-            {name !== "people" && me?.principal && (
+            {name !== "users" && me?.principal && (
               <Button type="button" variant="ghost" size="sm" onClick={toggleOwnerVisibility}>
                 {isHousehold ? "Make private to me" : "Share with Household"}
               </Button>
@@ -295,7 +295,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
           {shareOpen && (
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 p-2.5">
               <Input
-                placeholder="people/sam, groups/kids, or apps/helper"
+                placeholder="users/sam, groups/kids, or apps/helper"
                 value={shareSubject}
                 onChange={(e) => setShareSubject(e.target.value)}
                 className="h-8 flex-1 min-w-44 font-mono text-xs"

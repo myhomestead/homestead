@@ -125,7 +125,7 @@ export function CollectionView({ name }: { name: string }) {
         description={type?.description || `Records in the ${name} collection`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            {name !== "people" && type && (
+            {name !== "users" && type && (
               <>
                 <Button variant="outline" size="sm" onClick={() => setEditSchemaOpen(true)}>
                   <Pencil className="mr-1.5 size-3.5" />

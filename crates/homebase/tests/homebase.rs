@@ -63,12 +63,13 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
     let (status, setup) = call(
         &router,
         "POST",
-        "/v1/homestead:setup",
+        "/v1/superusers:bootstrap",
         None,
         Some(json!({
             "setup_code": "setup-code-123",
             "homestead_name": "Dev Homebase",
-            "admin_id": "alex",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
             "display_name": "Alex"
         })),
     )
@@ -290,8 +291,8 @@ async fn homebase_edition_serves_aep_openapi_tokens_and_data_mcp_without_app_pla
     let (status, gone) = call(&router, "GET", "/v1/types/tasks", Some(&admin), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
 
-    let (status, ref_people) = call(&router, "DELETE", "/v1/types/people?force=true", Some(&admin), None).await;
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{ref_people}");
+    let (status, ref_users) = call(&router, "DELETE", "/v1/types/users?force=true", Some(&admin), None).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{ref_users}");
 }
 
 #[tokio::test]
@@ -313,12 +314,13 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
     let (status, setup) = call(
         &router,
         "POST",
-        "/v1/homestead:setup",
+        "/v1/superusers:bootstrap",
         None,
         Some(json!({
             "setup_code": "setup-exp-123",
             "homestead_name": "Expand Homebase",
-            "admin_id": "alex",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
             "display_name": "Alex"
         })),
     )
@@ -349,9 +351,9 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
             "type_name": "note",
             "fields": [
                 { "name": "title", "kind": "string", "required": true },
-                { "name": "author", "kind": "reference", "collection": "people" },
+                { "name": "author", "kind": "reference", "collection": "users" },
                 { "name": "receipt", "kind": "reference", "collection": "receipts" },
-                { "name": "watchers", "kind": "array", "of": { "kind": "reference", "collection": "people" } }
+                { "name": "watchers", "kind": "array", "of": { "kind": "reference", "collection": "users" } }
             ]
         }),
     ] {
@@ -397,13 +399,23 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
     let (st, _) = call(
         &router,
         "POST",
+        "/v1/users?id=alex",
+        Some(&admin),
+        Some(json!({ "display_name": "Alex" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = call(
+        &router,
+        "POST",
         "/v1/notes?id=nt-1",
         Some(&admin),
         Some(json!({
             "title": "Deck repair",
-            "author": "people/alex",
+            "author": "users/alex",
             "receipt": "receipts/rc-1",
-            "watchers": ["people/alex"]
+            "watchers": ["users/alex"]
         })),
     )
     .await;
@@ -435,10 +447,10 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
     .await;
     assert_eq!(st, StatusCode::OK, "{listed}");
     // Original record stays canonical AEP-122 string (unmutated)
-    assert_eq!(listed["results"][0]["author"], "people/alex");
+    assert_eq!(listed["results"][0]["author"], "users/alex");
     assert_eq!(listed["results"][0]["receipt"], "receipts/rc-1");
     // Side-loaded deduplicated included map has depth-1 + depth-2 + link targets
-    assert_eq!(listed["included"]["people/alex"]["display_name"], "Alex");
+    assert_eq!(listed["included"]["users/alex"]["display_name"], "Alex");
     assert_eq!(listed["included"]["receipts/rc-1"]["merchant"], "Acme Hardware");
     assert_eq!(listed["included"]["documents/doc-1"]["title"], "Hardware Invoice");
     // Links map populated
@@ -508,9 +520,9 @@ async fn aep_expand_and_links_api_respects_permissions_and_bounds() {
     .await;
     assert_eq!(st, StatusCode::OK, "{scoped_list}");
     assert_eq!(scoped_list["results"].as_array().unwrap().len(), 1);
-    // receipts/rc-1 IS included, while people/alex and documents/doc-1 are silently omitted!
+    // receipts/rc-1 IS included, while users/alex and documents/doc-1 are silently omitted!
     assert!(scoped_list["included"].get("receipts/rc-1").is_some());
-    assert!(scoped_list["included"].get("people/alex").is_none());
+    assert!(scoped_list["included"].get("users/alex").is_none());
     assert!(scoped_list["included"].get("documents/doc-1").is_none());
     assert!(scoped_list["links"]["notes/nt-1"]
         .as_array()
@@ -580,12 +592,13 @@ async fn policy_engine_cel_rules_propose_scopes_and_agent_detection() {
     let (st, setup) = call(
         &router,
         "POST",
-        "/v1/homestead:setup",
+        "/v1/superusers:bootstrap",
         None,
         Some(json!({
             "setup_code": "setup-pol-123",
             "homestead_name": "Policy Homebase",
-            "admin_id": "alex",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
             "display_name": "Alex"
         })),
     )
@@ -933,12 +946,13 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
     let (st, setup) = call(
         &router,
         "POST",
-        "/v1/homestead:setup",
+        "/v1/superusers:bootstrap",
         None,
         Some(json!({
             "setup_code": "setup-lro-123",
             "homestead_name": "LRO Homebase",
-            "admin_id": "alex",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
             "display_name": "Alex"
         })),
     )
@@ -1009,7 +1023,7 @@ async fn aep_operations_proposals_lifecycle_records_links_schemas_blobs_and_mcp(
         Some(json!({
             "title": "Plan groceries",
             "reason": "From weekly meal plan",
-            "derived_from": ["people/alex"],
+            "derived_from": ["superusers/alex"],
             "changes": [
                 { "op": "record_create", "collection": "tasks", "id": "tk-parent", "body": { "title": "Weekly shop", "done": false } },
                 { "op": "record_create", "collection": "tasks", "id": "tk-child", "body": { "title": "Buy milk", "done": false } },
@@ -1267,33 +1281,35 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
     );
     let router = homebase_server::router_shared(hub.clone());
 
-    // Setup admin (people/alex) and member (people/sam).
+    // Setup admin (superusers/alex) and member (users/sam).
     let (st, setup) = call(
         &router,
         "POST",
-        "/v1/homestead:setup",
+        "/v1/superusers:bootstrap",
         None,
         Some(json!({
             "setup_code": "setup-v2-perms",
             "homestead_name": "Perms V2 Lab",
-            "admin_id": "alex",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
             "display_name": "Alex"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{setup}");
     let admin = setup["token"].as_str().unwrap().to_string();
+    let admin_principal = setup["superuser"]["path"].as_str().unwrap().to_string();
 
     let (st, sam_rec) = call(
         &router,
         "POST",
-        "/v1/people?id=sam",
+        "/v1/users?id=sam",
         Some(&admin),
-        Some(json!({ "display_name": "Sam", "role": "member" })),
+        Some(json!({ "display_name": "Sam" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{sam_rec}");
-    let sam = hub.store.start_session("people/sam", None).unwrap().token;
+    let sam = hub.store.start_session("users/sam", None).unwrap().token;
 
     // 1. Groups CRUD, nesting, cycle rejection, and manager authority.
     let (st, grp_design) = call(
@@ -1317,7 +1333,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
     .await;
     assert_eq!(st, StatusCode::OK, "{grp_team}");
 
-    // Nest groups/design inside groups/team, and make people/sam a manager of groups/design.
+    // Nest groups/design inside groups/team, and make users/sam a manager of groups/design.
     let (st, _) = call(
         &router,
         "POST",
@@ -1332,7 +1348,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         "POST",
         "/v1/groups/design/members",
         Some(&admin),
-        Some(json!({ "member": "people/sam", "role": "manager" })),
+        Some(json!({ "member": "users/sam", "role": "manager" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1418,17 +1434,28 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Under strict `owner_and_grants`, Alex (who is NOT in `groups/team`) cannot create a `groups/team`-owned project,
-    // whereas Sam (in `groups/design` ⊂ `groups/team`) CAN!
-    let (st, alex_denied_proj) = call(
+    // Under strict `owner_and_grants`, a regular user (`users/pat`) who is NOT in `groups/team`
+    // cannot create a `groups/team`-owned project, whereas Sam (in `groups/design` ⊂ `groups/team`) CAN!
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/users?id=pat",
+        Some(&admin),
+        Some(json!({ "display_name": "Pat" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pat = hub.store.start_session("users/pat", None).unwrap().token;
+
+    let (st, pat_denied_proj) = call(
         &router,
         "POST",
         "/v1/projects?id=pr-1",
-        Some(&admin),
+        Some(&pat),
         Some(json!({ "title": "Website Launch", "owner": "groups/team" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "{alex_denied_proj}");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{pat_denied_proj}");
 
     let (st, proj) = call(
         &router,
@@ -1451,7 +1478,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
             "secret_pin": "9942-ALPHA",
             "approved": false,
             "project": "projects/pr-1",
-            "owner": "people/alex"
+            "owner": admin_principal
         })),
     )
     .await;
@@ -1465,7 +1492,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         Some(json!({
             "title": "Private Diary",
             "secret_pin": "7777-BETA",
-            "owner": "people/alex"
+            "owner": admin_principal
         })),
     )
     .await;
@@ -1522,7 +1549,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         "/v1/grants",
         Some(&admin),
         Some(json!({
-            "subject": "people/sam",
+            "subject": "users/sam",
             "resource": "vault_notes/vn-2",
             "verbs": ["read", "update"],
             "effect": "allow",
@@ -1557,7 +1584,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         "PATCH",
         "/v1/vault_notes/vn-2",
         Some(&sam),
-        Some(json!({ "owner": "people/sam" })),
+        Some(json!({ "owner": "users/sam" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{steal}");
@@ -1624,13 +1651,23 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
     let agent_tok = agent_tok_res["token"].as_str().unwrap().to_string();
     assert!(agent_tok_res["expire_time"].is_string());
 
-    // Create a household-owned note so agent can read/edit it, then test field `require_proposal` on `approved`.
+    // Create a group-owned note (groups/team, which contains Sam via groups/design and let's add agent too)
+    // so both Sam and agent can access it, then test field `require_proposal` and "Hide from AI assistants".
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/groups/team/members",
+        Some(&admin),
+        Some(json!({ "member": "apps/ai-helper" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     let (st, vn3) = call(
         &router,
         "POST",
         "/v1/vault_notes?id=vn-3",
         Some(&admin),
-        Some(json!({ "title": "Household Note", "owner": "groups/household" })),
+        Some(json!({ "title": "Team Note", "owner": "groups/team" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{vn3}");
@@ -1675,7 +1712,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         "/v1/grants",
         Some(&agent_tok),
         Some(json!({
-            "subject": "people/sam",
+            "subject": "users/sam",
             "resource": "projects/pr-1",
             "verbs": ["update"],
             "effect": "allow"
@@ -1733,7 +1770,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         "/v1/policies:explain",
         Some(&admin),
         Some(json!({
-            "actor": "people/sam",
+            "actor": "users/sam",
             "verb": "read",
             "resource": "vault_notes/vn-1"
         })),
@@ -1795,7 +1832,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         .as_array()
         .unwrap()
         .iter()
-        .any(|g| g["id"] == "household"));
+        .any(|g| g["id"] == "admins"));
 
     let (st, mcp_exp) = call(
         &router,
@@ -1809,7 +1846,7 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
             "params": {
                 "name": "explain_policy",
                 "arguments": {
-                    "actor": "people/sam",
+                    "actor": "users/sam",
                     "verb": "read",
                     "resource": "vault_notes/vn-1"
                 }
@@ -1824,28 +1861,27 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
     assert_eq!(exp_val["decision"], "allow");
     assert_eq!(exp_val["redacted_fields"], json!(["secret_pin"]));
 
-    // Household `people` preset redacts email/phone/role for a guest even when granted read access!
+    // Grant Pat CPA (in groups/guests) read access to users/alex with field mask ["display_name"] via MCP `create_grant`, verify redaction, then revoke via MCP `revoke_grant`!
     let (st, _) = call(
         &router,
-        "PATCH",
-        "/v1/people/alex",
+        "POST",
+        "/v1/users?id=alex",
         Some(&admin),
-        Some(json!({ "email": "alex@home.test", "phone": "555-0100" })),
+        Some(json!({ "display_name": "Alex", "email": "alex@home.test" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = call(
         &router,
         "POST",
-        "/v1/people?id=cpa",
+        "/v1/users?id=cpa",
         Some(&admin),
-        Some(json!({ "display_name": "Pat CPA", "role": "guest" })),
+        Some(json!({ "display_name": "Pat CPA" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let cpa = hub.store.start_session("people/cpa", None).unwrap().token;
+    let cpa = hub.store.start_session("users/cpa", None).unwrap().token;
 
-    // Grant Pat CPA read access to people/alex via MCP `create_grant`, verify redaction, then revoke via MCP `revoke_grant`!
     let (st, mcp_grant) = call(
         &router,
         "POST",
@@ -1858,9 +1894,10 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
             "params": {
                 "name": "create_grant",
                 "arguments": {
-                    "subject": "people/cpa",
-                    "resource": "people/alex",
+                    "subject": "users/cpa",
+                    "resource": "users/alex",
                     "verbs": ["read"],
+                    "fields": ["display_name"],
                     "effect": "allow"
                 }
             }
@@ -1873,12 +1910,10 @@ async fn homebase_permissions_v2_groups_grants_field_policies_attenuation_and_ex
         serde_json::from_str(mcp_grant["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let gr_path = gr_val["path"].as_str().unwrap().to_string();
 
-    let (st, cpa_view) = call(&router, "GET", "/v1/people/alex", Some(&cpa), None).await;
+    let (st, cpa_view) = call(&router, "GET", "/v1/users/alex", Some(&cpa), None).await;
     assert_eq!(st, StatusCode::OK, "{cpa_view}");
     assert_eq!(cpa_view["display_name"], "Alex");
     assert!(cpa_view.get("email").is_none());
-    assert!(cpa_view.get("phone").is_none());
-    assert!(cpa_view.get("role").is_none());
 
     let (st, mcp_revoke) = call(
         &router,
@@ -1957,12 +1992,13 @@ async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revoke
     let (st, setup) = call(
         &router,
         "POST",
-        "/v1/homestead:setup",
+        "/v1/superusers:bootstrap",
         None,
         Some(json!({
             "setup_code": "setup-sse",
             "homestead_name": "Realtime Lab",
-            "admin_id": "alex",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
             "display_name": "Alex"
         })),
     )
@@ -1973,13 +2009,13 @@ async fn homebase_realtime_sse_changes_stream_filters_redacts_resumes_and_revoke
     let (st, _) = call(
         &router,
         "POST",
-        "/v1/people?id=sam",
+        "/v1/users?id=sam",
         Some(&admin),
-        Some(json!({ "display_name": "Sam", "role": "member" })),
+        Some(json!({ "display_name": "Sam" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let sam = hub.store.start_session("people/sam", None).unwrap().token;
+    let sam = hub.store.start_session("users/sam", None).unwrap().token;
 
     // Register a collection with field-level redaction on `secret_pin`.
     let (st, _) = call(
@@ -2219,12 +2255,13 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
     let (st, setup) = call(
         &router,
         "POST",
-        "/v1/homestead:setup",
+        "/v1/superusers:bootstrap",
         None,
         Some(json!({
             "setup_code": "setup-mcp-sse",
             "homestead_name": "MCP SSE Lab",
-            "admin_id": "alex",
+            "email": "alex@example.com",
+            "password": "strong-password-123",
             "display_name": "Alex"
         })),
     )
@@ -2235,24 +2272,13 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
     let (st, _) = call(
         &router,
         "POST",
-        "/v1/people?id=sam",
+        "/v1/users?id=sam",
         Some(&admin),
-        Some(json!({ "display_name": "Sam", "role": "member" })),
+        Some(json!({ "display_name": "Sam" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let sam = hub.store.start_session("people/sam", None).unwrap().token;
-
-    let (st, _) = call(
-        &router,
-        "POST",
-        "/v1/people?id=june",
-        Some(&admin),
-        Some(json!({ "display_name": "June", "role": "guest" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let june = hub.store.start_session("people/june", None).unwrap().token;
+    let sam = hub.store.start_session("users/sam", None).unwrap().token;
 
     // Collection `tasks` with:
     // - field `human_note` hidden from AI agents (`!actor.is_agent`)
@@ -2280,7 +2306,7 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 1. Unauthenticated GET /mcp -> 401 RFC 9728 OAuth challenge; Guest -> 403; wrong Accept -> 406.
+    // 1. Unauthenticated GET /mcp -> 401 RFC 9728 OAuth challenge; wrong Accept -> 406.
     let unauth_resp = router
         .clone()
         .oneshot(Request::builder().method("GET").uri("/mcp").body(Body::empty()).unwrap())
@@ -2288,21 +2314,6 @@ async fn homebase_mcp_streamable_http_sse_sessions_subscriptions_proposals_and_s
         .unwrap();
     assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
     assert!(unauth_resp.headers().contains_key("www-authenticate"));
-
-    let guest_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/mcp")
-                .header("authorization", format!("Bearer {june}"))
-                .header("accept", "text/event-stream")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(guest_resp.status(), StatusCode::FORBIDDEN);
 
     let bad_accept = router
         .clone()

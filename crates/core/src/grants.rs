@@ -113,12 +113,12 @@ pub fn validate_grant_subject(raw: &str) -> Result<String> {
     }
     let Some((prefix, id)) = s.split_once('/') else {
         return Err(Error::invalid(format!(
-            "grant subject \"{raw}\" must be users/{{id}}, people/{{id}}, groups/{{id}}, apps/{{id}}, or \"*\""
+            "grant subject \"{raw}\" must be users/{{id}}, superusers/{{id}}, groups/{{id}}, apps/{{id}}, or \"*\""
         )));
     };
-    if !matches!(prefix, "users" | "people" | "groups" | "apps") {
+    if !matches!(prefix, "users" | "superusers" | "groups" | "apps") {
         return Err(Error::invalid(format!(
-            "grant subject \"{raw}\" must start with users/, people/, groups/, apps/, or be \"*\""
+            "grant subject \"{raw}\" must start with users/, superusers/, groups/, apps/, or be \"*\""
         )));
     }
     ids::validate(id)?;
@@ -241,11 +241,6 @@ impl Store {
         actor: &ActorContext,
         input: CreateGrantInput,
     ) -> Result<Grant> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages cannot create grants".into(),
-            ));
-        }
         let subject = validate_grant_subject(&input.subject)?;
         let resource = validate_grant_resource(&input.resource)?;
         let verbs = validate_grant_verbs(&input.verbs)?;
@@ -407,17 +402,12 @@ impl Store {
     /// Lists non-expired grants visible to `actor`, optionally filtered by subject/resource/effect.
     pub fn list_grants(
         &self,
-        who: &Principal,
+        _who: &Principal,
         actor: &ActorContext,
         subject: Option<&str>,
         resource: Option<&str>,
         effect: Option<&str>,
     ) -> Result<Vec<Grant>> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages cannot list grants".into(),
-            ));
-        }
         let now = timefmt::now();
         let mut sql = String::from(
             "SELECT id, subject, resource, verbs, effect, fields, condition, granted_by, expire_time, create_time
@@ -481,11 +471,6 @@ impl Store {
         actor: &ActorContext,
         raw_id: &str,
     ) -> Result<()> {
-        if matches!(who, Principal::Share { .. }) {
-            return Err(Error::PermissionDenied(
-                "shared pages cannot revoke grants".into(),
-            ));
-        }
         let id = raw_id.strip_prefix("grants/").unwrap_or(raw_id);
         let grant: Grant = self
             .conn()

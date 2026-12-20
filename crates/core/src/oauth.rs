@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::auth::{hash_secret, Role};
+use crate::auth::hash_secret;
 use crate::store::Store;
 use crate::{ids, timefmt, Error, Result};
 
@@ -501,7 +501,7 @@ impl Store {
         &self,
         id: &str,
         person: &str,
-        role: Role,
+        is_superuser: bool,
         read: &[String],
         read_seconds: i64,
         issuer: &str,
@@ -517,7 +517,7 @@ impl Store {
                 Some(read_seconds)
             },
         };
-        self.approve_authorization_with_grants(id, person, role, &grants, issuer)
+        self.approve_authorization_with_grants(id, person, is_superuser, &grants, issuer)
     }
 
     /// Approves an OAuth request with tiered per-collection assistant grants
@@ -526,17 +526,12 @@ impl Store {
         &self,
         id: &str,
         person: &str,
-        role: Role,
+        is_superuser: bool,
         grants: &AgentGrantSpec,
         issuer: &str,
     ) -> Result<String> {
-        if role == Role::Guest {
-            return Err(Error::PermissionDenied(
-                "guests can't connect agents".into(),
-            ));
-        }
         let req = self.authorization_request(id)?;
-        let validated = self.validate_agent_grants(role, grants)?;
+        let validated = self.validate_agent_grants(is_superuser, grants)?;
         let base_scopes: Vec<String> = if grants.include_builder {
             BUILD_SCOPES.iter().map(|s| s.to_string()).collect()
         } else {
@@ -604,7 +599,7 @@ impl Store {
 
     fn validate_agent_grants(
         &self,
-        role: Role,
+        is_superuser: bool,
         grants: &AgentGrantSpec,
     ) -> Result<ValidatedAgentGrants> {
         let mut seen = std::collections::BTreeSet::new();
@@ -613,9 +608,9 @@ impl Store {
 
         for c in &grants.write {
             let coll = self.collection(c)?;
-            if coll.name == "people" && role != Role::Admin {
+            if coll.name == "users" && !is_superuser {
                 return Err(Error::PermissionDenied(
-                    "only admins can let an agent write people".into(),
+                    "only superusers can let an agent write users".into(),
                 ));
             }
             if seen.insert(coll.name.clone()) {
@@ -625,9 +620,9 @@ impl Store {
         }
         for c in &grants.read {
             let coll = self.collection(c)?;
-            if coll.name == "people" && role != Role::Admin {
+            if coll.name == "users" && !is_superuser {
                 return Err(Error::PermissionDenied(
-                    "only admins can let an agent read people".into(),
+                    "only superusers can let an agent read users".into(),
                 ));
             }
             if seen.insert(coll.name.clone()) {
@@ -660,7 +655,7 @@ impl Store {
         &self,
         id: &str,
         actor: &str,
-        role: Role,
+        is_superuser: bool,
         grants: &AgentGrantSpec,
     ) -> Result<Connection> {
         let app_id: String = self
@@ -672,7 +667,7 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("agent-connections/{id} not found")))?;
-        let validated = self.validate_agent_grants(role, grants)?;
+        let validated = self.validate_agent_grants(is_superuser, grants)?;
         let base_scopes: Vec<String> = if grants.include_builder {
             BUILD_SCOPES.iter().map(|s| s.to_string()).collect()
         } else {
@@ -1091,7 +1086,9 @@ mod tests {
     fn the_whole_flow_with_rotation_and_reuse_detection() {
         let store = Store::open_in_memory().unwrap();
         crate::schema::test_schemas::register(&store, &["receipts"]);
-        store.complete_setup("Ellis", "alex", "Alex").unwrap();
+        store
+            .create_superuser_with_id(Some("alex"), "alex@example.com", Some("password123"), Some("Alex"), "test")
+            .unwrap();
         let client = store
             .register_client("Claude Code", &["http://localhost:5555/callback".into()])
             .unwrap();
@@ -1124,8 +1121,8 @@ mod tests {
         let to = store
             .approve_authorization(
                 &req,
-                "people/alex",
-                Role::Admin,
+                "superusers/alex",
+                true,
                 &["receipts".into()],
                 3600,
                 "http://localhost:8787",
@@ -1178,7 +1175,7 @@ mod tests {
             )
             .unwrap();
         let to = store
-            .approve_authorization(&req, "people/alex", Role::Admin, &[], 0, "x")
+            .approve_authorization(&req, "superusers/alex", true, &[], 0, "x")
             .unwrap();
         let code = to
             .split("code=")
@@ -1241,7 +1238,7 @@ mod tests {
             )
             .unwrap();
         let agent_redirect = store
-            .approve_authorization(&agent_req, "people/alex", Role::Admin, &[], 0, "https://h")
+            .approve_authorization(&agent_req, "superusers/alex", true, &[], 0, "https://h")
             .unwrap();
         let agent_code = agent_redirect
             .split("code=")

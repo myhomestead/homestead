@@ -910,7 +910,7 @@ pub fn mint_async_invocation_token(hub: &Hub, inv: &Invocation) -> Option<(Strin
         id: format!("async-{}", inv.target_id),
         scopes: effective_scopes.clone(),
         extensions: Vec::new(),
-        person: None,
+        user: None,
         granted: Vec::new(),
         cel_constraint: None,
     };
