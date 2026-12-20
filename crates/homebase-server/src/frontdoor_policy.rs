@@ -653,7 +653,7 @@ fn allowed_in_apps_and_shares(hub: Option<&Hub>, method: &Method, path: &str, ho
     if *method == Method::POST
         && matches!(
             path,
-            "/oauth/register" | "/oauth/token" | "/oauth/revoke" | "/mcp"
+            "/oauth/register" | "/oauth/device/authorize" | "/oauth/token" | "/oauth/revoke" | "/mcp"
         )
     {
         return true;

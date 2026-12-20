@@ -14,7 +14,7 @@ Server & Auth:
   homebase superuser list [--dir <path>] [--db <path>] [--json]
   homebase superuser delete <email-or-id> [--dir <path>] [--db <path>]
   homebase status [--json]
-  homebase login --hub <url> (--token <token> | --email <email> --password <pw> [--user])
+  homebase login --hub <url> (--token <token> | --email <email> --password <pw> [--user] | --device [--scopes <s1,s2>] [--name <label>] [--ttl <secs>])
   homebase mcp
 
 Collections & Data:
@@ -113,6 +113,7 @@ async fn main() {
                     | "--name"
                     | "--kind"
                     | "--scopes"
+                    | "--ttl"
                     | "--since"
                     | "--recovery-key"
             ) {
@@ -282,8 +283,82 @@ async fn main() {
                 })
                 .unwrap_or_else(|e| fail(e));
                 println!("Signed in to {hub} as {email}");
+            } else if has("--device") {
+                let scopes_str = flag("--scopes").unwrap_or_else(|| "*:read".into());
+                let name = flag("--name").unwrap_or_else(|| "Homebase CLI".into());
+                let ttl: Option<i64> = flag("--ttl").and_then(|s| s.parse().ok());
+                let client_id = "homebase-cli".to_string();
+                let mut req_body = json!({
+                    "client_id": client_id,
+                    "client_name": name,
+                    "scope": scopes_str,
+                });
+                if let Some(t) = ttl {
+                    req_body["ttl_seconds"] = json!(t);
+                }
+                let start_url = format!("{hub}/oauth/device/authorize");
+                let started: Value = ureq::post(&start_url)
+                    .set("Content-Type", "application/json")
+                    .send_json(req_body)
+                    .unwrap_or_else(|e| fail(format!("device authorize failed: {e}")))
+                    .into_json()
+                    .unwrap_or_else(|e| fail(format!("invalid response: {e}")));
+                let device_code = started["device_code"]
+                    .as_str()
+                    .unwrap_or_else(|| fail("missing device_code"))
+                    .to_string();
+                let user_code = started["user_code"].as_str().unwrap_or("?");
+                let verify_uri = started["verification_uri_complete"]
+                    .as_str()
+                    .or_else(|| started["verification_uri"].as_str())
+                    .unwrap_or(&hub);
+                let interval = started["interval"].as_u64().unwrap_or(2).clamp(1, 10);
+                println!("Open this URL to approve access:\n  {verify_uri}\n");
+                println!("Enter code: {user_code}\nWaiting for approval...");
+
+                let token_url = format!("{hub}/oauth/token");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(interval));
+                    let resp = ureq::post(&token_url)
+                        .set("Content-Type", "application/json")
+                        .send_json(json!({
+                            "grant_type": homestead_core::DEVICE_GRANT_TYPE,
+                            "device_code": device_code,
+                            "client_id": client_id,
+                        }));
+                    match resp {
+                        Ok(r) => {
+                            let tok_json: Value = r.into_json().unwrap_or_else(|e| fail(e));
+                            let token = tok_json["access_token"]
+                                .as_str()
+                                .unwrap_or_else(|| fail("missing access_token"))
+                                .to_string();
+                            save_config(&Config {
+                                hub: hub.clone(),
+                                token,
+                                client_id: tok_json["client_id"].as_str().map(str::to_string),
+                                refresh_token: None,
+                            })
+                            .unwrap_or_else(|e| fail(e));
+                            println!("Approved! Signed in to {hub} (scoped agent token saved).");
+                            break;
+                        }
+                        Err(ureq::Error::Status(_, r)) => {
+                            let err_json: Value = r.into_json().unwrap_or(Value::Null);
+                            let err = err_json["error"].as_str().unwrap_or("");
+                            if err == "authorization_pending" || err == "slow_down" {
+                                continue;
+                            }
+                            fail(format!(
+                                "device authorization failed: {}",
+                                err_json["error_description"].as_str().unwrap_or(err)
+                            ));
+                        }
+                        Err(e) => fail(format!("token poll failed: {e}")),
+                    }
+                }
             } else {
-                fail("pass --token <token> or --email <email> --password <password>");
+                fail("pass --token <token>, --email <email> --password <password>, or --device");
             }
         }
         "status" => {

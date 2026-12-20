@@ -13,6 +13,7 @@ import { PersonView } from "./views/PersonView";
 import { AppsView } from "./views/AppsView";
 import { AppDetailView } from "./views/AppDetailView";
 import { AuthorizeView } from "./views/AuthorizeView";
+import { DeviceApproveView } from "./views/DeviceApproveView";
 import { GuestView, HomeScreenView } from "./views/HomeScreenView";
 import { SettingsView } from "./views/SettingsView";
 import { FrontDoorView } from "./views/FrontDoorView";
@@ -153,6 +154,19 @@ function ConsoleRouter() {
       <div className="min-h-screen bg-background px-4 py-10">
         <div className="mx-auto max-w-xl">
           <AuthorizeView id={authMatch[1]} />
+        </div>
+      </div>
+    );
+  }
+
+  if (path === "/device" || path.startsWith("/device?")) {
+    const qIndex = path.indexOf("?");
+    const params = new URLSearchParams(qIndex >= 0 ? path.slice(qIndex + 1) : "");
+    const initialCode = params.get("user_code") || "";
+    return (
+      <div className="min-h-screen bg-background px-4 py-10">
+        <div className="mx-auto max-w-xl">
+          <DeviceApproveView initialCode={initialCode} />
         </div>
       </div>
     );

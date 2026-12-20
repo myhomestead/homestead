@@ -255,8 +255,13 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/oauth/register", post(oauth::register))
         .route("/oauth/authorize", get(oauth::authorize))
+        .route("/oauth/device/authorize", post(oauth::device_authorize))
         .route("/oauth/token", post(oauth::token))
         .route("/oauth/revoke", post(oauth::revoke))
+        .route(
+            "/v1/device-authorizations/{code}",
+            get(oauth::get_device_authorization).post(oauth::decide_device_authorization),
+        )
         .route(
             "/v1/oauth-requests/{id}",
             get(oauth::get_request).post(oauth::decide),

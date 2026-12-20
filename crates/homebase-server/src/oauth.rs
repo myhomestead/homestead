@@ -262,13 +262,33 @@ pub async fn authorize(
     }
 }
 
-/// `POST /oauth/token`, form-encoded.
+/// `POST /oauth/token`, form-encoded (or JSON for device flow convenience).
 pub async fn token(
     State(hub): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let form: HashMap<String, String> = form_urlencoded(&body);
+    let form: HashMap<String, String> = if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"))
+    {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .map(|obj| {
+                obj.into_iter()
+                    .filter_map(|(k, v)| match v {
+                        Value::String(s) => Some((k, s)),
+                        Value::Number(n) => Some((k, n.to_string())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        form_urlencoded(&body)
+    };
     let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
     let ip = crate::auth::client_ip(&headers);
     if let Err(e) = hub.limiter_check(
@@ -278,19 +298,26 @@ pub async fn token(
     ) {
         return e.into_response();
     }
-    let result = match get("grant_type") {
-        "authorization_code" => hub.store.exchange_code(
-            get("code"),
-            get("client_id"),
-            get("redirect_uri"),
-            get("code_verifier"),
-        ),
+    let result: std::result::Result<Value, OAuthError> = match get("grant_type") {
+        "authorization_code" => hub
+            .store
+            .exchange_code(
+                get("code"),
+                get("client_id"),
+                get("redirect_uri"),
+                get("code_verifier"),
+            )
+            .map(|t| serde_json::to_value(t).unwrap_or(Value::Null)),
         "refresh_token" => hub
             .store
-            .refresh_agent(get("refresh_token"), get("client_id")),
+            .refresh_agent(get("refresh_token"), get("client_id"))
+            .map(|t| serde_json::to_value(t).unwrap_or(Value::Null)),
+        homestead_core::DEVICE_GRANT_TYPE => hub
+            .store
+            .exchange_device_code(get("device_code"), get("client_id")),
         _ => Err(OAuthError {
             error: "unsupported_grant_type",
-            description: "use authorization_code or refresh_token".into(),
+            description: "use authorization_code, refresh_token, or urn:ietf:params:oauth:grant-type:device_code".into(),
         }),
     };
     match result {
@@ -301,6 +328,142 @@ pub async fn token(
             res
         }
         Err(e) => oauth_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// `POST /oauth/device/authorize` (RFC 8628): starts a headless CLI / background-agent
+/// device authorization request. Accepts form-encoded or JSON bodies.
+pub async fn device_authorize(
+    State(hub): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let ip = crate::auth::client_ip(&headers);
+    if let Err(e) = hub.limiter_check(&format!("oauth-device:{ip}"), 30, Duration::from_secs(600)) {
+        return e.into_response();
+    }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+    let (client_id, client_name, scopes, ttl_seconds) = if is_json {
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                OAuthError {
+                    error: "invalid_request",
+                    description: "body must be valid JSON".into(),
+                },
+            );
+        };
+        let cid = v
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cname = v
+            .get("client_name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let scopes = if let Some(arr) = v.get("scopes").and_then(Value::as_array) {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            homestead_core::device_flow::parse_scope_list(v.get("scope").and_then(Value::as_str))
+        };
+        let ttl = v.get("ttl_seconds").and_then(Value::as_i64);
+        (cid, cname, scopes, ttl)
+    } else {
+        let form = form_urlencoded(&body);
+        let cid = form.get("client_id").cloned().unwrap_or_default();
+        let cname = form.get("client_name").cloned();
+        let scopes = homestead_core::device_flow::parse_scope_list(
+            form.get("scope").map(String::as_str),
+        );
+        let ttl = form.get("ttl_seconds").and_then(|s| s.parse::<i64>().ok());
+        (cid, cname, scopes, ttl)
+    };
+
+    let issuer = base_url(&hub, &headers);
+    match hub.store.start_device_authorization(
+        &issuer,
+        &client_id,
+        client_name.as_deref(),
+        scopes,
+        ttl_seconds,
+    ) {
+        Ok(started) => {
+            let mut res = Json(started).into_response();
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res
+        }
+        Err(e) => oauth_error(
+            StatusCode::BAD_REQUEST,
+            OAuthError {
+                error: "invalid_request",
+                description: e.to_string(),
+            },
+        ),
+    }
+}
+
+/// `GET /v1/device-authorizations/{code}` — Human inspection of a pending device authorization.
+pub async fn get_device_authorization(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(code): Path<String>,
+) -> ApiResult {
+    let actor = hub.store.actor_context(&who)?;
+    if actor.is_agent || matches!(who, Principal::App { .. } | Principal::Share { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "agents cannot inspect or approve device authorizations".into(),
+        )));
+    }
+    ok_json(hub.store.get_device_authorization_by_user_code(&code)?)
+}
+
+/// `POST /v1/device-authorizations/{code}:approve` or `:deny` — Human decision (`!is_agent`).
+pub async fn decide_device_authorization(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(code_action): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let actor = hub.store.actor_context(&who)?;
+    if actor.is_agent || matches!(who, Principal::App { .. } | Principal::Share { .. }) {
+        return Err(ApiError(Error::PermissionDenied(
+            "agents cannot approve or deny device authorizations".into(),
+        )));
+    }
+    let Some((code, action)) = code_action.split_once(':') else {
+        return Err(ApiError(Error::invalid(
+            "expected /v1/device-authorizations/{code}:approve or :deny",
+        )));
+    };
+    match action {
+        "approve" => {
+            let input: homestead_core::ApproveDeviceInput = if body.is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_slice(&body)
+                    .map_err(|e| ApiError(Error::invalid(format!("invalid JSON: {e}"))))?
+            };
+            let info = hub.store.approve_device_authorization(&who, code, input)?;
+            ok_json(info)
+        }
+        "deny" => {
+            hub.store.deny_device_authorization(&who, code)?;
+            ok_json(json!({ "denied": true, "user_code": homestead_core::device_flow::normalize_user_code(code) }))
+        }
+        other => Err(ApiError(Error::NotFound(format!(
+            "no device authorization action \"{other}\""
+        )))),
     }
 }
 

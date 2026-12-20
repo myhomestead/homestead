@@ -1553,6 +1553,10 @@ pub fn build_openapi(homestead_name: &str, server_url: &str, collections: &[Coll
         ("/v1/auth/oauth/{provider}/callback", "Complete external OAuth2/OIDC callback and issue user session", "get"),
         ("/v1/auth/identities", "List external OAuth identities linked to the signed-in user", "get"),
         ("/v1/auth/identities/{id}", "Unlink an external OAuth identity (blocks removing last login method)", "delete"),
+        ("/oauth/device/authorize", "Start an RFC 8628 Device Authorization Grant for a headless CLI or background agent", "post"),
+        ("/v1/device-authorizations/{code}", "Inspect a pending RFC 8628 device authorization code (human only)", "get"),
+        ("/v1/device-authorizations/{code}:approve", "Approve a pending device authorization with scoped, attenuated agent token (human only)", "post"),
+        ("/v1/device-authorizations/{code}:deny", "Deny a pending device authorization (human only)", "post"),
     ] {
         paths.insert(
             p.into(),

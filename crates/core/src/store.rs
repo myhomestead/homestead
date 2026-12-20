@@ -233,6 +233,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::ai::SCHEMA)?;
     conn.execute_batch(crate::feed::SCHEMA)?;
     conn.execute_batch(crate::oauth::SCHEMA)?;
+    conn.execute_batch(crate::device_flow::SCHEMA)?;
     conn.execute_batch(crate::search::SCHEMA)?;
     conn.execute_batch(crate::operations::SCHEMA)?;
     conn.execute_batch(crate::proposals::SCHEMA)?;

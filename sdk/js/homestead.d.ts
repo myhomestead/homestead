@@ -726,6 +726,40 @@ export interface AuthApi extends Partial<OAuthController> {
     list(): Promise<Record<string, unknown>[]>;
     unlink(id: string): Promise<{ deleted: boolean; id: string }>;
   };
+  startDeviceFlow(opts?: {
+    client_id?: string;
+    client_name?: string;
+    scopes?: string[];
+    scope?: string;
+    ttl_seconds?: number;
+  }): Promise<{
+    device_code: string;
+    user_code: string;
+    verification_uri: string;
+    verification_uri_complete: string;
+    expires_in: number;
+    interval: number;
+  }>;
+  pollDeviceToken(opts: {
+    device_code: string;
+    client_id?: string;
+    interval?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<{
+    access_token: string;
+    token_type: string;
+    expires_in: number;
+    scope: string;
+    client_id: string;
+    is_agent: boolean;
+  }>;
+  getDeviceAuthorization(userCode: string): Promise<Record<string, unknown>>;
+  approveDevice(
+    userCode: string,
+    opts?: { scopes?: string[]; ttl_seconds?: number; cel_constraint?: string },
+  ): Promise<Record<string, unknown>>;
+  denyDevice(userCode: string): Promise<{ denied: boolean; user_code: string }>;
 }
 
 export interface HomesteadClient<Schema extends Record<string, Resource> = Record<string, Resource>> {
