@@ -124,7 +124,34 @@ pub fn visible(
     id: &str,
     access: Access,
 ) -> Result<Resource> {
-    visible_with_version(hub, who, collection, id, access, None)
+    visible_with_actor(hub, who, None, collection, id, access)
+}
+
+pub fn visible_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    id: &str,
+    access: Access,
+) -> Result<Resource> {
+    let raw = visible_raw_with_actor(
+        hub,
+        who,
+        actor_override,
+        collection,
+        id,
+        access_to_verb(access),
+        None,
+    )?;
+    if access == Access::Read {
+        note(hub, who, collection, false);
+        let redacted =
+            hub.store
+                .redact_resource_for_actor(who, actor_override, collection, &raw)?;
+        return Ok(redacted);
+    }
+    Ok(raw)
 }
 
 pub fn visible_with_version(
@@ -135,15 +162,7 @@ pub fn visible_with_version(
     access: Access,
     _schema_version: Option<u32>,
 ) -> Result<Resource> {
-    let raw = visible_raw(hub, who, collection, id, access_to_verb(access))?;
-    if access == Access::Read {
-        note(hub, who, collection, false);
-        let redacted = hub
-            .store
-            .redact_resource_for_actor(who, None, collection, &raw)?;
-        return Ok(redacted);
-    }
-    Ok(raw)
+    visible_with_actor(hub, who, None, collection, id, access)
 }
 
 /// Counts what apps and agents read and change, for the access log.
@@ -166,20 +185,30 @@ pub fn list(
     collection: &str,
     params: ListParams,
 ) -> Result<ListResult> {
-    list_with_version(hub, who, collection, params, None)
+    list_with_actor(hub, who, None, collection, params)
 }
 
 pub fn list_with_version(
     hub: &Hub,
     who: &Principal,
     collection: &str,
-    mut params: ListParams,
+    params: ListParams,
     _schema_version: Option<u32>,
+) -> Result<ListResult> {
+    list_with_actor(hub, who, None, collection, params)
+}
+
+pub fn list_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    collection: &str,
+    mut params: ListParams,
 ) -> Result<ListResult> {
     check_app_scope(who, collection, RecordVerb::Read)?;
     let vis = hub
         .store
-        .list_visibility_filter(who, collection, collection)?;
+        .list_visibility_filter_with_actor(who, actor_override, collection, collection)?;
     if vis == VisibilityFilter::None {
         hub.store.collection(collection)?;
         note(hub, who, collection, false);
@@ -253,12 +282,24 @@ pub fn list_with_version(
                                     let allowed = rec.delete_time.is_none()
                                         && hub
                                             .store
-                                            .authorize_record(who, c, c, &rec, RecordVerb::Read)
+                                            .authorize_record_with_actor(
+                                                who,
+                                                actor_override,
+                                                c,
+                                                c,
+                                                &rec,
+                                                RecordVerb::Read,
+                                            )
                                             .unwrap_or(false);
                                     if allowed {
                                         let redacted = hub
                                             .store
-                                            .redact_resource_for_actor(who, None, c, &rec)
+                                            .redact_resource_for_actor(
+                                                who,
+                                                actor_override,
+                                                c,
+                                                &rec,
+                                            )
                                             .unwrap_or(rec);
                                         merged.push(redacted);
                                     }
@@ -1480,18 +1521,20 @@ pub fn link_delete_with_version(
     }))
 }
 
-fn endpoint_visible(hub: &Hub, who: &Principal, raw_path: &str) -> bool {
+fn endpoint_visible(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    raw_path: &str,
+) -> bool {
     let Ok((coll, id)) = split_path(raw_path) else {
         return false;
     };
     let Ok(rec) = hub.store.get(coll, id) else {
         return false;
     };
-    if !who.can_see_owner(&rec.owner) {
-        return false;
-    }
     hub.store
-        .authorize_record(who, coll, coll, &rec, RecordVerb::Read)
+        .authorize_record_with_actor(who, actor_override, coll, coll, &rec, RecordVerb::Read)
         .unwrap_or(false)
 }
 
@@ -1505,8 +1548,19 @@ pub fn link_list_with_version(
     direction: Option<&str>,
     _schema_version: Option<u32>,
 ) -> Result<Value> {
+    link_list_with_actor(hub, who, None, path, relation, direction)
+}
+
+pub fn link_list_with_actor(
+    hub: &Hub,
+    who: &Principal,
+    actor_override: Option<&ActorContext>,
+    path: &str,
+    relation: Option<&str>,
+    direction: Option<&str>,
+) -> Result<Value> {
     let (coll, id) = split_path(path)?;
-    visible_raw(hub, who, coll, id, RecordVerb::Read)?;
+    visible_raw_with_actor(hub, who, actor_override, coll, id, RecordVerb::Read, None)?;
     note(hub, who, coll, false);
 
     let canonical = format!("{coll}/{id}");
@@ -1514,8 +1568,8 @@ pub fn link_list_with_version(
 
     let mut out = Vec::with_capacity(raw_links.len());
     for (raw_from, rel, raw_to) in raw_links {
-        let from_ok = raw_from == canonical || endpoint_visible(hub, who, &raw_from);
-        let to_ok = raw_to == canonical || endpoint_visible(hub, who, &raw_to);
+        let from_ok = raw_from == canonical || endpoint_visible(hub, who, actor_override, &raw_from);
+        let to_ok = raw_to == canonical || endpoint_visible(hub, who, actor_override, &raw_to);
         if from_ok && to_ok {
             out.push(serde_json::json!({
                 "from_path": raw_from,

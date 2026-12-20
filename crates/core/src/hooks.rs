@@ -2636,6 +2636,10 @@ impl Store {
     }
 
     /// Atomically leases up to `max_items` due async Direct HTTP invocations for background dispatch.
+    ///
+    /// Each invocation's lease duration is sized to at least `max(lease_seconds, ceil(timeout_ms / 1000) + 30)`
+    /// (clamped to `5..=360` seconds) so long-running HTTP deliveries never have their lease reclaimed
+    /// mid-flight before the HTTP client timeout fires.
     pub fn lease_due_http_invocations(
         &self,
         max_items: usize,
@@ -2643,12 +2647,11 @@ impl Store {
     ) -> Result<Vec<Invocation>> {
         let limit = max_items.clamp(1, 32) as i64;
         let now = timefmt::now();
-        let lease_exp = timefmt::after(lease_seconds.clamp(5, 300));
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let ids: Vec<String> = {
+        let rows_meta: Vec<(String, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT id FROM invocations
+                "SELECT id, target_kind, target_id FROM invocations
                  WHERE transport = 'http'
                    AND mode = 'async'
                    AND (
@@ -2658,11 +2661,33 @@ impl Store {
                  ORDER BY create_time ASC, id ASC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![now, limit], |r| r.get(0))?;
+            let rows = stmt.query_map(params![now, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        let mut leased = Vec::with_capacity(ids.len());
-        for id in ids {
+        let mut leased = Vec::with_capacity(rows_meta.len());
+        for (id, target_kind, target_id) in rows_meta {
+            let target_timeout_ms: Option<i64> = if target_kind == "hook" {
+                tx.query_row(
+                    "SELECT timeout_ms FROM hooks WHERE id = ?1",
+                    params![target_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                tx.query_row(
+                    "SELECT timeout_ms FROM actions WHERE id = ?1",
+                    params![target_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+            };
+            let timeout_secs = target_timeout_ms
+                .map(|ms| (ms.clamp(100, 300_000) + 999) / 1000)
+                .unwrap_or(0);
+            let effective_lease = (timeout_secs + 30).max(lease_seconds).clamp(5, 360);
+            let lease_exp = timefmt::after(effective_lease);
             let lease_token = format!("lease_{}", ids::random(16));
             tx.execute(
                 "UPDATE invocations
@@ -2689,7 +2714,7 @@ impl Store {
     ) -> Result<Invocation> {
         let id = id.trim().strip_prefix("invocations/").unwrap_or(id.trim());
         let now = timefmt::now();
-        let new_exp = timefmt::after(extend_seconds.clamp(5, 300));
+        let new_exp = timefmt::after(extend_seconds.clamp(5, 360));
         let conn = self.conn();
         let cur = get_invocation_conn(&conn, id)?;
         if cur.status != InvocationStatus::Leased {
@@ -3372,5 +3397,73 @@ mod tests {
         assert_eq!(done.status, InvocationStatus::Succeeded);
         let op_ok = store.get_operation(&who, &op.id).unwrap();
         assert_eq!(op_ok.response, Some(json!({"voided": true})));
+    }
+
+    #[test]
+    fn http_lease_aligns_with_long_timeout_ms() {
+        let store = test_store();
+        let su = store
+            .create_superuser("lease@example.com", "password123", Some("Admin"), "test")
+            .unwrap();
+        let who = Principal::Superuser {
+            id: su.id.clone(),
+            email: su.email.clone(),
+        };
+        let actor = store.actor_context(&who).unwrap();
+
+        store
+            .create_hook(CreateHookInput {
+                id: Some("slow-http-hook".into()),
+                display_name: "Slow HTTP hook".into(),
+                description: String::new(),
+                collection: "invoices".into(),
+                event: HookEvent::AfterCreate,
+                priority: 100,
+                enabled: true,
+                filter_cel: None,
+                transport: TransportKind::Http,
+                worker_id: None,
+                http_url: Some("https://example.invalid/slow".into()),
+                http_secret: None,
+                http_headers: BTreeMap::new(),
+                timeout_ms: Some(180_000),
+                failure_policy: FailurePolicy::FailClosed,
+                max_attempts: 3,
+                recheck_on_approval: false,
+                token_mode: TokenMode::None,
+                token_scopes: vec![],
+                allow_self_trigger: false,
+                mutates_fields: vec![],
+                can_require_proposal: false,
+            })
+            .unwrap();
+
+        let ctx = OutboxEventContext::from_actor(actor, vec!["title".into()]);
+        let (_, enqueued) = store
+            .create_as_with_outbox(
+                "invoices",
+                Some("iv-slow"),
+                json!({"title": "Slow HTTP"}),
+                &who.path(),
+                None,
+                Some(&ctx),
+            )
+            .unwrap();
+        assert_eq!(enqueued.len(), 1);
+
+        // Even when the dispatcher passes a 60s default lease, a 180s HTTP timeout
+        // must get a lease of at least 180 + 30 = 210s so it isn't reclaimed mid-flight.
+        let leased = store.lease_due_http_invocations(8, 60).unwrap();
+        assert_eq!(leased.len(), 1);
+        let exp = leased[0]
+            .lease_expire_time
+            .as_deref()
+            .expect("lease_expire_time set");
+        let min_expected = timefmt::after(195);
+        let max_expected = timefmt::after(225);
+        assert!(
+            exp >= min_expected.as_str() && exp <= max_expected.as_str(),
+            "expected lease_expire_time ({exp}) in [{min_expected}, {max_expected}]"
+        );
     }
 }

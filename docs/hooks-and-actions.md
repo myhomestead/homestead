@@ -394,7 +394,18 @@ For `transport = "http"`, Homestead sends `POST <http_url>` with:
 - `2xx` with JSON body → parsed as decision (`before_*`), output (`action`), or acknowledgement (`after_*`).
 - `4xx` (except `408`/`429`) → non-retryable failure (for `before_*` with `fail_closed`, surfaces as `502 Bad Gateway` unless body is valid `{ "decision": "reject", ... }`; for `after_*`, moves directly to `dead_letter`).
 - `408`, `429`, `5xx`, connection error, or timeout → retryable for async `after_*`/actions; applies `failure_policy` (`fail_closed` → `503`/`504`, `fail_open` → `allow`) for sync `before_*`.
-- **SSRF protection:** Direct HTTP URLs must be `https://` by default; `http://127.0.0.1` / `localhost` allowed only when explicitly permitted by server config (`--allow-local-hook-urls` or dev mode). Link-local metadata IPs (`169.254.169.254`, etc.) are blocked by default.
+- **SSRF protection:** Direct HTTP URLs must be `https://` by default; `http://127.0.0.1` / `localhost` allowed only when explicitly permitted by server config (`HOMESTEAD_ALLOW_LOCAL_HOOK_URLS=1` or dev mode). Link-local metadata IPs (`169.254.169.254`, etc.) are blocked by default.
+
+### 4.5 Delivery Semantics, Lease Sizing & Worker Deduplication
+
+Async hooks (`after_*`) and async Custom Actions use **at-least-once delivery**:
+
+- **Lease alignment with `timeout_ms`:** When leasing an async HTTP invocation, Homestead automatically sizes `lease_expire_time` to at least `ceil(timeout_ms / 1000) + 30s` (up to 360 s) so a slow HTTP target never has its lease reclaimed while the socket is still in flight. Pull Workers can extend long jobs via `POST /v1/invocations/{id}:heartbeat`.
+- **When retries happen:** If the server crashes mid-delivery, a worker lease expires without `:complete`/`:fail`, or a worker/HTTP target returns a retryable error (`408`, `429`, `5xx`, network error, or `{ "retryable": true }`), Homestead increments `attempt` and redelivers the **same** invocation ID with exponential backoff until `max_attempts` is reached (then marks it `dead_letter`).
+- **How workers deduplicate side effects:** Every delivery of the same logical event carries the **same immutable invocation ID**:
+  - **Direct HTTP:** read the `X-Homestead-Invocation-Id` header (and `X-Homestead-Delivery-Attempt` for attempt count).
+  - **Pull Workers:** read `invocation.id` (and `invocation.attempt`).
+  - Record processed invocation IDs in a durable table or pass `invocation.id` as the upstream provider's idempotency key (e.g., Stripe `Idempotency-Key`, email message ID) so retries never duplicate external side effects.
 
 ---
 

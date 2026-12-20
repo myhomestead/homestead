@@ -213,10 +213,22 @@ pub fn build_fts_query(raw: &str) -> Option<String> {
 }
 
 impl Store {
-    /// Full-text search across all household collections the caller can read.
+    /// Full-text search across all collections the caller can read.
     pub fn search(
         &self,
         principal: &Principal,
+        query: &str,
+        collections: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_with_actor(principal, None, query, collections, limit)
+    }
+
+    /// Like [`search`], using a pre-built [`ActorContext`] (e.g., MCP `as_agent_channel()`).
+    pub fn search_with_actor(
+        &self,
+        principal: &Principal,
+        actor_override: Option<&crate::policy::ActorContext>,
         query: &str,
         collections: Option<&[String]>,
         limit: usize,
@@ -240,7 +252,12 @@ impl Store {
                     .as_ref()
                     .is_none_or(|set| set.contains(name.as_str()))
                     && !matches!(
-                        self.list_visibility_filter(principal, name, name),
+                        self.list_visibility_filter_with_actor(
+                            principal,
+                            actor_override,
+                            name,
+                            name
+                        ),
                         Ok(crate::access::VisibilityFilter::None)
                     )
             })
@@ -294,7 +311,14 @@ impl Store {
             rows
         };
 
-        let actor = self.actor_context(principal)?;
+        let owned_actor;
+        let actor = match actor_override {
+            Some(a) => a,
+            None => {
+                owned_actor = self.actor_context(principal)?;
+                &owned_actor
+            }
+        };
         let query_tokens: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|t| !t.is_empty())
@@ -309,7 +333,7 @@ impl Store {
             let allowed = self
                 .evaluate_record_policy(
                     principal,
-                    Some(&actor),
+                    Some(actor),
                     &hit.collection,
                     &hit.collection,
                     &rec,
@@ -321,7 +345,7 @@ impl Store {
                 continue;
             }
             let redacted =
-                self.redact_resource_for_actor(principal, Some(&actor), &hit.collection, &rec)?;
+                self.redact_resource_for_actor(principal, Some(actor), &hit.collection, &rec)?;
             if redacted.data.len() < rec.data.len() {
                 // Re-verify that the query matches the redacted visible text, preventing
                 // FTS side-channel leaks through hidden fields!

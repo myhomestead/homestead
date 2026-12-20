@@ -1762,7 +1762,10 @@ fn load_and_validate_blobs(
         let (blob, bytes) = store
             .read_blob(blob_id)
             .map_err(|_| AiError::InvalidRequest(format!("blob \"{raw_path}\" not found")))?;
-        if !principal.can_see_owner(&blob.owner) {
+        if !store
+            .authorize_blob(principal, &blob, homestead_core::Access::Read)
+            .unwrap_or(false)
+        {
             return Err(AiError::PermissionDenied(format!(
                 "{} cannot access blob \"{raw_path}\"",
                 principal.path()
