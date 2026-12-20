@@ -110,6 +110,12 @@ pub struct ActorContext {
     pub is_agent: bool,
     #[serde(default)]
     pub is_superuser: bool,
+    /// Origin hook path (`hooks/{id}`) when authenticated via a hook invocation token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_hook: Option<String>,
+    /// Current recursive hook trigger depth (`0` for direct external callers).
+    #[serde(default)]
+    pub trigger_depth: u8,
 }
 
 impl ActorContext {
@@ -134,6 +140,8 @@ impl ActorContext {
                     is_human: true,
                     is_agent: false,
                     is_superuser: true,
+                    origin_hook: None,
+                    trigger_depth: 0,
                 }
             }
             Principal::User { id, .. } => {
@@ -154,6 +162,8 @@ impl ActorContext {
                     is_human: true,
                     is_agent: false,
                     is_superuser: false,
+                    origin_hook: None,
+                    trigger_depth: 0,
                 }
             }
             Principal::Person { id, role } => {
@@ -175,6 +185,8 @@ impl ActorContext {
                     is_human: true,
                     is_agent: false,
                     is_superuser: false,
+                    origin_hook: None,
+                    trigger_depth: 0,
                 }
             }
             Principal::App {
@@ -212,6 +224,8 @@ impl ActorContext {
                     is_human: false,
                     is_agent: client_is_agent,
                     is_superuser: false,
+                    origin_hook: None,
+                    trigger_depth: 0,
                 }
             }
             Principal::Share { share, person } => {
@@ -232,6 +246,8 @@ impl ActorContext {
                     is_human: false,
                     is_agent: false,
                     is_superuser: false,
+                    origin_hook: None,
+                    trigger_depth: 0,
                 }
             }
         }
@@ -311,6 +327,13 @@ impl ActorContext {
         self.groups.iter().any(|g| g == &canon || g == group_ref)
     }
 
+    /// Attaches hook recursion tracking metadata (`origin_hook`, `trigger_depth`).
+    pub fn with_hook_meta(mut self, origin_hook: Option<String>, trigger_depth: u8) -> Self {
+        self.origin_hook = origin_hook;
+        self.trigger_depth = trigger_depth;
+        self
+    }
+
     pub fn to_cel_value(&self) -> Value {
         json!({
             "kind": self.kind.as_str(),
@@ -323,9 +346,12 @@ impl ActorContext {
             "role": self.role,
             "groups": self.groups,
             "client_groups": self.client_groups,
+            "is_authenticated": true,
             "is_human": self.is_human,
             "is_agent": self.is_agent,
             "is_superuser": self.is_superuser,
+            "origin_hook": self.origin_hook,
+            "trigger_depth": self.trigger_depth,
         })
     }
 }
@@ -1870,6 +1896,8 @@ mod tests {
             is_human: false,
             is_agent: true,
             is_superuser: false,
+            origin_hook: None,
+            trigger_depth: 0,
         }
     }
 
@@ -1890,6 +1918,8 @@ mod tests {
             is_human: true,
             is_agent: false,
             is_superuser: false,
+            origin_hook: None,
+            trigger_depth: 0,
         }
     }
 

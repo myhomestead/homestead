@@ -763,20 +763,21 @@ pub(crate) fn issue_with_constraints(
     scopes_override: Option<Vec<String>>,
     cel_constraint: Option<String>,
 ) -> Result<IssuedToken> {
-    let (prefix, letter) = match kind {
-        "session" => ("ss", 's'),
-        "superuser_session" => ("su", 'x'),
-        "user_session" => ("us", 'u'),
-        "impersonation" => ("im", 'i'),
-        "device" => ("dv", 'd'),
-        "app" => ("ak", 'a'),
-        "page" => ("pg", 'p'),
-        "share" => ("sv", 'v'),
-        "agent" => ("at", 'o'),
-        "attenuated" => ("an", 't'),
+    let (prefix, secret) = match kind {
+        "session" => ("ss", new_secret('s')),
+        "superuser_session" => ("su", new_secret('x')),
+        "user_session" => ("us", new_secret('u')),
+        "impersonation" => ("im", new_secret('i')),
+        "device" => ("dv", new_secret('d')),
+        "app" => ("ak", new_secret('a')),
+        "page" => ("pg", new_secret('p')),
+        "share" => ("sv", new_secret('v')),
+        "agent" => ("at", new_secret('o')),
+        "attenuated" => ("an", new_secret('t')),
+        "worker" => ("wk", format!("hbw_{}", ids::random(32))),
+        "hook_invocation" => ("hi", format!("hbi_{}", ids::random(32))),
         _ => return Err(Error::Internal(format!("unknown token kind {kind}"))),
     };
-    let secret = new_secret(letter);
     let scopes_json = scopes_override
         .as_ref()
         .map(serde_json::to_string)
@@ -825,6 +826,48 @@ fn issue(
         None,
         None,
     )
+}
+
+/// Issues a short-lived hook/action invocation token carrying recursion metadata.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn issue_hook_invocation_token_conn(
+    conn: &Connection,
+    principal: &str,
+    expire_time: String,
+    scopes: Vec<String>,
+    cel_constraint: Option<String>,
+    origin_hook: &str,
+    trigger_depth: u8,
+) -> Result<(String, IssuedToken)> {
+    let token_id = ids::generate("hi");
+    let secret = format!("hbi_{}", ids::random(32));
+    let scopes_json = serde_json::to_string(&scopes)
+        .map_err(|e| Error::Internal(format!("can't serialize scopes: {e}")))?;
+    conn.execute(
+        "INSERT INTO tokens (id, hash, kind, principal, create_time, expire_time, cel_constraint, scopes_override, origin_hook, trigger_depth)
+         VALUES (?1, ?2, 'hook_invocation', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            token_id,
+            hash_secret(&secret),
+            principal,
+            timefmt::now(),
+            expire_time,
+            cel_constraint,
+            scopes_json,
+            origin_hook,
+            trigger_depth as i64,
+        ],
+    )?;
+    Ok((
+        token_id,
+        IssuedToken {
+            token: secret,
+            expire_time: Some(expire_time),
+            principal: principal.to_string(),
+            scopes: Some(scopes),
+            cel_constraint,
+        },
+    ))
 }
 
 /// Issues a token of `kind` for `principal`, for other modules.
@@ -922,6 +965,15 @@ impl Store {
 
     /// Resolves a bearer token to its caller, and slides its expiry forward.
     pub fn authenticate(&self, token: &str) -> Result<Principal> {
+        self.authenticate_with_hook_meta(token).map(|(p, _)| p)
+    }
+
+    /// Resolves a bearer token to its caller plus any hook recursion metadata
+    /// (`origin_hook`, `trigger_depth`) carried by `hook_invocation` tokens.
+    pub fn authenticate_with_hook_meta(
+        &self,
+        token: &str,
+    ) -> Result<(Principal, crate::hooks::HookTokenMeta)> {
         let unauthenticated = || Error::Unauthenticated("sign in again".into());
         let conn = self.conn();
         #[allow(clippy::type_complexity)]
@@ -932,9 +984,13 @@ impl Store {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
+            i64,
         )> = conn
             .query_row(
-                "SELECT id, kind, principal, expire_time, cel_constraint, scopes_override FROM tokens
+                "SELECT id, kind, principal, expire_time, cel_constraint, scopes_override,
+                        origin_hook, COALESCE(trigger_depth, 0)
+                 FROM tokens
                  WHERE hash = ?1 AND revoke_time IS NULL",
                 params![hash_secret(token)],
                 |r| {
@@ -945,12 +1001,26 @@ impl Store {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
-        let (id, kind, principal, expire_time, cel_constraint, scopes_override) =
-            row.ok_or_else(unauthenticated)?;
+        let (
+            id,
+            kind,
+            principal,
+            expire_time,
+            cel_constraint,
+            scopes_override,
+            origin_hook,
+            trigger_depth,
+        ) = row.ok_or_else(unauthenticated)?;
+        // Worker control-plane tokens (`hbw_`) are strictly isolated to worker protocol endpoints.
+        if kind == "worker" {
+            return Err(unauthenticated());
+        }
         let now = timefmt::now();
         if expire_time.as_deref().is_some_and(|t| t <= now.as_str()) {
             return Err(unauthenticated());
@@ -965,9 +1035,8 @@ impl Store {
         let resolved = if let Some(su_id) = principal.strip_prefix("superusers/") {
             let email =
                 crate::auth_v2::superuser_email_conn(&conn, su_id)?.ok_or_else(unauthenticated)?;
-            if parsed_override.is_some() || cel_constraint.is_some() {
-                // Attenuated tokens minted from a superuser are explicitly scoped and
-                // NEVER retain unrestricted superuser bypass.
+            if parsed_override.is_some() || cel_constraint.is_some() || kind == "hook_invocation" {
+                // Attenuated or hook invocation tokens NEVER retain unrestricted superuser bypass.
                 let effective_scopes = parsed_override.unwrap_or_else(|| {
                     vec!["*:write".into(), "blobs:write".into(), "schema:read".into()]
                 });
@@ -988,7 +1057,7 @@ impl Store {
         } else if let Some(user_id) = principal.strip_prefix("users/") {
             let email = crate::auth_v2::active_user_email_conn(&conn, user_id)?
                 .ok_or_else(unauthenticated)?;
-            if parsed_override.is_some() || cel_constraint.is_some() {
+            if parsed_override.is_some() || cel_constraint.is_some() || kind == "hook_invocation" {
                 let effective_scopes = parsed_override.unwrap_or_else(|| {
                     vec!["*:write".into(), "blobs:write".into(), "schema:read".into()]
                 });
@@ -1008,7 +1077,7 @@ impl Store {
             }
         } else if let Some(person) = principal.strip_prefix("people/") {
             let role = person_role(&conn, person)?.ok_or_else(unauthenticated)?;
-            if parsed_override.is_some() || cel_constraint.is_some() {
+            if parsed_override.is_some() || cel_constraint.is_some() || kind == "hook_invocation" {
                 let effective_scopes = parsed_override.unwrap_or_else(|| match role {
                     Role::Admin => vec!["*:write".into(), "blobs:write".into(), "schema:write".into()],
                     Role::Member => vec!["*:write".into(), "blobs:write".into(), "schema:read".into()],
@@ -1027,6 +1096,16 @@ impl Store {
                     id: person.to_string(),
                     role,
                 }
+            }
+        } else if principal.starts_with("hooks/") || principal.starts_with("actions/") {
+            let effective_scopes = parsed_override.unwrap_or_default();
+            Principal::App {
+                id: format!("hook-{id}"),
+                scopes: effective_scopes,
+                extensions: Vec::new(),
+                person: None,
+                granted: Vec::new(),
+                cel_constraint,
             }
         } else if let Some(app) = principal.strip_prefix("apps/") {
             let (app, person) = match app.split_once('@') {
@@ -1098,7 +1177,22 @@ impl Store {
             "UPDATE tokens SET last_used_time = ?2, expire_time = COALESCE(?3, expire_time) WHERE id = ?1",
             params![id, now, slide.map(timefmt::after)],
         )?;
-        Ok(resolved)
+        Ok((
+            resolved,
+            crate::hooks::HookTokenMeta {
+                origin_hook,
+                trigger_depth: trigger_depth.clamp(0, u8::MAX as i64) as u8,
+            },
+        ))
+    }
+
+    /// Revokes a single token by its internal row ID (used to clean up sync invocation tokens).
+    pub fn revoke_token_by_id(&self, token_id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE tokens SET revoke_time = ?2 WHERE id = ?1 AND revoke_time IS NULL",
+            params![token_id, timefmt::now()],
+        )?;
+        Ok(())
     }
 
     /// How long an app page's token lasts.

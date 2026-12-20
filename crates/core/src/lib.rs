@@ -24,6 +24,7 @@ pub mod feed;
 pub mod filter;
 pub mod grants;
 pub mod groups;
+pub mod hooks;
 pub mod ids;
 pub mod merge;
 pub mod oauth;
@@ -68,6 +69,13 @@ pub use device_flow::{
 pub use error::{Error, Result};
 pub use grants::{CreateGrantInput, Grant, GrantEffect};
 pub use groups::{AddGroupMemberInput, CreateGroupInput, Group, GroupMember};
+pub use hooks::{
+    Action, ActionScope, ActionSummary, BeforeHookDecision, CreateActionInput, CreateHookInput,
+    CreateWorkerInput, CreatedWorker, ExecutionMode, FailurePolicy, Hook, HookEvent, HookSummary,
+    HookTokenMeta, Invocation, InvocationStatus, ListInvocationsParams, OutboxEventContext,
+    TokenMode, TransportKind, UpdateActionInput, UpdateHookInput, UpdateWorkerInput, Worker,
+    DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
+};
 pub use operations::Operation;
 pub use policy::{
     ActorContext, ActorKind, ClientKind, CollectionPolicy, Decision, DefaultPosture, FieldPolicy,
@@ -81,7 +89,7 @@ pub use schema::{
     people_collection, users_collection, validate_collection_spec, Collection, Field, Kind,
 };
 pub use search::SearchHit;
-pub use store::{ListParams, ListResult, Resource, Revision, Store, UndoReport};
+pub use store::{ListParams, ListResult, OutboxObserver, Resource, Revision, Store, UndoReport};
 
 /// Server edition distinguishing the standalone `homebase` AEP backend from the
 /// full `homestead` private software app platform built on top of it.
