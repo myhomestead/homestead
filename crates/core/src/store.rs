@@ -177,6 +177,9 @@ pub type ChangeObserver = Arc<dyn Fn(i64) + Send + Sync>;
 /// Callback invoked after any collection schema is created, updated, or deleted.
 pub type SchemaObserver = Arc<dyn Fn() + Send + Sync>;
 
+/// Callback invoked after any transactional outbox invocations commit.
+pub type OutboxObserver = Arc<dyn Fn(&[crate::hooks::Invocation]) + Send + Sync>;
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// Folder holding uploaded files, by content hash.
@@ -201,6 +204,8 @@ pub struct Store {
     change_observer: Mutex<Option<ChangeObserver>>,
     /// Optional observer notified immediately after any collection schema mutation commits.
     schema_observer: Mutex<Option<SchemaObserver>>,
+    /// Optional observer notified immediately after any hook/action outbox rows commit.
+    outbox_observer: Mutex<Option<OutboxObserver>>,
 }
 
 
@@ -239,6 +244,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::proposals::SCHEMA)?;
     conn.execute_batch(crate::groups::SCHEMA)?;
     conn.execute_batch(crate::grants::SCHEMA)?;
+    conn.execute_batch(crate::hooks::SCHEMA)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS records_by_coll_owner ON records (collection, owner);",
     )?;
@@ -251,6 +257,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("tokens", "connection", "TEXT"),
         ("tokens", "cel_constraint", "TEXT"),
         ("tokens", "scopes_override", "TEXT"),
+        ("tokens", "origin_hook", "TEXT"),
+        ("tokens", "trigger_depth", "INTEGER NOT NULL DEFAULT 0"),
         ("collections", "policy", "TEXT"),
         ("apps", "client_kind", "TEXT NOT NULL DEFAULT 'app'"),
     ] {
@@ -340,6 +348,7 @@ impl Store {
             policy_cache: Mutex::new(HashMap::new()),
             change_observer: Mutex::new(None),
             schema_observer: Mutex::new(None),
+            outbox_observer: Mutex::new(None),
         };
         if !ephemeral_apps {
             store.ensure_apps_on_disk()?;
@@ -515,6 +524,25 @@ impl Store {
     /// Registers a callback invoked immediately after any collection schema mutation commits.
     pub fn set_schema_observer(&self, observer: SchemaObserver) {
         *self.schema_observer.lock().expect("schema_observer lock") = Some(observer);
+    }
+
+    /// Registers a callback invoked immediately after any hook/action outbox invocations commit.
+    pub fn set_outbox_observer(&self, observer: OutboxObserver) {
+        *self.outbox_observer.lock().expect("outbox_observer lock") = Some(observer);
+    }
+
+    pub(crate) fn notify_outbox_invocations(&self, invocations: &[crate::hooks::Invocation]) {
+        if invocations.is_empty() {
+            return;
+        }
+        let obs = self
+            .outbox_observer
+            .lock()
+            .expect("outbox_observer lock")
+            .clone();
+        if let Some(cb) = obs {
+            cb(invocations);
+        }
     }
 
     pub(crate) fn notify_schema_changed(&self) {
@@ -887,6 +915,43 @@ impl Store {
         self.create_as(collection, id, body, actor, person)
     }
 
+    /// Validates a create payload against the collection schema without writing to SQLite.
+    /// Returns the normalized JSON body (including `owner`).
+    pub fn validate_create_body(&self, collection: &str, body: Value) -> Result<Value> {
+        let coll = self.collection(collection)?;
+        let (owner, mut data) = split_body(&coll, body, "household")?;
+        data.insert("owner".into(), owner.into());
+        Ok(Value::Object(data))
+    }
+
+    /// Validates an update Merge Patch against `existing` and the collection schema without writing.
+    /// Returns the merged candidate JSON body (including `owner`).
+    pub fn validate_update_patch(
+        &self,
+        collection: &str,
+        existing: &Resource,
+        patch: &Value,
+    ) -> Result<Value> {
+        let coll = self.collection(collection)?;
+        let mut clean_patch = patch.clone();
+        if let Some(obj) = clean_patch.as_object_mut() {
+            for key in OUTPUT_ONLY {
+                obj.remove(*key);
+            }
+        } else {
+            return Err(Error::invalid("an update must be a JSON object"));
+        }
+        let mut merged = Value::Object(existing.data.clone());
+        merged
+            .as_object_mut()
+            .expect("object")
+            .insert("owner".into(), existing.owner.clone().into());
+        merge::apply(&mut merged, &clean_patch);
+        let (owner, mut data) = split_body(&coll, merged, &existing.owner)?;
+        data.insert("owner".into(), owner.into());
+        Ok(Value::Object(data))
+    }
+
     /// Creates a resource with explicit acting `person` (e.g., `"people/grandma"`
     /// when created via `"apps/family-photos"`), stamping `records.created_by`
     /// and `changes.person` while keeping `changes.actor` for 1-click app Undo.
@@ -898,6 +963,21 @@ impl Store {
         actor: &str,
         person: Option<&str>,
     ) -> Result<Resource> {
+        self.create_as_with_outbox(collection, id, body, actor, person, None)
+            .map(|(res, _)| res)
+    }
+
+    /// Creates a resource and, when `outbox_ctx` is provided, atomically enqueues
+    /// matching `after_create` hook invocations in the same SQLite transaction.
+    pub fn create_as_with_outbox(
+        &self,
+        collection: &str,
+        id: Option<&str>,
+        body: Value,
+        actor: &str,
+        person: Option<&str>,
+        outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
+    ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
         let coll = self.collection(collection)?;
         let id = match id {
             Some(id) => {
@@ -950,13 +1030,25 @@ impl Store {
             ],
         )?;
         let seq = log_change(&tx, &res, "create", actor, person, None)?;
+        let enqueued = match outbox_ctx {
+            Some(ctx) => crate::hooks::enqueue_after_hooks_on_tx(
+                &tx,
+                &res.collection,
+                crate::hooks::HookEvent::AfterCreate,
+                &res,
+                None,
+                ctx,
+            )?,
+            None => Vec::new(),
+        };
         tx.commit()?;
         drop(conn);
         if res.collection == "people" {
             self.invalidate_group_cache();
         }
         self.notify_change_seq(seq);
-        Ok(res)
+        self.notify_outbox_invocations(&enqueued);
+        Ok((res, enqueued))
     }
 
     /// Gets a resource. Soft-deleted resources are still returned, with
@@ -1194,6 +1286,23 @@ impl Store {
         actor: &str,
         person: Option<&str>,
     ) -> Result<Resource> {
+        self.update_as_with_outbox(collection, id, patch, if_match, actor, person, None)
+            .map(|(res, _)| res)
+    }
+
+    /// Updates a resource and, when `outbox_ctx` is provided, atomically enqueues
+    /// matching `after_update` hook invocations in the same SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_as_with_outbox(
+        &self,
+        collection: &str,
+        id: &str,
+        patch: Value,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
+        outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
+    ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
         let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1208,6 +1317,7 @@ impl Store {
             &current,
             if_match.or_else(|| patch.get("etag").and_then(Value::as_str)),
         )?;
+        let before_snapshot = current.to_json();
 
         let mut patch = patch;
         if let Some(obj) = patch.as_object_mut() {
@@ -1250,13 +1360,25 @@ impl Store {
             ],
         )?;
         let seq = log_change(&tx, &updated, "update", actor, person, Some(&patch))?;
+        let enqueued = match outbox_ctx {
+            Some(ctx) => crate::hooks::enqueue_after_hooks_on_tx(
+                &tx,
+                &updated.collection,
+                crate::hooks::HookEvent::AfterUpdate,
+                &updated,
+                Some(&before_snapshot),
+                ctx,
+            )?,
+            None => Vec::new(),
+        };
         tx.commit()?;
         drop(conn);
         if updated.collection == "people" {
             self.invalidate_group_cache();
         }
         self.notify_change_seq(seq);
-        Ok(updated)
+        self.notify_outbox_invocations(&enqueued);
+        Ok((updated, enqueued))
     }
 
     /// Soft delete (AEP-164): sets `delete_time`; the record stays restorable.
@@ -1268,7 +1390,8 @@ impl Store {
         actor: &str,
     ) -> Result<Resource> {
         let person = actor.starts_with("people/").then_some(actor);
-        self.set_deleted_as(collection, id, if_match, actor, person, true)
+        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, true, None)
+            .map(|(res, _)| res)
     }
 
     pub fn delete_as(
@@ -1279,7 +1402,22 @@ impl Store {
         actor: &str,
         person: Option<&str>,
     ) -> Result<Resource> {
-        self.set_deleted_as(collection, id, if_match, actor, person, true)
+        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, true, None)
+            .map(|(res, _)| res)
+    }
+
+    /// Soft-deletes a resource and, when `outbox_ctx` is provided, atomically enqueues
+    /// matching `after_delete` hook invocations in the same SQLite transaction.
+    pub fn delete_as_with_outbox(
+        &self,
+        collection: &str,
+        id: &str,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
+        outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
+    ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
+        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, true, outbox_ctx)
     }
 
     pub fn undelete(
@@ -1290,7 +1428,8 @@ impl Store {
         actor: &str,
     ) -> Result<Resource> {
         let person = actor.starts_with("people/").then_some(actor);
-        self.set_deleted_as(collection, id, if_match, actor, person, false)
+        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, false, None)
+            .map(|(res, _)| res)
     }
 
     pub fn undelete_as(
@@ -1301,10 +1440,12 @@ impl Store {
         actor: &str,
         person: Option<&str>,
     ) -> Result<Resource> {
-        self.set_deleted_as(collection, id, if_match, actor, person, false)
+        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, false, None)
+            .map(|(res, _)| res)
     }
 
-    fn set_deleted_as(
+    #[allow(clippy::too_many_arguments)]
+    fn set_deleted_as_with_outbox(
         &self,
         collection: &str,
         id: &str,
@@ -1312,7 +1453,8 @@ impl Store {
         actor: &str,
         person: Option<&str>,
         deleted: bool,
-    ) -> Result<Resource> {
+        outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
+    ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
         let coll = self.collection(collection)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -1332,6 +1474,7 @@ impl Store {
         if deleted && collection == "people" && is_admin(&current) {
             keep_an_admin(&tx, id)?;
         }
+        let before_snapshot = current.to_json();
         let mut data = current.data.clone();
         if !deleted {
             coll.validate(&mut data)?;
@@ -1364,13 +1507,25 @@ impl Store {
             person,
             None,
         )?;
+        let enqueued = match (deleted, outbox_ctx) {
+            (true, Some(ctx)) => crate::hooks::enqueue_after_hooks_on_tx(
+                &tx,
+                &updated.collection,
+                crate::hooks::HookEvent::AfterDelete,
+                &updated,
+                Some(&before_snapshot),
+                ctx,
+            )?,
+            _ => Vec::new(),
+        };
         tx.commit()?;
         drop(conn);
         if updated.collection == "people" {
             self.invalidate_group_cache();
         }
         self.notify_change_seq(seq);
-        Ok(updated)
+        self.notify_outbox_invocations(&enqueued);
+        Ok((updated, enqueued))
     }
 
     /// Every revision of a resource, newest first.
