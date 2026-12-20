@@ -11,6 +11,7 @@ import {
 } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { SetupLayout } from "../components/SetupLayout";
+import { useHomestead } from "../context/HomesteadContext";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
@@ -63,7 +64,12 @@ export function SetupView({
   initialRestore = false,
   onComplete,
 }: SetupViewProps) {
+  const { capabilities } = useHomestead();
+  const isHomebase = !capabilities.features.apps;
   const [mode, setMode] = useState<"setup" | "restore">(initialRestore ? "restore" : "setup");
+  const [suEmail, setSuEmail] = useState("");
+  const [suPassword, setSuPassword] = useState("");
+  const [suName, setSuName] = useState("");
   const [code, setCode] = useState(setupCode || "");
   const [name, setName] = useState("");
   const [homesteadName, setHomesteadName] = useState("");
@@ -207,6 +213,26 @@ export function SetupView({
     const dropped = e.dataTransfer.files?.[0];
     if (dropped) {
       setFile(dropped);
+    }
+  };
+
+  const handleBootstrapSuperuser = async (e: FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      await api("POST", "superusers:bootstrap", {
+        setup_code: code.trim() || undefined,
+        email: suEmail.trim(),
+        password: suPassword,
+        display_name: suName.trim() || undefined,
+        set_cookie: true,
+      });
+      await onComplete();
+    } catch (err: any) {
+      setError(err?.message || String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -365,6 +391,89 @@ export function SetupView({
               {busy ? "Restoring…" : "Restore backup"}
             </Button>
           </div>
+        </form>
+      </SetupLayout>
+    );
+  }
+
+  if (isHomebase) {
+    return (
+      <SetupLayout
+        step={null}
+        emblem={emblem}
+        title="Create superuser account"
+        subtitle="Set up your initial operator account to manage collections, users, permissions, and API tokens."
+      >
+        <form onSubmit={handleBootstrapSuperuser} className="space-y-4">
+          {!setupCode && (
+            <div className="space-y-1.5">
+              <Label htmlFor="hb-setup-code" className="text-sm font-medium">
+                Setup code (from terminal output, if required)
+              </Label>
+              <Input
+                id="hb-setup-code"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                autoComplete="off"
+                placeholder="Optional if started without a setup code"
+                className="h-11 font-mono text-sm"
+              />
+            </div>
+          )}
+          <div className="space-y-1.5">
+            <Label htmlFor="hb-su-email" className="text-sm font-medium">
+              Email
+            </Label>
+            <Input
+              id="hb-su-email"
+              type="email"
+              required
+              autoComplete="email"
+              placeholder="admin@example.com"
+              value={suEmail}
+              onChange={(e) => setSuEmail(e.target.value)}
+              className="h-11 text-[15px]"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="hb-su-name" className="text-sm font-medium">
+              Display name (optional)
+            </Label>
+            <Input
+              id="hb-su-name"
+              placeholder="Alex"
+              value={suName}
+              onChange={(e) => setSuName(e.target.value)}
+              className="h-11 text-[15px]"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="hb-su-password" className="text-sm font-medium">
+              Password (8+ characters)
+            </Label>
+            <Input
+              id="hb-su-password"
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={suPassword}
+              onChange={(e) => setSuPassword(e.target.value)}
+              className="h-11 text-[15px]"
+            />
+          </div>
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+          <Button type="submit" disabled={busy} className="h-11 w-full text-[15px] font-medium">
+            {busy ? "Creating account…" : "Create superuser account"}
+          </Button>
+          <p className="text-center text-xs text-muted-foreground">
+            Or bootstrap via CLI:{" "}
+            <code className="font-mono">homebase superuser create --email … --password …</code>
+          </p>
         </form>
       </SetupLayout>
     );

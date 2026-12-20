@@ -620,12 +620,108 @@ type PathToRecord<Schema extends Record<string, Resource>, P extends string> =
       : Resource
     : Resource;
 
+export type SignupMode = "open" | "invite_only" | "closed";
+
+export interface Superuser {
+  path: string;
+  id: string;
+  email: string;
+  display_name: string;
+  create_time: string;
+  update_time: string;
+}
+
+export interface AuthUser extends Resource {
+  email?: string;
+  email_verified?: boolean;
+  display_name: string;
+  avatar?: string;
+  disabled?: boolean;
+}
+
+export interface AuthSettings {
+  signup_mode: SignupMode;
+  password_min_length: number;
+  require_email_verification: boolean;
+  allow_passkeys: boolean;
+  oauth_providers: Record<string, unknown>[];
+  update_time: string;
+}
+
+export interface PublicAuthConfig {
+  has_superuser: boolean;
+  signup_mode: SignupMode;
+  password_min_length: number;
+  allow_passkeys: boolean;
+  oauth_providers: Record<string, unknown>[];
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  expire_time?: string;
+  user?: AuthUser;
+  superuser?: Superuser;
+}
+
+export interface AuthMeResponse {
+  kind: "superuser" | "user" | "person" | "app" | "agent" | "share" | string;
+  principal: string;
+  is_superuser: boolean;
+  is_agent: boolean;
+  groups: string[];
+  user?: AuthUser;
+  superuser?: Superuser;
+  has_password?: boolean;
+  scopes?: string[];
+}
+
+export interface VerificationTokenResult {
+  id: string;
+  token: string;
+  kind: string;
+  principal?: string;
+  email?: string;
+  expire_time: string;
+}
+
+export interface AuthApi extends Partial<OAuthController> {
+  setToken(token: string | null): void;
+  config(): Promise<PublicAuthConfig>;
+  me(): Promise<AuthMeResponse>;
+  signUp(input: { email: string; password: string; display_name?: string; invite_token?: string; set_cookie?: boolean }): Promise<AuthSessionResponse>;
+  signInWithPassword(input: { email: string; password: string; set_cookie?: boolean }): Promise<AuthSessionResponse>;
+  signInSuperuser(input: { email: string; password: string; set_cookie?: boolean }): Promise<AuthSessionResponse>;
+  bootstrapSuperuser(input: { email: string; password: string; display_name?: string; setup_code?: string; set_cookie?: boolean }): Promise<AuthSessionResponse>;
+  signOut(): Promise<{ signed_out: boolean }>;
+  changePassword(input: { current_password: string; new_password: string; revoke_other_sessions?: boolean }): Promise<{ changed: boolean }>;
+  requestPasswordReset(input: { email: string }): Promise<{ requested: boolean }>;
+  confirmPasswordReset(input: { token: string; new_password: string }): Promise<{ reset: boolean }>;
+  createInvite(input?: { email?: string; ttl_seconds?: number }): Promise<VerificationTokenResult>;
+  getSettings(): Promise<AuthSettings>;
+  updateSettings(patch: Partial<Omit<AuthSettings, "update_time">>): Promise<AuthSettings>;
+  listSuperusers(): Promise<Superuser[]>;
+  createSuperuser(input: { email: string; password: string; display_name?: string }): Promise<Superuser>;
+  deleteSuperuser(idOrPath: string): Promise<{ deleted: boolean; path: string }>;
+}
+
 export interface HomesteadClient<Schema extends Record<string, Resource> = Record<string, Resource>> {
   /** The hub's origin, e.g. http://localhost:8787. */
   hub: string;
   token(): string;
-  /** OAuth 2.1 PKCE controller when created with `auth: { mode: "oauth" }`, otherwise `null`. */
-  auth: OAuthController | null;
+  /** Auth v2 (email/password, superusers, settings, invites) + OAuth 2.1 PKCE methods when configured. */
+  auth: AuthApi;
+  /** Built-in `users` collection + operator auth actions (`setPassword`, `revokeSessions`, `impersonate`). */
+  users: {
+    list(params?: ListParams): Promise<ListResult<AuthUser>>;
+    get(idOrPath: string, options?: ExpandOptions): Promise<AuthUser>;
+    create(body: Partial<AuthUser> & { display_name: string; password?: string }, options?: { id?: string }): Promise<AuthUser>;
+    update(idOrPath: string, patch: Partial<AuthUser>, options?: { etag?: string }): Promise<AuthUser>;
+    delete(idOrPath: string, options?: { etag?: string }): Promise<AuthUser>;
+    setPassword(idOrPath: string, input: { password: string; revoke_sessions?: boolean }): Promise<{ updated: boolean; path: string }>;
+    createPasswordResetToken(idOrPath: string, input?: { ttl_seconds?: number }): Promise<VerificationTokenResult>;
+    revokeSessions(idOrPath: string): Promise<{ revoked: number; path: string }>;
+    impersonate(idOrPath: string, input?: { ttl_seconds?: number }): Promise<AuthSessionResponse>;
+  };
   me(): Promise<{ principal: string; role?: string; acting_for?: string; scopes?: string[] }>;
   /** Returns household info such as `display_name`. */
   info(): Promise<HomesteadInfo>;

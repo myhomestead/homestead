@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ChevronDown, KeyRound, ShieldAlert, Smartphone, UserRound } from "lucide-react";
+import { ChevronDown, KeyRound, Mail, ShieldAlert, Smartphone, UserRound } from "lucide-react";
 import { api } from "@/lib/api";
 import { idFromName } from "@/lib/format";
 import { homesteadEmblem } from "@/lib/theme";
@@ -32,10 +32,18 @@ export function safeSignInNext(hash: string): string | null {
 }
 
 export function SignInView() {
-  const { homestead, hash } = useHomestead();
+  const { homestead, capabilities, hash } = useHomestead();
+  const isHomebase = !capabilities.features.apps;
   const passkeysOk = Boolean(window.isSecureContext && window.PublicKeyCredential);
   const [passkeyErr, setPasskeyErr] = useState("");
   const [passkeyBusy, setPasskeyBusy] = useState(false);
+
+  // Email + Password sign-in (Auth v2 superuser operator sign-in)
+  const [pwEmail, setPwEmail] = useState("");
+  const [pwPassword, setPwPassword] = useState("");
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwErr, setPwErr] = useState("");
+  const [pwOpen, setPwOpen] = useState(false);
 
   // 6-digit pairing state
   const [pairCode, setPairCode] = useState<string | null>(null);
@@ -142,6 +150,24 @@ export function SignInView() {
     }
   };
 
+  const handlePasswordSignIn = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwErr("");
+    setPwBusy(true);
+    try {
+      await api("POST", "superusers:signInWithPassword", {
+        email: pwEmail.trim(),
+        password: pwPassword,
+        set_cookie: true,
+      });
+      window.location.reload();
+    } catch (err: any) {
+      setPwErr(err?.message || String(err));
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
   const handleRecover = async (e: FormEvent) => {
     e.preventDefault();
     setRecErr("");
@@ -154,8 +180,49 @@ export function SignInView() {
   };
 
   const next = safeSignInNext(hash);
-  const homeName = (homestead?.display_name as string) || "Your Homestead";
+  const homeName = (homestead?.display_name as string) || (isHomebase ? "Homebase" : "Your Homestead");
   const emblem = homesteadEmblem(homestead);
+
+  const passwordForm = (
+    <form onSubmit={handlePasswordSignIn} className="space-y-3">
+      <div className="space-y-1.5">
+        <Label htmlFor="signin-email" className="text-sm font-medium">
+          Superuser email
+        </Label>
+        <Input
+          id="signin-email"
+          type="email"
+          value={pwEmail}
+          onChange={(e) => setPwEmail(e.target.value)}
+          placeholder="admin@example.com"
+          autoComplete="email"
+          required
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="signin-password" className="text-sm font-medium">
+          Password
+        </Label>
+        <Input
+          id="signin-password"
+          type="password"
+          value={pwPassword}
+          onChange={(e) => setPwPassword(e.target.value)}
+          autoComplete="current-password"
+          required
+        />
+      </div>
+      {pwErr && (
+        <Alert variant="destructive">
+          <AlertDescription>{pwErr}</AlertDescription>
+        </Alert>
+      )}
+      <Button type="submit" disabled={pwBusy} className="h-11 w-full text-[15px] font-medium">
+        <Mail className="mr-2 size-4" />
+        {pwBusy ? "Signing in…" : "Sign in with email & password"}
+      </Button>
+    </form>
+  );
 
   const pairingSection = (
     <div className="space-y-3">
@@ -218,18 +285,22 @@ export function SignInView() {
                 Welcome to {homeName}
               </h1>
               <p className="text-[15px] leading-[1.45] text-muted-foreground">
-                {next
-                  ? next.includes("/v1/shares/")
-                    ? "Sign in to open what your family shared with you."
-                    : "Sign in to continue to your app."
-                  : passkeysOk
-                    ? "Use Face ID, Touch ID, or your device passkey."
-                    : "Get a 6-digit code on home Wi-Fi to sign in without a password."}
+                {isHomebase
+                  ? "Sign in with your operator email and password."
+                  : next
+                    ? next.includes("/v1/shares/")
+                      ? "Sign in to open what your family shared with you."
+                      : "Sign in to continue to your app."
+                    : passkeysOk
+                      ? "Use Face ID, Touch ID, or your device passkey."
+                      : "Get a 6-digit code on home Wi-Fi to sign in without a password."}
               </p>
             </div>
 
             {/* Primary sign-in action */}
-            {passkeysOk ? (
+            {isHomebase ? (
+              passwordForm
+            ) : passkeysOk ? (
               <div className="space-y-3">
                 <Button
                   type="button"
@@ -252,6 +323,28 @@ export function SignInView() {
 
             {/* Quiet secondary sign-in options separated by 1px hairlines */}
             <div className="divide-y divide-border/70 border-t border-border/70 pt-1">
+              {!isHomebase && (
+                <Collapsible open={pwOpen} onOpenChange={setPwOpen}>
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full items-center justify-between py-3 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:text-foreground"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Mail className="size-4" />
+                        Sign in with email & password
+                      </span>
+                      <ChevronDown
+                        className={cn(
+                          "size-4 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                          pwOpen && "rotate-180",
+                        )}
+                      />
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="pb-4">{passwordForm}</CollapsibleContent>
+                </Collapsible>
+              )}
               <Collapsible open={altMethodOpen} onOpenChange={setAltMethodOpen}>
                 <CollapsibleTrigger asChild>
                   <button

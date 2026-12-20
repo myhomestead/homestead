@@ -1094,6 +1094,7 @@ export function createClient(options = {}) {
     options.auth && options.auth.mode === "oauth"
       ? createOAuthController(apiBase, options.auth, doFetch)
       : null;
+  let sessionToken = null;
 
   const offlineEnabled = options.offline === true || Boolean(options.offlineStore);
   const dbName = options.offlineDbName || `homestead_client_${apiBase.replace(/[^a-zA-Z0-9]+/g, "_")}`;
@@ -1112,15 +1113,20 @@ export function createClient(options = {}) {
     shareId: null,
     doFetch,
     getToken: async () => {
+      if (sessionToken) return sessionToken;
       if (typeof options.token === "function") return await options.token();
       if (typeof options.token === "string" && options.token) return options.token;
       if (authController) return authController.token();
       return null;
     },
     getTokenSync: () => {
+      if (sessionToken) return sessionToken;
       if (typeof options.token === "string" && options.token) return options.token;
       if (authController) return authController.token() || "";
       return "";
+    },
+    setSessionToken: (tok) => {
+      sessionToken = tok ? String(tok) : null;
     },
     onUnauthorized: async () => {
       if (authController) {
@@ -1229,6 +1235,7 @@ function buildClientCore({
   doFetch,
   getToken,
   getTokenSync,
+  setSessionToken,
   onUnauthorized,
   offlineEnabled,
   offlineStore,
@@ -2961,10 +2968,84 @@ function buildClientCore({
     watch: (onChange, opts) => watch(name, onChange, opts),
   });
 
+  const applyAuthToken = (res) => {
+    if (res && typeof res.token === "string" && res.token && typeof setSessionToken === "function") {
+      setSessionToken(res.token);
+    }
+    return res;
+  };
+  const userIdOnly = (idOrPath) => String(idOrPath || "").replace(/^users\//, "");
+  const superuserIdOnly = (idOrPath) => String(idOrPath || "").replace(/^superusers\//, "");
+
+  const authApi = {
+    ...(authController || {}),
+    setToken: (tok) => {
+      if (typeof setSessionToken === "function") setSessionToken(tok);
+    },
+    config: () => request("GET", "auth/config"),
+    me: () => request("GET", "auth/me"),
+    signUp: async (input = {}) =>
+      applyAuthToken(await request("POST", "auth:signUp", { set_cookie: false, ...(input || {}) })),
+    signInWithPassword: async (input = {}) =>
+      applyAuthToken(
+        await request("POST", "auth:signInWithPassword", { set_cookie: false, ...(input || {}) }),
+      ),
+    signInSuperuser: async (input = {}) =>
+      applyAuthToken(
+        await request("POST", "superusers:signInWithPassword", {
+          set_cookie: false,
+          ...(input || {}),
+        }),
+      ),
+    bootstrapSuperuser: async (input = {}) =>
+      applyAuthToken(
+        await request("POST", "superusers:bootstrap", { set_cookie: false, ...(input || {}) }),
+      ),
+    signOut: async () => {
+      const res = await request("POST", "auth:signOut", {});
+      if (typeof setSessionToken === "function") setSessionToken(null);
+      return res;
+    },
+    changePassword: (input = {}) => request("POST", "auth:changePassword", input || {}),
+    requestPasswordReset: (input = {}) => request("POST", "auth:requestPasswordReset", input || {}),
+    confirmPasswordReset: (input = {}) => request("POST", "auth:confirmPasswordReset", input || {}),
+    createInvite: (input = {}) => request("POST", "auth:createInvite", input || {}),
+    getSettings: () => request("GET", "auth/settings"),
+    updateSettings: (patch = {}) => request("PATCH", "auth/settings", patch || {}),
+    listSuperusers: async () => {
+      const res = await request("GET", "superusers");
+      return res && Array.isArray(res.results) ? res.results : [];
+    },
+    createSuperuser: (input = {}) => request("POST", "superusers", input || {}),
+    deleteSuperuser: (idOrPath) =>
+      request("DELETE", `superusers/${encodeURIComponent(superuserIdOnly(idOrPath))}`),
+  };
+
+  const usersApi = {
+    list: (params) => listRecords("users", params),
+    get: (idOrPath, opts) => getRecord(`users/${userIdOnly(idOrPath)}`, opts),
+    create: (body, opts) => createRecord("users", body, opts),
+    update: (idOrPath, patch, opts) => updateRecord(`users/${userIdOnly(idOrPath)}`, patch, opts),
+    delete: (idOrPath, opts) => deleteRecord(`users/${userIdOnly(idOrPath)}`, opts),
+    setPassword: (idOrPath, input = {}) =>
+      request("POST", `users/${encodeURIComponent(userIdOnly(idOrPath))}:setPassword`, input || {}),
+    createPasswordResetToken: (idOrPath, input = {}) =>
+      request(
+        "POST",
+        `users/${encodeURIComponent(userIdOnly(idOrPath))}:createPasswordResetToken`,
+        input || {},
+      ),
+    revokeSessions: (idOrPath) =>
+      request("POST", `users/${encodeURIComponent(userIdOnly(idOrPath))}:revokeSessions`, {}),
+    impersonate: (idOrPath, input = {}) =>
+      request("POST", `users/${encodeURIComponent(userIdOnly(idOrPath))}:impersonate`, input || {}),
+  };
+
   const homestead = {
     hub,
     token: () => getTokenSync(),
-    auth: authController,
+    auth: authApi,
+    users: usersApi,
     me: () => cachedMetaRequest("me", "sessions/current"),
     info: () => cachedMetaRequest("info", "homestead"),
     types: () => cachedMetaRequest("types", "types"),

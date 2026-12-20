@@ -805,12 +805,14 @@ pub async fn get_homestead(State(hub): State<AppState>, headers: HeaderMap) -> A
 pub const REMOTE_ACCESS: &[&str] = &["local", "tailscale", "relay"];
 
 fn homestead_json(hub: &Hub) -> Result<Value, ApiError> {
+    let has_superuser = hub.store.has_superuser()?;
     let mut v = json!({
         "path": "homestead",
         "display_name": hub.store.setting("homestead_name")?,
         "emblem": hub.store.homestead_emblem()?,
         "accent_color": hub.store.homestead_accent_color()?,
-        "setup_complete": !hub.store.needs_setup()?,
+        "setup_complete": !hub.store.needs_setup()? || has_superuser,
+        "has_superuser": has_superuser,
         "remote_access": hub.store.setting("remote_access")?.unwrap_or_else(|| "local".into()),
         "bundle_public_key": hub.store.bundle_public_key()?,
         "local_sign_in": hub.local_key.is_some(),

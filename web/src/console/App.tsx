@@ -20,6 +20,7 @@ import { AiAgentsView } from "./views/AiAgentsView";
 import { TokensView } from "./views/TokensView";
 import { InboxView } from "./views/InboxView";
 import { AccessView } from "./views/AccessView";
+import { UsersAuthView } from "./views/UsersAuthView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -209,6 +210,8 @@ function ConsoleRouter() {
     content = <RecordView name={m[1]} id={m[2]} />;
   } else if (path === "/people") {
     content = <PeopleView />;
+  } else if (path === "/users") {
+    content = <UsersAuthView />;
   } else if ((m = path.match(/^\/people\/([a-z0-9-]+)$/))) {
     content = <PersonView id={m[1]} />;
   } else if (path === "/apps") {

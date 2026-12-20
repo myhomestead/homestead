@@ -744,5 +744,67 @@ test("offline outbox persists across reconnects and offline: false bypasses cach
   await assert.rejects(hsNoOffline.records.create("grocery_items", { item: "Tea" }), /Offline/);
 });
 
+test("createClient auth.* and users.* manage session token lifecycle and Auth v2 routes", async () => {
+  const { createClient } = await import("../homestead.js");
+  const jsonResponse = (v) =>
+    new Response(JSON.stringify(v), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase();
+    const headers = init.headers || {};
+    const auth = headers.authorization || headers.Authorization || "";
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ method, url: String(url), auth, body });
+    if (String(url).endsWith("/v1/auth:signUp")) {
+      return jsonResponse({ token: "hsu_user_tok", user: { path: "users/us1", id: "us1", email: body.email, display_name: body.display_name } });
+    }
+    if (String(url).endsWith("/v1/auth/me")) {
+      return jsonResponse({ kind: "user", principal: "users/us1", is_superuser: false, is_agent: false, groups: [] });
+    }
+    if (String(url).endsWith("/v1/auth:signOut")) {
+      return jsonResponse({ signed_out: true });
+    }
+    if (String(url).endsWith("/v1/superusers:signInWithPassword")) {
+      return jsonResponse({ token: "hsx_su_tok", superuser: { path: "superusers/su1", id: "su1", email: body.email } });
+    }
+    if (String(url).endsWith("/v1/users/us1:impersonate")) {
+      return jsonResponse({ token: "hsi_imp_tok", user: { path: "users/us1", id: "us1" } });
+    }
+    if (String(url).endsWith("/v1/users/us1:revokeSessions")) {
+      return jsonResponse({ revoked: 2, path: "users/us1" });
+    }
+    return jsonResponse({ ok: true });
+  };
+
+  const hb = createClient({ url: "http://localhost:8787", fetch });
+  assert.equal(hb.token(), "");
+
+  const signedUp = await hb.auth.signUp({ email: "alice@example.com", password: "password123", display_name: "Alice" });
+  assert.equal(signedUp.token, "hsu_user_tok");
+  assert.equal(hb.token(), "hsu_user_tok");
+
+  const me = await hb.auth.me();
+  assert.equal(me.principal, "users/us1");
+  assert.equal(calls.at(-1).auth, "Bearer hsu_user_tok");
+
+  await hb.auth.signOut();
+  assert.equal(hb.token(), "");
+
+  await hb.auth.signInSuperuser({ email: "ops@example.com", password: "super-password" });
+  assert.equal(hb.token(), "hsx_su_tok");
+
+  const imp = await hb.users.impersonate("users/us1", { ttl_seconds: 300 });
+  assert.equal(imp.token, "hsi_imp_tok");
+  assert.equal(calls.at(-1).auth, "Bearer hsx_su_tok");
+  assert.ok(calls.at(-1).url.endsWith("/v1/users/us1:impersonate"));
+
+  const rev = await hb.users.revokeSessions("us1");
+  assert.equal(rev.revoked, 2);
+});
+
+
 
 
