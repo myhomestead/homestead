@@ -114,6 +114,31 @@ pub enum ProposalChange {
     },
 }
 
+fn change_touches_record(change: &ProposalChange, collection: &str, id: &str, path: &str) -> bool {
+    match change {
+        ProposalChange::RecordCreate {
+            collection: c,
+            id: Some(i),
+            ..
+        } => c == collection && i == id,
+        ProposalChange::RecordUpdate { path: p, .. }
+        | ProposalChange::RecordDelete { path: p, .. }
+        | ProposalChange::RecordUndelete { path: p, .. } => p == path,
+        ProposalChange::LinkCreate {
+            from_path, to_path, ..
+        }
+        | ProposalChange::LinkDelete {
+            from_path, to_path, ..
+        } => from_path == path || to_path == path,
+        ProposalChange::ActionInvoke {
+            collection: Some(c),
+            record_id: Some(i),
+            ..
+        } => c == collection && i == id,
+        _ => false,
+    }
+}
+
 /// A staged Proposal resource (`proposals/{id}`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Proposal {
@@ -1135,6 +1160,52 @@ impl Store {
             .collect())
     }
 
+    /// Lists proposals that explicitly name a record, in descending keyset order.
+    pub fn record_proposals(
+        &self,
+        who: &Principal,
+        collection: &str,
+        id: &str,
+        before: Option<(&str, &str)>,
+        limit: i64,
+    ) -> Result<Vec<Proposal>> {
+        let _ = self.sweep_expired_proposals();
+        let conn = self.conn();
+        let mut sql = String::from(
+            "SELECT id, operation_id, status, title, reason, policy_reason, derived_from,
+                    changes, proposed_by, acting_person, target_owner, decided_by,
+                    decision_note, edited_by_approver, create_time, update_time, expire_time
+             FROM proposals WHERE 1=1",
+        );
+        if before.is_some() {
+            sql.push_str(" AND (create_time < ?1 OR (create_time = ?1 AND id < ?2))");
+        }
+        sql.push_str(" ORDER BY create_time DESC, id DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = if let Some((time, before_id)) = before {
+            stmt.query(params![time, before_id])?
+        } else {
+            stmt.query([])?
+        };
+        let path = format!("{collection}/{id}");
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let proposal = row_to_proposal(row)?;
+            if can_view_proposal(who, &proposal)
+                && proposal
+                    .changes
+                    .iter()
+                    .any(|change| change_touches_record(change, collection, id, &path))
+            {
+                result.push(proposal);
+                if result.len() >= limit.clamp(1, 201) as usize {
+                    break;
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// Counts pending proposals visible to `who` (powers the Console Review Inbox badge).
     pub fn count_pending_proposals(&self, who: &Principal) -> Result<i64> {
         let list = self.list_proposals(who, Some("pending"), 200)?;
@@ -2028,5 +2099,21 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(denied, Error::PermissionDenied(_)));
+    }
+}
+
+#[cfg(test)]
+mod record_activity_match_tests {
+    use super::{change_touches_record, ProposalChange};
+    use serde_json::json;
+
+    #[test]
+    fn matches_only_explicit_record_references() {
+        let matches = |change| change_touches_record(&change, "tasks", "tk-one", "tasks/tk-one");
+        assert!(matches(ProposalChange::RecordUpdate { path: "tasks/tk-one".into(), patch: json!({}), base_etag: None }));
+        assert!(matches(ProposalChange::LinkCreate { from_path: "tasks/tk-two".into(), relation: "related".into(), to_path: "tasks/tk-one".into() }));
+        assert!(matches(ProposalChange::ActionInvoke { action_id: "close".into(), collection: Some("tasks".into()), record_id: Some("tk-one".into()), input: json!({}) }));
+        assert!(!matches(ProposalChange::RecordCreate { collection: "tasks".into(), id: None, body: json!({}) }));
+        assert!(!matches(ProposalChange::RecordDelete { path: "tasks/tk-two".into(), base_etag: None }));
     }
 }

@@ -4111,6 +4111,13 @@ async fn homestead_lifecycle_hooks_pull_workers_http_proposals_outbox_and_mcp() 
     assert!(seen.iter().any(|(id, _)| id == "iv-ok"), "seen={seen:?}");
     assert!(seen.iter().any(|(id, _)| id == "iv-big"), "seen={seen:?}");
     assert!(seen.iter().any(|(id, _)| id == "iv-mcp"), "seen={seen:?}");
+    let (st, record_invocations) = call(&router, "GET", "/v1/homestead/activity/invoices/iv-ok?kind=invocations&max_page_size=1", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{record_invocations}");
+    assert_eq!(record_invocations["results"].as_array().unwrap().len(), 1);
+    assert_eq!(record_invocations["results"][0]["record_id"], "iv-ok");
+    let (st, other_invocations) = call(&router, "GET", "/v1/homestead/activity/invoices/iv-missing?kind=invocations", Some(&su_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(other_invocations["results"].as_array().unwrap().is_empty());
     let hbi_tok = seen
         .iter()
         .find_map(|(_, t)| t.clone())
@@ -5826,4 +5833,41 @@ async fn homestead_recheck_on_approval_enforces_mutate_reject_and_skip_default()
     assert_eq!(ord_after["approved_note"], "rechecked-ok");
 
     mock_handle.abort();
+}
+
+#[tokio::test]
+async fn record_activity_is_superuser_only_and_pages_explicit_record_matches() {
+    let store = Store::open_in_memory().unwrap();
+    let hub = Hub::new(store, Config { origin: "http://localhost:8787".into(), setup_code: Some("activity-setup".into()), sandbox: None, local_key: None }).unwrap();
+    let router = homestead_server::router(hub);
+    let (_, setup) = call(&router, "POST", "/v1/superusers:bootstrap", None, Some(json!({"setup_code":"activity-setup", "homestead_name":"Test", "email":"activity@example.com", "password":"strong-password-123", "display_name":"Admin"}))).await;
+    let admin = setup["token"].as_str().unwrap();
+    let (status, _) = call(&router, "POST", "/v1/types", Some(admin), Some(json!({"name":"tasks", "type_name":"task", "fields":[{"name":"title", "kind":"string", "required":true}]}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&router, "POST", "/v1/apps?id=agent-a", Some(admin), Some(json!({"display_name":"Agent", "scopes":["tasks:propose"], "client_kind":"agent"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, token) = call(&router, "POST", "/v1/apps/agent-a:issueToken", Some(admin), Some(json!({}))).await;
+    let agent = token["token"].as_str().unwrap();
+    for (title, id) in [("first", "tk-one"), ("second", "tk-one"), ("unrelated", "tk-other")] {
+        let (status, result) = call(&router, "POST", "/v1/proposals", Some(agent), Some(json!({"title":title, "changes":[{"op":"record_create", "collection":"tasks", "id":id, "body":{"title":title}}]}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    }
+    let uri = "/v1/homestead/activity/tasks/tk-one?kind=proposals&max_page_size=1";
+    let (status, _) = call(&router, "GET", uri, Some(agent), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, first) = call(&router, "GET", uri, Some(admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["results"].as_array().unwrap().len(), 1);
+    let cursor = &first["next_page"];
+    let next = format!("{uri}&before_time={}&before_id={}", cursor["before_time"].as_str().unwrap(), cursor["before_id"].as_str().unwrap());
+    let (status, second) = call(&router, "GET", &next, Some(admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["results"].as_array().unwrap().len(), 1);
+    assert_ne!(first["results"][0]["id"], second["results"][0]["id"]);
+    assert!(second["next_page"].is_null());
+    let (status, _) = call(&router, "GET", "/v1/homestead/activity/tasks/tk-one?kind=proposals&before_id=abc", Some(admin), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, empty) = call(&router, "GET", "/v1/homestead/activity/tasks/tk-one?kind=invocations", Some(admin), None).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert!(empty["results"].as_array().unwrap().is_empty());
 }

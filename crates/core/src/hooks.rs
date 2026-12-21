@@ -2580,6 +2580,25 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Lists invocations for one record in descending keyset order.
+    pub fn record_invocations(
+        &self,
+        collection: &str,
+        id: &str,
+        before: Option<(&str, &str)>,
+        limit: i64,
+    ) -> Result<Vec<Invocation>> {
+        let conn = self.conn();
+        let sql = format!("{INVOCATION_SELECT} WHERE collection = ?1 AND record_id = ?2 AND (?3 IS NULL OR create_time < ?3 OR (create_time = ?3 AND id < ?4)) ORDER BY create_time DESC, id DESC LIMIT ?5");
+        let (time, before_id) = before.map_or((None, None), |(time, id)| (Some(time), Some(id)));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![collection, id, time, before_id, limit.clamp(1, 201)],
+            invocation_from_row,
+        )?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Atomically leases up to `max_items` due pull invocations for `worker_id` (sync prioritized first).
     pub fn lease_pull_invocations(
         &self,

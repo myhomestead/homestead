@@ -3,13 +3,13 @@ import {
   Bot,
   Database,
   Inbox,
-  KeyRound,
+  LayoutDashboard,
+  Activity,
   LogOut,
   Menu,
   Search,
   Settings,
   Shield,
-  Users,
   Workflow,
 } from "lucide-react";
 import { homesteadEmblem } from "@/lib/theme";
@@ -46,24 +46,27 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
 
   const isDataRoute =
     path === "/data" ||
-    path === "/" ||
-    path === "/admin" ||
     path.startsWith("/c/") ||
     path.startsWith("/r/");
   const isActive = (href: string) => {
     const clean = href.slice(1);
     if (clean === "/data") return isDataRoute;
+    if (clean === "/") return path === "/" || path === "/admin" || path === "/welcome";
+    if (clean === "/build") return path === "/build" || path === "/automation" || path === "/tokens";
+    if (clean === "/agents") return path === "/agents" || path === "/ai" || path === "/studio";
+    if (clean === "/review") return path === "/review" || path === "/inbox";
+    if (clean === "/access") return path === "/access" || path === "/users" || path.startsWith("/people");
     return clean === path || (clean !== "/" && clean !== "/admin" && path.startsWith(clean + "/"));
   };
 
   const navItems = [
+    { href: "#/", label: "Overview", icon: LayoutDashboard },
+    { href: "#/review", label: "Review", icon: Inbox, badge: badges.proposals },
     { href: "#/data", label: "Data", icon: Database },
-    { href: "#/automation", label: "Hooks & Actions", icon: Workflow },
-    { href: "#/inbox", label: "Review Inbox", icon: Inbox, badge: badges.proposals },
-    { href: "#/access", label: "Access & Policy", icon: Shield },
-    { href: "#/tokens", label: "API Tokens", icon: KeyRound },
-    { href: "#/users", label: "Users & Auth", icon: Users },
-    { href: "#/ai", label: "AI & MCP", icon: Bot },
+    { href: "#/agents", label: "Agents", icon: Bot },
+    { href: "#/activity", label: "Activity", icon: Activity },
+    { href: "#/build", label: "Build", icon: Workflow },
+    { href: "#/access", label: "Access", icon: Shield },
     { href: "#/settings", label: "Settings", icon: Settings },
   ];
 
@@ -71,7 +74,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
     <div className="flex h-full flex-col">
       <div className="px-4 pt-5 pb-3">
         <a
-          href="#/data"
+          href="#/"
           onClick={() => setMobileOpen(false)}
           className="flex items-center gap-2.5 rounded-xl transition-opacity duration-150 hover:opacity-85"
         >
@@ -118,6 +121,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
               <a
                 key={href}
                 href={href}
+                aria-current={active ? "page" : undefined}
                 onClick={() => setMobileOpen(false)}
                 className={cn(
                   "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
@@ -178,7 +182,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
         >
           <Menu className="size-5" />
         </Button>
-        <a href="#/data" className="flex items-center gap-1.5 truncate text-sm font-semibold text-foreground">
+        <a href="#/" className="flex items-center gap-1.5 truncate text-sm font-semibold text-foreground">
           <span aria-hidden="true">{emblem}</span>
           <span className="truncate">{homeName}</span>
           <span className="text-[13px] font-normal text-muted-foreground">Console</span>

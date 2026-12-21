@@ -378,6 +378,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
                 .delete(delete_one)
                 .post(custom_method),
         )
+        .route("/v1/homestead/activity/{collection}/{id}", get(record_activity))
         .route("/v1/{collection}/{id}/revisions", get(list_revisions))
         .route(
             "/v1/{collection}/{id}/grants",
@@ -1531,6 +1532,70 @@ async fn custom_method(
                 "no method named \"{other}\""
             ))))
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RecordActivityQuery {
+    kind: String,
+    before_time: Option<String>,
+    before_id: Option<String>,
+    max_page_size: Option<i64>,
+}
+
+async fn record_activity(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path((collection, id)): Path<(String, String)>,
+    Query(q): Query<RecordActivityQuery>,
+) -> ApiResult {
+    hooks_api::require_hook_admin(&hub, &who)?;
+    let before = match (&q.before_time, &q.before_id) {
+        (None, None) => None,
+        (Some(time), Some(id)) if !time.is_empty() && !id.is_empty() => {
+            Some((time.as_str(), id.as_str()))
+        }
+        _ => {
+            return Err(ApiError(Error::invalid(
+                "both before_time and before_id are required",
+            )))
+        }
+    };
+    let limit = q.max_page_size.unwrap_or(100).clamp(1, 200) as usize;
+    match q.kind.as_str() {
+        "proposals" => {
+            let mut results =
+                hub.store
+                    .record_proposals(&who, &collection, &id, before, (limit + 1) as i64)?;
+            let has_more = results.len() > limit;
+            results.truncate(limit);
+            let next = if has_more {
+                results
+                    .last()
+                    .map(|p| json!({"before_time": p.create_time, "before_id": p.id}))
+            } else {
+                None
+            };
+            ok_json(json!({"results": results, "next_page": next}))
+        }
+        "invocations" => {
+            let mut results =
+                hub.store
+                    .record_invocations(&collection, &id, before, (limit + 1) as i64)?;
+            let has_more = results.len() > limit;
+            results.truncate(limit);
+            let next = if has_more {
+                results
+                    .last()
+                    .map(|p| json!({"before_time": p.create_time, "before_id": p.id}))
+            } else {
+                None
+            };
+            ok_json(json!({"results": results, "next_page": next}))
+        }
+        _ => Err(ApiError(Error::invalid(
+            "kind must be proposals or invocations",
+        ))),
     }
 }
 

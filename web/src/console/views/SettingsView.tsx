@@ -58,24 +58,30 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [backups, setBackups] = useState<any[]>([]);
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [backingUp, setBackingUp] = useState(false);
+  const [verifyKey, setVerifyKey] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const [verification, setVerification] = useState<{ ok: boolean; backup_name: string; decrypted_ok: boolean; detail: string } | null>(null);
 
   // Auth events
   const [events, setEvents] = useState<any[]>([]);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
 
   const load = useCallback(async () => {
+    const errors: string[] = [];
     const [bkSettings, bkList, evRes] = await Promise.all([
-      api<any>("GET", "homestead/backup-settings").catch(() => null),
-      api<{ results?: any[]; repo?: any }>("GET", "backups").catch(() => ({ results: [], repo: null })),
-      api<{ results?: any[] }>("GET", "auth-events").catch(() => ({ results: [] })),
+      api<any>("GET", "homestead/backup-settings").catch((e) => { errors.push(`Backup settings: ${e.message}`); return null; }),
+      api<{ results?: any[]; repo?: any }>("GET", "backups").catch((e) => { errors.push(`Backups: ${e.message}`); return null; }),
+      api<{ results?: any[] }>("GET", "auth-events").catch((e) => { errors.push(`Security events: ${e.message}`); return null; }),
     ]);
+    setLoadErrors(errors);
     if (bkSettings) {
       setBackupSettings(bkSettings);
       setBackupDir(bkSettings.folder || bkSettings.directory || "");
       setBackupBlobMode(bkSettings.blob_mode === "db_only" ? "db_only" : "deduplicated");
     }
     setBackupRepo(bkList?.repo || bkSettings?.repo || null);
-    setBackups(bkList.results || []);
-    setEvents((evRes.results || []).slice(0, 20));
+    setBackups(bkList?.results || []);
+    setEvents((evRes?.results || []).slice(0, 20));
     setLoading(false);
   }, []);
 
@@ -111,6 +117,20 @@ export function SettingsView({ query: _query }: { query?: string }) {
       toast.error(err?.message || "Backup failed — create a recovery key first if needed");
     } finally {
       setBackingUp(false);
+    }
+  };
+
+  const verifyBackup = async () => {
+    setVerifying(true);
+    setVerification(null);
+    try {
+      const result = await api<{ ok: boolean; backup_name: string; decrypted_ok: boolean; detail: string }>("POST", "homestead:verifyBackup", verifyKey.trim() ? { recovery_key: verifyKey.trim() } : {});
+      setVerification(result);
+    } catch (e: any) {
+      setVerification({ ok: false, backup_name: "", decrypted_ok: false, detail: e?.message || "Verification failed" });
+    } finally {
+      setVerifyKey("");
+      setVerifying(false);
     }
   };
 
@@ -153,6 +173,10 @@ export function SettingsView({ query: _query }: { query?: string }) {
         description="Manage backups, appearance, and security."
       />
 
+      <a href="#/ai" className="text-sm text-primary hover:underline">AI providers &amp; configuration →</a>
+
+      {loadErrors.length > 0 && <Alert variant="destructive"><AlertDescription>Some settings could not be loaded: {loadErrors.join("; ")} <button className="underline" onClick={load}>Try again</button></AlertDescription></Alert>}
+
       {/* 1. Encrypted Backups */}
       <Card>
         <CardHeader>
@@ -166,6 +190,12 @@ export function SettingsView({ query: _query }: { query?: string }) {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          <div className="space-y-3 rounded-lg border p-4">
+            <div><h3 className="text-sm font-semibold">Verify the latest backup</h3><p className="mt-1 text-xs text-muted-foreground">Without a recovery key, this checks the backup header. Enter the key to also check the database and included files.</p></div>
+            <div className="flex flex-wrap gap-2"><Input type="password" autoComplete="off" aria-label="Recovery key for verification (optional)" placeholder="Recovery key (optional)" value={verifyKey} onChange={(event) => setVerifyKey(event.target.value)} className="min-w-0 flex-1" /><Button type="button" variant="outline" disabled={verifying} onClick={verifyBackup}>{verifying ? "Verifying…" : "Verify latest"}</Button></div>
+            {verification && <Alert variant={verification.ok ? "default" : "destructive"}><AlertDescription><strong>{verification.ok ? (verification.decrypted_ok ? "Full verification passed" : "Header check passed") : "Verification failed"}</strong>{verification.backup_name && ` · ${verification.backup_name}`}<span className="mt-1 block">{verification.detail}</span></AlertDescription></Alert>}
+          </div>
+          <div className="rounded-lg border p-4"><h3 className="text-sm font-semibold">Restore on a new Homestead</h3><p className="mt-1 text-xs text-muted-foreground">Start an unconfigured Homestead, choose “Restore from a backup” during setup, and provide the backup folder or portable file and your recovery key. Restore replaces the new instance’s data.</p></div>
           {recoveryKey && (
             <Alert className="border-primary/30 bg-accent/40">
               <KeyRound className="size-4" />
@@ -380,7 +410,9 @@ export function SettingsView({ query: _query }: { query?: string }) {
           </div>
         </CardHeader>
         <CardContent>
-          {events.length === 0 ? (
+          {loadErrors.some((error) => error.startsWith("Security events:")) ? (
+            <p className="text-xs text-destructive">Security events are unavailable.</p>
+          ) : events.length === 0 ? (
             <p className="text-xs text-muted-foreground">No security events recorded yet.</p>
           ) : (
             <div className="divide-y divide-border rounded-lg border border-border text-xs">
