@@ -1,0 +1,246 @@
+---
+---
+<section id="approvals" class="section-block">
+  <div class="wrap">
+    <div class="section-head-center">
+      <h2 class="section-title">Agents can act. You decide what needs approval.</h2>
+      <p class="section-lead">
+        Allow routine work, block unsafe actions, or hold consequential changes for a person to review before they commit.
+      </p>
+    </div>
+
+    <div class="flow-grid">
+      <!-- Step 1 -->
+      <article class="flow-card">
+        <div class="flow-card-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m12 3 8 4.5-8 4.5-8-4.5L12 3Z" />
+            <path d="m4 12 8 4.5 8-4.5" />
+            <path d="m4 16.5 8 4.5 8-4.5" />
+          </svg>
+          <span>Agent requests a change</span>
+        </div>
+        <div class="flow-card-body">
+          <p class="flow-card-desc">
+            An agent connected over MCP asks Homestead to mutate a record or run a custom action.
+          </p>
+          <div class="request-inner-card">
+            <div class="request-inner-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="16" rx="3" />
+                <path d="M8 9h8M8 13h8M8 17h5" />
+              </svg>
+              <span>Update project status</span>
+            </div>
+            <div class="request-inner-meta">
+              <div><strong>Tool:</strong> <code>update_record</code></div>
+              <div><strong>Project:</strong> Website refresh</div>
+              <div><strong>Change:</strong> <code>status</code> → <code>"In progress"</code></div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <div class="flow-arrow" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 12h14M13 6l6 6-6 6" />
+        </svg>
+      </div>
+
+      <!-- Step 2: Interactive Tri-State Policy Evaluator -->
+      <article class="flow-card">
+        <div class="flow-card-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+          <span>Homestead checks the rules</span>
+        </div>
+        <div class="flow-card-body">
+          <p class="flow-card-desc">
+            Every request is evaluated against your CEL permissions. Select a rule outcome to preview:
+          </p>
+          <div class="policy-options" role="group" aria-label="Choose policy outcome">
+            <button type="button" class="policy-option" data-policy-mode="allow" aria-pressed="false">
+              <span class="policy-radio" aria-hidden="true"></span>
+              <span class="policy-option-copy">
+                <span class="policy-option-title">Allow</span>
+                <span class="policy-option-desc">Commit the change immediately</span>
+              </span>
+            </button>
+            <button type="button" class="policy-option" data-policy-mode="propose" aria-pressed="true">
+              <span class="policy-radio" aria-hidden="true"></span>
+              <span class="policy-option-copy">
+                <span class="policy-option-title">Require approval</span>
+                <span class="policy-option-desc">Hold as a proposal for human review</span>
+              </span>
+            </button>
+            <button type="button" class="policy-option" data-policy-mode="deny" aria-pressed="false">
+              <span class="policy-radio" aria-hidden="true"></span>
+              <span class="policy-option-copy">
+                <span class="policy-option-title">Deny</span>
+                <span class="policy-option-desc">Block the write and log the attempt</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </article>
+
+      <div class="flow-arrow" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 12h14M13 6l6 6-6 6" />
+        </svg>
+      </div>
+
+      <!-- Step 3: Live Outcome -->
+      <article class="flow-card" aria-live="polite">
+        <div class="flow-card-head">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="8" r="4" />
+            <path d="M5 20a7 7 0 0 1 14 0" />
+          </svg>
+          <span id="flow-step3-title">A person decides</span>
+        </div>
+        <div class="flow-card-body">
+          <!-- Mode: Require approval -->
+          <div class="outcome-panel" data-outcome-panel="propose">
+            <p class="flow-card-desc">
+              Homestead stages a proposal, returns an AEP-151 Operation, and waits for review.
+            </p>
+            <div class="proposal-box" style="margin-top: 12px;">
+              <div class="proposal-box-head">
+                <div>
+                  <div class="proposal-box-title">Pending proposal</div>
+                  <div class="proposal-box-sub">Update project status</div>
+                </div>
+                <span class="http-badge is-202">202 Accepted</span>
+              </div>
+              <div class="proposal-diff-inline">
+                <div class="diff-chip">status: To do</div>
+                <div style="color: var(--ink-muted); font-weight: 600;" aria-hidden="true">→</div>
+                <div class="diff-chip is-after">status: In progress</div>
+              </div>
+              <div class="drawer-actions" style="margin-top: 12px;">
+                <span class="drawer-btn" style="display: inline-flex; align-items: center; justify-content: center;">Reject</span>
+                <span class="drawer-btn is-approve" style="display: inline-flex; align-items: center; justify-content: center;">Approve</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode: Allow -->
+          <div class="outcome-panel" data-outcome-panel="allow" hidden>
+            <p class="flow-card-desc">
+              Routine changes commit directly to SQLite, trigger lifecycle hooks, and stream over SSE.
+            </p>
+            <div class="proposal-box" style="margin-top: 12px;">
+              <div class="proposal-box-head">
+                <div>
+                  <div class="proposal-box-title">Committed immediately</div>
+                  <div class="proposal-box-sub">Revision recorded in audit trail</div>
+                </div>
+                <span class="http-badge is-200">200 OK</span>
+              </div>
+              <pre class="outcome-code"><code>&#123;
+  "id": "p_01f3e7",
+  "status": "In progress",
+  "revision": 4
+&#125;</code></pre>
+            </div>
+          </div>
+
+          <!-- Mode: Deny -->
+          <div class="outcome-panel" data-outcome-panel="deny" hidden>
+            <p class="flow-card-desc">
+              Unsafe writes are rejected before touching SQLite. Agents can never approve their own proposals.
+            </p>
+            <div class="proposal-box" style="margin-top: 12px;">
+              <div class="proposal-box-head">
+                <div>
+                  <div class="proposal-box-title">Action blocked</div>
+                  <div class="proposal-box-sub">Policy denied agent write</div>
+                </div>
+                <span class="http-badge is-403">403 Forbidden</span>
+              </div>
+              <pre class="outcome-code"><code>&#123;
+  "code": "PERMISSION_DENIED",
+  "reason": "actor.is_agent blocked"
+&#125;</code></pre>
+            </div>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <p class="flow-caption">
+      The agent is notified automatically over MCP SSE the moment a decision is made.
+    </p>
+
+    <div class="pillars-strip">
+      <div class="pillar-item">
+        <span class="pillar-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22v-5" />
+            <path d="M9 8V2M15 8V2" />
+            <path d="M18 8v5a6 6 0 0 1-12 0V8Z" />
+          </svg>
+        </span>
+        <div>
+          <h3>Connect through MCP</h3>
+          <p>Point Claude Code, Cursor, or your own agent runtime at <code>/mcp</code> with OAuth 2.1 and live SSE subscriptions.</p>
+        </div>
+      </div>
+
+      <div class="pillar-item">
+        <span class="pillar-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+        </span>
+        <div>
+          <h3>Set agent permissions</h3>
+          <p>Write CEL rules that decide what agents can run directly, what requires approval, and which fields stay redacted.</p>
+        </div>
+      </div>
+
+      <div class="pillar-item">
+        <span class="pillar-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <ellipse cx="12" cy="5" rx="8" ry="3" />
+            <path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+            <path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" />
+          </svg>
+        </span>
+        <div>
+          <h3>Build with the same data</h3>
+          <p>Your web app, SDK clients, Pull Workers, and AI agents share one SQLite database and one policy engine.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const policyBtns = document.querySelectorAll('[data-policy-mode]');
+  const outcomePanels = document.querySelectorAll('[data-outcome-panel]');
+  const step3Title = document.getElementById('flow-step3-title');
+
+  const titles: Record<string, string> = {
+    allow: 'Change runs immediately',
+    propose: 'A person decides',
+    deny: 'Request is blocked',
+  };
+
+  policyBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.getAttribute('data-policy-mode') || 'propose';
+      policyBtns.forEach((other) => other.setAttribute('aria-pressed', String(other === btn)));
+      outcomePanels.forEach((panel) => {
+        (panel as HTMLElement).hidden = panel.getAttribute('data-outcome-panel') !== mode;
+      });
+      if (step3Title && titles[mode]) {
+        step3Title.textContent = titles[mode];
+      }
+    });
+  });
+</script>

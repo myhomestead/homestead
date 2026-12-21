@@ -1,0 +1,107 @@
+---
+---
+<section class="section-block is-tinted">
+  <div class="wrap">
+    <div class="section-head-left">
+      <h2 class="section-title">Traditional backends only know Allow or Deny.</h2>
+      <p class="section-lead">
+        Bolting an agent onto a standard database forces an impossible tradeoff between read-only sandboxes and unchecked write access. Homestead builds agent identity and human review straight into the policy layer.
+      </p>
+    </div>
+
+    <div class="arch-grid">
+      <div class="compare-stack">
+        <article class="compare-card">
+          <h3>Traditional BaaS</h3>
+          <ul class="compare-list">
+            <li>
+              <svg class="icon-muted" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M5 12h14" />
+              </svg>
+              <span>Binary row rules: either allow full writes or block the request completely.</span>
+            </li>
+            <li>
+              <svg class="icon-muted" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M5 12h14" />
+              </svg>
+              <span>Custom staging tables, queues, and approval UIs rebuilt from scratch for every workflow.</span>
+            </li>
+            <li>
+              <svg class="icon-muted" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M5 12h14" />
+              </svg>
+              <span>No native distinction between a signed-in person and an autonomous MCP client.</span>
+            </li>
+            <li>
+              <svg class="icon-muted" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M5 12h14" />
+              </svg>
+              <span>Agents waste tokens polling endpoints while waiting for async work to finish.</span>
+            </li>
+          </ul>
+        </article>
+
+        <article class="compare-card is-homestead">
+          <h3>Homestead Agent BaaS</h3>
+          <ul class="compare-list">
+            <li>
+              <svg class="icon-ok" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span>Tri-state CEL policies return <strong>Allow</strong>, <strong>Require approval</strong>, or <strong>Deny</strong> per action and field.</span>
+            </li>
+            <li>
+              <svg class="icon-ok" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span>Gated writes automatically return HTTP <code>202 Accepted</code> with an AEP-151 Operation and review drawer.</span>
+            </li>
+            <li>
+              <svg class="icon-ok" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span>Server-verified <code>actor.is_agent</code> enforced identically across MCP, REST, SSE, and field redaction.</span>
+            </li>
+            <li>
+              <svg class="icon-ok" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span>Zero-polling MCP SSE wakeup pushes completion events as soon as a human clicks Approve.</span>
+            </li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="policy-code-card">
+        <div class="code-card-bar">
+          <span>collections/expenses.policy.json</span>
+          <span class="code-card-badge">Permissions v2 · CEL</span>
+        </div>
+        <pre><code>&#123;
+  <span class="tok-comment">// Agents read records while audit notes stay redacted</span>
+  <span class="tok-key">"read"</span>: &#123;
+    <span class="tok-key">"allow"</span>: <span class="tok-str">"actor.is_human || actor.is_agent"</span>,
+    <span class="tok-key">"fields"</span>: &#123;
+      <span class="tok-key">"internal_audit_note"</span>: <span class="tok-str">"!actor.is_agent"</span>
+    &#125;
+  &#125;,
+
+  <span class="tok-comment">// Routine receipts commit; purchases over $100 pause</span>
+  <span class="tok-key">"update"</span>: &#123;
+    <span class="tok-key">"allow"</span>: <span class="tok-str">"actor.is_human || actor.is_agent"</span>,
+    <span class="tok-key">"require_proposal"</span>: <span class="tok-str">"actor.is_agent &amp;&amp; record.amount &gt; 100"</span>
+  &#125;,
+
+  <span class="tok-comment">// Agents cannot delete financial records</span>
+  <span class="tok-key">"delete"</span>: &#123;
+    <span class="tok-key">"allow"</span>: <span class="tok-str">"actor.is_human &amp;&amp; 'groups/finance' in actor.groups"</span>
+  &#125;
+&#125;</code></pre>
+        <div class="code-card-foot">
+          <span>One policy governs MCP tools, REST endpoints, and realtime streams.</span>
+          <a href="/docs/permissions-v2/">Read policy docs →</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
