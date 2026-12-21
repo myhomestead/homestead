@@ -370,7 +370,7 @@ export function AiAgentsView({ query }: { query?: string }) {
     <div className="space-y-6">
       <PageHeader
         title="AI & MCP"
-        description="Connect Claude Code, Cursor, ChatGPT, or Gemini over OAuth 2.1 MCP, build or remix household apps, and configure local-first in-app AI."
+        description="Connect assistants and configure AI."
       />
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
@@ -395,9 +395,7 @@ export function AiAgentsView({ query }: { query?: string }) {
             <CardHeader>
               <CardTitle className="text-base">Connect an AI Assistant</CardTitle>
               <CardDescription>
-                Plug Claude Desktop, Claude Code, ChatGPT, Gemini, or Cursor into your Homestead.
-                Grant persistent per-collection Read or Direct Write permissions — plus sandboxed
-                App Builder tools.
+                Connect an assistant through MCP and choose its permissions.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -447,8 +445,7 @@ export function AiAgentsView({ query }: { query?: string }) {
             {connections.length === 0 ? (
               <Card className="border-dashed">
                 <CardContent className="py-8 text-center text-sm text-muted-foreground">
-                  No assistants connected yet. Add <code>{mcpUrl}</code> in Claude, Cursor, or
-                  ChatGPT to sign in with OAuth.
+                  No assistants connected yet.
                 </CardContent>
               </Card>
             ) : (
@@ -473,8 +470,7 @@ export function AiAgentsView({ query }: { query?: string }) {
                   {routeMode === "remix" ? `Remix "${routeApp}"` : `Customize "${routeApp}"`}
                 </CardTitle>
                 <CardDescription>
-                  Edit files directly in your live Apps folder, pull a copy with the CLI to test in
-                  a sandbox, or paste this tailored prompt into Claude Code, Cursor, or ChatGPT.
+                  Edit the app, test a local copy, or use the prompt with your assistant.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
@@ -534,9 +530,7 @@ export function AiAgentsView({ query }: { query?: string }) {
             <CardHeader>
               <CardTitle className="text-base">Build on Homestead as Your Personal Backend</CardTitle>
               <CardDescription>
-                Stop spinning up a separate database, auth system, and hosting stack for every
-                household tool. Paste your live schema prompt into Claude Code, Cursor, or Codex —
-                or scaffold a zero-build React + TypeScript app from your terminal.
+                Use your schema with an assistant or scaffold an app from the terminal.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -593,9 +587,7 @@ homestead deploy`}
             <CardHeader>
               <CardTitle className="text-base">In-App AI (homestead.ai)</CardTitle>
               <CardDescription>
-                Powers in-app document classification, receipt OCR, recipe extraction, and grocery
-                aisle sorting — while keeping apps 100% network-isolated with per-app Local-Only
-                locks and daily budgets.
+                Configure providers, local-only access, and daily budgets.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">

@@ -221,7 +221,7 @@ export function TokensView() {
     <div className="space-y-6">
       <PageHeader
         title="API Tokens & Clients"
-        description="Scoped Bearer tokens and OAuth 2.1 external apps connecting through the AEP Client SDK or REST API."
+        description="Manage API tokens and connected applications."
         actions={
           <Button size="sm" onClick={openCreate}>
             <Plus className="mr-1.5 size-3.5" />
