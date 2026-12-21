@@ -1,4 +1,5 @@
 node_modules/
 dist/
 .astro/
+.wrangler/
 src/content/docs/docs/
