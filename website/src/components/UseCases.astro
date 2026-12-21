@@ -1,0 +1,237 @@
+---
+const scenarios = [
+  {
+    id: 'expenses',
+    tab: 'Expense Approval Agent',
+    title: 'Expense Approval Agent',
+    summary:
+      'Our runnable flagship example. An AI agent reads receipts over MCP, categorizes routine coffee runs automatically, and pauses large reimbursements for a Finance Admin before a Pull Worker executes the payout.',
+    policyLabel: 'collections/expenses CEL rule + Pull Worker',
+    policy: `read.fields.internal_audit_note: "!actor.is_agent"
+update.require_proposal: "actor.is_agent && input.amount > 100"
+hook before_update (recheck_on_approval: true): verify <= $5,000 cap
+hook after_update (transactional outbox): trigger payout-worker`,
+    linkHref: 'https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent',
+    linkLabel: 'Run the live example on GitHub →',
+    tiers: [
+      {
+        kind: 'allow',
+        badge: '200 OK',
+        badgeClass: 'is-200',
+        label: 'Allowed automatically',
+        detail: 'Categorizes an $18 coffee receipt and updates expense metadata without interrupting anyone.',
+      },
+      {
+        kind: 'propose',
+        badge: '202 Accepted',
+        badgeClass: 'is-202',
+        label: 'Held for human approval',
+        detail: 'Approving a $1,850 laptop pauses as an AEP-151 Operation. Once approved, Homestead re-checks the $5,000 ceiling and fires a retry-safe payout worker.',
+      },
+      {
+        kind: 'deny',
+        badge: '403 Forbidden',
+        badgeClass: 'is-403',
+        label: 'Blocked & redacted',
+        detail: 'Agent attempts to self-approve proposals are denied. Sensitive internal_audit_note fields are automatically stripped from MCP reads.',
+      },
+    ],
+  },
+  {
+    id: 'support',
+    tab: 'Support & Refund Agent',
+    title: 'Support Triage & Refund Agent',
+    summary:
+      'Let a support agent classify tickets, pull order context, and draft replies continuously while keeping billing mutations and high-value refunds behind explicit Support Lead sign-off.',
+    policyLabel: 'collections/tickets + action_issue_refund',
+    policy: `read.fields.payment_method_token: "!actor.is_agent"
+update.require_proposal: "actor.is_agent && input.refund_cents > 5000"
+action_issue_refund: expose_mcp=true, require_proposal="actor.is_agent"`,
+    linkHref: '/docs/hooks-and-actions/',
+    linkLabel: 'Learn how Custom Actions work →',
+    tiers: [
+      {
+        kind: 'allow',
+        badge: '200 OK',
+        badgeClass: 'is-200',
+        label: 'Allowed automatically',
+        detail: 'Tags incoming tickets by priority, links matching orders via ?expand=, and drafts grounded answers.',
+      },
+      {
+        kind: 'propose',
+        badge: '202 Accepted',
+        badgeClass: 'is-202',
+        label: 'Held for human approval',
+        detail: 'Issuing a $140 refund invokes action_issue_refund and stages a side-by-side diff in the Review Inbox before touching Stripe.',
+      },
+      {
+        kind: 'deny',
+        badge: '403 Forbidden',
+        badgeClass: 'is-403',
+        label: 'Blocked & redacted',
+        detail: 'Deleting historical support records is denied, and raw billing tokens never leave SQLite to the agent context.',
+      },
+    ],
+  },
+  {
+    id: 'ops',
+    tab: 'Release & Ops Agent',
+    title: 'Release & Ops Automation Agent',
+    summary:
+      'Connect an engineering agent to track deployment checklists, assemble changelogs, and propose production promotions with an immutable record of who approved every rollout.',
+    policyLabel: 'collections/releases + scoped device token',
+    policy: `token scopes: ["releases:read", "releases:propose"]
+update.require_proposal: "actor.is_agent && input.env == 'production'"
+delete.allow: "actor.is_human && 'groups/sre' in actor.groups"`,
+    linkHref: '/docs/agents/',
+    linkLabel: 'Read the AI Agents & MCP guide →',
+    tiers: [
+      {
+        kind: 'allow',
+        badge: '200 OK',
+        badgeClass: 'is-200',
+        label: 'Allowed automatically',
+        detail: 'Queries staging telemetry, updates release notes, and checks off pre-flight verification items.',
+      },
+      {
+        kind: 'propose',
+        badge: '202 Accepted',
+        badgeClass: 'is-202',
+        label: 'Held for human approval',
+        detail: 'Promoting a release to production or rotating keys waits for an on-call SRE to approve, waking the agent over SSE immediately.',
+      },
+      {
+        kind: 'deny',
+        badge: '403 Forbidden',
+        badgeClass: 'is-403',
+        label: 'Blocked & redacted',
+        detail: 'Scoped tokens prevent the agent from touching IAM grants, modifying policies, or deleting audit history.',
+      },
+    ],
+  },
+  {
+    id: 'crm',
+    tab: 'CRM & Onboarding Agent',
+    title: 'CRM & Customer Onboarding Agent',
+    summary:
+      'Keep shared customer accounts up to date across your app and agents. Routine enrichment runs unattended while pricing overrides and contract edits require account owner review.',
+    policyLabel: 'collections/accounts CEL attenuation',
+    policy: `read.fields.margin_floor_pct: "!actor.is_agent"
+update.require_proposal: "actor.is_agent && input.discount_pct > 10"
+grants: time-bound OAuth 2.1 agent connection (TTL 24h)`,
+    linkHref: '/docs/access-and-proposals/',
+    linkLabel: 'Explore Proposals & Operations →',
+    tiers: [
+      {
+        kind: 'allow',
+        badge: '200 OK',
+        badgeClass: 'is-200',
+        label: 'Allowed automatically',
+        detail: 'Logs call notes, updates onboarding milestones, and creates follow-up tasks visible in your app in realtime.',
+      },
+      {
+        kind: 'propose',
+        badge: '202 Accepted',
+        badgeClass: 'is-202',
+        label: 'Held for human approval',
+        detail: 'Applying a 20% custom discount or changing contract terms lands in the account owner queue with exact before/after values.',
+      },
+      {
+        kind: 'deny',
+        badge: '403 Forbidden',
+        badgeClass: 'is-403',
+        label: 'Blocked & redacted',
+        detail: 'Internal margin floors are redacted from agent reads, and bulk exports outside granted scopes are blocked.',
+      },
+    ],
+  },
+];
+---
+
+<section id="use-cases" class="section-block is-tinted">
+  <div class="wrap">
+    <div class="section-head-left">
+      <h2 class="section-title">See what agents can run safely on Homestead.</h2>
+      <p class="section-lead">
+        Every workflow runs on the same SQLite vault, enforces per-field policies, and pauses only when human judgment matters.
+      </p>
+    </div>
+
+    <div class="usecase-tabs" role="tablist" aria-label="Agent workflow examples">
+      {scenarios.map((item, idx) => (
+        <button
+          type="button"
+          class="usecase-tab"
+          role="tab"
+          id={`tab-${item.id}`}
+          aria-selected={idx === 0 ? 'true' : 'false'}
+          aria-controls={`uc-panel-${item.id}`}
+          data-usecase-tab={item.id}
+        >
+          {item.tab}
+        </button>
+      ))}
+    </div>
+
+    <div class="usecase-stage">
+      {scenarios.map((item, idx) => (
+        <div
+          class="usecase-panel"
+          id={`uc-panel-${item.id}`}
+          role="tabpanel"
+          aria-labelledby={`tab-${item.id}`}
+          data-usecase-panel={item.id}
+          hidden={idx !== 0}
+        >
+          <div class="usecase-left">
+            <div>
+              <h3>{item.title}</h3>
+              <p>{item.summary}</p>
+            </div>
+
+            <div class="usecase-policy">
+              <div class="usecase-policy-label">{item.policyLabel}</div>
+              <pre><code>{item.policy}</code></pre>
+            </div>
+
+            <a
+              class="usecase-link"
+              href={item.linkHref}
+              target={item.linkHref.startsWith('http') ? '_blank' : undefined}
+              rel={item.linkHref.startsWith('http') ? 'noreferrer' : undefined}
+            >
+              {item.linkLabel}
+            </a>
+          </div>
+
+          <div class="usecase-right">
+            {item.tiers.map((tier) => (
+              <div class={`tier-row ${tier.kind === 'propose' ? 'is-propose' : ''}`}>
+                <div class="tier-top">
+                  <span class="tier-label">{tier.label}</span>
+                  <span class={`http-badge ${tier.badgeClass}`}>{tier.badge}</span>
+                </div>
+                <p>{tier.detail}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  </div>
+</section>
+
+<script>
+  const ucTabs = document.querySelectorAll('[data-usecase-tab]');
+  const ucPanels = document.querySelectorAll('[data-usecase-panel]');
+
+  ucTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const target = tab.getAttribute('data-usecase-tab');
+      ucTabs.forEach((btn) => btn.setAttribute('aria-selected', String(btn === tab)));
+      ucPanels.forEach((panel) => {
+        (panel as HTMLElement).hidden = panel.getAttribute('data-usecase-panel') !== target;
+      });
+    });
+  });
+</script>

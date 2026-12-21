@@ -1,0 +1,392 @@
+---
+const rows = [
+  { id: 'p_01f3e7', name: 'Website refresh', status: 'active', updated: '2026-04-16 14:21' },
+  { id: 'p_01f3e8', name: 'Mobile app', status: 'active', updated: '2026-04-15 10:03' },
+  { id: 'p_01f3e9', name: 'Agent workflow', status: 'draft', updated: '2026-04-14 18:47', target: true },
+  { id: 'p_01f3ea', name: 'Data export', status: 'active', updated: '2026-04-13 09:12' },
+  { id: 'p_01f3eb', name: 'Internal tools', status: 'paused', updated: '2026-04-11 16:05' },
+  { id: 'p_01f3ec', name: 'Search improvements', status: 'draft', updated: '2026-04-09 11:40' },
+];
+---
+
+<section class="hero-section">
+  <div class="wrap">
+    <div class="hero-header">
+      <h1>A backend built for apps and agents.</h1>
+      <p class="hero-sub">
+        SQLite database, authentication, file storage, MCP server, and human approvals in one self-hosted Rust binary.
+      </p>
+
+      <div class="hero-pills" aria-label="Core capabilities">
+        <span class="cap-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+          SQLite database
+        </span>
+        <span class="cap-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+          Auth &amp; CEL policies
+        </span>
+        <span class="cap-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+          Native MCP server
+        </span>
+        <span class="cap-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+          Human approvals
+        </span>
+      </div>
+
+      <div class="hero-cta-row">
+        <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Get started</a>
+        <a class="btn btn-secondary btn-lg" href="#use-cases">Explore use cases</a>
+      </div>
+    </div>
+
+    <div class="console-frame" aria-label="Interactive Homestead Console preview">
+      <!-- Left sidebar -->
+      <aside class="console-sidebar" aria-label="Console navigation preview">
+        <div>
+          <div class="console-brand">
+            <span class="console-brand-mark" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+                <path d="M4.5 11.2 12 5l7.5 6.2V19a1.5 1.5 0 0 1-1.5 1.5h-4v-5a2 2 0 0 0-4 0v5H6A1.5 1.5 0 0 1 4.5 19v-7.8Z" fill="currentColor" />
+              </svg>
+            </span>
+            <span>Homestead</span>
+          </div>
+
+          <div class="console-nav">
+            <div class="console-nav-item is-active">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m12 3 8 4.5-8 4.5-8-4.5L12 3Z" />
+                <path d="m4 12 8 4.5 8-4.5" />
+                <path d="m4 16.5 8 4.5 8-4.5" />
+              </svg>
+              <span>Collections</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7" />
+                <path d="M4 13h4.5l1.5 2.5h4L15.5 13H20v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-5Z" />
+              </svg>
+              <span>Proposals</span>
+              <span class="console-nav-badge" id="hero-proposal-count">1</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                <circle cx="9" cy="7" r="4" />
+                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+              </svg>
+              <span>Users &amp; Auth</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+              </svg>
+              <span>Access &amp; Policy</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="8" width="16" height="12" rx="3" />
+                <path d="M12 4v4M9 14h.01M15 14h.01" />
+              </svg>
+              <span>AI &amp; MCP</span>
+            </div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6 3v12" />
+                <circle cx="18" cy="6" r="3" />
+                <circle cx="6" cy="18" r="3" />
+                <path d="M18 9a9 9 0 0 1-9 9" />
+              </svg>
+              <span>Hooks &amp; Actions</span>
+            </div>
+            <div class="console-nav-divider"></div>
+            <div class="console-nav-item">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+              </svg>
+              <span>Settings</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="console-status-box">
+          <div class="console-status-row">
+            <span class="status-dot-live" aria-hidden="true"></span>
+            <span>Homestead running</span>
+          </div>
+          <div class="console-status-url">http://localhost:8787</div>
+        </div>
+      </aside>
+
+      <!-- Main data view -->
+      <div class="console-main">
+        <div class="console-crumb">
+          <span>Collections</span>
+          <span aria-hidden="true">/</span>
+          <strong>Projects</strong>
+        </div>
+
+        <div class="console-heading-row">
+          <div>
+            <div class="console-title-group">
+              <h2>Projects</h2>
+              <span class="record-count-pill">6 records</span>
+            </div>
+            <p class="console-subtitle">Shared collection for apps and connected MCP agents.</p>
+          </div>
+          <span class="console-new-btn" aria-hidden="true">+ New record</span>
+        </div>
+
+        <div class="console-tabs" role="tablist" aria-label="Projects collection tabs">
+          <button type="button" class="console-tab" role="tab" aria-selected="true" aria-controls="panel-records" data-console-tab="records">
+            Records
+          </button>
+          <button type="button" class="console-tab" role="tab" aria-selected="false" aria-controls="panel-policy" data-console-tab="policy">
+            CEL Policy
+          </button>
+          <button type="button" class="console-tab" role="tab" aria-selected="false" aria-controls="panel-mcp" data-console-tab="mcp">
+            Agent Tools (MCP)
+          </button>
+        </div>
+
+        <div class="console-panel" id="panel-records" role="tabpanel">
+          <div class="console-toolbar" aria-hidden="true">
+            <div class="console-search">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <span>Filter with CEL, e.g. status == "active"</span>
+            </div>
+            <span class="console-tool-pill">Filter</span>
+            <span class="console-tool-pill">Sort</span>
+          </div>
+
+          <table class="console-table">
+            <thead>
+              <tr>
+                <th>id</th>
+                <th>name</th>
+                <th>status</th>
+                <th>updated</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr class={row.target ? 'is-highlighted' : undefined} id={row.target ? 'hero-target-row' : undefined}>
+                  <td class="mono-id">{row.id}</td>
+                  <td>{row.name}</td>
+                  <td>
+                    <span
+                      class={`status-pill is-${row.status}`}
+                      id={row.target ? 'hero-target-status' : undefined}
+                    >
+                      {row.status}
+                    </span>
+                  </td>
+                  <td class="table-date">{row.updated}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div class="console-panel" id="panel-policy" role="tabpanel" hidden>
+          <pre class="console-code-box"><code><span class="c-muted">// Tri-state CEL rule on collections/projects</span>
+&#123;
+  <span class="c-key">"read"</span>: &#123; <span class="c-key">"allow"</span>: "actor.kind in ['person', 'agent']" &#125;,
+  <span class="c-key">"update"</span>: &#123;
+    <span class="c-key">"allow"</span>: "actor.is_human || actor.is_agent",
+    <span class="c-key">"require_proposal"</span>: "actor.is_agent &amp;&amp; input.status == 'active'"
+  &#125;,
+  <span class="c-key">"delete"</span>: &#123; <span class="c-key">"allow"</span>: "actor.is_human" &#125;
+&#125;</code></pre>
+        </div>
+
+        <div class="console-panel" id="panel-mcp" role="tabpanel" hidden>
+          <pre class="console-code-box"><code><span class="c-muted"># Exposed automatically on POST /mcp (Streamable HTTP + SSE)</span>
+<span class="c-key">tools/call</span>  update_record
+  collection: "projects"
+  id:         "p_01f3e9"
+  patch:      &#123; "status": "active" &#125;
+
+<span class="c-muted"># Server response when require_proposal matches</span>
+<span class="c-key">202 Accepted</span>  &#123; "name": "operations/op_7c2a", "done": false &#125;
+<span class="c-muted"># Session auto-subscribed to homestead://operations/op_7c2a</span></code></pre>
+        </div>
+      </div>
+
+      <!-- Right interactive approval drawer -->
+      <div class="console-drawer" aria-live="polite">
+        <div>
+          <div class="drawer-head">
+            <div>
+              <div class="drawer-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z" />
+                </svg>
+                <span id="hero-drawer-heading">Approval required</span>
+              </div>
+              <p class="drawer-sub" id="hero-drawer-sub">An agent wants to update a project.</p>
+            </div>
+          </div>
+
+          <div class="drawer-meta-card">
+            <div class="drawer-meta-row">
+              <span class="drawer-icon-badge" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <rect x="4" y="8" width="16" height="12" rx="3" />
+                  <path d="M12 4v4M9 14h.01M15 14h.01" />
+                </svg>
+              </span>
+              <div>
+                <div class="drawer-meta-label">Agent</div>
+                <div class="drawer-meta-val">Project manager (MCP)</div>
+              </div>
+            </div>
+            <div class="drawer-meta-row">
+              <span class="drawer-icon-badge" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
+              </span>
+              <div>
+                <div class="drawer-meta-label">Proposed change</div>
+                <div class="drawer-meta-val">Update project status</div>
+              </div>
+            </div>
+            <div class="drawer-meta-row">
+              <span class="drawer-icon-badge" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" />
+                </svg>
+              </span>
+              <div>
+                <div class="drawer-meta-label">Record</div>
+                <div class="drawer-meta-val">p_01f3e9 (Agent workflow)</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="drawer-diff">
+            <div>
+              <div class="diff-col-label">Before</div>
+              <span class="status-pill is-draft">draft</span>
+            </div>
+            <div class="diff-arrow" aria-hidden="true">→</div>
+            <div>
+              <div class="diff-col-label">After</div>
+              <span class="status-pill is-active">active</span>
+            </div>
+          </div>
+
+          <div class="drawer-notice is-approved" id="hero-notice-approved" hidden>
+            <strong>Approved and applied.</strong> Record <code>p_01f3e9</code> is now <code>active</code>, and the waiting MCP agent received an SSE wakeup notification.
+          </div>
+
+          <div class="drawer-notice is-rejected" id="hero-notice-rejected" hidden>
+            <strong>Proposal rejected.</strong> Record <code>p_01f3e9</code> stayed in <code>draft</code>, and the agent received a structured denial on its operation.
+          </div>
+        </div>
+
+        <div>
+          <div class="drawer-actions" id="hero-drawer-actions">
+            <button type="button" class="drawer-btn" id="hero-reject-btn">Reject</button>
+            <button type="button" class="drawer-btn is-approve" id="hero-approve-btn">Approve</button>
+          </div>
+          <button type="button" class="drawer-reset-btn" id="hero-reset-btn" hidden>
+            Reset interactive preview
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  // Interactive tabs inside the Console preview
+  const consoleTabs = document.querySelectorAll('[data-console-tab]');
+  const consolePanels = {
+    records: document.getElementById('panel-records'),
+    policy: document.getElementById('panel-policy'),
+    mcp: document.getElementById('panel-mcp'),
+  };
+
+  consoleTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const target = tab.getAttribute('data-console-tab');
+      consoleTabs.forEach((btn) => btn.setAttribute('aria-selected', String(btn === tab)));
+      Object.entries(consolePanels).forEach(([key, panel]) => {
+        if (panel) panel.hidden = key !== target;
+      });
+    });
+  });
+
+  // Interactive Approve / Reject drawer state
+  const approveBtn = document.getElementById('hero-approve-btn');
+  const rejectBtn = document.getElementById('hero-reject-btn');
+  const resetBtn = document.getElementById('hero-reset-btn');
+  const actionsWrap = document.getElementById('hero-drawer-actions');
+  const approvedNotice = document.getElementById('hero-notice-approved');
+  const rejectedNotice = document.getElementById('hero-notice-rejected');
+  const statusPill = document.getElementById('hero-target-status');
+  const badgeCount = document.getElementById('hero-proposal-count');
+  const drawerHeading = document.getElementById('hero-drawer-heading');
+  const drawerSub = document.getElementById('hero-drawer-sub');
+
+  function setDrawerState(state: 'pending' | 'approved' | 'rejected') {
+    if (!actionsWrap || !resetBtn || !approvedNotice || !rejectedNotice || !statusPill || !badgeCount || !drawerHeading || !drawerSub) return;
+
+    if (state === 'pending') {
+      actionsWrap.hidden = false;
+      resetBtn.hidden = true;
+      approvedNotice.hidden = true;
+      rejectedNotice.hidden = true;
+      statusPill.textContent = 'draft';
+      statusPill.className = 'status-pill is-draft';
+      badgeCount.textContent = '1';
+      badgeCount.classList.remove('is-clear');
+      drawerHeading.textContent = 'Approval required';
+      drawerSub.textContent = 'An agent wants to update a project.';
+    } else if (state === 'approved') {
+      actionsWrap.hidden = true;
+      resetBtn.hidden = false;
+      approvedNotice.hidden = false;
+      rejectedNotice.hidden = true;
+      statusPill.textContent = 'active';
+      statusPill.className = 'status-pill is-active';
+      badgeCount.textContent = '0';
+      badgeCount.classList.add('is-clear');
+      drawerHeading.textContent = 'Proposal approved';
+      drawerSub.textContent = 'Applied by human reviewer.';
+    } else {
+      actionsWrap.hidden = true;
+      resetBtn.hidden = false;
+      approvedNotice.hidden = true;
+      rejectedNotice.hidden = false;
+      statusPill.textContent = 'draft';
+      statusPill.className = 'status-pill is-draft';
+      badgeCount.textContent = '0';
+      badgeCount.classList.add('is-clear');
+      drawerHeading.textContent = 'Proposal rejected';
+      drawerSub.textContent = 'Change was blocked before commit.';
+    }
+  }
+
+  approveBtn?.addEventListener('click', () => setDrawerState('approved'));
+  rejectBtn?.addEventListener('click', () => setDrawerState('rejected'));
+  resetBtn?.addEventListener('click', () => setDrawerState('pending'));
+</script>
