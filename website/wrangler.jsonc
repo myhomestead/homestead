@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Cloudflare Worker config for https://myhomestead.dev.
+  // Assets-only Worker serving the static Astro + Starlight build in ./dist.
+  // Deployed automatically via GitHub Actions (.github/workflows/website-deploy.yml).
+  "name": "homestead",
+  "compatibility_date": "2026-12-20",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    {
+      "pattern": "myhomestead.dev",
+      "custom_domain": true
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}

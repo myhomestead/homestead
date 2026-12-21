@@ -12,6 +12,11 @@
     "dev": "astro dev",
     "prebuild": "npm run sync:docs",
     "build": "astro build",
-    "preview": "astro preview"
+    "preview": "astro preview",
+    "cf:preview": "wrangler dev",
+    "cf:deploy": "npm run build && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
   }
 }

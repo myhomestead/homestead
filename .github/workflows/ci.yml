@@ -80,6 +80,33 @@ jobs:
       - name: Run E2E harness unit tests
         run: node --test e2e/harness.test.mjs
 
+  website:
+    name: Website (Astro build & Wrangler dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install website dependencies
+        run: npm --prefix website ci
+
+      - name: Build website
+        run: npm --prefix website run build
+
+      - name: Validate Cloudflare Worker config
+        working-directory: website
+        run: npx wrangler deploy --dry-run
+
   desktop-macos:
     name: macOS Desktop (Swift + live Hub contract)
     runs-on: macos-latest
