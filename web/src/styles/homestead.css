@@ -34,23 +34,23 @@
   color-scheme: light dark;
 
   /* shadcn/ui semantic tokens mapped to Homestead's warm sage-neutral palette */
-  --background: #f6f7f4;
-  --foreground: #1c2328;
+  --background: #f7f8f3;
+  --foreground: #1b2922;
 
   --card: #ffffff;
-  --card-foreground: #1c2328;
+  --card-foreground: #1b2922;
 
   --popover: #ffffff;
-  --popover-foreground: #1c2328;
+  --popover-foreground: #1b2922;
 
   --primary: var(--accent);
   --primary-foreground: #ffffff;
 
-  --secondary: #f1f3ef;
+  --secondary: #edf2e9;
   --secondary-foreground: #1c2328;
 
-  --muted: #f1f3ef;
-  --muted-foreground: #5a6470;
+  --muted: #eef2eb;
+  --muted-foreground: #596b5e;
 
   --accent-surface: var(--accent-soft);
   --accent-surface-foreground: var(--accent-ink);
@@ -58,11 +58,11 @@
   --destructive: #9b2c20;
   --destructive-foreground: #ffffff;
 
-  --border: #e2e5df;
-  --input: #d5d9d1;
+  --border: #d8e0d6;
+  --input: #cbd7cb;
   --ring: var(--accent);
 
-  --radius: 0.75rem;
+  --radius: 0.65rem;
 
   /* Status tokens */
   --ok: #2e8b57;
@@ -74,22 +74,22 @@
   --danger-line: #e2b4ae;
 
   /* Sidebar tokens */
-  --sidebar: #f1f3ef;
-  --sidebar-foreground: #1c2328;
+  --sidebar: #edf2e9;
+  --sidebar-foreground: #1b2922;
   --sidebar-primary: var(--accent);
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #e5e9e2;
+  --sidebar-accent: #dfeadd;
   --sidebar-accent-foreground: #1c2328;
-  --sidebar-border: #e2e5df;
+  --sidebar-border: #d8e0d6;
   --sidebar-ring: var(--accent);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --background: #141816;
+    --background: #141b17;
     --foreground: #eef2ee;
 
-    --card: #1c221f;
+    --card: #1c2620;
     --card-foreground: #eef2ee;
 
     --popover: #1c221f;
@@ -110,7 +110,7 @@
     --destructive: #f08074;
     --destructive-foreground: #1c100f;
 
-    --border: #2c3530;
+    --border: #304037;
     --input: #34403a;
     --ring: var(--accent);
 
@@ -122,7 +122,7 @@
     --danger-soft: #331b19;
     --danger-line: #6e322c;
 
-    --sidebar: #181d1a;
+    --sidebar: #18211b;
     --sidebar-foreground: #eef2ee;
     --sidebar-primary: var(--accent);
     --sidebar-primary-foreground: #0d1410;
@@ -135,10 +135,10 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --background: #141816;
+  --background: #141b17;
   --foreground: #eef2ee;
 
-  --card: #1c221f;
+  --card: #1c2620;
   --card-foreground: #eef2ee;
 
   --popover: #1c221f;
@@ -159,7 +159,7 @@
   --destructive: #f08074;
   --destructive-foreground: #1c100f;
 
-  --border: #2c3530;
+  --border: #304037;
   --input: #34403a;
   --ring: var(--accent);
 
@@ -171,7 +171,7 @@
   --danger-soft: #331b19;
   --danger-line: #6e322c;
 
-  --sidebar: #181d1a;
+  --sidebar: #18211b;
   --sidebar-foreground: #eef2ee;
   --sidebar-primary: var(--accent);
   --sidebar-primary-foreground: #0d1410;

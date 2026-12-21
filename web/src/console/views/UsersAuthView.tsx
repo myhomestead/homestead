@@ -410,7 +410,7 @@ export function UsersAuthView() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Users & Auth</h1>
           <p className="text-sm text-muted-foreground">
-            Manage application end-users, registration policy, and isolated operator superusers.
+            Manage users, sign-in, and registration.
           </p>
         </div>
         <div className="flex items-center gap-2">

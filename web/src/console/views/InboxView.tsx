@@ -118,7 +118,7 @@ function ChangePreview({
     const patchEntries = Object.entries(change.patch || {});
     const stale = Boolean(change.base_etag && current?.etag && current.etag !== change.base_etag);
     return (
-      <div className="space-y-2 rounded-lg border border-border bg-muted/25 p-3 text-xs">
+      <div className="space-y-3 rounded-lg border border-border bg-muted/40 p-4 text-sm">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className="font-mono text-[11px]">
             update
@@ -135,14 +135,10 @@ function ChangePreview({
         </div>
         <div className="space-y-1">
           {patchEntries.map(([k, nextVal]) => (
-            <div key={k} className="grid gap-1 rounded bg-background/70 px-2 py-1 sm:grid-cols-[120px_1fr_1fr]">
-              <span className="font-mono text-muted-foreground">{k}</span>
-              <span className="break-all font-mono text-muted-foreground line-through">
-                {current ? formatVal(current[k]) : "—"}
-              </span>
-              <span className="break-all font-mono font-medium text-foreground">
-                → {formatVal(nextVal)}
-              </span>
+            <div key={k} className="grid gap-2 rounded-md bg-background p-3 sm:grid-cols-[minmax(6rem,0.5fr)_1fr_1fr]">
+              <span className="font-mono font-medium text-foreground">{k}</span>
+              <div className="min-w-0"><span className="mb-1 block text-muted-foreground">Current</span><span className="break-all font-mono">{current ? formatVal(current[k]) : "—"}</span></div>
+              <div className="min-w-0"><span className="mb-1 block text-muted-foreground">Proposed</span><span className="break-all font-mono font-semibold text-primary">{formatVal(nextVal)}</span></div>
             </div>
           ))}
         </div>
@@ -323,7 +319,7 @@ export function InboxView() {
     <div className="space-y-6">
       <PageHeader
         title="Review Inbox"
-        description="Pending agent and app changes gated by collection policies or :propose scopes. Approving applies every change atomically and completes its AEP-151 Operation."
+        description="Review changes requested by agents and apps."
         actions={
           <Button type="button" variant="outline" size="sm" onClick={load}>
             <RefreshCw className="mr-1.5 size-3.5" />
@@ -357,11 +353,11 @@ export function InboxView() {
       ) : proposals.length === 0 ? (
         <EmptyState
           icon={<Inbox className="size-8 text-muted-foreground" />}
-          title={filter === "pending" ? "No pending proposals" : `No ${filter} proposals`}
+          title={filter === "all" ? "No proposals" : `No ${filter} proposals`}
           detail={
             filter === "pending"
-              ? "When an AI assistant or scoped client triggers a policy rule or submits a proposal, it will appear here for one-click review."
-              : "Switch tabs above to inspect other proposal statuses."
+              ? "Changes that need your approval will appear here."
+              : "Choose another status to see more proposals."
           }
         />
       ) : (
@@ -381,6 +377,7 @@ export function InboxView() {
                     <button
                       type="button"
                       onClick={() => setExpandedId(open ? null : p.id)}
+                      aria-expanded={open}
                       className="flex min-w-0 items-start gap-2 text-left"
                     >
                       {open ? (
@@ -403,43 +400,20 @@ export function InboxView() {
                           <span>{p.changes.length} {p.changes.length === 1 ? "change" : "changes"}</span>
                           <span>·</span>
                           <span>Proposed {when(p.create_time)}</span>
-                          {p.policy_reason && (
-                            <>
-                              <span>·</span>
-                              <span className="font-mono text-[11px]">{p.policy_reason}</span>
-                            </>
-                          )}
                         </CardDescription>
                       </div>
                     </button>
-                    {isPending && (
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={busy}
-                          onClick={() => handleApprove(p, false)}
-                        >
-                          <Check className="mr-1 size-3.5" />
-                          Approve
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={busy}
-                          onClick={() => handleReject(p)}
-                        >
-                          <X className="mr-1 size-3.5" />
-                          Reject
-                        </Button>
-                      </div>
-                    )}
                   </div>
                 </CardHeader>
 
                 {open && (
                   <CardContent className="space-y-4 border-t border-border pt-4">
+                    {p.policy_reason && (
+                      <details className="text-xs text-muted-foreground">
+                        <summary className="cursor-pointer font-medium">Why approval is required</summary>
+                        <code className="mt-2 block break-all font-mono">{p.policy_reason}</code>
+                      </details>
+                    )}
                     {p.reason && (
                       <div className="rounded-lg bg-muted/40 p-3 text-sm text-foreground">
                         {p.reason}
@@ -475,7 +449,7 @@ export function InboxView() {
                     </div>
 
                     {isPending && (
-                      <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
+                      <div className="space-y-3 pt-1">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <Label htmlFor={`note-${p.id}`} className="text-xs">
                             Reviewer note (optional)
@@ -488,12 +462,12 @@ export function InboxView() {
                             onClick={() => (isEditing ? setEditingId(null) : startEdit(p))}
                           >
                             <Edit3 className="mr-1 size-3.5" />
-                            {isEditing ? "Cancel inline edit" : "Edit changes before approving"}
+                            {isEditing ? "Cancel editing" : "Edit changes"}
                           </Button>
                         </div>
                         <Input
                           id={`note-${p.id}`}
-                          placeholder="Optional note recorded on the proposal and operation"
+                          placeholder="Add a note"
                           value={notes[p.id] || ""}
                           onChange={(e) => setNotes((prev) => ({ ...prev, [p.id]: e.target.value }))}
                           className="h-8 text-xs"
@@ -540,7 +514,7 @@ export function InboxView() {
                             <X className="mr-1.5 size-3.5" />
                             Reject
                           </Button>
-                          <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                          <span className="ml-auto font-mono text-xs text-muted-foreground">
                             {p.operation}
                           </span>
                         </div>

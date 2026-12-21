@@ -13,6 +13,7 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { when } from "@/lib/format";
+import { getColorScheme, setColorScheme, type ColorSchemeMode } from "@/lib/theme";
 import { useHomestead } from "../context/HomesteadContext";
 import { PageHeader } from "@/components/shared/page-header";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -21,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Skeleton } from "@/components/ui/skeleton";
 
 async function copyText(text: string, msg = "Copied to clipboard") {
@@ -46,6 +48,7 @@ export function SettingsView({ query: _query }: { query?: string }) {
   // Appearance
   const [displayName, setDisplayName] = useState("");
   const [savingName, setSavingName] = useState(false);
+  const [colorMode, setColorMode] = useState<ColorSchemeMode>(getColorScheme);
 
   // Backups
   const [backupSettings, setBackupSettings] = useState<any>(null);
@@ -147,7 +150,7 @@ export function SettingsView({ query: _query }: { query?: string }) {
     <div className="space-y-6">
       <PageHeader
         title="Settings"
-        description="Configure encrypted backups, instance branding, and security audit log. AI & MCP live under AI & MCP."
+        description="Manage backups, appearance, and security."
       />
 
       {/* 1. Encrypted Backups */}
@@ -321,6 +324,28 @@ export function SettingsView({ query: _query }: { query?: string }) {
               ))}
             </div>
           )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Appearance</CardTitle>
+          <CardDescription>Choose a theme for this browser.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <RadioGroup
+            aria-label="Color mode"
+            value={colorMode}
+            onValueChange={(value) => { const mode = value as ColorSchemeMode; setColorMode(mode); setColorScheme(mode, homestead); }}
+            className="flex flex-wrap gap-5"
+          >
+            {([['system', 'Auto'], ['light', 'Light'], ['dark', 'Dark']] as const).map(([mode, label]) => (
+              <div key={mode} className="flex items-center gap-2">
+                <RadioGroupItem value={mode} id={`theme-${mode}`} />
+                <Label htmlFor={`theme-${mode}`}>{label}</Label>
+              </div>
+            ))}
+          </RadioGroup>
         </CardContent>
       </Card>
 

@@ -403,7 +403,7 @@ export function AutomationView() {
     <div className="space-y-6">
       <PageHeader
         title="Hooks & Actions"
-        description="Bind external Pull Workers and Direct HTTP endpoints to CRUD lifecycles, typed Custom Actions, and MCP tools."
+        description="Connect workers and webhooks to hooks and actions."
         actions={
           <Button variant="outline" size="sm" onClick={loadAll} disabled={loading}>
             <RefreshCw className={`mr-1.5 size-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -444,7 +444,7 @@ export function AutomationView() {
               <div>
                 <CardTitle>Pull Workers</CardTitle>
                 <CardDescription>
-                  Language-agnostic outbound workers that poll for sync hooks, async outbox jobs, and custom actions without requiring a public URL.
+                  Run hooks and actions without a public URL.
                 </CardDescription>
               </div>
               <Button size="sm" onClick={() => setWorkerOpen(true)}>
@@ -536,7 +536,7 @@ export function AutomationView() {
               <div>
                 <CardTitle>Lifecycle Hooks</CardTitle>
                 <CardDescription>
-                  Synchronous before_* admission hooks (allow, mutate, reject, require_proposal) and transactional after_* outbox reactions.
+                  Run logic before or after records change.
                 </CardDescription>
               </div>
               <Button size="sm" onClick={() => setHookOpen(true)}>
@@ -621,7 +621,7 @@ export function AutomationView() {
               <div>
                 <CardTitle>Custom Actions</CardTitle>
                 <CardDescription>
-                  Typed domain verbs auto-exposed across REST, OpenAPI 3.1, JS SDK, CLI, and MCP tools.
+                  Add typed operations for apps and agents.
                 </CardDescription>
               </div>
               <Button size="sm" onClick={() => setActionOpen(true)}>
@@ -719,7 +719,7 @@ export function AutomationView() {
               <div>
                 <CardTitle>Invocations &amp; Dead-Letter Queue</CardTitle>
                 <CardDescription>
-                  Audit trail and durable outbox execution log with one-click replay for failed async runs.
+                  Review invocations and retry failed runs.
                 </CardDescription>
               </div>
               <div className="w-44">

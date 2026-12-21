@@ -289,7 +289,7 @@ export function AccessView() {
     <div className="space-y-6">
       <PageHeader
         title="Access & Policy"
-        description="Manage subject groups, fine-grained grants, and simulate exactly what any person, app, or AI assistant can do."
+        description="Manage access and test your policies."
       />
 
       {loading ? (
@@ -320,7 +320,7 @@ export function AccessView() {
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Create a group</CardTitle>
                 <CardDescription>
-                  Groups bundle users, superusers, apps/agents, or nested groups for ownership and CEL rules.
+                  Group users, apps, and other groups for access rules.
                 </CardDescription>
               </CardHeader>
               <CardContent className="grid gap-3 sm:grid-cols-4">
@@ -473,7 +473,7 @@ export function AccessView() {
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Create a grant</CardTitle>
                 <CardDescription>
-                  Share a single record or collection, restrict access to specific fields, or block AI assistants on sensitive items.
+                  Control access to collections, records, and fields.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -665,7 +665,7 @@ export function AccessView() {
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Interactive Policy Simulator</CardTitle>
                 <CardDescription>
-                  Dry-run any actor, verb, and resource against live groups, grants, and collection CEL rules without modifying data.
+                  Test access rules without changing data.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">

@@ -85,7 +85,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
             <div className="truncate text-[15px] font-semibold tracking-tight text-sidebar-foreground">
               {homeName}
             </div>
-            <div className="text-[13px] text-muted-foreground">AEP Backend Console</div>
+            <div className="text-[13px] text-muted-foreground">Console</div>
           </div>
         </a>
       </div>
@@ -122,7 +122,7 @@ export function ConsoleShell({ children, hideChrome = false }: ConsoleShellProps
                 className={cn(
                   "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors duration-150",
                   active
-                    ? "bg-primary/12 text-primary"
+                    ? "bg-accent text-accent-foreground"
                     : "text-sidebar-foreground/80 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
                 )}
               >

@@ -34,7 +34,7 @@ export function PageHeader({
             ← {backLabel || "Back"}
           </a>
         )}
-        <h1 className="text-[1.75rem] leading-[1.15] font-semibold tracking-[-0.025em] text-foreground sm:text-[2rem]">
+        <h1 className="font-serif text-[1.9rem] leading-[1.12] font-semibold tracking-[-0.035em] text-foreground sm:text-[2.25rem]">
           {title}
         </h1>
         {description && (
