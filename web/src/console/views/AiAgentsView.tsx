@@ -242,6 +242,8 @@ export function AiAgentsView({ query }: { query?: string }) {
   const [loading, setLoading] = useState(true);
   const [connections, setConnections] = useState<any[]>([]);
   const [connectionError, setConnectionError] = useState("");
+  const [agentClients, setAgentClients] = useState<any[]>([]);
+  const [clientError, setClientError] = useState("");
   const [aiSettings, setAiSettings] = useState<any>(null);
   const [detected, setDetected] = useState<any[]>([]);
   const [backendKit, setBackendKit] = useState<any>(null);
@@ -263,15 +265,17 @@ export function AiAgentsView({ query }: { query?: string }) {
   }, [hasBuildContext, routeApp, routeMode]);
 
   const load = useCallback(async () => {
-    const [conns, aiRes, modelsRes, appRes] = await Promise.all([
+    const [conns, aiRes, modelsRes, appRes, clients] = await Promise.all([
       api<{ results?: any[] }>("GET", "agent-connections").then((result) => { setConnectionError(""); return result; }).catch((error) => { setConnectionError(error?.message || "Could not load connections"); return null; }),
       api<any>("GET", "homestead/ai-settings").catch(() => null),
       api<any>("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
       routeApp && routeSource !== "registry"
         ? api<any>("GET", `apps/${encodeURIComponent(routeApp)}`).catch(() => null)
         : Promise.resolve(null),
+      api<{ results?: any[] }>("GET", "apps").then((result) => { setClientError(""); return result; }).catch((error) => { setClientError(error?.message || "Could not load agent credentials"); return null; }),
     ]);
     setConnections(conns?.results || []);
+    setAgentClients((clients?.results || []).filter((client) => client.client_kind === "agent"));
     setTargetApp(appRes);
     if (aiRes) {
       setAiSettings(aiRes);
@@ -436,6 +440,11 @@ export function AiAgentsView({ query }: { query?: string }) {
             </CardContent>
           </Card>
 
+          <div className="space-y-3">
+            <div className="flex items-center justify-between"><h2 className="text-sm font-semibold">Agent credentials</h2><a href="#/tokens" className="text-sm text-primary hover:underline">Manage credentials →</a></div>
+            <p className="text-xs text-muted-foreground">Agent clients with scoped tokens. Credentials do not indicate an active session.</p>
+            {clientError ? <p role="alert" className="text-sm text-destructive">Could not load agent credentials: {clientError} <button className="underline" onClick={load}>Try again</button></p> : agentClients.length === 0 ? <Card><CardContent className="py-6 text-sm text-muted-foreground">No agent credentials yet.</CardContent></Card> : agentClients.map((client) => <Card key={client.id}><CardContent className="space-y-2 py-4"><div className="flex flex-wrap items-center gap-2"><span className="font-medium">{client.display_name || client.id}</span><Badge variant="outline">Agent credential</Badge><code className="text-xs text-muted-foreground">apps/{client.id}</code></div><div className="flex flex-wrap gap-1.5">{(client.scopes || []).map((scope: string) => <Badge variant="secondary" key={scope}>{scope}</Badge>)}</div><p className="text-xs text-muted-foreground">Scopes are an upper bound; policies, grants, and hooks also apply.</p></CardContent></Card>)}
+          </div>
           <div className="space-y-3">
             <h2 className="text-sm font-semibold text-foreground">
               Authorized connections {!connectionError && `(${connections.length})`}

@@ -5,6 +5,10 @@
 - **Validation baseline:** Repository checkout at `8d065d5` (console refresh branch, including the website work); reviewed 2026-12-20
 - **Scope:** The embedded Homestead web console, from first run through daily use and administration.
 
+## Implementation note
+
+PR #128 implements the navigation, review workflow, contextual collection tools, agent credential directory, backup verification, and record activity. Record activity uses paginated, superuser-only proposal and invocation queries plus the record revision API. It matches explicit record and operation identifiers; historical events that never recorded a usable identifier cannot be retrospectively linked. Restore remains a first-run flow for an unconfigured instance.
+
 ## Recommendation
 
 Organize the console around **Review, Data, and Agents**, supported by an overview and focused areas for Activity, Build, Access, and Settings. Make proposals a first-class workflow: a reviewer should understand who requested a change, what will change, why it needs review, and what happened after the decision.

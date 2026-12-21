@@ -1728,6 +1728,26 @@ pub fn build_openapi_with_automation(
         paths.insert(path_key, json!({ "post": op }));
     }
 
+    paths.insert(
+        "/v1/homestead/activity/{collection}/{id}".into(),
+        json!({
+            "get": {
+                "operationId": "list_record_activity",
+                "summary": "List proposals or invocations explicitly associated with one record (superuser)",
+                "description": "Results use descending keyset pagination. Supply both cursor values returned in next_page; records without an explicit identifier cannot be correlated.",
+                "parameters": [
+                    { "name": "collection", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "kind", "in": "query", "required": true, "schema": { "type": "string", "enum": ["proposals", "invocations"] } },
+                    { "name": "max_page_size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                    { "name": "before_time", "in": "query", "schema": { "type": "string" } },
+                    { "name": "before_id", "in": "query", "schema": { "type": "string" } }
+                ],
+                "responses": { "200": { "description": "Results and optional next_page cursor." }, "403": { "description": "Superuser access required." } }
+            }
+        }),
+    );
+
     json!({
         "openapi": "3.1.0",
         "info": {

@@ -347,6 +347,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
         </CardContent>
       </Card>
 
+      <a href={`#/activity?record=${encodeURIComponent(`${name}/${id}`)}`} className="inline-block text-sm text-primary hover:underline">View record activity →</a>
       {revisions.length > 0 && (
         <Card>
           <CardHeader className="pb-3">

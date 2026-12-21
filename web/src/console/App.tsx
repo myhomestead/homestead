@@ -208,10 +208,10 @@ function ConsoleRouter() {
     content = <TokensView />;
   } else if (/^\/(?:inbox|review)(?:\?.*)?$/.test(path)) {
     content = <InboxView key={path} query={path.split("?")[1]} />;
-  } else if (path === "/access") {
-    content = <AccessView />;
-  } else if (path === "/activity") {
-    content = <ActivityView />;
+  } else if (path === "/access" || path.startsWith("/access?")) {
+    content = <AccessView key={path} query={path.split("?")[1]} />;
+  } else if (path === "/activity" || path.startsWith("/activity?")) {
+    content = <ActivityView key={path} query={path.split("?")[1]} />;
   } else if (path === "/automation" || path === "/build" || path.startsWith("/build?")) {
     content = <AutomationView query={path.split("?")[1]} />;
   } else if ((m = path.match(/^\/(?:agents|ai|studio)(?:\?(.*))?$/))) {

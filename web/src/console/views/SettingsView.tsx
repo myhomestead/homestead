@@ -58,6 +58,9 @@ export function SettingsView({ query: _query }: { query?: string }) {
   const [backups, setBackups] = useState<any[]>([]);
   const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
   const [backingUp, setBackingUp] = useState(false);
+  const [verifyKey, setVerifyKey] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const [verification, setVerification] = useState<{ ok: boolean; backup_name: string; decrypted_ok: boolean; detail: string } | null>(null);
 
   // Auth events
   const [events, setEvents] = useState<any[]>([]);
@@ -117,6 +120,20 @@ export function SettingsView({ query: _query }: { query?: string }) {
     }
   };
 
+  const verifyBackup = async () => {
+    setVerifying(true);
+    setVerification(null);
+    try {
+      const result = await api<{ ok: boolean; backup_name: string; decrypted_ok: boolean; detail: string }>("POST", "homestead:verifyBackup", verifyKey.trim() ? { recovery_key: verifyKey.trim() } : {});
+      setVerification(result);
+    } catch (e: any) {
+      setVerification({ ok: false, backup_name: "", decrypted_ok: false, detail: e?.message || "Verification failed" });
+    } finally {
+      setVerifyKey("");
+      setVerifying(false);
+    }
+  };
+
   const createRecoveryKey = async () => {
     try {
       const res = await api<{ recovery_key?: string }>("POST", "homestead:createRecoveryKey", {});
@@ -173,6 +190,12 @@ export function SettingsView({ query: _query }: { query?: string }) {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          <div className="space-y-3 rounded-lg border p-4">
+            <div><h3 className="text-sm font-semibold">Verify the latest backup</h3><p className="mt-1 text-xs text-muted-foreground">Without a recovery key, this checks the backup header. Enter the key to also check the database and included files.</p></div>
+            <div className="flex flex-wrap gap-2"><Input type="password" autoComplete="off" aria-label="Recovery key for verification (optional)" placeholder="Recovery key (optional)" value={verifyKey} onChange={(event) => setVerifyKey(event.target.value)} className="min-w-0 flex-1" /><Button type="button" variant="outline" disabled={verifying} onClick={verifyBackup}>{verifying ? "Verifying…" : "Verify latest"}</Button></div>
+            {verification && <Alert variant={verification.ok ? "default" : "destructive"}><AlertDescription><strong>{verification.ok ? (verification.decrypted_ok ? "Full verification passed" : "Header check passed") : "Verification failed"}</strong>{verification.backup_name && ` · ${verification.backup_name}`}<span className="mt-1 block">{verification.detail}</span></AlertDescription></Alert>}
+          </div>
+          <div className="rounded-lg border p-4"><h3 className="text-sm font-semibold">Restore on a new Homestead</h3><p className="mt-1 text-xs text-muted-foreground">Start an unconfigured Homestead, choose “Restore from a backup” during setup, and provide the backup folder or portable file and your recovery key. Restore replaces the new instance’s data.</p></div>
           {recoveryKey && (
             <Alert className="border-primary/30 bg-accent/40">
               <KeyRound className="size-4" />

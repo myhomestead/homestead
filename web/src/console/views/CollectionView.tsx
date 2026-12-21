@@ -4,6 +4,8 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { collectionIcon, prettyValue, title, when, words } from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
+import { CollectionTools } from "../components/CollectionTools";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CollectionSchemaDialog } from "../components/CollectionSchemaDialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { EmptyState } from "@/components/shared/empty-state";
@@ -152,7 +154,9 @@ export function CollectionView({ name }: { name: string }) {
         }
       />
 
-      <div className="flex flex-wrap gap-3 text-sm"><a href="#/access" className="text-primary hover:underline">Access &amp; policies →</a><a href="#/data" className="text-primary hover:underline">API &amp; types →</a></div>
+      <Tabs defaultValue="records" className="space-y-4">
+        <TabsList className="max-w-full overflow-x-auto"><TabsTrigger value="records">Records</TabsTrigger><TabsTrigger value="fields">Fields</TabsTrigger><TabsTrigger value="access">Access</TabsTrigger><TabsTrigger value="api">API &amp; MCP</TabsTrigger></TabsList>
+        <TabsContent value="records" className="space-y-4">
       <p className="text-xs text-muted-foreground">Text filters apply to the current page. CEL filters run on the server.</p>
       <form onSubmit={handleSearch} className="flex gap-2">
         <div className="relative flex-1">
@@ -272,6 +276,10 @@ export function CollectionView({ name }: { name: string }) {
           ))}
         </div>
       )}
+
+        </TabsContent>
+        {["fields", "access", "api"].map((section) => <TabsContent key={section} value={section}><CollectionTools name={name} type={type} section={section} onEdit={() => setEditSchemaOpen(true)} /></TabsContent>)}
+      </Tabs>
 
       <CollectionSchemaDialog
         open={editSchemaOpen}

@@ -74,7 +74,9 @@ interface ExplainResult {
 
 const BUILTIN_GROUPS = new Set(["admins"]);
 
-export function AccessView() {
+export function AccessView({ query }: { query?: string }) {
+  const params = new URLSearchParams(query || "");
+  const initialTab = ["groups", "grants", "simulator"].includes(params.get("tab") || "") ? params.get("tab")! : "groups";
   const { types } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [groups, setGroups] = useState<GroupItem[]>([]);
@@ -101,8 +103,8 @@ export function AccessView() {
 
   // Policy Simulator state
   const [simActor, setSimActor] = useState("");
-  const [simVerb, setSimVerb] = useState<"read" | "create" | "update" | "extend" | "delete">("read");
-  const [simResource, setSimResource] = useState("");
+  const [simVerb, setSimVerb] = useState<"read" | "create" | "update" | "extend" | "delete">(params.get("resource") ? "create" : "read");
+  const [simResource, setSimResource] = useState(params.get("resource") || "");
   const [simInput, setSimInput] = useState("");
   const [simRunning, setSimRunning] = useState(false);
   const [simResult, setSimResult] = useState<ExplainResult | null>(null);
@@ -300,7 +302,7 @@ export function AccessView() {
           <Skeleton className="h-44 w-full rounded-xl" />
         </div>
       ) : (
-        <Tabs defaultValue="groups" className="space-y-4">
+        <Tabs defaultValue={initialTab} className="space-y-4">
           <TabsList>
             <TabsTrigger value="groups" className="gap-1.5">
               <Users className="size-3.5" />
@@ -667,7 +669,7 @@ export function AccessView() {
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Interactive Policy Simulator</CardTitle>
                 <CardDescription>
-                  Test access rules without changing data.
+                  Test one request without changing data. Hook outcomes are not simulated.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
