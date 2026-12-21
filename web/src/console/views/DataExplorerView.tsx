@@ -15,7 +15,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 export function DataExplorerView() {
   const { types, refreshTypes } = useHomestead();
-  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [counts, setCounts] = useState<Record<string, number> | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [query, setQuery] = useState("");
@@ -24,13 +25,14 @@ export function DataExplorerView() {
   useEffect(() => {
     let active = true;
     Promise.all([
-      refreshTypes(),
+      api<{ results?: unknown[] }>("GET", "types"),
       api<{ collections?: Record<string, number> }>("GET", "homestead/stats").catch(() => null),
-    ]).then(([, stats]) => {
+    ]).then(async ([, stats]) => {
+      await refreshTypes();
       if (!active) return;
-      setCounts(stats?.collections || {});
+      setCounts(stats?.collections || null);
       setLoading(false);
-    });
+    }).catch((error) => { if (active) { setLoadError(error?.message || "Could not load collections"); setLoading(false); } });
     return () => {
       active = false;
     };
@@ -45,7 +47,7 @@ export function DataExplorerView() {
   }, [types]);
 
   const totalRecords = useMemo(
-    () => ordered.reduce((sum, t) => sum + (Number(counts[t.name]) || 0), 0),
+    () => ordered.reduce((sum, t) => sum + (Number(counts?.[t.name]) || 0), 0),
     [ordered, counts],
   );
 
@@ -67,11 +69,16 @@ export function DataExplorerView() {
       const out: Record<string, unknown> = { exported_at: new Date().toISOString(), collections: {} };
       const colls: Record<string, unknown> = {};
       for (const t of ordered) {
-        const res = await api<{ results?: unknown[] }>(
-          "GET",
-          `${t.name}?max_page_size=200`,
-        ).catch(() => ({ results: [] }));
-        colls[t.name] = res.results || [];
+        const rows: unknown[] = [];
+        let pageToken: string | undefined;
+        do {
+          const params = new URLSearchParams({ max_page_size: "200" });
+          if (pageToken) params.set("page_token", pageToken);
+          const res = await api<{ results?: unknown[]; next_page_token?: string }>("GET", `${t.name}?${params}`);
+          rows.push(...(res.results || []));
+          pageToken = res.next_page_token || undefined;
+        } while (pageToken);
+        colls[t.name] = rows;
       }
       out.collections = colls;
       const blob = new Blob([JSON.stringify(out, null, 2)], { type: "application/json" });
@@ -133,7 +140,7 @@ export function DataExplorerView() {
         description={
           loading
             ? "Loading collections…"
-            : `${ordered.length} ${ordered.length === 1 ? "collection" : "collections"} · ${totalRecords} ${totalRecords === 1 ? "record" : "records"} · single SQLite database`
+            : `${ordered.length} ${ordered.length === 1 ? "collection" : "collections"}${counts ? ` · ${totalRecords} ${totalRecords === 1 ? "record" : "records"}` : ""}`
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -178,7 +185,7 @@ export function DataExplorerView() {
           </div>
         )}
 
-        {loading ? (
+        {loadError ? <p role="alert" className="text-sm text-destructive">Could not load collections: {loadError}</p> : loading ? (
           <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
             <Skeleton className="h-28 rounded-xl" />
             <Skeleton className="h-28 rounded-xl" />
@@ -209,7 +216,7 @@ export function DataExplorerView() {
         ) : (
           <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
             {visible.map((t) => {
-              const count = counts[t.name] ?? 0;
+              const count = counts?.[t.name];
               const fieldList = Array.isArray(t.fields)
                 ? t.fields.map((f: any) => f?.name).filter(Boolean)
                 : Object.keys(t.fields || {});
@@ -227,9 +234,9 @@ export function DataExplorerView() {
                           </span>
                           <span className="truncate">{title(t.name)}</span>
                         </div>
-                        <Badge variant="secondary" className="shrink-0 font-normal">
+                        {count !== undefined && <Badge variant="secondary" className="shrink-0 font-normal">
                           {count} {count === 1 ? "item" : "items"}
-                        </Badge>
+                        </Badge>}
                       </div>
                       {subtitle && (
                         <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">

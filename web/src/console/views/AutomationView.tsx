@@ -85,7 +85,9 @@ function statusBadgeVariant(status: string): "default" | "secondary" | "destruct
   }
 }
 
-export function AutomationView() {
+export function AutomationView({ query }: { query?: string }) {
+  const requestedTab = new URLSearchParams(query || "").get("tab");
+  const initialTab = ["workers", "hooks", "actions", "invocations"].includes(requestedTab || "") ? requestedTab! : "actions";
   const { types, refreshTypes } = useHomestead();
   const [loading, setLoading] = useState(true);
   const [workers, setWorkers] = useState<any[]>([]);
@@ -402,8 +404,8 @@ export function AutomationView() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Hooks & Actions"
-        description="Connect workers and webhooks to hooks and actions."
+        title="Build"
+        description="Actions, hooks, workers, and credentials."
         actions={
           <Button variant="outline" size="sm" onClick={loadAll} disabled={loading}>
             <RefreshCw className={`mr-1.5 size-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -412,7 +414,12 @@ export function AutomationView() {
         }
       />
 
-      <Tabs defaultValue="workers" className="space-y-4">
+      <div className="flex flex-wrap gap-3 text-sm">
+        <a className="text-primary hover:underline" href="#/tokens">Credentials &amp; OAuth clients →</a>
+        <a className="text-primary hover:underline" href="#/data">OpenAPI &amp; TypeScript →</a>
+        <a className="text-primary hover:underline" href="#/ai?tab=build">Build with an agent →</a>
+      </div>
+      <Tabs key={initialTab} defaultValue={initialTab} className="space-y-4">
         <TabsList>
           <TabsTrigger value="workers" className="gap-1.5">
             <Server className="size-3.5" />

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
   Bot,
+  Activity,
+  LayoutDashboard,
   Database,
   FileText,
   Inbox,
@@ -115,13 +117,15 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
 
         <CommandGroup heading="Navigate">
           {[
+            { href: "#/", label: "Overview", icon: LayoutDashboard },
+            { href: "#/review", label: "Review", icon: Inbox },
             { href: "#/data", label: "Data", icon: Database },
-            { href: "#/automation", label: "Hooks & Actions", icon: Workflow },
-            { href: "#/inbox", label: "Review Inbox", icon: Inbox },
+            { href: "#/agents", label: "Agents", icon: Bot },
+            { href: "#/activity", label: "Activity", icon: Activity },
+            { href: "#/build", label: "Build", icon: Workflow },
             { href: "#/access", label: "Access & Policy", icon: Shield },
             { href: "#/tokens", label: "API Tokens", icon: KeyRound },
             { href: "#/users", label: "Users & Auth", icon: Users },
-            { href: "#/ai", label: "AI & MCP", icon: Bot },
             { href: "#/settings", label: "Settings", icon: Settings },
           ].map(({ href, label, icon: Icon }) => (
             <CommandItem

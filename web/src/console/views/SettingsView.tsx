@@ -61,21 +61,24 @@ export function SettingsView({ query: _query }: { query?: string }) {
 
   // Auth events
   const [events, setEvents] = useState<any[]>([]);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
 
   const load = useCallback(async () => {
+    const errors: string[] = [];
     const [bkSettings, bkList, evRes] = await Promise.all([
-      api<any>("GET", "homestead/backup-settings").catch(() => null),
-      api<{ results?: any[]; repo?: any }>("GET", "backups").catch(() => ({ results: [], repo: null })),
-      api<{ results?: any[] }>("GET", "auth-events").catch(() => ({ results: [] })),
+      api<any>("GET", "homestead/backup-settings").catch((e) => { errors.push(`Backup settings: ${e.message}`); return null; }),
+      api<{ results?: any[]; repo?: any }>("GET", "backups").catch((e) => { errors.push(`Backups: ${e.message}`); return null; }),
+      api<{ results?: any[] }>("GET", "auth-events").catch((e) => { errors.push(`Security events: ${e.message}`); return null; }),
     ]);
+    setLoadErrors(errors);
     if (bkSettings) {
       setBackupSettings(bkSettings);
       setBackupDir(bkSettings.folder || bkSettings.directory || "");
       setBackupBlobMode(bkSettings.blob_mode === "db_only" ? "db_only" : "deduplicated");
     }
     setBackupRepo(bkList?.repo || bkSettings?.repo || null);
-    setBackups(bkList.results || []);
-    setEvents((evRes.results || []).slice(0, 20));
+    setBackups(bkList?.results || []);
+    setEvents((evRes?.results || []).slice(0, 20));
     setLoading(false);
   }, []);
 
@@ -152,6 +155,10 @@ export function SettingsView({ query: _query }: { query?: string }) {
         title="Settings"
         description="Manage backups, appearance, and security."
       />
+
+      <a href="#/ai" className="text-sm text-primary hover:underline">AI providers &amp; configuration →</a>
+
+      {loadErrors.length > 0 && <Alert variant="destructive"><AlertDescription>Some settings could not be loaded: {loadErrors.join("; ")} <button className="underline" onClick={load}>Try again</button></AlertDescription></Alert>}
 
       {/* 1. Encrypted Backups */}
       <Card>
@@ -380,7 +387,9 @@ export function SettingsView({ query: _query }: { query?: string }) {
           </div>
         </CardHeader>
         <CardContent>
-          {events.length === 0 ? (
+          {loadErrors.some((error) => error.startsWith("Security events:")) ? (
+            <p className="text-xs text-destructive">Security events are unavailable.</p>
+          ) : events.length === 0 ? (
             <p className="text-xs text-muted-foreground">No security events recorded yet.</p>
           ) : (
             <div className="divide-y divide-border rounded-lg border border-border text-xs">

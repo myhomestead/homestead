@@ -3,8 +3,6 @@ import {
   AlertTriangle,
   Bot,
   Check,
-  ChevronDown,
-  ChevronRight,
   Edit3,
   ExternalLink,
   Inbox,
@@ -137,7 +135,7 @@ function ChangePreview({
           {patchEntries.map(([k, nextVal]) => (
             <div key={k} className="grid gap-2 rounded-md bg-background p-3 sm:grid-cols-[minmax(6rem,0.5fr)_1fr_1fr]">
               <span className="font-mono font-medium text-foreground">{k}</span>
-              <div className="min-w-0"><span className="mb-1 block text-muted-foreground">Current</span><span className="break-all font-mono">{current ? formatVal(current[k]) : "—"}</span></div>
+              <div className="min-w-0"><span className="mb-1 block text-muted-foreground">Current</span><span className="break-all font-mono">{current ? formatVal(current[k]) : "Unavailable"}</span></div>
               <div className="min-w-0"><span className="mb-1 block text-muted-foreground">Proposed</span><span className="break-all font-mono font-semibold text-primary">{formatVal(nextVal)}</span></div>
             </div>
           ))}
@@ -205,12 +203,15 @@ function ChangePreview({
   );
 }
 
-export function InboxView() {
+export function InboxView({ query }: { query?: string }) {
+  const requestedId = new URLSearchParams(query || "").get("proposal");
   const { livePulse, refreshBadges, refreshTypes } = useHomestead();
-  const [filter, setFilter] = useState<StatusFilter>("pending");
+  const [filter, setFilter] = useState<StatusFilter>(requestedId ? "all" : "pending");
   const [proposals, setProposals] = useState<ProposalSummary[]>([]);
   const [loading, setLoading] = useState(true);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(requestedId);
+  const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
+  const [listError, setListError] = useState("");
   const [details, setDetails] = useState<Record<string, ProposalDetail>>({});
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -220,31 +221,35 @@ export function InboxView() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setListError("");
     try {
-      const qs = filter === "all" ? "" : `?status=${encodeURIComponent(filter)}`;
+      const qs = filter === "all" ? "?max_page_size=100" : `?status=${encodeURIComponent(filter)}&max_page_size=100`;
       const res = await api<{ results?: ProposalSummary[] }>("GET", `proposals${qs}`);
       const list = res.results || [];
-      setProposals(list);
-      if (list.length > 0 && !expandedId) {
-        setExpandedId(list[0].id);
+      if (requestedId && filter === "all" && !list.some((item) => item.id === requestedId)) {
+        list.unshift(await api<ProposalDetail>("GET", `proposals/${encodeURIComponent(requestedId)}`));
       }
+      setProposals(list);
+      setExpandedId((current) => current ?? list[0]?.id ?? null);
     } catch (err: any) {
-      toast.error(err?.message || "Could not load proposals");
+      setListError(err?.message || "Could not load proposals");
     } finally {
       setLoading(false);
     }
-  }, [filter, expandedId]);
+  }, [filter, requestedId]);
 
   useEffect(() => {
     load();
   }, [load, livePulse]);
 
   const loadDetail = useCallback(async (id: string) => {
+    setDetailErrors((prev) => ({ ...prev, [id]: "" }));
+    setDetails((prev) => { const next = { ...prev }; delete next[id]; return next; });
     try {
       const detail = await api<ProposalDetail>("GET", `proposals/${encodeURIComponent(id)}`);
       setDetails((prev) => ({ ...prev, [id]: detail }));
-    } catch {
-      // keep summary view
+    } catch (err: any) {
+      setDetailErrors((prev) => ({ ...prev, [id]: err?.message || "Could not load proposal details" }));
     }
   }, []);
 
@@ -289,6 +294,7 @@ export function InboxView() {
     } catch (err: any) {
       if (err?.status === 412) {
         setConflictId(p.id);
+        await loadDetail(p.id);
         toast.error("Target record changed since proposed. Review the diff or click Force approve.");
       } else {
         toast.error(err?.message || "Could not approve proposal");
@@ -318,7 +324,7 @@ export function InboxView() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Review Inbox"
+        title="Review"
         description="Review changes requested by agents and apps."
         actions={
           <Button type="button" variant="outline" size="sm" onClick={load}>
@@ -345,7 +351,8 @@ export function InboxView() {
         ))}
       </div>
 
-      {loading ? (
+      <p className="text-xs text-muted-foreground">Showing up to 100 recent proposals.</p>
+      {listError ? <p role="alert" className="text-sm text-destructive">Could not load proposals: {listError} <button className="underline" onClick={load}>Try again</button></p> : loading ? (
         <div className="space-y-3">
           <Skeleton className="h-28 w-full rounded-xl" />
           <Skeleton className="h-28 w-full rounded-xl" />
@@ -361,9 +368,19 @@ export function InboxView() {
           }
         />
       ) : (
-        <div className="space-y-3">
-          {proposals.map((p) => {
-            const open = expandedId === p.id;
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(15rem,0.8fr)_minmax(0,1.7fr)]">
+          <div aria-label="Proposals" className="max-h-64 space-y-2 overflow-y-auto lg:max-h-[calc(100vh-16rem)]">
+            {proposals.map((p) => (
+              <button key={p.id} type="button" aria-pressed={expandedId === p.id}
+                onClick={() => setExpandedId(p.id)}
+                className={`w-full rounded-xl border p-4 text-left transition-colors ${expandedId === p.id ? "border-primary bg-accent/50" : "bg-card hover:bg-muted/50"}`}>
+                <span className="flex items-start justify-between gap-2"><span className="text-sm font-semibold">{p.title || p.id}</span><Badge variant={statusVariant(p.status)}>{p.status}</Badge></span>
+                <span className="mt-2 block break-all text-xs text-muted-foreground">{p.proposed_by}</span>
+                <span className="mt-1 block text-xs text-muted-foreground">{p.changes.length} {p.changes.length === 1 ? "change" : "changes"} · {when(p.create_time)}</span>
+              </button>
+            ))}
+          </div>
+          {proposals.filter((p) => expandedId === p.id).map((p) => {
             const detail = details[p.id];
             const snapshots = detail?.current_snapshots || {};
             const isPending = p.status === "pending";
@@ -372,42 +389,12 @@ export function InboxView() {
 
             return (
               <Card key={p.id}>
-                <CardHeader className="pb-3">
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedId(open ? null : p.id)}
-                      aria-expanded={open}
-                      className="flex min-w-0 items-start gap-2 text-left"
-                    >
-                      {open ? (
-                        <ChevronDown className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                      ) : (
-                        <ChevronRight className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                      )}
-                      <div className="min-w-0 space-y-1">
-                        <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-                          <span>{p.title}</span>
-                          <Badge variant={statusVariant(p.status)} className="text-[11px]">
-                            {p.status}
-                          </Badge>
-                          <Badge variant="outline" className="gap-1 font-mono text-[11px] font-normal">
-                            <Bot className="size-3" />
-                            {p.proposed_by}
-                          </Badge>
-                        </CardTitle>
-                        <CardDescription className="flex flex-wrap items-center gap-2 text-xs">
-                          <span>{p.changes.length} {p.changes.length === 1 ? "change" : "changes"}</span>
-                          <span>·</span>
-                          <span>Proposed {when(p.create_time)}</span>
-                        </CardDescription>
-                      </div>
-                    </button>
-                  </div>
+                <CardHeader>
+                  <CardTitle className="flex flex-wrap items-center gap-2 text-lg">{p.title || p.id}<Badge variant={statusVariant(p.status)}>{p.status}</Badge></CardTitle>
+                  <CardDescription className="flex flex-wrap items-center gap-2"><Bot className="size-3.5" /> {p.proposed_by} · {when(p.create_time)}</CardDescription>
                 </CardHeader>
-
-                {open && (
-                  <CardContent className="space-y-4 border-t border-border pt-4">
+                <CardContent className="space-y-4 border-t border-border pt-4">
+                    <p className="text-sm font-medium">Proposed changes</p>
                     {p.policy_reason && (
                       <details className="text-xs text-muted-foreground">
                         <summary className="cursor-pointer font-medium">Why approval is required</summary>
@@ -442,6 +429,7 @@ export function InboxView() {
                       </div>
                     )}
 
+                    {!detail && <p role={detailErrors[p.id] ? "alert" : "status"} className="text-sm text-muted-foreground">{detailErrors[p.id] ? `Details unavailable: ${detailErrors[p.id]}` : "Loading current record context…"} {detailErrors[p.id] && <button className="underline" onClick={() => loadDetail(p.id)}>Try again</button>}</p>}
                     <div className="space-y-2">
                       {p.changes.map((ch, idx) => (
                         <ChangePreview key={idx} change={ch} snapshots={snapshots} />
@@ -449,7 +437,8 @@ export function InboxView() {
                     </div>
 
                     {isPending && (
-                      <div className="space-y-3 pt-1">
+                      <div className="space-y-3 border-t pt-4">
+                        <p className="text-xs text-muted-foreground">Your decision applies to the whole proposal.</p>
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <Label htmlFor={`note-${p.id}`} className="text-xs">
                             Reviewer note (optional)
@@ -486,18 +475,19 @@ export function InboxView() {
                           <Button
                             type="button"
                             size="sm"
-                            disabled={busy}
+                            disabled={busy || !detail}
                             onClick={() => handleApprove(p, false)}
                           >
                             <Check className="mr-1.5 size-3.5" />
                             {isEditing ? "Approve with edits" : "Approve & apply"}
                           </Button>
+                          {conflictId === p.id && <p className="w-full text-sm text-destructive">The record changed since this proposal. Review the refreshed values before forcing approval; this may overwrite newer changes.</p>}
                           {conflictId === p.id && (
                             <Button
                               type="button"
                               size="sm"
                               variant="destructive"
-                              disabled={busy}
+                              disabled={busy || !detail}
                               onClick={() => handleApprove(p, true)}
                             >
                               <AlertTriangle className="mr-1.5 size-3.5" />
@@ -530,7 +520,6 @@ export function InboxView() {
                       </div>
                     )}
                   </CardContent>
-                )}
               </Card>
             );
           })}

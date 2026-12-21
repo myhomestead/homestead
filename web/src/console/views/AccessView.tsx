@@ -288,9 +288,11 @@ export function AccessView() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Access & Policy"
+        title="Access"
         description="Manage access and test your policies."
       />
+
+      <div className="flex flex-wrap gap-3 text-sm"><a href="#/users" className="text-primary hover:underline">Users &amp; authentication →</a><a href="#/tokens" className="text-primary hover:underline">Credentials →</a></div>
 
       {loading ? (
         <div className="space-y-3">

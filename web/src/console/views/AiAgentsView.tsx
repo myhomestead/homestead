@@ -241,6 +241,7 @@ export function AiAgentsView({ query }: { query?: string }) {
   const [activeTab, setActiveTab] = useState(hasBuildContext ? "backend" : "assistants");
   const [loading, setLoading] = useState(true);
   const [connections, setConnections] = useState<any[]>([]);
+  const [connectionError, setConnectionError] = useState("");
   const [aiSettings, setAiSettings] = useState<any>(null);
   const [detected, setDetected] = useState<any[]>([]);
   const [backendKit, setBackendKit] = useState<any>(null);
@@ -263,14 +264,14 @@ export function AiAgentsView({ query }: { query?: string }) {
 
   const load = useCallback(async () => {
     const [conns, aiRes, modelsRes, appRes] = await Promise.all([
-      api<{ results?: any[] }>("GET", "agent-connections").catch(() => ({ results: [] })),
+      api<{ results?: any[] }>("GET", "agent-connections").then((result) => { setConnectionError(""); return result; }).catch((error) => { setConnectionError(error?.message || "Could not load connections"); return null; }),
       api<any>("GET", "homestead/ai-settings").catch(() => null),
       api<any>("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
       routeApp && routeSource !== "registry"
         ? api<any>("GET", `apps/${encodeURIComponent(routeApp)}`).catch(() => null)
         : Promise.resolve(null),
     ]);
-    setConnections(conns.results || []);
+    setConnections(conns?.results || []);
     setTargetApp(appRes);
     if (aiRes) {
       setAiSettings(aiRes);
@@ -369,8 +370,8 @@ export function AiAgentsView({ query }: { query?: string }) {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="AI & MCP"
-        description="Connect assistants and configure AI."
+        title="Agents"
+        description="Connect agents and manage their access."
       />
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
@@ -429,10 +430,7 @@ export function AiAgentsView({ query }: { query?: string }) {
               </div>
               {mcpUrl.startsWith("http://localhost") && (
                 <p className="text-xs text-muted-foreground">
-                  Local clients (Claude Code, Claude Desktop, Cursor) work right away on localhost.
-                  For cloud web assistants like claude.ai or chatgpt.com, expose this server behind
-                  an HTTPS reverse proxy or tunnel and pass{" "}
-                  <code className="font-mono">--origin https://your-domain</code>.
+                  Local clients can use this address. Remote clients need an HTTPS origin or tunnel.
                 </p>
               )}
             </CardContent>
@@ -440,12 +438,14 @@ export function AiAgentsView({ query }: { query?: string }) {
 
           <div className="space-y-3">
             <h2 className="text-sm font-semibold text-foreground">
-              Connected assistants &amp; apps ({connections.length})
+              Authorized connections {!connectionError && `(${connections.length})`}
             </h2>
-            {connections.length === 0 ? (
+            {connectionError ? (
+              <p role="alert" className="text-sm text-destructive">Could not load connections: {connectionError} <button className="underline" onClick={load}>Try again</button></p>
+            ) : connections.length === 0 ? (
               <Card className="border-dashed">
                 <CardContent className="py-8 text-center text-sm text-muted-foreground">
-                  No assistants connected yet.
+                  No authorized connections yet.
                 </CardContent>
               </Card>
             ) : (

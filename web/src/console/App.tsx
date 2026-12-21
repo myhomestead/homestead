@@ -15,6 +15,8 @@ import { TokensView } from "./views/TokensView";
 import { InboxView } from "./views/InboxView";
 import { AccessView } from "./views/AccessView";
 import { UsersAuthView } from "./views/UsersAuthView";
+import { OverviewView } from "./views/OverviewView";
+import { ActivityView } from "./views/ActivityView";
 import { AutomationView } from "./views/AutomationView";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -192,7 +194,9 @@ function ConsoleRouter() {
   );
 
   let m: RegExpMatchArray | null;
-  if (path === "/" || path === "/admin" || path === "/data" || path === "/welcome" || path.startsWith("/welcome?")) {
+  if (path === "/" || path === "/admin" || path === "/welcome" || path.startsWith("/welcome?")) {
+    content = <OverviewView />;
+  } else if (path === "/data") {
     content = <DataExplorerView />;
   } else if ((m = path.match(/^\/c\/([a-z_-]+)$/))) {
     content = <CollectionView name={m[1]} />;
@@ -202,13 +206,15 @@ function ConsoleRouter() {
     content = <UsersAuthView />;
   } else if (path === "/tokens") {
     content = <TokensView />;
-  } else if (path === "/inbox") {
-    content = <InboxView />;
+  } else if (/^\/(?:inbox|review)(?:\?.*)?$/.test(path)) {
+    content = <InboxView key={path} query={path.split("?")[1]} />;
   } else if (path === "/access") {
     content = <AccessView />;
-  } else if (path === "/automation") {
-    content = <AutomationView />;
-  } else if ((m = path.match(/^\/(?:ai|studio)(?:\?(.*))?$/))) {
+  } else if (path === "/activity") {
+    content = <ActivityView />;
+  } else if (path === "/automation" || path === "/build" || path.startsWith("/build?")) {
+    content = <AutomationView query={path.split("?")[1]} />;
+  } else if ((m = path.match(/^\/(?:agents|ai|studio)(?:\?(.*))?$/))) {
     content = <AiAgentsView query={m[1]} />;
   } else if ((m = path.match(/^\/settings(?:\?(.*))?$/))) {
     content = <SettingsView query={m[1]} />;
