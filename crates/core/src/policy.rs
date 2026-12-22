@@ -703,7 +703,15 @@ pub fn scope_decision_for_record(
         let Some((coll, level)) = s.split_once(':') else {
             continue;
         };
-        if coll != "*" && coll != app_collection {
+        let matches_coll = coll == "*"
+            || coll == app_collection
+            || coll.strip_suffix("/*").is_some_and(|prefix| {
+                app_collection == prefix
+                    || app_collection
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+        if !matches_coll {
             continue;
         }
         let d = match (level, needed) {
@@ -1303,7 +1311,7 @@ pub(crate) enum PolicyExpr {
     BoolAtom(Atom),
 }
 
-const ALLOWED_ROOTS: &[&str] = &["actor", "record", "next", "input", "changed_fields"];
+const ALLOWED_ROOTS: &[&str] = &["actor", "record", "parent", "next", "input", "changed_fields"];
 
 fn validate_path(raw: &str) -> Result<Vec<String>> {
     let segs: Vec<String> = raw.split('.').map(str::to_string).collect();
@@ -1312,7 +1320,7 @@ fn validate_path(raw: &str) -> Result<Vec<String>> {
     }
     if !ALLOWED_ROOTS.contains(&segs[0].as_str()) {
         return Err(Error::invalid(format!(
-            "unknown policy root \"{}\"; expected one of actor, record, next, input, changed_fields",
+            "unknown policy root \"{}\"; expected one of actor, record, parent, next, input, changed_fields",
             segs[0]
         )));
     }
@@ -1599,8 +1607,20 @@ fn expr_references_actor_role_or_groups(expr: &PolicyExpr) -> bool {
 #[allow(dead_code)]
 fn expr_references_record_or_next(expr: &PolicyExpr) -> bool {
     let atom_has = |a: &Atom| match a {
-        Atom::Path(p) => matches!(p.first().map(String::as_str), Some("record" | "next" | "input" | "changed_fields")),
-        Atom::List(items) => items.iter().any(|x| matches!(x, Atom::Path(p) if matches!(p.first().map(String::as_str), Some("record" | "next" | "input" | "changed_fields")))),
+        Atom::Path(p) => matches!(
+            p.first().map(String::as_str),
+            Some("record" | "parent" | "next" | "input" | "changed_fields")
+        ),
+        Atom::List(items) => items.iter().any(|x| {
+            matches!(
+                x,
+                Atom::Path(p)
+                    if matches!(
+                        p.first().map(String::as_str),
+                        Some("record" | "parent" | "next" | "input" | "changed_fields")
+                    )
+            )
+        }),
         _ => false,
     };
     match expr {
@@ -1611,8 +1631,10 @@ fn expr_references_record_or_next(expr: &PolicyExpr) -> bool {
         PolicyExpr::Cmp { left, right, .. } => atom_has(left) || atom_has(right),
         PolicyExpr::In { item, list } => atom_has(item) || atom_has(list),
         PolicyExpr::Method { target, arg, .. } => {
-            matches!(target.first().map(String::as_str), Some("record" | "next" | "input" | "changed_fields"))
-                || atom_has(arg)
+            matches!(
+                target.first().map(String::as_str),
+                Some("record" | "parent" | "next" | "input" | "changed_fields")
+            ) || atom_has(arg)
         }
         PolicyExpr::Func { name, args } => {
             matches!(name.as_str(), "is_owner" | "has_grant") || args.iter().any(atom_has)
@@ -1622,8 +1644,7 @@ fn expr_references_record_or_next(expr: &PolicyExpr) -> bool {
 }
 
 fn looks_like_resource_path(s: &str) -> bool {
-    s.split_once('/')
-        .is_some_and(|(c, id)| !c.is_empty() && !id.is_empty() && !id.contains('/'))
+    crate::paths::parse_resource_path(s).is_ok()
 }
 
 fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value) -> Value {
@@ -1641,16 +1662,41 @@ fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value)
         }
         return Value::Null;
     }
-    let root: Option<&Value> = match segs[0].as_str() {
-        "actor" => Some(actor_val),
-        "record" => ctx.record,
-        "next" => ctx.next.or(ctx.record),
-        "input" => ctx.input,
-        _ => None,
-    };
-    let mut cur = match root {
-        Some(v) => v.clone(),
-        None => return Value::Null,
+    let mut cur = if segs[0] == "parent" {
+        let parent_path = ctx
+            .record
+            .and_then(|v| v.get("parent"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                ctx.next
+                    .and_then(|v| v.get("parent"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                ctx.input
+                    .and_then(|v| v.get("parent"))
+                    .and_then(Value::as_str)
+            })
+            .filter(|s| !s.is_empty());
+        let Some(pp) = parent_path else {
+            return Value::Null;
+        };
+        match ctx.ref_resolver.and_then(|r| r(pp)) {
+            Some(doc) => doc,
+            None => serde_json::json!({ "path": pp }),
+        }
+    } else {
+        let root: Option<&Value> = match segs[0].as_str() {
+            "actor" => Some(actor_val),
+            "record" => ctx.record,
+            "next" => ctx.next.or(ctx.record),
+            "input" => ctx.input,
+            _ => None,
+        };
+        match root {
+            Some(v) => v.clone(),
+            None => return Value::Null,
+        }
     };
     let mut ref_hops = 0usize;
     for seg in &segs[1..] {
@@ -1659,7 +1705,7 @@ fn resolve_path(segs: &[String], ctx: &PolicyEvalContext<'_>, actor_val: &Value)
             continue;
         }
         // Bounded reference traversal: if `cur` is a resource path string
-        // (e.g., `record.project` == `"projects/p1"`), dereference it and continue!
+        // (e.g., `record.project` == `"projects/p1"` or `"projects/p1/tasks/t1"`), dereference it!
         if let (Value::String(ref_path), Some(resolver)) = (&cur, ctx.ref_resolver) {
             if ref_hops < MAX_REF_TRAVERSAL_DEPTH && looks_like_resource_path(ref_path) {
                 ref_hops += 1;

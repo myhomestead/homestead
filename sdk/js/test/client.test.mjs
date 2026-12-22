@@ -700,3 +700,147 @@ test("watch() streams SSE changes:stream, parses split frames, resumes with Last
   assert.equal(requests[1].lastId, "11");
   assert.ok(requests[1].path.includes("since=11"));
 });
+
+test("nested collections: parent-scoped CRUD, AEP-159 wildcards, expand=parent, force delete, schemas, and SSE parent filter", async () => {
+  const calls = [];
+  const sseResponse = (chunks) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          for (const chunk of chunks) controller.enqueue(enc.encode(chunk));
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+
+  const mockFetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method, path: u.pathname + u.search, body });
+
+    if (u.pathname === "/v1/changes:stream") {
+      return sseResponse([
+        'id: 5\nevent: ready\ndata: {"cursor":"5"}\n\n',
+        'id: 6\nevent: upsert\ndata: {"op":"upsert","path":"projects/pr1/tasks/t1","collection":"projects/tasks","parent":"projects/pr1","id":"t1","cursor":"6","record":{"path":"projects/pr1/tasks/t1","parent":"projects/pr1","title":"Ship"}}\n\n',
+      ]);
+    }
+    if (u.pathname === "/v1/projects/pr1/tasks:batchGet") {
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              path: "projects/pr1/tasks/t1",
+              parent: "projects/pr1",
+              title: "Ship",
+            },
+          ],
+          included: {
+            "projects/pr1": { path: "projects/pr1", name: "Launch" },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/v1/projects/-/tasks" && method === "GET") {
+      return new Response(
+        JSON.stringify({
+          results: [{ path: "projects/pr1/tasks/t1", parent: "projects/pr1", title: "Ship" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/v1/projects/pr1/tasks" && method === "POST") {
+      return new Response(
+        JSON.stringify({ path: "projects/pr1/tasks/t1", parent: "projects/pr1", ...body }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/v1/projects/pr1/tasks/t1/notes" && method === "POST") {
+      return new Response(
+        JSON.stringify({ path: "projects/pr1/tasks/t1/notes/n1", parent: "projects/pr1/tasks/t1", ...body }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.pathname === "/v1/types/projects/tasks") {
+      return new Response(
+        JSON.stringify({ name: "projects/tasks", parent: "projects", fields: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, results: [] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const store = createMemoryOfflineStore();
+  const hs = createClient({
+    url: "http://localhost:8787",
+    token: "tok_nested",
+    fetch: mockFetch,
+    offline: true,
+    offlineStore: store,
+  });
+
+  // 1. collection(name, { parent }) create + delete with force
+  const tasks = hs.collection("projects/tasks", { parent: "projects/pr1" });
+  const created = await tasks.create({ title: "Ship" });
+  assert.equal(created.path, "projects/pr1/tasks/t1");
+  await tasks.delete("t1", { force: true });
+
+  // 2. Fluent parent().collection() and chained .child()
+  const note = await hs.parent("projects/pr1").child("tasks", "t1").collection("notes").create({ body: "Hi" });
+  assert.equal(note.path, "projects/pr1/tasks/t1/notes/n1");
+
+  // 3. AEP-159 wildcard listing
+  const allTasks = await hs.collection("projects/tasks", { parent: "projects/-" }).list();
+  assert.equal(allTasks.results.length, 1);
+
+  // 4. Nested get with expand=parent uses nested :batchGet and caches included parent
+  const expanded = await hs.get("projects/pr1/tasks/t1", { expand: "parent" });
+  assert.equal(expanded.record.path, "projects/pr1/tasks/t1");
+  assert.equal(expanded.included["projects/pr1"].name, "Launch");
+
+  // 5. Schemas endpoints preserve `/` without %2F encoding
+  const schema = await hs.schemas.get("projects/tasks");
+  assert.equal(schema.parent, "projects");
+  await hs.schemas.update("projects/tasks", { description: "Project tasks" });
+  await hs.schemas.delete("projects/tasks", { force: true });
+
+  // 6. SSE watch forwards parent filter
+  const watched = [];
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("nested SSE watch timed out")), 3000);
+    const stop = hs.parent("projects/pr1").collection("tasks").watch((ev) => {
+      watched.push(ev);
+      clearTimeout(timer);
+      stop();
+      resolve();
+    });
+  });
+  assert.equal(watched.length, 1);
+  assert.equal(watched[0].path, "projects/pr1/tasks/t1");
+
+  // Verify wire paths
+  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/v1/projects/pr1/tasks"));
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.path === "/v1/projects/pr1/tasks/t1?force=true"));
+  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/v1/projects/pr1/tasks/t1/notes"));
+  assert.ok(calls.some((c) => c.method === "GET" && c.path === "/v1/projects/-/tasks"));
+  assert.ok(calls.some((c) => c.method === "POST" && c.path === "/v1/projects/pr1/tasks:batchGet"));
+  assert.ok(calls.some((c) => c.method === "GET" && c.path === "/v1/types/projects/tasks"));
+  assert.ok(calls.some((c) => c.method === "PATCH" && c.path === "/v1/types/projects/tasks"));
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.path === "/v1/types/projects/tasks?force=true"));
+  assert.ok(
+    calls.some(
+      (c) =>
+        c.method === "GET" &&
+        c.path.startsWith("/v1/changes:stream?") &&
+        c.path.includes("collections=projects%2Ftasks") &&
+        c.path.includes("parent=projects%2Fpr1"),
+    ),
+  );
+});
+

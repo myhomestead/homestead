@@ -9,8 +9,10 @@ export type BlobPath = ResourcePath<"blobs">;
 /** Any record, as the API returns it: the type's fields plus these. */
 export interface Resource {
   path: string;
+  /** Canonical parent resource path on nested records (omitted on top-level records). */
+  parent?: string;
   id: string;
-  owner: "household" | `people/${string}`;
+  owner: "household" | `people/${string}` | `users/${string}` | `groups/${string}` | `apps/${string}` | `superusers/${string}`;
   create_time: string;
   update_time: string;
   delete_time?: string;
@@ -167,6 +169,8 @@ export interface PolicyExplainResult {
 
 export interface CollectionSchema {
   name: string;
+  /** Optional parent collection key for nested subcollections (e.g. `projects` or `users`). */
+  parent?: string;
   type_name: string;
   id_prefix: string;
   description?: string;
@@ -202,9 +206,9 @@ export interface Operation<T = unknown> {
 }
 
 export type ProposalChange =
-  | { op: "record_create"; collection: string; id?: string; body: Record<string, unknown> }
+  | { op: "record_create"; collection: string; parent?: string; id?: string; body: Record<string, unknown> }
   | { op: "record_update"; path: string; patch: Record<string, unknown>; base_etag?: string }
-  | { op: "record_delete"; path: string; base_etag?: string }
+  | { op: "record_delete"; path: string; base_etag?: string; force?: boolean }
   | { op: "record_undelete"; path: string; base_etag?: string }
   | { op: "link_create"; from_path: string; relation: string; to_path: string }
   | { op: "link_delete"; from_path: string; relation: string; to_path: string }
@@ -311,6 +315,8 @@ export interface BlobUrlOptions {
 }
 
 export interface ListOptions<T = Resource> {
+  /** Optional parent resource path for nested collections (e.g. `projects/pr1` or `projects/-` for AEP-159 wildcard). */
+  parent?: string;
   /** A CEL filter string or `cel` expression, e.g. `merchant == "Costco" && total.amount > 100`. */
   filter?: string | CelExpr;
   /** Type-safe AEP-160 CEL filter builder callback. */
@@ -325,7 +331,7 @@ export interface ListOptions<T = Resource> {
   pageToken?: string;
   show_deleted?: boolean;
   showDeleted?: boolean;
-  /** Reference fields (depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`. */
+  /** Reference fields (including `parent`, depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`. */
   expand?: ExpandOption;
 }
 
@@ -362,6 +368,8 @@ export interface ListResult<T = Resource> {
 export interface ChangeEvent<T = Resource> {
   op: "upsert" | "remove";
   path: string;
+  parent?: string;
+  collection?: string;
   time?: string;
   cursor?: string;
   record?: T;
@@ -370,6 +378,8 @@ export interface ChangeEvent<T = Resource> {
 }
 
 export interface WatchOptions<T = Resource> {
+  /** Optional parent resource path prefix filter (e.g. `projects/pr1`). */
+  parent?: string;
   /** Start from a specific change cursor instead of the current tail. */
   since?: string | number;
   /** Optional AEP-160 CEL filter string or `cel` builder evaluated server-side on SSE streams. */
@@ -421,10 +431,10 @@ export interface PublishSurfaceOptions {
 export interface Records<R> {
   list(collection: string, options?: ListOptions): R extends Promise<unknown> ? Promise<ListResult> : ListResult;
   get(path: string): R extends Promise<unknown> ? Promise<Resource> : Resource;
-  create(collection: string, body: Record<string, unknown>, options?: { id?: string }): R extends Promise<unknown> ? Promise<Resource> : Resource;
+  create(collection: string, body: Record<string, unknown>, options?: { id?: string; parent?: string }): R extends Promise<unknown> ? Promise<Resource> : Resource;
   /** JSON Merge Patch; pass the etag to fail if someone changed it first. */
   update(path: string, patch: Record<string, unknown>, options?: { etag?: string }): R extends Promise<unknown> ? Promise<Resource> : Resource;
-  delete(path: string): R extends Promise<unknown> ? Promise<Resource> : Resource;
+  delete(path: string, options?: { etag?: string; force?: boolean }): R extends Promise<unknown> ? Promise<Resource> : Resource;
 }
 
 export interface AiCapabilities {
@@ -583,8 +593,21 @@ export interface OAuthController {
   signOut(): Promise<void>;
 }
 
+export interface CollectionOptions {
+  /** Parent resource path for nested collections (e.g. `projects/pr1`, or `projects/-` for AEP-159 wildcard reads). */
+  parent?: string;
+}
+
+export interface ParentScopeClient<Schema extends Record<string, Resource> = Record<string, Resource>> {
+  parent: string;
+  collection<T extends Resource = Resource>(name: string): CollectionClient<T, string>;
+  /** Nested sub-parent scope helper. */
+  child?(segment: string, id: string): ParentScopeClient<Schema>;
+}
+
 export interface CollectionClient<T extends Resource = Resource, P extends string = string> {
   name: string;
+  parent?: string;
   list(options?: ListOptions<T>): Promise<ListResult<T>>;
   listAll(options?: ListAllOptions<T>): Promise<T[]>;
   iterate(options?: ListAllOptions<T>): AsyncGenerator<T, void, unknown>;
@@ -592,14 +615,14 @@ export interface CollectionClient<T extends Resource = Resource, P extends strin
   get(pathOrId: P | string, options: ExpandOptions): Promise<ExpandedRecordResult<T>>;
   batchGet(pathsOrIds: (P | string)[]): Promise<T[]>;
   batchGet(pathsOrIds: (P | string)[], options: ExpandOptions): Promise<ListResult<T>>;
-  create(body: Record<string, unknown>, options?: { id?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
+  create(body: Record<string, unknown>, options?: { id?: string; parent?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   update(pathOrId: P | string, patch: Record<string, unknown>, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   mutate(
     pathOrId: P | string,
     updater: (current: T) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
     options?: { maxRetries?: number },
   ): Promise<T | Operation<T>>;
-  delete(pathOrId: P | string, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
+  delete(pathOrId: P | string, options?: { etag?: string; force?: boolean } & WaitOperationOptions): Promise<T | Operation<T>>;
   undelete(pathOrId: P | string, options?: { etag?: string } & WaitOperationOptions): Promise<T | Operation<T>>;
   revisions(pathOrId: P | string): Promise<ListResult<unknown>>;
   watch(onChange: (change: ChangeEvent<T>) => void | Promise<void>, options?: WatchOptions<T>): () => void;
@@ -608,11 +631,16 @@ export interface CollectionClient<T extends Resource = Resource, P extends strin
   action<R = Record<string, unknown>>(actionName: string, recordIdOrPath: P | string, input?: Record<string, unknown>, options?: WaitOperationOptions): Promise<R | Operation<R>>;
 }
 
+type PathCollectionKey<P extends string> =
+  P extends `${infer Seg}/${string}/${infer Rest}`
+    ? `${Seg}/${PathCollectionKey<Rest>}`
+    : P extends `${infer Seg}/${string}`
+      ? Seg
+      : never;
+
 type PathToRecord<Schema extends Record<string, Resource>, P extends string> =
-  P extends `${infer Coll}/${string}`
-    ? Coll extends keyof Schema
-      ? Schema[Coll]
-      : Resource
+  PathCollectionKey<P> extends keyof Schema
+    ? Schema[PathCollectionKey<P>]
     : Resource;
 
 export type SignupMode = "open" | "invite_only" | "closed";
@@ -889,9 +917,11 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   openapi(): Promise<Record<string, unknown>>;
   /** Global SQLite FTS5 search across permitted collections (`GET /v1/search`). */
   search(query: string, options?: SearchOptions): Promise<SearchHit[]>;
-  /** Returns a strongly-typed AEP collection handle. */
-  collection<K extends keyof Schema & string>(name: K): CollectionClient<Schema[K], `${K}/${string}`>;
-  collection<T extends Resource = Resource>(name: string): CollectionClient<T, string>;
+  /** Returns a strongly-typed AEP collection handle (optionally scoped to a parent resource path). */
+  collection<K extends keyof Schema & string>(name: K, options?: CollectionOptions): CollectionClient<Schema[K], `${K}/${string}`>;
+  collection<T extends Resource = Resource>(name: string, options?: CollectionOptions): CollectionClient<T, string>;
+  /** Fluent parent scope for nested collections, e.g. `hs.parent("projects/pr1").collection("tasks")`. */
+  parent(parentPath: string): ParentScopeClient<Schema>;
   /** Polymorphic AEP-122 path shortcuts. */
   get<P extends string>(path: P): Promise<PathToRecord<Schema, P>>;
   get<P extends string>(path: P, options: ExpandOptions): Promise<ExpandedRecordResult<PathToRecord<Schema, P>>>;
@@ -901,7 +931,7 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     updater: (current: PathToRecord<Schema, P>) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
     options?: { maxRetries?: number },
   ): Promise<PathToRecord<Schema, P>>;
-  delete<P extends string>(path: P, options?: { etag?: string }): Promise<PathToRecord<Schema, P>>;
+  delete<P extends string>(path: P, options?: { etag?: string; force?: boolean }): Promise<PathToRecord<Schema, P>>;
   undelete<P extends string>(path: P, options?: { etag?: string }): Promise<PathToRecord<Schema, P>>;
   revisions(path: string): Promise<ListResult<unknown>>;
   /** Offline cache & queued-mutation sync state. */
@@ -917,14 +947,14 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
     iterate<T = Resource>(collection: string, options?: ListAllOptions<T>): AsyncGenerator<T, void, unknown>;
     get<T = Resource>(path: string): Promise<T>;
     get<T = Resource>(path: string, options: ExpandOptions): Promise<ExpandedRecordResult<T>>;
-    batchGet<T = Resource>(collection: string, paths: string[]): Promise<T[]>;
-    batchGet<T = Resource>(collection: string, paths: string[], options: ExpandOptions): Promise<ListResult<T>>;
+    batchGet<T = Resource>(collection: string, paths: string[], options?: { parent?: string }): Promise<T[]>;
+    batchGet<T = Resource>(collection: string, paths: string[], options: ExpandOptions & { parent?: string }): Promise<ListResult<T>>;
     mutate<T = Resource>(
       path: string,
       updater: (current: T) => Record<string, unknown> | null | undefined | Promise<Record<string, unknown> | null | undefined>,
       options?: { maxRetries?: number },
     ): Promise<T>;
-    delete(path: string, options?: { etag?: string }): Promise<Resource>;
+    delete(path: string, options?: { etag?: string; force?: boolean }): Promise<Resource>;
     undelete(path: string, options?: { etag?: string }): Promise<Resource>;
     revisions(path: string): Promise<ListResult<unknown>>;
     /** Streams `/v1/changes:stream` (SSE) with automatic long-poll fallback for `collection` (or `"*"` / array). Returns `unsubscribe()`. */

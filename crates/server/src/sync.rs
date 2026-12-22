@@ -30,6 +30,7 @@ pub struct FeedQuery {
     since: Option<i64>,
     max_page_size: Option<i64>,
     wait: Option<u64>,
+    parent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +38,7 @@ pub struct StreamQuery {
     since: Option<i64>,
     collections: Option<String>,
     filter: Option<String>,
+    parent: Option<String>,
 }
 
 pub async fn changes(
@@ -44,6 +46,12 @@ pub async fn changes(
     Auth(who): Auth,
     Query(q): Query<FeedQuery>,
 ) -> ApiResult {
+    let parent_prefix = q
+        .parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('/').to_string());
     let Some(since) = q.since else {
         return ok_json(
             json!({"results": [], "next_cursor": hub.store.latest_change()?.to_string()}),
@@ -56,7 +64,15 @@ pub async fn changes(
     let mut cursor = since;
 
     loop {
-        let (results, next_cursor, scanned_all) = page(&hub, &who, cursor, limit, None, None)?;
+        let (results, next_cursor, scanned_all) = page(
+            &hub,
+            &who,
+            cursor,
+            limit,
+            None,
+            None,
+            parent_prefix.as_deref(),
+        )?;
         cursor = next_cursor;
         if !results.is_empty() || wait_secs == 0 || !scanned_all {
             return ok_json(json!({"results": results, "next_cursor": cursor.to_string()}));
@@ -176,6 +192,13 @@ pub async fn stream(
         None => hub.store.latest_change()?,
     };
 
+    let parent_prefix = q
+        .parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('/').to_string());
+
     let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let hub_bg = hub.clone();
 
@@ -251,6 +274,7 @@ pub async fn stream(
                     100,
                     collections.as_ref(),
                     parsed_filter.as_ref(),
+                    parent_prefix.as_deref(),
                 );
                 let (events, next_cursor, scanned_all) = match page_res {
                     Ok(v) => v,
@@ -346,6 +370,7 @@ fn page(
     limit: i64,
     collections: Option<&HashSet<String>>,
     cel_filter: Option<&Expr>,
+    parent_prefix: Option<&str>,
 ) -> Result<(Vec<Value>, i64, bool), ApiError> {
     let rows = hub.store.changes_after(since, limit * 4)?;
     let scanned_all = (rows.len() as i64) < limit * 4;
@@ -364,6 +389,9 @@ fn page(
         }
 
         if row.collection == "operations" {
+            if parent_prefix.is_some() {
+                continue;
+            }
             let op_actor = row
                 .snapshot
                 .get("metadata")
@@ -394,18 +422,33 @@ fn page(
             continue;
         }
 
+        if let Some(prefix) = parent_prefix {
+            let matches_parent = row.parent == prefix
+                || row
+                    .parent
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if !matches_parent {
+                continue;
+            }
+        }
+
         if let Principal::App { scopes, .. } = who {
             if !app_allows_record_verb(scopes, &row.collection, RecordVerb::Read) {
                 continue;
             }
         }
-        let path = format!("{}/{}", row.collection, row.id);
+        let path = if row.path.is_empty() {
+            format!("{}/{}", row.collection, row.id)
+        } else {
+            row.path.clone()
+        };
         let visible_record = if row.op != "delete" {
             snapshot_matches(hub, who, &row.collection, &row.snapshot, cel_filter)?
         } else {
             None
         };
-        let entry = if let Some(record) = visible_record {
+        let mut entry = if let Some(record) = visible_record {
             json!({
                 "op": "upsert",
                 "path": path,
@@ -418,9 +461,8 @@ fn page(
             let was = if row.op == "delete" {
                 snapshot_matches(hub, who, &row.collection, &row.snapshot, cel_filter)?.is_some()
             } else {
-                let before = hub.store.snapshot_at_before(
-                    &row.collection,
-                    &row.id,
+                let before = hub.store.snapshot_at_path_before(
+                    &path,
                     row.revision - 1,
                     row.seq,
                 )?;
@@ -442,7 +484,9 @@ fn page(
                 "time": row.time,
             })
         };
-        let mut entry = entry;
+        if !row.parent.is_empty() {
+            entry["parent"] = row.parent.clone().into();
+        }
         entry["cursor"] = row.seq.to_string().into();
         out.push(entry);
     }

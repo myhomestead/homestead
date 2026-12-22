@@ -29,7 +29,7 @@ use crate::policy::{
     PolicyExplainStep,
 };
 use crate::schema::owners_match;
-use crate::store::{get_row, Resource, Store};
+use crate::store::{get_row_by_path, Resource, Store};
 use crate::{Error, Result};
 
 /// Record-level verb checked against caller permissions.
@@ -232,13 +232,25 @@ fn touched_fields_for_write(verb: RecordVerb, input: Option<&Value>) -> Vec<Stri
     }
 }
 
+fn collection_key_for_grant_path(res_path: &str) -> String {
+    if let Ok(p) = crate::paths::parse_resource_path(res_path) {
+        return p.collection;
+    }
+    if let Ok(p) = crate::paths::parse_collection_path(res_path, false) {
+        return p.collection;
+    }
+    res_path.to_string()
+}
+
 fn make_ref_resolver<'a>(conn: &'a Connection) -> impl Fn(&str) -> Option<Value> + 'a {
     move |path: &str| {
-        let (coll, id) = path.split_once('/')?;
-        if coll == "blobs" || coll.is_empty() || id.is_empty() {
+        if path.starts_with("blobs/") {
             return None;
         }
-        get_row(conn, coll, id).ok().map(|r| r.to_json())
+        let parsed = crate::paths::parse_resource_path(path).ok()?;
+        get_row_by_path(conn, &parsed.full_path())
+            .ok()
+            .map(|r| r.to_json())
     }
 }
 
@@ -290,8 +302,8 @@ pub(crate) fn eval_list_row_read_conn(
         let Ok(v) = RecordVerb::parse(verb_s) else {
             return false;
         };
-        let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
-        has_allow_grant_for_conn(conn, actor, res_path, c, v, &base_ctx)
+        let c = collection_key_for_grant_path(res_path);
+        has_allow_grant_for_conn(conn, actor, res_path, &c, v, &base_ctx)
     };
     let full_ctx = PolicyEvalContext {
         actor,
@@ -573,8 +585,8 @@ impl Store {
             let Ok(v) = RecordVerb::parse(verb_s) else {
                 return false;
             };
-            let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
-            has_allow_grant_for_conn(&conn, actor, res_path, c, v, &base_ctx)
+            let c = collection_key_for_grant_path(res_path);
+            has_allow_grant_for_conn(&conn, actor, res_path, &c, v, &base_ctx)
         };
         let full_ctx = PolicyEvalContext {
             actor,
@@ -689,7 +701,7 @@ impl Store {
         Ok((decision, restricted_read_fields))
     }
 
-    /// Evaluates the full tri-state policy for creating a record in `target_collection`.
+    /// Evaluates the full tri-state policy for creating a top-level record in `target_collection`.
     pub fn evaluate_create_policy(
         &self,
         who: &Principal,
@@ -699,11 +711,36 @@ impl Store {
         owner: &str,
         input: &Value,
     ) -> Result<Decision> {
+        self.evaluate_create_policy_in_parent(
+            who,
+            actor_override,
+            target_collection,
+            app_scope_collection,
+            "",
+            owner,
+            input,
+        )
+    }
+
+    /// Evaluates the full tri-state policy for creating a record inside `parent`
+    /// (`""` for top-level, `"projects/pr1"` for nested).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_create_policy_in_parent(
+        &self,
+        who: &Principal,
+        actor_override: Option<&ActorContext>,
+        target_collection: &str,
+        app_scope_collection: &str,
+        parent: &str,
+        owner: &str,
+        input: &Value,
+    ) -> Result<Decision> {
         self.evaluate_create_policy_internal(
             who,
             actor_override,
             target_collection,
             app_scope_collection,
+            parent,
             owner,
             input,
             None,
@@ -717,6 +754,7 @@ impl Store {
         actor_override: Option<&ActorContext>,
         target_collection: &str,
         app_scope_collection: &str,
+        parent: &str,
         owner: &str,
         input: &Value,
         mut trace: Option<&mut Vec<PolicyExplainStep>>,
@@ -759,6 +797,9 @@ impl Store {
         if let Some(map) = next_obj.as_object_mut() {
             map.entry("owner".to_string())
                 .or_insert_with(|| Value::String(owner.to_string()));
+            if !parent.is_empty() {
+                map.insert("parent".to_string(), Value::String(parent.to_string()));
+            }
         }
         let touched = touched_fields_for_write(RecordVerb::Create, Some(input));
         let compiled = self.compiled_policy(target_collection)?;
@@ -790,10 +831,18 @@ impl Store {
             }
         }
 
+        let grant_resource = if parent.is_empty() {
+            target_collection.to_string()
+        } else {
+            format!(
+                "{parent}/{}",
+                crate::paths::collection_segment(target_collection)
+            )
+        };
         let grant_eval = evaluate_grants_for_resource_conn(
             &conn,
             actor,
-            target_collection,
+            &grant_resource,
             target_collection,
             RecordVerb::Create,
             &base_ctx,
@@ -815,8 +864,8 @@ impl Store {
             let Ok(v) = RecordVerb::parse(verb_s) else {
                 return false;
             };
-            let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
-            has_allow_grant_for_conn(&conn, actor, res_path, c, v, &base_ctx)
+            let c = collection_key_for_grant_path(res_path);
+            has_allow_grant_for_conn(&conn, actor, res_path, &c, v, &base_ctx)
         };
         let full_ctx = PolicyEvalContext {
             actor,
@@ -1426,8 +1475,8 @@ impl Store {
             let Ok(v) = RecordVerb::parse(verb_s) else {
                 return false;
             };
-            let c = res_path.split_once('/').map(|(c, _)| c).unwrap_or(res_path);
-            has_allow_grant_for_conn(&conn, actor, res_path, c, v, &base_ctx)
+            let c = collection_key_for_grant_path(res_path);
+            has_allow_grant_for_conn(&conn, actor, res_path, &c, v, &base_ctx)
         };
         let full_ctx = PolicyEvalContext {
             actor,
@@ -1516,47 +1565,65 @@ impl Store {
         let actor = self.actor_context(&sim_principal)?;
 
         let resource_trimmed = req.resource.trim();
-        let (collection, record_id) = match resource_trimmed.split_once('/') {
-            Some((c, id)) if !c.is_empty() && !id.is_empty() => (c, Some(id)),
-            _ if !resource_trimmed.is_empty() => (resource_trimmed, None),
-            _ => return Err(Error::invalid("resource must be a collection or {collection}/{id}")),
-        };
-        self.collection(collection)?;
+        if resource_trimmed.is_empty() {
+            return Err(Error::invalid("resource must be a collection or resource path"));
+        }
 
         let mut trace: Vec<PolicyExplainStep> = Vec::new();
         let mut redacted_fields: Vec<String> = Vec::new();
 
-        let decision = if verb == RecordVerb::Create {
+        let (collection, decision) = if verb == RecordVerb::Create {
+            let (coll_key, parent_path) = if self.collection(resource_trimmed).is_ok() {
+                (resource_trimmed.to_string(), String::new())
+            } else if let Ok(pc) = crate::paths::parse_collection_path(resource_trimmed, false) {
+                self.collection(&pc.collection)?;
+                (pc.collection, pc.parent)
+            } else {
+                return Err(Error::NotFound(format!(
+                    "no collection named \"{resource_trimmed}\""
+                )));
+            };
             let input_val = req
                 .input
                 .clone()
                 .unwrap_or_else(|| serde_json::json!({}));
+            let default_owner = if !parent_path.is_empty() {
+                self.get_by_path(&parent_path)
+                    .map(|p| p.owner)
+                    .unwrap_or_else(|_| "household".into())
+            } else {
+                "household".into()
+            };
             let owner = input_val
                 .get("owner")
                 .and_then(Value::as_str)
-                .unwrap_or("household");
-            self.evaluate_create_policy_internal(
+                .unwrap_or(&default_owner);
+            let dec = self.evaluate_create_policy_internal(
                 &sim_principal,
                 Some(&actor),
-                collection,
-                collection,
+                &coll_key,
+                &coll_key,
+                &parent_path,
                 owner,
                 &input_val,
                 Some(&mut trace),
-            )?
+            )?;
+            (coll_key, dec)
         } else {
-            let id = record_id.ok_or_else(|| {
+            let parsed = crate::paths::parse_resource_path(resource_trimmed).map_err(|_| {
                 Error::invalid(format!(
-                    "verb \"{}\" requires a record path like {collection}/<id>",
+                    "verb \"{}\" requires a record path like {{collection}}/<id>",
                     verb_word(verb)
                 ))
             })?;
-            let record = self.get(collection, id)?;
+            let coll_key = parsed.collection.clone();
+            self.collection(&coll_key)?;
+            let record = self.get_by_path(&parsed.full_path())?;
             let (dec, restricted_fields) = self.evaluate_record_policy_internal(
                 &sim_principal,
                 Some(&actor),
-                collection,
-                collection,
+                &coll_key,
+                &coll_key,
                 &record,
                 verb,
                 req.input.as_ref(),
@@ -1570,7 +1637,7 @@ impl Store {
                         }
                     }
                 }
-                if let Some(comp) = self.compiled_policy(collection)? {
+                if let Some(comp) = self.compiled_policy(&coll_key)? {
                     if !comp.fields.is_empty() {
                         let conn = self.conn();
                         let ref_resolver = make_ref_resolver(&conn);
@@ -1592,8 +1659,9 @@ impl Store {
                 redacted_fields.sort();
                 redacted_fields.dedup();
             }
-            dec
+            (coll_key, dec)
         };
+        let collection = collection.as_str();
 
         let sql_pushdown = matches!(
             self.list_visibility_filter(&sim_principal, collection, collection)?,

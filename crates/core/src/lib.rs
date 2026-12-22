@@ -26,6 +26,7 @@ pub mod merge;
 pub mod oauth;
 pub mod oauth_providers;
 pub mod operations;
+pub mod paths;
 pub mod policy;
 pub mod proposals;
 pub mod schema;
@@ -66,6 +67,10 @@ pub use hooks::{
     DEFAULT_MAX_TRIGGER_DEPTH, HARD_MAX_TRIGGER_DEPTH,
 };
 pub use operations::Operation;
+pub use paths::{
+    parse_collection_path, parse_resource_path, ParentQuery, ParsedCollectionPath,
+    ParsedResourcePath, MAX_COLLECTION_DEPTH,
+};
 pub use policy::{
     ActorContext, ActorKind, ClientKind, CollectionPolicy, Decision, DefaultPosture, FieldPolicy,
     PolicyExplainResult, PolicyExplainStep, VerbPolicy,

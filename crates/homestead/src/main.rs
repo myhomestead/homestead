@@ -19,10 +19,10 @@ Server & Auth:
 
 Collections & Data:
   homestead collections [--json]
-  homestead collection create <name> --fields <json> [--type-name <singular>] [--prefix <xx>] [--description <text>]
+  homestead collection create <name> --fields <json> [--parent <parent>] [--type-name <singular>] [--prefix <xx>] [--description <text>]
   homestead collection update <name> [--fields <json>] [--type-name <singular>] [--description <text>]
   homestead collection delete <name> [--force]
-  homestead query <collection> [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
+  homestead query <collection> [--parent <parent>] [--filter <cel>] [--order-by <field>] [--limit <n>] [--json]
   homestead search <query> [--collection <name>] [--limit <n>] [--json]
 
 Client SDK & OpenAPI:
@@ -119,6 +119,7 @@ async fn main() {
                     | "--email"
                     | "--password"
                     | "--fields"
+                    | "--parent"
                     | "--type-name"
                     | "--prefix"
                     | "--description"
@@ -451,19 +452,23 @@ async fn main() {
             match sub {
                 Some("create") => {
                     let name = positional.get(2).unwrap_or_else(|| {
-                        fail("usage: homestead collection create <name> --fields '<json array>'")
+                        fail("usage: homestead collection create <name> --fields '<json array>' [--parent <parent>]")
                     });
                     let raw_fields = flag("--fields")
                         .unwrap_or_else(|| fail("--fields '<json array>' is required"));
                     let fields: Value = serde_json::from_str(&raw_fields)
                         .unwrap_or_else(|e| fail(format!("invalid --fields JSON: {e}")));
+                    let leaf = name.rsplit('/').next().unwrap_or(name);
                     let type_name = flag("--type-name")
-                        .unwrap_or_else(|| name.strip_suffix('s').unwrap_or(name).to_string());
+                        .unwrap_or_else(|| leaf.strip_suffix('s').unwrap_or(leaf).to_string());
                     let mut body = json!({
                         "name": name,
                         "type_name": type_name,
                         "fields": fields,
                     });
+                    if let Some(parent) = flag("--parent") {
+                        body["parent"] = json!(parent);
+                    }
                     if let Some(prefix) = flag("--prefix") {
                         body["id_prefix"] = json!(prefix);
                     }
@@ -521,11 +526,12 @@ async fn main() {
         "query" => {
             let coll = positional
                 .get(1)
-                .unwrap_or_else(|| fail("usage: homestead query <collection> [--filter <cel>]"));
+                .unwrap_or_else(|| fail("usage: homestead query <collection> [--parent <parent>] [--filter <cel>]"));
             let limit: usize = flag("--limit").and_then(|n| n.parse().ok()).unwrap_or(50);
             let res = client::query_collection(
                 &client(),
                 coll,
+                flag("--parent").as_deref(),
                 flag("--filter").as_deref(),
                 flag("--order-by").as_deref(),
                 limit,

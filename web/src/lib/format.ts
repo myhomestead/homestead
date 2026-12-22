@@ -130,3 +130,81 @@ export function formatMoney(m?: { amount_minor?: number; currency?: string } | n
     return `${(m.amount_minor / 100).toFixed(2)} ${cur}`;
   }
 }
+
+export function encodePathSegments(path: string): string {
+  return String(path || "")
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
+/** Converts a parent-qualified collection key (`projects/tasks`) into an AEP-159 wildcard list path (`projects/-/tasks`). */
+export function wildcardListPath(collectionKey: string): string {
+  const segs = String(collectionKey || "")
+    .split("/")
+    .filter(Boolean);
+  if (segs.length <= 1) return segs[0] || "";
+  return segs.join("/-/");
+}
+
+export function collectionLeafSegment(collectionKey: string): string {
+  const segs = String(collectionKey || "")
+    .split("/")
+    .filter(Boolean);
+  return segs[segs.length - 1] || "";
+}
+
+export function collectionDepth(collectionKey: string): number {
+  return String(collectionKey || "")
+    .split("/")
+    .filter(Boolean).length;
+}
+
+/** Extracts the parent-qualified collection key from a canonical record path (`projects/pr1/tasks/t1` -> `projects/tasks`). */
+export function collectionKeyFromRecordPath(recordPath: string): string {
+  const segs = String(recordPath || "")
+    .split("/")
+    .filter(Boolean);
+  const colls: string[] = [];
+  for (let i = 0; i < segs.length; i += 2) {
+    colls.push(segs[i]);
+  }
+  return colls.join("/");
+}
+
+export function recordIdFromPath(recordPath: string): string {
+  const segs = String(recordPath || "")
+    .split("/")
+    .filter(Boolean);
+  return segs[segs.length - 1] || "";
+}
+
+export function parentPathFromRecordPath(recordPath: string): string | null {
+  const segs = String(recordPath || "")
+    .split("/")
+    .filter(Boolean);
+  if (segs.length <= 2) return null;
+  return segs.slice(0, -2).join("/");
+}
+
+export function recordAncestors(
+  recordPath: string,
+): Array<{ collection: string; segment: string; id: string; path: string }> {
+  const segs = String(recordPath || "")
+    .split("/")
+    .filter(Boolean);
+  const out: Array<{ collection: string; segment: string; id: string; path: string }> = [];
+  const collParts: string[] = [];
+  for (let i = 0; i + 2 < segs.length; i += 2) {
+    collParts.push(segs[i]);
+    out.push({
+      collection: collParts.join("/"),
+      segment: segs[i],
+      id: segs[i + 1],
+      path: segs.slice(0, i + 2).join("/"),
+    });
+  }
+  return out;
+}
+

@@ -408,14 +408,18 @@ pub(crate) fn validate_scopes(scopes: &[String]) -> Result<()> {
             if coll == "schema" {
                 return matches!(level, "read" | "propose" | "write");
             }
-            let record = coll == "*" || schema::is_valid_collection_ref(coll);
+            let record = coll == "*"
+                || schema::is_valid_collection_ref(coll)
+                || coll
+                    .strip_suffix("/*")
+                    .is_some_and(schema::is_valid_collection_ref);
             (record || SERVICE_SCOPES.contains(&coll))
                 && (matches!(level, "read" | "write")
                     || (matches!(level, "propose" | "extend" | "share") && record))
         });
         if !ok {
             return Err(Error::invalid(format!(
-                "scope \"{scope}\" must look like receipts:read, receipts:propose, receipts:extend, receipts:write, schema:propose, albums:share, grants:manage, groups:read, invites:create_guest, blobs:read_referenced, ai:use, ai:vision, or *:read"
+                "scope \"{scope}\" must look like receipts:read, projects/tasks:write, projects/*:read, receipts:propose, receipts:extend, schema:propose, albums:share, grants:manage, groups:read, invites:create_guest, blobs:read_referenced, ai:use, ai:vision, or *:read"
             )));
         }
     }

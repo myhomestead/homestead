@@ -135,6 +135,7 @@ pub fn list_collections(client: &Client) -> Result<Value> {
 pub fn query_collection(
     client: &Client,
     collection: &str,
+    parent: Option<&str>,
     filter: Option<&str>,
     order_by: Option<&str>,
     limit: usize,
@@ -146,7 +147,14 @@ pub fn query_collection(
     if let Some(o) = order_by.map(str::trim).filter(|v| !v.is_empty()) {
         q.push(format!("order_by={}", encode_query_value(o)));
     }
-    client.call("GET", &format!("v1/{collection}?{}", q.join("&")), None)
+    let endpoint = match parent.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(p) => {
+            let leaf = collection.rsplit('/').next().unwrap_or(collection);
+            format!("{}/{leaf}", p.trim_matches('/'))
+        }
+        None => collection.trim_matches('/').to_string(),
+    };
+    client.call("GET", &format!("v1/{endpoint}?{}", q.join("&")), None)
 }
 
 pub fn search_records(

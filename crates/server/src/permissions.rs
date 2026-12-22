@@ -261,17 +261,22 @@ pub async fn list_record_grants(
     Auth(who): Auth,
     Path((collection, id)): Path<(String, String)>,
 ) -> ApiResult {
+    list_record_grants_by_path(&hub, &who, &format!("{collection}/{id}"))
+}
+
+pub fn list_record_grants_by_path(hub: &crate::Hub, who: &Principal, path: &str) -> ApiResult {
+    let parsed = homestead_core::paths::parse_resource_path(path)?;
+    let canonical = parsed.full_path();
     // Ensure caller can at least see the record (or is admin).
     if !who.is_admin() {
-        ops::visible(&hub, &who, &collection, &id, homestead_core::Access::Read)?;
+        ops::visible_by_path(hub, who, &canonical, homestead_core::Access::Read)?;
     } else {
-        hub.store.get(&collection, &id)?;
+        hub.store.get_by_path(&canonical)?;
     }
-    let actor = hub.store.actor_context(&who)?;
-    let resource = format!("{collection}/{id}");
+    let actor = hub.store.actor_context(who)?;
     let grants = hub
         .store
-        .list_grants(&who, &actor, None, Some(&resource), None)?;
+        .list_grants(who, &actor, None, Some(&canonical), None)?;
     ok_json(json!({ "results": grants }))
 }
 
@@ -434,15 +439,23 @@ pub async fn explain_policy(
         "delete" => Some(homestead_core::HookEvent::BeforeDelete),
         _ => None,
     };
-    let collection = req
-        .resource
-        .split('/')
-        .next()
-        .unwrap_or(&req.resource);
+    let collection = if hub.store.collection(&req.resource).is_ok() {
+        req.resource.clone()
+    } else if let Ok(p) = homestead_core::paths::parse_resource_path(&req.resource) {
+        p.collection
+    } else if let Ok(p) = homestead_core::paths::parse_collection_path(&req.resource, false) {
+        p.collection
+    } else {
+        req.resource
+            .split('/')
+            .next()
+            .unwrap_or(&req.resource)
+            .to_string()
+    };
     let matched_hooks: Vec<homestead_core::HookSummary> = match before_event {
         Some(ev) => hub
             .store
-            .matching_before_hooks(collection, ev, None)?
+            .matching_before_hooks(&collection, ev, None)?
             .into_iter()
             .map(|h| h.summary())
             .collect(),

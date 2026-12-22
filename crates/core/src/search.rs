@@ -167,7 +167,7 @@ pub(crate) fn backfill_if_empty_conn(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     let mut stmt = conn.prepare(
-        "SELECT collection, id, owner, data FROM records WHERE delete_time IS NULL",
+        "SELECT path, collection, id, owner, data FROM records WHERE delete_time IS NULL",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -176,13 +176,13 @@ pub(crate) fn backfill_if_empty_conn(conn: &Connection) -> Result<()> {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
-    for (collection, id, owner, raw) in rows {
+    for (path, collection, id, owner, raw) in rows {
         let data: Map<String, Value> = serde_json::from_str(&raw).unwrap_or_default();
-        let path = format!("{collection}/{id}");
         let title = extract_title(&id, &data);
         let body = extract_body(&data);
         conn.execute(
@@ -278,7 +278,7 @@ impl Store {
              FROM records_fts f
              JOIN records r
                ON r.collection = f.collection
-              AND (r.collection || '/' || r.id) = f.path
+              AND r.path = f.path
              WHERE records_fts MATCH ?
                AND r.delete_time IS NULL",
         );
@@ -327,7 +327,7 @@ impl Store {
 
         let mut verified = Vec::with_capacity(limit);
         for mut hit in candidates {
-            let Ok(rec) = self.get(&hit.collection, &hit.id) else {
+            let Ok(rec) = self.get_by_path(&hit.path) else {
                 continue;
             };
             let allowed = self

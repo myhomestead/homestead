@@ -1225,11 +1225,12 @@ pub(crate) fn enqueue_after_hooks_on_tx(
         }
 
         let inv_id = ids::generate("inv");
-        let payload = json!({
+        let mut payload = json!({
             "invocation_id": inv_id,
             "kind": event.as_str(),
             "hook": hook_path,
             "collection": collection,
+            "path": record.path(),
             "record_id": record.id,
             "actor": actor_json,
             "before": before_snapshot,
@@ -1239,6 +1240,9 @@ pub(crate) fn enqueue_after_hooks_on_tx(
             "trigger_depth": ctx.actor.trigger_depth,
             "origin_hook": ctx.actor.origin_hook,
         });
+        if !record.parent.is_empty() {
+            payload["parent"] = Value::String(record.parent.clone());
+        }
         let payload_s = serde_json::to_string(&payload)
             .map_err(|e| Error::Internal(format!("can't serialize invocation payload: {e}")))?;
 
@@ -3029,6 +3033,7 @@ mod tests {
             .register_collection(
                 &Collection {
                     name: "invoices".into(),
+                    parent: None,
                     type_name: "invoice".into(),
                     id_prefix: "iv".into(),
                     description: "Invoices".into(),

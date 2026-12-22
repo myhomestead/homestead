@@ -2,10 +2,11 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { applyTheme, type HomesteadSummary } from "@/lib/theme";
-import { words } from "@/lib/format";
+import { collectionKeyFromRecordPath, recordIdFromPath, words } from "@/lib/format";
 
 export interface CollectionType {
   name: string;
+  parent?: string;
   description?: string;
   fields?: Record<string, any>;
   managed_by?: string;
@@ -23,6 +24,7 @@ export interface CurrentSession {
 export interface ActivityItem {
   collection: string;
   id: string;
+  path?: string;
   kind: "updated" | "removed";
   label?: string;
   actor?: string;
@@ -244,9 +246,8 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
             };
             const parsed: ActivityItem[] = changes.map((ch: any) => {
               const pathStr = typeof ch.path === "string" ? ch.path : "";
-              const [pathColl, pathId] = pathStr.includes("/") ? pathStr.split("/", 2) : ["", ""];
-              const collection = ch.collection || pathColl || "";
-              const id = ch.id || pathId || "";
+              const collection = ch.collection || (pathStr ? collectionKeyFromRecordPath(pathStr) : "");
+              const id = ch.id || (pathStr ? recordIdFromPath(pathStr) : "");
               const isRemoved = ch.op === "remove" || Boolean(ch.remove);
               const rec = ch.record;
               const rawActor = rec?.updated_by || rec?.created_by || "";
@@ -257,6 +258,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
               return {
                 collection,
                 id,
+                path: pathStr || undefined,
                 kind: isRemoved ? "removed" : "updated",
                 label: extractLabel(rec),
                 actor,

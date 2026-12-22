@@ -18,9 +18,9 @@ use crate::operations::{
 use crate::policy::{ActorContext, Decision};
 use crate::schema::Collection;
 use crate::store::{
-    collection_for_conn, create_on_tx, delete_collection_on_tx, get_row, link_on_tx,
-    register_collection_on_tx, set_deleted_on_tx, unlink_on_tx, update_collection_on_tx,
-    update_on_tx, Resource, Store,
+    collection_for_conn, create_in_parent_on_tx, delete_collection_on_tx, get_row_by_path,
+    link_on_tx, register_collection_on_tx, set_deleted_by_path_on_tx, unlink_on_tx,
+    update_by_path_on_tx, update_collection_on_tx, Resource, Store,
 };
 use crate::{ids, timefmt, Access, Error, Principal, Result};
 
@@ -59,6 +59,8 @@ pub enum ProposalChange {
     RecordCreate {
         collection: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         body: Value,
     },
@@ -72,6 +74,8 @@ pub enum ProposalChange {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_etag: Option<String>,
+        #[serde(default)]
+        force: bool,
     },
     RecordUndelete {
         path: String,
@@ -188,10 +192,9 @@ pub enum AppliedChange {
     LinkOrBlob,
 }
 
-fn split_record_path(path: &str) -> Result<(&str, &str)> {
-    path.split_once('/')
-        .filter(|(c, id)| !c.is_empty() && !id.is_empty() && !id.contains('/'))
-        .ok_or_else(|| Error::invalid(format!("\"{path}\" is not a resource path like collection/id")))
+fn parse_record_path_parts(path: &str) -> Result<(String, String)> {
+    let parsed = crate::paths::parse_resource_path(path)?;
+    Ok((parsed.collection.clone(), parsed.full_path()))
 }
 
 fn parse_ref_index(raw: &str) -> Option<usize> {
@@ -543,6 +546,7 @@ impl Store {
             match change {
                 ProposalChange::RecordCreate {
                     collection,
+                    parent,
                     id,
                     body,
                 } => {
@@ -550,10 +554,31 @@ impl Store {
                         return Err(Error::invalid("record_create body must be a JSON object"));
                     }
                     check_ref_syntax_in_value(&body, idx, &created_owners)?;
+                    let parent_str = parent.as_deref().unwrap_or("");
+                    let default_owner = if parent_str.is_empty() {
+                        "household".to_string()
+                    } else if let Some(ref_idx) = parse_ref_index(parent_str) {
+                        if ref_idx >= idx {
+                            return Err(Error::invalid(format!(
+                                "$ref:{ref_idx} must point to an earlier record_create change"
+                            )));
+                        }
+                        created_owners
+                            .get(ref_idx)
+                            .and_then(|o| o.clone())
+                            .ok_or_else(|| {
+                                Error::invalid(format!(
+                                    "$ref:{ref_idx} does not refer to a record_create change"
+                                ))
+                            })?
+                    } else {
+                        let p_rec = self.get_by_path(parent_str)?;
+                        p_rec.owner
+                    };
                     let owner = body
                         .get("owner")
                         .and_then(Value::as_str)
-                        .unwrap_or("household")
+                        .unwrap_or(&default_owner)
                         .to_string();
                     who.check_ext(&body)?;
                     // Allow targeting a collection being created earlier in the same batch.
@@ -576,11 +601,17 @@ impl Store {
                             RecordVerb::Create,
                         )
                     } else {
-                        self.evaluate_create_policy(
+                        let eval_parent = if parse_ref_index(parent_str).is_some() {
+                            ""
+                        } else {
+                            parent_str
+                        };
+                        self.evaluate_create_policy_in_parent(
                             who,
                             Some(actor),
                             &collection,
                             &collection,
+                            eval_parent,
                             &owner,
                             &body,
                         )?
@@ -601,6 +632,7 @@ impl Store {
                     created_owners[idx] = Some(owner);
                     normalized_changes.push(ProposalChange::RecordCreate {
                         collection,
+                        parent,
                         id,
                         body,
                     });
@@ -614,14 +646,14 @@ impl Store {
                         return Err(Error::invalid("record_update patch must be a JSON object"));
                     }
                     check_ref_syntax_in_value(&patch, idx, &created_owners)?;
-                    let (coll, id) = split_record_path(&path)?;
-                    let rec = self.get(coll, id)?;
+                    let (coll, full_path) = parse_record_path_parts(&path)?;
+                    let rec = self.get_by_path(&full_path)?;
                     who.check_ext(&patch)?;
                     let read_d = self.evaluate_record_policy(
                         who,
                         Some(actor),
-                        coll,
-                        coll,
+                        &coll,
+                        &coll,
                         &rec,
                         RecordVerb::Read,
                         None,
@@ -640,8 +672,8 @@ impl Store {
                     let d = self.evaluate_record_policy(
                         who,
                         Some(actor),
-                        coll,
-                        coll,
+                        &coll,
+                        &coll,
                         &rec,
                         verb,
                         Some(&patch),
@@ -666,14 +698,18 @@ impl Store {
                         base_etag: captured_etag,
                     });
                 }
-                ProposalChange::RecordDelete { path, base_etag } => {
-                    let (coll, id) = split_record_path(&path)?;
-                    let rec = self.get(coll, id)?;
+                ProposalChange::RecordDelete {
+                    path,
+                    base_etag,
+                    force,
+                } => {
+                    let (coll, full_path) = parse_record_path_parts(&path)?;
+                    let rec = self.get_by_path(&full_path)?;
                     let read_d = self.evaluate_record_policy(
                         who,
                         Some(actor),
-                        coll,
-                        coll,
+                        &coll,
+                        &coll,
                         &rec,
                         RecordVerb::Read,
                         None,
@@ -684,8 +720,8 @@ impl Store {
                     let d = self.evaluate_record_policy(
                         who,
                         Some(actor),
-                        coll,
-                        coll,
+                        &coll,
+                        &coll,
                         &rec,
                         RecordVerb::Delete,
                         None,
@@ -707,16 +743,17 @@ impl Store {
                     normalized_changes.push(ProposalChange::RecordDelete {
                         path: rec.path(),
                         base_etag: captured_etag,
+                        force,
                     });
                 }
                 ProposalChange::RecordUndelete { path, base_etag } => {
-                    let (coll, id) = split_record_path(&path)?;
-                    let rec = self.get(coll, id)?;
+                    let (coll, full_path) = parse_record_path_parts(&path)?;
+                    let rec = self.get_by_path(&full_path)?;
                     let read_d = self.evaluate_record_policy(
                         who,
                         Some(actor),
-                        coll,
-                        coll,
+                        &coll,
+                        &coll,
                         &rec,
                         RecordVerb::Read,
                         None,
@@ -727,8 +764,8 @@ impl Store {
                     let d = self.evaluate_record_policy(
                         who,
                         Some(actor),
-                        coll,
-                        coll,
+                        &coll,
+                        &coll,
                         &rec,
                         RecordVerb::Delete,
                         None,
@@ -931,7 +968,11 @@ impl Store {
                     let owner = if let (Some(c), Some(r)) =
                         (collection.as_deref(), record_id.as_deref())
                     {
-                        self.get(c, r)?.owner
+                        if r.contains('/') {
+                            self.get_by_path(r)?.owner
+                        } else {
+                            self.get(c, r)?.owner
+                        }
                     } else {
                         "household".to_string()
                     };
@@ -1046,13 +1087,13 @@ impl Store {
                     ))
                 });
         }
-        let (coll, id) = split_record_path(raw_path)?;
-        let rec = self.get(coll, id)?;
+        let (coll, full_path) = parse_record_path_parts(raw_path)?;
+        let rec = self.get_by_path(&full_path)?;
         let read_d = self.evaluate_record_policy(
             who,
             Some(actor),
-            coll,
-            coll,
+            &coll,
+            &coll,
             &rec,
             RecordVerb::Read,
             None,
@@ -1077,13 +1118,13 @@ impl Store {
             }
             return Ok(Decision::deny("invalid $ref endpoint"));
         }
-        let (coll, id) = split_record_path(raw_path)?;
-        let rec = self.get(coll, id)?;
+        let (coll, full_path) = parse_record_path_parts(raw_path)?;
+        let rec = self.get_by_path(&full_path)?;
         let upd = self.evaluate_record_policy(
             who,
             Some(actor),
-            coll,
-            coll,
+            &coll,
+            &coll,
             &rec,
             RecordVerb::Update,
             None,
@@ -1091,8 +1132,8 @@ impl Store {
         let ext = self.evaluate_record_policy(
             who,
             Some(actor),
-            coll,
-            coll,
+            &coll,
+            &coll,
             &rec,
             RecordVerb::Extend,
             None,
@@ -1159,8 +1200,8 @@ impl Store {
                 _ => None,
             };
             if let Some(p) = path {
-                if let Ok((coll, rec_id)) = split_record_path(p) {
-                    if let Ok(rec) = get_row(&conn, coll, rec_id) {
+                if let Ok((_, full_path)) = parse_record_path_parts(p) {
+                    if let Ok(rec) = get_row_by_path(&conn, &full_path) {
                         snapshots.insert(p.to_string(), rec.to_json());
                     }
                 }
@@ -1259,17 +1300,23 @@ impl Store {
             match change {
                 ProposalChange::RecordCreate {
                     collection,
+                    parent,
                     id: rec_id,
                     body,
                 } => {
+                    let resolved_parent = match parent.as_deref().filter(|s| !s.is_empty()) {
+                        Some(p) => resolve_path_ref(p, &created_paths, idx)?,
+                        None => String::new(),
+                    };
                     let resolved_body = resolve_refs_in_value(body, &created_paths, idx)?;
                     let changed_fields: Vec<String> = resolved_body
                         .as_object()
                         .map(|o| o.keys().cloned().collect())
                         .unwrap_or_default();
-                    let res = create_on_tx(
+                    let res = create_in_parent_on_tx(
                         &tx,
                         collection,
+                        &resolved_parent,
                         rec_id.as_deref(),
                         resolved_body,
                         actor_str,
@@ -1299,18 +1346,17 @@ impl Store {
                     patch,
                     base_etag,
                 } => {
-                    let (coll, rec_id) = split_record_path(path)?;
-                    let before_snap = get_row(&tx, coll, rec_id).ok().map(|r| r.to_json());
+                    let (coll, full_path) = parse_record_path_parts(path)?;
+                    let before_snap = get_row_by_path(&tx, &full_path).ok().map(|r| r.to_json());
                     let resolved_patch = resolve_refs_in_value(patch, &created_paths, idx)?;
                     let changed_fields: Vec<String> = resolved_patch
                         .as_object()
                         .map(|o| o.keys().cloned().collect())
                         .unwrap_or_default();
                     let if_match = if opts.force { None } else { base_etag.as_deref() };
-                    let res = update_on_tx(
+                    let res = update_by_path_on_tx(
                         &tx,
-                        coll,
-                        rec_id,
+                        &full_path,
                         resolved_patch,
                         if_match,
                         actor_str,
@@ -1322,7 +1368,7 @@ impl Store {
                     );
                     enqueued_outbox.extend(crate::hooks::enqueue_after_hooks_on_tx(
                         &tx,
-                        coll,
+                        &coll,
                         crate::hooks::HookEvent::AfterUpdate,
                         &res,
                         before_snap.as_ref(),
@@ -1334,12 +1380,16 @@ impl Store {
                         resource: Box::new(res),
                     });
                 }
-                ProposalChange::RecordDelete { path, base_etag } => {
-                    let (coll, rec_id) = split_record_path(path)?;
-                    let before_snap = get_row(&tx, coll, rec_id).ok().map(|r| r.to_json());
+                ProposalChange::RecordDelete {
+                    path,
+                    base_etag,
+                    force,
+                } => {
+                    let (coll, full_path) = parse_record_path_parts(path)?;
+                    let before_snap = get_row_by_path(&tx, &full_path).ok().map(|r| r.to_json());
                     let if_match = if opts.force { None } else { base_etag.as_deref() };
-                    let res = set_deleted_on_tx(
-                        &tx, coll, rec_id, if_match, actor_str, person_opt, true,
+                    let res = set_deleted_by_path_on_tx(
+                        &tx, &full_path, if_match, actor_str, person_opt, true, *force,
                     )?;
                     let outbox_ctx = crate::hooks::OutboxEventContext::from_actor(
                         approver_actor.clone(),
@@ -1347,7 +1397,7 @@ impl Store {
                     );
                     enqueued_outbox.extend(crate::hooks::enqueue_after_hooks_on_tx(
                         &tx,
-                        coll,
+                        &coll,
                         crate::hooks::HookEvent::AfterDelete,
                         &res,
                         before_snap.as_ref(),
@@ -1360,10 +1410,10 @@ impl Store {
                     });
                 }
                 ProposalChange::RecordUndelete { path, base_etag } => {
-                    let (coll, rec_id) = split_record_path(path)?;
+                    let (_, full_path) = parse_record_path_parts(path)?;
                     let if_match = if opts.force { None } else { base_etag.as_deref() };
-                    let res = set_deleted_on_tx(
-                        &tx, coll, rec_id, if_match, actor_str, person_opt, false,
+                    let res = set_deleted_by_path_on_tx(
+                        &tx, &full_path, if_match, actor_str, person_opt, false, false,
                     )?;
                     results_json.push(res.to_json());
                     applied.push(AppliedChange::Record {
@@ -1441,7 +1491,14 @@ impl Store {
                     input,
                 } => {
                     let rec_snap = match (collection.as_deref(), record_id.as_deref()) {
-                        (Some(c), Some(r)) => Some(get_row(&tx, c, r)?.to_json()),
+                        (Some(c), Some(r)) => {
+                            let full_path = if r.contains('/') {
+                                r.to_string()
+                            } else {
+                                format!("{c}/{r}")
+                            };
+                            Some(get_row_by_path(&tx, &full_path)?.to_json())
+                        }
                         _ => None,
                     };
                     let linked_op = if single_action_proposal {
@@ -1618,6 +1675,7 @@ mod tests {
             .register_collection(
                 &Collection {
                     name: "tasks".into(),
+                    parent: None,
                     type_name: "task".into(),
                     id_prefix: "tk".into(),
                     description: "Tasks".into(),
@@ -1685,11 +1743,13 @@ mod tests {
                     changes: vec![
                         ProposalChange::RecordCreate {
                             collection: "tasks".into(),
+                            parent: None,
                             id: None,
                             body: json!({ "title": "Parent task", "done": false }),
                         },
                         ProposalChange::RecordCreate {
                             collection: "tasks".into(),
+                            parent: None,
                             id: None,
                             body: json!({ "title": "Child task", "done": false }),
                         },
@@ -1837,6 +1897,7 @@ mod tests {
                     changes: vec![ProposalChange::RecordDelete {
                         path: sam_rec.path(),
                         base_etag: None,
+                        force: false,
                     }],
                     unwrap_single: true,
                 },
@@ -1867,6 +1928,7 @@ mod tests {
                         derived_from: vec![],
                         changes: vec![ProposalChange::RecordCreate {
                             collection: "tasks".into(),
+                            parent: None,
                             id: None,
                             body: json!({ "title": format!("Task {i}") }),
                         }],
@@ -1886,6 +1948,7 @@ mod tests {
                     derived_from: vec![],
                     changes: vec![ProposalChange::RecordCreate {
                         collection: "tasks".into(),
+                        parent: None,
                         id: None,
                         body: json!({ "title": "Overflow" }),
                     }],
@@ -1939,11 +2002,13 @@ mod tests {
                     changes: vec![
                         ProposalChange::RecordCreate {
                             collection: "tasks".into(),
+                            parent: None,
                             id: None,
                             body: json!({ "title": "A", "owner": "household" }),
                         },
                         ProposalChange::RecordCreate {
                             collection: "tasks".into(),
+                            parent: None,
                             id: None,
                             body: json!({ "title": "B", "owner": "users/sam" }),
                         },
@@ -1966,6 +2031,7 @@ mod tests {
                     derived_from: vec![],
                     changes: vec![ProposalChange::RecordCreate {
                         collection: "tasks".into(),
+                        parent: None,
                         id: None,
                         body: json!({ "title": "Soon cancelled" }),
                     }],
@@ -1987,6 +2053,7 @@ mod tests {
             .register_collection(
                 &Collection {
                     name: "locked".into(),
+                    parent: None,
                     type_name: "locked_item".into(),
                     id_prefix: "lk".into(),
                     description: "Locked".into(),
@@ -2020,6 +2087,7 @@ mod tests {
                     derived_from: vec![],
                     changes: vec![ProposalChange::RecordCreate {
                         collection: "locked".into(),
+                        parent: None,
                         id: None,
                         body: json!({ "title": "Nope" }),
                     }],
@@ -2028,5 +2096,129 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(denied, Error::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn nested_proposal_with_dollar_ref_parent_and_cel_parent_policy() {
+        let (store, admin, member, _) = setup_store();
+        store
+            .register_collections(
+                &[
+                    Collection {
+                        name: "projects".into(),
+                        parent: None,
+                        type_name: "project".into(),
+                        id_prefix: "pr".into(),
+                        description: "Projects".into(),
+                        fields: vec![Field {
+                            name: "title".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                    Collection {
+                        name: "items".into(),
+                        parent: Some("projects".into()),
+                        type_name: "project_item".into(),
+                        id_prefix: "it".into(),
+                        description: "Items".into(),
+                        fields: vec![Field {
+                            name: "title".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: Some(CollectionPolicy {
+                            update: Some(VerbPolicy {
+                                allow: Some("parent.owner == actor.user || actor.role == \"admin\"".into()),
+                                deny: None,
+                                require_proposal: None,
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                ],
+                "users/alex",
+            )
+            .unwrap();
+
+        let agent = Principal::App {
+            id: "bot".into(),
+            scopes: vec!["projects:propose".into(), "projects/*:propose".into()],
+            extensions: vec![],
+            granted: vec![],
+            user: None,
+            cel_constraint: None,
+        };
+        let actor = store.actor_context(&agent).unwrap();
+        let (prop, _) = store
+            .create_proposal(
+                &agent,
+                &actor,
+                CreateProposalInput {
+                    title: "Create project with nested item".into(),
+                    reason: "Kickoff".into(),
+                    policy_reason: String::new(),
+                    derived_from: vec![],
+                    changes: vec![
+                        ProposalChange::RecordCreate {
+                            collection: "projects".into(),
+                            parent: None,
+                            id: Some("p-new".into()),
+                            body: json!({ "title": "Kitchen" }),
+                        },
+                        ProposalChange::RecordCreate {
+                            collection: "projects/items".into(),
+                            parent: Some("$ref:0".into()),
+                            id: Some("it-1".into()),
+                            body: json!({ "title": "Order tile" }),
+                        },
+                    ],
+                    unwrap_single: false,
+                },
+            )
+            .unwrap();
+
+        let (approved, done_op, _) = store
+            .approve_proposal(&admin, &prop.id, ApproveProposalOptions::default())
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+        let results = done_op.response.unwrap()["results"].as_array().unwrap().clone();
+        assert_eq!(results[0]["path"], "projects/p-new");
+        assert_eq!(results[1]["path"], "projects/p-new/items/it-1");
+        assert_eq!(results[1]["parent"], "projects/p-new");
+
+        // Verify CEL parent.owner rule evaluates against the parent record.
+        let p_sam = store
+            .create(
+                "projects",
+                Some("p-sam"),
+                json!({ "title": "Sam proj", "owner": "users/sam" }),
+                "users/sam",
+            )
+            .unwrap();
+        let it_sam = store
+            .create_in_parent(
+                "projects/items",
+                &p_sam.path(),
+                Some("it-s"),
+                json!({ "title": "Sam item", "owner": "household" }),
+                "users/sam",
+            )
+            .unwrap();
+        assert!(store
+            .evaluate_record_policy(
+                &member,
+                None,
+                "projects/items",
+                "projects/items",
+                &it_sam,
+                crate::access::RecordVerb::Update,
+                None,
+            )
+            .unwrap()
+            .is_allow());
     }
 }

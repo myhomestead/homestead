@@ -169,10 +169,59 @@ function randomOfflineId() {
   return `${OFFLINE_ID_PREFIX}${suffix}`;
 }
 
+function encodePathSegments(path) {
+  return String(path || "")
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
 function collectionFromPath(path) {
   if (typeof path !== "string") return null;
-  const idx = path.indexOf("/");
-  return idx > 0 ? path.slice(0, idx) : null;
+  const trimmed = path.replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return null;
+  const segs = trimmed.split("/");
+  if (segs.length < 2 || segs.length % 2 !== 0) return null;
+  const colls = [];
+  for (let i = 0; i < segs.length; i += 2) {
+    if (!segs[i] || !segs[i + 1]) return null;
+    colls.push(segs[i]);
+  }
+  return colls.join("/");
+}
+
+function collectionEndpointFromPath(path) {
+  if (typeof path !== "string") return null;
+  const trimmed = path.replace(/^\/+|\/+$/g, "");
+  const segs = trimmed.split("/");
+  if (segs.length < 2 || segs.length % 2 !== 0) return null;
+  return segs.slice(0, -1).join("/");
+}
+
+function resolveCollectionEndpoint(collection, parent) {
+  const cleanColl = String(collection || "").replace(/^\/+|\/+$/g, "");
+  const cleanParent = typeof parent === "string" ? parent.replace(/^\/+|\/+$/g, "") : "";
+  if (cleanParent) {
+    const leaf = cleanColl.includes("/") ? cleanColl.slice(cleanColl.lastIndexOf("/") + 1) : cleanColl;
+    return `${cleanParent}/${leaf}`;
+  }
+  return cleanColl;
+}
+
+function collectionKeyFromEndpoint(endpoint) {
+  const trimmed = String(endpoint || "").replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return "";
+  const segs = trimmed.split("/");
+  if (segs.length === 1) return segs[0];
+  if (segs.length % 2 === 1) {
+    const colls = [];
+    for (let i = 0; i < segs.length; i += 2) {
+      colls.push(segs[i]);
+    }
+    return colls.join("/");
+  }
+  return trimmed;
 }
 
 function isNetworkError(err) {
@@ -1920,31 +1969,34 @@ function buildClientCore({
   }
 
   async function listRecords(collection, opts = {}) {
+    const endpoint = resolveCollectionEndpoint(collection, opts.parent);
+    const collKey = collectionKeyFromEndpoint(endpoint);
     const resolvedFilter = resolveFilterOption(opts);
     const qs = query(opts);
     try {
-      const page = await request("GET", `${collection}${qs}`);
+      const page = await request("GET", `${endpoint}${qs}`);
       if (offlineEnabled && offlineStore && page && Array.isArray(page.results)) {
         const isFullUnfiltered =
+          !opts.parent &&
           !resolvedFilter &&
           !opts.search &&
           !(opts.page_token ?? opts.pageToken) &&
           !page.next_page_token;
         await offlineStore.putRecords(
-          collection,
+          collKey,
           page.results,
           isFullUnfiltered,
-          pendingPathsForCollection(collection),
+          pendingPathsForCollection(collKey),
         );
         if (page.included) {
           await cacheIncluded(page.included);
         }
-        await markCollectionSynced(collection);
-        if (resolvedFilter || opts.search) {
-          await offlineStore.setMeta(`query:${collection}:${qs}`, page);
+        await markCollectionSynced(collKey);
+        if (resolvedFilter || opts.search || opts.parent) {
+          await offlineStore.setMeta(`query:${endpoint}:${qs}`, page);
         }
         if (cachedOutbox.length > 0) {
-          const merged = applyOutboxToCollection(collection, page.results);
+          const merged = applyOutboxToCollection(collKey, page.results);
           const filtered = resolvedFilter ? filterRecordsSimple(merged, resolvedFilter) : merged;
           return {
             ...page,
@@ -1955,7 +2007,7 @@ function buildClientCore({
       return page;
     } catch (err) {
       if (offlineEnabled && offlineStore && isNetworkError(err)) {
-        const cached = await listFromCache(collection, opts);
+        const cached = await listFromCache(collKey, opts);
         if (cached !== null) {
           const out = { results: cached };
           if (normalizeExpand(opts.expand)) {
@@ -1969,6 +2021,8 @@ function buildClientCore({
   }
 
   async function listAll(collection, opts = {}) {
+    const endpoint = resolveCollectionEndpoint(collection, opts.parent);
+    const collKey = collectionKeyFromEndpoint(endpoint);
     const resolvedFilter = resolveFilterOption(opts);
     const limit = opts.limit === undefined ? 10000 : opts.limit;
     if (limit <= 0) return [];
@@ -1984,7 +2038,7 @@ function buildClientCore({
         } else {
           delete pageOpts.page_token;
         }
-        const page = await request("GET", `${collection}${query(pageOpts)}`);
+        const page = await request("GET", `${endpoint}${query(pageOpts)}`);
         const batch = page && Array.isArray(page.results) ? page.results : [];
         if (page && page.included) {
           await cacheIncluded(page.included);
@@ -1993,8 +2047,8 @@ function buildClientCore({
         if (results.length >= limit) {
           const trimmed = results.slice(0, limit);
           if (offlineEnabled && offlineStore) {
-            await offlineStore.putRecords(collection, trimmed, false);
-            await markCollectionSynced(collection);
+            await offlineStore.putRecords(collKey, trimmed, false);
+            await markCollectionSynced(collKey);
           }
           return trimmed;
         }
@@ -2004,21 +2058,22 @@ function buildClientCore({
       }
       if (offlineEnabled && offlineStore) {
         const isFullUnfiltered =
+          !opts.parent &&
           !resolvedFilter &&
           !opts.search &&
           !(opts.page_token ?? opts.pageToken);
         await offlineStore.putRecords(
-          collection,
+          collKey,
           results,
           isFullUnfiltered,
-          pendingPathsForCollection(collection),
+          pendingPathsForCollection(collKey),
         );
-        await markCollectionSynced(collection);
-        if (resolvedFilter || opts.search) {
-          await offlineStore.setMeta(`query:${collection}:${query(opts)}`, { results });
+        await markCollectionSynced(collKey);
+        if (resolvedFilter || opts.search || opts.parent) {
+          await offlineStore.setMeta(`query:${endpoint}:${query(opts)}`, { results });
         }
         if (cachedOutbox.length > 0) {
-          const merged = applyOutboxToCollection(collection, results);
+          const merged = applyOutboxToCollection(collKey, results);
           const filtered = resolvedFilter ? filterRecordsSimple(merged, resolvedFilter) : merged;
           return sortRecords(filtered, opts.order_by ?? opts.orderBy).slice(0, limit);
         }
@@ -2026,7 +2081,7 @@ function buildClientCore({
       return results;
     } catch (err) {
       if (offlineEnabled && offlineStore && isNetworkError(err)) {
-        const cached = await listFromCache(collection, { ...opts, limit });
+        const cached = await listFromCache(collKey, { ...opts, limit });
         if (cached !== null) return cached;
       }
       throw err;
@@ -2061,17 +2116,19 @@ function buildClientCore({
   }
 
   async function batchGetRecords(collection, paths, opts = {}) {
+    const endpoint = resolveCollectionEndpoint(collection, opts && opts.parent);
+    const collKey = collectionKeyFromEndpoint(endpoint);
     const expandStr = normalizeExpand(opts && opts.expand);
     if (!Array.isArray(paths) || paths.length === 0) {
       return expandStr ? { results: [], included: {} } : [];
     }
-    const normalized = paths.map((p) => (p.includes("/") ? p : `${collection}/${p}`));
+    const normalized = paths.map((p) => (p.includes("/") ? p : `${endpoint}/${p}`));
     const payload = expandStr ? { paths: normalized, expand: expandStr } : { paths: normalized };
     try {
-      const res = await request("POST", `${collection}:batchGet`, payload);
+      const res = await request("POST", `${endpoint}:batchGet`, payload);
       const list = res && Array.isArray(res.results) ? res.results : [];
       if (offlineEnabled && offlineStore && list.length > 0) {
-        await offlineStore.putRecords(collection, list, false);
+        await offlineStore.putRecords(collKey, list, false);
       }
       if (res && res.included) {
         await cacheIncluded(res.included);
@@ -2104,11 +2161,11 @@ function buildClientCore({
   async function getRecord(path, opts = {}) {
     const expandStr = normalizeExpand(opts && opts.expand);
     if (expandStr) {
-      const coll = collectionFromPath(path);
-      if (!coll) {
+      const collEndpoint = collectionEndpointFromPath(path);
+      if (!collEndpoint) {
         throw new HomesteadError(400, "Invalid argument", `invalid resource path "${path}"`);
       }
-      const res = await batchGetRecords(coll, [path], { expand: expandStr });
+      const res = await batchGetRecords(collEndpoint, [path], { expand: expandStr });
       if (!res.results || res.results.length === 0) {
         throw new HomesteadError(404, "Not found", `${path} not found`);
       }
@@ -2142,23 +2199,25 @@ function buildClientCore({
   }
 
   async function createRecord(collection, body, opts = {}) {
+    const endpoint = resolveCollectionEndpoint(collection, opts && opts.parent);
+    const collKey = collectionKeyFromEndpoint(endpoint);
     const idParam = opts.id ? `?id=${encodeURIComponent(opts.id)}` : "";
     try {
-      const created = await request("POST", `${collection}${idParam}`, body);
+      const created = await request("POST", `${endpoint}${idParam}`, body);
       if (isOperation(created)) {
         const finalRes = await maybeWaitOperation(created, opts);
         if (!isOperation(finalRes) && offlineEnabled && offlineStore && finalRes && finalRes.path) {
-          await offlineStore.putRecord(collection, finalRes);
+          await offlineStore.putRecord(collKey, finalRes);
         }
         return finalRes;
       }
       if (offlineEnabled && offlineStore && created && created.path) {
-        await offlineStore.putRecord(collection, created);
+        await offlineStore.putRecord(collKey, created);
       }
       return created;
     } catch (err) {
       if (offlineEnabled && isNetworkError(err)) {
-        return await enqueueCreate(collection, body, opts);
+        return await enqueueCreate(endpoint, body, opts);
       }
       throw err;
     }
@@ -2200,7 +2259,8 @@ function buildClientCore({
     }
     try {
       const hdrs = opts && opts.etag ? { "if-match": opts.etag } : {};
-      const res = await request("DELETE", path, undefined, hdrs);
+      const forceQs = opts && opts.force ? "?force=true" : "";
+      const res = await request("DELETE", `${path}${forceQs}`, undefined, hdrs);
       if (isOperation(res)) {
         const finalRes = await maybeWaitOperation(res, opts);
         if (!isOperation(finalRes) && offlineEnabled && offlineStore) {
@@ -2347,12 +2407,14 @@ function buildClientCore({
       opts.filter !== undefined && opts.filter !== null
         ? exprText(typeof opts.filter === "function" ? opts.filter(cel.proxy()) : opts.filter).trim()
         : "";
+    const parentPrefix =
+      typeof opts.parent === "string" ? opts.parent.replace(/^\/+|\/+$/g, "") : "";
     const collectionList = Array.isArray(collection)
       ? collection.map((c) => String(c).trim()).filter(Boolean)
       : collection && collection !== "*"
         ? [String(collection).trim()]
         : [];
-    const observer = { collection, onChange };
+    const observer = { collection, parent: parentPrefix || undefined, onChange };
     watchObservers.add(observer);
 
     const sleep = (ms) => new Promise((resolve) => {
@@ -2369,6 +2431,12 @@ function buildClientCore({
     });
 
     const matches = (change) => {
+      if (parentPrefix && !parentPrefix.includes("-")) {
+        const p = (change && (change.parent || (change.record && change.record.parent))) || "";
+        if (p !== parentPrefix && !String(p).startsWith(`${parentPrefix}/`)) {
+          return false;
+        }
+      }
       if (collectionList.length === 0) return true;
       const coll =
         change && typeof change.collection === "string"
@@ -2434,6 +2502,7 @@ function buildClientCore({
           if (useSse) {
             const q = new URLSearchParams();
             if (collectionList.length > 0) q.set("collections", collectionList.join(","));
+            if (parentPrefix && !parentPrefix.includes("-")) q.set("parent", parentPrefix);
             if (filterStr) q.set("filter", filterStr);
             if (cursor !== null) q.set("since", cursor);
             const qs = q.toString();
@@ -2950,38 +3019,57 @@ function buildClientCore({
     return parts.length > 0 ? `?${parts.join("&")}` : "";
   };
 
-  const collectionHandle = (name) => ({
-    name,
-    list: (opts) => listRecords(name, opts),
-    listAll: (opts) => listAll(name, opts),
-    iterate: (opts) => iterateRecords(name, opts),
-    get: (pathOrId, opts) => getRecord(normalizeCollPath(name, pathOrId), opts),
-    batchGet: (paths, opts) => batchGetRecords(name, paths, opts),
-    create: (body, opts) => createRecord(name, body, opts),
-    update: (pathOrId, patch, opts) => updateRecord(normalizeCollPath(name, pathOrId), patch, opts),
-    mutate: (pathOrId, updater, opts) => mutateRecord(normalizeCollPath(name, pathOrId), updater, opts),
-    delete: (pathOrId, opts) => deleteRecord(normalizeCollPath(name, pathOrId), opts),
-    undelete: (pathOrId, opts) => undeleteRecord(normalizeCollPath(name, pathOrId), opts),
-    revisions: (pathOrId) => request("GET", `${normalizeCollPath(name, pathOrId)}/revisions`),
-    watch: (onChange, opts) => watch(name, onChange, opts),
-    action: async (actionName, idOrInput, maybeInput, maybeOpts) => {
-      const cleanAction = String(actionName || "").replace(/^:+/, "");
-      let path;
-      let input;
-      let opts;
-      if (typeof idOrInput === "string") {
-        path = `${normalizeCollPath(name, idOrInput)}:${encodeURIComponent(cleanAction)}`;
-        input = maybeInput && typeof maybeInput === "object" ? maybeInput : {};
-        opts = maybeOpts || {};
-      } else {
-        path = `${name}:${encodeURIComponent(cleanAction)}`;
-        input = idOrInput && typeof idOrInput === "object" ? idOrInput : {};
-        opts = maybeInput && typeof maybeInput === "object" ? maybeInput : {};
-      }
-      const res = await request("POST", path, input);
-      return isOperation(res) ? await maybeWaitOperation(res, opts) : res;
-    },
-  });
+  const collectionHandle = (name, handleOpts = {}) => {
+    const parent =
+      handleOpts && typeof handleOpts.parent === "string"
+        ? handleOpts.parent.replace(/^\/+|\/+$/g, "")
+        : undefined;
+    const endpoint = resolveCollectionEndpoint(name, parent);
+    const collKey = collectionKeyFromEndpoint(endpoint);
+    const withParent = (opts) => (parent ? { parent, ...(opts || {}) } : opts);
+    return {
+      name: collKey,
+      ...(parent ? { parent } : {}),
+      list: (opts) => listRecords(name, withParent(opts)),
+      listAll: (opts) => listAll(name, withParent(opts)),
+      iterate: (opts) => iterateRecords(name, withParent(opts)),
+      get: (pathOrId, opts) => getRecord(normalizeCollPath(endpoint, pathOrId), opts),
+      batchGet: (paths, opts) => batchGetRecords(name, paths, withParent(opts)),
+      create: (body, opts) => createRecord(name, body, withParent(opts)),
+      update: (pathOrId, patch, opts) => updateRecord(normalizeCollPath(endpoint, pathOrId), patch, opts),
+      mutate: (pathOrId, updater, opts) => mutateRecord(normalizeCollPath(endpoint, pathOrId), updater, opts),
+      delete: (pathOrId, opts) => deleteRecord(normalizeCollPath(endpoint, pathOrId), opts),
+      undelete: (pathOrId, opts) => undeleteRecord(normalizeCollPath(endpoint, pathOrId), opts),
+      revisions: (pathOrId) => request("GET", `${normalizeCollPath(endpoint, pathOrId)}/revisions`),
+      watch: (onChange, opts) => watch(collKey, onChange, withParent(opts)),
+      action: async (actionName, idOrInput, maybeInput, maybeOpts) => {
+        const cleanAction = String(actionName || "").replace(/^:+/, "");
+        let path;
+        let input;
+        let opts;
+        if (typeof idOrInput === "string") {
+          path = `${normalizeCollPath(endpoint, idOrInput)}:${encodeURIComponent(cleanAction)}`;
+          input = maybeInput && typeof maybeInput === "object" ? maybeInput : {};
+          opts = maybeOpts || {};
+        } else {
+          path = `${endpoint}:${encodeURIComponent(cleanAction)}`;
+          input = idOrInput && typeof idOrInput === "object" ? idOrInput : {};
+          opts = maybeInput && typeof maybeInput === "object" ? maybeInput : {};
+        }
+        const res = await request("POST", path, input);
+        return isOperation(res) ? await maybeWaitOperation(res, opts) : res;
+      },
+    };
+  };
+
+  const parentScope = (parentPath) => {
+    const clean = String(parentPath || "").replace(/^\/+|\/+$/g, "");
+    return {
+      parent: clean,
+      collection: (name) => collectionHandle(name, { parent: clean }),
+      child: (segment, id) => parentScope(`${clean}/${segment}/${id}`),
+    };
+  };
 
   const applyAuthToken = (res) => {
     if (res && typeof res.token === "string" && res.token && typeof setSessionToken === "function") {
@@ -3140,13 +3228,13 @@ function buildClientCore({
     types: () => cachedMetaRequest("types", "types"),
     schemas: {
       list: () => cachedMetaRequest("types", "types"),
-      get: (name) => request("GET", `types/${encodeURIComponent(name)}`),
+      get: (name) => request("GET", `types/${encodePathSegments(name)}`),
       create: async (spec, opts = {}) => maybeWaitOperation(await request("POST", "types", spec), opts),
       update: async (name, patch, opts = {}) =>
-        maybeWaitOperation(await request("PATCH", `types/${encodeURIComponent(name)}`, patch), opts),
+        maybeWaitOperation(await request("PATCH", `types/${encodePathSegments(name)}`, patch), opts),
       delete: async (name, opts = {}) =>
         maybeWaitOperation(
-          await request("DELETE", `types/${encodeURIComponent(name)}${opts && opts.force ? "?force=true" : ""}`),
+          await request("DELETE", `types/${encodePathSegments(name)}${opts && opts.force ? "?force=true" : ""}`),
           opts,
         ),
     },
@@ -3530,6 +3618,7 @@ function buildClientCore({
     openapi: () => request("GET", "openapi.json"),
     search: searchRecords,
     collection: collectionHandle,
+    parent: parentScope,
     // Polymorphic AEP-122 path shortcuts
     get: getRecord,
     update: updateRecord,

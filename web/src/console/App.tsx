@@ -194,10 +194,11 @@ function ConsoleRouter() {
   let m: RegExpMatchArray | null;
   if (path === "/" || path === "/admin" || path === "/data" || path === "/welcome" || path.startsWith("/welcome?")) {
     content = <DataExplorerView />;
-  } else if ((m = path.match(/^\/c\/([a-z_-]+)$/))) {
-    content = <CollectionView name={m[1]} />;
-  } else if ((m = path.match(/^\/r\/([a-z_-]+)\/([a-z0-9-]+)$/))) {
-    content = <RecordView name={m[1]} id={m[2]} />;
+  } else if ((m = path.match(/^\/c\/([a-z0-9_-]+(?:\/[a-z0-9_-]+)*)(?:\?(.*))?$/))) {
+    const qs = m[2] ? new URLSearchParams(m[2]) : null;
+    content = <CollectionView name={m[1]} parent={qs?.get("parent") || undefined} />;
+  } else if ((m = path.match(/^\/r\/([a-z0-9_-]+\/[a-z0-9-]+(?:\/[a-z0-9_-]+\/[a-z0-9-]+)*)$/))) {
+    content = <RecordView recordPath={m[1]} />;
   } else if (path === "/users" || path === "/people" || /^\/people\/([a-z0-9-]+)$/.test(path)) {
     content = <UsersAuthView />;
   } else if (path === "/tokens") {

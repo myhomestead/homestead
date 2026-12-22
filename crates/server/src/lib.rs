@@ -201,7 +201,7 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
         )
         .route("/v1/types", get(list_types).post(create_type))
         .route(
-            "/v1/types/{name}",
+            "/v1/types/{*name}",
             get(get_type).patch(update_type).delete(delete_type),
         )
         .route("/v1/types:typescript", get(list_types_typescript))
@@ -370,18 +370,12 @@ pub fn router_shared(hub: Arc<Hub>) -> Router {
             "/v1/users/{id}/passkeys/{pk}",
             delete(auth::delete_user_passkey),
         )
-        .route("/v1/{collection}", get(list).post(create))
         .route(
-            "/v1/{collection}/{id}",
-            get(get_one)
-                .patch(update)
-                .delete(delete_one)
-                .post(custom_method),
-        )
-        .route("/v1/{collection}/{id}/revisions", get(list_revisions))
-        .route(
-            "/v1/{collection}/{id}/grants",
-            get(permissions::list_record_grants),
+            "/v1/{*tail}",
+            get(dispatch_v1_get)
+                .post(dispatch_v1_post)
+                .patch(dispatch_v1_patch)
+                .delete(dispatch_v1_delete),
         )
         .fallback(console::fallback);
 
@@ -898,6 +892,7 @@ async fn get_type(
     Auth(_): Auth,
     Path(name): Path<String>,
 ) -> ApiResult {
+    let name = name.trim_matches('/').to_string();
     let coll = hub.store.collection(&name)?;
     let mut val =
         serde_json::to_value(&coll).map_err(|e| ApiError(Error::Internal(e.to_string())))?;
@@ -916,6 +911,7 @@ async fn update_type(
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult {
+    let name = name.trim_matches('/').to_string();
     let decision = hub.store.evaluate_schema_policy(&who, true);
     let body = parse_json(&body)?;
     let Some(obj) = body.as_object() else {
@@ -926,6 +922,23 @@ async fn update_type(
         if v != name {
             return Err(ApiError(Error::invalid(
                 "collection name in body must match URL path",
+            )));
+        }
+    }
+    if let Some(parent_val) = obj.get("parent") {
+        let req_parent = if parent_val.is_null() {
+            None
+        } else {
+            Some(
+                parent_val
+                    .as_str()
+                    .ok_or_else(|| ApiError(Error::invalid("parent must be a string or null")))?
+                    .to_string(),
+            )
+        };
+        if req_parent != merged.parent {
+            return Err(ApiError(Error::invalid(
+                "cannot change a collection's parent after creation",
             )));
         }
     }
@@ -994,6 +1007,7 @@ async fn delete_type(
     Path(name): Path<String>,
     Query(q): Query<DeleteTypeQuery>,
 ) -> ApiResult {
+    let name = name.trim_matches('/').to_string();
     let decision = hub.store.evaluate_schema_policy(&who, true);
     match decision {
         homestead_core::Decision::Allow => {
@@ -1039,157 +1053,482 @@ struct ListQuery {
     expand: Option<String>,
 }
 
-async fn list(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path(collection): Path<String>,
-    Query(q): Query<ListQuery>,
-    headers: HeaderMap,
-) -> ApiResult {
-    let schema_ver = schema_version(&headers)?;
-    let expand_specs = match q.expand.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => expand::parse_expand_str(raw)?,
-        _ => Vec::new(),
-    };
-    let result = ops::list_with_version(
-        &hub,
-        &who,
-        &collection,
-        ListParams {
-            max_page_size: q.max_page_size,
-            page_token: q.page_token,
-            filter: q.filter,
-            order_by: q.order_by,
-            show_deleted: q.show_deleted,
-            owners: None,
-            visibility: Default::default(),
-            search: q.search,
-            search_mode: q.search_mode,
-        },
-        schema_ver,
-    )?;
-    let results_json: Vec<Value> = result.results.iter().map(Resource::to_json).collect();
-    let mut body = json!({
-        "results": results_json,
-    });
-    if let Some(token) = result.next_page_token {
-        body["next_page_token"] = token.into();
-    }
-    if !expand_specs.is_empty() {
-        let roots = body["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let expanded = expand::resolve(&hub, &who, roots, &expand_specs, schema_ver);
-        expand::attach_to_envelope(&mut body, expanded);
-    }
-    Ok(Json(body).into_response())
-}
-
 #[derive(Deserialize, Default)]
 struct CreateQuery {
     id: Option<String>,
     expand: Option<String>,
 }
 
-/// `POST /v1/{collection}` creates a record, or runs a collection-level
-/// custom method such as `sessions:startPasskeySignIn`.
-async fn create(
+#[derive(Deserialize, Default)]
+struct DeleteRecordQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+fn clean_v1_tail(tail: &str) -> Result<Vec<&str>, ApiError> {
+    let trimmed = tail.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err(ApiError(Error::NotFound("not found".into())));
+    }
+    let segs: Vec<&str> = trimmed.split('/').collect();
+    if segs.iter().any(|s| s.is_empty()) {
+        return Err(ApiError(Error::invalid("path contains empty segment")));
+    }
+    Ok(segs)
+}
+
+/// Hierarchical `GET /v1/{*tail}` dispatcher:
+/// - `.../{collection}/{id}/revisions` -> revision history
+/// - `.../{collection}/{id}/grants` -> record grants
+/// - odd segments -> AEP-132 List (supports AEP-159 `-` wildcards)
+/// - even segments -> AEP-131 Get
+async fn dispatch_v1_get(
     State(hub): State<AppState>,
-    Path(collection): Path<String>,
+    Auth(who): Auth,
+    Path(tail): Path<String>,
+    Query(q): Query<ListQuery>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let segs = clean_v1_tail(&tail)?;
+    if segs.len() >= 3 && segs.len() % 2 == 1 {
+        let last = segs[segs.len() - 1];
+        if last == "revisions" {
+            let rec_path = segs[..segs.len() - 1].join("/");
+            let schema_ver = schema_version(&headers)?;
+            let revisions = ops::revisions_by_path_with_version(&hub, &who, &rec_path, schema_ver)?;
+            return Ok(Json(json!({ "results": revisions })).into_response());
+        }
+        if last == "grants" {
+            let rec_path = segs[..segs.len() - 1].join("/");
+            return permissions::list_record_grants_by_path(&hub, &who, &rec_path);
+        }
+    }
+
+    let trimmed = tail.trim_matches('/');
+    if segs.len() % 2 == 1 {
+        let parsed = homestead_core::paths::parse_collection_path(trimmed, true)?;
+        let schema_ver = schema_version(&headers)?;
+        let expand_specs = match q.expand.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => expand::parse_expand_str(raw)?,
+            _ => Vec::new(),
+        };
+        let parent_query = if parsed.parent.is_empty() && !parsed.has_wildcard {
+            None
+        } else {
+            Some(parsed.to_parent_query())
+        };
+        let result = ops::list_with_version(
+            &hub,
+            &who,
+            &parsed.collection,
+            ListParams {
+                parent: parent_query,
+                max_page_size: q.max_page_size,
+                page_token: q.page_token,
+                filter: q.filter,
+                order_by: q.order_by,
+                show_deleted: q.show_deleted,
+                owners: None,
+                visibility: Default::default(),
+                search: q.search,
+                search_mode: q.search_mode,
+            },
+            schema_ver,
+        )?;
+        let results_json: Vec<Value> = result.results.iter().map(Resource::to_json).collect();
+        let mut body = json!({
+            "results": results_json,
+        });
+        if let Some(token) = result.next_page_token {
+            body["next_page_token"] = token.into();
+        }
+        if !expand_specs.is_empty() {
+            let roots = body["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let expanded = expand::resolve(&hub, &who, roots, &expand_specs, schema_ver);
+            expand::attach_to_envelope(&mut body, expanded);
+        }
+        Ok(Json(body).into_response())
+    } else {
+        let parsed = homestead_core::paths::parse_resource_path(trimmed)?;
+        let schema_ver = schema_version(&headers)?;
+        Ok(resource_response(&ops::visible_by_path_with_version(
+            &hub,
+            &who,
+            &parsed.full_path(),
+            Access::Read,
+            schema_ver,
+        )?))
+    }
+}
+
+/// Hierarchical `POST /v1/{*tail}` dispatcher:
+/// - odd segments without `:` -> AEP-133 Create (top-level or nested)
+/// - odd segments with `:method` -> AEP-231 `:batchGet` or collection-level custom method/action
+/// - even segments with `:method` -> AEP-164 `:undelete`, user methods, or record-level custom action
+async fn dispatch_v1_post(
+    State(hub): State<AppState>,
+    Path(tail): Path<String>,
     Query(q): Query<CreateQuery>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult {
+    let segs = clean_v1_tail(&tail)?;
+    let trimmed = tail.trim_matches('/');
+    let last = *segs.last().expect("non-empty segments");
     let body = parse_json(&body)?;
-    if let Some((coll, method)) = collection.split_once(':') {
-        if method == "batchGet" {
-            return batch_get(&hub, &headers, coll, q.expand.as_deref(), body);
-        }
-        if let Some(local) = hub.extensions.find_local_action(
-            homestead_core::ActionScope::Collection,
-            Some(coll),
-            method,
-        ) {
-            let who = auth::require(&hub, &headers)?;
-            let actor = auth::actor_from_headers(&hub, &headers, &who)?;
-            return match library::invoke_local_action(&hub, &who, &actor, &local, None, body)
-                .await?
-            {
-                proposals::MutationOutcome::Immediate(val) => ok_json(val),
-                proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+
+    if segs.len() % 2 == 1 {
+        if let Some((last_seg, method)) = last.split_once(':') {
+            let coll_path_raw = if segs.len() == 1 {
+                last_seg.to_string()
+            } else {
+                format!("{}/{last_seg}", segs[..segs.len() - 1].join("/"))
             };
-        }
-        if let Ok(action) =
-            hub.store
-                .find_action(homestead_core::ActionScope::Collection, Some(coll), method)
-        {
-            let who = auth::require(&hub, &headers)?;
-            let actor = auth::actor_from_headers(&hub, &headers, &who)?;
-            return match actions_api::invoke_action(&hub, &who, &actor, &action, None, body).await?
-            {
-                proposals::MutationOutcome::Immediate(val) => ok_json(val),
-                proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
-            };
-        }
-        return auth::collection_method(&hub, &headers, coll, method, body);
-    }
-    let who = auth::require(&hub, &headers)?;
-    let _schema_ver = schema_version(&headers)?;
-    if collection == "users" {
-        let mut user_body = body;
-        let password = user_body
-            .as_object_mut()
-            .and_then(|o| o.remove("password"))
-            .and_then(|v| v.as_str().map(str::to_string));
-        let owner = user_body
-            .get("owner")
-            .and_then(Value::as_str)
-            .unwrap_or("household");
-        let decision = hub.store.evaluate_create_policy(
-            &who,
-            None,
-            "users",
-            "users",
-            owner,
-            &user_body,
-        )?;
-        match decision {
-            homestead_core::Decision::Allow => {
-                if password.is_some() && hub.store.actor_context(&who)?.is_agent {
-                    return Err(ApiError(Error::PermissionDenied(
-                        "agents cannot set user passwords".into(),
-                    )));
+            if method == "batchGet" {
+                let parsed = homestead_core::paths::parse_collection_path(&coll_path_raw, true)?;
+                return batch_get(&hub, &headers, &parsed, q.expand.as_deref(), body);
+            }
+            if segs.len() == 1 {
+                if let Some(local) = hub.extensions.find_local_action(
+                    homestead_core::ActionScope::Collection,
+                    Some(last_seg),
+                    method,
+                ) {
+                    let who = auth::require(&hub, &headers)?;
+                    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+                    return match library::invoke_local_action(
+                        &hub, &who, &actor, &local, None, body,
+                    )
+                    .await?
+                    {
+                        proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                        proposals::MutationOutcome::Pending(op) => {
+                            Ok(proposals::accepted_operation(&op))
+                        }
+                    };
                 }
-                let res = hub.store.create_user_admin(
-                    q.id.as_deref(),
-                    user_body,
-                    password.as_deref(),
-                    &who.path(),
-                )?;
-                return Ok(resource_response(&res));
+                if let Ok(action) = hub.store.find_action(
+                    homestead_core::ActionScope::Collection,
+                    Some(last_seg),
+                    method,
+                ) {
+                    let who = auth::require(&hub, &headers)?;
+                    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+                    return match actions_api::invoke_action(
+                        &hub, &who, &actor, &action, None, body,
+                    )
+                    .await?
+                    {
+                        proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                        proposals::MutationOutcome::Pending(op) => {
+                            Ok(proposals::accepted_operation(&op))
+                        }
+                    };
+                }
+                return auth::collection_method(&hub, &headers, last_seg, method, body);
             }
-            homestead_core::Decision::Deny { reason } => {
-                return Err(ApiError(Error::PermissionDenied(reason)));
+
+            let parsed = homestead_core::paths::parse_collection_path(&coll_path_raw, false)?;
+            let who = auth::require(&hub, &headers)?;
+            let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+            let mut action_body = body;
+            if !parsed.parent.is_empty() {
+                if let Some(obj) = action_body.as_object_mut() {
+                    obj.entry("parent".to_string())
+                        .or_insert_with(|| Value::String(parsed.parent.clone()));
+                }
             }
-            homestead_core::Decision::RequireProposal { reason } => {
-                return Err(ApiError(Error::PermissionDenied(reason)));
+            if let Some(local) = hub.extensions.find_local_action(
+                homestead_core::ActionScope::Collection,
+                Some(&parsed.collection),
+                method,
+            ) {
+                return match library::invoke_local_action(
+                    &hub,
+                    &who,
+                    &actor,
+                    &local,
+                    None,
+                    action_body,
+                )
+                .await?
+                {
+                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                    proposals::MutationOutcome::Pending(op) => {
+                        Ok(proposals::accepted_operation(&op))
+                    }
+                };
+            }
+            if let Ok(action) = hub.store.find_action(
+                homestead_core::ActionScope::Collection,
+                Some(&parsed.collection),
+                method,
+            ) {
+                return match actions_api::invoke_action(
+                    &hub,
+                    &who,
+                    &actor,
+                    &action,
+                    None,
+                    action_body,
+                )
+                .await?
+                {
+                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                    proposals::MutationOutcome::Pending(op) => {
+                        Ok(proposals::accepted_operation(&op))
+                    }
+                };
+            }
+            return Err(ApiError(Error::NotFound(format!(
+                "no method named \"{method}\""
+            ))));
+        }
+
+        // Standard AEP-133 Create
+        let parsed = homestead_core::paths::parse_collection_path(trimmed, false)?;
+        let who = auth::require(&hub, &headers)?;
+        let _schema_ver = schema_version(&headers)?;
+        if parsed.collection == "users" && parsed.parent.is_empty() {
+            let mut user_body = body;
+            let password = user_body
+                .as_object_mut()
+                .and_then(|o| o.remove("password"))
+                .and_then(|v| v.as_str().map(str::to_string));
+            let owner = user_body
+                .get("owner")
+                .and_then(Value::as_str)
+                .unwrap_or("household");
+            let decision = hub.store.evaluate_create_policy(
+                &who,
+                None,
+                "users",
+                "users",
+                owner,
+                &user_body,
+            )?;
+            match decision {
+                homestead_core::Decision::Allow => {
+                    if password.is_some() && hub.store.actor_context(&who)?.is_agent {
+                        return Err(ApiError(Error::PermissionDenied(
+                            "agents cannot set user passwords".into(),
+                        )));
+                    }
+                    let res = hub.store.create_user_admin(
+                        q.id.as_deref(),
+                        user_body,
+                        password.as_deref(),
+                        &who.path(),
+                    )?;
+                    return Ok(resource_response(&res));
+                }
+                homestead_core::Decision::Deny { reason } => {
+                    return Err(ApiError(Error::PermissionDenied(reason)));
+                }
+                homestead_core::Decision::RequireProposal { reason } => {
+                    return Err(ApiError(Error::PermissionDenied(reason)));
+                }
             }
         }
-    }
-    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
-    match ops::create_or_propose(&hub, &who, Some(&actor), &collection, q.id.as_deref(), body)
+        let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+        return match ops::create_in_parent_or_propose(
+            &hub,
+            &who,
+            Some(&actor),
+            &parsed.collection,
+            &parsed.parent,
+            q.id.as_deref(),
+            body,
+        )
         .await?
+        {
+            proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+            proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+        };
+    }
+
+    // Even segments: record-level custom method (`POST /v1/.../{id}:{method}`)
+    let Some((last_id, method)) = last.split_once(':') else {
+        return Err(ApiError(Error::invalid(format!(
+            "POST {trimmed} needs a method, such as {last}:undelete"
+        ))));
+    };
+    let record_path_raw = format!("{}/{last_id}", segs[..segs.len() - 1].join("/"));
+    let parsed = homestead_core::paths::parse_resource_path(&record_path_raw)?;
+    let canonical = parsed.full_path();
+    let who = auth::require(&hub, &headers)?;
+
+    match (parsed.collection.as_str(), parsed.parent.is_empty(), method) {
+        (_, _, "undelete") => {
+            let _schema_ver = schema_version(&headers)?;
+            match ops::undelete_by_path_or_propose(
+                &hub,
+                &who,
+                None,
+                &canonical,
+                if_match(&headers).as_deref(),
+            )? {
+                proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+                proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+            }
+        }
+        ("users", true, m) => match auth_v2::user_custom_method(&hub, &who, &parsed.id, m, &body) {
+            Some(res) => res,
+            None => Err(ApiError(Error::NotFound(format!(
+                "no method named \"{m}\""
+            )))),
+        },
+        (coll, is_top_level, other) => {
+            let rec_ref = if is_top_level {
+                parsed.id.as_str()
+            } else {
+                canonical.as_str()
+            };
+            if let Some(local) = hub.extensions.find_local_action(
+                homestead_core::ActionScope::Record,
+                Some(coll),
+                other,
+            ) {
+                let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+                return match library::invoke_local_action(
+                    &hub,
+                    &who,
+                    &actor,
+                    &local,
+                    Some(rec_ref),
+                    body,
+                )
+                .await?
+                {
+                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                    proposals::MutationOutcome::Pending(op) => {
+                        Ok(proposals::accepted_operation(&op))
+                    }
+                };
+            }
+            if let Ok(action) = hub.store.find_action(
+                homestead_core::ActionScope::Record,
+                Some(coll),
+                other,
+            ) {
+                let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+                return match actions_api::invoke_action(
+                    &hub,
+                    &who,
+                    &actor,
+                    &action,
+                    Some(rec_ref),
+                    body,
+                )
+                .await?
+                {
+                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
+                    proposals::MutationOutcome::Pending(op) => {
+                        Ok(proposals::accepted_operation(&op))
+                    }
+                };
+            }
+            Err(ApiError(Error::NotFound(format!(
+                "no method named \"{other}\""
+            ))))
+        }
+    }
+}
+
+async fn dispatch_v1_patch(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(tail): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult {
+    let segs = clean_v1_tail(&tail)?;
+    if !segs.len().is_multiple_of(2) {
+        return Err(ApiError(Error::invalid(
+            "PATCH requires a record resource path",
+        )));
+    }
+    let parsed = homestead_core::paths::parse_resource_path(tail.trim_matches('/'))?;
+    let canonical = parsed.full_path();
+    let _schema_ver = schema_version(&headers)?;
+    let patch = parse_json(&body)?;
+    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+    match ops::update_by_path_or_propose(
+        &hub,
+        &who,
+        Some(&actor),
+        &canonical,
+        patch,
+        if_match(&headers).as_deref(),
+    )
+    .await?
     {
-        proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
+        proposals::MutationOutcome::Immediate(res) => {
+            if parsed.collection == "users"
+                && parsed.parent.is_empty()
+                && res
+                    .data
+                    .get("disabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let _ = hub
+                    .store
+                    .revoke_principal_sessions(&res.path(), &who.path());
+            }
+            Ok(resource_response(&res))
+        }
+        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
+    }
+}
+
+async fn dispatch_v1_delete(
+    State(hub): State<AppState>,
+    Auth(who): Auth,
+    Path(tail): Path<String>,
+    Query(q): Query<DeleteRecordQuery>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let segs = clean_v1_tail(&tail)?;
+    if !segs.len().is_multiple_of(2) {
+        return Err(ApiError(Error::invalid(
+            "DELETE requires a record resource path",
+        )));
+    }
+    let parsed = homestead_core::paths::parse_resource_path(tail.trim_matches('/'))?;
+    let canonical = parsed.full_path();
+    let _schema_ver = schema_version(&headers)?;
+    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
+    match ops::delete_by_path_or_propose(
+        &hub,
+        &who,
+        Some(&actor),
+        &canonical,
+        if_match(&headers).as_deref(),
+        q.force,
+    )
+    .await?
+    {
+        proposals::MutationOutcome::Immediate(res) => {
+            if parsed.collection == "users" && parsed.parent.is_empty() {
+                let _ = hub
+                    .store
+                    .revoke_principal_sessions(&res.path(), &who.path());
+            }
+            Ok(resource_response(&res))
+        }
         proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
     }
 }
 
 const MAX_BATCH_GET: usize = 100;
 
-/// AEP-231 batch get: `POST /v1/{collection}:batchGet` with `{"paths": [...], "expand"?: ...}`.
+/// AEP-231 batch get: `POST /v1/{collection_path}:batchGet` with `{"paths": [...], "expand"?: ...}`.
+/// Supports nested collections and AEP-159 `-` wildcards in the URL prefix.
 fn batch_get(
     hub: &Hub,
     headers: &HeaderMap,
-    collection: &str,
+    parsed_coll: &homestead_core::paths::ParsedCollectionPath,
     query_expand: Option<&str>,
     body: Value,
 ) -> ApiResult {
@@ -1219,25 +1558,34 @@ fn batch_get(
             "batchGet supports at most {MAX_BATCH_GET} paths"
         ))));
     }
+    let parent_query = parsed_coll.to_parent_query();
     let mut results = Vec::with_capacity(paths.len());
     for entry in paths {
         let Some(raw) = entry.as_str() else {
             return Err(ApiError(Error::invalid("every path must be a string")));
         };
-        let id = if let Some((c, id)) = raw.split_once('/') {
-            if c != collection || id.is_empty() || id.contains('/') {
+        let full_path = if raw.contains('/') {
+            let p = homestead_core::paths::parse_resource_path(raw)?;
+            if p.collection != parsed_coll.collection || !parent_query.matches_parent(&p.parent) {
                 return Err(ApiError(Error::invalid(format!(
-                    "path \"{raw}\" does not belong to collection \"{collection}\""
+                    "path \"{raw}\" does not belong to collection \"{}\"",
+                    parsed_coll.collection
                 ))));
             }
-            id
+            p.full_path()
         } else {
             if raw.is_empty() {
                 return Err(ApiError(Error::invalid("path must not be empty")));
             }
-            raw
+            if parsed_coll.has_wildcard {
+                return Err(ApiError(Error::invalid(format!(
+                    "bare id \"{raw}\" cannot be used with wildcard batchGet; pass full resource path"
+                ))));
+            }
+            homestead_core::paths::join_resource_path(&parsed_coll.parent, &parsed_coll.segment, raw)
         };
-        let rec = ops::visible_with_version(hub, &who, collection, id, Access::Read, schema_ver)?;
+        let rec =
+            ops::visible_by_path_with_version(hub, &who, &full_path, Access::Read, schema_ver)?;
         results.push(rec.to_json());
     }
     let mut envelope = json!({ "results": results });
@@ -1359,188 +1707,4 @@ async fn delete_link(
         proposals::MutationOutcome::Immediate(deleted) => ok_json(deleted),
         proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
     }
-}
-
-async fn get_one(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path((collection, id)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> ApiResult {
-    let schema_ver = schema_version(&headers)?;
-    Ok(resource_response(&ops::visible_with_version(
-        &hub,
-        &who,
-        &collection,
-        &id,
-        Access::Read,
-        schema_ver,
-    )?))
-}
-
-async fn update(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path((collection, id)): Path<(String, String)>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    let _schema_ver = schema_version(&headers)?;
-    let patch = parse_json(&body)?;
-    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
-    match ops::update_or_propose(
-        &hub,
-        &who,
-        Some(&actor),
-        &collection,
-        &id,
-        patch,
-        if_match(&headers).as_deref(),
-    )
-    .await?
-    {
-        proposals::MutationOutcome::Immediate(res) => {
-            if collection == "users"
-                && res
-                    .data
-                    .get("disabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
-                let _ = hub
-                    .store
-                    .revoke_principal_sessions(&res.path(), &who.path());
-            }
-            Ok(resource_response(&res))
-        }
-        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
-    }
-}
-
-async fn delete_one(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path((collection, id)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> ApiResult {
-    let _schema_ver = schema_version(&headers)?;
-    let actor = auth::actor_from_headers(&hub, &headers, &who)?;
-    match ops::delete_or_propose(
-        &hub,
-        &who,
-        Some(&actor),
-        &collection,
-        &id,
-        if_match(&headers).as_deref(),
-    )
-    .await?
-    {
-        proposals::MutationOutcome::Immediate(res) => {
-            if collection == "users" {
-                let _ = hub
-                    .store
-                    .revoke_principal_sessions(&res.path(), &who.path());
-            }
-            Ok(resource_response(&res))
-        }
-        proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
-    }
-}
-
-/// Custom methods (AEP-136) arrive as `POST /v1/{collection}/{id}:{method}`.
-async fn custom_method(
-    State(hub): State<AppState>,
-    Path((collection, id_method)): Path<(String, String)>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> ApiResult {
-    let Some((id, method)) = id_method.split_once(':') else {
-        return Err(ApiError(Error::invalid(format!(
-            "POST {collection}/{id_method} needs a method, such as {id_method}:undelete"
-        ))));
-    };
-    let who = auth::require(&hub, &headers)?;
-    let body = parse_json(&body)?;
-    match (collection.as_str(), method) {
-        (_, "undelete") => {
-            let _schema_ver = schema_version(&headers)?;
-            match ops::undelete_or_propose(
-                &hub,
-                &who,
-                None,
-                &collection,
-                id,
-                if_match(&headers).as_deref(),
-            )? {
-                proposals::MutationOutcome::Immediate(res) => Ok(resource_response(&res)),
-                proposals::MutationOutcome::Pending(op) => Ok(proposals::accepted_operation(&op)),
-            }
-        }
-        ("users", m) => match auth_v2::user_custom_method(&hub, &who, id, m, &body) {
-            Some(res) => res,
-            None => Err(ApiError(Error::NotFound(format!(
-                "no method named \"{m}\""
-            )))),
-        },
-        (_, other) => {
-            if let Some(local) = hub.extensions.find_local_action(
-                homestead_core::ActionScope::Record,
-                Some(&collection),
-                other,
-            ) {
-                let actor = auth::actor_from_headers(&hub, &headers, &who)?;
-                return match library::invoke_local_action(
-                    &hub,
-                    &who,
-                    &actor,
-                    &local,
-                    Some(id),
-                    body,
-                )
-                .await?
-                {
-                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
-                    proposals::MutationOutcome::Pending(op) => {
-                        Ok(proposals::accepted_operation(&op))
-                    }
-                };
-            }
-            if let Ok(action) = hub.store.find_action(
-                homestead_core::ActionScope::Record,
-                Some(&collection),
-                other,
-            ) {
-                let actor = auth::actor_from_headers(&hub, &headers, &who)?;
-                return match actions_api::invoke_action(
-                    &hub,
-                    &who,
-                    &actor,
-                    &action,
-                    Some(id),
-                    body,
-                )
-                .await?
-                {
-                    proposals::MutationOutcome::Immediate(val) => ok_json(val),
-                    proposals::MutationOutcome::Pending(op) => {
-                        Ok(proposals::accepted_operation(&op))
-                    }
-                };
-            }
-            Err(ApiError(Error::NotFound(format!(
-                "no method named \"{other}\""
-            ))))
-        }
-    }
-}
-
-async fn list_revisions(
-    State(hub): State<AppState>,
-    Auth(who): Auth,
-    Path((collection, id)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> ApiResult {
-    let schema_ver = schema_version(&headers)?;
-    let revisions = ops::revisions_with_version(&hub, &who, &collection, &id, schema_ver)?;
-    Ok(Json(json!({ "results": revisions })).into_response())
 }

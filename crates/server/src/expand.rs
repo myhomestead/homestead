@@ -134,14 +134,6 @@ fn parse_expand_clauses(clauses: &[&str]) -> Result<Vec<ExpandSpec>> {
     Ok(specs)
 }
 
-fn split_candidate_path(raw: &str) -> Option<(&str, &str)> {
-    let (coll, id) = raw.split_once('/')?;
-    if coll.is_empty() || id.is_empty() || id.contains('/') {
-        return None;
-    }
-    Some((coll, id))
-}
-
 struct Resolver<'a> {
     hub: &'a Hub,
     who: &'a Principal,
@@ -162,22 +154,22 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_path(&mut self, raw_path: &str) -> Option<Value> {
-        let (coll, id) = split_candidate_path(raw_path)?;
-        let canonical = format!("{coll}/{id}");
+        let parsed = homestead_core::paths::parse_resource_path(raw_path).ok()?;
+        let canonical = parsed.full_path();
         if let Some(existing) = self.included.get(&canonical) {
             return Some(existing.clone());
         }
         if self.included.len() >= MAX_EXPAND_ITEMS || !self.attempted.insert(canonical.clone()) {
             return None;
         }
-        let resolved = if coll == "blobs" {
-            blobs::visible_blob(self.hub, self.who, id).and_then(|b| serde_json::to_value(b).ok())
+        let resolved = if parsed.collection == "blobs" && parsed.parent.is_empty() {
+            blobs::visible_blob(self.hub, self.who, &parsed.id)
+                .and_then(|b| serde_json::to_value(b).ok())
         } else {
-            ops::visible_with_version(
+            ops::visible_by_path_with_version(
                 self.hub,
                 self.who,
-                coll,
-                id,
+                &canonical,
                 Access::Read,
                 self.schema_ver,
             )

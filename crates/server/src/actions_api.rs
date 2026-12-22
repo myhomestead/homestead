@@ -236,7 +236,17 @@ pub async fn invoke_action(
             let rid = record_id
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| Error::invalid("record_id is required for record action"))?;
-            let rec = ops::visible(hub, who, coll, rid, Access::Read)?;
+            let full_path = if rid.contains('/') {
+                rid.to_string()
+            } else {
+                format!("{coll}/{rid}")
+            };
+            let rec = ops::visible_by_path(hub, who, &full_path, Access::Read)?;
+            if rec.collection != coll {
+                return Err(Error::invalid(format!(
+                    "record \"{full_path}\" does not belong to collection \"{coll}\""
+                )));
+            }
             Some(rec.to_json())
         }
         ActionScope::Collection | ActionScope::Global => None,
