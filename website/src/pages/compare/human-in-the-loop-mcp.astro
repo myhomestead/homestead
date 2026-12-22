@@ -1,0 +1,76 @@
+---
+import CompareLayout from '../../components/CompareLayout.astro';
+---
+
+<CompareLayout
+  title="Human-in-the-Loop MCP Server for Safe Agent Writes | Homestead"
+  description="Give Claude Code, Cursor, and custom AI agents a self-hosted MCP backend with tri-state CEL policies, 202 Accepted approval proposals, field redaction, and SSE wakeup."
+  headline="A human-in-the-loop MCP server built into your backend."
+  lead="Most MCP servers either lock agents into read-only mode or hand them full write access with a prayer. Homestead enforces tri-state approval policies on every MCP tool call, stages diffs for review, and wakes your agent over SSE the instant a human decides."
+  alternativeName="DIY MCP Wrapper"
+  summaryPoints={[
+    'Bypass-proof actor.is_agent enforcement across /mcp, REST, and SSE streams',
+    'Automatic AEP-151 Operations (202 Accepted) with zero-polling MCP resource wakeup',
+    'recheck_on_approval hooks re-validate policy ceilings right before an approved write commits',
+  ]}
+  rows={[
+    {
+      capability: 'Tool Exposure',
+      homestead: 'Every collection CRUD op, hybrid search, and registered Custom Action (action_*) is exposed automatically over /mcp.',
+      alternative: 'Hand-written MCP tool schemas that drift every time your database schema changes.',
+    },
+    {
+      capability: 'Approval Workflow',
+      homestead: 'Declarative require_proposal CEL rules stage proposals, render before/after diffs in Console, and block agent self-approval.',
+      alternative: 'Custom staging tables, Slack approval bots, and ad-hoc state machines per tool.',
+    },
+    {
+      capability: 'Waiting for Decisions',
+      homestead: 'Pending operations auto-subscribe the MCP session to homestead://operations/{id} and push notifications/resources/updated over SSE.',
+      alternative: 'Agents loop on sleep/poll tool calls, wasting context window and tokens.',
+    },
+    {
+      capability: 'Auth & Scoping',
+      homestead: 'OAuth 2.1 (PKCE + RFC 9728/8414/7591), RFC 8628 device flow, per-collection scopes (read, propose, write), and CEL token attenuation.',
+      alternative: 'Static bearer tokens with overly broad database credentials.',
+    },
+    {
+      capability: 'Sensitive Field Protection',
+      homestead: 'Per-field CEL read rules redact internal notes, tokens, and PII automatically before responses reach the model.',
+      alternative: 'Manual DTO filtering in every endpoint; easy to leak fields via filter queries or streams.',
+    },
+    {
+      capability: 'Post-Approval Side Effects',
+      homestead: 'Transactional outbox triggers outbound Pull Workers with invocation_id deduplication and automatic retries.',
+      alternative: 'Fragile fire-and-forget webhooks that double-charge or silently drop on transient 503 errors.',
+    },
+  ]}
+  chooseHomestead={[
+    'You want Claude Code, Cursor, ChatGPT, or Gemini operating on real structured business data safely.',
+    'You need verifiable proof of who proposed a change, who approved it, and what downstream worker ran.',
+    'You want approvals built into the database layer so an agent cannot bypass rules by calling REST directly.',
+  ]}
+  chooseAlternative={[
+    'Your MCP server only wraps a single stateless third-party read API with no persistent state or mutations.',
+    'You already maintain a dedicated approval orchestration platform and only need a thin protocol adapter.',
+  ]}
+  codeTitle="examples/expense-approval-agent"
+  codeBadge="Runnable 60s demo"
+  codeSnippet={`# 1. Build the single-binary server
+cargo build -p homestead --bin homestead
+
+# 2. Run the full MCP + redaction + proposal + Pull Worker demo
+node examples/expense-approval-agent/demo.mjs
+
+# Proves in one command:
+# - MCP list_records with internal_audit_note redacted
+# - $18 coffee categorized immediately (200 OK)
+# - $1,850 laptop held as Proposal (202 Accepted)
+# - Agent self-approval denied (403 Forbidden)
+# - Human approval -> recheck_on_approval -> deduplicated payout`}
+  relatedLinks={[
+    { href: '/compare/pocketbase/', label: 'Homestead vs. PocketBase for AI agents' },
+    { href: '/compare/supabase/', label: 'Homestead vs. Supabase for AI agents' },
+    { href: '/docs/agents/', label: 'Read the AI Agents & MCP guide' },
+  ]}
+/>

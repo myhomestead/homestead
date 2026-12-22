@@ -1,25 +1,43 @@
 ---
 ---
 <footer class="site-footer">
-  <div class="wrap footer-inner">
-    <div class="footer-left">
-      <a class="brand" href="/" aria-label="Homestead home">
-        <span class="brand-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-            <path d="M4.5 11.2 12 5l7.5 6.2V19a1.5 1.5 0 0 1-1.5 1.5h-4v-5a2 2 0 0 0-4 0v5H6A1.5 1.5 0 0 1 4.5 19v-7.8Z" fill="currentColor" />
-          </svg>
-        </span>
-        <span>Homestead</span>
-      </a>
-      <p class="footer-tagline">Open source, self-hosted Backend-as-a-Service built for apps and AI agents.</p>
-    </div>
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand-col">
+        <a class="brand" href="/" aria-label="Homestead home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <path d="M4.5 11.2 12 5l7.5 6.2V19a1.5 1.5 0 0 1-1.5 1.5h-4v-5a2 2 0 0 0-4 0v5H6A1.5 1.5 0 0 1 4.5 19v-7.8Z" fill="currentColor" />
+            </svg>
+          </span>
+          <span>Homestead</span>
+        </a>
+        <p class="footer-tagline">
+          Open source backend for apps and AI agents.
+        </p>
+      </div>
 
-    <div class="footer-links">
-      <a href="/docs/getting-started/">Documentation</a>
-      <a href="/docs/architecture/">Architecture</a>
-      <a href="/docs/agents/">MCP Guide</a>
-      <a href="/docs/access-and-proposals/">Proposals</a>
-      <a href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">GitHub</a>
+      <div class="footer-col">
+        <h4>Documentation</h4>
+        <a href="/docs/getting-started/">Getting Started</a>
+        <a href="/docs/agents/">AI Agents &amp; MCP</a>
+        <a href="/docs/access-and-proposals/">Access &amp; Proposals</a>
+        <a href="/docs/architecture/">Architecture</a>
+      </div>
+
+      <div class="footer-col">
+        <h4>Compare</h4>
+        <a href="/compare/pocketbase/">Homestead vs. PocketBase</a>
+        <a href="/compare/supabase/">Homestead vs. Supabase</a>
+        <a href="/compare/human-in-the-loop-mcp/">Human-in-the-Loop MCP</a>
+      </div>
+
+      <div class="footer-col">
+        <h4>Project</h4>
+        <a href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent" target="_blank" rel="noreferrer">Expense Agent Demo</a>
+        <a href="/docs/backups/">Backups &amp; Recovery</a>
+      </div>
     </div>
   </div>
 </footer>

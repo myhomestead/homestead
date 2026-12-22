@@ -1,0 +1,84 @@
+---
+import CompareLayout from '../../components/CompareLayout.astro';
+---
+
+<CompareLayout
+  title="Homestead vs PocketBase for AI Agents | Homestead"
+  description="Compare Homestead and PocketBase: both ship as a single binary on SQLite, while Homestead adds native MCP, tri-state CEL policies, human approvals, and Pull Workers for AI agents."
+  headline="Homestead vs. PocketBase for AI agents."
+  lead="Both Homestead and PocketBase give you a fast, single-binary SQLite backend you can self-host anywhere. Homestead is built specifically for workflows where AI agents and humans share the same data under strict approval guardrails."
+  alternativeName="PocketBase"
+  summaryPoints={[
+    'Single Rust binary + SQLite file, like PocketBase, with native Streamable HTTP MCP built in',
+    'Tri-state CEL policies (Allow, Require approval, Deny) instead of binary allow/deny API rules',
+    'Zero-polling MCP SSE wakeup and outbound Pull Workers with transactional outbox retries',
+  ]}
+  rows={[
+    {
+      capability: 'Deployment & Storage',
+      homestead: 'Single Rust binary backed by one SQLite database and encrypted deduplicated backups.',
+      alternative: 'Single Go binary backed by SQLite with embedded admin dashboard.',
+    },
+    {
+      capability: 'AI Agent Protocol (MCP)',
+      homestead: 'Built-in Streamable HTTP MCP server (/mcp) with OAuth 2.1, dynamic tools, and live SSE resource subscriptions.',
+      alternative: 'No native MCP server; requires custom middleware or external wrappers.',
+    },
+    {
+      capability: 'Authorization Model',
+      homestead: 'Tri-state Permissions v2 CEL: Allow, Require approval (202 Accepted), or Deny, plus per-field read redaction.',
+      alternative: 'Binary API rules per collection (allow or deny) without native proposal staging.',
+    },
+    {
+      capability: 'Human-in-the-Loop Approvals',
+      homestead: 'First-class Proposals, AEP-151 Operations, Review Inbox UI, recheck_on_approval hooks, and zero-polling SSE wakeup.',
+      alternative: 'Requires building custom staging collections, approval states, UI, and notification logic.',
+    },
+    {
+      capability: 'Agent Identity Enforcement',
+      homestead: 'Server-verified actor.is_agent enforced consistently across MCP, REST, SSE, and field redaction. Agents cannot self-approve.',
+      alternative: 'Standard user/superuser auth; no built-in distinction between human sessions and autonomous agents.',
+    },
+    {
+      capability: 'Hooks & Background Work',
+      homestead: 'Language-agnostic outbound Pull Workers (zero public ports), transactional outbox retries, and typed Custom Actions exposed to MCP.',
+      alternative: 'In-process Go or embedded JavaScript (JSVM) hooks inside the binary.',
+    },
+    {
+      capability: 'API & Schema Standards',
+      homestead: 'AEP-compliant REST API, live OpenAPI 3.1, CEL filtering, :batchGet, ?expand=, revisions, and hybrid FTS5 + semantic search.',
+      alternative: 'Custom REST API with filter syntax, realtime SSE, and Go/JS SDKs.',
+    },
+  ]}
+  chooseHomestead={[
+    'You are connecting Claude Code, Cursor, or custom AI agents directly to your application database.',
+    'You need routine agent writes to run automatically while risky mutations pause for human review.',
+    'You want per-field redaction (!actor.is_agent), token attenuation, and an end-to-end audit trail out of the box.',
+    'You want language-agnostic Pull Workers and typed Custom Actions exposed straight to MCP.',
+  ]}
+  chooseAlternative={[
+    'You are building a traditional web or mobile app with no AI agent workflows or approval queues.',
+    'You prefer extending your backend in Go or PocketBase embedded JS hooks.',
+    'You want a mature, long-running Go community ecosystem focused purely on classic BaaS CRUD.',
+  ]}
+  codeTitle="collections/expenses.policy.json"
+  codeBadge="Tri-state CEL · Homestead"
+  codeSnippet={`{
+  "read": {
+    "allow": "actor.is_human || actor.is_agent",
+    "fields": { "internal_audit_note": "!actor.is_agent" }
+  },
+  "update": {
+    "allow": "actor.is_human || actor.is_agent",
+    "require_proposal": "actor.is_agent && record.amount > 100"
+  },
+  "delete": {
+    "allow": "actor.is_human && 'groups/finance' in actor.groups"
+  }
+}`}
+  relatedLinks={[
+    { href: '/compare/supabase/', label: 'Homestead vs. Supabase for AI agents' },
+    { href: '/compare/human-in-the-loop-mcp/', label: 'Human-in-the-loop MCP server' },
+    { href: '/docs/access-and-proposals/', label: 'How tri-state proposals work' },
+  ]}
+/>

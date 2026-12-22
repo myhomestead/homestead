@@ -1,0 +1,179 @@
+---
+import '../styles/site.css';
+import SiteHeader from './SiteHeader.astro';
+import SiteFooter from './SiteFooter.astro';
+
+export interface CompareRow {
+  capability: string;
+  homestead: string;
+  alternative: string;
+}
+
+interface Props {
+  title: string;
+  description: string;
+  headline: string;
+  lead: string;
+  alternativeName: string;
+  summaryPoints: string[];
+  rows: CompareRow[];
+  chooseHomestead: string[];
+  chooseAlternative: string[];
+  codeTitle: string;
+  codeBadge: string;
+  codeSnippet: string;
+  relatedLinks: { href: string; label: string }[];
+}
+
+const {
+  title,
+  description,
+  headline,
+  lead,
+  alternativeName,
+  summaryPoints,
+  rows,
+  chooseHomestead,
+  chooseAlternative,
+  codeTitle,
+  codeBadge,
+  codeSnippet,
+  relatedLinks,
+} = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content={description} />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>{title}</title>
+</head>
+<body>
+  <SiteHeader />
+  <main>
+    <section class="compare-hero">
+      <div class="wrap">
+        <a class="compare-back" href="/">← Back to Homestead</a>
+        <div class="compare-hero-body">
+          <h1>{headline}</h1>
+          <p class="section-lead">{lead}</p>
+          <div class="compare-hero-actions">
+            <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Run Homestead locally →</a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">View on GitHub</a>
+          </div>
+        </div>
+
+        <div class="compare-summary-strip">
+          {summaryPoints.map((point) => (
+            <div class="compare-summary-item">
+              <svg class="icon-ok" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 6 9 17l-5-5" />
+              </svg>
+              <span>{point}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="section-block is-tinted">
+      <div class="wrap">
+        <div class="section-head-left">
+          <h2 class="section-title">Side-by-side comparison</h2>
+          <p class="section-lead">
+            Where the architectures align, and where Homestead adds agent-native guardrails out of the box.
+          </p>
+        </div>
+
+        <div class="compare-table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th class="col-homestead">Homestead</th>
+                <th>{alternativeName}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr>
+                  <td class="cell-cap">{row.capability}</td>
+                  <td class="cell-homestead">{row.homestead}</td>
+                  <td>{row.alternative}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-block">
+      <div class="wrap compare-decision-grid">
+        <article class="compare-card is-homestead">
+          <h3>Choose Homestead when</h3>
+          <ul class="compare-list">
+            {chooseHomestead.map((item) => (
+              <li>
+                <svg class="icon-ok" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20 6 9 17l-5-5" />
+                </svg>
+                <span>{item}</span>
+              </li>
+            ))}
+          </ul>
+        </article>
+
+        <article class="compare-card">
+          <h3>Choose {alternativeName} when</h3>
+          <ul class="compare-list">
+            {chooseAlternative.map((item) => (
+              <li>
+                <svg class="icon-muted" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M5 12h14" />
+                </svg>
+                <span>{item}</span>
+              </li>
+            ))}
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section class="section-block is-tinted">
+      <div class="wrap compare-proof-grid">
+        <div>
+          <h2 class="section-title">What this looks like in practice</h2>
+          <p class="section-lead">
+            Instead of stitching together separate staging tables, Slack webhooks, and polling loops, Homestead enforces agent identity and human review directly on your collections.
+          </p>
+          <div class="compare-related">
+            <div class="compare-related-label">More comparisons &amp; guides</div>
+            <div class="compare-related-links">
+              {relatedLinks.map((link) => (
+                <a href={link.href}>{link.label} →</a>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div class="policy-code-card">
+          <div class="code-card-bar">
+            <span>{codeTitle}</span>
+            <span class="code-card-badge">{codeBadge}</span>
+          </div>
+          <pre><code>{codeSnippet}</code></pre>
+          <div class="code-card-foot">
+            <span>Try the runnable expense-approval agent demo in 60 seconds.</span>
+            <a href="/docs/getting-started/">Quickstart →</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <SiteFooter />
+</body>
+</html>
