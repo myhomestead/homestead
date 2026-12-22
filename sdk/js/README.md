@@ -7,7 +7,7 @@ and the runnable [`examples/expense-approval-agent/`](../../examples/expense-app
 ## 1. Client (`createClient`)
 
 ```ts
-import { createClient } from "@homestead2/sdk";
+import { createClient } from "@myhomestead/sdk";
 import type { CollectionRecordMap } from "./homestead.d.ts"; // from `homestead typegen`
 
 // Token mode (scripts, Node/Bun, server-side, agents, local dev)

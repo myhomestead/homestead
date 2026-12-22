@@ -122,7 +122,7 @@ app has `ai:use` (and `ai:vision` + `blobs:read` when passing `blobs`):
 ### C. App Pages (HTTP + Streaming via Web SDK)
 - **`GET /v1/ai/capabilities`** — returns `{ available, tiers, local_only, remaining_today }`.
 - **`POST /v1/ai:generate`** — request body matches `homestead.ai.generate(...)`, plus optional `"stream": true` for Server-Sent Events (`delta`, `done`, `error`).
-- **Client SDK (`@homestead2/sdk`):**
+- **Client SDK (`@myhomestead/sdk`):**
   - `hs.ai.available()` / `hs.ai.capabilities()`
   - `hs.ai.generate(req)`
   - `hs.ai.stream(req, onDelta?, opts?)`

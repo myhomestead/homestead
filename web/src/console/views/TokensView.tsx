@@ -496,7 +496,7 @@ export function TokensView() {
                 </Button>
               </div>
               <pre className="overflow-x-auto rounded-lg bg-muted p-3 font-mono text-[11px] leading-relaxed text-foreground">
-{`import { createClient } from "@homestead2/sdk";
+{`import { createClient } from "@myhomestead/sdk";
 
 const client = createClient({
   url: "${origin}",

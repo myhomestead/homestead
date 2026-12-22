@@ -1,7 +1,29 @@
 {
-  "name": "@homestead2/sdk",
+  "name": "@myhomestead/sdk",
   "version": "0.1.0",
   "description": "AEP-native offline-first JavaScript/TypeScript Client SDK for Homestead",
+  "license": "MIT",
+  "homepage": "https://myhomestead.dev/docs/aep-client-sdk/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/myhomestead/homestead.git",
+    "directory": "sdk/js"
+  },
+  "bugs": {
+    "url": "https://github.com/myhomestead/homestead/issues"
+  },
+  "keywords": [
+    "homestead",
+    "baas",
+    "aep",
+    "mcp",
+    "ai-agents",
+    "sqlite",
+    "sdk"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./homestead.js",
   "types": "./homestead.d.ts",

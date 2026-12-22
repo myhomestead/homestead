@@ -3,14 +3,20 @@ name = "homestead"
 description = "Homestead: single-binary AI-native AEP backend with Data UI, OpenAPI 3.1, Client SDK, MCP server, hooks, actions, and local-first AI"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["baas", "mcp", "sqlite", "ai-agents", "cli"]
+categories = ["command-line-utilities", "web-programming::http-server"]
 
 [[bin]]
 name = "homestead"
 path = "src/main.rs"
 
 [dependencies]
-homestead-core = { path = "../core" }
-homestead-server = { path = "../server" }
+homestead-core = { version = "0.1.0", path = "../core" }
+homestead-server = { version = "0.1.0", path = "../server" }
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

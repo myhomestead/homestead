@@ -76,7 +76,7 @@ stays the same.
 ## Change feed & offline sync
 
 `GET /v1/changes` (and `GET /v1/changes:stream` for SSE) is a feed of changes since a cursor, filtered to what the
-caller may see. `@homestead2/sdk` uses it for live updates and
+caller may see. `@myhomestead/sdk` uses it for live updates and
 reconnecting offline edits. See [`docs/aep-client-sdk.md`](aep-client-sdk.md).
 
 ## The access log

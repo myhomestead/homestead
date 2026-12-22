@@ -165,7 +165,7 @@ function ConnectionCard({
         <div className="flex flex-wrap gap-1.5">
           {activeGrants.length === 0 ? (
             <span className="text-xs text-muted-foreground">
-              Sandbox/builder only — no live household collection access granted.
+              Schema tools only — no collection data access granted.
             </span>
           ) : (
             activeGrants.map(({ c, lvl }) => (
@@ -189,7 +189,7 @@ function ConnectionCard({
                 checked={includeBuilder}
                 onCheckedChange={(v) => setIncludeBuilder(Boolean(v))}
               />
-              <span>App builder &amp; schema tools</span>
+              <span>Schema &amp; discovery tools</span>
             </label>
             <label className="flex items-center gap-2 text-xs">
               <Checkbox checked={blobsRead} onCheckedChange={(v) => setBlobsRead(Boolean(v))} />
@@ -231,20 +231,14 @@ function ConnectionCard({
 export function AiAgentsView({ query }: { query?: string }) {
   const { homestead, types } = useHomestead();
   const params = new URLSearchParams(query || "");
-  const routeMode = params.get("mode") || "";
-  const routeApp = params.get("app") || "";
-  const routeSource = params.get("source") || "installed";
-  const routePrompt = params.get("prompt") || "";
   const routeTab = params.get("tab") || "";
-  const hasBuildContext = Boolean(routeMode || routeApp || routePrompt || routeTab === "build");
+  const hasSdkContext = routeTab === "sdk" || routeTab === "build" || routeTab === "backend";
 
-  const [activeTab, setActiveTab] = useState(hasBuildContext ? "backend" : "assistants");
+  const [activeTab, setActiveTab] = useState(hasSdkContext ? "backend" : "assistants");
   const [loading, setLoading] = useState(true);
   const [connections, setConnections] = useState<any[]>([]);
   const [aiSettings, setAiSettings] = useState<any>(null);
   const [detected, setDetected] = useState<any[]>([]);
-  const [backendKit, setBackendKit] = useState<any>(null);
-  const [targetApp, setTargetApp] = useState<any>(null);
 
   // In-app AI form state
   const [aiMode, setAiMode] = useState("off");
@@ -256,22 +250,18 @@ export function AiAgentsView({ query }: { query?: string }) {
   const [savingAi, setSavingAi] = useState(false);
 
   useEffect(() => {
-    if (hasBuildContext) {
+    if (hasSdkContext) {
       setActiveTab("backend");
     }
-  }, [hasBuildContext, routeApp, routeMode]);
+  }, [hasSdkContext]);
 
   const load = useCallback(async () => {
-    const [conns, aiRes, modelsRes, appRes] = await Promise.all([
+    const [conns, aiRes, modelsRes] = await Promise.all([
       api<{ results?: any[] }>("GET", "agent-connections").catch(() => ({ results: [] })),
       api<any>("GET", "homestead/ai-settings").catch(() => null),
       api<any>("GET", "homestead/ai-models").catch(() => ({ providers: [] })),
-      routeApp && routeSource !== "registry"
-        ? api<any>("GET", `apps/${encodeURIComponent(routeApp)}`).catch(() => null)
-        : Promise.resolve(null),
     ]);
     setConnections(conns.results || []);
-    setTargetApp(appRes);
     if (aiRes) {
       setAiSettings(aiRes);
       setAiMode(aiRes.mode || "off");
@@ -281,9 +271,8 @@ export function AiAgentsView({ query }: { query?: string }) {
       setVisionModel(aiRes.tiers?.vision?.model || "");
     }
     setDetected(modelsRes?.providers || []);
-    setBackendKit(null);
     setLoading(false);
-  }, [routeApp, routeSource]);
+  }, []);
 
   useEffect(() => {
     load();
@@ -346,25 +335,24 @@ export function AiAgentsView({ query }: { query?: string }) {
     );
   }
 
-  const contextualPrompt = routeApp
-    ? [
-        routePrompt
-          ? routePrompt
-          : routeMode === "remix"
-            ? `Remix the Homestead app "${routeApp}" (${routeSource === "registry" ? "from the Homestead registry" : "currently installed on my Homestead"}) into a customized version for my household.`
-            : `Customize the installed Homestead app "${routeApp}" on my Homestead.`,
-        "",
-        `Use the connected Homestead MCP server (${mcpUrl}):`,
-        routeSource === "registry"
-          ? `1. Call get_registry_app_files(id: "${routeApp}") and read_docs(topic: "guide").`
-          : `1. Call get_app_files(id: "${routeApp}") and read_docs(topic: "guide").`,
-        "2. Create an isolated sandbox with create_sandbox(), install your changes with sandbox_install() / sandbox_patch_files(), and verify every page with sandbox_preview() and API/hook flow with sandbox_call().",
-        "3. Run validate_app() and make sure there are zero security warnings before I deploy.",
-        targetApp?.disk_path
-          ? `4. Or edit files directly in ${targetApp.disk_path} — Homestead compiles .tsx/.ts live on refresh.`
-          : `4. Or work locally with the CLI: homestead pull ${routeApp} && cd ${routeApp} && homestead dev`,
-      ].join("\n")
-    : backendKit?.prompt || "";
+  const sampleCollection = collectionNames.find((c) => c !== "users") || "tasks";
+  const cliSnippet = [
+    `homestead login --hub ${origin}`,
+    `homestead typegen --out src/homestead.d.ts`,
+    `homestead openapi --out openapi.json`,
+    `homestead mcp`,
+  ].join("\n");
+  const sdkSnippet = [
+    `import { createClient } from "@myhomestead/sdk";`,
+    ``,
+    `const hs = createClient({`,
+    `  url: "${origin}",`,
+    `  token: process.env.HOMESTEAD_TOKEN,`,
+    `});`,
+    ``,
+    `const list = await hs.collection("${sampleCollection}").list({ maxPageSize: 25 });`,
+    `const stop = hs.collection("${sampleCollection}").watch((ev) => console.log(ev.op, ev.record));`,
+  ].join("\n");
 
   return (
     <div className="space-y-6">
@@ -381,7 +369,7 @@ export function AiAgentsView({ query }: { query?: string }) {
           </TabsTrigger>
           <TabsTrigger value="backend" className="gap-1.5">
             <Code2 className="size-3.5" />
-            Build &amp; Remix
+            SDK &amp; CLI
           </TabsTrigger>
           <TabsTrigger value="in-app" className="gap-1.5">
             <Cpu className="size-3.5" />
@@ -461,122 +449,60 @@ export function AiAgentsView({ query }: { query?: string }) {
           </div>
         </TabsContent>
 
-        {/* Tab 2: Build & Remix Kit */}
+        {/* Tab 2: SDK & CLI */}
         <TabsContent value="backend" className="space-y-4">
-          {routeApp && (
-            <Card className="border-primary/35 bg-accent/25">
-              <CardHeader className="pb-3">
-                <CardTitle className="text-base">
-                  {routeMode === "remix" ? `Remix "${routeApp}"` : `Customize "${routeApp}"`}
-                </CardTitle>
-                <CardDescription>
-                  Edit the app, test a local copy, or use the prompt with your assistant.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                {targetApp?.disk_path && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-medium text-muted-foreground">
-                        Live on-disk folder (edits compile automatically on refresh)
-                      </div>
-                      <code className="block truncate font-mono text-xs text-foreground">
-                        {targetApp.disk_path}
-                      </code>
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => copyText(targetApp.disk_path, "App folder path copied")}
-                    >
-                      <Copy className="mr-1.5 size-3.5" />
-                      Copy path
-                    </Button>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    type="button"
-                    onClick={() => copyText(contextualPrompt, `Copied prompt for ${routeApp}`)}
-                  >
-                    <Copy className="mr-1.5 size-4" />
-                    Copy {routeMode === "remix" ? "Remix" : "Customize"} Prompt
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() =>
-                      copyText(
-                        `homestead pull ${routeApp} && cd ${routeApp} && homestead dev`,
-                        "CLI command copied",
-                      )
-                    }
-                  >
-                    <Copy className="mr-1.5 size-3.5" />
-                    Copy CLI pull &amp; dev
-                  </Button>
-                </div>
-
-                <pre className="max-h-56 overflow-auto rounded-lg border border-border bg-card/80 p-3 font-mono text-xs whitespace-pre-wrap text-muted-foreground">
-                  {contextualPrompt}
-                </pre>
-              </CardContent>
-            </Card>
-          )}
-
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Build on Homestead as Your Personal Backend</CardTitle>
+              <CardTitle className="text-base">Client SDK, OpenAPI &amp; CLI</CardTitle>
               <CardDescription>
-                Use your schema with an assistant or scaffold an app from the terminal.
+                Generate live TypeScript types, inspect the OpenAPI 3.1 schema, or connect external apps and Pull Workers.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  onClick={() =>
-                    copyText(backendKit?.prompt || "", "Backend prompt copied — paste into your AI IDE")
-                  }
-                  disabled={!backendKit?.prompt}
-                >
-                  <Copy className="mr-1.5 size-4" />
-                  Copy Backend Prompt
+                <Button asChild variant="outline">
+                  <a href="/v1/openapi.json" target="_blank" rel="noreferrer">
+                    <ExternalLink className="mr-1.5 size-4" />
+                    Open live OpenAPI 3.1
+                  </a>
                 </Button>
                 <Button asChild variant="outline">
-                  <a
-                    href={backendKit?.typescript_url || "/_homestead/homestead.d.ts"}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
+                  <a href="/v1/types:typescript" target="_blank" rel="noreferrer">
                     <ExternalLink className="mr-1.5 size-4" />
                     Open live homestead.d.ts
                   </a>
                 </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => copyText(cliSnippet, "CLI commands copied")}
+                >
+                  <Copy className="mr-1.5 size-4" />
+                  Copy CLI commands
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => copyText(sdkSnippet, "SDK snippet copied")}
+                >
+                  <Copy className="mr-1.5 size-4" />
+                  Copy SDK snippet
+                </Button>
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs text-muted-foreground">
-                  Zero-build React + TypeScript CLI loop (compiled in Rust — no Node or Vite needed)
-                </Label>
+                <Label className="text-xs text-muted-foreground">CLI setup &amp; codegen</Label>
                 <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs text-foreground">
-{`homestead login --hub ${origin}
-homestead new my-app --template react
-cd my-app && homestead dev   # live isolated sandbox with sample data
-homestead deploy`}
+                  {cliSnippet}
                 </pre>
               </div>
 
-              {backendKit?.prompt && (
-                <div className="space-y-1.5">
-                  <Label className="text-xs text-muted-foreground">Live schema prompt preview</Label>
-                  <pre className="max-h-72 overflow-auto rounded-lg border border-border bg-muted/30 p-3 font-mono text-xs whitespace-pre-wrap text-muted-foreground">
-                    {backendKit.prompt}
-                  </pre>
-                </div>
-              )}
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">JavaScript / TypeScript SDK</Label>
+                <pre className="overflow-x-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-xs text-foreground">
+                  {sdkSnippet}
+                </pre>
+              </div>
             </CardContent>
           </Card>
         </TabsContent>

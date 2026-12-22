@@ -317,10 +317,11 @@ pub(crate) fn eval_list_row_read_conn(
                 let role_ok = actor.role.as_deref() != Some("guest");
                 let owner_ok = admin_unrestricted
                     || owners_match(&rec.owner, &actor.principal, &actor.groups);
-                if !(role_ok && owner_ok) && !has_grant_read {
+                let baseline_ok = role_ok && owner_ok;
+                if !baseline_ok && !has_grant_read {
                     return Ok((false, None));
                 }
-                allowed_without_grant = role_ok && owner_ok;
+                allowed_without_grant = baseline_ok;
             } else {
                 // Check if owner/policy granted access independently of a field-scoped grant.
                 allowed_without_grant =
@@ -330,19 +331,21 @@ pub(crate) fn eval_list_row_read_conn(
             let role_ok = actor.role.as_deref() != Some("guest");
             let owner_ok = admin_unrestricted
                 || owners_match(&rec.owner, &actor.principal, &actor.groups);
-            if !(role_ok && owner_ok) && !has_grant_read {
+            let baseline_ok = role_ok && owner_ok;
+            if !baseline_ok && !has_grant_read {
                 return Ok((false, None));
             }
-            allowed_without_grant = role_ok && owner_ok;
+            allowed_without_grant = baseline_ok;
         }
     } else {
         let role_ok = actor.role.as_deref() != Some("guest");
         let owner_ok =
             admin_unrestricted || owners_match(&rec.owner, &actor.principal, &actor.groups);
-        if !(role_ok && owner_ok) && !has_grant_read {
+        let baseline_ok = role_ok && owner_ok;
+        if !baseline_ok && !has_grant_read {
             return Ok((false, None));
         }
-        allowed_without_grant = role_ok && owner_ok;
+        allowed_without_grant = baseline_ok;
     }
 
     let restricted_fields = if !allowed_without_grant {
@@ -1446,9 +1449,9 @@ impl Store {
             }
         }
         if !has_explicit_row_gate {
-            let role_ok = baseline_role_allows(who, target_collection, RecordVerb::Read);
-            let owner_ok = baseline_owner_visible(who, actor, owner);
-            if !(role_ok && owner_ok) && !has_grant_read {
+            let baseline_ok = baseline_role_allows(who, target_collection, RecordVerb::Read)
+                && baseline_owner_visible(who, actor, owner);
+            if !baseline_ok && !has_grant_read {
                 return Ok(false);
             }
         }

@@ -48,9 +48,9 @@ cp "$PLIST_SRC" "$APP_DIR/Contents/Info.plist"
 
 if command -v codesign >/dev/null 2>&1; then
   if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
-    codesign --force --deep --sign - --identifier dev.myhomestead.homestead2 "$APP_DIR"
+    codesign --force --deep --sign - --identifier dev.myhomestead.homestead "$APP_DIR"
   else
-    codesign --force --deep --options runtime --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+    codesign --force --deep --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_DIR"
   fi
 fi
 

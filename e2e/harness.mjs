@@ -1,4 +1,4 @@
-// Opaque-Box E2E Test Harness for homestead2 (Node.js v22 ESM, zero external deps).
+// Opaque-Box E2E Test Harness for Homestead (Node.js v22 ESM, zero external deps).
 // Interacts with homestead-hub, homestead CLI, Web SDK, Registry, and mDNS strictly
 // via documented external protocols, binaries, and files.
 

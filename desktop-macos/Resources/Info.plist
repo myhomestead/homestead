@@ -9,7 +9,7 @@
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.myhomestead.homestead2</string>
+  <string>dev.myhomestead.homestead</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -27,7 +27,7 @@
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Homestead listens on your home Wi-Fi so your family's phones can connect.</string>
+  <string>Homestead listens on your local network so your devices, apps, and AI agents can connect.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

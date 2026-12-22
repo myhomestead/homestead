@@ -5,7 +5,7 @@
     {
       "name": "homestead",
       "source": "./integrations/claude-code",
-      "description": "Build and change apps for your family's Homestead"
+      "description": "Connect Claude Code to your Homestead backend over MCP for schemas, queries, proposals, hooks, and actions"
     }
   ]
 }

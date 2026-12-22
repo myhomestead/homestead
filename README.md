@@ -10,7 +10,7 @@ Homestead gives you a complete, single-binary Backend-as-a-Service (BaaS) backed
 - **Agent-native by default (MCP + Proposals + Attenuation):** Connect Claude Code, Cursor, or any MCP client to `/mcp` with Streamable HTTP + SSE resource subscriptions (`homestead://collections/*`, `homestead://records/*`, `homestead://operations/*`). Tri-state CEL policies return `allow`, `deny`, or `require_proposal` (returning HTTP `202` with an AEP-151 Operation until a human approves).
 - **Auth v2 & Granular Permissions v2:** Isolated `superusers` table, built-in `users` auth collection, email+password, WebAuthn passkeys, external OAuth2/OIDC providers, RFC 8628 device authorization for CLI/agents, nested `groups`, `grants`, per-field redaction, token attenuation, and `POST /v1/policies:explain`.
 - **Language-agnostic Hooks & Custom Actions:** Run `before_*` / `after_*` lifecycle hooks and sync/async typed Custom Actions in any language via outbound Pull Workers (zero public ports needed) or signed HTTP webhooks, backed by a transactional outbox and dead-letter replay.
-- **Embeddable Rust Library + TypeScript/JS SDK:** Embed Homestead directly inside a Rust server via `homestead-server`'s `Homestead::builder` / `HomesteadHandle` API, or use `@homestead2/sdk` (`createClient`, offline sync, SSE `watch()`, Pull Worker runner, and live `homestead typegen`).
+- **Embeddable Rust Library + TypeScript/JS SDK:** Embed Homestead directly inside a Rust server via `homestead-server`'s `Homestead::builder` / `HomesteadHandle` API, or use `@myhomestead/sdk` (`createClient`, offline sync, SSE `watch()`, Pull Worker runner, and live `homestead typegen`).
 - **Thin macOS runner & standard HTTP deployment:** Run `homestead serve` from the CLI or via the lightweight SwiftUI macOS menu-bar app ([`desktop-macos/`](desktop-macos/README.md)), and put it behind any reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) with `--origin https://your-domain`.
 
 ---
@@ -85,7 +85,7 @@ See [`examples/expense-approval-agent/`](examples/expense-approval-agent/README.
 | `crates/homestead` | `homestead`: single-binary server & CLI (`serve`, `superuser`, `login`, `collections`, `query`, `search`, `typegen`, `openapi`, `token`, `worker`, `hook`, `action`, `invocation`, `mcp`, `backup`) |
 | `examples/expense-approval-agent` | Runnable flagship end-to-end example (repeatable setup, MCP reads, proposals, approval recheck, retry-safe Pull Worker, activity trail) |
 | `desktop-macos` | Thin SwiftUI macOS menu-bar runner supervising `homestead serve` ([`desktop-macos/README.md`](desktop-macos/README.md)) |
-| `sdk/js` | `@homestead2/sdk`: JavaScript/TypeScript AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
+| `sdk/js` | `@myhomestead/sdk`: JavaScript/TypeScript AEP client SDK with offline cache, SSE `watch()`, Auth v2, and Pull Worker runner |
 | `web` | React + Vite + Tailwind v4 source for the embedded Console UI (`crates/server/console/`) |
 | `integrations/claude-code` | Claude Code plugin & MCP configuration for Homestead |
 

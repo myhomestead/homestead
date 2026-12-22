@@ -325,7 +325,7 @@ CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, stat
 
 ## 6. Client SDK, MCP, and Data UI Integration
 
-### 6.1 JS/TS Client SDK (`@homestead2/sdk`)
+### 6.1 JS/TS Client SDK (`@myhomestead/sdk`)
 - **Option B (`202` returns `Operation` directly):**
   - `hs.isOperation(val)` TypeScript type guard (`val && typeof val.path === "string" && val.path.startsWith("operations/") && typeof val.done === "boolean"`).
   - Standard mutations (`create`, `update`, `delete`, `undelete`, `links.create/delete`, `schemas.create/update/delete`, `blobs.delete`) return `T | Operation<T>` — and accept optional `{ wait?: boolean, timeoutMs?: number, signal?: AbortSignal }` to automatically await `hs.operations.wait(op.path)` and unwrap `op.response`!

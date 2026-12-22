@@ -121,7 +121,7 @@ cp "$PLIST_SRC" "$APP_DIR/Contents/Info.plist"
 # Ad-hoc sign with stable identifier so macOS TCC permissions don't churn across rebuilds
 if command -v codesign >/dev/null 2>&1; then
   if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
-    codesign --force --deep --sign - --identifier dev.myhomestead.homestead2 "$APP_DIR" >/dev/null 2>&1
+    codesign --force --deep --sign - --identifier dev.myhomestead.homestead "$APP_DIR" >/dev/null 2>&1
   else
     codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_DIR" >/dev/null 2>&1
   fi

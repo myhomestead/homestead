@@ -1,8 +1,14 @@
 [package]
 name = "homestead-core"
-description = "Homestead2 core: the family data store, schema registry and filters"
+description = "Homestead core: SQLite data store, dynamic AEP schemas, CEL permissions, Auth v2, proposals, hooks, and encrypted backups"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["sqlite", "baas", "aep", "permissions", "ai-agents"]
+categories = ["database", "web-programming"]
 
 [dependencies]
 serde.workspace = true

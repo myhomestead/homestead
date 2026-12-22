@@ -1,9 +1,9 @@
 ---
 name: homestead-handlers-and-ai
-description: Configures Homestead lifecycle hooks, typed custom actions, language-agnostic Pull Workers, cross-collection links, blob inspection, and brokered hs.ai calls via @homestead2/sdk or the homestead CLI.
+description: Configures Homestead lifecycle hooks, typed custom actions, language-agnostic Pull Workers, cross-collection links, blob inspection, and brokered hs.ai calls via @myhomestead/sdk or the homestead CLI.
 ---
 
-Homestead provides language-agnostic **Lifecycle Hooks & Custom Actions** (via Pull Workers or signed HTTP webhooks) and brokered **local-first AI (`hs.ai`)** over AEP REST, CLI, and `@homestead2/sdk`.
+Homestead provides language-agnostic **Lifecycle Hooks & Custom Actions** (via Pull Workers or signed HTTP webhooks) and brokered **local-first AI (`hs.ai`)** over AEP REST, CLI, and `@myhomestead/sdk`.
 
 ## 1. Workers, Lifecycle Hooks & Custom Actions
 
@@ -17,10 +17,10 @@ homestead action create --name void --scope record --collection invoices --worke
   --require-proposal-cel 'actor.is_agent == true'
 ```
 
-Run the worker in TypeScript/Node.js with `@homestead2/sdk`:
+Run the worker in TypeScript/Node.js with `@myhomestead/sdk`:
 
 ```ts
-import { createClient } from "@homestead2/sdk";
+import { createClient } from "@myhomestead/sdk";
 
 const hs = createClient({ url: "http://localhost:8787" });
 const worker = hs.worker({
@@ -44,10 +44,10 @@ await worker.start();
 - `after_*` hooks run asynchronously from a transactional SQLite outbox with lease fencing, exponential backoff retries, and dead-letter replay (`homestead invocation replay <id>`).
 - Custom Actions expose typed AEP endpoints (`POST /v1/{collection}:{action}`, `POST /v1/{collection}/{id}:{action}`, `POST /v1/actions/{id}:invoke`), live OpenAPI 3.1 entries, and MCP tools automatically.
 
-## 2. Client SDK (`@homestead2/sdk`)
+## 2. Client SDK (`@myhomestead/sdk`)
 
 ```ts
-import { createClient } from "@homestead2/sdk";
+import { createClient } from "@myhomestead/sdk";
 
 const hs = createClient({
   url: "http://localhost:8787",

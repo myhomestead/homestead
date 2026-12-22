@@ -342,7 +342,7 @@ export function AccessView() {
                   </Label>
                   <Input
                     id="grp-name"
-                    placeholder="Kids"
+                    placeholder="Reviewers"
                     value={newGroupName}
                     onChange={(e) => setNewGroupName(e.target.value)}
                     className="h-9 text-sm"
@@ -354,7 +354,7 @@ export function AccessView() {
                   </Label>
                   <Input
                     id="grp-desc"
-                    placeholder="Propose-only family group"
+                    placeholder="Can review and approve agent proposals"
                     value={newGroupDesc}
                     onChange={(e) => setNewGroupDesc(e.target.value)}
                     className="h-9 text-sm"
