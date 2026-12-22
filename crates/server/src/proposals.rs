@@ -264,6 +264,7 @@ async fn run_approval_rechecks(
         match change {
             ProposalChange::RecordCreate {
                 collection,
+                parent,
                 id,
                 body,
             } => {
@@ -271,6 +272,12 @@ async fn run_approval_rechecks(
                     .as_object()
                     .map(|o| o.keys().cloned().collect())
                     .unwrap_or_default();
+                let mut hook_next = body.clone();
+                if let Some(p) = parent.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(obj) = hook_next.as_object_mut() {
+                        obj.insert("parent".into(), serde_json::Value::String(p.to_string()));
+                    }
+                }
                 let outcome = crate::hooks_runtime::run_approval_recheck_hooks(
                     hub,
                     approver,
@@ -279,12 +286,16 @@ async fn run_approval_rechecks(
                     HookEvent::BeforeCreate,
                     id.as_deref(),
                     None,
-                    body.clone(),
+                    hook_next,
                     &changed_fields,
                 )
                 .await?;
                 if outcome.mutated {
-                    *body = outcome.next;
+                    let mut next = outcome.next;
+                    if let Some(obj) = next.as_object_mut() {
+                        obj.remove("parent");
+                    }
+                    *body = next;
                 }
             }
             ProposalChange::RecordUpdate {
@@ -292,8 +303,8 @@ async fn run_approval_rechecks(
                 patch,
                 base_etag,
             } => {
-                let (coll, rid) = ops::split_path(path)?;
-                let rec = hub.store.get(coll, rid)?;
+                let parsed = homestead_core::paths::parse_resource_path(path)?;
+                let rec = hub.store.get_by_path(&parsed.full_path())?;
                 if !force {
                     if let Some(expected) = base_etag.as_deref() {
                         if rec.etag() != expected {
@@ -315,9 +326,9 @@ async fn run_approval_rechecks(
                     hub,
                     approver,
                     &actor,
-                    coll,
+                    &parsed.collection,
                     HookEvent::BeforeUpdate,
-                    Some(rid),
+                    Some(&parsed.id),
                     Some(&before_json),
                     next_json,
                     &changed_fields,
@@ -327,9 +338,13 @@ async fn run_approval_rechecks(
                     homestead_core::merge::apply(patch, &hook_patch);
                 }
             }
-            ProposalChange::RecordDelete { path, base_etag } => {
-                let (coll, rid) = ops::split_path(path)?;
-                let rec = hub.store.get(coll, rid)?;
+            ProposalChange::RecordDelete {
+                path,
+                base_etag,
+                force: _,
+            } => {
+                let parsed = homestead_core::paths::parse_resource_path(path)?;
+                let rec = hub.store.get_by_path(&parsed.full_path())?;
                 if !force {
                     if let Some(expected) = base_etag.as_deref() {
                         if rec.etag() != expected {
@@ -345,9 +360,9 @@ async fn run_approval_rechecks(
                     hub,
                     approver,
                     &actor,
-                    coll,
+                    &parsed.collection,
                     HookEvent::BeforeDelete,
-                    Some(rid),
+                    Some(&parsed.id),
                     Some(&before_json),
                     before_json.clone(),
                     &[],

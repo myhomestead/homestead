@@ -221,6 +221,13 @@ impl FieldLookup for crate::Resource {
                 .as_ref()
                 .map(|t| Cow::Owned(Value::String(t.clone()))),
             "path" => Some(Cow::Owned(Value::String(self.path()))),
+            "parent" => {
+                if self.parent.is_empty() {
+                    None
+                } else {
+                    Some(Cow::Owned(Value::String(self.parent.clone())))
+                }
+            }
             "etag" => Some(Cow::Owned(Value::String(self.etag()))),
             _ => {
                 let mut parts = path.split('.');

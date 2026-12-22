@@ -664,7 +664,17 @@ pub(crate) async fn invoke_local_action(
             let rid = record_id
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| Error::invalid("record_id is required for record action"))?;
-            let rec = ops::visible(hub, who, coll, rid, Access::Read)?;
+            let full_path = if rid.contains('/') {
+                rid.to_string()
+            } else {
+                format!("{coll}/{rid}")
+            };
+            let rec = ops::visible_by_path(hub, who, &full_path, Access::Read)?;
+            if rec.collection != coll {
+                return Err(Error::invalid(format!(
+                    "record \"{full_path}\" does not belong to collection \"{coll}\""
+                )));
+            }
             Some(rec.to_json())
         }
         ActionScope::Collection | ActionScope::Global => None,
@@ -1165,6 +1175,10 @@ impl<'a> RecordsApi<'a> {
         ops::visible(self.hub, who, collection, id, Access::Read)
     }
 
+    pub fn get_by_path(&self, who: &Principal, path: &str) -> Result<Resource> {
+        ops::visible_by_path(self.hub, who, path, Access::Read)
+    }
+
     pub async fn create(
         &self,
         who: &Principal,
@@ -1173,6 +1187,17 @@ impl<'a> RecordsApi<'a> {
         body: Value,
     ) -> Result<MutationOutcome<Resource>> {
         ops::create_or_propose(self.hub, who, None, collection, id, body).await
+    }
+
+    pub async fn create_in_parent(
+        &self,
+        who: &Principal,
+        collection: &str,
+        parent: &str,
+        id: Option<&str>,
+        body: Value,
+    ) -> Result<MutationOutcome<Resource>> {
+        ops::create_in_parent_or_propose(self.hub, who, None, collection, parent, id, body).await
     }
 
     pub async fn update(
@@ -1186,6 +1211,16 @@ impl<'a> RecordsApi<'a> {
         ops::update_or_propose(self.hub, who, None, collection, id, patch, if_match).await
     }
 
+    pub async fn update_by_path(
+        &self,
+        who: &Principal,
+        path: &str,
+        patch: Value,
+        if_match: Option<&str>,
+    ) -> Result<MutationOutcome<Resource>> {
+        ops::update_by_path_or_propose(self.hub, who, None, path, patch, if_match).await
+    }
+
     pub async fn delete(
         &self,
         who: &Principal,
@@ -1196,6 +1231,16 @@ impl<'a> RecordsApi<'a> {
         ops::delete_or_propose(self.hub, who, None, collection, id, if_match).await
     }
 
+    pub async fn delete_by_path(
+        &self,
+        who: &Principal,
+        path: &str,
+        if_match: Option<&str>,
+        force: bool,
+    ) -> Result<MutationOutcome<Resource>> {
+        ops::delete_by_path_or_propose(self.hub, who, None, path, if_match, force).await
+    }
+
     pub fn undelete(
         &self,
         who: &Principal,
@@ -1204,6 +1249,15 @@ impl<'a> RecordsApi<'a> {
         if_match: Option<&str>,
     ) -> Result<MutationOutcome<Resource>> {
         ops::undelete_or_propose(self.hub, who, None, collection, id, if_match)
+    }
+
+    pub fn undelete_by_path(
+        &self,
+        who: &Principal,
+        path: &str,
+        if_match: Option<&str>,
+    ) -> Result<MutationOutcome<Resource>> {
+        ops::undelete_by_path_or_propose(self.hub, who, None, path, if_match)
     }
 
     pub fn search(

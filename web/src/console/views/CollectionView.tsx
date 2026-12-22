@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { FolderTree, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { collectionIcon, prettyValue, title, when, words } from "@/lib/format";
+import {
+  collectionIcon,
+  collectionLeafSegment,
+  encodePathSegments,
+  prettyValue,
+  title,
+  when,
+  wildcardListPath,
+  words,
+} from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
 import { CollectionSchemaDialog } from "../components/CollectionSchemaDialog";
 import { PageHeader } from "@/components/shared/page-header";
@@ -11,6 +20,7 @@ import { SchemaForm } from "../components/SchemaForm";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -36,9 +46,14 @@ function looksLikeCel(q: string): boolean {
   return /(==|!=|<=|>=|<|>|\bAND\b|\bOR\b|\bIN\b|\.contains\(|\.startsWith\()/i.test(q);
 }
 
-export function CollectionView({ name }: { name: string }) {
+export function CollectionView({ name, parent }: { name: string; parent?: string }) {
   const { types, navigate, refreshTypes } = useHomestead();
   const type = types.find((t) => t.name === name);
+  const leaf = collectionLeafSegment(name);
+  const parentCollection =
+    type?.parent || (name.includes("/") ? name.split("/").slice(0, -1).join("/") : undefined);
+  const childCollections = types.filter((t) => t.parent === name);
+
   const [records, setRecords] = useState<any[]>([]);
   const [nextToken, setNextToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -46,10 +61,16 @@ export function CollectionView({ name }: { name: string }) {
   const [search, setSearch] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [selectedParent, setSelectedParent] = useState(parent || "");
+  const [parentOptions, setParentOptions] = useState<any[]>([]);
   const [editSchemaOpen, setEditSchemaOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [forceDelete, setForceDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  const listEndpoint = parent
+    ? `${encodePathSegments(parent)}/${encodeURIComponent(leaf)}`
+    : wildcardListPath(name);
 
   const load = useCallback(
     async (pageToken?: string, query = appliedQuery) => {
@@ -62,7 +83,7 @@ export function CollectionView({ name }: { name: string }) {
         if (query && looksLikeCel(query)) {
           params.set("filter", query);
         }
-        const res = await api<any>("GET", `${name}?${params.toString()}`);
+        const res = await api<any>("GET", `${listEndpoint}?${params.toString()}`);
         let rows = res.results || [];
         if (query && !looksLikeCel(query)) {
           const needle = query.toLowerCase();
@@ -76,14 +97,35 @@ export function CollectionView({ name }: { name: string }) {
         setLoading(false);
       }
     },
-    [name, appliedQuery],
+    [listEndpoint, appliedQuery],
   );
 
   useEffect(() => {
     setSearch("");
     setAppliedQuery("");
+    setSelectedParent(parent || "");
     load(undefined, "");
-  }, [name]);
+  }, [name, parent]);
+
+  useEffect(() => {
+    if (!createOpen || !parentCollection || parent) return;
+    let active = true;
+    api<{ results?: any[] }>("GET", `${wildcardListPath(parentCollection)}?max_page_size=100`)
+      .then((res) => {
+        if (!active) return;
+        const opts = res.results || [];
+        setParentOptions(opts);
+        if (!selectedParent && opts.length > 0 && opts[0]?.path) {
+          setSelectedParent(opts[0].path);
+        }
+      })
+      .catch(() => {
+        if (active) setParentOptions([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [createOpen, parentCollection, parent]);
 
   const handleSearch = (e: FormEvent) => {
     e.preventDefault();
@@ -94,12 +136,13 @@ export function CollectionView({ name }: { name: string }) {
 
   const allFieldNames = fieldNamesOf(type?.fields);
   const columns = allFieldNames.slice(0, 4);
+  const showParentColumn = Boolean(parentCollection && !parent);
 
   const handleDeleteCollection = async () => {
     setDeleting(true);
     try {
       const qs = forceDelete ? "?force=true" : "";
-      await api("DELETE", `types/${encodeURIComponent(name)}${qs}`);
+      await api("DELETE", `types/${encodePathSegments(name)}${qs}`);
       await refreshTypes();
       toast.success(`Deleted collection "${name}"`);
       setDeleteOpen(false);
@@ -114,17 +157,31 @@ export function CollectionView({ name }: { name: string }) {
   return (
     <div className="space-y-6">
       <PageHeader
-        backHref="#/data"
-        backLabel="Data Explorer"
+        backHref={parent ? `#/r/${parent}` : "#/data"}
+        backLabel={parent ? parent : "Data Explorer"}
         title={
-          <span className="flex items-center gap-2.5">
-            <span aria-hidden="true">{collectionIcon(name)}</span>
-            <span>{title(name)}</span>
+          <span className="flex flex-wrap items-center gap-2.5">
+            <span aria-hidden="true">{collectionIcon(leaf)}</span>
+            <span>{title(leaf)}</span>
+            {parentCollection && (
+              <Badge variant="outline" className="font-mono text-xs font-normal">
+                {parent ? `under ${parent}` : `in ${parentCollection}`}
+              </Badge>
+            )}
           </span>
         }
-        description={type?.description || `Records in the ${name} collection`}
+        description={
+          parent
+            ? `Subcollection records under ${parent}`
+            : type?.description || `Records in the ${name} collection`
+        }
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {parent && (
+              <Button variant="ghost" size="sm" onClick={() => navigate(`#/c/${name}`)}>
+                All {words(leaf)}
+              </Button>
+            )}
             {name !== "users" && type && (
               <>
                 <Button variant="outline" size="sm" onClick={() => setEditSchemaOpen(true)}>
@@ -146,11 +203,25 @@ export function CollectionView({ name }: { name: string }) {
             )}
             <Button size="sm" onClick={() => setCreateOpen(true)}>
               <Plus className="mr-1.5 size-4" />
-              New {words(name).replace(/s$/, "")}
+              New {words(leaf).replace(/s$/, "")}
             </Button>
           </div>
         }
       />
+
+      {childCollections.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <FolderTree className="size-3.5" />
+          <span>Subcollections:</span>
+          {childCollections.map((child) => (
+            <a key={child.name} href={`#/c/${child.name}`}>
+              <Badge variant="secondary" className="font-mono text-[11px] hover:bg-secondary/80">
+                {child.name}
+              </Badge>
+            </a>
+          ))}
+        </div>
+      )}
 
       <form onSubmit={handleSearch} className="flex gap-2">
         <div className="relative flex-1">
@@ -194,8 +265,8 @@ export function CollectionView({ name }: { name: string }) {
         </div>
       ) : records.length === 0 ? (
         <EmptyState
-          icon={collectionIcon(name)}
-          title={`No ${words(name)} yet`}
+          icon={collectionIcon(leaf)}
+          title={`No ${words(leaf)} yet`}
           detail={appliedQuery ? "Try clearing or adjusting your filter." : "Create your first record to get started."}
           action={
             !appliedQuery && (
@@ -213,6 +284,7 @@ export function CollectionView({ name }: { name: string }) {
               <TableHeader>
                 <TableRow>
                   <TableHead>ID</TableHead>
+                  {showParentColumn && <TableHead>Parent</TableHead>}
                   {columns.map((c) => (
                     <TableHead key={c} className="capitalize">
                       {words(c)}
@@ -224,17 +296,33 @@ export function CollectionView({ name }: { name: string }) {
               <TableBody>
                 {records.map((r) => {
                   const recData = r.data || r;
+                  const recPath = r.path || `${name}/${r.id}`;
                   return (
                     <TableRow
-                      key={r.id}
+                      key={recPath}
                       className="cursor-pointer"
-                      onClick={() => navigate(`#/r/${name}/${r.id}`)}
+                      onClick={() => navigate(`#/r/${recPath}`)}
                     >
                       <TableCell className="font-mono text-xs font-medium text-primary">
-                        <a href={`#/r/${name}/${r.id}`} onClick={(e) => e.stopPropagation()} className="hover:underline">
+                        <a href={`#/r/${recPath}`} onClick={(e) => e.stopPropagation()} className="hover:underline">
                           {r.id}
                         </a>
                       </TableCell>
+                      {showParentColumn && (
+                        <TableCell className="font-mono text-xs text-muted-foreground">
+                          {r.parent ? (
+                            <a
+                              href={`#/r/${r.parent}`}
+                              onClick={(e) => e.stopPropagation()}
+                              className="text-primary hover:underline"
+                            >
+                              {r.parent}
+                            </a>
+                          ) : (
+                            "—"
+                          )}
+                        </TableCell>
+                      )}
                       {columns.map((c) => (
                         <TableCell key={c} className="max-w-xs truncate text-sm">
                           {prettyValue(recData[c]) || <span className="text-muted-foreground">—</span>}
@@ -285,7 +373,7 @@ export function CollectionView({ name }: { name: string }) {
           <DialogHeader>
             <DialogTitle>Delete "{name}" collection?</DialogTitle>
             <DialogDescription>
-              This removes the collection schema from your backend. Referenced collections cannot be deleted until references are removed.
+              This removes the collection schema from your backend. Referenced or parent collections cannot be deleted until references and subcollections are removed.
             </DialogDescription>
           </DialogHeader>
           {records.length > 0 && (
@@ -319,17 +407,61 @@ export function CollectionView({ name }: { name: string }) {
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>New {words(name).replace(/s$/, "")}</DialogTitle>
+            <DialogTitle>New {words(leaf).replace(/s$/, "")}</DialogTitle>
+            {parent && (
+              <DialogDescription>
+                Creating under <code className="font-mono">{parent}</code>
+              </DialogDescription>
+            )}
           </DialogHeader>
+          {parentCollection && !parent && (
+            <div className="space-y-1.5 pb-2">
+              <Label htmlFor="create-parent-record">Parent record ({parentCollection})</Label>
+              {parentOptions.length > 0 ? (
+                <select
+                  id="create-parent-record"
+                  value={selectedParent}
+                  onChange={(e) => setSelectedParent(e.target.value)}
+                  className="h-9 w-full rounded-md border border-input bg-background px-2.5 font-mono text-xs"
+                >
+                  <option value="">Select a parent record…</option>
+                  {parentOptions.map((p) => {
+                    const label = p.title || p.name || p.display_name || p.id;
+                    return (
+                      <option key={p.path} value={p.path}>
+                        {p.path} {label && label !== p.id ? `(${label})` : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : (
+                <Input
+                  id="create-parent-record"
+                  value={selectedParent}
+                  onChange={(e) => setSelectedParent(e.target.value)}
+                  placeholder={`${parentCollection}/...`}
+                  className="font-mono text-xs"
+                />
+              )}
+            </div>
+          )}
           <SchemaForm
             type={type}
             submitLabel="Create"
             onCancel={() => setCreateOpen(false)}
             onSubmit={async (payload) => {
-              const created = await api<any>("POST", name, payload);
+              const effectiveParent = parent || selectedParent.trim();
+              if (parentCollection && !effectiveParent) {
+                toast.error(`Select a parent record in ${parentCollection}`);
+                return;
+              }
+              const postEndpoint = parentCollection
+                ? `${encodePathSegments(effectiveParent)}/${encodeURIComponent(leaf)}`
+                : encodePathSegments(name);
+              const created = await api<any>("POST", postEndpoint, payload);
               toast.success("Record created");
               setCreateOpen(false);
-              navigate(`#/r/${name}/${created.id}`);
+              navigate(`#/r/${created.path || `${name}/${created.id}`}`);
             }}
           />
         </DialogContent>

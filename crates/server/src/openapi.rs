@@ -34,6 +34,14 @@ fn to_pascal_case(raw: &str) -> String {
     }
 }
 
+fn collection_path_regex(collection: &str) -> String {
+    let segs: Vec<String> = collection
+        .split('/')
+        .map(|seg| format!("{seg}/[a-z][a-z0-9-]*"))
+        .collect();
+    format!("^{}$", segs.join("/"))
+}
+
 fn schema_for_kind(kind: &Kind) -> Value {
     match kind {
         Kind::String => json!({ "type": "string" }),
@@ -50,7 +58,7 @@ fn schema_for_kind(kind: &Kind) -> Value {
         Kind::Money => json!({ "$ref": "#/components/schemas/Money" }),
         Kind::Reference { collection } => json!({
             "type": "string",
-            "pattern": format!("^{collection}/[a-z][a-z0-9-]*$"),
+            "pattern": collection_path_regex(collection),
             "x-aep-resource-reference": {
                 "type": format!("homestead.local/{collection}"),
             }
@@ -480,13 +488,34 @@ pub fn build_openapi_with_automation(
     ];
     let mut seen_names: HashSet<String> = reserved.iter().map(|s| (*s).to_string()).collect();
 
+    let mut seen_op_ids: HashSet<String> = HashSet::new();
+    let mut unique_op_id = |base: String| -> String {
+        if seen_op_ids.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base}_{n}");
+            if seen_op_ids.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    };
+
     for coll in collections {
         let singular = if coll.type_name.is_empty() {
-            coll.name.clone()
+            coll.segment().to_string()
         } else {
             coll.type_name.clone()
         };
         let mut schema_name = to_pascal_case(&singular);
+        if seen_names.contains(&schema_name) && coll.parent.is_some() {
+            let qualified = to_pascal_case(&coll.name);
+            if !seen_names.contains(&qualified) {
+                schema_name = qualified;
+            }
+        }
         if seen_names.contains(&schema_name) {
             schema_name.push_str("Record");
         }
@@ -496,7 +525,28 @@ pub fn build_openapi_with_automation(
         seen_names.insert(schema_name.clone());
 
         let input_schema_name = format!("{schema_name}Input");
-        let id_param = format!("{singular}_id");
+        let id_param = if coll.parent.is_none() {
+            "id".to_string()
+        } else {
+            format!("{}_id", singular.replace('-', "_"))
+        };
+        let ancestor_params = coll.aep_ancestor_params(collections);
+        let aep_coll_pattern = coll.aep_collection_pattern(collections);
+        let aep_pattern = coll.aep_pattern(collections);
+        let openapi_item_pattern = format!("{aep_coll_pattern}/{{{id_param}}}");
+        let has_children = collections
+            .iter()
+            .any(|c| c.parent.as_deref() == Some(coll.name.as_str()));
+        let coll_op_slug = coll.name.replace(['/', '-'], "_");
+        let singular_op_slug = if coll.parent.is_some() {
+            format!(
+                "{}_{}",
+                coll.parent.as_deref().unwrap_or("").replace(['/', '-'], "_"),
+                singular.replace('-', "_")
+            )
+        } else {
+            singular.replace('-', "_")
+        };
 
         let mut props = Map::new();
         props.insert(
@@ -504,9 +554,20 @@ pub fn build_openapi_with_automation(
             json!({
                 "type": "string",
                 "readOnly": true,
-                "pattern": format!("^{}/[a-z][a-z0-9-]*$", coll.name),
+                "pattern": collection_path_regex(&coll.name),
             }),
         );
+        if let Some(parent_key) = coll.parent.as_deref() {
+            props.insert(
+                "parent".into(),
+                json!({
+                    "type": "string",
+                    "readOnly": true,
+                    "pattern": collection_path_regex(parent_key),
+                    "description": format!("Canonical parent resource path in `{parent_key}`.")
+                }),
+            );
+        }
         props.insert("id".into(), json!({ "type": "string", "readOnly": true }));
         props.insert("owner".into(), json!({ "type": "string" }));
         props.insert(
@@ -535,6 +596,9 @@ pub fn build_openapi_with_automation(
             .into_iter()
             .map(|s| Value::String(s.into()))
             .collect();
+        if coll.parent.is_some() {
+            required.insert(1, Value::String("parent".into()));
+        }
 
         let mut input_props = Map::new();
         let mut input_required = Vec::new();
@@ -562,14 +626,36 @@ pub fn build_openapi_with_automation(
             }
         }
 
+        let mut aep_resource = json!({
+            "type": format!("homestead.local/{singular}"),
+            "singular": singular,
+            "plural": coll.segment(),
+            "patterns": [aep_pattern],
+        });
+        if let Some(parent_key) = coll.parent.as_deref() {
+            let parent_singular = collections
+                .iter()
+                .find(|c| c.name == parent_key)
+                .map(|c| {
+                    if c.type_name.is_empty() {
+                        c.segment().to_string()
+                    } else {
+                        c.type_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if parent_key == "users" {
+                        "user".to_string()
+                    } else {
+                        homestead_core::paths::collection_segment(parent_key).to_string()
+                    }
+                });
+            aep_resource["parents"] = json!([format!("homestead.local/{parent_singular}")]);
+        }
+
         let mut resource_schema = json!({
             "type": "object",
-            "x-aep-resource": {
-                "type": format!("homestead.local/{singular}"),
-                "singular": singular,
-                "plural": coll.name,
-                "patterns": [format!("{}/{{{id_param}}}", coll.name)],
-            },
+            "x-aep-resource": aep_resource,
             "properties": props,
             "required": required,
         });
@@ -598,22 +684,58 @@ pub fn build_openapi_with_automation(
         let schema_ref = format!("#/components/schemas/{schema_name}");
         let input_ref = format!("#/components/schemas/{input_schema_name}");
 
-        // Collection path: GET (List, AEP-132/158/160) & POST (Create, AEP-133)
+        let make_ancestor_path_params = |allow_wildcard: bool| -> Vec<Value> {
+            ancestor_params
+                .iter()
+                .map(|(seg, param)| {
+                    if allow_wildcard {
+                        json!({
+                            "name": param,
+                            "in": "path",
+                            "required": true,
+                            "description": format!("Parent `{seg}` resource ID, or `-` to match across all parents (AEP-159)."),
+                            "schema": { "type": "string" }
+                        })
+                    } else {
+                        json!({
+                            "name": param,
+                            "in": "path",
+                            "required": true,
+                            "description": format!("Parent `{seg}` resource ID."),
+                            "schema": { "type": "string" }
+                        })
+                    }
+                })
+                .collect()
+        };
+
+        let mut list_params = make_ancestor_path_params(true);
+        list_params.extend([
+            json!({ "name": "max_page_size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 1000 } }),
+            json!({ "name": "page_token", "in": "query", "schema": { "type": "string" } }),
+            json!({ "name": "filter", "in": "query", "description": "AEP-160 CEL filter expression.", "schema": { "type": "string" } }),
+            json!({ "name": "order_by", "in": "query", "schema": { "type": "string" } }),
+            json!({ "name": "show_deleted", "in": "query", "schema": { "type": "boolean" } }),
+            json!({ "name": "expand", "in": "query", "description": "Comma-separated reference fields (including `parent`, depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`.", "schema": { "type": "string" } }),
+        ]);
+
+        let mut create_params = make_ancestor_path_params(false);
+        create_params.push(json!({
+            "name": "id",
+            "in": "query",
+            "description": "Optional caller-chosen AEP-122 resource ID (AEP-133).",
+            "schema": { "type": "string" }
+        }));
+
+        // Collection path: GET (List, AEP-132/158/159/160) & POST (Create, AEP-133)
         paths.insert(
-            format!("/v1/{}", coll.name),
+            format!("/v1/{aep_coll_pattern}"),
             json!({
                 "get": {
-                    "operationId": format!("list_{}", coll.name),
+                    "operationId": unique_op_id(format!("list_{coll_op_slug}")),
                     "summary": format!("List {}", coll.name),
                     "tags": [coll.name],
-                    "parameters": [
-                        { "name": "max_page_size", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 1000 } },
-                        { "name": "page_token", "in": "query", "schema": { "type": "string" } },
-                        { "name": "filter", "in": "query", "description": "AEP-160 CEL filter expression.", "schema": { "type": "string" } },
-                        { "name": "order_by", "in": "query", "schema": { "type": "string" } },
-                        { "name": "show_deleted", "in": "query", "schema": { "type": "boolean" } },
-                        { "name": "expand", "in": "query", "description": "Comma-separated reference fields (depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`.", "schema": { "type": "string" } }
-                    ],
+                    "parameters": list_params,
                     "responses": {
                         "200": {
                             "description": format!("Page of {} records.", coll.name),
@@ -638,12 +760,10 @@ pub fn build_openapi_with_automation(
                     }
                 },
                 "post": {
-                    "operationId": format!("create_{singular}"),
+                    "operationId": unique_op_id(format!("create_{singular_op_slug}")),
                     "summary": format!("Create {singular}"),
                     "tags": [coll.name],
-                    "parameters": [
-                        { "name": "id", "in": "query", "description": "Optional caller-chosen AEP-122 resource ID (AEP-133).", "schema": { "type": "string" } }
-                    ],
+                    "parameters": create_params,
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -673,17 +793,22 @@ pub fn build_openapi_with_automation(
             }),
         );
 
-        // Batch Get (AEP-231): POST /v1/{collection}:batchGet
+        // Batch Get (AEP-231): POST /v1/{collection_pattern}:batchGet
+        let mut batch_params = make_ancestor_path_params(true);
+        batch_params.push(json!({
+            "name": "expand",
+            "in": "query",
+            "description": "Comma-separated reference fields (including `parent`, depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`.",
+            "schema": { "type": "string" }
+        }));
         paths.insert(
-            format!("/v1/{}:batchGet", coll.name),
+            format!("/v1/{aep_coll_pattern}:batchGet"),
             json!({
                 "post": {
-                    "operationId": format!("batch_get_{}", coll.name),
+                    "operationId": unique_op_id(format!("batch_get_{coll_op_slug}")),
                     "summary": format!("Batch get {}", coll.name),
                     "tags": [coll.name],
-                    "parameters": [
-                        { "name": "expand", "in": "query", "description": "Comma-separated reference fields (depth <= 2) or `links:<relation>` / `links:*` to side-load into `included`.", "schema": { "type": "string" } }
-                    ],
+                    "parameters": batch_params,
                     "requestBody": {
                         "required": true,
                         "content": {
@@ -732,15 +857,47 @@ pub fn build_openapi_with_automation(
             }),
         );
 
+        let mut resource_path_params = make_ancestor_path_params(false);
+        resource_path_params.push(json!({
+            "name": id_param,
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+        }));
+
+        let mut delete_params = vec![json!({
+            "name": "If-Match",
+            "in": "header",
+            "description": "Optional ETag precondition (AEP-154).",
+            "schema": { "type": "string" }
+        })];
+        let mut delete_responses = json!({
+            "200": {
+                "description": format!("Soft-deleted {singular}."),
+                "content": { "application/json": { "schema": { "$ref": schema_ref } } }
+            },
+            "202": accepted_operation_response(),
+            "404": problem_response("Not found"),
+            "412": problem_response("ETag precondition failed")
+        });
+        if has_children {
+            delete_params.push(json!({
+                "name": "force",
+                "in": "query",
+                "description": "If true, cascade soft-delete all live child records (AEP-135).",
+                "schema": { "type": "boolean" }
+            }));
+            delete_responses["409"] =
+                problem_response("Resource has live child records; retry with force=true");
+        }
+
         // Single resource: GET (AEP-131), PATCH (AEP-134 + AEP-154), DELETE (AEP-135 + AEP-164)
         paths.insert(
-            format!("/v1/{}/{{{id_param}}}", coll.name),
+            format!("/v1/{openapi_item_pattern}"),
             json!({
-                "parameters": [
-                    { "name": id_param, "in": "path", "required": true, "schema": { "type": "string" } }
-                ],
+                "parameters": resource_path_params,
                 "get": {
-                    "operationId": format!("get_{singular}"),
+                    "operationId": unique_op_id(format!("get_{singular_op_slug}")),
                     "summary": format!("Get {singular}"),
                     "tags": [coll.name],
                     "responses": {
@@ -753,7 +910,7 @@ pub fn build_openapi_with_automation(
                     }
                 },
                 "patch": {
-                    "operationId": format!("update_{singular}"),
+                    "operationId": unique_op_id(format!("update_{singular_op_slug}")),
                     "summary": format!("Update {singular} (RFC 7396 JSON Merge Patch)"),
                     "tags": [coll.name],
                     "parameters": [
@@ -779,37 +936,25 @@ pub fn build_openapi_with_automation(
                     }
                 },
                 "delete": {
-                    "operationId": format!("delete_{singular}"),
+                    "operationId": unique_op_id(format!("delete_{singular_op_slug}")),
                     "summary": format!("Soft-delete {singular} (AEP-164)"),
                     "tags": [coll.name],
-                    "parameters": [
-                        { "name": "If-Match", "in": "header", "description": "Optional ETag precondition (AEP-154).", "schema": { "type": "string" } }
-                    ],
+                    "parameters": delete_params,
                     "x-aep-long-running-operation": {
                         "response": { "$ref": schema_ref }
                     },
-                    "responses": {
-                        "200": {
-                            "description": format!("Soft-deleted {singular}."),
-                            "content": { "application/json": { "schema": { "$ref": schema_ref } } }
-                        },
-                        "202": accepted_operation_response(),
-                        "404": problem_response("Not found"),
-                        "412": problem_response("ETag precondition failed")
-                    }
+                    "responses": delete_responses
                 }
             }),
         );
 
         // Undelete (AEP-136 / AEP-164)
         paths.insert(
-            format!("/v1/{}/{{{id_param}}}:undelete", coll.name),
+            format!("/v1/{openapi_item_pattern}:undelete"),
             json!({
-                "parameters": [
-                    { "name": id_param, "in": "path", "required": true, "schema": { "type": "string" } }
-                ],
+                "parameters": resource_path_params,
                 "post": {
-                    "operationId": format!("undelete_{singular}"),
+                    "operationId": unique_op_id(format!("undelete_{singular_op_slug}")),
                     "summary": format!("Restore a soft-deleted {singular}"),
                     "tags": [coll.name],
                     "x-aep-long-running-operation": {
@@ -829,13 +974,11 @@ pub fn build_openapi_with_automation(
 
         // Revisions (AEP-162)
         paths.insert(
-            format!("/v1/{}/{{{id_param}}}/revisions", coll.name),
+            format!("/v1/{openapi_item_pattern}/revisions"),
             json!({
-                "parameters": [
-                    { "name": id_param, "in": "path", "required": true, "schema": { "type": "string" } }
-                ],
+                "parameters": resource_path_params,
                 "get": {
-                    "operationId": format!("list_{singular}_revisions"),
+                    "operationId": unique_op_id(format!("list_{singular_op_slug}_revisions")),
                     "summary": format!("List revisions of {singular} (AEP-162)"),
                     "tags": [coll.name],
                     "responses": {
@@ -1212,14 +1355,15 @@ pub fn build_openapi_with_automation(
                             "schema": {
                                 "type": "object",
                                 "properties": {
-                                    "name": { "type": "string" },
+                                    "name": { "type": "string", "description": "Collection segment or parent-qualified key (kebab-case or snake_case, e.g. `work-items` or `projects/tasks`)." },
+                                    "parent": { "type": "string", "description": "Optional parent collection key (e.g. `projects` or `users`)." },
                                     "type_name": { "type": "string" },
                                     "id_prefix": { "type": "string" },
                                     "description": { "type": "string" },
                                     "fields": { "type": "array", "items": { "type": "object" } },
                                     "policy": { "$ref": "#/components/schemas/CollectionPolicy" }
                                 },
-                                "required": ["name", "type_name", "id_prefix"]
+                                "required": ["name"]
                             }
                         }
                     }
@@ -1516,7 +1660,8 @@ pub fn build_openapi_with_automation(
                 "summary": "Real-time Server-Sent Events (SSE) stream of permission-filtered and field-redacted changes",
                 "tags": ["realtime"],
                 "parameters": [
-                    { "name": "collections", "in": "query", "description": "Optional comma-separated collection names (e.g. tasks,receipts,operations).", "schema": { "type": "string" } },
+                    { "name": "collections", "in": "query", "description": "Optional comma-separated collection names (e.g. tasks,projects/tasks,operations).", "schema": { "type": "string" } },
+                    { "name": "parent", "in": "query", "description": "Optional parent resource path prefix filter (e.g. `projects/pr1`).", "schema": { "type": "string" } },
                     { "name": "filter", "in": "query", "description": "Optional AEP-160 CEL predicate evaluated against redacted snapshots.", "schema": { "type": "string" } },
                     { "name": "since", "in": "query", "description": "Optional integer cursor to resume from (or pass Last-Event-ID header). Omit to tail from now.", "schema": { "type": "integer" } }
                 ],
@@ -1713,15 +1858,74 @@ pub fn build_openapi_with_automation(
             "responses": responses,
         });
         let path_key = match (&action.scope, action.collection.as_deref()) {
-            (ActionScope::Collection, Some(coll)) => format!("/v1/{coll}:{}", action.name),
-            (ActionScope::Record, Some(coll)) => {
-                op["parameters"] = json!([{
-                    "name": "id",
-                    "in": "path",
-                    "required": true,
-                    "schema": { "type": "string" }
-                }]);
-                format!("/v1/{coll}/{{id}}:{}", action.name)
+            (ActionScope::Collection, Some(coll_name)) => {
+                if let Some(c) = collections.iter().find(|c| c.name == coll_name) {
+                    let anc = c.aep_ancestor_params(collections);
+                    if !anc.is_empty() {
+                        op["parameters"] = Value::Array(
+                            anc.iter()
+                                .map(|(_, p)| {
+                                    json!({
+                                        "name": p,
+                                        "in": "path",
+                                        "required": true,
+                                        "schema": { "type": "string" }
+                                    })
+                                })
+                                .collect(),
+                        );
+                    }
+                    format!("/v1/{}:{}", c.aep_collection_pattern(collections), action.name)
+                } else {
+                    format!("/v1/{coll_name}:{}", action.name)
+                }
+            }
+            (ActionScope::Record, Some(coll_name)) => {
+                if let Some(c) = collections.iter().find(|c| c.name == coll_name) {
+                    let mut params: Vec<Value> = c
+                        .aep_ancestor_params(collections)
+                        .iter()
+                        .map(|(_, p)| {
+                            json!({
+                                "name": p,
+                                "in": "path",
+                                "required": true,
+                                "schema": { "type": "string" }
+                            })
+                        })
+                        .collect();
+                    let singular = if c.type_name.is_empty() {
+                        c.segment().to_string()
+                    } else {
+                        c.type_name.clone()
+                    };
+                    let leaf_param = if c.parent.is_none() {
+                        "id".to_string()
+                    } else {
+                        format!("{}_id", singular.replace('-', "_"))
+                    };
+                    params.push(json!({
+                        "name": leaf_param,
+                        "in": "path",
+                        "required": true,
+                        "schema": { "type": "string" }
+                    }));
+                    op["parameters"] = Value::Array(params);
+                    format!(
+                        "/v1/{}/{{{}}}:{}",
+                        c.aep_collection_pattern(collections),
+                        leaf_param,
+                        action.name
+                    )
+                } else {
+                    op["parameters"] = json!([{
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "schema": { "type": "string" }
+                    }]);
+                    format!("/v1/{coll_name}/{{id}}:{}", action.name)
+                }
             }
             _ => format!("/v1/actions/{}:invoke", action.id),
         };

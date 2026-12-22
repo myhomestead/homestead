@@ -4874,6 +4874,7 @@ async fn homestead_public_rust_library_builder_extensions_and_handle() {
         .with_default_signup_mode(SignupMode::InviteOnly)
         .with_collection_preset(Collection {
             name: "orders".into(),
+            parent: None,
             type_name: "order".into(),
             id_prefix: "or".into(),
             description: "Orders".into(),
@@ -5827,3 +5828,693 @@ async fn homestead_recheck_on_approval_enforces_mutate_reject_and_skip_default()
 
     mock_handle.abort();
 }
+
+#[tokio::test]
+async fn nested_collections_aep_full_stack_crud_cascade_wildcards_grants_cel_mcp_and_openapi() {
+    let hub = std::sync::Arc::new(
+        Hub::new(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("nested-boot-1".into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    let router = homestead_server::router_shared(hub.clone());
+
+    // Bootstrap superuser + create two regular users (Alice & Bob)
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "nested-boot-1",
+            "email": "admin@example.com",
+            "password": "strong-password-123",
+            "display_name": "Admin"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let admin = boot["token"].as_str().unwrap().to_string();
+
+    let (st, alice_res) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({
+            "email": "alice@example.com",
+            "password": "alice-password-123",
+            "display_name": "Alice"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{alice_res}");
+    let alice_tok = alice_res["token"].as_str().unwrap().to_string();
+    let alice_id = alice_res["user"]["id"].as_str().unwrap().to_string();
+    let alice_path = format!("users/{alice_id}");
+
+    let (st, bob_res) = call(
+        &router,
+        "POST",
+        "/v1/auth:signUp",
+        None,
+        Some(json!({
+            "email": "bob@example.com",
+            "password": "bob-password-123",
+            "display_name": "Bob"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bob_res}");
+    let bob_tok = bob_res["token"].as_str().unwrap().to_string();
+    let bob_id = bob_res["user"]["id"].as_str().unwrap().to_string();
+    let bob_path = format!("users/{bob_id}");
+
+    // 1. Register nested collections: kebab-case depth 2 & 3, built-in `users` parent, and duplicate leaf segments.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "projects",
+            "type_name": "project",
+            "fields": [{ "name": "name", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, wi_type) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "projects/work-items",
+            "parent": "projects",
+            "type_name": "work-item",
+            "fields": [{ "name": "title", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wi_type}");
+    assert_eq!(wi_type["name"], "projects/work-items");
+    assert_eq!(wi_type["parent"], "projects");
+
+    let (st, st_type) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "projects/work-items/sub-tasks",
+            "parent": "projects/work-items",
+            "type_name": "sub-task",
+            "fields": [{ "name": "label", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{st_type}");
+
+    // Built-in `users` as parent + reserved segment checks
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "users/notes",
+            "parent": "users",
+            "fields": [{ "name": "body", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for reserved in ["users/devices", "users/passkeys"] {
+        let (st, _) = call(
+            &router,
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            Some(json!({
+                "name": reserved,
+                "parent": "users",
+                "fields": [{ "name": "x", "kind": "string", "required": false }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{reserved} should be reserved");
+    }
+
+    // Duplicate leaf segment `comments` under two distinct parents
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/types",
+        Some(&admin),
+        Some(json!({
+            "name": "posts",
+            "fields": [{ "name": "title", "kind": "string", "required": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for coll in ["projects/comments", "posts/comments"] {
+        let parent = coll.split('/').next().unwrap();
+        let (st, r) = call(
+            &router,
+            "POST",
+            "/v1/types",
+            Some(&admin),
+            Some(json!({
+                "name": coll,
+                "parent": parent,
+                "fields": [{ "name": "text", "kind": "string", "required": true }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+    }
+
+    // GET & PATCH multi-segment `/v1/types/{*name}`; immutable parent rejected
+    let (st, fetched_type) = call(&router, "GET", "/v1/types/projects/work-items", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK, "{fetched_type}");
+    assert_eq!(fetched_type["parent"], "projects");
+
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/types/projects/work-items",
+        Some(&admin),
+        Some(json!({ "parent": "posts", "description": "bad reparent" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "parent must be immutable after creation");
+
+    let (st, _) = call(&router, "DELETE", "/v1/types/projects", Some(&admin), None).await;
+    assert!(
+        st == StatusCode::CONFLICT || st == StatusCode::PRECONDITION_FAILED,
+        "cannot delete parent collection while child collections exist: got {st}"
+    );
+
+    // 2. Nested CRUD, same local ID under distinct parents, owner inheritance, output-only `parent`, revisions, grants, links
+    let (st, pr1) = call(
+        &router,
+        "POST",
+        "/v1/projects?id=pr1",
+        Some(&alice_tok),
+        Some(json!({ "name": "Alpha", "owner": alice_path })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pr1}");
+    assert_eq!(pr1["path"], "projects/pr1");
+    assert!(pr1.get("parent").is_none(), "top-level record must omit parent");
+
+    let (st, pr2) = call(
+        &router,
+        "POST",
+        "/v1/projects?id=pr2",
+        Some(&alice_tok),
+        Some(json!({ "name": "Beta", "owner": alice_path })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pr2}");
+
+    // Same local ID `wi1` under both `projects/pr1` and `projects/pr2`
+    let (st, wi1_a) = call(
+        &router,
+        "POST",
+        "/v1/projects/pr1/work-items?id=wi1",
+        Some(&alice_tok),
+        Some(json!({ "title": "Alpha Item 1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wi1_a}");
+    assert_eq!(wi1_a["path"], "projects/pr1/work-items/wi1");
+    assert_eq!(wi1_a["parent"], "projects/pr1");
+    assert_eq!(wi1_a["owner"], alice_path);
+
+    let (st, wi1_b) = call(
+        &router,
+        "POST",
+        "/v1/projects/pr2/work-items?id=wi1",
+        Some(&alice_tok),
+        Some(json!({ "title": "Beta Item 1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wi1_b}");
+    assert_eq!(wi1_b["path"], "projects/pr2/work-items/wi1");
+    assert_eq!(wi1_b["parent"], "projects/pr2");
+
+    // Depth-3 record under `projects/pr1/work-items/wi1/sub-tasks`
+    let (st, st1) = call(
+        &router,
+        "POST",
+        "/v1/projects/pr1/work-items/wi1/sub-tasks?id=st1",
+        Some(&alice_tok),
+        Some(json!({ "label": "Deep Subtask" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{st1}");
+    assert_eq!(st1["path"], "projects/pr1/work-items/wi1/sub-tasks/st1");
+    assert_eq!(st1["parent"], "projects/pr1/work-items/wi1");
+
+    // Missing parent -> 404
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/projects/does-not-exist/work-items",
+        Some(&alice_tok),
+        Some(json!({ "title": "Orphan" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Built-in `users` parent: Alice creates under `users/{alice_id}/notes`; Bob cannot see it
+    let (st, unote) = call(
+        &router,
+        "POST",
+        &format!("/v1/users/{alice_id}/notes?id=n1"),
+        Some(&alice_tok),
+        Some(json!({ "body": "Personal note" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unote}");
+    assert_eq!(unote["path"], format!("users/{alice_id}/notes/n1"));
+    assert_eq!(unote["parent"], alice_path);
+    let (st, _) = call(
+        &router,
+        "GET",
+        &format!("/v1/users/{alice_id}/notes/n1"),
+        Some(&bob_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // PATCH, revisions, and cross-record links on nested paths
+    let (st, _) = call(
+        &router,
+        "PATCH",
+        "/v1/projects/pr1/work-items/wi1",
+        Some(&alice_tok),
+        Some(json!({ "title": "Alpha Item 1 Updated" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, revs) = call(
+        &router,
+        "GET",
+        "/v1/projects/pr1/work-items/wi1/revisions",
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revs}");
+    assert_eq!(revs["results"].as_array().unwrap().len(), 2);
+
+    let (st, link) = call(
+        &router,
+        "POST",
+        "/v1/links",
+        Some(&alice_tok),
+        Some(json!({
+            "from_path": "projects/pr1/work-items/wi1/sub-tasks/st1",
+            "relation": "relates_to",
+            "to_path": "projects/pr2/work-items/wi1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{link}");
+
+    // 3. AEP-159 wildcard listing & AEP-231 wildcard :batchGet with expand=parent
+    let (st, all_wi) = call(
+        &router,
+        "GET",
+        "/v1/projects/-/work-items",
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{all_wi}");
+    assert_eq!(all_wi["results"].as_array().unwrap().len(), 2);
+
+    let (st, all_st) = call(
+        &router,
+        "GET",
+        "/v1/projects/-/work-items/-/sub-tasks",
+        Some(&alice_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{all_st}");
+    assert_eq!(all_st["results"].as_array().unwrap().len(), 1);
+
+    let (st, batch) = call(
+        &router,
+        "POST",
+        "/v1/projects/-/work-items:batchGet",
+        Some(&alice_tok),
+        Some(json!({
+            "paths": ["projects/pr1/work-items/wi1", "projects/pr2/work-items/wi1"],
+            "expand": "parent"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{batch}");
+    assert_eq!(batch["results"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["included"]["projects/pr1"]["name"], "Alpha");
+    assert_eq!(batch["included"]["projects/pr2"]["name"], "Beta");
+
+    // 4. Cascading grants (cascade unless overwritten) + parent-scoped subcollection grant + app scopes
+    // Bob initially sees nothing in Alpha or Beta.
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1/sub-tasks/st1", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Grant Bob allow read on projects/pr1 -> cascades to wi1 and st1!
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&alice_tok),
+        Some(json!({
+            "subject": bob_path,
+            "resource": "projects/pr1",
+            "verbs": ["read"],
+            "effect": "allow"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1/sub-tasks/st1", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Overwrite at middle tier: deny Bob on wi1 -> hides wi1 and st1!
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&alice_tok),
+        Some(json!({
+            "subject": bob_path,
+            "resource": "projects/pr1/work-items/wi1",
+            "verbs": ["read"],
+            "effect": "deny"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1/sub-tasks/st1", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Overwrite at leaf tier: allow Bob on st1 -> st1 visible again!
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&alice_tok),
+        Some(json!({
+            "subject": bob_path,
+            "resource": "projects/pr1/work-items/wi1/sub-tasks/st1",
+            "verbs": ["read"],
+            "effect": "allow"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1/sub-tasks/st1", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Parent-scoped subcollection grant on `projects/pr2/work-items` lets Bob list/read pr2's work-items without reading pr2 itself
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/grants",
+        Some(&alice_tok),
+        Some(json!({
+            "subject": bob_path,
+            "resource": "projects/pr2/work-items",
+            "verbs": ["read"],
+            "effect": "allow"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(&router, "GET", "/v1/projects/pr2", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, bob_pr2_wi) = call(&router, "GET", "/v1/projects/pr2/work-items", Some(&bob_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{bob_pr2_wi}");
+    assert_eq!(bob_pr2_wi["results"].as_array().unwrap().len(), 1);
+
+    // Least-privilege scopes: `projects:read` cannot read child `projects/work-items`; `projects/*:read` can!
+    let (st, narrow_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/tokens:attenuate",
+        Some(&alice_tok),
+        Some(json!({ "scopes": ["projects:read"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{narrow_tok_res}");
+    let narrow_tok = narrow_tok_res["token"].as_str().unwrap().to_string();
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1", Some(&narrow_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, subtree_tok_res) = call(
+        &router,
+        "POST",
+        "/v1/tokens:attenuate",
+        Some(&alice_tok),
+        Some(json!({ "scopes": ["projects/*:read"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{subtree_tok_res}");
+    let subtree_tok = subtree_tok_res["token"].as_str().unwrap().to_string();
+    let (st, _) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1", Some(&subtree_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. AEP-135 cascading delete (`409` without force, recursive with `force=true`) & top-down `:undelete`
+    let (st, _) = call(&router, "DELETE", "/v1/projects/pr1", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "deleting parent with live children must return 409");
+
+    let (st, _) = call(&router, "DELETE", "/v1/projects/pr1?force=true", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, st1_del) = call(&router, "GET", "/v1/projects/pr1/work-items/wi1/sub-tasks/st1", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{st1_del}");
+    assert!(st1_del["delete_time"].is_string(), "descendant must be soft-deleted: {st1_del}");
+    let (st, live_st) = call(&router, "GET", "/v1/projects/-/work-items/-/sub-tasks", Some(&alice_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "{live_st}");
+    assert_eq!(live_st["results"].as_array().unwrap().len(), 0);
+
+    // Child undelete while parent is deleted must fail (412)
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/projects/pr1/work-items/wi1:undelete",
+        Some(&alice_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PRECONDITION_FAILED);
+
+    // Top-down undelete succeeds
+    for path in [
+        "/v1/projects/pr1:undelete",
+        "/v1/projects/pr1/work-items/wi1:undelete",
+        "/v1/projects/pr1/work-items/wi1/sub-tasks/st1:undelete",
+    ] {
+        let (st, r) = call(&router, "POST", path, Some(&alice_tok), Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {r}");
+    }
+
+    // 6. OpenAPI 3.1 & TypeScript codegen reflect nested collections
+    let (st, oapi) = call(&router, "GET", "/v1/openapi.json", Some(&admin), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        oapi["paths"].get("/v1/projects/{project_id}/work-items").is_some(),
+        "OpenAPI should include nested work-items path"
+    );
+    let del_params = oapi["paths"]["/v1/projects/{id}"]["delete"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(
+        del_params.iter().any(|p| p["name"] == "force"),
+        "OpenAPI DELETE on parent collection should include force query param"
+    );
+    let wi_schema = &oapi["components"]["schemas"]["WorkItem"];
+    assert_eq!(wi_schema["x-aep-resource"]["parents"][0], "homestead.local/project");
+
+    let ts_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/types:typescript")
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ts_resp.status(), StatusCode::OK);
+    let ts_text = String::from_utf8(ts_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(
+        ts_text.contains("`${ProjectPath}/work-items/${string}`"),
+        "TS codegen missing recursive path alias:\n{ts_text}"
+    );
+    assert!(
+        ts_text.contains("\"projects/work-items\""),
+        "TS codegen missing quoted nested collection map key:\n{ts_text}"
+    );
+
+    // 7. SSE `/v1/changes:stream?parent=projects/pr1` filters by parent prefix
+    let sse_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/changes:stream?parent=projects/pr1")
+                .header("authorization", format!("Bearer {alice_tok}"))
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse = SseReader::new(sse_resp.into_body());
+    let (ev, _, _) = sse.next_frame(2000).await.expect("ready frame");
+    assert_eq!(ev, "ready");
+
+    // Write under pr2 (should be filtered out) then under pr1 (should arrive)
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/projects/pr2/work-items?id=wi2",
+        Some(&alice_tok),
+        Some(json!({ "title": "Beta 2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/projects/pr1/work-items?id=wi2",
+        Some(&alice_tok),
+        Some(json!({ "title": "Alpha 2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (ev, _, payload) = sse.next_frame(2000).await.expect("pr1 change frame");
+    assert_eq!(ev, "upsert");
+    assert_eq!(payload["path"], "projects/pr1/work-items/wi2");
+    assert_eq!(payload["parent"], "projects/pr1");
+    drop(sse);
+
+    // 8. MCP tools (`create_record`, `list_records`, `delete_record` with `parent` & `force`) and `resources/read`
+    let (st, _, mcp_create) = mcp_post_with_session(
+        &router,
+        &admin,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_record",
+                "arguments": {
+                    "collection": "projects/work-items",
+                    "parent": "projects/pr1",
+                    "id": "wi-mcp",
+                    "body": { "title": "Created via MCP" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_create}");
+    assert_eq!(mcp_create["result"]["isError"], false, "{mcp_create}");
+
+    let (st, _, mcp_list) = mcp_post_with_session(
+        &router,
+        &admin,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "list_records",
+                "arguments": {
+                    "collection": "projects/work-items",
+                    "parent": "projects/pr1"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_list}");
+    let list_json: Value =
+        serde_json::from_str(mcp_list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        list_json["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == "projects/pr1/work-items/wi-mcp"),
+        "MCP list_records should return nested record: {list_json}"
+    );
+
+    let (st, _, mcp_read) = mcp_post_with_session(
+        &router,
+        &admin,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "homestead://records/projects/pr1/work-items/wi-mcp" }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_read}");
+    let rec_json: Value =
+        serde_json::from_str(mcp_read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec_json["title"], "Created via MCP");
+    assert_eq!(rec_json["parent"], "projects/pr1");
+
+    let (st, _, mcp_del) = mcp_post_with_session(
+        &router,
+        &admin,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "delete_record",
+                "arguments": {
+                    "path": "projects/pr1",
+                    "force": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_del}");
+    assert_eq!(mcp_del["result"]["isError"], false, "{mcp_del}");
+}
+

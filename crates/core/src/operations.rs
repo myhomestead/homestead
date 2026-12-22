@@ -144,9 +144,9 @@ pub(crate) fn append_operation_change(
     let snap = serde_json::to_string(op)
         .map_err(|e| Error::Internal(format!("can't serialize operation snapshot: {e}")))?;
     tx.execute(
-        "INSERT INTO changes (collection, id, revision, op, actor, person, patch, snapshot, time)
-         VALUES ('operations', ?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6)",
-        params![op.id, revision, change_op, actor, snap, now],
+        "INSERT INTO changes (collection, parent, id, path, revision, op, actor, person, patch, snapshot, time)
+         VALUES ('operations', '', ?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
+        params![op.id, op.path, revision, change_op, actor, snap, now],
     )?;
     Ok(())
 }

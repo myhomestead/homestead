@@ -142,10 +142,31 @@ fn ts_kind(
     }
 }
 
+fn is_plain_ts_key(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn format_ts_key(s: &str) -> String {
+    if is_plain_ts_key(s) {
+        s.to_string()
+    } else {
+        serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+    }
+}
+
 /// Renders TypeScript interfaces and branded AEP-122 path types for the given collections.
 pub fn typescript_for_collections(collections: &[homestead_core::Collection]) -> String {
     use std::collections::{HashMap, HashSet};
     use std::fmt::Write;
+
+    // Order parents before children so nested template-literal path aliases can reference parent aliases.
+    let mut ordered: Vec<&homestead_core::Collection> = collections.iter().collect();
+    ordered.sort_by(|a, b| a.depth().cmp(&b.depth()).then_with(|| a.name.cmp(&b.name)));
 
     let mut out = String::new();
     out.push_str("// ---- Generated collection types -------------------------------------------\n");
@@ -154,13 +175,23 @@ pub fn typescript_for_collections(collections: &[homestead_core::Collection]) ->
     let mut path_types: HashMap<String, String> = HashMap::new();
     path_types.insert("blobs".to_string(), "BlobPath".to_string());
 
-    for coll in collections {
+    for coll in &ordered {
         let base_name = if !coll.type_name.is_empty() {
-            &coll.type_name
+            coll.type_name.as_str()
         } else {
-            &coll.name
+            coll.segment()
         };
         let mut iface = to_pascal_case(base_name);
+        if (RESERVED_TS_INTERFACES.contains(&iface.as_str()) || seen_ifaces.contains(&iface))
+            && coll.parent.is_some()
+        {
+            let qualified = to_pascal_case(&coll.name);
+            if !RESERVED_TS_INTERFACES.contains(&qualified.as_str())
+                && !seen_ifaces.contains(&qualified)
+            {
+                iface = qualified;
+            }
+        }
         if RESERVED_TS_INTERFACES.contains(&iface.as_str()) || seen_ifaces.contains(&iface) {
             iface.push_str("Record");
         }
@@ -173,14 +204,38 @@ pub fn typescript_for_collections(collections: &[homestead_core::Collection]) ->
         resolved.push((coll, iface, path_alias));
     }
 
+    let parent_path_expr = |parent_key: &str, map: &HashMap<String, String>| -> String {
+        if let Some(alias) = map.get(parent_key) {
+            return alias.clone();
+        }
+        let segs: Vec<&str> = parent_key.split('/').collect();
+        let mut expr = format!(
+            "ResourcePath<{}>",
+            serde_json::to_string(segs[0]).unwrap_or_else(|_| "\"\"".into())
+        );
+        for seg in segs.iter().skip(1) {
+            expr = format!("`${{{expr}}}/{seg}/${{string}}`");
+        }
+        expr
+    };
+
     if !resolved.is_empty() {
         out.push('\n');
         for (coll, _, path_alias) in &resolved {
-            let _ = writeln!(
-                out,
-                "export type {path_alias} = ResourcePath<{}>;",
-                serde_json::to_string(&coll.name).unwrap_or_else(|_| "\"\"".into())
-            );
+            if let Some(parent_key) = coll.parent.as_deref() {
+                let p_expr = parent_path_expr(parent_key, &path_types);
+                let seg = coll.segment();
+                let _ = writeln!(
+                    out,
+                    "export type {path_alias} = `${{{p_expr}}}/{seg}/${{string}}`;"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "export type {path_alias} = ResourcePath<{}>;",
+                    serde_json::to_string(&coll.name).unwrap_or_else(|_| "\"\"".into())
+                );
+            }
         }
     }
 
@@ -191,6 +246,10 @@ pub fn typescript_for_collections(collections: &[homestead_core::Collection]) ->
         }
         let _ = writeln!(out, "export interface {iface} extends Resource {{");
         let _ = writeln!(out, "  path: {path_alias};");
+        if let Some(parent_key) = coll.parent.as_deref() {
+            let p_expr = parent_path_expr(parent_key, &path_types);
+            let _ = writeln!(out, "  parent: {p_expr};");
+        }
         for f in &coll.fields {
             if !f.description.trim().is_empty() {
                 let _ = writeln!(out, "  /** {} */", sanitize_jsdoc(f.description.trim()));
@@ -204,13 +263,13 @@ pub fn typescript_for_collections(collections: &[homestead_core::Collection]) ->
     if !resolved.is_empty() {
         out.push_str("\nexport interface CollectionRecordMap {\n");
         for (coll, iface, _) in &resolved {
-            let _ = writeln!(out, "  {}: {iface};", coll.name);
+            let _ = writeln!(out, "  {}: {iface};", format_ts_key(&coll.name));
         }
         out.push_str("}\n");
 
         out.push_str("\nexport interface CollectionPathMap {\n");
         for (coll, _, path_alias) in &resolved {
-            let _ = writeln!(out, "  {}: {path_alias};", coll.name);
+            let _ = writeln!(out, "  {}: {path_alias};", format_ts_key(&coll.name));
         }
         out.push_str("}\n");
     }

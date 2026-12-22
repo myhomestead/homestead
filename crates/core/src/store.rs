@@ -24,7 +24,9 @@ use crate::{ids, merge, timefmt, Error, Result};
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS records (
     collection     TEXT NOT NULL,
+    parent         TEXT NOT NULL DEFAULT '',
     id             TEXT NOT NULL,
+    path           TEXT NOT NULL UNIQUE,
     owner          TEXT NOT NULL,
     data           TEXT NOT NULL,
     revision       INTEGER NOT NULL,
@@ -32,12 +34,14 @@ CREATE TABLE IF NOT EXISTS records (
     update_time    TEXT NOT NULL,
     delete_time    TEXT,
     schema_version INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (collection, id)
+    PRIMARY KEY (collection, parent, id)
 );
 CREATE TABLE IF NOT EXISTS changes (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     collection  TEXT NOT NULL,
+    parent      TEXT NOT NULL DEFAULT '',
     id          TEXT NOT NULL,
+    path        TEXT NOT NULL DEFAULT '',
     revision    INTEGER NOT NULL,
     op          TEXT NOT NULL,
     actor       TEXT NOT NULL,
@@ -79,7 +83,10 @@ pub const MAX_PAGE_SIZE: i64 = 1000;
 /// One resource as the API returns it.
 #[derive(Debug, Clone)]
 pub struct Resource {
+    /// Canonical parent-qualified collection key (`"projects"` or `"projects/tasks"`).
     pub collection: String,
+    /// Parent resource path (`""` for top-level, `"projects/pr1"` for nested).
+    pub parent: String,
     pub id: String,
     pub owner: String,
     pub data: Map<String, Value>,
@@ -91,8 +98,13 @@ pub struct Resource {
 }
 
 impl Resource {
+    /// Leaf collection segment (`"projects/tasks"` -> `"tasks"`).
+    pub fn segment(&self) -> &str {
+        crate::paths::collection_segment(&self.collection)
+    }
+
     pub fn path(&self) -> String {
-        format!("{}/{}", self.collection, self.id)
+        crate::paths::join_resource_path(&self.parent, self.segment(), &self.id)
     }
 
     /// Strong ETag for the current revision.
@@ -104,6 +116,9 @@ impl Resource {
     pub fn to_json(&self) -> Value {
         let mut out = self.data.clone();
         out.insert("path".into(), self.path().into());
+        if !self.parent.is_empty() {
+            out.insert("parent".into(), self.parent.clone().into());
+        }
         out.insert("id".into(), self.id.clone().into());
         out.insert("owner".into(), self.owner.clone().into());
         if let Some(cb) = &self.created_by {
@@ -122,6 +137,7 @@ impl Resource {
 /// Fields the server sets; ignored when a client sends them.
 const OUTPUT_ONLY: &[&str] = &[
     "path",
+    "parent",
     "id",
     "created_by",
     "create_time",
@@ -147,6 +163,8 @@ pub struct ListParams {
     pub filter: Option<String>,
     pub order_by: Option<String>,
     pub show_deleted: bool,
+    /// Optional parent filter for nested collections (exact parent path or AEP-159 `-` wildcard).
+    pub parent: Option<crate::paths::ParentQuery>,
     /// Only return records with one of these owners. `None` means any owner.
     pub owners: Option<Vec<String>>,
     /// Row-level ACL visibility filter pushed into SQL.
@@ -201,7 +219,6 @@ pub struct Store {
     outbox_observer: Mutex<Option<OutboxObserver>>,
 }
 
-
 /// Adds a column to a table made before it existed, once.
 pub(crate) fn add_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
     let exists = conn
@@ -212,6 +229,54 @@ pub(crate) fn add_column(conn: &Connection, table: &str, column: &str, decl: &st
     if !exists {
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
     }
+    Ok(())
+}
+
+/// Upgrades a pre-nested-collections `records` table (PK `(collection, id)`) to the
+/// hierarchical schema (PK `(collection, parent, id)` + `UNIQUE(path)`) without data loss.
+fn migrate_records_for_nesting(conn: &Connection) -> Result<()> {
+    let has_parent = conn
+        .prepare("SELECT 1 FROM pragma_table_info('records') WHERE name = 'parent'")?
+        .exists([])?;
+    if has_parent {
+        return Ok(());
+    }
+    let has_schema_version = conn
+        .prepare("SELECT 1 FROM pragma_table_info('records') WHERE name = 'schema_version'")?
+        .exists([])?;
+    let schema_version_expr = if has_schema_version {
+        "schema_version"
+    } else {
+        "1"
+    };
+    let has_created_by = conn
+        .prepare("SELECT 1 FROM pragma_table_info('records') WHERE name = 'created_by'")?
+        .exists([])?;
+    let created_by_expr = if has_created_by { "created_by" } else { "NULL" };
+    conn.execute_batch(&format!(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE records_v2 (
+             collection     TEXT NOT NULL,
+             parent         TEXT NOT NULL DEFAULT '',
+             id             TEXT NOT NULL,
+             path           TEXT NOT NULL UNIQUE,
+             owner          TEXT NOT NULL,
+             data           TEXT NOT NULL,
+             revision       INTEGER NOT NULL,
+             create_time    TEXT NOT NULL,
+             update_time    TEXT NOT NULL,
+             delete_time    TEXT,
+             schema_version INTEGER NOT NULL DEFAULT 1,
+             created_by     TEXT,
+             PRIMARY KEY (collection, parent, id)
+         );
+         INSERT INTO records_v2 (collection, parent, id, path, owner, data, revision, create_time, update_time, delete_time, schema_version, created_by)
+         SELECT collection, '', id, collection || '/' || id, owner, data, revision, create_time, update_time, delete_time, {schema_version_expr}, {created_by_expr}
+         FROM records;
+         DROP TABLE records;
+         ALTER TABLE records_v2 RENAME TO records;
+         COMMIT;"
+    ))?;
     Ok(())
 }
 
@@ -235,12 +300,12 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::groups::SCHEMA)?;
     conn.execute_batch(crate::grants::SCHEMA)?;
     conn.execute_batch(crate::hooks::SCHEMA)?;
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS records_by_coll_owner ON records (collection, owner);",
-    )?;
+    migrate_records_for_nesting(conn)?;
     for (table, column, decl) in [
         ("records", "created_by", "TEXT"),
         ("changes", "person", "TEXT"),
+        ("changes", "parent", "TEXT NOT NULL DEFAULT ''"),
+        ("changes", "path", "TEXT NOT NULL DEFAULT ''"),
         ("agent_connections", "write_scopes", "TEXT NOT NULL DEFAULT '[]'"),
         ("agent_connections", "blobs_read", "INTEGER NOT NULL DEFAULT 0"),
         ("agent_connections", "include_builder", "INTEGER NOT NULL DEFAULT 1"),
@@ -249,11 +314,19 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
         ("tokens", "scopes_override", "TEXT"),
         ("tokens", "origin_hook", "TEXT"),
         ("tokens", "trigger_depth", "INTEGER NOT NULL DEFAULT 0"),
+        ("collections", "parent", "TEXT"),
         ("collections", "policy", "TEXT"),
         ("apps", "client_kind", "TEXT NOT NULL DEFAULT 'app'"),
     ] {
         add_column(conn, table, column, decl)?;
     }
+    conn.execute_batch(
+        "UPDATE changes SET path = collection || '/' || id WHERE path = '';
+         CREATE INDEX IF NOT EXISTS records_by_coll_owner ON records (collection, owner);
+         CREATE INDEX IF NOT EXISTS records_by_coll_parent ON records (collection, parent, delete_time);
+         CREATE INDEX IF NOT EXISTS records_by_parent ON records (parent, delete_time);
+         CREATE INDEX IF NOT EXISTS changes_by_path ON changes (path, revision);",
+    )?;
     crate::groups::ensure_builtin_groups_conn(conn)?;
     crate::search::backfill_if_empty_conn(conn)?;
     Ok(())
@@ -422,7 +495,7 @@ impl Store {
         let conn = self.conn();
         let mut out = vec![builtin];
         let mut stmt = conn.prepare(
-            "SELECT name, type_name, id_prefix, description, fields, policy
+            "SELECT name, parent, type_name, id_prefix, description, fields, policy
              FROM collections WHERE name NOT IN ('people', 'users') ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], row_to_collection)?;
@@ -437,6 +510,21 @@ impl Store {
         collection_for_conn(&self.conn(), name)
     }
 
+    /// Returns direct child collections of `parent_name` (e.g. `"projects"` or `"users"`).
+    pub fn child_collections(&self, parent_name: &str) -> Result<Vec<Collection>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT name, parent, type_name, id_prefix, description, fields, policy
+             FROM collections WHERE parent = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![parent_name], row_to_collection)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
     /// Registers a single custom collection.
     pub fn register_collection(&self, spec: &Collection, actor: &str) -> Result<Collection> {
         let mut created = self.register_collections(std::slice::from_ref(spec), actor)?;
@@ -444,8 +532,8 @@ impl Store {
     }
 
     /// Transactionally validates and registers a batch of custom collections.
-    /// `Kind::Reference` targets may point to `"users"`, `"blobs"`, an already
-    /// registered collection, or another collection in the same batch.
+    /// `Kind::Reference` targets and `parent` links may point to `"users"`, `"blobs"`
+    /// (for references), an already registered collection, or another collection in the same batch.
     pub fn register_collections(
         &self,
         specs: &[Collection],
@@ -472,6 +560,23 @@ impl Store {
                     "collection \"{}\" already exists",
                     coll.name
                 )));
+            }
+            if let Some(parent_key) = coll.parent.as_deref() {
+                if parent_key == coll.name {
+                    return Err(Error::invalid(format!(
+                        "collection \"{}\" cannot be its own parent",
+                        coll.name
+                    )));
+                }
+                let parent_ok = parent_key == "users"
+                    || batch_names.contains(parent_key)
+                    || collection_exists_conn(&tx, parent_key)?;
+                if !parent_ok {
+                    return Err(Error::invalid(format!(
+                        "collection \"{}\" references unknown parent collection \"{parent_key}\"",
+                        coll.name
+                    )));
+                }
             }
         }
         for coll in &normalized {
@@ -500,10 +605,11 @@ impl Store {
                 .transpose()
                 .map_err(|e| Error::Internal(format!("can't serialize policy: {e}")))?;
             tx.execute(
-                "INSERT INTO collections (name, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO collections (name, parent, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     coll.name,
+                    coll.parent,
                     coll.type_name,
                     coll.id_prefix,
                     coll.description,
@@ -536,6 +642,13 @@ impl Store {
             get_collection_conn(&tx, &spec.name)?
         };
         let mut merged = spec.clone();
+        if merged.parent.is_none() {
+            merged.parent = existing.parent.clone();
+        } else if merged.parent != existing.parent {
+            return Err(Error::invalid(
+                "cannot change a collection's parent after creation",
+            ));
+        }
         if merged.id_prefix.is_empty() {
             merged.id_prefix = existing.id_prefix;
         }
@@ -582,8 +695,8 @@ impl Store {
         let now = timefmt::now();
         if is_users {
             tx.execute(
-                "INSERT INTO collections (name, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                "INSERT INTO collections (name, parent, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
+                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
                  ON CONFLICT (name) DO UPDATE SET
                    type_name = excluded.type_name,
                    id_prefix = excluded.id_prefix,
@@ -625,97 +738,30 @@ impl Store {
         Ok(updated)
     }
 
-    /// Deletes a custom collection when it has no live records.
+    /// Deletes a custom collection when it has no live records or child collections.
     pub fn delete_collection(&self, name: &str) -> Result<()> {
         self.delete_collection_force(name, false)
     }
 
     /// Deletes a custom collection; refuses `"users"` even when `force` is true,
-    /// refuses collections still referenced by another collection (even when `force`
-    /// is true), and refuses collections with live records unless `force` is true.
+    /// refuses collections still referenced by another collection outside the deleted
+    /// subtree (even when `force` is true), and refuses collections with child collections
+    /// or live records unless `force` is true.
     pub fn delete_collection_force(&self, name: &str, force: bool) -> Result<()> {
-        if name == "users" {
-            return Err(Error::FailedPrecondition(format!(
-                "the built-in \"{name}\" collection cannot be deleted"
-            )));
-        }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        if !collection_exists_conn(&tx, name)? {
-            return Err(Error::NotFound(format!("no collection named \"{name}\"")));
-        }
-        let others: Vec<Collection> = {
-            let mut stmt = tx.prepare(
-                "SELECT name, type_name, id_prefix, description, fields, policy
-                 FROM collections WHERE name != ?1 ORDER BY name ASC",
-            )?;
-            let rows = stmt.query_map(params![name], row_to_collection)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
-            }
-            out
-        };
-        for other in &others {
-            if schema::reference_targets(other).contains(&name) {
-                return Err(Error::FailedPrecondition(format!(
-                    "collection \"{name}\" is still referenced by \"{}\"",
-                    other.name
-                )));
-            }
-        }
-        let mut last_seq = 0i64;
-        if force {
-            let live_rows: Vec<Resource> = {
-                let mut stmt = tx.prepare(
-                    "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
-                     FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY id ASC",
-                )?;
-                let rows = stmt.query_map(params![name], row_to_resource)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row??);
-                }
-                out
-            };
-            let now = timefmt::now();
-            for mut rec in live_rows {
-                rec.revision += 1;
-                rec.update_time = now.clone();
-                rec.delete_time = Some(now.clone());
-                last_seq = log_change(&tx, &rec, "delete", "system", None, None)?;
-            }
-        } else {
-            let live: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
-                params![name],
-                |r| r.get(0),
-            )?;
-            if live > 0 {
-                return Err(Error::FailedPrecondition(format!(
-                    "collection \"{name}\" still has {live} live record(s)"
-                )));
-            }
-        }
-        tx.execute(
-            "DELETE FROM links
-             WHERE substr(from_path, 1, length(?1) + 1) = ?1 || '/'
-                OR substr(to_path, 1, length(?1) + 1) = ?1 || '/'",
-            params![name],
-        )?;
-        tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
-        crate::grants::delete_grants_for_collection_conn(&tx, name)?;
-        crate::search::remove_collection_conn(&tx, name)?;
-        tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
+        let (deleted_names, last_seq) = delete_collection_subtree_on_tx(&tx, name, force)?;
         tx.commit()?;
         drop(conn);
-        self.invalidate_policy_cache(Some(name));
+        for d in &deleted_names {
+            self.invalidate_policy_cache(Some(d));
+        }
         self.notify_change_seq(last_seq);
         self.notify_schema_changed();
         Ok(())
     }
 
-    /// Creates a resource. `id` is optional and caller-chosen (AEP-133).
+    /// Creates a top-level resource. `id` is optional and caller-chosen (AEP-133).
     pub fn create(
         &self,
         collection: &str,
@@ -727,11 +773,46 @@ impl Store {
         self.create_as(collection, id, body, actor, person)
     }
 
+    /// Creates a nested (or top-level when `parent == ""`) resource.
+    pub fn create_in_parent(
+        &self,
+        collection: &str,
+        parent: &str,
+        id: Option<&str>,
+        body: Value,
+        actor: &str,
+    ) -> Result<Resource> {
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
+        self.create_in_parent_as(collection, parent, id, body, actor, person)
+    }
+
     /// Validates a create payload against the collection schema without writing to SQLite.
     /// Returns the normalized JSON body (including `owner`).
     pub fn validate_create_body(&self, collection: &str, body: Value) -> Result<Value> {
+        self.validate_create_body_in_parent(collection, "", body)
+    }
+
+    /// Validates a create payload in `parent` (inheriting parent's owner when omitted).
+    pub fn validate_create_body_in_parent(
+        &self,
+        collection: &str,
+        parent: &str,
+        body: Value,
+    ) -> Result<Value> {
         let coll = self.collection(collection)?;
-        let (owner, mut data) = split_body(&coll, body, "household")?;
+        let canonical_parent =
+            crate::paths::validate_parent_for_collection(parent, coll.parent.as_deref())?;
+        let default_owner = if canonical_parent.is_empty() {
+            "household".to_string()
+        } else {
+            let conn = self.conn();
+            let p = get_row_by_path(&conn, &canonical_parent)?;
+            if p.delete_time.is_some() {
+                return Err(Error::NotFound(format!("{canonical_parent} not found")));
+            }
+            p.owner
+        };
+        let (owner, mut data) = split_body(&coll, body, &default_owner)?;
         data.insert("owner".into(), owner.into());
         Ok(Value::Object(data))
     }
@@ -764,9 +845,7 @@ impl Store {
         Ok(Value::Object(data))
     }
 
-    /// Creates a resource with explicit acting `person` (e.g., `"people/grandma"`
-    /// when created via `"apps/family-photos"`), stamping `records.created_by`
-    /// and `changes.person` while keeping `changes.actor` for 1-click app Undo.
+    /// Creates a top-level resource with explicit acting `person`.
     pub fn create_as(
         &self,
         collection: &str,
@@ -775,11 +854,25 @@ impl Store {
         actor: &str,
         person: Option<&str>,
     ) -> Result<Resource> {
-        self.create_as_with_outbox(collection, id, body, actor, person, None)
+        self.create_in_parent_as_with_outbox(collection, "", id, body, actor, person, None)
             .map(|(res, _)| res)
     }
 
-    /// Creates a resource and, when `outbox_ctx` is provided, atomically enqueues
+    /// Creates a resource inside `parent` with explicit acting `person`.
+    pub fn create_in_parent_as(
+        &self,
+        collection: &str,
+        parent: &str,
+        id: Option<&str>,
+        body: Value,
+        actor: &str,
+        person: Option<&str>,
+    ) -> Result<Resource> {
+        self.create_in_parent_as_with_outbox(collection, parent, id, body, actor, person, None)
+            .map(|(res, _)| res)
+    }
+
+    /// Creates a top-level resource and, when `outbox_ctx` is provided, atomically enqueues
     /// matching `after_create` hook invocations in the same SQLite transaction.
     pub fn create_as_with_outbox(
         &self,
@@ -790,7 +883,26 @@ impl Store {
         person: Option<&str>,
         outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
     ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
+        self.create_in_parent_as_with_outbox(collection, "", id, body, actor, person, outbox_ctx)
+    }
+
+    /// Creates a nested (or top-level when `parent == ""`) resource and, when `outbox_ctx`
+    /// is provided, atomically enqueues matching `after_create` hook invocations in the same
+    /// SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_in_parent_as_with_outbox(
+        &self,
+        collection: &str,
+        parent: &str,
+        id: Option<&str>,
+        body: Value,
+        actor: &str,
+        person: Option<&str>,
+        outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
+    ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
         let coll = self.collection(collection)?;
+        let canonical_parent =
+            crate::paths::validate_parent_for_collection(parent, coll.parent.as_deref())?;
         let id = match id {
             Some(id) => {
                 ids::validate(id)?;
@@ -798,11 +910,23 @@ impl Store {
             }
             None => ids::generate(&coll.id_prefix),
         };
-        let (owner, data) = split_body(&coll, body, "household")?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let default_owner = if canonical_parent.is_empty() {
+            "household".to_string()
+        } else {
+            let parent_rec = get_row_by_path(&tx, &canonical_parent)?;
+            if parent_rec.delete_time.is_some() {
+                return Err(Error::NotFound(format!("{canonical_parent} not found")));
+            }
+            parent_rec.owner
+        };
+        let (owner, data) = split_body(&coll, body, &default_owner)?;
         let now = timefmt::now();
         let created_by = Some(person.unwrap_or(actor).to_string());
         let res = Resource {
             collection: coll.name.clone(),
+            parent: canonical_parent,
             id,
             owner,
             data,
@@ -812,27 +936,27 @@ impl Store {
             update_time: now,
             delete_time: None,
         };
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let full_path = res.path();
         let exists: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM records WHERE collection = ?1 AND id = ?2",
-                params![res.collection, res.id],
+                "SELECT 1 FROM records WHERE path = ?1",
+                params![full_path],
                 |r| r.get(0),
             )
             .optional()?;
         if exists.is_some() {
             return Err(Error::AlreadyExists(format!(
-                "{} already exists",
-                res.path()
+                "{full_path} already exists"
             )));
         }
         tx.execute(
-            "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time, created_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO records (collection, parent, id, path, owner, data, revision, create_time, update_time, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 res.collection,
+                res.parent,
                 res.id,
+                full_path,
                 res.owner,
                 Value::Object(res.data.clone()).to_string(),
                 res.revision,
@@ -860,7 +984,7 @@ impl Store {
         Ok((res, enqueued))
     }
 
-    /// Gets a resource. Soft-deleted resources are still returned, with
+    /// Gets a top-level resource. Soft-deleted resources are still returned, with
     /// `delete_time` set, so they can be inspected and restored.
     pub fn get(&self, collection: &str, id: &str) -> Result<Resource> {
         self.collection(collection)?;
@@ -868,8 +992,16 @@ impl Store {
         get_row(&conn, collection, id)
     }
 
+    /// Gets any top-level or nested resource by its canonical AEP-122 `path`.
+    pub fn get_by_path(&self, path: &str) -> Result<Resource> {
+        let parsed = crate::paths::parse_resource_path(path)?;
+        self.collection(&parsed.collection)?;
+        let conn = self.conn();
+        get_row_by_path(&conn, &parsed.full_path())
+    }
+
     pub fn list(&self, collection: &str, params: &ListParams) -> Result<ListResult> {
-        self.collection(collection)?;
+        let coll = self.collection(collection)?;
         let page_size = match params.max_page_size {
             None | Some(0) => DEFAULT_PAGE_SIZE,
             Some(n) if n < 0 => return Err(Error::invalid("max_page_size must not be negative")),
@@ -886,10 +1018,26 @@ impl Store {
         let cols = RecordColumns;
 
         let mut sql = String::from(
-            "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
+            "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
              FROM records WHERE collection = ?",
         );
         let mut values: Vec<SqlValue> = vec![SqlValue::Text(collection.to_string())];
+        if let Some(parent_q) = &params.parent {
+            match parent_q {
+                crate::paths::ParentQuery::Exact(p) => {
+                    sql.push_str(" AND parent = ?");
+                    values.push(SqlValue::Text(p.clone()));
+                }
+                crate::paths::ParentQuery::Wildcard { .. } => {
+                    if let Some(glob) = parent_q.sql_glob() {
+                        sql.push_str(" AND parent GLOB ?");
+                        values.push(SqlValue::Text(glob));
+                    }
+                }
+            }
+        } else if coll.parent.is_none() {
+            sql.push_str(" AND parent = ''");
+        }
         if !params.show_deleted {
             sql.push_str(" AND delete_time IS NULL");
         }
@@ -941,12 +1089,18 @@ impl Store {
             }
             if has_grants && !grant_subjects.is_empty() {
                 let smarks = vec!["?"; grant_subjects.len()].join(", ");
+                let mut coll_keys: Vec<String> = vec![collection.to_string()];
+                for anc in crate::paths::collection_key_ancestors(collection) {
+                    coll_keys.push(anc.to_string());
+                }
+                let cmarks = vec!["?"; coll_keys.len()].join(", ");
                 let now = timefmt::now();
                 clauses.push(format!(
-                    "EXISTS (SELECT 1 FROM grants g WHERE g.effect IN ('allow', 'require_proposal') AND (g.expire_time IS NULL OR g.expire_time > ?) AND g.subject IN ({smarks}) AND (g.resource = (records.collection || '/' || records.id) OR g.resource = records.collection OR g.resource = '*'))"
+                    "EXISTS (SELECT 1 FROM grants g WHERE g.effect IN ('allow', 'require_proposal') AND (g.expire_time IS NULL OR g.expire_time > ?) AND g.subject IN ({smarks}) AND (g.resource = records.path OR substr(records.path, 1, length(g.resource) + 1) = g.resource || '/' OR g.resource IN ({cmarks}) OR g.resource = '*'))"
                 ));
                 values.push(SqlValue::Text(now));
                 values.extend(grant_subjects.iter().cloned().map(SqlValue::Text));
+                values.extend(coll_keys.into_iter().map(SqlValue::Text));
             }
             sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
         } else if let Some(owners) = &params.owners {
@@ -974,7 +1128,7 @@ impl Store {
                 });
             }
             sql.push_str(
-                " AND (collection || '/' || id) IN (SELECT path FROM record_fts WHERE collection = ? AND record_fts MATCH ?)",
+                " AND path IN (SELECT path FROM record_fts WHERE collection = ? AND record_fts MATCH ?)",
             );
             values.push(SqlValue::Text(collection.to_string()));
             values.push(SqlValue::Text(fts_expr));
@@ -1072,8 +1226,7 @@ impl Store {
         })
     }
 
-    /// Applies a JSON Merge Patch (AEP-134). When `if_match` is given it must
-    /// equal the current ETag, so two apps can't overwrite each other.
+    /// Applies a JSON Merge Patch (AEP-134) to a top-level resource.
     pub fn update(
         &self,
         collection: &str,
@@ -1084,6 +1237,18 @@ impl Store {
     ) -> Result<Resource> {
         let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
         self.update_as(collection, id, patch, if_match, actor, person)
+    }
+
+    /// Applies a JSON Merge Patch (AEP-134) to any top-level or nested resource by canonical `path`.
+    pub fn update_by_path(
+        &self,
+        path: &str,
+        patch: Value,
+        if_match: Option<&str>,
+        actor: &str,
+    ) -> Result<Resource> {
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
+        self.update_by_path_as(path, patch, if_match, actor, person)
     }
 
     pub fn update_as(
@@ -1099,7 +1264,19 @@ impl Store {
             .map(|(res, _)| res)
     }
 
-    /// Updates a resource and, when `outbox_ctx` is provided, atomically enqueues
+    pub fn update_by_path_as(
+        &self,
+        path: &str,
+        patch: Value,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
+    ) -> Result<Resource> {
+        self.update_by_path_as_with_outbox(path, patch, if_match, actor, person, None)
+            .map(|(res, _)| res)
+    }
+
+    /// Updates a top-level resource and, when `outbox_ctx` is provided, atomically enqueues
     /// matching `after_update` hook invocations in the same SQLite transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn update_as_with_outbox(
@@ -1112,10 +1289,33 @@ impl Store {
         person: Option<&str>,
         outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
     ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
-        let coll = self.collection(collection)?;
+        self.update_by_path_as_with_outbox(
+            &format!("{collection}/{id}"),
+            patch,
+            if_match,
+            actor,
+            person,
+            outbox_ctx,
+        )
+    }
+
+    /// Updates any top-level or nested resource by canonical `path` and enqueues `after_update` hooks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_by_path_as_with_outbox(
+        &self,
+        path: &str,
+        patch: Value,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
+        outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
+    ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
+        let parsed = crate::paths::parse_resource_path(path)?;
+        let coll = self.collection(&parsed.collection)?;
+        let canonical = parsed.full_path();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let current = get_row(&tx, collection, id)?;
+        let current = get_row_by_path(&tx, &canonical)?;
         if current.delete_time.is_some() {
             return Err(Error::FailedPrecondition(format!(
                 "{} is deleted; undelete it first",
@@ -1153,11 +1353,10 @@ impl Store {
             ..current
         };
         tx.execute(
-            "UPDATE records SET owner = ?3, data = ?4, revision = ?5, update_time = ?6
-             WHERE collection = ?1 AND id = ?2",
+            "UPDATE records SET owner = ?2, data = ?3, revision = ?4, update_time = ?5
+             WHERE path = ?1",
             params![
-                updated.collection,
-                updated.id,
+                canonical,
                 updated.owner,
                 Value::Object(updated.data.clone()).to_string(),
                 updated.revision,
@@ -1192,7 +1391,28 @@ impl Store {
         actor: &str,
     ) -> Result<Resource> {
         let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
-        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, true, None)
+        self.delete_by_path_as_with_outbox(
+            &format!("{collection}/{id}"),
+            if_match,
+            false,
+            actor,
+            person,
+            None,
+        )
+        .map(|(res, _)| res)
+    }
+
+    /// Soft deletes any top-level or nested resource by canonical `path`.
+    /// Per AEP-135, returns `409 Conflict` if live child resources exist and `force == false`.
+    pub fn delete_by_path(
+        &self,
+        path: &str,
+        if_match: Option<&str>,
+        force: bool,
+        actor: &str,
+    ) -> Result<Resource> {
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
+        self.delete_by_path_as_with_outbox(path, if_match, force, actor, person, None)
             .map(|(res, _)| res)
     }
 
@@ -1204,12 +1424,18 @@ impl Store {
         actor: &str,
         person: Option<&str>,
     ) -> Result<Resource> {
-        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, true, None)
-            .map(|(res, _)| res)
+        self.delete_by_path_as_with_outbox(
+            &format!("{collection}/{id}"),
+            if_match,
+            false,
+            actor,
+            person,
+            None,
+        )
+        .map(|(res, _)| res)
     }
 
-    /// Soft-deletes a resource and, when `outbox_ctx` is provided, atomically enqueues
-    /// matching `after_delete` hook invocations in the same SQLite transaction.
+    /// Soft-deletes a top-level resource and atomically enqueues `after_delete` hook invocations.
     pub fn delete_as_with_outbox(
         &self,
         collection: &str,
@@ -1219,7 +1445,31 @@ impl Store {
         person: Option<&str>,
         outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
     ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
-        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, true, outbox_ctx)
+        self.delete_by_path_as_with_outbox(
+            &format!("{collection}/{id}"),
+            if_match,
+            false,
+            actor,
+            person,
+            outbox_ctx,
+        )
+    }
+
+    /// Soft-deletes any resource by `path` (with optional AEP-135 cascading `force`) and
+    /// atomically enqueues `after_delete` hooks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_by_path_as_with_outbox(
+        &self,
+        path: &str,
+        if_match: Option<&str>,
+        force: bool,
+        actor: &str,
+        person: Option<&str>,
+        outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
+    ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
+        self.set_deleted_by_path_as_with_outbox(
+            path, if_match, actor, person, true, force, outbox_ctx,
+        )
     }
 
     pub fn undelete(
@@ -1230,8 +1480,17 @@ impl Store {
         actor: &str,
     ) -> Result<Resource> {
         let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
-        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, false, None)
-            .map(|(res, _)| res)
+        self.undelete_by_path_as(&format!("{collection}/{id}"), if_match, actor, person)
+    }
+
+    pub fn undelete_by_path(
+        &self,
+        path: &str,
+        if_match: Option<&str>,
+        actor: &str,
+    ) -> Result<Resource> {
+        let person = (actor.starts_with("users/") || actor.starts_with("superusers/")).then_some(actor);
+        self.undelete_by_path_as(path, if_match, actor, person)
     }
 
     pub fn undelete_as(
@@ -1242,25 +1501,49 @@ impl Store {
         actor: &str,
         person: Option<&str>,
     ) -> Result<Resource> {
-        self.set_deleted_as_with_outbox(collection, id, if_match, actor, person, false, None)
+        self.undelete_by_path_as(&format!("{collection}/{id}"), if_match, actor, person)
+    }
+
+    pub fn undelete_by_path_as(
+        &self,
+        path: &str,
+        if_match: Option<&str>,
+        actor: &str,
+        person: Option<&str>,
+    ) -> Result<Resource> {
+        self.set_deleted_by_path_as_with_outbox(path, if_match, actor, person, false, false, None)
             .map(|(res, _)| res)
     }
 
+    /// Counts live (`delete_time IS NULL`) descendants under `path`.
+    pub fn count_live_children(&self, path: &str) -> Result<i64> {
+        let conn = self.conn();
+        let glob = format!("{path}/*");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM records WHERE (parent = ?1 OR parent GLOB ?2) AND delete_time IS NULL",
+            params![path, glob],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn set_deleted_as_with_outbox(
+    fn set_deleted_by_path_as_with_outbox(
         &self,
-        collection: &str,
-        id: &str,
+        path: &str,
         if_match: Option<&str>,
         actor: &str,
         person: Option<&str>,
         deleted: bool,
+        force: bool,
         outbox_ctx: Option<&crate::hooks::OutboxEventContext>,
     ) -> Result<(Resource, Vec<crate::hooks::Invocation>)> {
-        let coll = self.collection(collection)?;
+        let parsed = crate::paths::parse_resource_path(path)?;
+        let coll = self.collection(&parsed.collection)?;
+        let canonical = parsed.full_path();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let current = get_row(&tx, collection, id)?;
+        let current = get_row_by_path(&tx, &canonical)?;
         check_etag(&current, if_match)?;
         if current.delete_time.is_some() == deleted {
             return Err(Error::FailedPrecondition(format!(
@@ -1273,12 +1556,88 @@ impl Store {
                 }
             )));
         }
+
+        let now = timefmt::now();
+        let mut enqueued = Vec::new();
+        let mut last_seq = 0i64;
+
+        if deleted {
+            // AEP-135 cascading delete check: refuse unless `force == true`.
+            let glob = format!("{canonical}/*");
+            let live_children: Vec<Resource> = {
+                let mut stmt = tx.prepare(
+                    "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
+                     FROM records
+                     WHERE (parent = ?1 OR parent GLOB ?2) AND delete_time IS NULL
+                     ORDER BY length(path) DESC, path ASC",
+                )?;
+                let rows = stmt.query_map(params![canonical, glob], row_to_resource)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r??);
+                }
+                out
+            };
+            if !live_children.is_empty() && !force {
+                return Err(Error::Problem {
+                    status: 409,
+                    title: "Conflict".into(),
+                    detail: format!(
+                        "{} has {} live child resource(s); pass force=true to cascade delete",
+                        current.path(),
+                        live_children.len()
+                    ),
+                    field_errors: None,
+                });
+            }
+            for child in live_children {
+                let child_before = child.to_json();
+                let child_path = child.path();
+                let child_updated = Resource {
+                    revision: child.revision + 1,
+                    update_time: now.clone(),
+                    delete_time: Some(now.clone()),
+                    ..child
+                };
+                tx.execute(
+                    "UPDATE records SET revision = ?2, update_time = ?3, delete_time = ?4
+                     WHERE path = ?1",
+                    params![
+                        child_path,
+                        child_updated.revision,
+                        child_updated.update_time,
+                        child_updated.delete_time
+                    ],
+                )?;
+                last_seq = log_change(&tx, &child_updated, "delete", actor, person, None)?;
+                if let Some(ctx) = outbox_ctx {
+                    enqueued.extend(crate::hooks::enqueue_after_hooks_on_tx(
+                        &tx,
+                        &child_updated.collection,
+                        crate::hooks::HookEvent::AfterDelete,
+                        &child_updated,
+                        Some(&child_before),
+                        ctx,
+                    )?);
+                }
+            }
+        } else if !current.parent.is_empty() {
+            // Cannot undelete a nested resource while its parent is soft-deleted or missing.
+            let parent_rec = get_row_by_path(&tx, &current.parent)?;
+            if parent_rec.delete_time.is_some() {
+                return Err(Error::FailedPrecondition(format!(
+                    "cannot undelete {} while parent {} is deleted",
+                    current.path(),
+                    current.parent
+                )));
+            }
+        }
+
         let before_snapshot = current.to_json();
         let mut data = current.data.clone();
         if !deleted {
             coll.validate(&mut data)?;
         }
-        let now = timefmt::now();
         let updated = Resource {
             data,
             revision: current.revision + 1,
@@ -1287,11 +1646,10 @@ impl Store {
             ..current
         };
         tx.execute(
-            "UPDATE records SET data = ?3, revision = ?4, update_time = ?5, delete_time = ?6
-             WHERE collection = ?1 AND id = ?2",
+            "UPDATE records SET data = ?2, revision = ?3, update_time = ?4, delete_time = ?5
+             WHERE path = ?1",
             params![
-                updated.collection,
-                updated.id,
+                canonical,
                 Value::Object(updated.data.clone()).to_string(),
                 updated.revision,
                 updated.update_time,
@@ -1306,43 +1664,54 @@ impl Store {
             person,
             None,
         )?;
-        let enqueued = match (deleted, outbox_ctx) {
-            (true, Some(ctx)) => crate::hooks::enqueue_after_hooks_on_tx(
-                &tx,
-                &updated.collection,
-                crate::hooks::HookEvent::AfterDelete,
-                &updated,
-                Some(&before_snapshot),
-                ctx,
-            )?,
-            _ => Vec::new(),
-        };
+        if seq > last_seq {
+            last_seq = seq;
+        }
+        if deleted {
+            if let Some(ctx) = outbox_ctx {
+                enqueued.extend(crate::hooks::enqueue_after_hooks_on_tx(
+                    &tx,
+                    &updated.collection,
+                    crate::hooks::HookEvent::AfterDelete,
+                    &updated,
+                    Some(&before_snapshot),
+                    ctx,
+                )?);
+            }
+        }
         tx.commit()?;
         drop(conn);
-        self.notify_change_seq(seq);
+        self.notify_change_seq(last_seq);
         self.notify_outbox_invocations(&enqueued);
         Ok((updated, enqueued))
     }
 
-    /// Every revision of a resource, newest first.
+    /// Every revision of a top-level resource, newest first.
     pub fn revisions(&self, collection: &str, id: &str) -> Result<Vec<Revision>> {
-        self.collection(collection)?;
+        self.revisions_by_path(&format!("{collection}/{id}"))
+    }
+
+    /// Every revision of any top-level or nested resource by canonical `path`, newest first.
+    pub fn revisions_by_path(&self, path: &str) -> Result<Vec<Revision>> {
+        let parsed = crate::paths::parse_resource_path(path)?;
+        self.collection(&parsed.collection)?;
+        let canonical = parsed.full_path();
         let conn = self.conn();
-        get_row(&conn, collection, id)?;
+        get_row_by_path(&conn, &canonical)?;
         let mut stmt = conn.prepare(
             "SELECT revision, op, actor, snapshot, time FROM changes
-             WHERE collection = ?1 AND id = ?2
+             WHERE path = ?1
                AND seq >= COALESCE(
-                   (SELECT MAX(seq) FROM changes WHERE collection = ?1 AND id = ?2 AND op = 'create'),
+                   (SELECT MAX(seq) FROM changes WHERE path = ?1 AND op = 'create'),
                    0
                )
              ORDER BY revision DESC, seq DESC",
         )?;
-        let rows = stmt.query_map(params![collection, id], |r| {
+        let rows = stmt.query_map(params![canonical], |r| {
             let revision: i64 = r.get(0)?;
             let snapshot: String = r.get(3)?;
             Ok(Revision {
-                path: format!("{collection}/{id}/revisions/{revision}"),
+                path: format!("{canonical}/revisions/{revision}"),
                 revision_id: revision.to_string(),
                 op: r.get(1)?,
                 actor: r.get(2)?,
@@ -1353,13 +1722,13 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Links two existing resources with a relationship name, such as `paid_by`.
+    /// Links two existing resources (top-level or nested) with a relationship name, such as `paid_by`.
     pub fn link(&self, from_path: &str, rel: &str, to_path: &str, actor: &str) -> Result<()> {
         filter::check_path(rel)?;
         let conn = self.conn();
         for path in [from_path, to_path] {
-            let (c, id) = split_path(path)?;
-            get_row(&conn, c, id)?;
+            let parsed = crate::paths::parse_resource_path(path)?;
+            get_row_by_path(&conn, &parsed.full_path())?;
         }
         conn.execute(
             "INSERT OR IGNORE INTO links (from_path, rel, to_path, actor, create_time)
@@ -1372,8 +1741,8 @@ impl Store {
     /// Removes a link between two resources, if present.
     pub fn unlink(&self, from_path: &str, rel: &str, to_path: &str) -> Result<()> {
         filter::check_path(rel)?;
-        split_path(from_path)?;
-        split_path(to_path)?;
+        crate::paths::parse_resource_path(from_path)?;
+        crate::paths::parse_resource_path(to_path)?;
         self.conn().execute(
             "DELETE FROM links WHERE from_path = ?1 AND rel = ?2 AND to_path = ?3",
             params![from_path, rel, to_path],
@@ -1473,14 +1842,12 @@ impl Store {
 
         enum UndoAction {
             Restore {
-                collection: String,
-                id: String,
+                path: String,
                 undelete: bool,
                 patch: Option<Map<String, Value>>,
             },
             Delete {
-                collection: String,
-                id: String,
+                path: String,
             },
         }
 
@@ -1489,11 +1856,11 @@ impl Store {
             let affected: Vec<(String, String, i64)> = match &since_canonical {
                 Some(ts) => {
                     let mut stmt = conn.prepare(
-                        "SELECT collection, id, MIN(seq) AS min_seq
+                        "SELECT collection, path, MIN(seq) AS min_seq
                          FROM changes
-                         WHERE actor = ?1 AND time >= ?2
-                         GROUP BY collection, id
-                         ORDER BY MAX(seq) DESC, collection ASC, id ASC",
+                         WHERE actor = ?1 AND time >= ?2 AND path != ''
+                         GROUP BY path
+                         ORDER BY MAX(seq) DESC, path ASC",
                     )?;
                     let rows = stmt.query_map(params![app_actor, ts], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -1502,11 +1869,11 @@ impl Store {
                 }
                 None => {
                     let mut stmt = conn.prepare(
-                        "SELECT collection, id, MIN(seq) AS min_seq
+                        "SELECT collection, path, MIN(seq) AS min_seq
                          FROM changes
-                         WHERE actor = ?1
-                         GROUP BY collection, id
-                         ORDER BY MAX(seq) DESC, collection ASC, id ASC",
+                         WHERE actor = ?1 AND path != ''
+                         GROUP BY path
+                         ORDER BY MAX(seq) DESC, path ASC",
                     )?;
                     let rows = stmt.query_map(params![app_actor], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -1516,15 +1883,15 @@ impl Store {
             };
 
             let mut plan = Vec::new();
-            for (collection, id, min_seq) in affected {
+            for (collection, path, min_seq) in affected {
                 if collection != "users" && !collection_exists_conn(&conn, &collection)? {
                     continue;
                 }
                 let Some(current) = conn
                     .query_row(
-                        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
-                         FROM records WHERE collection = ?1 AND id = ?2",
-                        params![collection, id],
+                        "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
+                         FROM records WHERE path = ?1",
+                        params![path],
                         row_to_resource,
                     )
                     .optional()?
@@ -1536,10 +1903,10 @@ impl Store {
                 let prior_raw: Option<String> = conn
                     .query_row(
                         "SELECT snapshot FROM changes
-                         WHERE collection = ?1 AND id = ?2 AND seq < ?3
+                         WHERE path = ?1 AND seq < ?2
                          ORDER BY seq DESC
                          LIMIT 1",
-                        params![collection, id, min_seq],
+                        params![path, min_seq],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -1566,7 +1933,7 @@ impl Store {
 
                         if prior_deleted {
                             if current.delete_time.is_none() {
-                                plan.push(UndoAction::Delete { collection, id });
+                                plan.push(UndoAction::Delete { path });
                             }
                         } else {
                             let need_undelete = current.delete_time.is_some();
@@ -1576,8 +1943,7 @@ impl Store {
                             }
                             if need_undelete || !patch.is_empty() {
                                 plan.push(UndoAction::Restore {
-                                    collection,
-                                    id,
+                                    path,
                                     undelete: need_undelete,
                                     patch: (!patch.is_empty()).then_some(patch),
                                 });
@@ -1586,7 +1952,7 @@ impl Store {
                     }
                     None => {
                         if current.delete_time.is_none() {
-                            plan.push(UndoAction::Delete { collection, id });
+                            plan.push(UndoAction::Delete { path });
                         }
                     }
                 }
@@ -1603,28 +1969,27 @@ impl Store {
         for action in actions {
             match action {
                 UndoAction::Restore {
-                    collection,
-                    id,
+                    path,
                     undelete,
                     patch,
                 } => {
                     if !dry_run {
                         if undelete {
-                            self.undelete(&collection, &id, None, actor)?;
+                            self.undelete_by_path(&path, None, actor)?;
                         }
                         if let Some(p) = patch {
-                            self.update(&collection, &id, Value::Object(p), None, actor)?;
+                            self.update_by_path(&path, Value::Object(p), None, actor)?;
                         }
                     }
                     report.restored += 1;
-                    report.records.push(format!("{collection}/{id}"));
+                    report.records.push(path);
                 }
-                UndoAction::Delete { collection, id } => {
+                UndoAction::Delete { path } => {
                     if !dry_run {
-                        self.delete(&collection, &id, None, actor)?;
+                        self.delete_by_path(&path, None, true, actor)?;
                     }
                     report.deleted += 1;
-                    report.records.push(format!("{collection}/{id}"));
+                    report.records.push(path);
                 }
             }
         }
@@ -1660,12 +2025,6 @@ fn diff_merge_patch(
         }
     }
     patch
-}
-
-fn split_path(path: &str) -> Result<(&str, &str)> {
-    path.split_once('/')
-        .filter(|(_, id)| !id.contains('/'))
-        .ok_or_else(|| Error::invalid(format!("\"{path}\" is not a resource path")))
 }
 
 /// Separates `owner` from the type's fields and validates both.
@@ -1734,7 +2093,7 @@ fn decode_token(token: &str) -> Result<i64> {
 }
 
 fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collection>> {
-    let fields_raw: String = r.get(4)?;
+    let fields_raw: String = r.get(5)?;
     let fields = match serde_json::from_str(&fields_raw) {
         Ok(f) => f,
         Err(e) => {
@@ -1743,7 +2102,7 @@ fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collectio
             ))))
         }
     };
-    let policy_raw: Option<String> = r.get(5)?;
+    let policy_raw: Option<String> = r.get(6)?;
     let policy = match policy_raw {
         Some(raw) if !raw.trim().is_empty() => match serde_json::from_str(&raw) {
             Ok(p) => Some(p),
@@ -1755,11 +2114,13 @@ fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Collectio
         },
         _ => None,
     };
+    let parent: Option<String> = r.get::<_, Option<String>>(1)?.filter(|s| !s.is_empty());
     Ok(Ok(Collection {
         name: r.get(0)?,
-        type_name: r.get(1)?,
-        id_prefix: r.get(2)?,
-        description: r.get(3)?,
+        parent,
+        type_name: r.get(2)?,
+        id_prefix: r.get(3)?,
+        description: r.get(4)?,
         fields,
         policy,
     }))
@@ -1778,7 +2139,7 @@ pub(crate) fn collection_exists_conn(conn: &Connection, name: &str) -> Result<bo
 
 pub(crate) fn get_collection_conn(conn: &Connection, name: &str) -> Result<Collection> {
     conn.query_row(
-        "SELECT name, type_name, id_prefix, description, fields, policy
+        "SELECT name, parent, type_name, id_prefix, description, fields, policy
          FROM collections WHERE name = ?1",
         params![name],
         row_to_collection,
@@ -1793,9 +2154,8 @@ impl FieldMap for RecordColumns {
     fn column(&self, path: &str) -> Result<String> {
         let segments = filter::check_path(path)?;
         Ok(match path {
-            "id" | "owner" | "created_by" | "create_time" | "update_time" | "delete_time" => {
-                path.to_string()
-            }
+            "id" | "parent" | "path" | "owner" | "created_by" | "create_time" | "update_time"
+            | "delete_time" => path.to_string(),
             _ => format!("json_extract(data, '$.{}')", segments.join(".")),
         })
     }
@@ -1803,8 +2163,8 @@ impl FieldMap for RecordColumns {
 
 pub(crate) fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<Resource> {
     conn.query_row(
-        "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
-         FROM records WHERE collection = ?1 AND id = ?2",
+        "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
+         FROM records WHERE collection = ?1 AND parent = '' AND id = ?2",
         params![collection, id],
         row_to_resource,
     )
@@ -1812,8 +2172,19 @@ pub(crate) fn get_row(conn: &Connection, collection: &str, id: &str) -> Result<R
     .ok_or_else(|| Error::NotFound(format!("{collection}/{id} not found")))?
 }
 
+pub(crate) fn get_row_by_path(conn: &Connection, path: &str) -> Result<Resource> {
+    conn.query_row(
+        "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
+         FROM records WHERE path = ?1",
+        params![path],
+        row_to_resource,
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound(format!("{path} not found")))?
+}
+
 fn row_to_resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> {
-    let data: String = r.get(3)?;
+    let data: String = r.get(4)?;
     let data = match serde_json::from_str::<Value>(&data) {
         Ok(Value::Object(m)) => m,
         _ => {
@@ -1822,17 +2193,18 @@ fn row_to_resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> 
             )))
         }
     };
-    let created_by: Option<String> = r.get(8).unwrap_or(None);
+    let created_by: Option<String> = r.get(9).unwrap_or(None);
     Ok(Ok(Resource {
         collection: r.get(0)?,
-        id: r.get(1)?,
-        owner: r.get(2)?,
+        parent: r.get(1)?,
+        id: r.get(2)?,
+        owner: r.get(3)?,
         data,
-        revision: r.get(4)?,
+        revision: r.get(5)?,
         created_by,
-        create_time: r.get(5)?,
-        update_time: r.get(6)?,
-        delete_time: r.get(7)?,
+        create_time: r.get(6)?,
+        update_time: r.get(7)?,
+        delete_time: r.get(8)?,
     }))
 }
 
@@ -1844,12 +2216,15 @@ fn log_change(
     person: Option<&str>,
     patch: Option<&Value>,
 ) -> Result<i64> {
+    let full_path = res.path();
     conn.execute(
-        "INSERT INTO changes (collection, id, revision, op, actor, person, patch, snapshot, time)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO changes (collection, parent, id, path, revision, op, actor, person, patch, snapshot, time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             res.collection,
+            res.parent,
             res.id,
+            full_path,
             res.revision,
             op,
             actor,
@@ -1888,7 +2263,21 @@ pub(crate) fn create_on_tx(
     actor: &str,
     person: Option<&str>,
 ) -> Result<Resource> {
+    create_in_parent_on_tx(tx, collection, "", id, body, actor, person)
+}
+
+pub(crate) fn create_in_parent_on_tx(
+    tx: &Connection,
+    collection: &str,
+    parent: &str,
+    id: Option<&str>,
+    body: Value,
+    actor: &str,
+    person: Option<&str>,
+) -> Result<Resource> {
     let coll = collection_for_conn(tx, collection)?;
+    let canonical_parent =
+        crate::paths::validate_parent_for_collection(parent, coll.parent.as_deref())?;
     let id = match id {
         Some(id) => {
             ids::validate(id)?;
@@ -1896,11 +2285,21 @@ pub(crate) fn create_on_tx(
         }
         None => ids::generate(&coll.id_prefix),
     };
-    let (owner, data) = split_body(&coll, body, "household")?;
+    let default_owner = if canonical_parent.is_empty() {
+        "household".to_string()
+    } else {
+        let parent_rec = get_row_by_path(tx, &canonical_parent)?;
+        if parent_rec.delete_time.is_some() {
+            return Err(Error::NotFound(format!("{canonical_parent} not found")));
+        }
+        parent_rec.owner
+    };
+    let (owner, data) = split_body(&coll, body, &default_owner)?;
     let now = timefmt::now();
     let created_by = Some(person.unwrap_or(actor).to_string());
     let res = Resource {
         collection: coll.name.clone(),
+        parent: canonical_parent,
         id,
         owner,
         data,
@@ -1910,25 +2309,25 @@ pub(crate) fn create_on_tx(
         update_time: now,
         delete_time: None,
     };
+    let full_path = res.path();
     let exists: Option<i64> = tx
         .query_row(
-            "SELECT 1 FROM records WHERE collection = ?1 AND id = ?2",
-            params![res.collection, res.id],
+            "SELECT 1 FROM records WHERE path = ?1",
+            params![full_path],
             |r| r.get(0),
         )
         .optional()?;
     if exists.is_some() {
-        return Err(Error::AlreadyExists(format!(
-            "{} already exists",
-            res.path()
-        )));
+        return Err(Error::AlreadyExists(format!("{full_path} already exists")));
     }
     tx.execute(
-        "INSERT INTO records (collection, id, owner, data, revision, create_time, update_time, created_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO records (collection, parent, id, path, owner, data, revision, create_time, update_time, created_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             res.collection,
+            res.parent,
             res.id,
+            full_path,
             res.owner,
             Value::Object(res.data.clone()).to_string(),
             res.revision,
@@ -1941,17 +2340,18 @@ pub(crate) fn create_on_tx(
     Ok(res)
 }
 
-pub(crate) fn update_on_tx(
+pub(crate) fn update_by_path_on_tx(
     tx: &Connection,
-    collection: &str,
-    id: &str,
+    path: &str,
     patch: Value,
     if_match: Option<&str>,
     actor: &str,
     person: Option<&str>,
 ) -> Result<Resource> {
-    let coll = collection_for_conn(tx, collection)?;
-    let current = get_row(tx, collection, id)?;
+    let parsed = crate::paths::parse_resource_path(path)?;
+    let coll = collection_for_conn(tx, &parsed.collection)?;
+    let canonical = parsed.full_path();
+    let current = get_row_by_path(tx, &canonical)?;
     if current.delete_time.is_some() {
         return Err(Error::FailedPrecondition(format!(
             "{} is deleted; undelete it first",
@@ -1988,11 +2388,10 @@ pub(crate) fn update_on_tx(
         ..current
     };
     tx.execute(
-        "UPDATE records SET owner = ?3, data = ?4, revision = ?5, update_time = ?6
-         WHERE collection = ?1 AND id = ?2",
+        "UPDATE records SET owner = ?2, data = ?3, revision = ?4, update_time = ?5
+         WHERE path = ?1",
         params![
-            updated.collection,
-            updated.id,
+            canonical,
             updated.owner,
             Value::Object(updated.data.clone()).to_string(),
             updated.revision,
@@ -2003,17 +2402,19 @@ pub(crate) fn update_on_tx(
     Ok(updated)
 }
 
-pub(crate) fn set_deleted_on_tx(
+pub(crate) fn set_deleted_by_path_on_tx(
     tx: &Connection,
-    collection: &str,
-    id: &str,
+    path: &str,
     if_match: Option<&str>,
     actor: &str,
     person: Option<&str>,
     deleted: bool,
+    force: bool,
 ) -> Result<Resource> {
-    let coll = collection_for_conn(tx, collection)?;
-    let current = get_row(tx, collection, id)?;
+    let parsed = crate::paths::parse_resource_path(path)?;
+    let coll = collection_for_conn(tx, &parsed.collection)?;
+    let canonical = parsed.full_path();
+    let current = get_row_by_path(tx, &canonical)?;
     check_etag(&current, if_match)?;
     if current.delete_time.is_some() == deleted {
         return Err(Error::FailedPrecondition(format!(
@@ -2026,11 +2427,69 @@ pub(crate) fn set_deleted_on_tx(
             }
         )));
     }
+    let now = timefmt::now();
+    if deleted {
+        let glob = format!("{canonical}/*");
+        let live_children: Vec<Resource> = {
+            let mut stmt = tx.prepare(
+                "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
+                 FROM records
+                 WHERE (parent = ?1 OR parent GLOB ?2) AND delete_time IS NULL
+                 ORDER BY length(path) DESC, path ASC",
+            )?;
+            let rows = stmt.query_map(params![canonical, glob], row_to_resource)?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r??);
+            }
+            out
+        };
+        if !live_children.is_empty() && !force {
+            return Err(Error::Problem {
+                status: 409,
+                title: "Conflict".into(),
+                detail: format!(
+                    "{} has {} live child resource(s); pass force=true to cascade delete",
+                    current.path(),
+                    live_children.len()
+                ),
+                field_errors: None,
+            });
+        }
+        for child in live_children {
+            let child_path = child.path();
+            let child_updated = Resource {
+                revision: child.revision + 1,
+                update_time: now.clone(),
+                delete_time: Some(now.clone()),
+                ..child
+            };
+            tx.execute(
+                "UPDATE records SET revision = ?2, update_time = ?3, delete_time = ?4
+                 WHERE path = ?1",
+                params![
+                    child_path,
+                    child_updated.revision,
+                    child_updated.update_time,
+                    child_updated.delete_time
+                ],
+            )?;
+            log_change(tx, &child_updated, "delete", actor, person, None)?;
+        }
+    } else if !current.parent.is_empty() {
+        let parent_rec = get_row_by_path(tx, &current.parent)?;
+        if parent_rec.delete_time.is_some() {
+            return Err(Error::FailedPrecondition(format!(
+                "cannot undelete {} while parent {} is deleted",
+                current.path(),
+                current.parent
+            )));
+        }
+    }
     let mut data = current.data.clone();
     if !deleted {
         coll.validate(&mut data)?;
     }
-    let now = timefmt::now();
     let updated = Resource {
         data,
         revision: current.revision + 1,
@@ -2039,11 +2498,10 @@ pub(crate) fn set_deleted_on_tx(
         ..current
     };
     tx.execute(
-        "UPDATE records SET data = ?3, revision = ?4, update_time = ?5, delete_time = ?6
-         WHERE collection = ?1 AND id = ?2",
+        "UPDATE records SET data = ?2, revision = ?3, update_time = ?4, delete_time = ?5
+         WHERE path = ?1",
         params![
-            updated.collection,
-            updated.id,
+            canonical,
             Value::Object(updated.data.clone()).to_string(),
             updated.revision,
             updated.update_time,
@@ -2070,8 +2528,8 @@ pub(crate) fn link_on_tx(
 ) -> Result<()> {
     filter::check_path(rel)?;
     for path in [from_path, to_path] {
-        let (c, id) = split_path(path)?;
-        get_row(tx, c, id)?;
+        let parsed = crate::paths::parse_resource_path(path)?;
+        get_row_by_path(tx, &parsed.full_path())?;
     }
     tx.execute(
         "INSERT OR IGNORE INTO links (from_path, rel, to_path, actor, create_time)
@@ -2088,8 +2546,8 @@ pub(crate) fn unlink_on_tx(
     to_path: &str,
 ) -> Result<()> {
     filter::check_path(rel)?;
-    split_path(from_path)?;
-    split_path(to_path)?;
+    crate::paths::parse_resource_path(from_path)?;
+    crate::paths::parse_resource_path(to_path)?;
     tx.execute(
         "DELETE FROM links WHERE from_path = ?1 AND rel = ?2 AND to_path = ?3",
         params![from_path, rel, to_path],
@@ -2108,6 +2566,21 @@ pub(crate) fn register_collection_on_tx(
             "collection \"{}\" already exists",
             norm.name
         )));
+    }
+    if let Some(parent_key) = norm.parent.as_deref() {
+        if parent_key == norm.name {
+            return Err(Error::invalid(format!(
+                "collection \"{}\" cannot be its own parent",
+                norm.name
+            )));
+        }
+        let parent_ok = parent_key == "users" || collection_exists_conn(tx, parent_key)?;
+        if !parent_ok {
+            return Err(Error::invalid(format!(
+                "collection \"{}\" references unknown parent collection \"{parent_key}\"",
+                norm.name
+            )));
+        }
     }
     for target in schema::reference_targets(&norm) {
         let ok = target == "users"
@@ -2131,10 +2604,11 @@ pub(crate) fn register_collection_on_tx(
         .map_err(|e| Error::Internal(format!("can't serialize policy: {e}")))?;
     let now = timefmt::now();
     tx.execute(
-        "INSERT INTO collections (name, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO collections (name, parent, type_name, id_prefix, description, fields, policy, created_by, create_time, update_time)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             norm.name,
+            norm.parent,
             norm.type_name,
             norm.id_prefix,
             norm.description,
@@ -2151,6 +2625,13 @@ pub(crate) fn register_collection_on_tx(
 pub(crate) fn update_collection_on_tx(tx: &Connection, spec: &Collection) -> Result<Collection> {
     let existing = get_collection_conn(tx, &spec.name)?;
     let mut merged = spec.clone();
+    if merged.parent.is_none() {
+        merged.parent = existing.parent.clone();
+    } else if merged.parent != existing.parent {
+        return Err(Error::invalid(
+            "cannot change a collection's parent after creation",
+        ));
+    }
     if merged.id_prefix.is_empty() {
         merged.id_prefix = existing.id_prefix;
     }
@@ -2196,7 +2677,11 @@ pub(crate) fn update_collection_on_tx(tx: &Connection, spec: &Collection) -> Res
     Ok(updated)
 }
 
-pub(crate) fn delete_collection_on_tx(tx: &Connection, name: &str, force: bool) -> Result<()> {
+fn delete_collection_subtree_on_tx(
+    tx: &Connection,
+    name: &str,
+    force: bool,
+) -> Result<(Vec<String>, i64)> {
     if name == "users" {
         return Err(Error::FailedPrecondition(
             "the built-in \"users\" collection cannot be deleted".into(),
@@ -2205,47 +2690,59 @@ pub(crate) fn delete_collection_on_tx(tx: &Connection, name: &str, force: bool) 
     if !collection_exists_conn(tx, name)? {
         return Err(Error::NotFound(format!("no collection named \"{name}\"")));
     }
-    let others: Vec<Collection> = {
+
+    let all: Vec<Collection> = {
         let mut stmt = tx.prepare(
-            "SELECT name, type_name, id_prefix, description, fields, policy
-             FROM collections WHERE name != ?1 ORDER BY name ASC",
+            "SELECT name, parent, type_name, id_prefix, description, fields, policy
+             FROM collections ORDER BY name ASC",
         )?;
-        let rows = stmt.query_map(params![name], row_to_collection)?;
+        let rows = stmt.query_map([], row_to_collection)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row??);
         }
         out
     };
-    for other in &others {
-        if schema::reference_targets(other).contains(&name) {
-            return Err(Error::FailedPrecondition(format!(
-                "collection \"{name}\" is still referenced by \"{}\"",
-                other.name
-            )));
+
+    let prefix = format!("{name}/");
+    let mut subtree: Vec<Collection> = all
+        .iter()
+        .filter(|c| c.name == name || c.name.starts_with(&prefix))
+        .cloned()
+        .collect();
+    let subtree_names: HashSet<&str> = subtree.iter().map(|c| c.name.as_str()).collect();
+
+    if subtree.len() > 1 && !force {
+        let child_names: Vec<&str> = subtree
+            .iter()
+            .filter(|c| c.name != name)
+            .map(|c| c.name.as_str())
+            .collect();
+        return Err(Error::FailedPrecondition(format!(
+            "collection \"{name}\" still has child collection(s): {}",
+            child_names.join(", ")
+        )));
+    }
+
+    // Refuse if any collection outside the deleted subtree references a collection inside it.
+    for other in &all {
+        if subtree_names.contains(other.name.as_str()) {
+            continue;
+        }
+        for target in schema::reference_targets(other) {
+            if subtree_names.contains(target) {
+                return Err(Error::FailedPrecondition(format!(
+                    "collection \"{target}\" is still referenced by \"{}\"",
+                    other.name
+                )));
+            }
         }
     }
-    if force {
-        let live_rows: Vec<Resource> = {
-            let mut stmt = tx.prepare(
-                "SELECT collection, id, owner, data, revision, create_time, update_time, delete_time, created_by
-                 FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY id ASC",
-            )?;
-            let rows = stmt.query_map(params![name], row_to_resource)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
-            }
-            out
-        };
-        let now = timefmt::now();
-        for mut rec in live_rows {
-            rec.revision += 1;
-            rec.update_time = now.clone();
-            rec.delete_time = Some(now.clone());
-            log_change(tx, &rec, "delete", "system", None, None)?;
-        }
-    } else {
+
+    // Order deepest children first so descendant records/schemas are removed bottom-up.
+    subtree.sort_by(|a, b| b.depth().cmp(&a.depth()).then_with(|| a.name.cmp(&b.name)));
+
+    if !force {
         let live: i64 = tx.query_row(
             "SELECT COUNT(*) FROM records WHERE collection = ?1 AND delete_time IS NULL",
             params![name],
@@ -2257,15 +2754,51 @@ pub(crate) fn delete_collection_on_tx(tx: &Connection, name: &str, force: bool) 
             )));
         }
     }
-    tx.execute(
-        "DELETE FROM links
-         WHERE substr(from_path, 1, length(?1) + 1) = ?1 || '/'
-            OR substr(to_path, 1, length(?1) + 1) = ?1 || '/'",
-        params![name],
-    )?;
-    tx.execute("DELETE FROM records WHERE collection = ?1", params![name])?;
-    crate::search::remove_collection_conn(tx, name)?;
-    tx.execute("DELETE FROM collections WHERE name = ?1", params![name])?;
+
+    let mut last_seq = 0i64;
+    let now = timefmt::now();
+    let mut deleted_names = Vec::with_capacity(subtree.len());
+    for coll in &subtree {
+        if force {
+            let live_rows: Vec<Resource> = {
+                let mut stmt = tx.prepare(
+                    "SELECT collection, parent, id, owner, data, revision, create_time, update_time, delete_time, created_by
+                     FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY path ASC",
+                )?;
+                let rows = stmt.query_map(params![coll.name], row_to_resource)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row??);
+                }
+                out
+            };
+            for mut rec in live_rows {
+                rec.revision += 1;
+                rec.update_time = now.clone();
+                rec.delete_time = Some(now.clone());
+                let seq = log_change(tx, &rec, "delete", "system", None, None)?;
+                if seq > last_seq {
+                    last_seq = seq;
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM links
+             WHERE from_path IN (SELECT path FROM records WHERE collection = ?1)
+                OR to_path IN (SELECT path FROM records WHERE collection = ?1)",
+            params![coll.name],
+        )?;
+        tx.execute("DELETE FROM records WHERE collection = ?1", params![coll.name])?;
+        crate::grants::delete_grants_for_collection_conn(tx, &coll.name)?;
+        crate::search::remove_collection_conn(tx, &coll.name)?;
+        tx.execute("DELETE FROM collections WHERE name = ?1", params![coll.name])?;
+        deleted_names.push(coll.name.clone());
+    }
+    Ok((deleted_names, last_seq))
+}
+
+pub(crate) fn delete_collection_on_tx(tx: &Connection, name: &str, force: bool) -> Result<()> {
+    let _ = delete_collection_subtree_on_tx(tx, name, force)?;
     Ok(())
 }
 
@@ -3600,5 +4133,357 @@ mod tests {
         );
         assert_eq!(fused[0], "documents/d1", "doc ranked high in both wins RRF");
         assert!(fused.contains(&"documents/d4".to_string()));
+    }
+
+    #[test]
+    fn nested_collections_crud_kebab_case_users_parent_and_cascade_delete() {
+        use crate::{Field, Kind};
+        let store = Store::open_in_memory().unwrap();
+        let user = store
+            .create("users", Some("alex"), json!({ "display_name": "Alex" }), "users/alex")
+            .unwrap();
+        assert!(user.to_json().get("parent").is_none());
+
+        // Register top-level + kebab-case nested + depth-3 + users child + duplicate leaf segments.
+        store
+            .register_collections(
+                &[
+                    Collection {
+                        name: "projects".into(),
+                        parent: None,
+                        type_name: "project".into(),
+                        id_prefix: "pr".into(),
+                        description: "Projects".into(),
+                        fields: vec![Field {
+                            name: "title".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                    Collection {
+                        name: "work-items".into(),
+                        parent: Some("projects".into()),
+                        type_name: "work-item".into(),
+                        id_prefix: String::new(),
+                        description: "Work items".into(),
+                        fields: vec![Field {
+                            name: "title".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                    Collection {
+                        name: "projects/work-items/sub-tasks".into(),
+                        parent: None, // inferred from parent-qualified name
+                        type_name: "sub-task".into(),
+                        id_prefix: "st".into(),
+                        description: "Sub-tasks".into(),
+                        fields: vec![Field {
+                            name: "title".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                    Collection {
+                        name: "posts".into(),
+                        parent: None,
+                        type_name: "post".into(),
+                        id_prefix: "po".into(),
+                        description: "Posts".into(),
+                        fields: vec![Field {
+                            name: "title".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                    Collection {
+                        name: "comments".into(),
+                        parent: Some("projects".into()),
+                        type_name: "project-comment".into(),
+                        id_prefix: "cm".into(),
+                        description: "Project comments".into(),
+                        fields: vec![Field {
+                            name: "body".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                    Collection {
+                        name: "comments".into(),
+                        parent: Some("posts".into()),
+                        type_name: "post-comment".into(),
+                        id_prefix: "pc".into(),
+                        description: "Post comments".into(),
+                        fields: vec![Field {
+                            name: "body".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                    Collection {
+                        name: "notes".into(),
+                        parent: Some("users".into()),
+                        type_name: "user-note".into(),
+                        id_prefix: "nt".into(),
+                        description: "User notes".into(),
+                        fields: vec![Field {
+                            name: "text".into(),
+                            kind: Kind::String,
+                            required: true,
+                            description: String::new(),
+                        }],
+                        policy: None,
+                    },
+                ],
+                "users/alex",
+            )
+            .unwrap();
+
+        let wi = store.collection("projects/work-items").unwrap();
+        assert_eq!(wi.parent.as_deref(), Some("projects"));
+        assert_eq!(wi.segment(), "work-items");
+        assert!(store.collection("projects/comments").is_ok());
+        assert!(store.collection("posts/comments").is_ok());
+        assert!(store.collection("users/notes").is_ok());
+
+        // Immutable parent on schema update.
+        let mut bad_update = wi.clone();
+        bad_update.parent = Some("posts".into());
+        assert!(matches!(
+            store.update_collection(&bad_update, "users/alex"),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // Create parent records with different owners + identical child IDs under different parents.
+        let p1 = store
+            .create(
+                "projects",
+                Some("p1"),
+                json!({ "title": "Alpha", "owner": "users/alex" }),
+                "users/alex",
+            )
+            .unwrap();
+        let p2 = store
+            .create(
+                "projects",
+                Some("p2"),
+                json!({ "title": "Beta", "owner": "household" }),
+                "users/alex",
+            )
+            .unwrap();
+
+        let item1 = store
+            .create_in_parent(
+                "projects/work-items",
+                &p1.path(),
+                Some("item-1"),
+                json!({ "title": "Wire roof" }),
+                "users/alex",
+            )
+            .unwrap();
+        assert_eq!(item1.parent, "projects/p1");
+        assert_eq!(item1.path(), "projects/p1/work-items/item-1");
+        assert_eq!(item1.owner, "users/alex", "should inherit parent owner");
+        assert_eq!(item1.to_json()["parent"], "projects/p1");
+
+        let item2 = store
+            .create_in_parent(
+                "projects/work-items",
+                &p2.path(),
+                Some("item-1"), // same ID under different parent!
+                json!({ "title": "Paint fence" }),
+                "users/alex",
+            )
+            .unwrap();
+        assert_eq!(item2.path(), "projects/p2/work-items/item-1");
+        assert_eq!(item2.owner, "household");
+
+        let sub1 = store
+            .create_in_parent(
+                "projects/work-items/sub-tasks",
+                &item1.path(),
+                Some("s1"),
+                json!({ "title": "Buy wire" }),
+                "users/alex",
+            )
+            .unwrap();
+        assert_eq!(sub1.path(), "projects/p1/work-items/item-1/sub-tasks/s1");
+        assert_eq!(sub1.owner, "users/alex");
+
+        // Built-in users parent record.
+        let note = store
+            .create_in_parent(
+                "users/notes",
+                "users/alex",
+                Some("n1"),
+                json!({ "text": "Personal note" }),
+                "users/alex",
+            )
+            .unwrap();
+        assert_eq!(note.path(), "users/alex/notes/n1");
+
+        // AEP-159 wildcard listing across parents.
+        let all_items = store
+            .list(
+                "projects/work-items",
+                &ListParams {
+                    parent: Some(
+                        crate::paths::parse_collection_path("projects/-/work-items", true)
+                            .unwrap()
+                            .to_parent_query(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(all_items.results.len(), 2);
+
+        let p1_items = store
+            .list(
+                "projects/work-items",
+                &ListParams {
+                    parent: Some(crate::paths::ParentQuery::Exact("projects/p1".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(p1_items.results.len(), 1);
+        assert_eq!(p1_items.results[0].path(), "projects/p1/work-items/item-1");
+
+        let all_subs = store
+            .list(
+                "projects/work-items/sub-tasks",
+                &ListParams {
+                    parent: Some(
+                        crate::paths::parse_collection_path(
+                            "projects/-/work-items/-/sub-tasks",
+                            true,
+                        )
+                        .unwrap()
+                        .to_parent_query(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(all_subs.results.len(), 1);
+
+        // AEP-135 cascading delete: refused with 409 without force.
+        let err = store
+            .delete_by_path(&p1.path(), None, false, "users/alex")
+            .unwrap_err();
+        assert!(matches!(err, Error::Problem { status: 409, .. }));
+
+        // Force delete soft-deletes descendants + parent atomically.
+        store
+            .delete_by_path(&p1.path(), None, true, "users/alex")
+            .unwrap();
+        assert!(store.get_by_path(&p1.path()).unwrap().delete_time.is_some());
+        assert!(store.get_by_path(&item1.path()).unwrap().delete_time.is_some());
+        assert!(store.get_by_path(&sub1.path()).unwrap().delete_time.is_some());
+
+        // Undeleting a child while parent is still deleted is refused.
+        let err = store
+            .undelete_by_path(&item1.path(), None, "users/alex")
+            .unwrap_err();
+        assert!(matches!(err, Error::FailedPrecondition(_)));
+
+        // Undeleting top-down succeeds.
+        store
+            .undelete_by_path(&p1.path(), None, "users/alex")
+            .unwrap();
+        store
+            .undelete_by_path(&item1.path(), None, "users/alex")
+            .unwrap();
+        store
+            .undelete_by_path(&sub1.path(), None, "users/alex")
+            .unwrap();
+        assert!(store.get_by_path(&sub1.path()).unwrap().delete_time.is_none());
+
+        // Deleting a parent collection with child collections fails without force, succeeds with force.
+        assert!(matches!(
+            store.delete_collection_force("projects", false),
+            Err(Error::FailedPrecondition(_))
+        ));
+        store.delete_collection_force("projects", true).unwrap();
+        assert!(store.collection("projects").is_err());
+        assert!(store.collection("projects/work-items").is_err());
+        assert!(store.collection("projects/work-items/sub-tasks").is_err());
+    }
+
+    #[test]
+    fn legacy_records_table_migrates_to_nested_schema() {
+        let db_path = std::env::temp_dir().join(format!(
+            "homestead-legacy-migration-{}.db",
+            crate::ids::generate("db")
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE collections (
+                    name TEXT PRIMARY KEY,
+                    type_name TEXT NOT NULL,
+                    id_prefix TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    fields TEXT NOT NULL,
+                    policy TEXT,
+                    created_by TEXT NOT NULL,
+                    create_time TEXT NOT NULL,
+                    update_time TEXT NOT NULL
+                );
+                CREATE TABLE records (
+                    collection TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    create_time TEXT NOT NULL,
+                    update_time TEXT NOT NULL,
+                    delete_time TEXT,
+                    created_by TEXT NOT NULL,
+                    PRIMARY KEY (collection, id)
+                );
+                CREATE TABLE changes (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    collection TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    op TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    person TEXT,
+                    time TEXT NOT NULL,
+                    patch TEXT,
+                    snapshot TEXT NOT NULL
+                );
+                INSERT INTO collections VALUES (
+                    'projects', 'project', 'pr', '', '[{\"name\":\"title\",\"kind\":\"string\",\"required\":true}]',
+                    NULL, 'users/alex', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                );
+                INSERT INTO records VALUES (
+                    'projects', 'p1', 'household', '{\"title\":\"Legacy\"}', 1,
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL, 'users/alex'
+                );",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let rec = store.get_by_path("projects/p1").unwrap();
+        assert_eq!(rec.parent, "");
+        assert_eq!(rec.path(), "projects/p1");
+        assert_eq!(rec.data["title"], "Legacy");
+        let _ = std::fs::remove_file(&db_path);
     }
 }

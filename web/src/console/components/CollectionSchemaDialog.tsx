@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import type { CollectionType } from "../context/HomesteadContext";
+import { collectionDepth, collectionLeafSegment, encodePathSegments } from "@/lib/format";
+import { useHomestead, type CollectionType } from "../context/HomesteadContext";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -181,6 +182,8 @@ interface CollectionSchemaDialogProps {
   onOpenChange: (open: boolean) => void;
   /** When set, edits an existing collection via `PATCH /v1/types/{name}`. */
   initial?: CollectionType | null;
+  /** Optional default parent collection when creating a new nested subcollection. */
+  defaultParent?: string;
   onSaved: (name: string) => Promise<void> | void;
 }
 
@@ -188,21 +191,35 @@ export function CollectionSchemaDialog({
   open,
   onOpenChange,
   initial,
+  defaultParent,
   onSaved,
 }: CollectionSchemaDialogProps) {
+  const { types } = useHomestead();
   const isEdit = Boolean(initial);
   const [saving, setSaving] = useState(false);
   const [name, setName] = useState("");
+  const [parent, setParent] = useState("");
   const [typeName, setTypeName] = useState("");
   const [description, setDescription] = useState("");
   const [fields, setFields] = useState<DraftField[]>(() => parseInitialFields(initial));
   const [policy, setPolicy] = useState<PolicyDraft>(() => parseInitialPolicy(initial));
   const [policyOpen, setPolicyOpen] = useState(false);
 
+  const parentCandidates = useMemo(() => {
+    const set = new Set<string>(["users"]);
+    for (const t of types) {
+      if (collectionDepth(t.name) < 5) {
+        set.add(t.name);
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [types]);
+
   useEffect(() => {
     if (!open) return;
     if (initial) {
       setName(initial.name || "");
+      setParent(initial.parent || "");
       setTypeName(String(initial.type_name || ""));
       setDescription(initial.description || "");
       setFields(parseInitialFields(initial));
@@ -211,20 +228,27 @@ export function CollectionSchemaDialog({
       setPolicyOpen(hasAnyPolicy(parsedPolicy));
     } else {
       setName("");
+      setParent(defaultParent || "");
       setTypeName("");
       setDescription("");
       setFields([{ name: "title", kind: "string", required: true, extra: "", description: "" }]);
       setPolicy({ ...EMPTY_POLICY });
       setPolicyOpen(false);
     }
-  }, [open, initial]);
+  }, [open, initial, defaultParent]);
 
   const handleSave = async () => {
-    const cleanName = name.trim().toLowerCase();
-    if (!cleanName) {
-      toast.error("Collection name is required (e.g. recipes)");
+    const rawName = name.trim().toLowerCase();
+    const cleanParent = parent.trim().toLowerCase();
+    if (!rawName) {
+      toast.error("Collection name is required (e.g. recipes or work-items)");
       return;
     }
+    const cleanName = isEdit
+      ? rawName
+      : cleanParent && !rawName.startsWith(`${cleanParent}/`) && !rawName.includes("/")
+        ? `${cleanParent}/${rawName}`
+        : rawName;
     const payloadFields = fields
       .filter((f) => f.rawComplex || f.name.trim())
       .map((f) => {
@@ -251,12 +275,13 @@ export function CollectionSchemaDialog({
     }
     setSaving(true);
     try {
+      const leaf = collectionLeafSegment(cleanName);
       const singular =
         typeName.trim().toLowerCase() ||
-        (cleanName.endsWith("s") && cleanName.length > 2 ? cleanName.slice(0, -1) : cleanName);
+        (leaf.endsWith("s") && leaf.length > 2 ? leaf.slice(0, -1) : leaf);
       const policyPayload = buildPolicyPayload(policy);
       if (isEdit) {
-        await api("PATCH", `types/${encodeURIComponent(cleanName)}`, {
+        await api("PATCH", `types/${encodePathSegments(cleanName)}`, {
           type_name: singular,
           description: description.trim(),
           fields: payloadFields,
@@ -270,6 +295,7 @@ export function CollectionSchemaDialog({
           description: description.trim(),
           fields: payloadFields,
         };
+        if (cleanParent) body.parent = cleanParent;
         if (policyPayload) body.policy = policyPayload;
         await api("POST", "types", body);
         toast.success(`Created collection "${cleanName}"`);
@@ -295,12 +321,45 @@ export function CollectionSchemaDialog({
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-1">
+          {isEdit ? (
+            parent ? (
+              <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                Parent collection: <code className="font-mono font-medium text-foreground">{parent}</code>{" "}
+                <span>(immutable after creation)</span>
+              </div>
+            ) : null
+          ) : (
+            <div className="space-y-1.5">
+              <Label htmlFor="coll-parent">Parent collection (optional)</Label>
+              <select
+                id="coll-parent"
+                value={parent}
+                onChange={(e) => setParent(e.target.value)}
+                className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm"
+              >
+                <option value="">None (top-level collection)</option>
+                {parentCandidates.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+              {parent && (
+                <p className="text-[11px] text-muted-foreground">
+                  Canonical key will be{" "}
+                  <code className="font-mono text-foreground">
+                    {parent}/{collectionLeafSegment(name.trim().toLowerCase()) || "subcollection"}
+                  </code>
+                </p>
+              )}
+            </div>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <Label htmlFor="coll-name">Collection name</Label>
+              <Label htmlFor="coll-name">{parent && !isEdit ? "Subcollection segment" : "Collection name"}</Label>
               <Input
                 id="coll-name"
-                placeholder="recipes"
+                placeholder={parent ? "work-items" : "recipes, work-items"}
                 value={name}
                 disabled={isEdit}
                 onChange={(e) => setName(e.target.value)}
@@ -310,7 +369,7 @@ export function CollectionSchemaDialog({
               <Label htmlFor="coll-singular">Singular type name</Label>
               <Input
                 id="coll-singular"
-                placeholder="recipe"
+                placeholder={parent ? "work-item" : "recipe"}
                 value={typeName}
                 onChange={(e) => setTypeName(e.target.value)}
               />

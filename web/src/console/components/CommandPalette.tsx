@@ -95,7 +95,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                   value={`${hit.title} ${hit.collection} ${hit.snippet || ""}`}
                   onSelect={() => {
                     onOpenChange(false);
-                    navigate(`#/r/${hit.collection}/${hit.id}`);
+                    navigate(`#/r/${hit.path || `${hit.collection}/${hit.id}`}`);
                   }}
                 >
                   <FileText className="mr-2 size-4 shrink-0 text-primary" />

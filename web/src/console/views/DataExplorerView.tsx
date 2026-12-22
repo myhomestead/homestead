@@ -1,8 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { Code2, Database, Download, FileJson, Plus, Search } from "lucide-react";
+import { Code2, CornerDownRight, Database, Download, FileJson, Plus, Search } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { collectionIcon, title, words } from "@/lib/format";
+import {
+  collectionDepth,
+  collectionIcon,
+  collectionLeafSegment,
+  title,
+  wildcardListPath,
+  words,
+} from "@/lib/format";
 import { useHomestead } from "../context/HomesteadContext";
 import { CollectionSchemaDialog } from "../components/CollectionSchemaDialog";
 import { PageHeader } from "@/components/shared/page-header";
@@ -37,11 +44,41 @@ export function DataExplorerView() {
   }, [refreshTypes]);
 
   const ordered = useMemo(() => {
-    return [...types].sort((a, b) => {
-      if (a.name === "users" && b.name !== "users") return 1;
-      if (b.name === "users" && a.name !== "users") return -1;
-      return a.name.localeCompare(b.name);
-    });
+    // Group nested subcollections immediately after their parent in lexicographical tree order.
+    const byParent = new Map<string, typeof types>();
+    for (const t of types) {
+      const p = t.parent || "";
+      const list = byParent.get(p) || [];
+      list.push(t);
+      byParent.set(p, list);
+    }
+    for (const list of byParent.values()) {
+      list.sort((a, b) => {
+        if (a.name === "users" && b.name !== "users") return 1;
+        if (b.name === "users" && a.name !== "users") return -1;
+        return a.name.localeCompare(b.name);
+      });
+    }
+    const result: typeof types = [];
+    const seen = new Set<string>();
+    const visit = (parentKey: string) => {
+      for (const item of byParent.get(parentKey) || []) {
+        if (seen.has(item.name)) continue;
+        seen.add(item.name);
+        result.push(item);
+        visit(item.name);
+      }
+    };
+    visit("");
+    // Include any orphans (e.g. subcollections whose parent is `users` if `users` isn't listed)
+    for (const t of types) {
+      if (!seen.has(t.name)) {
+        seen.add(t.name);
+        result.push(t);
+        visit(t.name);
+      }
+    }
+    return result;
   }, [types]);
 
   const totalRecords = useMemo(
@@ -56,7 +93,7 @@ export function DataExplorerView() {
       const fieldNames = Array.isArray(t.fields)
         ? t.fields.map((f: any) => f?.name || "").join(" ")
         : Object.keys(t.fields || {}).join(" ");
-      const haystack = `${t.name} ${title(t.name)} ${t.description || ""} ${fieldNames}`.toLowerCase();
+      const haystack = `${t.name} ${t.parent || ""} ${title(t.name)} ${t.description || ""} ${fieldNames}`.toLowerCase();
       return haystack.includes(q);
     });
   }, [ordered, query]);
@@ -69,7 +106,7 @@ export function DataExplorerView() {
       for (const t of ordered) {
         const res = await api<{ results?: unknown[] }>(
           "GET",
-          `${t.name}?max_page_size=200`,
+          `${wildcardListPath(t.name)}?max_page_size=200`,
         ).catch(() => ({ results: [] }));
         colls[t.name] = res.results || [];
       }
@@ -210,6 +247,8 @@ export function DataExplorerView() {
           <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
             {visible.map((t) => {
               const count = counts[t.name] ?? 0;
+              const depth = collectionDepth(t.name);
+              const leaf = collectionLeafSegment(t.name);
               const fieldList = Array.isArray(t.fields)
                 ? t.fields.map((f: any) => f?.name).filter(Boolean)
                 : Object.keys(t.fields || {});
@@ -220,16 +259,29 @@ export function DataExplorerView() {
                 <a key={t.name} href={`#/c/${t.name}`} className="group block">
                   <Card className="h-full transition-all group-hover:-translate-y-0.5 group-hover:border-primary/50 group-hover:shadow-md">
                     <CardContent className="flex h-full flex-col justify-between gap-3 py-4">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2 font-semibold text-foreground">
-                          <span aria-hidden="true" className="text-base">
-                            {collectionIcon(t.name)}
-                          </span>
-                          <span className="truncate">{title(t.name)}</span>
+                      <div className="space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2 font-semibold text-foreground">
+                            {depth > 1 && (
+                              <CornerDownRight className="size-3.5 shrink-0 text-muted-foreground" />
+                            )}
+                            <span aria-hidden="true" className="text-base">
+                              {collectionIcon(leaf)}
+                            </span>
+                            <span className="truncate">{title(leaf)}</span>
+                          </div>
+                          <Badge variant="secondary" className="shrink-0 font-normal">
+                            {count} {count === 1 ? "item" : "items"}
+                          </Badge>
                         </div>
-                        <Badge variant="secondary" className="shrink-0 font-normal">
-                          {count} {count === 1 ? "item" : "items"}
-                        </Badge>
+                        {t.parent && (
+                          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <span>in</span>
+                            <Badge variant="outline" className="font-mono text-[10px] font-normal">
+                              {t.parent}
+                            </Badge>
+                          </div>
+                        )}
                       </div>
                       {subtitle && (
                         <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">

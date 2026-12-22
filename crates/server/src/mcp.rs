@@ -54,10 +54,11 @@ pub(crate) fn homestead_tools() -> Value {
          "description": "List all registered AEP collections and their field schemas.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "create_schema",
-         "description": "Register a new dynamic AEP collection schema (admin only).",
+         "description": "Register a new dynamic AEP collection schema (admin only). Optionally specify `parent` (e.g. `projects` or `users`) to create a nested subcollection.",
          "inputSchema": {"type": "object", "required": ["name", "fields"], "properties": {
-            "name": {"type": "string", "description": "Lowercase AEP-122 collection name, e.g. recipes"},
-            "type_name": {"type": "string", "description": "Singular resource name, e.g. recipe"},
+            "name": {"type": "string", "description": "Lowercase AEP-122 collection name or parent-qualified key, e.g. recipes, work-items, or projects/tasks"},
+            "parent": {"type": "string", "description": "Optional parent collection key, e.g. projects or users"},
+            "type_name": {"type": "string", "description": "Singular resource name, e.g. recipe or work-item"},
             "id_prefix": {"type": "string", "description": "Optional 2-letter ID prefix, e.g. rp"},
             "description": {"type": "string"},
             "fields": {"type": "array", "items": {"type": "object"}},
@@ -65,14 +66,14 @@ pub(crate) fn homestead_tools() -> Value {
         {"name": "update_schema",
          "description": "Update an existing dynamic AEP collection's description, type_name, fields, or CEL policy (admin only).",
          "inputSchema": {"type": "object", "required": ["name"], "properties": {
-            "name": {"type": "string", "description": "Existing collection name"},
+            "name": {"type": "string", "description": "Existing collection name (parent-qualified for nested collections, e.g. projects/tasks)"},
             "type_name": {"type": "string"},
             "id_prefix": {"type": "string"},
             "description": {"type": "string"},
             "fields": {"type": "array", "items": {"type": "object"}},
             "policy": {"type": ["object", "null"]}}}},
         {"name": "delete_schema",
-         "description": "Delete a custom dynamic AEP collection (admin only). Refuses built-in 'users' or referenced collections; pass force: true to delete even with live records.",
+         "description": "Delete a custom dynamic AEP collection (admin only). Refuses built-in 'users' or referenced collections; pass force: true to delete even with child collections or live records.",
          "inputSchema": {"type": "object", "required": ["name"], "properties": {
             "name": {"type": "string"},
             "force": {"type": "boolean"}}}},
@@ -83,15 +84,16 @@ pub(crate) fn homestead_tools() -> Value {
             "collection": {"type": "string"},
             "limit": {"type": "integer"}}}},
         {"name": "list_records",
-         "description": "List records in a collection with optional AEP-160 CEL filter, ordering, and cursor pagination.",
+         "description": "List records in a collection (including nested collections like `projects/tasks`) with optional `parent` (concrete path or `-` wildcard like `projects/-`), AEP-160 CEL filter, ordering, and cursor pagination.",
          "inputSchema": {"type": "object", "required": ["collection"], "properties": {
             "collection": {"type": "string"},
+            "parent": {"type": "string", "description": "Optional parent resource path for nested collections (e.g. projects/pr1 or projects/- for wildcard)"},
             "filter": {"type": "string"},
             "order_by": {"type": "string"},
             "max_page_size": {"type": "integer"},
             "page_token": {"type": "string"}}}},
         {"name": "get_record",
-         "description": "Fetch a single record by canonical AEP-122 path along with its cross-collection links.",
+         "description": "Fetch a single record by canonical AEP-122 path (e.g. projects/pr1 or projects/pr1/tasks/tk1) along with its cross-collection links.",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"}}}},
         {"name": "read_blob",
@@ -106,9 +108,10 @@ pub(crate) fn homestead_tools() -> Value {
             "rel": {"type": "string"},
             "direction": {"type": "string", "enum": ["both", "from", "to"]}}}},
         {"name": "create_record",
-         "description": "Create a record in a collection (returns the record or an AEP-151 Operation if human approval is required).",
+         "description": "Create a record in a collection (returns the record or an AEP-151 Operation if human approval is required). Pass `parent` for nested collections.",
          "inputSchema": {"type": "object", "required": ["collection", "body"], "properties": {
             "collection": {"type": "string"},
+            "parent": {"type": "string", "description": "Required for nested collections: parent resource path, e.g. projects/pr1"},
             "id": {"type": "string"},
             "body": {"type": "object"}}}},
         {"name": "update_record",
@@ -118,10 +121,11 @@ pub(crate) fn homestead_tools() -> Value {
             "patch": {"type": "object"},
             "if_match": {"type": "string"}}}},
         {"name": "delete_record",
-         "description": "Soft-delete a record (returns the record or an AEP-151 Operation if human approval is required).",
+         "description": "Soft-delete a record (returns the record or an AEP-151 Operation if human approval is required). Pass force: true to cascade-delete live child records.",
          "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"},
-            "if_match": {"type": "string"}}}},
+            "if_match": {"type": "string"},
+            "force": {"type": "boolean"}}}},
         {"name": "propose_changes",
          "description": "Submit an atomic multi-op Proposal (1..=100 record, link, schema, or blob changes; supports $ref:N intra-batch links). Returns an AEP-151 Operation (done: false) awaiting human review.",
          "inputSchema": {"type": "object", "required": ["changes"], "properties": {
@@ -348,7 +352,7 @@ impl McpSessions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum McpResourceUri {
     Collection(String),
-    Record(String, String),
+    Record { collection: String, path: String },
     Operation(String),
 }
 
@@ -359,17 +363,20 @@ impl McpResourceUri {
             return None;
         }
         if let Some(coll) = rest.strip_prefix("collections/") {
-            if coll.is_empty() || coll.contains('/') {
+            if coll.is_empty() || coll.starts_with('/') || coll.ends_with('/') {
+                return None;
+            }
+            if homestead_core::schema::validate_collection_key(coll).is_err() && coll != "people" {
                 return None;
             }
             return Some(Self::Collection(coll.to_string()));
         }
         if let Some(rec) = rest.strip_prefix("records/") {
-            let (coll, id) = rec.split_once('/')?;
-            if coll.is_empty() || id.is_empty() || id.contains('/') {
-                return None;
-            }
-            return Some(Self::Record(coll.to_string(), id.to_string()));
+            let parsed = homestead_core::paths::parse_resource_path(rec).ok()?;
+            return Some(Self::Record {
+                collection: parsed.collection.clone(),
+                path: parsed.full_path(),
+            });
         }
         if let Some(op_id) = rest.strip_prefix("operations/") {
             if op_id.is_empty() || op_id.contains('/') {
@@ -383,7 +390,7 @@ impl McpResourceUri {
     fn canonical(&self) -> String {
         match self {
             Self::Collection(c) => format!("homestead://collections/{c}"),
-            Self::Record(c, id) => format!("homestead://records/{c}/{id}"),
+            Self::Record { path, .. } => format!("homestead://records/{path}"),
             Self::Operation(id) => format!("homestead://operations/{id}"),
         }
     }
@@ -765,7 +772,12 @@ fn mcp_notifications_for_row(
     let Some(set) = subs else {
         return Ok(out);
     };
-    let record_uri = format!("homestead://records/{}/{}", row.collection, row.id);
+    let record_path = if row.path.is_empty() {
+        format!("{}/{}", row.collection, row.id)
+    } else {
+        row.path.clone()
+    };
+    let record_uri = format!("homestead://records/{record_path}");
     let coll_uri = format!("homestead://collections/{}", row.collection);
     let sub_rec = set.contains(&record_uri);
     let sub_coll = set.contains(&coll_uri);
@@ -803,9 +815,8 @@ fn mcp_notifications_for_row(
                 &row.snapshot,
             )?
         } else {
-            let before = hub.store.snapshot_at_before(
-                &row.collection,
-                &row.id,
+            let before = hub.store.snapshot_at_path_before(
+                &record_path,
                 row.revision - 1,
                 row.seq,
             )?;
@@ -822,7 +833,6 @@ fn mcp_notifications_for_row(
         "remove"
     };
 
-    let record_path = format!("{}/{}", row.collection, row.id);
     if sub_rec {
         out.push(json!({
             "jsonrpc": "2.0",
@@ -1334,9 +1344,8 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         }
         "get_record" => {
             let path = s(args, "path")?;
-            let (collection, id) = ops::split_path(path)?;
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            let res = ops::visible_with_actor(hub, who, Some(&actor), collection, id, Access::Read)?;
+            let res = ops::visible_by_path_with_actor(hub, who, Some(&actor), path, Access::Read)?;
             let links = ops::link_list_with_actor(hub, who, Some(&actor), path, None, Some("both"))
                 .unwrap_or_else(|_| json!([]));
             Ok(json!({
@@ -1422,6 +1431,11 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     )));
                 }
             }
+            let parent = args
+                .get("parent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             let id = args
                 .get("id")
                 .and_then(Value::as_str)
@@ -1433,7 +1447,17 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .filter(Value::is_object)
                 .ok_or_else(|| Error::invalid("body must be a JSON object"))?;
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            match ops::create_or_propose(hub, who, Some(&actor), collection, id, body).await? {
+            match ops::create_in_parent_or_propose(
+                hub,
+                who,
+                Some(&actor),
+                collection,
+                parent,
+                id,
+                body,
+            )
+            .await?
+            {
                 crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
                 crate::proposals::MutationOutcome::Pending(op) => {
                     serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
@@ -1442,7 +1466,8 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         }
         "update_record" => {
             let path = s(args, "path")?;
-            let (collection, id) = ops::split_path(path)?;
+            let parsed = homestead_core::paths::parse_resource_path(path)?;
+            let collection = parsed.collection.as_str();
             if let Principal::App { scopes, .. } = who {
                 if homestead_core::policy::scope_decision_for_record(
                     scopes,
@@ -1466,8 +1491,15 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty());
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            match ops::update_or_propose(hub, who, Some(&actor), collection, id, patch, if_match)
-                .await?
+            match ops::update_by_path_or_propose(
+                hub,
+                who,
+                Some(&actor),
+                &parsed.full_path(),
+                patch,
+                if_match,
+            )
+            .await?
             {
                 crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
                 crate::proposals::MutationOutcome::Pending(op) => {
@@ -1477,7 +1509,8 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         }
         "delete_record" => {
             let path = s(args, "path")?;
-            let (collection, id) = ops::split_path(path)?;
+            let parsed = homestead_core::paths::parse_resource_path(path)?;
+            let collection = parsed.collection.as_str();
             if let Principal::App { scopes, .. } = who {
                 if homestead_core::policy::scope_decision_for_record(
                     scopes,
@@ -1495,8 +1528,18 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 .get("if_match")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty());
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            match ops::delete_or_propose(hub, who, Some(&actor), collection, id, if_match).await? {
+            match ops::delete_by_path_or_propose(
+                hub,
+                who,
+                Some(&actor),
+                &parsed.full_path(),
+                if_match,
+                force,
+            )
+            .await?
+            {
                 crate::proposals::MutationOutcome::Immediate(res) => Ok(res.to_json()),
                 crate::proposals::MutationOutcome::Pending(op) => {
                     serde_json::to_value(op).map_err(|e| Error::Internal(e.to_string()))
@@ -1572,12 +1615,33 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
         }
         "list_records" => {
             let actor = hub.store.actor_context(who)?.as_agent_channel();
+            let collection = s(args, "collection")?;
+            let parent_query = match args
+                .get("parent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                Some(raw_parent) => {
+                    let leaf = homestead_core::paths::collection_segment(collection);
+                    let synthetic = format!("{raw_parent}/{leaf}");
+                    let parsed = homestead_core::paths::parse_collection_path(&synthetic, true)?;
+                    if parsed.collection != collection {
+                        return Err(Error::invalid(format!(
+                            "parent \"{raw_parent}\" does not match collection \"{collection}\""
+                        )));
+                    }
+                    Some(parsed.to_parent_query())
+                }
+                None => None,
+            };
             let page = ops::list_with_actor(
                 hub,
                 who,
                 Some(&actor),
-                s(args, "collection")?,
+                collection,
                 ListParams {
+                    parent: parent_query,
                     filter: args
                         .get("filter")
                         .and_then(Value::as_str)
@@ -1825,7 +1889,7 @@ fn validate_subscribe_uri(hub: &Hub, who: &Principal, uri: &str) -> Result<Strin
         ))
     })?;
     match &parsed {
-        McpResourceUri::Collection(coll) | McpResourceUri::Record(coll, _) => {
+        McpResourceUri::Collection(coll) | McpResourceUri::Record { collection: coll, .. } => {
             if coll != "people" {
                 hub.store.collection(coll)?;
             }
@@ -1874,10 +1938,10 @@ fn read_resource_dynamic(
                 .map_err(|e| format!("failed to serialize collection: {e}"))?;
             Ok(("application/json".into(), text))
         }
-        McpResourceUri::Record(coll, id) => {
+        McpResourceUri::Record { collection: coll, path } => {
             let rec = hub
                 .store
-                .get(&coll, &id)
+                .get_by_path(&path)
                 .map_err(|_| format!("no resource {uri}"))?;
             if rec.delete_time.is_some() {
                 return Err(format!("no resource {uri}"));

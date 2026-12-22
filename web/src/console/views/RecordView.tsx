@@ -1,9 +1,33 @@
-import { useCallback, useEffect, useState } from "react";
-import { BotOff, Edit3, History, Lock, Plus, RotateCcw, Share2, Trash2, Users } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  BotOff,
+  ChevronRight,
+  Edit3,
+  FolderTree,
+  History,
+  Lock,
+  Plus,
+  RotateCcw,
+  Share2,
+  Trash2,
+  Users,
+} from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { prettyValue, title, when, words } from "@/lib/format";
-import { useHomestead } from "../context/HomesteadContext";
+import {
+  collectionIcon,
+  collectionKeyFromRecordPath,
+  collectionLeafSegment,
+  encodePathSegments,
+  parentPathFromRecordPath,
+  prettyValue,
+  recordAncestors,
+  recordIdFromPath,
+  title,
+  when,
+  words,
+} from "@/lib/format";
+import { useHomestead, type CollectionType } from "../context/HomesteadContext";
 import { PageHeader } from "@/components/shared/page-header";
 import { SchemaForm } from "../components/SchemaForm";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,13 +37,37 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
-export function RecordView({ name, id }: { name: string; id: string }) {
+export function RecordView({ recordPath }: { recordPath: string }) {
   const { me, types, navigate } = useHomestead();
+  const name = collectionKeyFromRecordPath(recordPath);
+  const id = recordIdFromPath(recordPath);
+  const leaf = collectionLeafSegment(name);
+  const parentPath = parentPathFromRecordPath(recordPath);
+  const ancestors = useMemo(() => recordAncestors(recordPath), [recordPath]);
+  const apiPath = encodePathSegments(recordPath);
+
   const type = types.find((t) => t.name === name);
+  const childCollections = useMemo(
+    () => types.filter((t) => t.parent === name),
+    [types, name],
+  );
+
   const [record, setRecord] = useState<any>(null);
   const [revisions, setRevisions] = useState<any[]>([]);
   const [grants, setGrants] = useState<any[]>([]);
+  const [childRecords, setChildRecords] = useState<Record<string, any[]>>({});
+  const [creatingChild, setCreatingChild] = useState<CollectionType | null>(null);
+  const [cascadeDeleteError, setCascadeDeleteError] = useState<string | null>(null);
+  const [cascadeDeleting, setCascadeDeleting] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [shareSubject, setShareSubject] = useState("");
   const [shareVerbs, setShareVerbs] = useState("read");
@@ -27,14 +75,32 @@ export function RecordView({ name, id }: { name: string; id: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
+  const loadChildren = useCallback(async () => {
+    if (childCollections.length === 0) {
+      setChildRecords({});
+      return;
+    }
+    const entries = await Promise.all(
+      childCollections.map(async (child) => {
+        const childLeaf = collectionLeafSegment(child.name);
+        const res = await api<{ results?: any[] }>(
+          "GET",
+          `${apiPath}/${encodeURIComponent(childLeaf)}?max_page_size=25`,
+        ).catch(() => ({ results: [] }));
+        return [child.name, res.results || []] as const;
+      }),
+    );
+    setChildRecords(Object.fromEntries(entries));
+  }, [apiPath, childCollections]);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
       const [rec, revs, grs] = await Promise.all([
-        api<any>("GET", `${name}/${id}`),
-        api<any>("GET", `${name}/${id}/revisions`).catch(() => ({ results: [] })),
-        api<any>("GET", `${name}/${id}/grants`).catch(() => ({ results: [] })),
+        api<any>("GET", apiPath),
+        api<any>("GET", `${apiPath}/revisions`).catch(() => ({ results: [] })),
+        api<any>("GET", `${apiPath}/grants`).catch(() => ({ results: [] })),
       ]);
       setRecord(rec);
       setRevisions(revs?.results || []);
@@ -44,11 +110,21 @@ export function RecordView({ name, id }: { name: string; id: string }) {
     } finally {
       setLoading(false);
     }
-  }, [name, id]);
+  }, [apiPath]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (record) {
+      loadChildren();
+    }
+  }, [record, loadChildren]);
+
+  const backHref = parentPath
+    ? `#/c/${name}?parent=${encodeURIComponent(parentPath)}`
+    : `#/c/${name}`;
 
   if (loading) {
     return (
@@ -62,7 +138,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
   if (error || !record) {
     return (
       <div className="space-y-4">
-        <PageHeader title="Record not found" backHref={`#/c/${name}`} backLabel={title(name)} />
+        <PageHeader title="Record not found" backHref={backHref} backLabel={title(leaf)} />
         <Alert variant="destructive">
           <AlertDescription>{error || "Unable to load record."}</AlertDescription>
         </Alert>
@@ -71,7 +147,19 @@ export function RecordView({ name, id }: { name: string; id: string }) {
   }
 
   const dataObj: Record<string, any> = record.data || record;
-  const metaKeys = new Set(["path", "id", "collection", "owner", "revision", "create_time", "update_time", "delete_time", "__etag", "data"]);
+  const metaKeys = new Set([
+    "path",
+    "parent",
+    "id",
+    "collection",
+    "owner",
+    "revision",
+    "create_time",
+    "update_time",
+    "delete_time",
+    "__etag",
+    "data",
+  ]);
   const entries = Object.entries(dataObj).filter(([k]) => !metaKeys.has(k));
 
   const handleDelete = async () => {
@@ -79,17 +167,39 @@ export function RecordView({ name, id }: { name: string; id: string }) {
     try {
       const headers: Record<string, string> = {};
       if (record.__etag) headers["If-Match"] = record.__etag;
-      await api("DELETE", `${name}/${id}`, undefined, headers);
+      await api("DELETE", apiPath, undefined, headers);
       toast.success("Record deleted");
-      navigate(`#/c/${name}`);
+      navigate(backHref);
+    } catch (e: any) {
+      if (e?.status === 409) {
+        setCascadeDeleteError(
+          e?.message || "This record has nested child records. Delete it and all descendants?",
+        );
+        return;
+      }
+      toast.error(e?.message || String(e));
+    }
+  };
+
+  const handleCascadeDelete = async () => {
+    setCascadeDeleting(true);
+    try {
+      const headers: Record<string, string> = {};
+      if (record.__etag) headers["If-Match"] = record.__etag;
+      await api("DELETE", `${apiPath}?force=true`, undefined, headers);
+      toast.success("Record and nested children deleted");
+      setCascadeDeleteError(null);
+      navigate(backHref);
     } catch (e: any) {
       toast.error(e?.message || String(e));
+    } finally {
+      setCascadeDeleting(false);
     }
   };
 
   const handleUndelete = async () => {
     try {
-      await api("POST", `${name}/${id}:undelete`, {});
+      await api("POST", `${apiPath}:undelete`, {});
       toast.success("Record restored");
       await load();
     } catch (e: any) {
@@ -97,7 +207,6 @@ export function RecordView({ name, id }: { name: string; id: string }) {
     }
   };
 
-  const recordPath = `${name}/${id}`;
   const owner = String(record.owner || "household");
   const isHousehold = owner === "household" || owner === "groups/household";
   const hideFromAiGrant = grants.find(
@@ -131,7 +240,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
     try {
       const headers: Record<string, string> = {};
       if (record.__etag) headers["If-Match"] = record.__etag;
-      await api("PATCH", recordPath, { owner: nextOwner }, headers);
+      await api("PATCH", apiPath, { owner: nextOwner }, headers);
       toast.success(isHousehold ? "Changed to private" : "Shared with default group");
       await load();
     } catch (e: any) {
@@ -166,9 +275,31 @@ export function RecordView({ name, id }: { name: string; id: string }) {
 
   return (
     <div className="space-y-6">
+      {ancestors.length > 0 && (
+        <nav aria-label="Record hierarchy" className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+          <a href="#/data" className="hover:text-foreground hover:underline">
+            Data
+          </a>
+          {ancestors.map((anc) => (
+            <span key={anc.path} className="inline-flex items-center gap-1">
+              <ChevronRight className="size-3" />
+              <a href={`#/r/${anc.path}`} className="font-mono hover:text-foreground hover:underline">
+                {anc.segment}/{anc.id}
+              </a>
+            </span>
+          ))}
+          <ChevronRight className="size-3" />
+          <a href={backHref} className="hover:text-foreground hover:underline">
+            {words(leaf)}
+          </a>
+          <ChevronRight className="size-3" />
+          <span className="font-mono text-foreground">{id}</span>
+        </nav>
+      )}
+
       <PageHeader
-        backHref={`#/c/${name}`}
-        backLabel={title(name)}
+        backHref={backHref}
+        backLabel={title(leaf)}
         title={
           <span className="flex items-center gap-2.5">
             <span>{dataObj.title || dataObj.name || dataObj.display_name || id}</span>
@@ -177,7 +308,12 @@ export function RecordView({ name, id }: { name: string; id: string }) {
             </Badge>
           </span>
         }
-        description={`Updated ${when(record.update_time)}`}
+        description={
+          <span className="flex flex-wrap items-center gap-2">
+            <code className="font-mono text-xs">{recordPath}</code>
+            <span>· Updated {when(record.update_time)}</span>
+          </span>
+        }
         actions={
           <>
             {!editing && (
@@ -215,7 +351,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
               onSubmit={async (payload) => {
                 const headers: Record<string, string> = {};
                 if (record.__etag) headers["If-Match"] = record.__etag;
-                await api("PATCH", `${name}/${id}`, payload, headers);
+                await api("PATCH", apiPath, payload, headers);
                 toast.success("Changes saved");
                 setEditing(false);
                 await load();
@@ -226,6 +362,18 @@ export function RecordView({ name, id }: { name: string; id: string }) {
       ) : (
         <Card>
           <CardContent className="divide-y divide-border py-2">
+            {record.parent && (
+              <div className="grid gap-1 py-3 sm:grid-cols-3 sm:gap-4">
+                <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                  Parent
+                </div>
+                <div className="sm:col-span-2 text-sm">
+                  <a href={`#/r/${record.parent}`} className="font-mono text-primary hover:underline">
+                    {record.parent}
+                  </a>
+                </div>
+              </div>
+            )}
             {entries.map(([k, v]) => (
               <div key={k} className="grid gap-1 py-3 sm:grid-cols-3 sm:gap-4">
                 <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
@@ -242,6 +390,76 @@ export function RecordView({ name, id }: { name: string; id: string }) {
                 </div>
               </div>
             ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {childCollections.length > 0 && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <FolderTree className="size-4 text-primary" />
+              Subcollections
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {childCollections.map((child) => {
+              const childLeaf = collectionLeafSegment(child.name);
+              const items = childRecords[child.name] || [];
+              const childListHref = `#/c/${child.name}?parent=${encodeURIComponent(recordPath)}`;
+              return (
+                <div key={child.name} className="rounded-lg border border-border p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span aria-hidden="true">{collectionIcon(childLeaf)}</span>
+                      <a href={childListHref} className="text-sm font-semibold hover:underline">
+                        {title(childLeaf)}
+                      </a>
+                      <Badge variant="secondary" className="text-[11px] font-normal">
+                        {items.length}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={() => navigate(childListHref)}>
+                        View all
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-7 text-xs"
+                        onClick={() => setCreatingChild(child)}
+                      >
+                        <Plus className="mr-1 size-3.5" />
+                        New {words(childLeaf).replace(/s$/, "")}
+                      </Button>
+                    </div>
+                  </div>
+                  {items.length > 0 ? (
+                    <div className="divide-y divide-border rounded-md border border-border/70">
+                      {items.slice(0, 5).map((item) => {
+                        const itemPath = item.path || `${recordPath}/${childLeaf}/${item.id}`;
+                        const label = item.title || item.name || item.display_name || item.id;
+                        return (
+                          <a
+                            key={itemPath}
+                            href={`#/r/${itemPath}`}
+                            className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-muted/40"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="font-mono text-primary">{item.id}</span>
+                              {label !== item.id && <span className="truncate text-foreground">{label}</span>}
+                            </div>
+                            <span className="shrink-0 text-muted-foreground">{when(item.update_time)}</span>
+                          </a>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">No {words(childLeaf)} yet.</p>
+                  )}
+                </div>
+              );
+            })}
           </CardContent>
         </Card>
       )}
@@ -370,6 +588,67 @@ export function RecordView({ name, id }: { name: string; id: string }) {
           </CardContent>
         </Card>
       )}
+
+      <Dialog open={Boolean(creatingChild)} onOpenChange={(o) => !o && setCreatingChild(null)}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              New {creatingChild ? words(collectionLeafSegment(creatingChild.name)).replace(/s$/, "") : "record"}
+            </DialogTitle>
+            <DialogDescription>
+              Creating under <code className="font-mono">{recordPath}</code>
+            </DialogDescription>
+          </DialogHeader>
+          {creatingChild && (
+            <SchemaForm
+              type={creatingChild}
+              submitLabel="Create"
+              onCancel={() => setCreatingChild(null)}
+              onSubmit={async (payload) => {
+                const childLeaf = collectionLeafSegment(creatingChild.name);
+                const created = await api<any>(
+                  "POST",
+                  `${apiPath}/${encodeURIComponent(childLeaf)}`,
+                  payload,
+                );
+                toast.success("Subcollection record created");
+                setCreatingChild(null);
+                if (created?.path) {
+                  navigate(`#/r/${created.path}`);
+                } else {
+                  await loadChildren();
+                }
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(cascadeDeleteError)} onOpenChange={(o) => !o && setCascadeDeleteError(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Cascade delete nested children?</DialogTitle>
+            <DialogDescription>{cascadeDeleteError}</DialogDescription>
+          </DialogHeader>
+          <p className="text-xs text-muted-foreground">
+            Using <code className="font-mono">force=true</code> soft-deletes{" "}
+            <code className="font-mono">{recordPath}</code> along with all live descendant records.
+          </p>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setCascadeDeleteError(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={cascadeDeleting}
+              onClick={handleCascadeDelete}
+            >
+              {cascadeDeleting ? "Deleting…" : "Cascade delete"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

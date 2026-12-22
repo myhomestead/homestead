@@ -28,7 +28,9 @@ const KEEP_DAYS: i64 = 90;
 pub struct ChangeRow {
     pub seq: i64,
     pub collection: String,
+    pub parent: String,
     pub id: String,
+    pub path: String,
     pub op: String,
     pub revision: i64,
     pub snapshot: Value,
@@ -59,52 +61,82 @@ impl Store {
     pub fn changes_after(&self, since: i64, limit: i64) -> Result<Vec<ChangeRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT seq, collection, id, op, revision, snapshot, time FROM changes
+            "SELECT seq, collection, parent, id, path, op, revision, snapshot, time FROM changes
              WHERE seq > ?1 ORDER BY seq LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![since, limit], |r| {
-            let snapshot: String = r.get(5)?;
+            let collection: String = r.get(1)?;
+            let parent: String = r.get(2)?;
+            let id: String = r.get(3)?;
+            let raw_path: String = r.get(4)?;
+            let path = if raw_path.is_empty() {
+                crate::paths::join_resource_path(
+                    &parent,
+                    crate::paths::collection_segment(&collection),
+                    &id,
+                )
+            } else {
+                raw_path
+            };
+            let snapshot: String = r.get(7)?;
             Ok(ChangeRow {
                 seq: r.get(0)?,
-                collection: r.get(1)?,
-                id: r.get(2)?,
-                op: r.get(3)?,
-                revision: r.get(4)?,
+                collection,
+                parent,
+                id,
+                path,
+                op: r.get(5)?,
+                revision: r.get(6)?,
                 snapshot: serde_json::from_str(&snapshot).unwrap_or(Value::Null),
-                time: r.get(6)?,
+                time: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// A record as it was at `revision`.
+    /// A top-level record as it was at `revision`.
     pub fn snapshot_at(&self, collection: &str, id: &str, revision: i64) -> Result<Option<Value>> {
+        self.snapshot_at_path(&format!("{collection}/{id}"), revision)
+    }
+
+    /// Any record (top-level or nested) as it was at `revision`.
+    pub fn snapshot_at_path(&self, path: &str, revision: i64) -> Result<Option<Value>> {
         use rusqlite::OptionalExtension;
         let s: Option<String> = self
             .conn()
             .query_row(
                 "SELECT snapshot FROM changes
-                 WHERE collection = ?1 AND id = ?2 AND revision = ?3
+                 WHERE path = ?1 AND revision = ?2
                    AND seq >= COALESCE(
-                       (SELECT MAX(seq) FROM changes WHERE collection = ?1 AND id = ?2 AND op = 'create'),
+                       (SELECT MAX(seq) FROM changes WHERE path = ?1 AND op = 'create'),
                        0
                    )
                  ORDER BY seq DESC LIMIT 1",
-                params![collection, id, revision],
+                params![path, revision],
                 |r| r.get(0),
             )
             .optional()?;
         Ok(s.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
-    /// A record as it was at `revision`, strictly before `before_seq` in the
-    /// change log. Scopes to the incarnation starting at the latest `create`
-    /// at or before `before_seq`, so historical replay stays accurate across
-    /// delete/re-create/ID-reuse.
+    /// A top-level record as it was at `revision`, strictly before `before_seq`.
     pub fn snapshot_at_before(
         &self,
         collection: &str,
         id: &str,
+        revision: i64,
+        before_seq: i64,
+    ) -> Result<Option<Value>> {
+        self.snapshot_at_path_before(&format!("{collection}/{id}"), revision, before_seq)
+    }
+
+    /// Any record as it was at `revision`, strictly before `before_seq` in the
+    /// change log. Scopes to the incarnation starting at the latest `create`
+    /// at or before `before_seq`, so historical replay stays accurate across
+    /// delete/re-create/ID-reuse.
+    pub fn snapshot_at_path_before(
+        &self,
+        path: &str,
         revision: i64,
         before_seq: i64,
     ) -> Result<Option<Value>> {
@@ -116,15 +148,15 @@ impl Store {
             .conn()
             .query_row(
                 "SELECT snapshot FROM changes
-                 WHERE collection = ?1 AND id = ?2 AND revision = ?3
-                   AND seq < ?4
+                 WHERE path = ?1 AND revision = ?2
+                   AND seq < ?3
                    AND seq >= COALESCE(
                        (SELECT MAX(seq) FROM changes
-                        WHERE collection = ?1 AND id = ?2 AND op = 'create' AND seq <= ?4),
+                        WHERE path = ?1 AND op = 'create' AND seq <= ?3),
                        0
                    )
                  ORDER BY seq DESC LIMIT 1",
-                params![collection, id, revision, before_seq],
+                params![path, revision, before_seq],
                 |r| r.get(0),
             )
             .optional()?;
@@ -188,6 +220,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let tasks = Collection {
             name: "tasks".into(),
+            parent: None,
             type_name: "task".into(),
             id_prefix: "tk".into(),
             description: String::new(),
