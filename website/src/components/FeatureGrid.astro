@@ -1,0 +1,54 @@
+---
+const features = [
+  {
+    title: 'SQLite & AEP REST API',
+    desc: 'Dynamic collections, CEL filtering, hybrid FTS5 + semantic search, and live OpenAPI 3.1.',
+    href: '/docs/aep-client-sdk/',
+  },
+  {
+    title: 'Native MCP Server',
+    desc: 'Streamable HTTP tools and live resource subscriptions for Claude Code, Cursor, and custom agents.',
+    href: '/docs/agents/',
+  },
+  {
+    title: 'Permissions & Proposals',
+    desc: 'Tri-state CEL policies with per-field redaction, AEP-151 operations, and a built-in review inbox.',
+    href: '/docs/access-and-proposals/',
+  },
+  {
+    title: 'Auth & Scoped Grants',
+    desc: 'Passkeys, OAuth 2.1, and device flow with per-collection scopes and time-limited tokens.',
+    href: '/docs/auth-v2/',
+  },
+  {
+    title: 'Pull Workers & Actions',
+    desc: 'Run lifecycle hooks and custom actions in any language with zero open ports and safe retries.',
+    href: '/docs/hooks-and-actions/',
+  },
+  {
+    title: 'Audit Trail & Backups',
+    desc: 'Full record revisions, proposal history, worker logs, and encrypted deduplicated snapshots.',
+    href: '/docs/backups/',
+  },
+];
+---
+
+<section id="features" class="section-block">
+  <div class="wrap">
+    <div class="section-head-left">
+      <h2 class="section-title">Everything your app needs in one binary.</h2>
+      <p class="section-lead">
+        One SQLite database shared by your web apps, SDKs, and connected agents.
+      </p>
+    </div>
+
+    <div class="simple-feature-grid">
+      {features.map((item) => (
+        <a class="simple-feature-card" href={item.href}>
+          <h3>{item.title}</h3>
+          <p>{item.desc}</p>
+        </a>
+      ))}
+    </div>
+  </div>
+</section>

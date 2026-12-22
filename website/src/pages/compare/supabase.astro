@@ -1,0 +1,79 @@
+---
+import CompareLayout from '../../components/CompareLayout.astro';
+---
+
+<CompareLayout
+  title="Homestead vs Supabase for AI Agents | Homestead"
+  description="Compare Homestead and Supabase for AI agent backends: single-binary SQLite with built-in MCP, tri-state approval proposals, and Pull Workers vs managed Postgres."
+  headline="Homestead vs. Supabase for AI agents."
+  lead="Supabase is an excellent managed Postgres platform for cloud-scale apps. Homestead takes a different path: a single self-hosted Rust binary built from day one for agent identity, MCP tools, and human-in-the-loop approvals."
+  alternativeName="Supabase"
+  summaryPoints={[
+    'One executable and one SQLite file instead of Docker Compose or multi-service cloud infrastructure',
+    'Built-in Proposal staging and Review Inbox UI instead of hand-rolling staging tables on Postgres RLS',
+    'Consistent server-side actor.is_agent enforcement across MCP, REST, SSE, and field redaction',
+  ]}
+  rows={[
+    {
+      capability: 'Architecture & Operations',
+      homestead: 'Single Rust binary + one SQLite file. Runs locally, on a small VPS, or embedded inside your Rust app.',
+      alternative: 'Managed Postgres platform (or multi-container Docker stack with GoTrue, PostgREST, Realtime, Kong, Studio).',
+    },
+    {
+      capability: 'Permissions & Approvals',
+      homestead: 'Tri-state CEL rules (Allow / Require approval / Deny) with automatic 202 Accepted AEP-151 Operations.',
+      alternative: 'Binary Postgres Row Level Security (RLS). Human approval flows require custom tables, triggers, and UI.',
+    },
+    {
+      capability: 'MCP & Agent Wakeup',
+      homestead: 'Built-in Streamable HTTP MCP server with scoped OAuth 2.1 grants and automatic SSE wakeup on approval.',
+      alternative: 'External or hosted MCP tooling; waiting for human approval requires custom polling or webhook glue.',
+    },
+    {
+      capability: 'Field-Level Redaction',
+      homestead: 'Declarative per-field CEL rules (!actor.is_agent) automatically redact sensitive fields on reads and SSE streams.',
+      alternative: 'Requires Postgres column grants, database views, or custom RPC functions per actor type.',
+    },
+    {
+      capability: 'Background Actions & Hooks',
+      homestead: 'Outbound Pull Workers in any language (no public endpoint needed) with transactional outbox and invocation deduplication.',
+      alternative: 'Deno Edge Functions, pg_net webhooks, or external queue workers.',
+    },
+    {
+      capability: 'Audit & Activity Trail',
+      homestead: 'Unified trail stitching Proposals, Operations, Record Revisions, and Worker Invocations per record.',
+      alternative: 'Requires custom audit triggers or third-party logging tables.',
+    },
+    {
+      capability: 'Best-Fit Scale',
+      homestead: 'Local-first apps, internal agent tools, team backends, and self-hosted single-node deployments.',
+      alternative: 'Large multi-region cloud SaaS requiring horizontal Postgres read replicas and managed hosting.',
+    },
+  ]}
+  chooseHomestead={[
+    'You want a self-hosted, zero-ops agent backend that starts in seconds with one command.',
+    'You want built-in human approval checkpoints, diff review UI, and zero-polling MCP SSE wakeup.',
+    'You want agents and web apps sharing one SQLite vault with strict field redaction and scoped device/OAuth tokens.',
+    'You want to avoid running a multi-container stack or paying per-project cloud minimums.',
+  ]}
+  chooseAlternative={[
+    'You need full PostgreSQL extensions (pgvector at massive scale, PostGIS, complex SQL analytics) managed in the cloud.',
+    'Your team already invests heavily in Postgres RLS policies and managed cloud infrastructure.',
+    'You need multi-region read replicas and managed enterprise compliance certifications today.',
+  ]}
+  codeTitle="claude · homestead mcp"
+  codeBadge="End-to-end agent loop"
+  codeSnippet={`# Start the entire backend with one binary
+homestead serve --open
+
+# Connect Claude Code over Streamable HTTP MCP
+claude mcp add --transport http homestead http://localhost:8787/mcp
+
+# Agent writes over $100 pause automatically as 202 Accepted
+# Human approves in Console -> agent wakes over SSE with zero polling`}
+  relatedLinks={[
+    { href: '/compare/pocketbase/', label: 'Homestead vs. PocketBase for AI agents' },
+    { href: '/compare/human-in-the-loop-mcp/', label: 'Human-in-the-loop MCP server' },
+    { href: '/docs/agents/', label: 'AI Agents & MCP documentation' },
+  ]}
+/>

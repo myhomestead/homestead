@@ -14,44 +14,16 @@ const rows = [
     <div class="hero-header">
       <h1>A backend built for apps and agents.</h1>
       <p class="hero-sub">
-        SQLite database, authentication, file storage, MCP server, and human approvals in one self-hosted Rust binary.
+        SQLite database, auth, file storage, MCP server, and human approvals in one self-hosted Rust binary.
       </p>
-
-      <div class="hero-pills" aria-label="Core capabilities">
-        <span class="cap-pill">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 6 9 17l-5-5" />
-          </svg>
-          SQLite database
-        </span>
-        <span class="cap-pill">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 6 9 17l-5-5" />
-          </svg>
-          Auth &amp; CEL policies
-        </span>
-        <span class="cap-pill">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 6 9 17l-5-5" />
-          </svg>
-          Native MCP server
-        </span>
-        <span class="cap-pill">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 6 9 17l-5-5" />
-          </svg>
-          Human approvals
-        </span>
-      </div>
 
       <div class="hero-cta-row">
         <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Get started</a>
-        <a class="btn btn-secondary btn-lg" href="#use-cases">Explore use cases</a>
+        <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">View on GitHub</a>
       </div>
     </div>
 
     <div class="console-frame" aria-label="Interactive Homestead Console preview">
-      <!-- Left sidebar -->
       <aside class="console-sidebar" aria-label="Console navigation preview">
         <div>
           <div class="console-brand">
@@ -84,8 +56,6 @@ const rows = [
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
                 <circle cx="9" cy="7" r="4" />
-                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
               </svg>
               <span>Users &amp; Auth</span>
             </div>
@@ -93,7 +63,7 @@ const rows = [
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
               </svg>
-              <span>Access &amp; Policy</span>
+              <span>Policies</span>
             </div>
             <div class="console-nav-item">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -109,7 +79,7 @@ const rows = [
                 <circle cx="6" cy="18" r="3" />
                 <path d="M18 9a9 9 0 0 1-9 9" />
               </svg>
-              <span>Hooks &amp; Actions</span>
+              <span>Actions</span>
             </div>
             <div class="console-nav-divider"></div>
             <div class="console-nav-item">
@@ -131,7 +101,6 @@ const rows = [
         </div>
       </aside>
 
-      <!-- Main data view -->
       <div class="console-main">
         <div class="console-crumb">
           <span>Collections</span>
@@ -140,96 +109,54 @@ const rows = [
         </div>
 
         <div class="console-heading-row">
-          <div>
-            <div class="console-title-group">
-              <h2>Projects</h2>
-              <span class="record-count-pill">6 records</span>
-            </div>
-            <p class="console-subtitle">Shared collection for apps and connected MCP agents.</p>
+          <div class="console-title-group">
+            <h2>Projects</h2>
+            <span class="record-count-pill">6 records</span>
           </div>
           <span class="console-new-btn" aria-hidden="true">+ New record</span>
         </div>
 
-        <div class="console-tabs" role="tablist" aria-label="Projects collection tabs">
-          <button type="button" class="console-tab" role="tab" aria-selected="true" aria-controls="panel-records" data-console-tab="records">
-            Records
-          </button>
-          <button type="button" class="console-tab" role="tab" aria-selected="false" aria-controls="panel-policy" data-console-tab="policy">
-            CEL Policy
-          </button>
-          <button type="button" class="console-tab" role="tab" aria-selected="false" aria-controls="panel-mcp" data-console-tab="mcp">
-            Agent Tools (MCP)
-          </button>
-        </div>
-
-        <div class="console-panel" id="panel-records" role="tabpanel">
-          <div class="console-toolbar" aria-hidden="true">
-            <div class="console-search">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <circle cx="11" cy="11" r="8" />
-                <path d="m21 21-4.3-4.3" />
-              </svg>
-              <span>Filter with CEL, e.g. status == "active"</span>
-            </div>
-            <span class="console-tool-pill">Filter</span>
-            <span class="console-tool-pill">Sort</span>
+        <div class="console-toolbar" aria-hidden="true">
+          <div class="console-search">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <span>Search records...</span>
           </div>
+          <span class="console-tool-pill">Filter</span>
+          <span class="console-tool-pill">Sort</span>
+        </div>
 
-          <table class="console-table">
-            <thead>
-              <tr>
-                <th>id</th>
-                <th>name</th>
-                <th>status</th>
-                <th>updated</th>
+        <table class="console-table">
+          <thead>
+            <tr>
+              <th>id</th>
+              <th>name</th>
+              <th>status</th>
+              <th>updated</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr class={row.target ? 'is-highlighted' : undefined} id={row.target ? 'hero-target-row' : undefined}>
+                <td class="mono-id">{row.id}</td>
+                <td>{row.name}</td>
+                <td>
+                  <span
+                    class={`status-pill is-${row.status}`}
+                    id={row.target ? 'hero-target-status' : undefined}
+                  >
+                    {row.status}
+                  </span>
+                </td>
+                <td class="table-date">{row.updated}</td>
               </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => (
-                <tr class={row.target ? 'is-highlighted' : undefined} id={row.target ? 'hero-target-row' : undefined}>
-                  <td class="mono-id">{row.id}</td>
-                  <td>{row.name}</td>
-                  <td>
-                    <span
-                      class={`status-pill is-${row.status}`}
-                      id={row.target ? 'hero-target-status' : undefined}
-                    >
-                      {row.status}
-                    </span>
-                  </td>
-                  <td class="table-date">{row.updated}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-
-        <div class="console-panel" id="panel-policy" role="tabpanel" hidden>
-          <pre class="console-code-box"><code><span class="c-muted">// Tri-state CEL rule on collections/projects</span>
-&#123;
-  <span class="c-key">"read"</span>: &#123; <span class="c-key">"allow"</span>: "actor.kind in ['person', 'agent']" &#125;,
-  <span class="c-key">"update"</span>: &#123;
-    <span class="c-key">"allow"</span>: "actor.is_human || actor.is_agent",
-    <span class="c-key">"require_proposal"</span>: "actor.is_agent &amp;&amp; input.status == 'active'"
-  &#125;,
-  <span class="c-key">"delete"</span>: &#123; <span class="c-key">"allow"</span>: "actor.is_human" &#125;
-&#125;</code></pre>
-        </div>
-
-        <div class="console-panel" id="panel-mcp" role="tabpanel" hidden>
-          <pre class="console-code-box"><code><span class="c-muted"># Exposed automatically on POST /mcp (Streamable HTTP + SSE)</span>
-<span class="c-key">tools/call</span>  update_record
-  collection: "projects"
-  id:         "p_01f3e9"
-  patch:      &#123; "status": "active" &#125;
-
-<span class="c-muted"># Server response when require_proposal matches</span>
-<span class="c-key">202 Accepted</span>  &#123; "name": "operations/op_7c2a", "done": false &#125;
-<span class="c-muted"># Session auto-subscribed to homestead://operations/op_7c2a</span></code></pre>
-        </div>
+            ))}
+          </tbody>
+        </table>
       </div>
 
-      <!-- Right interactive approval drawer -->
       <div class="console-drawer" aria-live="polite">
         <div>
           <div class="drawer-head">
@@ -264,7 +191,7 @@ const rows = [
                 </svg>
               </span>
               <div>
-                <div class="drawer-meta-label">Proposed change</div>
+                <div class="drawer-meta-label">Change</div>
                 <div class="drawer-meta-val">Update project status</div>
               </div>
             </div>
@@ -294,11 +221,11 @@ const rows = [
           </div>
 
           <div class="drawer-notice is-approved" id="hero-notice-approved" hidden>
-            <strong>Approved and applied.</strong> Record <code>p_01f3e9</code> is now <code>active</code>, and the waiting MCP agent received an SSE wakeup notification.
+            <strong>Approved.</strong> Record updated to <code>active</code> and the agent was notified over SSE.
           </div>
 
           <div class="drawer-notice is-rejected" id="hero-notice-rejected" hidden>
-            <strong>Proposal rejected.</strong> Record <code>p_01f3e9</code> stayed in <code>draft</code>, and the agent received a structured denial on its operation.
+            <strong>Rejected.</strong> Record stayed in <code>draft</code> and the agent received a denial.
           </div>
         </div>
 
@@ -308,7 +235,7 @@ const rows = [
             <button type="button" class="drawer-btn is-approve" id="hero-approve-btn">Approve</button>
           </div>
           <button type="button" class="drawer-reset-btn" id="hero-reset-btn" hidden>
-            Reset interactive preview
+            Reset preview
           </button>
         </div>
       </div>
@@ -317,25 +244,6 @@ const rows = [
 </section>
 
 <script>
-  // Interactive tabs inside the Console preview
-  const consoleTabs = document.querySelectorAll('[data-console-tab]');
-  const consolePanels = {
-    records: document.getElementById('panel-records'),
-    policy: document.getElementById('panel-policy'),
-    mcp: document.getElementById('panel-mcp'),
-  };
-
-  consoleTabs.forEach((tab) => {
-    tab.addEventListener('click', () => {
-      const target = tab.getAttribute('data-console-tab');
-      consoleTabs.forEach((btn) => btn.setAttribute('aria-selected', String(btn === tab)));
-      Object.entries(consolePanels).forEach(([key, panel]) => {
-        if (panel) panel.hidden = key !== target;
-      });
-    });
-  });
-
-  // Interactive Approve / Reject drawer state
   const approveBtn = document.getElementById('hero-approve-btn');
   const rejectBtn = document.getElementById('hero-reject-btn');
   const resetBtn = document.getElementById('hero-reset-btn');
@@ -371,7 +279,7 @@ const rows = [
       badgeCount.textContent = '0';
       badgeCount.classList.add('is-clear');
       drawerHeading.textContent = 'Proposal approved';
-      drawerSub.textContent = 'Applied by human reviewer.';
+      drawerSub.textContent = 'Applied by reviewer.';
     } else {
       actionsWrap.hidden = true;
       resetBtn.hidden = false;
@@ -382,7 +290,7 @@ const rows = [
       badgeCount.textContent = '0';
       badgeCount.classList.add('is-clear');
       drawerHeading.textContent = 'Proposal rejected';
-      drawerSub.textContent = 'Change was blocked before commit.';
+      drawerSub.textContent = 'Blocked before commit.';
     }
   }
 
