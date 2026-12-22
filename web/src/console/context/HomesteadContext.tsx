@@ -272,7 +272,7 @@ export function HomesteadProvider({ children }: { children: ReactNode }) {
                 ? last?.label
                   ? `${last.kind === "removed" ? "Removed" : "Updated"} "${last.label}" in ${collLabel}`
                   : `${last?.kind === "removed" ? "Removed item in" : "Updated"} ${collLabel}`
-                : `${parsed.length} household updates received`,
+                : `${parsed.length} updates received`,
             );
           }
         } catch {

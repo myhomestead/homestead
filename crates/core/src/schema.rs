@@ -289,10 +289,9 @@ pub fn validate_collection_spec(spec: &Collection) -> Result<()> {
             spec.type_name
         )));
     }
-    if !spec.id_prefix.is_empty()
-        && !(spec.id_prefix.len() == 2
-            && spec.id_prefix.bytes().all(|b| b.is_ascii_lowercase()))
-    {
+    let valid_prefix =
+        spec.id_prefix.len() == 2 && spec.id_prefix.bytes().all(|b| b.is_ascii_lowercase());
+    if !spec.id_prefix.is_empty() && !valid_prefix {
         return Err(Error::invalid(format!(
             "id_prefix \"{}\" must be 2 lowercase ASCII letters",
             spec.id_prefix

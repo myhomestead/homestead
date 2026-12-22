@@ -63,7 +63,7 @@ homestead login --hub http://localhost:8787 --device --scopes "tasks:read,tasks:
 ## 3. Connect the JavaScript/TypeScript SDK
 
 ```ts
-import { createClient } from "@homestead2/sdk";
+import { createClient } from "@myhomestead/sdk";
 
 const hs = createClient({
   url: "http://localhost:8787",

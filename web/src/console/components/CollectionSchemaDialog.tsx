@@ -524,7 +524,7 @@ export function CollectionSchemaDialog({
                     }
                     className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
                   >
-                    <option value="">Default (Household baseline)</option>
+                    <option value="">Default (baseline policy)</option>
                     <option value="owner_and_grants">owner_and_grants (owner + grants only)</option>
                     <option value="admin_only">admin_only (admins + grants only)</option>
                     <option value="authenticated_read">authenticated_read (anyone reads, owner writes)</option>

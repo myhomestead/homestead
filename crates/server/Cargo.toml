@@ -3,9 +3,15 @@ name = "homestead-server"
 description = "Homestead server library: AEP REST API, live OpenAPI 3.1, MCP server, brokered AI, passkeys, OAuth 2.1, encrypted backups, and console UI"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["baas", "mcp", "aep", "openapi", "sqlite"]
+categories = ["web-programming::http-server", "database"]
 
 [dependencies]
-homestead-core = { path = "../core" }
+homestead-core = { version = "0.1.0", path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

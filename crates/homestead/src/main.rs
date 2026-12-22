@@ -47,8 +47,9 @@ Lifecycle Hooks, Actions & Workers:
   homestead invocation get <id>
   homestead invocation replay <id>
 
-Backups:
+Backups & Info:
   homestead backup [now | list | verify [--recovery-key <key>]]
+  homestead --version
 ";
 
 fn fail(msg: impl std::fmt::Display) -> ! {
@@ -158,6 +159,14 @@ async fn main() {
         }
         out
     };
+
+    if has("-V")
+        || has("--version")
+        || matches!(positional.first().map(|s| s.as_str()), Some("version"))
+    {
+        println!("homestead {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
 
     if has("-h") || has("--help") || positional.is_empty() {
         print!("{HELP}");

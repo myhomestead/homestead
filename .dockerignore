@@ -1,0 +1,11 @@
+.git
+target
+node_modules
+desktop-macos
+website
+e2e
+examples
+web/node_modules
+*.db
+*.db-shm
+*.db-wal

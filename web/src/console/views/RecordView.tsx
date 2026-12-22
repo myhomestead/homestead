@@ -132,7 +132,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
       const headers: Record<string, string> = {};
       if (record.__etag) headers["If-Match"] = record.__etag;
       await api("PATCH", recordPath, { owner: nextOwner }, headers);
-      toast.success(isHousehold ? "Changed to private" : "Shared with household");
+      toast.success(isHousehold ? "Changed to private" : "Shared with default group");
       await load();
     } catch (e: any) {
       toast.error(e?.message || "Could not change visibility");
@@ -262,7 +262,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
             <div className="flex items-center gap-2 text-sm">
               {isHousehold ? <Users className="size-4 text-primary" /> : <Lock className="size-4 text-amber-600" />}
               <span className="font-medium">
-                {isHousehold ? "Shared with Household" : `Private (${owner})`}
+                {isHousehold ? "Shared (default group)" : `Private (${owner})`}
               </span>
               <Badge variant="outline" className="font-mono text-[11px]">
                 {owner}
@@ -270,7 +270,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
             </div>
             {name !== "users" && me?.principal && (
               <Button type="button" variant="ghost" size="sm" onClick={toggleOwnerVisibility}>
-                {isHousehold ? "Make private to me" : "Share with Household"}
+                {isHousehold ? "Make private to me" : "Share with default group"}
               </Button>
             )}
           </div>
@@ -295,7 +295,7 @@ export function RecordView({ name, id }: { name: string; id: string }) {
           {shareOpen && (
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 p-2.5">
               <Input
-                placeholder="users/sam, groups/kids, or apps/helper"
+                placeholder="users/sam, groups/reviewers, or apps/agent"
                 value={shareSubject}
                 onChange={(e) => setShareSubject(e.target.value)}
                 className="h-8 flex-1 min-w-44 font-mono text-xs"

@@ -151,7 +151,7 @@ serves Node 22+, Bun, Deno, Vite, Next.js, Electron, CLIs, and Pull Workers via
 ### 3.1 Authentication Modes (`createClient`)
 
 ```ts
-import { createClient } from "@homestead2/sdk";
+import { createClient } from "@myhomestead/sdk";
 import type { CollectionRecordMap } from "./homestead.d.ts";
 
 // Mode A: Static or dynamic Bearer token (scripts, CLIs, server-side, local dev)

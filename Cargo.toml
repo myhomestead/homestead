@@ -9,6 +9,9 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/myhomestead/homestead"
+homepage = "https://myhomestead.dev"
 
 [workspace.dependencies]
 tokio-util = { version = "0.7", features = ["io"] }

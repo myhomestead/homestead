@@ -1,12 +1,11 @@
-//! Homestead2 core: the family data store.
+//! Homestead core: the SQLite data store, dynamic AEP schema registry, and policy engine.
 //!
-//! One SQLite database holds every record a family's apps share. Records
-//! belong to collections of built-in core types (`receipts`, `photos`, ...),
-//! carry an owner (the household or one person), and keep a full revision
-//! history. Deleting is soft, so anything can be restored.
+//! One SQLite database holds every dynamic collection, revision history, auth
+//! credential, permission policy, proposal, hook/action outbox, and encrypted
+//! backup state. Deleting is soft, so records can be restored.
 //!
 //! The shapes follow the AEP API standard (<https://aep.dev>): resource paths
-//! like `receipts/rc8f3k2m9q`, lowercase IDs that start with a letter, JSON
+//! like `tasks/tk8f3k2m9q`, lowercase IDs that start with a letter, JSON
 //! Merge Patch updates guarded by ETags, CEL filters, and page tokens.
 
 pub mod access;

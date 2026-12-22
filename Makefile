@@ -27,7 +27,7 @@ endif
 	clean clean-mac clean-all
 
 help: ## Show available targets
-	@awk 'BEGIN {FS = ":.*##"; printf "\n\033[1mHomestead2 Make Targets\033[0m\n"} \
+	@awk 'BEGIN {FS = ":.*##"; printf "\n\033[1mHomestead Make Targets\033[0m\n"} \
 		/^### / { printf "\n\033[36m%s\033[0m\n", substr($$0, 5) } \
 		/^[a-zA-Z0-9_-]+:.*##/ { printf "  \033[32m%-20s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 	@printf "\n\033[2mExamples:\033[0m\n"
