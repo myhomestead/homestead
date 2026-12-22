@@ -2,26 +2,26 @@
 const examples = [
   {
     domain: 'Finance',
-    title: 'Expense Agent',
-    badge: 'Runnable demo',
+    title: 'Expense App + Agent',
+    badge: 'Runnable 60s demo',
     prompt: "Process today's submitted receipts.",
     outcomes: [
-      { tag: 'Auto', kind: 'auto', text: 'Categorized $18 coffee receipt immediately.' },
+      { tag: 'Auto', kind: 'auto', text: 'Categorized $18 coffee receipt immediately and synced to the app.' },
       { tag: 'Approval', kind: 'approval', text: 'Held $1,850 laptop for Finance, then Pull Worker paid on sign-off.' },
-      { tag: 'Redacted', kind: 'protected', text: 'Internal audit notes stripped before MCP read.' },
+      { tag: 'Redacted', kind: 'protected', text: 'Internal audit notes stayed visible to Finance UI, stripped from MCP.' },
     ],
-    href: 'https://github.com/myhomestead/homestead/tree/main/examples/expense-approval-agent',
-    linkLabel: 'Run this 60s demo on GitHub →',
-    external: true,
+    href: '/docs/expense-approval-agent/',
+    linkLabel: 'Read & run the 60s walkthrough →',
+    external: false,
   },
   {
     domain: 'Support',
-    title: 'Refund Agent',
+    title: 'Support Desk + Refund Agent',
     prompt: "Resolve today's duplicate-charge tickets.",
     outcomes: [
-      { tag: 'Auto', kind: 'auto', text: 'Linked customer order and drafted grounded reply.' },
-      { tag: 'Approval', kind: 'approval', text: 'Queued $140 refund via action_refund for Support Lead.' },
-      { tag: 'Redacted', kind: 'protected', text: 'Payment method tokens never leave SQLite.' },
+      { tag: 'Auto', kind: 'auto', text: 'Linked customer order and drafted grounded reply in shared collections.' },
+      { tag: 'Approval', kind: 'approval', text: 'Queued $140 refund via action_refund for Support Lead review.' },
+      { tag: 'Redacted', kind: 'protected', text: 'Payment method tokens never leave SQLite or reach the model.' },
     ],
     href: '/docs/hooks-and-actions/',
     linkLabel: 'See how Custom Actions work →',
@@ -29,12 +29,12 @@ const examples = [
   },
   {
     domain: 'DevOps',
-    title: 'Release Agent',
+    title: 'Release Tracker + Agent',
     prompt: 'Prepare and ship v2.4 to production.',
     outcomes: [
-      { tag: 'Auto', kind: 'auto', text: 'Updated staging checklist and assembled release notes.' },
+      { tag: 'Auto', kind: 'auto', text: 'Updated staging checklist and assembled release notes over MCP.' },
       { tag: 'Approval', kind: 'approval', text: 'Paused production promotion for on-call SRE sign-off.' },
-      { tag: 'Scoped', kind: 'protected', text: 'Device token cannot delete history or edit grants.' },
+      { tag: 'Scoped', kind: 'protected', text: 'Attenuated device token cannot delete history or edit grants.' },
     ],
     href: '/docs/permissions-v2/',
     linkLabel: 'Explore scoped agent grants →',
@@ -48,9 +48,9 @@ const serveCmd = 'homestead serve --open';
 <section id="use-cases" class="section-block is-tinted">
   <div class="wrap">
     <div class="section-head-left">
-      <h2 class="section-title">Example apps built on Homestead.</h2>
+      <h2 class="section-title">Apps and agent workflows built on Homestead.</h2>
       <p class="section-lead">
-        Hand an agent a real job. Homestead runs routine updates automatically, redacts secrets, and pauses high-stakes actions for human sign-off.
+        Store your collections, users, files, and Pull Workers in one SQLite backend — and let connected agents handle routine work while pausing high-stakes actions for human sign-off.
       </p>
     </div>
 
@@ -98,10 +98,11 @@ const serveCmd = 'homestead serve --open';
     <div>
       <h2 class="section-title">100% open source. One SQLite file you own.</h2>
       <p class="section-lead">
-        Self-host Homestead as a single Rust binary, run the macOS menu-bar app, or embed it in your own server.
+        Self-host Homestead as a single Rust binary, run the macOS menu-bar app, or embed it in your own Rust server.
       </p>
       <div class="closing-actions">
         <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Get started</a>
+        <a class="btn btn-secondary btn-lg" href="/llms.txt" target="_blank" rel="noreferrer">Docs for agents (llms.txt)</a>
         <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">Star on GitHub</a>
       </div>
     </div>

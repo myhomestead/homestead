@@ -1,13 +1,34 @@
 ---
-const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/mcp';
+const quickstarts = [
+  {
+    id: 'server',
+    label: 'Start server',
+    cmd: 'homestead serve --open',
+  },
+  {
+    id: 'sdk',
+    label: 'JS / TS SDK',
+    cmd: 'const hs = createClient({ url: "http://localhost:8787", token });',
+  },
+  {
+    id: 'mcp',
+    label: 'Claude Code MCP',
+    cmd: 'claude mcp add --transport http homestead http://localhost:8787/mcp',
+  },
+  {
+    id: 'demo',
+    label: '60s Agent Demo',
+    cmd: 'cargo build -p homestead --bin homestead && node examples/expense-approval-agent/demo.mjs',
+  },
+];
 ---
 
 <section id="for-agents" class="section-block is-tinted">
   <div class="wrap">
     <div class="section-head-center">
-      <h2 class="section-title">Built for agents from the database up.</h2>
+      <h2 class="section-title">One policy kernel for apps and agents.</h2>
       <p class="section-lead">
-        Allow routine work, hide sensitive fields, and hold risky writes for human review.
+        Define collections and tri-state CEL rules once. Routine app and agent writes commit automatically, sensitive fields stay redacted, and risky mutations wait for human approval.
       </p>
     </div>
 
@@ -19,16 +40,17 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
             <path d="m4 12 8 4.5 8-4.5" />
             <path d="m4 16.5 8 4.5 8-4.5" />
           </svg>
-          <span>Agent requests a change</span>
+          <span>App or agent sends a write</span>
         </div>
         <div class="flow-card-body">
           <p class="flow-card-desc">
-            Connected through MCP, an agent asks Homestead to update data or run an action.
+            Whether a call arrives via AEP REST, <code>@myhomestead/sdk</code>, or <code>/mcp</code>, it enters the exact same pipeline with verified actor identity.
           </p>
           <div class="request-inner-card">
             <div class="request-inner-title">Update project status</div>
             <div class="request-inner-meta">
-              <div><strong>Tool:</strong> <code>update_record</code></div>
+              <div><strong>Surface:</strong> <code>PATCH /v1/projects/p_01f3e9</code> or MCP <code>update_record</code></div>
+              <div><strong>Actor:</strong> <code>actor.is_agent == true</code></div>
               <div><strong>Change:</strong> <code>status</code> → <code>"active"</code></div>
             </div>
           </div>
@@ -47,32 +69,35 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
             <path d="m9 12 2 2 4-4" />
           </svg>
-          <span>Homestead checks the rules</span>
+          <span>Homestead checks CEL rules</span>
         </div>
         <div class="flow-card-body">
           <p class="flow-card-desc">
-            Every request runs through tri-state CEL rules. Click an outcome to preview:
+            Every request evaluates Permissions v2 tri-state CEL. Click an outcome to preview:
           </p>
           <div class="policy-options" role="group" aria-label="Choose policy outcome">
             <button type="button" class="policy-option" data-policy-mode="allow" aria-pressed="false">
               <span class="policy-radio" aria-hidden="true"></span>
               <span class="policy-option-copy">
                 <span class="policy-option-title">Allow</span>
-                <span class="policy-option-desc">Run the change automatically</span>
+                <span class="policy-option-desc">Commit routine updates immediately</span>
+                <code class="policy-cel-chip">allow: is_owner(actor, record)</code>
               </span>
             </button>
             <button type="button" class="policy-option" data-policy-mode="propose" aria-pressed="true">
               <span class="policy-radio" aria-hidden="true"></span>
               <span class="policy-option-copy">
                 <span class="policy-option-title">Require approval</span>
-                <span class="policy-option-desc">Hold as a proposal for review</span>
+                <span class="policy-option-desc">Stage as a proposal for human review</span>
+                <code class="policy-cel-chip">require_proposal: actor.is_agent &amp;&amp; "status" in changed_fields</code>
               </span>
             </button>
             <button type="button" class="policy-option" data-policy-mode="deny" aria-pressed="false">
               <span class="policy-radio" aria-hidden="true"></span>
               <span class="policy-option-copy">
                 <span class="policy-option-title">Deny</span>
-                <span class="policy-option-desc">Block the change</span>
+                <span class="policy-option-desc">Block write or hide restricted fields</span>
+                <code class="policy-cel-chip">fields.internal_notes.write: "!actor.is_agent"</code>
               </span>
             </button>
           </div>
@@ -96,7 +121,7 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
         <div class="flow-card-body">
           <div class="outcome-panel" data-outcome-panel="propose">
             <p class="flow-card-desc">
-              Staged as a pending proposal. The waiting agent wakes up over SSE once decided.
+              Staged as a pending proposal linked to an AEP-151 Operation. Waiting apps and MCP agents wake over SSE once decided.
             </p>
             <div class="proposal-box" style="margin-top: 12px;">
               <div class="proposal-box-head">
@@ -117,27 +142,27 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
 
           <div class="outcome-panel" data-outcome-panel="allow" hidden>
             <p class="flow-card-desc">
-              Routine changes commit straight to SQLite and stream to connected apps.
+              Routine changes commit straight to SQLite, enqueue <code>after_*</code> Pull Workers atomically, and stream to connected apps.
             </p>
             <div class="proposal-box" style="margin-top: 12px;">
               <div class="proposal-box-head">
                 <div class="proposal-box-title">Committed immediately</div>
                 <span class="http-badge is-200">200 OK</span>
               </div>
-              <pre class="outcome-code"><code>&#123; "id": "p_01f3e9", "status": "active" &#125;</code></pre>
+              <pre class="outcome-code"><code>&#123; "path": "projects/p_01f3e9", "status": "active" &#125;</code></pre>
             </div>
           </div>
 
           <div class="outcome-panel" data-outcome-panel="deny" hidden>
             <p class="flow-card-desc">
-              Blocked before touching SQLite. Agents can never approve their own proposals.
+              Blocked before touching SQLite. Agents can never approve their own proposals or read redacted fields via filters or search.
             </p>
             <div class="proposal-box" style="margin-top: 12px;">
               <div class="proposal-box-head">
                 <div class="proposal-box-title">Action blocked</div>
                 <span class="http-badge is-403">403 Forbidden</span>
               </div>
-              <pre class="outcome-code"><code>&#123; "code": "PERMISSION_DENIED" &#125;</code></pre>
+              <pre class="outcome-code"><code>&#123; "status": 403, "title": "Permission denied" &#125;</code></pre>
             </div>
           </div>
         </div>
@@ -153,8 +178,8 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
           </svg>
         </span>
         <div>
-          <h3>Native MCP with SSE wakeup</h3>
-          <p>Point Claude Code, Cursor, or any client at <code>/mcp</code>. Pending operations notify the agent automatically with zero polling.</p>
+          <h3>Define once, serve REST &amp; MCP</h3>
+          <p>Every collection automatically gets AEP CRUD, live OpenAPI 3.1, TypeScript types, SSE streams, and Streamable HTTP MCP tools with zero-polling wakeup.</p>
         </div>
       </div>
 
@@ -167,7 +192,7 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
         </span>
         <div>
           <h3>Agent identity &amp; field redaction</h3>
-          <p>Server-enforced <code>actor.is_agent</code> hides internal notes and secrets from reads across MCP, REST, and streams.</p>
+          <p>Server-enforced <code>actor.is_agent</code> hides internal notes and secrets across MCP, REST, search, and streams — plus <code>tokens:attenuate</code> for subagents.</p>
         </div>
       </div>
 
@@ -181,17 +206,38 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
           </svg>
         </span>
         <div>
-          <h3>Custom actions &amp; one audit trail</h3>
-          <p>Expose Pull Workers as typed MCP tools and trace every proposal, approval, revision, and retry in one place.</p>
+          <h3>Pull Workers &amp; one audit trail</h3>
+          <p>Run lifecycle hooks and typed Custom Actions in any language — callable by both your app SDK and MCP agents — with one unified history.</p>
         </div>
       </div>
     </div>
 
-    <div class="mcp-inline-bar">
-      <code>{mcpCmd}</code>
-      <button type="button" class="inline-copy-btn" id="copy-mcp-inline" data-copy={mcpCmd}>
-        Copy MCP command
-      </button>
+    <div class="quickstart-bar">
+      <div class="qs-bar-head">
+        <div class="qs-tabs" role="tablist" aria-label="Quickstart commands">
+          {quickstarts.map((item, idx) => (
+            <button
+              type="button"
+              role="tab"
+              class="qs-tab"
+              aria-selected={idx === 0 ? 'true' : 'false'}
+              data-qs-tab={item.id}
+              data-qs-cmd={item.cmd}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <a class="qs-llms-link" href="/llms.txt" target="_blank" rel="noreferrer">
+          Coding agent docs (<code>llms.txt</code>) →
+        </a>
+      </div>
+      <div class="qs-code-row">
+        <code id="qs-active-cmd">{quickstarts[0].cmd}</code>
+        <button type="button" class="inline-copy-btn" id="copy-qs-inline" data-copy={quickstarts[0].cmd}>
+          Copy
+        </button>
+      </div>
     </div>
   </div>
 </section>
@@ -220,18 +266,33 @@ const mcpCmd = 'claude mcp add --transport http homestead http://localhost:8787/
     });
   });
 
-  const copyMcpBtn = document.getElementById('copy-mcp-inline');
-  copyMcpBtn?.addEventListener('click', async () => {
-    const text = copyMcpBtn.getAttribute('data-copy');
+  const qsTabs = document.querySelectorAll<HTMLButtonElement>('[data-qs-tab]');
+  const qsCode = document.getElementById('qs-active-cmd');
+  const copyQsBtn = document.getElementById('copy-qs-inline');
+
+  qsTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const cmd = tab.getAttribute('data-qs-cmd') || '';
+      qsTabs.forEach((other) => other.setAttribute('aria-selected', String(other === tab)));
+      if (qsCode) qsCode.textContent = cmd;
+      if (copyQsBtn) {
+        copyQsBtn.setAttribute('data-copy', cmd);
+        copyQsBtn.textContent = 'Copy';
+      }
+    });
+  });
+
+  copyQsBtn?.addEventListener('click', async () => {
+    const text = copyQsBtn.getAttribute('data-copy');
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      copyMcpBtn.textContent = 'Copied';
+      copyQsBtn.textContent = 'Copied';
       setTimeout(() => {
-        copyMcpBtn.textContent = 'Copy MCP command';
+        copyQsBtn.textContent = 'Copy';
       }, 1800);
     } catch {
-      copyMcpBtn.textContent = 'Copy failed';
+      copyQsBtn.textContent = 'Copy failed';
     }
   });
 </script>

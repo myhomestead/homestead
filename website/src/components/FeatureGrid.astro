@@ -1,33 +1,33 @@
 ---
 const features = [
   {
-    title: 'SQLite & AEP REST API',
-    desc: 'Dynamic collections, CEL filtering, hybrid FTS5 + semantic search, and live OpenAPI 3.1.',
+    title: 'SQLite, AEP REST & OpenAPI',
+    desc: 'Define collections once for standard AEP CRUD, CEL filtering, :batchGet, ?expand=, hybrid FTS5 + semantic search, live OpenAPI 3.1, and TypeScript typegen.',
     href: '/docs/aep-client-sdk/',
   },
   {
-    title: 'Native MCP Server',
-    desc: 'Streamable HTTP tools and live resource subscriptions for Claude Code, Cursor, and custom agents.',
-    href: '/docs/agents/',
-  },
-  {
-    title: 'Permissions & Proposals',
-    desc: 'Tri-state CEL policies with per-field redaction, AEP-151 operations, and a built-in review inbox.',
-    href: '/docs/access-and-proposals/',
-  },
-  {
-    title: 'Auth & Scoped Grants',
-    desc: 'Passkeys, OAuth 2.1, and device flow with per-collection scopes and time-limited tokens.',
+    title: 'Auth v2 & Scoped Grants',
+    desc: 'Isolated superusers, built-in users, WebAuthn passkeys, OAuth 2.1, device flow, and tokens:attenuate for minting narrower subagent tokens.',
     href: '/docs/auth-v2/',
   },
   {
-    title: 'Pull Workers & Actions',
-    desc: 'Run lifecycle hooks and custom actions in any language with zero open ports and safe retries.',
+    title: 'Tri-State CEL & Proposals',
+    desc: 'Row and field-level CEL policies with !actor.is_agent redaction, 202 Accepted AEP-151 Operations, policies:explain, and a built-in Review Inbox UI.',
+    href: '/docs/access-and-proposals/',
+  },
+  {
+    title: 'Native MCP Server',
+    desc: 'Streamable HTTP /mcp with 22 built-in tools, dynamic Custom Actions, and live SSE resource subscriptions for Claude Code, Cursor, and custom agents.',
+    href: '/docs/agents/',
+  },
+  {
+    title: 'Pull Workers & Custom Actions',
+    desc: 'Run before_*/after_* lifecycle hooks and typed domain actions in any language with zero open ports, transactional outbox retries, and automatic MCP exposure.',
     href: '/docs/hooks-and-actions/',
   },
   {
-    title: 'Audit Trail & Backups',
-    desc: 'Full record revisions, proposal history, worker logs, and encrypted deduplicated snapshots.',
+    title: 'Audit Trail & Encrypted Backups',
+    desc: 'Full record revisions, proposal history, worker invocation logs, and encrypted deduplicated snapshots with emergency recovery keys.',
     href: '/docs/backups/',
   },
 ];
@@ -36,9 +36,9 @@ const features = [
 <section id="features" class="section-block">
   <div class="wrap">
     <div class="section-head-left">
-      <h2 class="section-title">Everything your app needs in one binary.</h2>
+      <h2 class="section-title">Everything your app and agents need in one binary.</h2>
       <p class="section-lead">
-        One SQLite database shared by your web apps, SDKs, and connected agents.
+        Define schemas and policies once in SQLite — serve your web/mobile SDK, REST clients, Pull Workers, and MCP agents from the same source of truth.
       </p>
     </div>
 

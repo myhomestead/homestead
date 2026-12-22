@@ -64,16 +64,18 @@ import CompareLayout from '../../components/CompareLayout.astro';
   codeTitle="collections/expenses.policy.json"
   codeBadge="Tri-state CEL · Homestead"
   codeSnippet={`{
-  "read": {
-    "allow": "actor.is_human || actor.is_agent",
-    "fields": { "internal_audit_note": "!actor.is_agent" }
-  },
+  "default_posture": "owner_and_grants",
   "update": {
-    "allow": "actor.is_human || actor.is_agent",
-    "require_proposal": "actor.is_agent && record.amount > 100"
+    "require_proposal": "actor.is_agent && (\\"status\\" in changed_fields || next.amount > 100)"
   },
   "delete": {
-    "allow": "actor.is_human && 'groups/finance' in actor.groups"
+    "allow": "actor.is_human && in_group(actor, \\"groups/finance\\")"
+  },
+  "fields": {
+    "internal_audit_note": {
+      "read": "!actor.is_agent",
+      "write": "!actor.is_agent"
+    }
   }
 }`}
   relatedLinks={[

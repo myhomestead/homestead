@@ -14,13 +14,22 @@ const rows = [
     <div class="hero-header">
       <h1>A backend built for apps and agents.</h1>
       <p class="hero-sub">
-        SQLite database, auth, file storage, MCP server, and human approvals in one self-hosted Rust binary.
+        One self-hosted Rust binary with SQLite, AEP REST, Auth, Files, and Pull Workers — plus native MCP, tri-state CEL policies, and human approvals built in.
       </p>
 
       <div class="hero-cta-row">
         <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Get started</a>
+        <a class="btn btn-secondary btn-lg" href="/docs/agents/">Connect an agent</a>
         <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">View on GitHub</a>
       </div>
+
+      <p class="hero-agent-strip">
+        <span>Same SQLite backend for your frontend SDK &amp; MCP agents</span>
+        <span aria-hidden="true">·</span>
+        <a href="/docs/expense-approval-agent/">60s agent demo</a>
+        <span aria-hidden="true">·</span>
+        <a href="/llms.txt" target="_blank" rel="noreferrer"><code>llms.txt</code> for coding agents</a>
+      </p>
     </div>
 
     <div class="console-frame" aria-label="Interactive Homestead Console preview">
@@ -97,7 +106,7 @@ const rows = [
             <span class="status-dot-live" aria-hidden="true"></span>
             <span>Homestead running</span>
           </div>
-          <div class="console-status-url">http://localhost:8787</div>
+          <div class="console-status-url">/v1 · /mcp · SQLite</div>
         </div>
       </aside>
 
@@ -155,6 +164,19 @@ const rows = [
             ))}
           </tbody>
         </table>
+
+        <div class="console-proto-bar" aria-live="polite">
+          <div class="proto-row">
+            <span class="proto-tag is-app">REST / SDK</span>
+            <code>GET /v1/projects?filter=status=="active"</code>
+            <span class="proto-status is-ok">200 OK</span>
+          </div>
+          <div class="proto-row">
+            <span class="proto-tag is-mcp">MCP Agent</span>
+            <code id="hero-mcp-trace">update_record(projects/p_01f3e9) → operations/op_9f3k</code>
+            <span class="proto-status is-pending" id="hero-mcp-badge">202 · SSE waiting</span>
+          </div>
+        </div>
       </div>
 
       <div class="console-drawer" aria-live="polite">
@@ -191,19 +213,19 @@ const rows = [
                 </svg>
               </span>
               <div>
-                <div class="drawer-meta-label">Change</div>
-                <div class="drawer-meta-val">Update project status</div>
+                <div class="drawer-meta-label">Policy rule</div>
+                <div class="drawer-meta-val mono-meta">actor.is_agent &amp;&amp; "status" in changed_fields</div>
               </div>
             </div>
             <div class="drawer-meta-row">
               <span class="drawer-icon-badge" aria-hidden="true">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                  <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" />
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
                 </svg>
               </span>
               <div>
-                <div class="drawer-meta-label">Record</div>
-                <div class="drawer-meta-val">p_01f3e9 (Agent workflow)</div>
+                <div class="drawer-meta-label">Field redaction</div>
+                <div class="drawer-meta-val">internal_notes hidden from agent</div>
               </div>
             </div>
           </div>
@@ -221,11 +243,11 @@ const rows = [
           </div>
 
           <div class="drawer-notice is-approved" id="hero-notice-approved" hidden>
-            <strong>Approved.</strong> Record updated to <code>active</code> and the agent was notified over SSE.
+            <strong>Approved.</strong> Committed to SQLite, streamed to apps, and woke the agent over MCP SSE.
           </div>
 
           <div class="drawer-notice is-rejected" id="hero-notice-rejected" hidden>
-            <strong>Rejected.</strong> Record stayed in <code>draft</code> and the agent received a denial.
+            <strong>Rejected.</strong> Record stayed in <code>draft</code> and the agent received a denial over SSE.
           </div>
         </div>
 
@@ -254,6 +276,8 @@ const rows = [
   const badgeCount = document.getElementById('hero-proposal-count');
   const drawerHeading = document.getElementById('hero-drawer-heading');
   const drawerSub = document.getElementById('hero-drawer-sub');
+  const mcpTrace = document.getElementById('hero-mcp-trace');
+  const mcpBadge = document.getElementById('hero-mcp-badge');
 
   function setDrawerState(state: 'pending' | 'approved' | 'rejected') {
     if (!actionsWrap || !resetBtn || !approvedNotice || !rejectedNotice || !statusPill || !badgeCount || !drawerHeading || !drawerSub) return;
@@ -269,6 +293,11 @@ const rows = [
       badgeCount.classList.remove('is-clear');
       drawerHeading.textContent = 'Approval required';
       drawerSub.textContent = 'An agent wants to update a project.';
+      if (mcpTrace) mcpTrace.textContent = 'update_record(projects/p_01f3e9) → operations/op_9f3k';
+      if (mcpBadge) {
+        mcpBadge.textContent = '202 · SSE waiting';
+        mcpBadge.className = 'proto-status is-pending';
+      }
     } else if (state === 'approved') {
       actionsWrap.hidden = true;
       resetBtn.hidden = false;
@@ -280,6 +309,11 @@ const rows = [
       badgeCount.classList.add('is-clear');
       drawerHeading.textContent = 'Proposal approved';
       drawerSub.textContent = 'Applied by reviewer.';
+      if (mcpTrace) mcpTrace.textContent = 'SSE notifications/resources/updated → homestead://operations/op_9f3k';
+      if (mcpBadge) {
+        mcpBadge.textContent = 'done: true';
+        mcpBadge.className = 'proto-status is-ok';
+      }
     } else {
       actionsWrap.hidden = true;
       resetBtn.hidden = false;
@@ -291,6 +325,11 @@ const rows = [
       badgeCount.classList.add('is-clear');
       drawerHeading.textContent = 'Proposal rejected';
       drawerSub.textContent = 'Blocked before commit.';
+      if (mcpTrace) mcpTrace.textContent = 'SSE notifications/resources/updated → error: 403 rejected';
+      if (mcpBadge) {
+        mcpBadge.textContent = '403 denied';
+        mcpBadge.className = 'proto-status is-denied';
+      }
     }
   }
 

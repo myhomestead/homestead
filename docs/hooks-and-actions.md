@@ -1,6 +1,6 @@
 # Homestead Lifecycle Hooks, Custom Actions & Workers
 
-> **Status:** Approved Design Specification
+> **Status:** Active reference (implemented across `homestead-core`, `homestead-server`, CLI, Console UI, and `@myhomestead/sdk`)
 > **Scope:** Language-agnostic custom code execution across CRUD object lifecycles (`before_*` / `after_*`), typed Custom Actions (`:{action}`), Pull Workers and Direct HTTP transports, transactional outbox durability, and unified REST / SDK / CLI / MCP exposure.
 
 ---
@@ -483,23 +483,3 @@ All management endpoints require `superusers` auth (`is_agent == false`):
 | `GET /v1/invocations` / `GET /v1/invocations/{id}` | Inspect execution history, latency, payloads, decisions, and dead-letter errors (filterable by `target_id`, `status`, `collection`, `worker_id`). |
 | `POST /v1/invocations/{id}:replay` | Re-enqueue a `failed` or `dead_letter` async invocation for immediate retry. |
 
----
-
-## 8. Phased Implementation Plan
-
-To keep each PR focused, reviewable, and thoroughly tested:
-
-1. **PR 1 — Core Storage, Outbox & Worker Auth (`crates/core`):**
-   - SQLite tables (`workers`, `hooks`, `hook_secrets`, `actions`, `invocations`), CRUD methods, worker token issuance (`hbw_`), scoped/delegated invocation token issuance (`hbi_`) with `origin_hook` + `trigger_depth`, transactional outbox enqueue helper (`enqueue_after_hooks_on_tx`), lease/retry/dead-letter state machine, and unit tests.
-2. **PR 2 — Runtime Dispatcher & CRUD Lifecycle Integration (`crates/server`):**
-   - Pull Worker protocol (`:poll`, `:heartbeat`, `:complete`, `:fail`) backed by in-memory `Notify` + `oneshot` sync waiter registry.
-   - Direct HTTP dispatcher with HMAC-SHA256 signing, SSRF guard, and async background worker loop (lease reaper + exponential backoff).
-   - Full `before_*` (`allow` / `mutate` / `reject` / `require_proposal`) + atomic `after_*` outbox integration in `ops::create_or_propose`, `ops::update_or_propose`, `ops::delete_or_propose`, and proposal approval (`base_etag` conflict check).
-   - Management endpoints (`/v1/workers`, `/v1/hooks`, `/v1/invocations`, `:replay`), `/v1/types/{collection}` & `/v1/policies:explain` enrichment, and end-to-end integration tests in `crates/homestead/tests/homestead.rs` (testing both Pull Worker and live mock HTTP server, mutate, reject, dynamic `require_proposal`, transactional outbox retries, and loop suppression).
-3. **PR 3 — Custom Actions, OpenAPI & MCP Tool Exposure (`crates/core`, `crates/server`):**
-   - `/v1/actions` CRUD, `POST /v1/{collection}:{action}`, `POST /v1/{collection}/{id}:{action}`, `POST /v1/actions/{id}:invoke`.
-   - Sync + async AEP-151 `Operation` execution, Permissions v2 CEL authorization, `ProposalChange::ActionInvoke`, dynamic OpenAPI 3.1 generation, and live MCP `tools/list` + `notifications/tools/list_changed` + `tools/call` routing.
-4. **PR 4 — JS/TS SDK Worker Runtime, CLI & Console UI (`sdk/js`, `crates/homestead`, `web`):**
-   - `client.worker(...)` ergonomic pull-worker runner + `client.collection(c).action(...)` + `client.workers`/`hooks`/`actions`/`invocations` admin helpers + unit tests.
-   - `homestead` CLI subcommands (`worker`, `hook`, `action`, `invocation`).
-   - Console UI view (`#/automation` or `#/hooks`) showing Workers (live online status), Hooks, Actions, and Invocation / Dead-Letter log with one-click Replay.

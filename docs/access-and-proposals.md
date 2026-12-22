@@ -61,7 +61,7 @@ pub struct ActorContext {
 2. **Any OAuth 2.1 token backed by `agent_connections`** (`Store::is_agent_connection(app_id)`) sets `kind = Agent, is_agent = true` on **both** `/mcp` and REST `/v1/*` — so an MCP agent cannot bypass guardrails by calling `DELETE /v1/...` directly with the same Bearer token.
 3. **Static API tokens** (`homestead token create` / `#/tokens`) carry an explicit `client_kind` column on `apps` (`"app"` or `"agent"`, default `"app"` for installed Homestead UI apps and selectable when creating API tokens).
 4. **Direct human sessions** (`Principal::Person`: WebAuthn Passkey `session`, local desktop key, claimed invite `device`) have `kind = Person, is_human = true, is_agent = false`.
-5. **Bundled Homestead app pages** (`kind = "page"`) have `kind = App, is_human = false, is_agent = false`, with `person` and `role` populated from the signed-in user. Autonomous background QuickJS handlers (`person: None`) have `is_agent = true`.
+5. **External / OAuth web apps** (`client_kind = "app"`) have `kind = App, is_human = false, is_agent = false`, with `person` and `role` populated from the signed-in user when acting on behalf of a user. Headless autonomous workers or agents without a signed-in user (`person: None`) carry `is_agent = true` when configured as an agent principal.
 
 Because CEL rules evaluate `actor.is_agent`, `actor.is_human`, and `actor.kind`, richer attestation or multi-tenant identity models can be swapped in later without breaking any collection policy rules.
 
@@ -346,18 +346,3 @@ CREATE INDEX IF NOT EXISTS proposals_by_proposer ON proposals (proposed_by, stat
   - 1-click presets (*"Require approval for agent deletes"*, *"Require approval for all agent writes"*, *"Admin-only writes"*) plus raw CEL editor with live validation.
 - **4-Level Scope Picker** (`None` / `Read` / `Propose` / `Write`) in `TokensView` and `AiAgentsView`.
 
----
-
-## 7. Delivery Plan (2 Clean PRs)
-
-### PR 1: Generic Homestead Policy Engine + Collection CEL Rules + `propose` Scopes
-- Add `crates/core/src/policy.rs`: `ActorContext`, `ActorKind`, `Decision`, `CollectionPolicy`, `VerbPolicy`, and policy CEL parser/evaluator.
-- Add `policy` column migration on `collections` table + `client_kind` column migration on `apps` table; reserve `"operations"` and `"links"` in `RESERVED_COLLECTION_NAMES` / `RESERVED_V1_SEGMENTS`.
-- Add `:propose` scope parsing across `auth.rs`, `access.rs`, `oauth.rs`, `steward.rs`, and `TokensView`.
-- Route all `homestead-server` authorization checks through the unified `evaluate_policy(...)` engine.
-- Expose `policy` in `GET/POST/PATCH /v1/types` and OpenAPI 3.1.
-
-### PR 2: AEP-151 Operations + Proposals Engine + SDK + MCP + Review Inbox UI
-- Add `crates/core/src/operations.rs` and `crates/core/src/proposals.rs` (SQLite tables, atomic multi-op apply with `$ref:N` resolution, `base_etag` conflict detection, edit-before-approve, 50-pending cap, 14-day TTL, expiration sweep).
-- Wire `Decision::RequireProposal` → `202 Accepted` AEP-151 `Operation` across records, links, schemas, and blob deletes, plus `/v1/operations*` and `/v1/proposals*` routes and OpenAPI 3.1 `200`/`202` schemas.
-- Add SDK (`hs.operations.*`, `hs.proposals.*`, `hs.isOperation`, `{ wait: true }`), MCP tools (`propose_changes`, `delete_record`, `list_operations`, `get_operation`, `cancel_operation`), and Console UI (`InboxView`, Collection Policy presets/CEL editor, 4-level scope selector).
