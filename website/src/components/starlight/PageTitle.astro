@@ -1,0 +1,51 @@
+---
+const slug = Astro.locals.starlightRoute?.id?.replace(/^docs\//, '').replace(/\.mdx?$/, '') ?? '';
+const rawMdUrl = slug ? `/docs/${slug}.md` : '/llms.txt';
+const title = Astro.locals.starlightRoute?.entry?.data?.title ?? 'Homestead';
+---
+
+<div class="hs-doc-title-wrap">
+  <h1 id="_top" data-page-title>{title}</h1>
+  <div class="hs-doc-ax-bar" aria-label="Agent-readable documentation actions">
+    <button
+      type="button"
+      class="hs-ax-btn"
+      data-copy-md-url={rawMdUrl}
+      title="Copy this page as clean Markdown for Claude Code, Cursor, or any LLM"
+    >
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+      </svg>
+      <span>Copy as Markdown</span>
+    </button>
+    <a class="hs-ax-link" href={rawMdUrl} target="_blank" rel="noreferrer">View .md</a>
+    <a class="hs-ax-link" href="/llms.txt" target="_blank" rel="noreferrer">llms.txt</a>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLButtonElement>('[data-copy-md-url]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const url = btn.getAttribute('data-copy-md-url');
+      const label = btn.querySelector('span');
+      if (!url || !label) return;
+      const original = label.textContent || 'Copy as Markdown';
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const md = await res.text();
+        await navigator.clipboard.writeText(md);
+        label.textContent = 'Copied Markdown';
+        setTimeout(() => {
+          label.textContent = original;
+        }, 1800);
+      } catch {
+        label.textContent = 'Copy failed';
+        setTimeout(() => {
+          label.textContent = original;
+        }, 1800);
+      }
+    });
+  });
+</script>

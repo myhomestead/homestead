@@ -1,6 +1,6 @@
 # Getting Started with Homestead
 
-This guide walks you through installing Homestead, bootstrapping your first superuser, creating a collection, running the flagship agent demo, connecting an SDK or AI agent, and setting up encrypted backups.
+Homestead is a single-binary SQLite Backend-as-a-Service built for **both** web/mobile apps and AI agents. Define a collection once and get an [AEP](https://aep.dev) REST API, live OpenAPI 3.1, typed JavaScript/TypeScript SDK, real-time SSE streams, Auth v2, CEL permissions, Pull Workers, and an OAuth 2.1 MCP server out of the box.
 
 ## 1. Install and Run
 
@@ -54,13 +54,13 @@ homestead query tasks --limit 20
 homestead typegen --out src/homestead.d.ts
 ```
 
-Or create scoped agent/CLI tokens via the RFC 8628 device flow:
+Creating `tasks` immediately exposes standard AEP REST endpoints (`/v1/tasks`), live OpenAPI 3.1, real-time SSE updates, and permission-checked MCP tools—all governed by the same Permissions v2 policy engine.
 
-```sh
-homestead login --hub http://localhost:8787 --device --scopes "tasks:read,tasks:propose"
-```
+## 3. Connect Your App or Your AI Agent
 
-## 3. Connect the JavaScript/TypeScript SDK
+Homestead serves both surfaces from the same SQLite database and policy kernel. Start with whichever fits your workflow—or wire up both.
+
+### Path A: Connect a Web or Mobile App (`@myhomestead/sdk`)
 
 ```ts
 import { createClient } from "@myhomestead/sdk";
@@ -74,30 +74,45 @@ const task = await hs.collection("tasks").create({ title: "Ship Homestead", done
 const stop = hs.collection("tasks").watch((ev) => console.log(ev.op, ev.record));
 ```
 
-See [AEP Client SDK & OpenAPI](aep-client-sdk.md) for OAuth 2.1 PKCE, CEL queries, `?expand=`, `:batchGet`, offline sync, and Pull Workers.
+See [AEP Client SDK & OpenAPI](aep-client-sdk.md) for OAuth 2.1 PKCE browser sign-in, CEL queries, `?expand=`, `:batchGet`, offline IndexedDB sync, and Pull Workers.
 
-## 4. Connect an AI Agent over MCP
+### Path B: Connect an AI Agent over MCP
 
 ```sh
 homestead mcp
-# Claude Code:
+# Claude Code (Streamable HTTP MCP):
 claude mcp add --transport http homestead http://localhost:8787/mcp
 ```
 
-See [AI Agents & MCP](agents.md) for scoped grants, Proposals/LRO approval, and real-time MCP SSE subscriptions.
+Using **Claude Code**? You can also install the official Homestead plugin (MCP config + hooks/actions/AI skill):
 
-## 5. Run the Flagship Agent Workflow Demo
+```text
+/plugin marketplace add myhomestead/homestead
+/plugin install homestead@homestead
+```
 
-Try a complete, repeatable setup showing MCP reads with field redaction, routine vs. proposal-gated agent writes, human approval with `recheck_on_approval`, a retry-safe Pull Worker, and an activity trail:
+Or mint a scoped CLI/agent token via RFC 8628 device authorization:
+
+```sh
+homestead login --hub http://localhost:8787 --device --scopes "tasks:read,tasks:propose"
+```
+
+See [AI Agents & MCP](agents.md) for the full MCP tool catalog, tri-state CEL guardrails, token attenuation, and zero-polling SSE proposal wakeups.
+
+> **Building with a coding agent?** Point Claude Code, Cursor, or Codex at [`https://myhomestead.dev/llms.txt`](https://myhomestead.dev/llms.txt) (or [`/llms-full.txt`](https://myhomestead.dev/llms-full.txt)) for a concise, machine-readable index of Homestead's APIs, CLI, CEL grammar, and MCP tools.
+
+## 4. Run the 60-Second Flagship Walkthrough
+
+See both sides working together—dynamic collections, scoped MCP reads with field redaction, routine (`200 OK`) vs. proposal-gated (`202 Accepted`) agent writes, human approval with `recheck_on_approval`, a retry-safe Pull Worker, and a unified activity trail:
 
 ```sh
 cargo build -p homestead --bin homestead
 node examples/expense-approval-agent/demo.mjs
 ```
 
-See [`examples/expense-approval-agent/README.md`](../examples/expense-approval-agent/README.md).
+Read the full walkthrough in [`examples/expense-approval-agent/README.md`](../examples/expense-approval-agent/README.md).
 
-## 6. Backups & Deployment
+## 5. Backups & Deployment
 
 - **Encrypted backups:** Open **Settings → Backups** in the Data UI (or run `homestead backup`), create an emergency recovery key, and choose a backup destination folder. See [Backups & Recovery](backups.md).
 - **HTTPS / remote access:** Homestead serves standard HTTP on `--listen` (default `127.0.0.1:8787`). Put it behind your preferred reverse proxy or tunnel (Caddy, nginx, Tailscale, Cloudflare Tunnel) and pass `--origin https://your-domain` so passkeys, cookies, and OAuth metadata advertise your public HTTPS URL.

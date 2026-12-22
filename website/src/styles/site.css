@@ -2623,6 +2623,219 @@ pre {
   text-decoration: underline;
 }
 
+/* ---------------- Balanced App + Agent Enhancements ---------------- */
+
+.hero-agent-strip {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.hero-agent-strip a {
+  color: var(--forest-ink);
+  font-weight: 600;
+}
+
+.hero-agent-strip a:hover {
+  text-decoration: underline;
+}
+
+.hero-agent-strip code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-sage);
+  border: 1px solid #d1e2d5;
+  color: var(--forest-ink);
+}
+
+.console-proto-bar {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.proto-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.proto-row code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.proto-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.proto-tag.is-app {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+
+.proto-tag.is-mcp {
+  background: var(--surface-sage);
+  border: 1px solid var(--border-sage);
+  color: var(--forest-ink);
+}
+
+.proto-status {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+}
+
+.proto-status.is-ok {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.proto-status.is-pending {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.proto-status.is-denied {
+  background: var(--deny-bg);
+  color: var(--deny-text);
+}
+
+.drawer-meta-val.mono-meta {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.policy-cel-chip {
+  display: inline-block;
+  margin-top: 5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--forest-ink);
+  word-break: break-word;
+}
+
+.policy-option[aria-pressed="true"] .policy-cel-chip {
+  background: var(--surface);
+  border-color: var(--border-sage);
+}
+
+.quickstart-bar {
+  margin-top: 18px;
+  border-radius: var(--radius-card);
+  background: var(--forest-deep);
+  color: #e4f1ea;
+  border: 1px solid #234031;
+  overflow: hidden;
+}
+
+.qs-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(228, 241, 234, 0.12);
+}
+
+.qs-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.qs-tab {
+  border: 0;
+  background: transparent;
+  color: #a8c7b3;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 6px;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.qs-tab:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.qs-tab[aria-selected="true"] {
+  background: var(--forest-mid);
+  color: #ffffff;
+}
+
+.qs-llms-link {
+  font-size: 12px;
+  font-weight: 600;
+  color: #93ddb5;
+  white-space: nowrap;
+}
+
+.qs-llms-link:hover {
+  text-decoration: underline;
+}
+
+.qs-llms-link code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.qs-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+}
+
+.qs-code-row code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: #ffffff;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
 /* ---------------- Responsive Rules ---------------- */
 
 @media (max-width: 1080px) {

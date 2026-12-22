@@ -286,12 +286,7 @@ Security and offline behavior:
 
 ---
 
-## 4. Future AEP Extensions
+## 4. Long-Running Operations & Future AEP Extensions
 
-Two additional AEPs fit naturally as follow-on work:
-- **AEP-151 Long-Running Operations (`operations/{id}`):** Uniform `op.wait()`
-  for slow AI vision/extraction batches, backup verification, and background
-  jobs.
-- **AEP-155 Request Idempotency (`request_id`) & AEP-232/234 Batch Writes:**
-  Single-round-trip offline outbox flushing and safe automatic retries for
-  non-idempotent custom methods.
+- **AEP-151 Long-Running Operations (`operations/{id}`, implemented):** Used across proposal-gated writes (`202 Accepted`) and async Custom Actions, with `hs.isOperation(res)`, `hs.operations.wait(path)`, and `{ wait: true }` support. See [Access & Proposals](access-and-proposals.md).
+- **Planned follow-on extensions:** **AEP-155 Request Idempotency (`request_id`)** and **AEP-232/234 Batch Writes** for single-round-trip offline outbox flushing and safe automatic retries on non-idempotent custom methods.

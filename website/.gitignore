@@ -3,3 +3,6 @@ dist/
 .astro/
 .wrangler/
 src/content/docs/docs/
+public/docs/
+public/llms.txt
+public/llms-full.txt
