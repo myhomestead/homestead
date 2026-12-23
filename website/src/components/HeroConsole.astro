@@ -7,6 +7,12 @@ const rows = [
   { id: 'p_01f3eb', name: 'Internal tools', status: 'paused', updated: '2026-04-11 16:05' },
   { id: 'p_01f3ec', name: 'Search improvements', status: 'draft', updated: '2026-04-09 11:40' },
 ];
+
+const agentSetupPrompt = `Set up Homestead (single-binary SQLite BaaS for apps and AI agents) in this project.
+1. Read https://myhomestead.dev/llms.txt for Homestead's API, SDK, CEL policy, and MCP reference.
+2. Start Homestead locally with \`homestead serve --open\` (default http://localhost:8787).
+3. Connect MCP with \`claude mcp add --transport http homestead http://localhost:8787/mcp\` or install the Claude Code plugin (\`/plugin marketplace add myhomestead/homestead\`).
+4. Generate live TypeScript types with \`homestead typegen --out src/homestead.d.ts\`.`;
 ---
 
 <section class="hero-section">
@@ -14,22 +20,24 @@ const rows = [
     <div class="hero-header">
       <h1>A backend built for apps and agents.</h1>
       <p class="hero-sub">
-        One self-hosted Rust binary with SQLite, AEP REST, Auth, Files, and Pull Workers — plus native MCP, tri-state CEL policies, and human approvals built in.
+        SQLite database, auth, file storage, and human-approved MCP — in one self-hosted binary.
       </p>
 
       <div class="hero-cta-row">
         <a class="btn btn-primary btn-lg" href="/docs/getting-started/">Get started</a>
-        <a class="btn btn-secondary btn-lg" href="/docs/agents/">Connect an agent</a>
-        <a class="btn btn-secondary btn-lg" href="https://github.com/myhomestead/homestead" target="_blank" rel="noreferrer">View on GitHub</a>
+        <button
+          type="button"
+          class="btn btn-secondary btn-lg"
+          id="copy-agent-prompt-btn"
+          data-prompt={agentSetupPrompt}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+          </svg>
+          <span id="copy-agent-prompt-label">Copy agent prompt</span>
+        </button>
       </div>
-
-      <p class="hero-agent-strip">
-        <span>Same SQLite backend for your frontend SDK &amp; MCP agents</span>
-        <span aria-hidden="true">·</span>
-        <a href="/docs/expense-approval-agent/">60s agent demo</a>
-        <span aria-hidden="true">·</span>
-        <a href="/llms.txt" target="_blank" rel="noreferrer"><code>llms.txt</code> for coding agents</a>
-      </p>
     </div>
 
     <div class="console-frame" aria-label="Interactive Homestead Console preview">
@@ -106,7 +114,7 @@ const rows = [
             <span class="status-dot-live" aria-hidden="true"></span>
             <span>Homestead running</span>
           </div>
-          <div class="console-status-url">/v1 · /mcp · SQLite</div>
+          <div class="console-status-url">http://localhost:8787</div>
         </div>
       </aside>
 
@@ -164,19 +172,6 @@ const rows = [
             ))}
           </tbody>
         </table>
-
-        <div class="console-proto-bar" aria-live="polite">
-          <div class="proto-row">
-            <span class="proto-tag is-app">REST / SDK</span>
-            <code>GET /v1/projects?filter=status=="active"</code>
-            <span class="proto-status is-ok">200 OK</span>
-          </div>
-          <div class="proto-row">
-            <span class="proto-tag is-mcp">MCP Agent</span>
-            <code id="hero-mcp-trace">update_record(projects/p_01f3e9) → operations/op_9f3k</code>
-            <span class="proto-status is-pending" id="hero-mcp-badge">202 · SSE waiting</span>
-          </div>
-        </div>
       </div>
 
       <div class="console-drawer" aria-live="polite">
@@ -213,19 +208,19 @@ const rows = [
                 </svg>
               </span>
               <div>
-                <div class="drawer-meta-label">Policy rule</div>
-                <div class="drawer-meta-val mono-meta">actor.is_agent &amp;&amp; "status" in changed_fields</div>
+                <div class="drawer-meta-label">Change</div>
+                <div class="drawer-meta-val">Update project status</div>
               </div>
             </div>
             <div class="drawer-meta-row">
               <span class="drawer-icon-badge" aria-hidden="true">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                  <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" />
                 </svg>
               </span>
               <div>
-                <div class="drawer-meta-label">Field redaction</div>
-                <div class="drawer-meta-val">internal_notes hidden from agent</div>
+                <div class="drawer-meta-label">Record</div>
+                <div class="drawer-meta-val">p_01f3e9 (Agent workflow)</div>
               </div>
             </div>
           </div>
@@ -243,11 +238,11 @@ const rows = [
           </div>
 
           <div class="drawer-notice is-approved" id="hero-notice-approved" hidden>
-            <strong>Approved.</strong> Committed to SQLite, streamed to apps, and woke the agent over MCP SSE.
+            <strong>Approved.</strong> Saved to SQLite and sent back to the waiting agent.
           </div>
 
           <div class="drawer-notice is-rejected" id="hero-notice-rejected" hidden>
-            <strong>Rejected.</strong> Record stayed in <code>draft</code> and the agent received a denial over SSE.
+            <strong>Rejected.</strong> Record stayed in <code>draft</code> and the agent was notified.
           </div>
         </div>
 
@@ -266,6 +261,25 @@ const rows = [
 </section>
 
 <script>
+  const promptBtn = document.getElementById('copy-agent-prompt-btn');
+  const promptLabel = document.getElementById('copy-agent-prompt-label');
+  promptBtn?.addEventListener('click', async () => {
+    const text = promptBtn.getAttribute('data-prompt');
+    if (!text || !promptLabel) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      promptLabel.textContent = 'Copied agent prompt';
+      setTimeout(() => {
+        promptLabel.textContent = 'Copy agent prompt';
+      }, 2000);
+    } catch {
+      promptLabel.textContent = 'Copy failed';
+      setTimeout(() => {
+        promptLabel.textContent = 'Copy agent prompt';
+      }, 2000);
+    }
+  });
+
   const approveBtn = document.getElementById('hero-approve-btn');
   const rejectBtn = document.getElementById('hero-reject-btn');
   const resetBtn = document.getElementById('hero-reset-btn');
@@ -276,8 +290,6 @@ const rows = [
   const badgeCount = document.getElementById('hero-proposal-count');
   const drawerHeading = document.getElementById('hero-drawer-heading');
   const drawerSub = document.getElementById('hero-drawer-sub');
-  const mcpTrace = document.getElementById('hero-mcp-trace');
-  const mcpBadge = document.getElementById('hero-mcp-badge');
 
   function setDrawerState(state: 'pending' | 'approved' | 'rejected') {
     if (!actionsWrap || !resetBtn || !approvedNotice || !rejectedNotice || !statusPill || !badgeCount || !drawerHeading || !drawerSub) return;
@@ -293,11 +305,6 @@ const rows = [
       badgeCount.classList.remove('is-clear');
       drawerHeading.textContent = 'Approval required';
       drawerSub.textContent = 'An agent wants to update a project.';
-      if (mcpTrace) mcpTrace.textContent = 'update_record(projects/p_01f3e9) → operations/op_9f3k';
-      if (mcpBadge) {
-        mcpBadge.textContent = '202 · SSE waiting';
-        mcpBadge.className = 'proto-status is-pending';
-      }
     } else if (state === 'approved') {
       actionsWrap.hidden = true;
       resetBtn.hidden = false;
@@ -309,11 +316,6 @@ const rows = [
       badgeCount.classList.add('is-clear');
       drawerHeading.textContent = 'Proposal approved';
       drawerSub.textContent = 'Applied by reviewer.';
-      if (mcpTrace) mcpTrace.textContent = 'SSE notifications/resources/updated → homestead://operations/op_9f3k';
-      if (mcpBadge) {
-        mcpBadge.textContent = 'done: true';
-        mcpBadge.className = 'proto-status is-ok';
-      }
     } else {
       actionsWrap.hidden = true;
       resetBtn.hidden = false;
@@ -325,11 +327,6 @@ const rows = [
       badgeCount.classList.add('is-clear');
       drawerHeading.textContent = 'Proposal rejected';
       drawerSub.textContent = 'Blocked before commit.';
-      if (mcpTrace) mcpTrace.textContent = 'SSE notifications/resources/updated → error: 403 rejected';
-      if (mcpBadge) {
-        mcpBadge.textContent = '403 denied';
-        mcpBadge.className = 'proto-status is-denied';
-      }
     }
   }
 
