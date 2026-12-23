@@ -340,20 +340,52 @@ export interface ListAllOptions<T = Resource> extends ListOptions<T> {
   limit?: number;
 }
 
+export type SearchMode = "auto" | "hybrid" | "fts" | "semantic";
+
 export interface SearchHit {
   path: string;
   collection: string;
+  id?: string;
+  owner?: string;
   title?: string;
   snippet?: string;
+  rank?: number;
   score?: number;
+  match_source?: "fts" | "semantic" | "hybrid";
+  update_time?: string;
+  fields?: Record<string, unknown>;
 }
 
 export interface SearchOptions {
   collections?: string[];
   collection?: string | string[];
+  filter?: string;
+  mode?: SearchMode;
+  search_mode?: SearchMode;
+  searchMode?: SearchMode;
+  fields?: string | string[];
+  recency_boost?: boolean;
+  recencyBoost?: boolean;
   max_page_size?: number;
   maxPageSize?: number;
   limit?: number;
+}
+
+export interface SearchResponse {
+  results: SearchHit[];
+  mode_used: "fts" | "hybrid" | "semantic";
+}
+
+export interface ReindexSearchOptions {
+  collection?: string;
+  force?: boolean;
+}
+
+export interface ReindexSearchReport {
+  fts_indexed: number;
+  embeddings_indexed: number;
+  embeddings_skipped: number;
+  model_id?: string | null;
 }
 
 export interface ListResult<T = Resource> {
@@ -915,8 +947,12 @@ export interface HomesteadClient<Schema extends Record<string, Resource> = Recor
   };
   /** Returns the live AEP-compliant OpenAPI 3.1 document (`GET /v1/openapi.json`). */
   openapi(): Promise<Record<string, unknown>>;
-  /** Global SQLite FTS5 search across permitted collections (`GET /v1/search`). */
+  /** Global hybrid (FTS5 + semantic) search across permitted collections (`GET /v1/search`). */
   search(query: string, options?: SearchOptions): Promise<SearchHit[]>;
+  /** Global hybrid search returning both `results` and `mode_used` (`GET /v1/search`). */
+  searchDetailed(query: string, options?: SearchOptions): Promise<SearchResponse>;
+  /** Rebuilds FTS5 and refreshes semantic embeddings (`POST /v1/search:reindex`, superuser only). */
+  reindexSearch(options?: ReindexSearchOptions): Promise<ReindexSearchReport>;
   /** Returns a strongly-typed AEP collection handle (optionally scoped to a parent resource path). */
   collection<K extends keyof Schema & string>(name: K, options?: CollectionOptions): CollectionClient<Schema[K], `${K}/${string}`>;
   collection<T extends Resource = Resource>(name: string, options?: CollectionOptions): CollectionClient<T, string>;

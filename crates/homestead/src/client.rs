@@ -157,20 +157,53 @@ pub fn query_collection(
     client.call("GET", &format!("v1/{endpoint}?{}", q.join("&")), None)
 }
 
-pub fn search_records(
+#[derive(Default)]
+pub struct SearchRecordsParams<'a> {
+    pub collection: Option<&'a str>,
+    pub filter: Option<&'a str>,
+    pub mode: Option<&'a str>,
+    pub fields: Option<&'a str>,
+    pub recency_boost: bool,
+    pub limit: usize,
+}
+
+pub fn search_records_with_params(
     client: &Client,
     query: &str,
-    collection: Option<&str>,
-    limit: usize,
+    params: &SearchRecordsParams<'_>,
 ) -> Result<Value> {
     let mut path = format!(
-        "v1/search?q={}&max_page_size={limit}",
-        encode_query_value(query)
+        "v1/search?q={}&max_page_size={}",
+        encode_query_value(query),
+        params.limit
     );
-    if let Some(c) = collection.map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(c) = params.collection.map(str::trim).filter(|v| !v.is_empty()) {
         path.push_str(&format!("&collection={}", encode_query_value(c)));
     }
+    if let Some(f) = params.filter.map(str::trim).filter(|v| !v.is_empty()) {
+        path.push_str(&format!("&filter={}", encode_query_value(f)));
+    }
+    if let Some(m) = params.mode.map(str::trim).filter(|v| !v.is_empty()) {
+        path.push_str(&format!("&mode={}", encode_query_value(m)));
+    }
+    if let Some(fields) = params.fields.map(str::trim).filter(|v| !v.is_empty()) {
+        path.push_str(&format!("&fields={}", encode_query_value(fields)));
+    }
+    if params.recency_boost {
+        path.push_str("&recency_boost=true");
+    }
     client.call("GET", &path, None)
+}
+
+pub fn reindex_search(client: &Client, collection: Option<&str>, force: bool) -> Result<Value> {
+    let mut body = serde_json::Map::new();
+    if let Some(c) = collection.map(str::trim).filter(|v| !v.is_empty()) {
+        body.insert("collection".into(), Value::String(c.to_string()));
+    }
+    if force {
+        body.insert("force".into(), Value::Bool(true));
+    }
+    client.call("POST", "v1/search:reindex", Some(&Value::Object(body)))
 }
 
 pub fn undo_app_changes(client: &Client, app_id: &str, since: Option<&str>) -> Result<Value> {

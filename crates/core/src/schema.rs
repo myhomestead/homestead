@@ -132,6 +132,9 @@ pub struct Field {
     pub required: bool,
     #[serde(default)]
     pub description: String,
+    /// Optional opt-out from FTS5 and semantic search indexing (`Some(false)` excludes this field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searchable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -194,24 +197,28 @@ pub fn users_collection() -> Collection {
                 kind: Kind::String,
                 required: false,
                 description: "Unique case-insensitive email address".into(),
+                searchable: None,
             },
             Field {
                 name: "email_verified".into(),
                 kind: Kind::Bool,
                 required: false,
                 description: "Whether the user's email address has been verified".into(),
+                searchable: None,
             },
             Field {
                 name: "display_name".into(),
                 kind: Kind::String,
                 required: true,
                 description: "Display name".into(),
+                searchable: None,
             },
             Field {
                 name: "avatar".into(),
                 kind: Kind::String,
                 required: false,
                 description: "Avatar URL or blobs/{id} reference".into(),
+                searchable: None,
             },
             Field {
                 name: "disabled".into(),
@@ -219,6 +226,7 @@ pub fn users_collection() -> Collection {
                 required: false,
                 description: "When true, the user cannot sign in and active sessions are invalid"
                     .into(),
+                searchable: None,
             },
         ],
         policy: Some(crate::policy::CollectionPolicy {
@@ -823,6 +831,7 @@ pub(crate) mod test_schemas {
             kind,
             required,
             description: String::new(),
+            searchable: None,
         }
     }
 
@@ -1177,6 +1186,7 @@ mod tests {
                     },
                     required: false,
                     description: String::new(),
+                    searchable: None,
                 }],
                 policy: None,
             };
@@ -1200,6 +1210,7 @@ mod tests {
                     },
                     required: false,
                     description: String::new(),
+                    searchable: None,
                 }],
                 policy: None,
             };
@@ -1340,6 +1351,7 @@ mod tests {
                     kind: Kind::String,
                     required: false,
                     description: String::new(),
+                    searchable: None,
                 }],
                 policy: None,
             };
@@ -1362,12 +1374,14 @@ mod tests {
                     kind: Kind::String,
                     required: true,
                     description: String::new(),
+                    searchable: None,
                 },
                 Field {
                     name: "title".into(),
                     kind: Kind::String,
                     required: false,
                     description: String::new(),
+                    searchable: None,
                 },
             ],
             policy: None,
@@ -1390,17 +1404,20 @@ mod tests {
                             kind: Kind::String,
                             required: false,
                             description: String::new(),
+                            searchable: None,
                         },
                         Field {
                             name: "note".into(),
                             kind: Kind::Number,
                             required: false,
                             description: String::new(),
+                            searchable: None,
                         },
                     ],
                 },
                 required: false,
                 description: String::new(),
+                searchable: None,
             }],
             policy: None,
         };
@@ -1418,6 +1435,7 @@ mod tests {
                 kind: Kind::Enum { values: vec![] },
                 required: false,
                 description: String::new(),
+                searchable: None,
             }],
             policy: None,
         };
@@ -1434,6 +1452,7 @@ mod tests {
                 kind: Kind::Object { fields: vec![] },
                 required: false,
                 description: String::new(),
+                searchable: None,
             }],
             policy: None,
         };

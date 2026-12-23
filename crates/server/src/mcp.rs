@@ -78,18 +78,26 @@ pub(crate) fn homestead_tools() -> Value {
             "name": {"type": "string"},
             "force": {"type": "boolean"}}}},
         {"name": "search_records",
-         "description": "Full-text search (FTS5) across all collections you have permission to read.",
+         "description": "Hybrid full-text (FTS5) + semantic search across all collections you have permission to read. Supports CEL filtering, mode selection, optional field projection, and recency boost.",
          "inputSchema": {"type": "object", "required": ["query"], "properties": {
             "query": {"type": "string"},
-            "collection": {"type": "string"},
+            "collection": {"type": "string", "description": "Optional comma-separated collection names."},
+            "filter": {"type": "string", "description": "Optional AEP-160 CEL filter applied to matched records."},
+            "mode": {"type": "string", "enum": ["auto", "hybrid", "fts", "semantic"]},
+            "fields": {"type": "array", "items": {"type": "string"}, "description": "Optional field names to project onto each hit for compact responses."},
+            "recency_boost": {"type": "boolean", "description": "When true, applies a mild recency tie-breaker favoring newer records."},
             "limit": {"type": "integer"}}}},
         {"name": "list_records",
-         "description": "List records in a collection (including nested collections like `projects/tasks`) with optional `parent` (concrete path or `-` wildcard like `projects/-`), AEP-160 CEL filter, ordering, and cursor pagination.",
+         "description": "List records in a collection (including nested collections like `projects/tasks`) with optional `parent` (concrete path or `-` wildcard like `projects/-`), AEP-160 CEL filter, search, ordering, field projection, reference expand, and cursor pagination.",
          "inputSchema": {"type": "object", "required": ["collection"], "properties": {
             "collection": {"type": "string"},
             "parent": {"type": "string", "description": "Optional parent resource path for nested collections (e.g. projects/pr1 or projects/- for wildcard)"},
             "filter": {"type": "string"},
+            "search": {"type": "string", "description": "Optional keyword/hybrid search query within this collection."},
+            "search_mode": {"type": "string", "enum": ["auto", "hybrid", "fts", "semantic"]},
             "order_by": {"type": "string"},
+            "fields": {"type": "array", "items": {"type": "string"}, "description": "Optional field names to return per record (always includes path, id, etag)."},
+            "expand": {"type": "string", "description": "Optional comma-separated reference fields or links:<rel> to side-load into included."},
             "max_page_size": {"type": "integer"},
             "page_token": {"type": "string"}}}},
         {"name": "get_record",
@@ -1315,7 +1323,7 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
             }))
         }
         "search_records" => {
-            let query = s(args, "query")?;
+            let query = s(args, "query")?.to_string();
             let collections: Option<Vec<String>> = args
                 .get("collection")
                 .and_then(Value::as_str)
@@ -1327,20 +1335,52 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                         .collect::<Vec<_>>()
                 })
                 .filter(|v| !v.is_empty());
+            let filter = args
+                .get("filter")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            let mode = crate::search::SearchMode::parse(args.get("mode").and_then(Value::as_str))?;
+            let fields: Option<Vec<String>> = args
+                .get("fields")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
+            let recency_boost = args
+                .get("recency_boost")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(homestead_core::search::DEFAULT_SEARCH_LIMIT);
             let actor = hub.store.actor_context(who)?.as_agent_channel();
-            let hits = hub.store.search_with_actor(
-                who,
-                Some(&actor),
+            let hub_bg = Arc::clone(hub);
+            let who_bg = who.clone();
+            let req = crate::search::SearchRequest {
                 query,
-                collections.as_deref(),
+                collections,
+                filter,
+                mode,
                 limit,
-            )?;
-            Ok(json!({ "results": hits }))
+                fields,
+                recency_boost,
+            };
+            let resp = tokio::task::spawn_blocking(move || {
+                crate::search::execute_search(&hub_bg, &who_bg, Some(&actor), req)
+            })
+            .await
+            .map_err(|e| Error::Internal(format!("search task failed: {e}")))??;
+            serde_json::to_value(resp).map_err(|e| Error::Internal(e.to_string()))
         }
         "get_record" => {
             let path = s(args, "path")?;
@@ -1635,6 +1675,29 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                 }
                 None => None,
             };
+            let search_mode = args
+                .get("search_mode")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if search_mode.is_some() {
+                crate::search::SearchMode::parse(search_mode.as_deref())?;
+            }
+            let expand_specs = match args.get("expand").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => crate::expand::parse_expand_str(raw)?,
+                _ => Vec::new(),
+            };
+            let proj_fields: Option<Vec<String>> = args
+                .get("fields")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
             let page = ops::list_with_actor(
                 hub,
                 who,
@@ -1646,6 +1709,11 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                         .get("filter")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    search: args
+                        .get("search")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    search_mode,
                     order_by: args
                         .get("order_by")
                         .and_then(Value::as_str)
@@ -1658,9 +1726,30 @@ pub(crate) async fn call_tool(hub: &Arc<Hub>, who: &Principal, name: &str, args:
                     ..Default::default()
                 },
             )?;
-            Ok(
-                json!({"results": page.results.iter().map(Resource::to_json).collect::<Vec<_>>(), "next_page_token": page.next_page_token}),
-            )
+            let full_json: Vec<Value> = page.results.iter().map(Resource::to_json).collect();
+            let results_json: Vec<Value> = match proj_fields.as_deref() {
+                Some(fields) => page
+                    .results
+                    .iter()
+                    .map(|r| {
+                        let mut m = homestead_core::search::project_record_fields(r, fields);
+                        m.entry("path".to_string()).or_insert_with(|| r.path().into());
+                        m.entry("id".to_string()).or_insert_with(|| r.id.clone().into());
+                        m.entry("etag".to_string()).or_insert_with(|| r.etag().into());
+                        Value::Object(m)
+                    })
+                    .collect(),
+                None => full_json.clone(),
+            };
+            let mut body = json!({
+                "results": results_json,
+                "next_page_token": page.next_page_token,
+            });
+            if !expand_specs.is_empty() {
+                let expanded = crate::expand::resolve(hub, who, &full_json, &expand_specs, None);
+                crate::expand::attach_to_envelope(&mut body, expanded);
+            }
+            Ok(body)
         }
         "list_groups" => {
             if let Principal::App { scopes, .. } = who {

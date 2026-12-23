@@ -58,23 +58,20 @@ CREATE TABLE IF NOT EXISTS links (
     create_time TEXT NOT NULL,
     PRIMARY KEY (from_path, rel, to_path)
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS record_fts USING fts5(
-    path UNINDEXED,
-    collection UNINDEXED,
-    owner UNINDEXED,
-    body
-);
 CREATE TABLE IF NOT EXISTS record_embeddings (
     path        TEXT NOT NULL,
     collection  TEXT NOT NULL,
     owner       TEXT NOT NULL,
     model_id    TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL DEFAULT 0,
     text_hash   TEXT NOT NULL,
-    vector_json TEXT NOT NULL,
+    vector_blob BLOB,
+    vector_json TEXT NOT NULL DEFAULT '',
     update_time TEXT NOT NULL,
-    PRIMARY KEY (path, model_id)
+    PRIMARY KEY (path, model_id, chunk_index)
 );
 CREATE INDEX IF NOT EXISTS record_embeddings_by_coll ON record_embeddings (collection, model_id);
+CREATE INDEX IF NOT EXISTS record_embeddings_by_path ON record_embeddings (path, model_id);
 "#;
 
 pub const DEFAULT_PAGE_SIZE: i64 = 50;
@@ -328,6 +325,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS changes_by_path ON changes (path, revision);",
     )?;
     crate::groups::ensure_builtin_groups_conn(conn)?;
+    conn.execute_batch("DROP TABLE IF EXISTS record_fts;")?;
+    migrate_record_embeddings_conn(conn)?;
     crate::search::backfill_if_empty_conn(conn)?;
     Ok(())
 }
@@ -1119,111 +1118,132 @@ impl Store {
             sql.push_str(&format!(" AND ({})", cond.sql));
             values.extend(cond.params);
         }
-        if let Some(q) = params.search.as_deref().filter(|s| !s.trim().is_empty()) {
-            let fts_expr = build_fts_query(q);
-            if fts_expr.is_empty() {
-                return Ok(ListResult {
-                    results: Vec::new(),
-                    next_page_token: None,
-                });
-            }
+        let search_plan = match params.search.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(q) => match crate::search::parse_fts_query(q) {
+                Some(p) => Some(p),
+                None => {
+                    return Ok(ListResult {
+                        results: Vec::new(),
+                        next_page_token: None,
+                    });
+                }
+            },
+            None => None,
+        };
+        let mut active_search_strict = true;
+        let base_sql = sql.clone();
+        let base_values = values.clone();
+        if let Some(ref plan) = search_plan {
             sql.push_str(
-                " AND path IN (SELECT path FROM record_fts WHERE collection = ? AND record_fts MATCH ?)",
+                " AND path IN (SELECT path FROM records_fts WHERE collection = ? AND records_fts MATCH ?)",
             );
             values.push(SqlValue::Text(collection.to_string()));
-            values.push(SqlValue::Text(fts_expr));
+            values.push(SqlValue::Text(plan.strict.clone()));
         }
-        sql.push_str(&format!(
-            " ORDER BY {}",
-            order_clause(params.order_by.as_deref(), &cols)?
-        ));
+        let order_sql = order_clause(params.order_by.as_deref(), &cols)?;
+        sql.push_str(&format!(" ORDER BY {order_sql}"));
 
-        if let Some((actor, admin_unrestricted, _, _)) = policy_filter {
-            let mut stmt = conn.prepare(&sql)?;
-            let mapped = stmt.query_map(params_from_iter(values), row_to_resource)?;
-            let mut results = Vec::with_capacity((page_size + 1) as usize);
-            let mut skipped: i64 = 0;
-            let mut has_more = false;
-            let search_tokens: Option<Vec<String>> = params
-                .search
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|q| {
-                    q.split(|c: char| !c.is_alphanumeric() && c != '_')
-                        .filter(|t| !t.is_empty())
-                        .map(str::to_ascii_lowercase)
-                        .collect()
-                });
-            for item in mapped {
-                let mut rec = item??;
-                let (allowed, grant_allowed_fields) = crate::access::eval_list_row_read_conn(
-                    &conn,
-                    actor,
-                    admin_unrestricted,
-                    collection,
-                    compiled_policy.as_deref(),
-                    &rec,
-                )?;
-                if !allowed {
-                    continue;
-                }
-                let redacted_any = crate::access::redact_resource_in_place_conn(
-                    &conn,
-                    actor,
-                    compiled_policy.as_deref(),
-                    grant_allowed_fields.as_ref(),
-                    &mut rec,
-                );
-                if redacted_any {
-                    if let Some(tokens) = &search_tokens {
-                        let hay = format!(
-                            "{} {}",
-                            crate::search::extract_title(&rec.id, &rec.data),
-                            crate::search::extract_body(&rec.data)
-                        )
-                        .to_ascii_lowercase();
-                        if !tokens.iter().all(|t| hay.contains(t.as_str())) {
-                            continue;
+        let run_list_query = |query_sql: &str,
+                              query_values: Vec<SqlValue>,
+                              is_strict: bool|
+         -> Result<ListResult> {
+            if let Some((actor, admin_unrestricted, _, _)) = policy_filter {
+                let mut stmt = conn.prepare(query_sql)?;
+                let mapped = stmt.query_map(params_from_iter(query_values), row_to_resource)?;
+                let mut results = Vec::with_capacity((page_size + 1) as usize);
+                let mut skipped: i64 = 0;
+                let mut has_more = false;
+                for item in mapped {
+                    let mut rec = item??;
+                    let (allowed, grant_allowed_fields) = crate::access::eval_list_row_read_conn(
+                        &conn,
+                        actor,
+                        admin_unrestricted,
+                        collection,
+                        compiled_policy.as_deref(),
+                        &rec,
+                    )?;
+                    if !allowed {
+                        continue;
+                    }
+                    let redacted_any = crate::access::redact_resource_in_place_conn(
+                        &conn,
+                        actor,
+                        compiled_policy.as_deref(),
+                        grant_allowed_fields.as_ref(),
+                        &mut rec,
+                    );
+                    if redacted_any {
+                        if let Some(ref plan) = search_plan {
+                            let hay = format!(
+                                "{} {}",
+                                crate::search::extract_title(&rec.id, &rec.data),
+                                crate::search::extract_body(&rec.data)
+                            );
+                            if !crate::search::visible_text_matches_plan(&hay, plan, is_strict) {
+                                continue;
+                            }
                         }
                     }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    if results.len() as i64 >= page_size {
+                        has_more = true;
+                        break;
+                    }
+                    results.push(rec);
                 }
-                if skipped < offset {
-                    skipped += 1;
-                    continue;
-                }
-                if results.len() as i64 >= page_size {
-                    has_more = true;
-                    break;
-                }
-                results.push(rec);
+                let next_page_token = has_more.then(|| encode_token(offset + page_size));
+                return Ok(ListResult {
+                    results,
+                    next_page_token,
+                });
             }
-            let next_page_token = has_more.then(|| encode_token(offset + page_size));
-            return Ok(ListResult {
+
+            let mut paged_sql = query_sql.to_string();
+            let mut paged_values = query_values;
+            paged_sql.push_str(" LIMIT ? OFFSET ?");
+            paged_values.push(SqlValue::Integer(page_size + 1));
+            paged_values.push(SqlValue::Integer(offset));
+
+            let mut stmt = conn.prepare(&paged_sql)?;
+            let mut results = stmt
+                .query_map(params_from_iter(paged_values), row_to_resource)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let next_page_token = if results.len() as i64 > page_size {
+                results.truncate(page_size as usize);
+                Some(encode_token(offset + page_size))
+            } else {
+                None
+            };
+            Ok(ListResult {
                 results,
                 next_page_token,
-            });
-        }
-
-        sql.push_str(" LIMIT ? OFFSET ?");
-        values.push(SqlValue::Integer(page_size + 1));
-        values.push(SqlValue::Integer(offset));
-
-        let mut stmt = conn.prepare(&sql)?;
-        let mut results = stmt
-            .query_map(params_from_iter(values), row_to_resource)?
-            .collect::<std::result::Result<Vec<_>, _>>()?
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?;
-        let next_page_token = if results.len() as i64 > page_size {
-            results.truncate(page_size as usize);
-            Some(encode_token(offset + page_size))
-        } else {
-            None
+            })
         };
-        Ok(ListResult {
-            results,
-            next_page_token,
-        })
+
+        let first = run_list_query(&sql, values, active_search_strict)?;
+        if first.results.is_empty() && offset == 0 {
+            if let Some(ref plan) = search_plan {
+                if let Some(ref relaxed) = plan.relaxed {
+                    active_search_strict = false;
+                    let mut relaxed_sql = base_sql;
+                    let mut relaxed_values = base_values;
+                    relaxed_sql.push_str(
+                        " AND path IN (SELECT path FROM records_fts WHERE collection = ? AND records_fts MATCH ?)",
+                    );
+                    relaxed_values.push(SqlValue::Text(collection.to_string()));
+                    relaxed_values.push(SqlValue::Text(relaxed.clone()));
+                    relaxed_sql.push_str(&format!(" ORDER BY {order_sql}"));
+                    return run_list_query(&relaxed_sql, relaxed_values, active_search_strict);
+                }
+            }
+        }
+        Ok(first)
     }
 
     /// Applies a JSON Merge Patch (AEP-134) to a top-level resource.
@@ -2183,6 +2203,10 @@ pub(crate) fn get_row_by_path(conn: &Connection, path: &str) -> Result<Resource>
     .ok_or_else(|| Error::NotFound(format!("{path} not found")))?
 }
 
+pub(crate) fn row_to_resource_pub(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> {
+    row_to_resource(r)
+}
+
 fn row_to_resource(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Resource>> {
     let data: String = r.get(4)?;
     let data = match serde_json::from_str::<Value>(&data) {
@@ -2235,7 +2259,9 @@ fn log_change(
         ],
     )?;
     let seq = conn.last_insert_rowid();
-    sync_fts_conn(conn, res)?;
+    if res.delete_time.is_some() {
+        conn.execute("DELETE FROM record_embeddings WHERE path = ?1", params![res.path()])?;
+    }
     crate::search::sync_record_conn(conn, res)?;
     Ok(seq)
 }
@@ -2754,7 +2780,6 @@ fn delete_collection_subtree_on_tx(
             )));
         }
     }
-
     let mut last_seq = 0i64;
     let now = timefmt::now();
     let mut deleted_names = Vec::with_capacity(subtree.len());
@@ -2789,6 +2814,10 @@ fn delete_collection_subtree_on_tx(
             params![coll.name],
         )?;
         tx.execute("DELETE FROM records WHERE collection = ?1", params![coll.name])?;
+        tx.execute(
+            "DELETE FROM record_embeddings WHERE collection = ?1",
+            params![coll.name],
+        )?;
         crate::grants::delete_grants_for_collection_conn(tx, &coll.name)?;
         crate::search::remove_collection_conn(tx, &coll.name)?;
         tx.execute("DELETE FROM collections WHERE name = ?1", params![coll.name])?;
@@ -2802,67 +2831,88 @@ pub(crate) fn delete_collection_on_tx(tx: &Connection, name: &str, force: bool) 
     Ok(())
 }
 
-/// Extracts all searchable string values from a record's JSON data into one FTS body.
-pub fn extract_searchable_text(data: &Map<String, Value>) -> String {
-    fn walk(val: &Value, parts: &mut Vec<String>) {
-        match val {
-            Value::String(s) => {
-                let t = s.trim();
-                if !t.is_empty() && !t.starts_with("blobs/") {
-                    parts.push(t.to_string());
-                }
-            }
-            Value::Array(arr) => {
-                for v in arr {
-                    walk(v, parts);
-                }
-            }
-            Value::Object(map) => {
-                for (k, v) in map {
-                    if k != "ext" {
-                        walk(v, parts);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut parts = Vec::new();
-    for (k, v) in data {
-        if k != "ext" {
-            walk(v, &mut parts);
-        }
-    }
-    parts.join("\n")
-}
-
-/// Sanitizes arbitrary user search text into a safe FTS5 prefix MATCH expression.
-pub fn build_fts_query(raw: &str) -> String {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .take(16)
-        .map(|t| format!("\"{}\"*", t.to_ascii_lowercase()))
-        .collect();
-    tokens.join(" AND ")
-}
-
-fn sync_fts_conn(conn: &Connection, res: &Resource) -> Result<()> {
-    let path = res.path();
-    conn.execute("DELETE FROM record_fts WHERE path = ?1", params![&path])?;
-    if res.delete_time.is_some() {
-        conn.execute("DELETE FROM record_embeddings WHERE path = ?1", params![&path])?;
+/// Migrates legacy `record_embeddings` tables (without `chunk_index` / `vector_blob`)
+/// into the chunked binary-BLOB schema in place, converting any stored JSON vectors.
+fn migrate_record_embeddings_conn(conn: &Connection) -> Result<()> {
+    let has_chunk: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('record_embeddings') WHERE name = 'chunk_index'")?
+        .exists([])?;
+    let has_blob: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('record_embeddings') WHERE name = 'vector_blob'")?
+        .exists([])?;
+    if has_chunk && has_blob {
         return Ok(());
     }
-    let body = extract_searchable_text(&res.data);
-    if !body.is_empty() {
+    let existing: Vec<(String, String, String, String, String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT path, collection, owner, model_id, text_hash, vector_json, update_time
+             FROM record_embeddings",
+        )?;
+        let out = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out
+    };
+    conn.execute_batch(
+        "DROP TABLE record_embeddings;
+         CREATE TABLE record_embeddings (
+             path        TEXT NOT NULL,
+             collection  TEXT NOT NULL,
+             owner       TEXT NOT NULL,
+             model_id    TEXT NOT NULL,
+             chunk_index INTEGER NOT NULL DEFAULT 0,
+             text_hash   TEXT NOT NULL,
+             vector_blob BLOB,
+             vector_json TEXT NOT NULL DEFAULT '',
+             update_time TEXT NOT NULL,
+             PRIMARY KEY (path, model_id, chunk_index)
+         );
+         CREATE INDEX IF NOT EXISTS record_embeddings_by_coll ON record_embeddings (collection, model_id);
+         CREATE INDEX IF NOT EXISTS record_embeddings_by_path ON record_embeddings (path, model_id);",
+    )?;
+    for (path, collection, owner, model_id, text_hash, vector_json, update_time) in existing {
+        let blob = serde_json::from_str::<Vec<f32>>(&vector_json)
+            .ok()
+            .map(|v| encode_vector_blob(&v));
         conn.execute(
-            "INSERT INTO record_fts (path, collection, owner, body) VALUES (?1, ?2, ?3, ?4)",
-            params![&path, &res.collection, &res.owner, &body],
+            "INSERT OR REPLACE INTO record_embeddings
+             (path, collection, owner, model_id, chunk_index, text_hash, vector_blob, vector_json, update_time)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, '', ?7)",
+            params![path, collection, owner, model_id, text_hash, blob, update_time],
         )?;
     }
     Ok(())
+}
+
+/// Encodes an `f32` embedding vector as compact little-endian raw bytes.
+pub fn encode_vector_blob(vector: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vector.len() * 4);
+    for &x in vector {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+/// Decodes a compact little-endian `f32` byte slice back into an embedding vector.
+pub fn decode_vector_blob(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some(out)
 }
 
 /// Cosine similarity between two embedding vectors.
@@ -2888,21 +2938,56 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 
 /// Reciprocal Rank Fusion (RRF) combining FTS5 and semantic rankings.
 pub fn rrf_fuse(fts_paths: &[String], semantic_paths: &[String]) -> Vec<String> {
-    const K: f32 = 60.0;
-    let mut scores: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+    rrf_fuse_scored(fts_paths, semantic_paths)
+        .into_iter()
+        .map(|(p, _, _)| p)
+        .collect()
+}
+
+/// Reciprocal Rank Fusion returning `(path, normalized_score_0_to_1, match_source)`.
+pub fn rrf_fuse_scored(
+    fts_paths: &[String],
+    semantic_paths: &[String],
+) -> Vec<(String, f64, &'static str)> {
+    const K: f64 = 60.0;
+    let mut scores: HashMap<String, (f64, bool, bool)> = HashMap::new();
     for (rank, path) in fts_paths.iter().enumerate() {
-        *scores.entry(path.clone()).or_insert(0.0) += 1.0 / (K + (rank as f32) + 1.0);
+        let entry = scores.entry(path.clone()).or_insert((0.0, false, false));
+        entry.0 += 1.0 / (K + (rank as f64) + 1.0);
+        entry.1 = true;
     }
     for (rank, path) in semantic_paths.iter().enumerate() {
-        *scores.entry(path.clone()).or_insert(0.0) += 1.0 / (K + (rank as f32) + 1.0);
+        let entry = scores.entry(path.clone()).or_insert((0.0, false, false));
+        entry.0 += 1.0 / (K + (rank as f64) + 1.0);
+        entry.2 = true;
     }
-    let mut ranked: Vec<(String, f32)> = scores.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
-    ranked.into_iter().map(|(p, _)| p).collect()
+    // Maximum theoretical score when ranked #1 in both lists: 2 / (K + 1).
+    let max_possible = match (!fts_paths.is_empty(), !semantic_paths.is_empty()) {
+        (true, true) => 2.0 / (K + 1.0),
+        _ => 1.0 / (K + 1.0),
+    };
+    let mut ranked: Vec<(String, f64, &'static str)> = scores
+        .into_iter()
+        .map(|(p, (raw, in_fts, in_sem))| {
+            let source = match (in_fts, in_sem) {
+                (true, true) => "hybrid",
+                (true, false) => "fts",
+                _ => "semantic",
+            };
+            let norm = (raw / max_possible).clamp(0.0, 1.0);
+            (p, norm, source)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked
 }
 
 impl Store {
-    /// Stores or updates a record's embedding vector for hybrid semantic search (Task 29).
+    /// Stores or updates chunk 0 of a record's embedding vector (compact binary BLOB).
     pub fn upsert_record_embedding(
         &self,
         path: &str,
@@ -2912,19 +2997,146 @@ impl Store {
         text_hash: &str,
         vector: &[f32],
     ) -> Result<()> {
-        let vec_json = serde_json::to_string(vector)
-            .map_err(|e| Error::Internal(format!("can't serialize embedding: {e}")))?;
+        self.replace_record_embeddings(path, collection, owner, model_id, text_hash, &[vector.to_vec()])
+    }
+
+    /// Atomically replaces all embedding chunks for `(path, model_id)` using packed `f32` BLOBs.
+    pub fn replace_record_embeddings(
+        &self,
+        path: &str,
+        collection: &str,
+        owner: &str,
+        model_id: &str,
+        text_hash: &str,
+        vectors: &[Vec<f32>],
+    ) -> Result<()> {
         let now = timefmt::now();
-        self.conn().execute(
-            "INSERT INTO record_embeddings (path, collection, owner, model_id, text_hash, vector_json, update_time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(path, model_id) DO UPDATE SET
-               text_hash = excluded.text_hash,
-               vector_json = excluded.vector_json,
-               update_time = excluded.update_time",
-            params![path, collection, owner, model_id, text_hash, &vec_json, &now],
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM record_embeddings WHERE path = ?1 AND model_id = ?2",
+            params![path, model_id],
         )?;
+        for (idx, vector) in vectors.iter().enumerate() {
+            let blob = encode_vector_blob(vector);
+            tx.execute(
+                "INSERT INTO record_embeddings
+                 (path, collection, owner, model_id, chunk_index, text_hash, vector_blob, vector_json, update_time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8)",
+                params![path, collection, owner, model_id, idx as i64, text_hash, &blob, &now],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Returns the stored `text_hash` for `(path, model_id)` chunk 0 if already indexed.
+    pub fn record_embedding_hash(&self, path: &str, model_id: &str) -> Result<Option<String>> {
+        let hash: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT text_hash FROM record_embeddings WHERE path = ?1 AND model_id = ?2 AND chunk_index = 0",
+                params![path, model_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hash)
+    }
+
+    /// Deletes all stored embeddings for a record across all models.
+    pub fn delete_record_embeddings(&self, path: &str) -> Result<()> {
+        self.conn()
+            .execute("DELETE FROM record_embeddings WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
+    /// Lists canonical `path` for all live records (top-level and nested, optionally scoped to one collection).
+    pub fn list_live_record_paths(&self, collection: Option<&str>) -> Result<Vec<String>> {
+        let conn = self.conn();
+        if let Some(c) = collection {
+            let mut stmt = conn.prepare(
+                "SELECT path FROM records WHERE collection = ?1 AND delete_time IS NULL ORDER BY update_time DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![c], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT path FROM records WHERE delete_time IS NULL ORDER BY update_time DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+
+    /// Returns paths ranked by max chunk cosine similarity across one or more collections.
+    /// Does NOT pre-drop by `owner` so Permissions v2 grants are evaluated cleanly by callers.
+    pub fn semantic_search_collections(
+        &self,
+        collections: &[String],
+        model_id: &str,
+        query_vec: &[f32],
+        limit: usize,
+    ) -> Result<Vec<(String, f32)>> {
+        if collections.is_empty() || query_vec.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; collections.len()].join(", ");
+        let sql = format!(
+            "SELECT path, vector_blob, vector_json
+             FROM record_embeddings
+             WHERE collection IN ({marks}) AND model_id = ?"
+        );
+        let mut values: Vec<SqlValue> = collections.iter().cloned().map(SqlValue::Text).collect();
+        values.push(SqlValue::Text(model_id.to_string()));
+
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut best_by_path: HashMap<String, f32> = HashMap::new();
+        for row in rows {
+            let (path, vec_blob, vec_json) = row?;
+            let decoded = vec_blob
+                .as_deref()
+                .and_then(decode_vector_blob)
+                .or_else(|| {
+                    if vec_json.is_empty() {
+                        None
+                    } else {
+                        serde_json::from_str::<Vec<f32>>(&vec_json).ok()
+                    }
+                });
+            if let Some(vec) = decoded {
+                let sim = cosine_similarity(query_vec, &vec);
+                if sim > 0.05 {
+                    best_by_path
+                        .entry(path)
+                        .and_modify(|prev| {
+                            if sim > *prev {
+                                *prev = sim;
+                            }
+                        })
+                        .or_insert(sim);
+                }
+            }
+        }
+        let mut scored: Vec<(String, f32)> = best_by_path.into_iter().collect();
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        scored.truncate(limit);
+        Ok(scored)
     }
 
     /// Returns paths ranked by cosine similarity against `query_vec` within `collection`.
@@ -2938,31 +3150,54 @@ impl Store {
     ) -> Result<Vec<(String, f32)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT path, owner, vector_json FROM record_embeddings WHERE collection = ?1 AND model_id = ?2",
+            "SELECT path, owner, vector_blob, vector_json FROM record_embeddings WHERE collection = ?1 AND model_id = ?2",
         )?;
         let rows = stmt.query_map(params![collection, model_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
-        let mut scored = Vec::new();
+        let mut best_by_path: HashMap<String, f32> = HashMap::new();
         for row in rows {
-            let (path, owner, vec_json) = row?;
+            let (path, owner, vec_blob, vec_json) = row?;
             if let Some(allowed) = owners {
                 if !allowed.iter().any(|o| o == &owner) {
                     continue;
                 }
             }
-            if let Ok(vec) = serde_json::from_str::<Vec<f32>>(&vec_json) {
+            let decoded = vec_blob
+                .as_deref()
+                .and_then(decode_vector_blob)
+                .or_else(|| {
+                    if vec_json.is_empty() {
+                        None
+                    } else {
+                        serde_json::from_str::<Vec<f32>>(&vec_json).ok()
+                    }
+                });
+            if let Some(vec) = decoded {
                 let sim = cosine_similarity(query_vec, &vec);
                 if sim > 0.05 {
-                    scored.push((path, sim));
+                    best_by_path
+                        .entry(path)
+                        .and_modify(|prev| {
+                            if sim > *prev {
+                                *prev = sim;
+                            }
+                        })
+                        .or_insert(sim);
                 }
             }
         }
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut scored: Vec<(String, f32)> = best_by_path.into_iter().collect();
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         scored.truncate(limit);
         Ok(scored)
     }
@@ -3328,6 +3563,7 @@ mod tests {
             kind: schema::Kind::Number,
             required: false,
             description: "Number of servings".into(),
+            searchable: None,
         });
         let evolved = store.update_collection(&evolved, "users/alex").unwrap();
         assert_eq!(evolved.description, "Updated recipes");
@@ -3980,7 +4216,7 @@ mod tests {
         store
             .conn()
             .execute(
-                "UPDATE record_fts SET owner = 'users/maya' WHERE path = 'documents/d2'",
+                "UPDATE records_fts SET owner = 'users/maya' WHERE path = 'documents/d2'",
                 [],
             )
             .unwrap();
@@ -4159,6 +4395,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -4173,6 +4410,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -4187,6 +4425,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -4201,6 +4440,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -4215,6 +4455,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -4229,6 +4470,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -4243,6 +4485,7 @@ mod tests {
                             kind: Kind::String,
                             required: true,
                             description: String::new(),
+                            searchable: None,
                         }],
                         policy: None,
                     },
@@ -4485,5 +4728,156 @@ mod tests {
         assert_eq!(rec.path(), "projects/p1");
         assert_eq!(rec.data["title"], "Legacy");
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn unified_fts_binary_chunked_embeddings_and_blob_text_indexing() {
+        let store = Store::open_in_memory().unwrap();
+
+        // 1. Legacy duplicate `record_fts` table must not exist.
+        let legacy_fts: Option<String> = store
+            .conn()
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'record_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(legacy_fts.is_none(), "record_fts must be unified into records_fts");
+
+        // 2. Binary vector BLOB encoding + multi-chunk cross-collection semantic search.
+        let v0 = vec![0.1f32, 0.99, 0.0];
+        let v1 = vec![0.99f32, 0.05, 0.0];
+        assert_eq!(decode_vector_blob(&encode_vector_blob(&v1)).unwrap(), v1);
+
+        store
+            .replace_record_embeddings(
+                "memories/m1",
+                "memories",
+                "users/alex",
+                "embed-v1",
+                "hash_m1",
+                &[v0, v1],
+            )
+            .unwrap();
+        store
+            .replace_record_embeddings(
+                "decisions/d1",
+                "decisions",
+                "users/sam",
+                "embed-v1",
+                "hash_d1",
+                &[vec![0.8f32, 0.2, 0.0]],
+            )
+            .unwrap();
+        assert_eq!(
+            store.record_embedding_hash("memories/m1", "embed-v1").unwrap().as_deref(),
+            Some("hash_m1")
+        );
+
+        // Stored as binary BLOB (vector_json empty).
+        let (blob_len, json_str): (i64, String) = store
+            .conn()
+            .query_row(
+                "SELECT length(vector_blob), vector_json FROM record_embeddings WHERE path = 'memories/m1' AND chunk_index = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(blob_len, 12);
+        assert!(json_str.is_empty());
+
+        // Cross-collection search deduplicates chunks by max similarity and does not drop other owners.
+        let hits = store
+            .semantic_search_collections(
+                &["memories".into(), "decisions".into()],
+                "embed-v1",
+                &[1.0, 0.0, 0.0],
+                10,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, "memories/m1");
+        assert!(hits[0].1 > 0.99);
+        assert_eq!(hits[1].0, "decisions/d1");
+
+        // 3. `searchable: false` exclusion, redaction-safe embedding exclusion, and blob_derived text.
+        let spec: schema::Collection = serde_json::from_value(json!({
+            "name": "memories",
+            "type_name": "memory",
+            "fields": [
+                {"name": "content", "kind": "string", "required": true},
+                {"name": "noisy_blob_id", "kind": "string", "searchable": false},
+                {"name": "secret_token", "kind": "string"},
+                {"name": "attachment", "kind": "reference", "collection": "blobs"}
+            ],
+            "policy": {
+                "fields": {
+                    "secret_token": { "read": "in_group(actor, \"groups/admins\")" }
+                }
+            }
+        }))
+        .unwrap();
+        store.register_collection(&spec, "superusers/alex").unwrap();
+
+        let blob = store
+            .put_blob(b"raw pdf bytes", "application/pdf", "household", "superusers/alex")
+            .unwrap();
+        store
+            .put_blob_derived(&crate::BlobDerived {
+                sha256: blob.sha256.clone(),
+                extracted_text: Some("quarterly kubernetes migration postmortem".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let rec = store
+            .create(
+                "memories",
+                Some("m-blob"),
+                json!({
+                    "content": "Architecture notes about WAL checkpoints",
+                    "noisy_blob_id": "zxq_unsearchable_9911",
+                    "secret_token": "top_secret_4488",
+                    "attachment": blob.path,
+                }),
+                "superusers/alex",
+            )
+            .unwrap();
+
+        let admin = crate::Principal::Superuser {
+            id: "alex".into(),
+            email: "alex@example.com".into(),
+        };
+        // Linked blob extracted_text is indexed in FTS5!
+        let blob_hits = store.search(&admin, "kubernetes postmortem", None, 10).unwrap();
+        assert_eq!(blob_hits.len(), 1);
+        assert_eq!(blob_hits[0].path, rec.path());
+
+        // `searchable: false` field is excluded from FTS5!
+        let excluded_hits = store.search(&admin, "zxq_unsearchable_9911", None, 10).unwrap();
+        assert!(excluded_hits.is_empty());
+
+        // Embedding payload includes schema-generic `content` + linked blob text,
+        // and excludes both `searchable: false` and `policy.fields.*.read`-guarded fields!
+        let (_, chunks) = store.record_embedding_payload(&rec).unwrap();
+        let joined = chunks.join("\n");
+        assert!(joined.contains("WAL checkpoints"));
+        assert!(joined.contains("kubernetes migration postmortem"));
+        assert!(!joined.contains("zxq_unsearchable_9911"));
+        assert!(!joined.contains("top_secret_4488"));
+
+        // Collection purge removes associated embeddings too.
+        store.delete_collection_force("memories", true).unwrap();
+        let remaining_emb: i64 = store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM record_embeddings WHERE collection = 'memories'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_emb, 0);
     }
 }

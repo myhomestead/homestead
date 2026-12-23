@@ -4884,12 +4884,14 @@ async fn homestead_public_rust_library_builder_extensions_and_handle() {
                     kind: Kind::Number,
                     required: true,
                     description: String::new(),
+                    searchable: None,
                 },
                 Field {
                     name: "total_cents".into(),
                     kind: Kind::Number,
                     required: true,
                     description: String::new(),
+                    searchable: None,
                 },
             ],
             policy: None,
@@ -6516,5 +6518,352 @@ async fn nested_collections_aep_full_stack_crud_cascade_wildcards_grants_cel_mcp
     .await;
     assert_eq!(st, StatusCode::OK, "{mcp_del}");
     assert_eq!(mcp_del["result"]["isError"], false, "{mcp_del}");
+}
+
+#[tokio::test]
+async fn unified_hybrid_filtered_search_mcp_and_reindex_work_end_to_end() {
+    let hub = std::sync::Arc::new(
+        Hub::new(
+            Store::open_in_memory().unwrap(),
+            Config {
+                origin: "http://localhost:8787".into(),
+                setup_code: Some("123456".into()),
+                sandbox: None,
+                local_key: None,
+            },
+        )
+        .unwrap(),
+    );
+    // Enable deterministic local stub embeddings (zero network I/O) to test full hybrid RRF,
+    // chunking, system-authority indexing, redaction exclusion, and reindex end-to-end.
+    hub.set_sandbox_ai_mode(homestead_server::ai::SandboxAiMode::Stub);
+    let router = homestead_server::router_shared(std::sync::Arc::clone(&hub));
+
+    // Bootstrap superuser Alex.
+    let (st, boot) = call(
+        &router,
+        "POST",
+        "/v1/superusers:bootstrap",
+        None,
+        Some(json!({
+            "setup_code": "123456",
+            "homestead_name": "Search Lab",
+            "email": "alex@example.com",
+            "password": "correct horse battery staple",
+            "display_name": "Alex"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{boot}");
+    let admin = boot["token"].as_str().unwrap().to_string();
+    let admin_principal = boot["superuser"]["path"].as_str().unwrap().to_string();
+
+    // Create a regular user Sam.
+    let (st, sam_u) = call(
+        &router,
+        "POST",
+        "/v1/users?id=sam",
+        Some(&admin),
+        Some(json!({ "display_name": "Sam", "email": "sam@example.com" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sam_u}");
+    let sam = hub.store.start_session("users/sam", None).unwrap().token;
+
+    // Register two custom context collections using non-hardcoded field names (`content`, `rationale`),
+    // a `searchable: false` field, and a field-redacted `secret_pin`.
+    for spec in [
+        json!({
+            "name": "memories",
+            "type_name": "memory",
+            "fields": [
+                {"name": "content", "kind": "string", "required": true},
+                {"name": "project", "kind": "string"},
+                {"name": "status", "kind": "string"},
+                {"name": "noisy_code", "kind": "string", "searchable": false},
+                {"name": "secret_pin", "kind": "string"}
+            ],
+            "policy": {
+                "default_posture": "owner_and_grants",
+                "fields": {
+                    "secret_pin": { "read": "in_group(actor, \"groups/admins\")" }
+                }
+            }
+        }),
+        json!({
+            "name": "decisions",
+            "type_name": "decision",
+            "fields": [
+                {"name": "headline", "kind": "string", "required": true},
+                {"name": "rationale", "kind": "string"},
+                {"name": "project", "kind": "string"}
+            ],
+            "policy": { "default_posture": "owner_and_grants" }
+        }),
+    ] {
+        let (st, resp) = call(&router, "POST", "/v1/types", Some(&admin), Some(spec)).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+    }
+
+    // Create an agent app and issue a token with memories/decisions read+write and NO `ai:use` scope.
+    let (st, ag) = call(
+        &router,
+        "POST",
+        "/v1/apps?id=ctx-agent",
+        Some(&admin),
+        Some(json!({
+            "display_name": "Context Agent",
+            "client_kind": "agent",
+            "scopes": ["memories:write", "decisions:write"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ag}");
+    let (st, ag_tok) = call(
+        &router,
+        "POST",
+        "/v1/apps/ctx-agent:issueToken",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ag_tok}");
+    let agent_tok = ag_tok["token"].as_str().unwrap().to_string();
+
+    // Agent writes a memory owned by itself (without `ai:use` scope) — system indexer MUST still embed it!
+    let long_tail = format!(
+        "{}\n\nDeep paragraph at the end discussing quantum entanglement checkpoints.",
+        "Background operational log line explaining standard database maintenance. ".repeat(60)
+    );
+    let (st, m1) = call(
+        &router,
+        "POST",
+        "/v1/memories?id=m1",
+        Some(&agent_tok),
+        Some(json!({
+            "owner": "apps/ctx-agent",
+            "content": long_tail,
+            "project": "homestead",
+            "status": "active",
+            "noisy_code": "unsearchable_9991",
+            "secret_pin": "redacted_pin_7721"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m1}");
+
+    // Verify chunked binary embeddings were created for `memories/m1` (>1 chunk) without `ai:use`.
+    let (st, reindex_noop) = call(
+        &router,
+        "POST",
+        "/v1/search:reindex",
+        Some(&admin),
+        Some(json!({ "collection": "memories" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reindex_noop}");
+    assert_eq!(reindex_noop["fts_indexed"], 1);
+    assert_eq!(
+        reindex_noop["embeddings_skipped"], 1,
+        "text_hash dedup should skip unchanged record: {reindex_noop}"
+    );
+    assert_eq!(reindex_noop["model_id"], "sandbox_stub");
+
+    // Agent cannot call `/v1/search:reindex`.
+    let (st, _) = call(
+        &router,
+        "POST",
+        "/v1/search:reindex",
+        Some(&agent_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Alex creates a private decision + grants Sam read access to test grant-aware semantic search.
+    let (st, d1) = call(
+        &router,
+        "POST",
+        "/v1/decisions?id=d1",
+        Some(&admin),
+        Some(json!({
+            "owner": admin_principal,
+            "headline": "Adopt unified SQLite FTS5 and hybrid search",
+            "rationale": "Eliminates duplicate virtual tables and supports auth_v2 migration",
+            "project": "homestead"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{d1}");
+
+    let (st, d2) = call(
+        &router,
+        "POST",
+        "/v1/decisions?id=d2",
+        Some(&admin),
+        Some(json!({
+            "owner": admin_principal,
+            "headline": "Adopt separate billing ledger",
+            "rationale": "Different project decision",
+            "project": "billing"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{d2}");
+
+    // Grant Sam read access on `decisions/d1` and `memories/m1`.
+    for res_path in ["decisions/d1", "memories/m1"] {
+        let (st, g) = call(
+            &router,
+            "POST",
+            "/v1/grants",
+            Some(&admin),
+            Some(json!({
+                "subject": "users/sam",
+                "resource": res_path,
+                "verbs": ["read"],
+                "effect": "allow"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{g}");
+    }
+
+    // 1. Natural-language query with stop words + partial terms hits via relaxed OR + hybrid RRF!
+    let (st, nl_resp) = call(
+        &router,
+        "GET",
+        "/v1/search?q=what+did+we+decide+about+auth_v2+migration+yesterday&collection=decisions&filter=project+%3D%3D+%22homestead%22&mode=hybrid&fields=headline,project",
+        Some(&sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{nl_resp}");
+    assert_eq!(nl_resp["mode_used"], "hybrid");
+    let nl_hits = nl_resp["results"].as_array().unwrap();
+    assert_eq!(nl_hits.len(), 1, "expected Sam's granted decision: {nl_resp}");
+    assert_eq!(nl_hits[0]["path"], "decisions/d1");
+    assert_eq!(nl_hits[0]["fields"]["project"], "homestead");
+    assert!(nl_hits[0]["score"].as_f64().unwrap() > 0.0);
+
+    // 2. Semantic search matches text in a later chunk of `memories/m1` via grant!
+    let (st, sem_resp) = call(
+        &router,
+        "GET",
+        "/v1/search?q=quantum+entanglement+checkpoints&collection=memories&mode=semantic",
+        Some(&sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sem_resp}");
+    assert_eq!(sem_resp["mode_used"], "semantic");
+    let sem_hits = sem_resp["results"].as_array().unwrap();
+    assert_eq!(sem_hits.len(), 1, "chunked semantic hit via grant: {sem_resp}");
+    assert_eq!(sem_hits[0]["path"], "memories/m1");
+    assert_eq!(sem_hits[0]["match_source"], "semantic");
+
+    // 3. Semantic redaction side-channel closure: `secret_pin` is NOT in embeddings,
+    //    and filtering on `secret_pin` for Sam returns 403!
+    let (st, leak_sem) = call(
+        &router,
+        "GET",
+        "/v1/search?q=redacted_pin_7721&collection=memories&mode=semantic",
+        Some(&sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{leak_sem}");
+    assert!(
+        leak_sem["results"].as_array().unwrap().is_empty(),
+        "redacted field must never match via semantic search: {leak_sem}"
+    );
+    let (st, leak_filter) = call(
+        &router,
+        "GET",
+        "/v1/search?q=checkpoints&collection=memories&filter=secret_pin+%3D%3D+%22redacted_pin_7721%22",
+        Some(&sam),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{leak_filter}");
+
+    // 4. Collection list endpoint supports `?search=` + `?filter=` + `?search_mode=hybrid` together!
+    let (st, list_hyb) = call(
+        &router,
+        "GET",
+        "/v1/decisions?search=auth_v2+migration&filter=project+%3D%3D+%22homestead%22&search_mode=hybrid",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{list_hyb}");
+    assert_eq!(list_hyb["results"].as_array().unwrap().len(), 1);
+    assert_eq!(list_hyb["results"][0]["id"], "d1");
+
+    // 5. MCP `search_records` runs hybrid + filtered + field-projected search and returns `mode_used`,
+    //    and MCP `list_records` supports `search`, `search_mode`, and `fields` projection!
+    let (st, mcp_search) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&agent_tok),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "search_records",
+                "arguments": {
+                    "query": "quantum entanglement checkpoints",
+                    "collection": "memories,decisions",
+                    "filter": "project == \"homestead\"",
+                    "mode": "hybrid",
+                    "fields": ["project", "status"],
+                    "recency_boost": true
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_search}");
+    assert_eq!(mcp_search["result"]["isError"], false, "{mcp_search}");
+    let mcp_payload: Value =
+        serde_json::from_str(mcp_search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp_payload["mode_used"], "hybrid");
+    assert_eq!(mcp_payload["results"][0]["path"], "memories/m1");
+    assert_eq!(mcp_payload["results"][0]["fields"]["project"], "homestead");
+    assert_eq!(mcp_payload["results"][0]["fields"]["status"], "active");
+
+    let (st, mcp_list) = call(
+        &router,
+        "POST",
+        "/mcp",
+        Some(&agent_tok),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "list_records",
+                "arguments": {
+                    "collection": "memories",
+                    "search": "quantum checkpoints",
+                    "search_mode": "hybrid",
+                    "fields": ["project", "status"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mcp_list}");
+    assert_eq!(mcp_list["result"]["isError"], false, "{mcp_list}");
+    let list_payload: Value =
+        serde_json::from_str(mcp_list["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list_payload["results"].as_array().unwrap().len(), 1);
+    assert_eq!(list_payload["results"][0]["project"], "homestead");
+    assert!(
+        list_payload["results"][0].get("content").is_none(),
+        "fields projection should omit unrequested heavy content field: {list_payload}"
+    );
 }
 
